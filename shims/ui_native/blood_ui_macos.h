@@ -14,8 +14,9 @@ typedef struct BloodMacCanvasCtx BloodMacCanvasCtx;
 BloodMacCanvasCtx *blood_mac_canvas_create(void);
 void blood_mac_canvas_destroy(BloodMacCanvasCtx *r);
 
-/* Replay Blood's Tier-2 Canvas2D vector stream onto a top-down flipped CGContext.
- * If `clip_rect` is non-NULL, skips commands whose bounding box does not intersect it. */
+/* Replay Blood's Tier-2 Canvas2D vector stream (including shadows, dashed strokes,
+ * bottom-only rrects, and 11 embedded/system font slots) onto a top-down flipped CGContext.
+ * If `clip_rect` is non-NULL, skips draw commands whose shadow-expanded bounds do not intersect it. */
 void blood_mac_canvas_draw(
     BloodMacCanvasCtx    *r,
     CGContextRef          ctx,

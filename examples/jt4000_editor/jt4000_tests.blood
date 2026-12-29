@@ -1,0 +1,524 @@
+namespace example.jt4000_editor.tests
+
+// Comprehensive Pure Blood Test Suite for JT-4000 / JT-4000M Micro Core Engine:
+//   1. 64-byte preset codec round-trip, all 24 reserved bytes verbatim, OSC balance `0x40+v` & fallback `31`
+//   2. 75 B single & 2,058 B 32-slot bank SysEx framing + hardware-verified FATSAW `cs == 0x4B` (raw byte8=0)
+//      and v1.1.5 encoded `cs == 0x6C` (byte8=0x5F) + bad checksum rejection
+//   3. Hard-blocked `cmd == 0x02` (DFU bootloader reboot, `WriteSafetyClass.FirmwareOrReset`)
+//   4. All 32 firmware-verified MIDI CCs, bucket-safe discrete enum encoding, `CC 29` fw gating, `Porta Mode` SysEx-only
+//   5. `CcPacer` latest-value-wins coalescing, 25..100 ms spacing, and `diff_patch` dirty-only hydration
+//   6. `FakeJT4000` silent-drop on normal screen vs armed commit + read-back verification + Guided Commit FSM
+//   7. Seeded 40-patch librarian, fuzzy search, 7 filter chips, `.syx` import/export, morph/rand/locks, BDSP state round-trip
+//   8. `@budget(0)` RT audio & MIDI processing of the 4-voice paraphonic preview synth
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_jt4000_rt_process(
+    mut au: example.jt4000_editor.JT4000Audio,
+    ev: blood_dsp_core.events.EventBuffer,
+    mut out_l: Vec<f32>,
+    mut out_r: Vec<f32>,
+    frames: u64,
+) -> f32 {
+    let _ = example.jt4000_editor.JT4000Plugin.process(mut au, ev, mut out_l, mut out_r, frames)
+    let peak = 0.0f32
+    let i = 0u64
+    while i < frames {
+        let a = std.f32.abs(out_l[i]) + std.f32.abs(out_r[i])
+        if a > peak { peak = a }
+        i = i + 1u64
+    }
+    peak
+}
+
+test "jt4000_preset64_codec_reserved_bytes_and_osc_balance" {
+    let p = example.jt4000_editor.contract.JT4000Patch.fatsaw()
+    // Stamp unique non-zero patterns across ALL 24 reserved bytes (9..11, 23..42, 54)
+    let r = 0u64
+    while r < 24u64 {
+        p.reserved[r] = (0x21u64 + r).to_u8()
+        r = r + 1u64
+    }
+    p.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] = 47u8
+    p.set_name_str("myTest 123")
+
+    let raw = example.jt4000_editor.protocol.encode_preset_64(p)
+    // Byte 8 MUST be 0x40 + 47 = 0x6F
+    assert raw[8] == 0x6Fu8
+    // Reserved offsets 9..11, 23..42, 54 preserved verbatim
+    assert raw[9] == 0x21u8 && raw[10] == 0x22u8 && raw[11] == 0x23u8
+    assert raw[23] == 0x24u8 && raw[42] == 0x37u8
+    assert raw[54] == 0x38u8
+    // Name uppercased & 9-byte space-padded
+    assert raw[55] == 77u8 && raw[56] == 89u8 && raw[63] == 50u8
+
+    let dec = example.jt4000_editor.protocol.decode_preset_64(raw)
+    assert dec.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] == 47u8
+    assert dec.name_trimmed() == "MYTEST 12"
+    let ri = 0u64
+    while ri < 24u64 {
+        assert dec.reserved[ri] == (0x21u64 + ri).to_u8()
+        ri = ri + 1u64
+    }
+    assert example.jt4000_editor.protocol.presets_equal_64(p, dec)
+
+    // Out-of-range byte 8 (< 0x40 or > 0x7F) MUST fall back to center 31 (0x5F - 0x40)
+    raw[8] = 0x00u8
+    let dec_lo = example.jt4000_editor.protocol.decode_preset_64(raw)
+    assert dec_lo.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] == 31u8
+
+    raw[8] = 0x3Fu8
+    let dec_lo2 = example.jt4000_editor.protocol.decode_preset_64(raw)
+    assert dec_lo2.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] == 31u8
+
+    raw[8] = 0x80u8
+    let dec_hi = example.jt4000_editor.protocol.decode_preset_64(raw)
+    assert dec_hi.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] == 31u8
+}
+
+test "jt4000_sysex_framing_fatsaw_checksum_and_dfu_hard_block" {
+    // 1. Hardware-verified FATSAW raw dump (byte 8 == 0x00 -> sum & 0x7F == 0x35 -> cs == 0x4B!)
+    let fatsaw = example.jt4000_editor.contract.JT4000Patch.fatsaw()
+    let raw_hw = example.jt4000_editor.protocol.encode_preset_64(fatsaw)
+    assert raw_hw[8] == 0x5Fu8 // v1.1.5 encoded center balance
+    assert example.jt4000_editor.protocol.roland_checksum_7bit(raw_hw) == 0x6Cu8
+
+    raw_hw[8] = 0x00u8 // Stock hardware EEPROM FATSAW byte 8 == 0x00
+    let hw_cs = example.jt4000_editor.protocol.roland_checksum_7bit(raw_hw)
+    assert hw_cs == 0x4Bu8
+
+    // Build exact 75-byte hardware FATSAW reply frame and parse it
+    let hw_frame = Vec.with_capacity<u8>(75u64)
+    hw_frame.push(0xF0u8); hw_frame.push(0x00u8); hw_frame.push(0x20u8); hw_frame.push(0x32u8)
+    hw_frame.push(0x00u8); hw_frame.push(0x01u8); hw_frame.push(0x38u8); hw_frame.push(0x15u8)
+    let bi = 0u64
+    while bi < 64u64 { hw_frame.push(raw_hw[bi]); bi = bi + 1u64 }
+    hw_frame.push(0x00u8)
+    hw_frame.push(0x4Bu8)
+    hw_frame.push(0xF7u8)
+    assert hw_frame.len() == 75u64
+    assert example.jt4000_editor.protocol.validate_outbound_sysex(hw_frame.view_of())
+
+    match example.jt4000_editor.protocol.parse_inbound_sysex(hw_frame.view_of()) {
+        .SinglePreset { patch, checksum } => {
+            assert checksum == 0x4Bu8
+            assert patch.name_trimmed() == "FATSAW"
+            assert patch.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] == 31u8
+            assert patch.values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()] == 82u8
+        }
+        _ => assert false
+    }
+
+    // Corrupt checksum rejected cleanly
+    hw_frame[73] = 0x4Au8
+    assert !example.jt4000_editor.protocol.validate_outbound_sysex(hw_frame.view_of())
+    match example.jt4000_editor.protocol.parse_inbound_sysex(hw_frame.view_of()) {
+        .BadChecksum { cmd, expected, got } => assert cmd == 0x15u8 && expected == 0x4Bu8 && got == 0x4Au8
+        _ => assert false
+    }
+
+    // 2. Query & pull frame lengths (NO device ID byte!)
+    let q_fw = example.jt4000_editor.protocol.build_query_fw()
+    let q_md = example.jt4000_editor.protocol.build_query_model()
+    let p_1  = example.jt4000_editor.protocol.build_pull_single()
+    let p_32 = example.jt4000_editor.protocol.build_pull_bank32()
+    assert q_fw.len() == 9u64 && q_fw[7] == 0x08u8 && example.jt4000_editor.protocol.validate_outbound_sysex(q_fw.view_of())
+    assert q_md.len() == 9u64 && q_md[7] == 0x04u8 && example.jt4000_editor.protocol.validate_outbound_sysex(q_md.view_of())
+    assert p_1.len() == 10u64 && p_1[7] == 0x00u8 && p_1[8] == 0x00u8 && example.jt4000_editor.protocol.validate_outbound_sysex(p_1.view_of())
+    assert p_32.len() == 10u64 && p_32[7] == 0x00u8 && p_32[8] == 0x20u8 && example.jt4000_editor.protocol.validate_outbound_sysex(p_32.view_of())
+
+    // 3. 75 B single & 2,058 B 32-slot bank commits round-trip cleanly
+    let c_1 = example.jt4000_editor.protocol.build_commit_single(fatsaw)
+    assert c_1.len() == 75u64 && c_1[7] == 0x15u8 && c_1[72] == 0x00u8 && c_1[73] == 0x6Cu8
+    assert example.jt4000_editor.protocol.validate_outbound_sysex(c_1.view_of())
+    assert example.jt4000_editor.protocol.classify_jt4000_sysex(c_1.view_of()) == blood_dsp_hw.binding.WriteSafetyClass.PersistentSlotWrite
+
+    let lib = example.jt4000_editor.library.JT4000Library.seeded()
+    let bank = Vec.with_capacity<example.jt4000_editor.contract.JT4000Patch>(32u64)
+    let si = 0u64
+    while si < 32u64 { bank.push(lib.entries[si].patch); si = si + 1u64 }
+    let c_32 = example.jt4000_editor.protocol.build_commit_bank32(bank)
+    assert c_32.len() == 2058u64 && c_32[7] == 0x10u8
+    assert example.jt4000_editor.protocol.validate_outbound_sysex(c_32.view_of())
+    match example.jt4000_editor.protocol.parse_inbound_sysex(c_32.view_of()) {
+        .Bank32 { patches, checksum: _ } => {
+            assert patches.len() == 32u64
+            assert patches[0].name_trimmed() == "FATSAW"
+            assert patches[31].name_trimmed() == "PARKUTI"
+        }
+        _ => assert false
+    }
+
+    // 4. Hard-block dangerous `cmd == 0x02` (DFU bootloader reboot!)
+    let dfu_frame: [u8; 9] = [0xF0u8, 0x00u8, 0x20u8, 0x32u8, 0x00u8, 0x01u8, 0x38u8, 0x02u8, 0xF7u8]
+    assert !example.jt4000_editor.protocol.validate_outbound_sysex(dfu_frame)
+    assert example.jt4000_editor.protocol.classify_jt4000_sysex(dfu_frame) == blood_dsp_hw.binding.WriteSafetyClass.FirmwareOrReset
+}
+
+test "jt4000_cc_bucket_safety_fw_gating_and_pacer" {
+    // 1. Exact OSC1 Wave (0..7) bucket-safe CC encoding: 0, 19, 37, 55, 73, 91, 109, 127
+    let want_o1: [u8; 8] = [0u8, 19u8, 37u8, 55u8, 73u8, 91u8, 109u8, 127u8]
+    let i = 0u8
+    while i <= 7u8 {
+        let cc = example.jt4000_editor.protocol.encode_cc_value(example.jt4000_editor.contract.PARAM_O1_WAVE, i)
+        assert cc == want_o1[i.to_u64()]
+        assert example.jt4000_editor.protocol.decode_cc_value(example.jt4000_editor.contract.PARAM_O1_WAVE, cc) == i
+        i = i + 1u8
+    }
+
+    // 2. OSC2 Wave (0..5) & LFO Wave (0..2) round-trip without mis-bucketing
+    let j = 0u8
+    while j <= 5u8 {
+        let cc = example.jt4000_editor.protocol.encode_cc_value(example.jt4000_editor.contract.PARAM_O2_WAVE, j)
+        assert example.jt4000_editor.protocol.decode_cc_value(example.jt4000_editor.contract.PARAM_O2_WAVE, cc) == j
+        j = j + 1u8
+    }
+    let k = 0u8
+    while k <= 2u8 {
+        let cc = example.jt4000_editor.protocol.encode_cc_value(example.jt4000_editor.contract.PARAM_LFO1_WAVE, k)
+        assert example.jt4000_editor.protocol.decode_cc_value(example.jt4000_editor.contract.PARAM_LFO1_WAVE, cc) == k
+        k = k + 1u8
+    }
+
+    // 3. CC 29 gated on fw >= 1.1.5, Porta Mode (30) SysEx-only, CC 22 unmapped
+    assert example.jt4000_editor.protocol.param_to_cc_for_fw(example.jt4000_editor.contract.PARAM_OSC_BAL, true) == .Some(29u8)
+    assert example.jt4000_editor.protocol.param_to_cc_for_fw(example.jt4000_editor.contract.PARAM_OSC_BAL, false) == .None
+    assert example.jt4000_editor.protocol.param_to_cc(example.jt4000_editor.contract.PARAM_PORTA_MODE) == .None
+    assert example.jt4000_editor.protocol.cc_to_param(22u8) == .None
+    assert example.jt4000_editor.protocol.fw_is_ge_1_1_5(1u8, 1u8, 5u8)
+    assert example.jt4000_editor.protocol.fw_is_ge_1_1_5(1u8, 1u8, 6u8)
+    assert !example.jt4000_editor.protocol.fw_is_ge_1_1_5(1u8, 1u8, 4u8)
+
+    // 4. CcPacer: latest-value-wins coalescing + 25 ms pacing + diff_patch dirty-only hydration
+    let pacer = example.jt4000_editor.protocol.CcPacer.default()
+    pacer.enqueue(74u8, 10u8)
+    pacer.enqueue(74u8, 88u8) // coalesced over 10!
+    pacer.enqueue(71u8, 42u8)
+    assert pacer.pending_count() == 2u32
+    assert pacer.pop_due(0u8) == .Some((0xB0u8, 74u8, 88u8))
+    // Blocked until 25 ms elapses
+    assert pacer.pop_due(0u8) == .None
+    pacer.tick_ms(20u32)
+    assert pacer.pop_due(0u8) == .None
+    pacer.tick_ms(5u32)
+    assert pacer.pop_due(0u8) == .Some((0xB0u8, 71u8, 42u8))
+
+    // Diff-minimized patch hydration queues ONLY changed params
+    let a = example.jt4000_editor.contract.JT4000Patch.fatsaw()
+    let b = a
+    b.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] = 40u8
+    b.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()] = 50u8
+    b.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()] = 1u8 // SysEx-only!
+    let p2 = example.jt4000_editor.protocol.CcPacer.default()
+    assert p2.diff_patch(a, b, true) == 2u32
+    let p3 = example.jt4000_editor.protocol.CcPacer.default()
+    assert p3.diff_patch(a, b, false) == 1u32 // CC 29 suppressed on fw < 1.1.5
+}
+
+test "jt4000_fake_hardware_silent_drop_and_guided_commit_fsm" {
+    // 1. Direct FakeJT4000 test: silent drop on normal screen vs armed commit + read-back!
+    let hw = example.jt4000_editor.FakeJT4000.new()
+    assert hw.eeprom[0].name_trimmed() == "FATSAW"
+
+    // Query FW (08) & Model (04)
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_query_fw().view_of()) {
+        .Some(rep) => match example.jt4000_editor.protocol.parse_inbound_sysex(rep.view_of()) {
+            .FirmwareVersion { major, minor, patch } => assert major == 1u8 && minor == 1u8 && patch == 6u8
+            _ => assert false
+        }
+        .None => assert false
+    }
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_query_model().view_of()) {
+        .Some(rep) => match example.jt4000_editor.protocol.parse_inbound_sysex(rep.view_of()) {
+            .ModelCode { code } => assert code == "P0EJW"
+            _ => assert false
+        }
+        .None => assert false
+    }
+
+    // Reject DFU 0x02
+    let dfu: [u8; 9] = [0xF0u8, 0x00u8, 0x20u8, 0x32u8, 0x00u8, 0x01u8, 0x38u8, 0x02u8, 0xF7u8]
+    assert hw.handle_sysex(dfu) == .None && hw.rejected_dfu == 1u32
+
+    // CC updates edit_buf ONLY, never EEPROM
+    hw.handle_midi_3b(0xB0u8, 74u8, 0u8)
+    assert hw.edit_buf.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] == 0u8
+    assert hw.eeprom[0].values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] == 99u8
+
+    // Attempt commit while on normal screen -> SILENTLY DROPPED!
+    let custom = example.jt4000_editor.contract.JT4000Patch.fatsaw()
+    custom.set_name_str("TESTSAW")
+    custom.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] = 42u8
+    let frame = example.jt4000_editor.protocol.build_commit_single(custom)
+    assert hw.handle_sysex(frame.view_of()) == .None
+    assert hw.dropped_writes == 1u32 && hw.sysex_rx_status == 3u8
+    assert hw.eeprom[0].name_trimmed() == "FATSAW" // untouched!
+
+    // Arm SYSEX RECEIVE -> writes EEPROM (still returns None: no MIDI ACK!), verified by 00 00 read-back
+    hw.set_sysex_receive_mode(true)
+    assert hw.handle_sysex(frame.view_of()) == .None
+    assert hw.committed_single_count == 1u32 && hw.sysex_rx_status == 1u8
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_pull_single().view_of()) {
+        .Some(rep) => match example.jt4000_editor.protocol.parse_inbound_sysex(rep.view_of()) {
+            .SinglePreset { patch, checksum: _ } => {
+                assert patch.name_trimmed() == "TESTSAW"
+                assert patch.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] == 42u8
+            }
+            _ => assert false
+        }
+        .None => assert false
+    }
+
+    // 2. Full JT4000Shared Guided Commit FSM (armed -> sending -> sent -> verify read-back)
+    let (sh, au) = example.jt4000_editor.create_pair()
+    sh.apply_ui_action(.SetPatchName { name: "MYLEAD" })
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_VCF_CUTOFF, raw_val: 55u8 })
+    sh.apply_ui_action(.OpenCommitModal)
+    let sn0 = sh.snapshot()
+    assert sn0.commit.open && !sn0.commit.armed && !sn0.commit.sent
+
+    // Unarmed Send is ignored
+    sh.apply_ui_action(.CommitSend)
+    assert !sh.commit_sending && !sh.commit_sent
+
+    // Arm -> Send -> tick 500ms -> Sent -> Verify Read-Back!
+    sh.apply_ui_action(.CommitToggleArmed)
+    sh.apply_ui_action(.CommitSend)
+    assert sh.commit_sending && sh.commit_progress_pct > 0u8 && !sh.commit_sent
+    sh.tick_ms(250u32)
+    assert sh.commit_sending && !sh.commit_sent
+    sh.tick_ms(300u32)
+    assert !sh.commit_sending && sh.commit_sent && sh.commit_progress_pct == 100u8
+
+    sh.apply_ui_action(.CommitVerify)
+    let sn1 = sh.snapshot()
+    assert sn1.commit.verified && !sn1.commit.verify_failed && !sn1.edited
+    assert sn1.bank_slots[0].name == "MYLEAD"
+
+    // Verify mismatch detection if hardware screen wasn't actually in SYSEX RECEIVE
+    sh.apply_ui_action(.CloseCommitModal)
+    sh.apply_ui_action(.SetPatchName { name: "DROPPED" })
+    sh.apply_ui_action(.OpenCommitModal)
+    sh.apply_ui_action(.CommitToggleArmed)
+    sh.fake_hw.set_sysex_receive_mode(false) // simulate user lying about synth screen!
+    sh.apply_ui_action(.CommitSend)
+    sh.tick_ms(600u32)
+    sh.apply_ui_action(.CommitVerify)
+    let sn2 = sh.snapshot()
+    assert !sn2.commit.verified && sn2.commit.verify_failed
+
+    sh.destroy()
+    au.destroy()
+}
+
+test "jt4000_library_morph_rand_locks_syx_and_state_roundtrip" {
+    let (sh, au) = example.jt4000_editor.create_pair()
+
+    // 1. Seeded 40-patch library, default favorites (0, 9, 30), fuzzy search & filter chips
+    assert sh.lib.len() == 40u32
+    assert sh.lib.entries[0].patch.name_trimmed() == "FATSAW"
+    assert sh.lib.entries[31].patch.name_trimmed() == "PARKUTI"
+    assert sh.lib.entries[32].patch.name_trimmed() == "HOOVER"
+    assert sh.lib.entries[39].patch.name_trimmed() == "NIGHTPAD"
+    assert sh.lib.is_favorite(0u32) && sh.lib.is_favorite(9u32) && sh.lib.is_favorite(30u32) && !sh.lib.is_favorite(1u32)
+
+    let fav_rows = sh.lib.filter_rows("", example.jt4000_editor.contract.CHIP_FAV)
+    assert fav_rows.len() == 3u64
+    let fm_rows = sh.lib.filter_rows("bell", example.jt4000_editor.contract.CHIP_FM)
+    assert fm_rows.len() >= 1u64 && fm_rows[0].name == "FM-BELL"
+    let bass_rows = sh.lib.filter_rows("", example.jt4000_editor.contract.CHIP_BASS)
+    assert bass_rows.len() >= 5u64
+
+    // 2. Morph A <-> B: continuous interpolates, enums flip at 50%
+    sh.apply_ui_action(.AuditionPatch { patch_id: 0u32 }) // FATSAW: cut=99, o1w=5
+    sh.apply_ui_action(.ToggleAB) // Switch to B
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_VCF_CUTOFF, raw_val: 19u8 })
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_O1_WAVE, raw_val: 1u8 }) // TRI
+    sh.apply_ui_action(.SetMorph { pct: 49u8 })
+    let sn_m49 = sh.snapshot()
+    assert sn_m49.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] == 5u8 // < 50% -> A
+    assert sn_m49.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] == 60u8 // round(99 + -80*0.49) = 60
+    sh.apply_ui_action(.SetMorph { pct: 50u8 })
+    let sn_m50 = sh.snapshot()
+    assert sn_m50.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] == 1u8 // >= 50% -> B
+    assert sn_m50.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] == 59u8
+
+    // 3. Per-section RAND lock protects locked section verbatim
+    sh.apply_ui_action(.ToggleLock { section: example.jt4000_editor.contract.SEC_VCF })
+    let cut_before = sh.snapshot().values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()]
+    let res_before = sh.snapshot().values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()]
+    sh.apply_ui_action(.RandomizeUnlocked)
+    let sn_rand = sh.snapshot()
+    assert sn_rand.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] == cut_before
+    assert sn_rand.values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()] == res_before
+
+    // 4. `.syx` export & import round-trip (single 75 B & bank32 2,058 B)
+    let syx_single = sh.build_export_syx(example.jt4000_editor.FILE_ACTION_EXPORT_SINGLE_SYX)
+    assert syx_single.len() == 75u64
+    assert sh.apply_imported_syx(syx_single.view_of())
+    assert sh.lib.len() == 41u32
+    let syx_bank = sh.build_export_syx(example.jt4000_editor.FILE_ACTION_EXPORT_BANK32_SYX)
+    assert syx_bank.len() == 2058u64
+
+    // 5. Full BDSP binary state save/restore (preserves bank, A/B, favorites, locks, custom lib!)
+    sh.apply_ui_action(.TogglePatchFavorite { patch_id: 2u32 })
+    sh.apply_ui_action(.AssignPatchToSlot { patch_id: 32u32, slot: 7u8 })
+    let saved = example.jt4000_editor.save_bdsp_state(sh)
+
+    let (sh2, au2) = example.jt4000_editor.create_pair()
+    assert example.jt4000_editor.load_bdsp_state(mut sh2, saved.view_of())
+    let s2 = sh2.snapshot()
+    assert s2.locks[example.jt4000_editor.contract.SEC_VCF.to_u64()]
+    assert sh2.lib.is_favorite(2u32)
+    assert sh2.lib.len() == 41u32
+    assert s2.bank_slots[7].name == "HOOVER" && s2.bank_slots[7].pending
+
+    sh.destroy(); au.destroy()
+    sh2.destroy(); au2.destroy()
+}
+
+test "jt4000_rt_budget0_preview_synth_and_36_param_specs" {
+    // 1. All 36 ParamSpecs format/parse round-trip cleanly
+    assert example.jt4000_editor.JT4000Plugin.param_count() == 36u32
+    assert example.jt4000_editor.JT4000Plugin.remote_controls().count() == 4u32
+    let pid = 0u32
+    while pid < 36u32 {
+        let spec = example.jt4000_editor.JT4000Plugin.param_spec(pid)
+        let txt = Vec.with_capacity<u8>(32u64)
+        blood_dsp_params.format.format_plain_bytes(spec, spec.default_plain, mut txt)
+        match blood_dsp_params.format.parse_plain_bytes(spec, txt.view_of()) {
+            .Some(parsed) => assert std.f64.abs(parsed - spec.default_plain) < 0.02
+            .None => assert false
+        }
+        pid = pid + 1u32
+    }
+
+    // 2. @budget(0) RT audio & MIDI block processing produces non-zero audio with 0 heap allocs
+    let (sh, au) = example.jt4000_editor.create_pair()
+    au.prepare(48000.0)
+    let ev = blood_dsp_core.events.EventBuffer.with_capacity(64u64, 256u64)
+    let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
+        sample_offset: 0u32
+        kind: .NoteOn { port: 0i16, channel: 0i16, key: 60i16, note_id: 1i32, velocity: 0.9f32 }
+    })
+    let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
+        sample_offset: 8u32
+        kind: .Midi1 { port: 0u16, status: 0x90u8, data1: 64u8, data2: 100u8 }
+    })
+    let out_l = Vec.filled<f32>(256u64, 0.0f32)
+    let out_r = Vec.filled<f32>(256u64, 0.0f32)
+
+    let before_allocs = std.perf.heap_allocs()
+    let peak = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 256u64)
+    let after_allocs = std.perf.heap_allocs()
+    assert after_allocs == before_allocs
+    assert peak > 0.01f32
+    assert au.dsp.active_voice_count() == 2u32
+
+    // Zero-alloc empty_sentinel check
+    let sb = std.perf.heap_allocs()
+    let sent = example.jt4000_editor.JT4000Audio.empty_sentinel()
+    let sa = std.perf.heap_allocs()
+    assert sa == sb
+    sent.destroy()
+
+    // Sweep all 8 OSC1 waveforms + Ring Mod + Portamento PORT/GLIS + Hold latch/release under @budget(0)
+    let w = 0u8
+    while w <= 7u8 {
+        au.dsp.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = w
+        au.dsp.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()] = if w == 6u8 { 1u8 } else { 0u8 }
+        au.dsp.values[example.jt4000_editor.contract.PARAM_RING_AMT.to_u64()] = 75u8
+        au.dsp.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()] = if w >= 4u8 { 30u8 } else { 0u8 }
+        au.dsp.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()] = if w == 7u8 { 1u8 } else { 0u8 }
+        ev.clear()
+        let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
+            sample_offset: 0u32
+            kind: .NoteOn { port: 0i16, channel: 0i16, key: (48u8 + w * 2u8).to_i16(), note_id: -1i32, velocity: 0.85f32 }
+        })
+        let ba = std.perf.heap_allocs()
+        let pk = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 64u64)
+        let aa = std.perf.heap_allocs()
+        assert aa == ba
+        assert pk >= 0.0f32 && pk <= 3.0f32
+        w = w + 1u8
+    }
+
+    sh.destroy()
+    au.destroy()
+}
+
+test "jt4000_real_hw_port_sysex_bank32_commit_and_fw_version_gating" {
+    let (sh, au) = example.jt4000_editor.create_pair()
+    let hw = example.jt4000_editor.FakeJT4000.new()
+
+    // Simulate OS CoreMIDI reporting a real JT-4000M USB port
+    let ports = Vec.with_capacity<str>(2u64)
+    ports.push("JT-4000M MICRO")
+    ports.push("NO DEVICE")
+    sh.set_hw_ports(ports)
+    assert sh.snapshot().device_connected
+
+    // Startup auto-probes FW (08) and Model (04) over real tx_sysex_queue
+    let q1 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    let q2 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    assert q1.len() == 9u64 && q1[7] == 0x08u8
+    assert q2.len() == 9u64 && q2[7] == 0x04u8
+    assert sh.pop_tx_sysex() == .None
+
+    // Feed FW 1.1.4 reply -> fw_ge_1_1_5 becomes false -> CC 29 suppressed!
+    hw.fw_major = 1u8; hw.fw_minor = 1u8; hw.fw_patch = 4u8
+    match hw.handle_sysex(q1.view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    assert !sh.snapshot().fw_ge_1_1_5 && sh.snapshot().fw_version == "1.1.4"
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_OSC_BAL, raw_val: 10u8 })
+    assert sh.pop_tx_midi() == .None // CC 29 gated off on 1.1.4!
+
+    // Upgrade to FW 1.1.6 -> CC 29 enabled!
+    hw.fw_patch = 6u8
+    match hw.handle_sysex(q1.view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    assert sh.snapshot().fw_ge_1_1_5 && sh.snapshot().fw_version == "1.1.6"
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_OSC_BAL, raw_val: 20u8 })
+    match sh.pop_tx_midi() {
+        .Some((st, cc, _v)) => assert st == 0xB0u8 && cc == 29u8
+        .None => assert false
+    }
+
+    // Full 32-slot Bank Commit + Read-Back Verify over real tx_sysex_queue / push_rx_sysex!
+    sh.apply_ui_action(.AssignPatchToSlot { patch_id: 32u32, slot: 3u8 }) // HOOVER -> Slot 04
+    assert sh.snapshot().pending_count == 1u32
+    sh.apply_ui_action(.OpenCommitModal)
+    sh.apply_ui_action(.CommitSetBankMode { bank_mode: true })
+    sh.apply_ui_action(.CommitToggleArmed)
+    hw.set_sysex_receive_mode(true)
+    sh.apply_ui_action(.CommitSend)
+
+    let bank_tx = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    assert bank_tx.len() == 2058u64 && bank_tx[7] == 0x10u8
+    assert hw.handle_sysex(bank_tx.view_of()) == .None // hardware sends no ACK
+    assert hw.committed_bank_count == 1u32
+
+    sh.tick_ms(1050u32)
+    assert sh.snapshot().commit.sent && sh.snapshot().commit.progress_pct == 100u8
+    sh.apply_ui_action(.CommitVerify)
+    let verify_req = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    assert verify_req.len() == 10u64 && verify_req[7] == 0x00u8 && verify_req[8] == 0x20u8
+    match hw.handle_sysex(verify_req.view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    let sn_done = sh.snapshot()
+    assert sn_done.commit.verified && !sn_done.commit.verify_failed && sn_done.pending_count == 0u32
+    assert sn_done.bank_slots[3].name == "HOOVER"
+
+    // File action trigger & pop
+    sh.apply_ui_action(.BackupBank32)
+    assert sh.pop_file_action() == example.jt4000_editor.FILE_ACTION_EXPORT_BANK32_SYX
+    assert sh.pop_file_action() == example.jt4000_editor.FILE_ACTION_NONE
+
+    sh.destroy()
+    au.destroy()
+}

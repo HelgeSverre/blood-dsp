@@ -69,6 +69,10 @@ blood_add_plugin(
     blood_virus_editor "VirusEditor" "com.helgesverre.blood-dsp.virus-editor"
     "${BLOOD_GEN_DIR}/virus_editor_profile.h" "bloodvirs" "${BLOOD_REPO_ROOT}/build/m5/libvirus_editor_core.a" 2
 )
+blood_add_plugin(
+    blood_jt4000_editor "JT4000Editor" "com.helgesverre.blood-dsp.jt4000-editor"
+    "${BLOOD_GEN_DIR}/jt4000_editor_profile.h" "bloodjt4k" "${BLOOD_REPO_ROOT}/build/m5/libjt4000_editor_core.a" 1
+)
 
 add_custom_target(blood_all_plugins
     DEPENDS
@@ -80,4 +84,5 @@ add_custom_target(blood_all_plugins
         blood_spectral_afterimage_all
         blood_awakth_all
         blood_virus_editor_all
+        blood_jt4000_editor_all
 )

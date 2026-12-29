@@ -30,6 +30,8 @@ enum BloodDrawOpV1 {
     BLOOD_DRAW_FILL_PATH     = 9u,
     BLOOD_DRAW_STROKE_PATH   = 10u,
     BLOOD_DRAW_TEXT          = 11u,
+    BLOOD_DRAW_SET_SHADOW    = 12u, /* color0=RGBA, gx0=dx, gy0=dy, radius=blur */
+    BLOOD_DRAW_CLEAR_SHADOW  = 13u,
 };
 
 enum BloodPaintKindV1 {
@@ -45,15 +47,24 @@ enum BloodPathVerbV1 {
     BLOOD_PATH_CLOSE = 3u,
 };
 
-/* Stroke flags */
+/* Stroke & shape flags */
 #define BLOOD_STROKE_CAP_ROUND   (1u << 0)
 #define BLOOD_STROKE_JOIN_ROUND  (1u << 1)
+#define BLOOD_STROKE_DASHED      (1u << 2) /* gx0=dash_len, gy0=gap_len, gx1=phase */
+#define BLOOD_RRECT_BOTTOM_ONLY  (1u << 4) /* sharp top corners, rounded bottom-left/bottom-right */
 
-/* Text flags: bits 0..3 = font_slot, bits 4..7 = align_h, bits 8..11 = align_v */
-#define BLOOD_FONT_REGULAR       0u
-#define BLOOD_FONT_BOLD          1u
-#define BLOOD_FONT_WORDMARK      2u
-#define BLOOD_FONT_MONO          3u
+/* Text flags: bits 0..3 = font_slot (0..10), bits 4..7 = align_h, bits 8..11 = align_v */
+#define BLOOD_FONT_REGULAR         0u
+#define BLOOD_FONT_BOLD            1u
+#define BLOOD_FONT_WORDMARK        2u
+#define BLOOD_FONT_MONO            3u
+#define BLOOD_FONT_CHAKRA_MEDIUM   4u
+#define BLOOD_FONT_CHAKRA_SEMIBOLD 5u
+#define BLOOD_FONT_CHAKRA_BOLD     6u
+#define BLOOD_FONT_CHAKRA_ITALIC   7u
+#define BLOOD_FONT_JBMONO_MEDIUM   8u
+#define BLOOD_FONT_JBMONO_BOLD     9u
+#define BLOOD_FONT_VT323           10u
 
 #define BLOOD_ALIGN_LEFT         0u
 #define BLOOD_ALIGN_CENTER       1u
@@ -81,6 +92,27 @@ enum BloodCursorKindV1 {
     BLOOD_CURSOR_UP_DOWN   = 2u,
     BLOOD_CURSOR_LEFT_RIGHT= 3u,
     BLOOD_CURSOR_CROSSHAIR = 4u,
+};
+
+/* Keyboard event kinds */
+enum BloodKeyKindV1 {
+    BLOOD_KEY_CHAR      = 0u,
+    BLOOD_KEY_BACKSPACE = 1u,
+    BLOOD_KEY_ENTER     = 2u,
+    BLOOD_KEY_ESCAPE    = 3u,
+    BLOOD_KEY_UP        = 4u,
+    BLOOD_KEY_DOWN      = 5u,
+    BLOOD_KEY_LEFT      = 6u,
+    BLOOD_KEY_RIGHT     = 7u,
+    BLOOD_KEY_TAB       = 8u,
+};
+
+/* Native file-dialog actions requested by plugin UI (e.g. .syx import/export) */
+enum BloodFileActionKindV1 {
+    BLOOD_FILE_ACTION_NONE        = 0u,
+    BLOOD_FILE_ACTION_IMPORT_SYX  = 1u,
+    BLOOD_FILE_ACTION_EXPORT_SYX  = 2u,
+    BLOOD_FILE_ACTION_BACKUP_BANK = 3u,
 };
 
 typedef struct BloodDrawCmdV1 {
@@ -142,6 +174,57 @@ extern int32_t blood_dsp_v1_gui_pop_midi(
     uint8_t *out_status,
     uint8_t *out_d1,
     uint8_t *out_d2
+);
+
+/* Optional keyboard / text-input entrypoint (returns >0 if consumed by UI, 0 if unhandled). */
+extern int32_t blood_dsp_v1_gui_key(
+    uint64_t shared_handle,
+    uint32_t kind,
+    uint32_t codepoint,
+    uint32_t modifiers
+);
+
+/* Optional hardware MIDI / SysEx / .syx file-dialog bridge entrypoints (standalone host). */
+extern int32_t blood_dsp_v1_hw_sync_ports(
+    uint64_t shared_handle,
+    uint32_t count,
+    const uint8_t *names_nul_sep,
+    uint32_t names_len
+);
+extern int32_t blood_dsp_v1_hw_tick(
+    uint64_t shared_handle,
+    uint32_t dt_ms
+);
+extern int32_t blood_dsp_v1_hw_push_rx_sysex(
+    uint64_t shared_handle,
+    const uint8_t *data,
+    uint32_t len
+);
+extern int32_t blood_dsp_v1_hw_pop_tx_sysex(
+    uint64_t shared_handle,
+    uint8_t *dst,
+    uint32_t cap,
+    uint32_t *out_len
+);
+extern int32_t blood_dsp_v1_hw_get_selected_port(
+    uint64_t shared_handle,
+    uint32_t *out_port_idx
+);
+extern int32_t blood_dsp_v1_hw_pop_file_action(
+    uint64_t shared_handle,
+    uint32_t *out_kind
+);
+extern int32_t blood_dsp_v1_hw_apply_imported_syx(
+    uint64_t shared_handle,
+    const uint8_t *data,
+    uint32_t len
+);
+extern int32_t blood_dsp_v1_hw_build_export_syx(
+    uint64_t shared_handle,
+    uint32_t kind,
+    uint8_t *dst,
+    uint32_t cap,
+    uint32_t *out_len
 );
 
 #ifdef __cplusplus

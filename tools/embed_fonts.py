@@ -22,12 +22,19 @@ def main() -> int:
         "#ifndef BLOOD_DEFAULT_FONTS_H",
         "#define BLOOD_DEFAULT_FONTS_H",
         "#include <stdint.h>",
-        "/* Auto-generated from assets/fonts (SIL OFL 1.1: Inter, Audiowide) */\n",
+        "/* Auto-generated from assets/fonts (SIL OFL 1.1: Inter, Audiowide, Chakra Petch, JetBrains Mono, VT323) */\n",
     ]
     mapping = [
-        ("kBloodFontRegular", "ui-regular.ttf"),
-        ("kBloodFontBold",    "ui-bold.ttf"),
-        ("kBloodFontWordmark","wordmark.ttf"),
+        ("kBloodFontRegular",          "ui-regular.ttf"),
+        ("kBloodFontBold",             "ui-bold.ttf"),
+        ("kBloodFontWordmark",         "wordmark.ttf"),
+        ("kBloodFontChakraMedium",     "chakra-medium.ttf"),
+        ("kBloodFontChakraSemiBold",   "chakra-semibold.ttf"),
+        ("kBloodFontChakraBold",       "chakra-bold.ttf"),
+        ("kBloodFontChakraBoldItalic", "chakra-bold-italic.ttf"),
+        ("kBloodFontJBMonoMedium",     "jetbrains-mono-medium.ttf"),
+        ("kBloodFontJBMonoBold",       "jetbrains-mono-bold.ttf"),
+        ("kBloodFontVT323",            "vt323-regular.ttf"),
     ]
     for sym, fname in mapping:
         p = fonts_dir / fname

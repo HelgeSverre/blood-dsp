@@ -1,0 +1,754 @@
+namespace example.jt4000_editor.protocol
+
+// Pure Blood (`caps: []`) Behringer JT-4000 / JT-4000M Micro MIDI/SysEx Protocol:
+//   - Exact 64-byte preset record codec preserving all 24 reserved bytes (9..11, 23..42, 54) verbatim,
+//     byte 8 encoded as `0x40 + bal` (out-of-range fallback `31`), and 9-byte ASCII name at 55..63.
+//   - Exact SysEx framing `F0 00 20 32 00 01 38 <cmd> ... F7` (NO device ID byte!) with Roland 7-bit checksum.
+//   - Hard-blocked `cmd == 0x02` (DFU bootloader reboot, `WriteSafetyClass.FirmwareOrReset`).
+//   - Exact 32 firmware-verified MIDI CCs w/ bucket-safe enum encoding & `CC 29` fw >= 1.1.5 gating.
+//   - Paced diff-minimized volatile CC queue (`CcPacer`, 25..100 ms, latest-value-wins coalescing).
+
+pub const SYSEX_START: u8 = 0xF0u8
+pub const SYSEX_END: u8   = 0xF7u8
+pub const MFR_0: u8       = 0x00u8
+pub const MFR_1: u8       = 0x20u8
+pub const MFR_2: u8       = 0x32u8
+pub const MODEL_0: u8     = 0x00u8
+pub const MODEL_1: u8     = 0x01u8
+pub const MODEL_2: u8     = 0x38u8
+
+pub const CMD_DUMP_REQ: u8    = 0x00u8
+pub const CMD_DFU_REBOOT: u8  = 0x02u8
+pub const CMD_QUERY_MODEL: u8 = 0x04u8
+pub const CMD_REPLY_MODEL: u8 = 0x05u8
+pub const CMD_QUERY_FW: u8    = 0x08u8
+pub const CMD_REPLY_FW: u8    = 0x09u8
+pub const CMD_BANK32: u8      = 0x10u8
+pub const CMD_SINGLE: u8      = 0x15u8
+
+pub const PRESET_BYTES: u64       = 64u64
+pub const BANK_SLOTS: u64         = 32u64
+pub const BANK_PAYLOAD_BYTES: u64 = 2048u64
+pub const SINGLE_FRAME_LEN: u64   = 75u64
+pub const BANK32_FRAME_LEN: u64   = 2058u64
+
+pub const CC_PACING_MIN_MS: u32     = 25u32
+pub const CC_PACING_MAX_MS: u32     = 100u32
+pub const CC_PACING_DEFAULT_MS: u32 = 25u32
+
+// ============================================================================
+// 1. Exact 64-Byte Preset Record Codec (`preset_load_current` 0x080151c8)
+// ============================================================================
+
+priv fn clamp_u8(v: u8, hi: u8) -> u8 {
+    if v > hi { hi } else { v }
+}
+
+priv fn decode_checked(v: u8, max_valid: u8, fallback: u8) -> u8 {
+    if v <= max_valid { v } else { fallback }
+}
+
+/// Encodes a `JT4000Patch` into the exact 64-byte hardware EEPROM / SysEx record.
+/// Preserves all 24 reserved bytes (`9..11`, `23..42`, `54`) verbatim, encodes byte `8` as
+/// `0x40 + bal`, and writes the 9-byte space-padded ASCII name at `55..63`.
+pub fn encode_preset_64(p: example.jt4000_editor.contract.JT4000Patch) -> [u8; 64] {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()], 7u8)
+    raw[1]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O2_WAVE.to_u64()], 5u8)
+    raw[2]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O1_SHAPE.to_u64()], 99u8)
+    raw[3]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O2_PWM.to_u64()], 99u8)
+    raw[4]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O1_COARSE.to_u64()], 24u8)
+    raw[5]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O1_FINE.to_u64()], 100u8)
+    raw[6]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O2_COARSE.to_u64()], 24u8)
+    raw[7]  = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_O2_FINE.to_u64()], 100u8)
+    let bal = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()], 63u8)
+    raw[8]  = 0x40u8 + bal
+
+    // Reserved bytes 9..11 (3 bytes)
+    raw[9]  = p.reserved[0] & 0x7Fu8
+    raw[10] = p.reserved[1] & 0x7Fu8
+    raw[11] = p.reserved[2] & 0x7Fu8
+
+    raw[12] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()], 99u8)
+    raw[13] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()], 99u8)
+    raw[14] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_A.to_u64()], 99u8)
+    raw[15] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_D.to_u64()], 99u8)
+    raw[16] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_S.to_u64()], 99u8)
+    raw[17] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_R.to_u64()], 99u8)
+    raw[18] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCA_A.to_u64()], 99u8)
+    raw[19] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCA_D.to_u64()], 99u8)
+    raw[20] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCA_S.to_u64()], 99u8)
+    raw[21] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCA_R.to_u64()], 99u8)
+    raw[22] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_VCF_ENV_AMT.to_u64()], 99u8)
+
+    // Reserved bytes 23..42 (20 bytes)
+    let r = 0u64
+    while r < 20u64 {
+        raw[23u64 + r] = p.reserved[3u64 + r] & 0x7Fu8
+        r = r + 1u64
+    }
+
+    raw[43] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()], 1u8)
+    raw[44] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_RING_AMT.to_u64()], 99u8)
+    raw[45] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()], 1u8)
+    raw[46] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()], 99u8)
+    raw[47] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO1_WAVE.to_u64()], 2u8)
+    raw[48] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO2_WAVE.to_u64()], 2u8)
+    raw[49] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO1_SPEED.to_u64()], 99u8)
+    raw[50] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO1_AMT.to_u64()], 99u8)
+    raw[51] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO2_SPEED.to_u64()], 99u8)
+    raw[52] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO2_AMT.to_u64()], 99u8)
+    raw[53] = clamp_u8(p.values[example.jt4000_editor.contract.PARAM_LFO1_DEST.to_u64()], 1u8)
+
+    // Reserved byte 54 (1 byte)
+    raw[54] = p.reserved[23] & 0x7Fu8
+
+    // 9-byte space-padded ASCII name at 55..63
+    let ni = 0u64
+    while ni < 9u64 {
+        let ch = p.name_bytes[ni]
+        raw[55u64 + ni] = if ch >= 32u8 && ch <= 126u8 { ch } else { 32u8 }
+        ni = ni + 1u64
+    }
+    raw
+}
+
+/// Decodes a 64-byte hardware preset record into a `JT4000Patch`, applying exact firmware 1.1.5
+/// out-of-range fallbacks (`byte 8 < 0x40 || > 0x7F -> 31`, coarse -> `12`, cutoff/sustain -> `99`)
+/// and preserving all 24 reserved bytes verbatim.
+pub fn decode_preset_64(raw: [u8; 64]) -> example.jt4000_editor.contract.JT4000Patch {
+    let vals: [u8; 31] = [0u8; 31]
+    vals[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()]     = decode_checked(raw[0], 7u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_O2_WAVE.to_u64()]     = decode_checked(raw[1], 5u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_O1_SHAPE.to_u64()]    = decode_checked(raw[2], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_O2_PWM.to_u64()]      = decode_checked(raw[3], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_O1_COARSE.to_u64()]   = decode_checked(raw[4], 24u8, 12u8)
+    vals[example.jt4000_editor.contract.PARAM_O1_FINE.to_u64()]     = decode_checked(raw[5], 100u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_O2_COARSE.to_u64()]   = decode_checked(raw[6], 24u8, 12u8)
+    vals[example.jt4000_editor.contract.PARAM_O2_FINE.to_u64()]     = decode_checked(raw[7], 100u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()]     =
+        if raw[8] >= 0x40u8 && raw[8] <= 0x7Fu8 { raw[8] - 0x40u8 } else { 31u8 }
+
+    vals[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()]  = decode_checked(raw[12], 99u8, 99u8)
+    vals[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()]    = decode_checked(raw[13], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCF_A.to_u64()]       = decode_checked(raw[14], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCF_D.to_u64()]       = decode_checked(raw[15], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCF_S.to_u64()]       = decode_checked(raw[16], 99u8, 99u8)
+    vals[example.jt4000_editor.contract.PARAM_VCF_R.to_u64()]       = decode_checked(raw[17], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCA_A.to_u64()]       = decode_checked(raw[18], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCA_D.to_u64()]       = decode_checked(raw[19], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCA_S.to_u64()]       = decode_checked(raw[20], 99u8, 99u8)
+    vals[example.jt4000_editor.contract.PARAM_VCA_R.to_u64()]       = decode_checked(raw[21], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_VCF_ENV_AMT.to_u64()] = decode_checked(raw[22], 99u8, 0u8)
+
+    vals[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()]     = decode_checked(raw[43], 1u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_RING_AMT.to_u64()]    = decode_checked(raw[44], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()]  = decode_checked(raw[45], 1u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()]  = decode_checked(raw[46], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO1_WAVE.to_u64()]   = decode_checked(raw[47], 2u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO2_WAVE.to_u64()]   = decode_checked(raw[48], 2u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO1_SPEED.to_u64()]  = decode_checked(raw[49], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO1_AMT.to_u64()]    = decode_checked(raw[50], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO2_SPEED.to_u64()]  = decode_checked(raw[51], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO2_AMT.to_u64()]    = decode_checked(raw[52], 99u8, 0u8)
+    vals[example.jt4000_editor.contract.PARAM_LFO1_DEST.to_u64()]   = decode_checked(raw[53], 1u8, 0u8)
+
+    let res: [u8; 24] = [0u8; 24]
+    res[0] = raw[9]
+    res[1] = raw[10]
+    res[2] = raw[11]
+    let r = 0u64
+    while r < 20u64 {
+        res[3u64 + r] = raw[23u64 + r]
+        r = r + 1u64
+    }
+    res[23] = raw[54]
+
+    let nb: [u8; 9] = [32u8; 9]
+    let ni = 0u64
+    while ni < 9u64 {
+        let ch = raw[55u64 + ni]
+        nb[ni] = if ch >= 32u8 && ch <= 126u8 { ch } else { 32u8 }
+        ni = ni + 1u64
+    }
+
+    example.jt4000_editor.contract.JT4000Patch {
+        values: vals
+        name_bytes: nb
+        reserved: res
+    }
+}
+
+pub fn presets_equal_64(
+    a: example.jt4000_editor.contract.JT4000Patch,
+    b: example.jt4000_editor.contract.JT4000Patch,
+) -> bool {
+    let ra = encode_preset_64(a)
+    let rb = encode_preset_64(b)
+    let i = 0u64
+    while i < 64u64 {
+        if ra[i] != rb[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// 2. Exact SysEx Framing (`F0 00 20 32 00 01 38 <cmd> ... F7`) & Checksum
+// ============================================================================
+
+/// Roland / Behringer 7-bit two's-complement checksum (`sysex_checksum7` 0x08017678).
+pub fn roland_checksum_7bit(data: [u8]) -> u8 {
+    let sum = 0u32
+    let i = 0u64
+    let n = data.len()
+    while i < n {
+        sum = sum + data[i].to_u32()
+        i = i + 1u64
+    }
+    ((128u32 - (sum & 127u32)) & 127u32).to_u8()
+}
+
+pub fn patch_checksum(p: example.jt4000_editor.contract.JT4000Patch) -> u8 {
+    let raw = encode_preset_64(p)
+    roland_checksum_7bit(raw)
+}
+
+pub fn patch_checksum_hex(p: example.jt4000_editor.contract.JT4000Patch) -> str {
+    example.jt4000_editor.contract.fmt_hex2(patch_checksum(p))
+}
+
+pub fn bank32_checksum(bank: Vec<example.jt4000_editor.contract.JT4000Patch>) -> u8 {
+    let sum = 0u32
+    let slot = 0u64
+    while slot < BANK_SLOTS {
+        let p = if slot < bank.len() {
+            bank[slot]
+        } else {
+            example.jt4000_editor.contract.JT4000Patch.init_patch()
+        }
+        let raw = encode_preset_64(p)
+        let i = 0u64
+        while i < 64u64 {
+            sum = sum + raw[i].to_u32()
+            i = i + 1u64
+        }
+        slot = slot + 1u64
+    }
+    ((128u32 - (sum & 127u32)) & 127u32).to_u8()
+}
+
+pub fn bank32_checksum_hex(bank: Vec<example.jt4000_editor.contract.JT4000Patch>) -> str {
+    example.jt4000_editor.contract.fmt_hex2(bank32_checksum(bank))
+}
+
+priv fn push_jt4000_header(mut out: Vec<u8>, cmd: u8) {
+    out.push(SYSEX_START)
+    out.push(MFR_0); out.push(MFR_1); out.push(MFR_2)
+    out.push(MODEL_0); out.push(MODEL_1); out.push(MODEL_2)
+    out.push(cmd)
+}
+
+/// Read-only firmware version query (`08`, 9 bytes).
+pub fn build_query_fw() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(9u64)
+    push_jt4000_header(mut out, CMD_QUERY_FW)
+    out.push(SYSEX_END)
+    move out
+}
+
+/// Read-only model code query (`04`, 9 bytes).
+pub fn build_query_model() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(9u64)
+    push_jt4000_header(mut out, CMD_QUERY_MODEL)
+    out.push(SYSEX_END)
+    move out
+}
+
+/// Read-only active stored EEPROM slot dump request (`00 00`, 10 bytes).
+pub fn build_pull_single() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(10u64)
+    push_jt4000_header(mut out, CMD_DUMP_REQ)
+    out.push(0x00u8)
+    out.push(SYSEX_END)
+    move out
+}
+
+/// Read-only all-32-slots stored EEPROM bank dump request (`00 20`, 10 bytes).
+pub fn build_pull_bank32() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(10u64)
+    push_jt4000_header(mut out, CMD_DUMP_REQ)
+    out.push(0x20u8)
+    out.push(SYSEX_END)
+    move out
+}
+
+/// Persistent single-slot EEPROM write (`15`, 75 bytes: 7 hdr + `15` + 64 B + `00` + `cs` + `F7`).
+pub fn build_commit_single(p: example.jt4000_editor.contract.JT4000Patch) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SINGLE_FRAME_LEN)
+    push_jt4000_header(mut out, CMD_SINGLE)
+    let raw = encode_preset_64(p)
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i] & 0x7Fu8)
+        i = i + 1u64
+    }
+    let cs = roland_checksum_7bit(raw)
+    out.push(0x00u8)
+    out.push(cs)
+    out.push(SYSEX_END)
+    move out
+}
+
+/// Persistent 32-slot EEPROM bank write (`10`, 2,058 bytes: 7 hdr + `10` + 2,048 B + `cs` + `F7`).
+pub fn build_commit_bank32(bank: Vec<example.jt4000_editor.contract.JT4000Patch>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(BANK32_FRAME_LEN)
+    push_jt4000_header(mut out, CMD_BANK32)
+    let sum = 0u32
+    let slot = 0u64
+    while slot < BANK_SLOTS {
+        let p = if slot < bank.len() {
+            bank[slot]
+        } else {
+            example.jt4000_editor.contract.JT4000Patch.init_patch()
+        }
+        let raw = encode_preset_64(p)
+        let i = 0u64
+        while i < 64u64 {
+            let b = raw[i] & 0x7Fu8
+            out.push(b)
+            sum = sum + b.to_u32()
+            i = i + 1u64
+        }
+        slot = slot + 1u64
+    }
+    let cs = ((128u32 - (sum & 127u32)) & 127u32).to_u8()
+    out.push(cs)
+    out.push(SYSEX_END)
+    move out
+}
+
+priv fn has_jt4000_header(frame: [u8]) -> bool {
+    let n = frame.len()
+    n >= 9u64
+        && frame[0] == SYSEX_START
+        && frame[n - 1u64] == SYSEX_END
+        && frame[1] == MFR_0
+        && frame[2] == MFR_1
+        && frame[3] == MFR_2
+        && frame[4] == MODEL_0
+        && frame[5] == MODEL_1
+        && frame[6] == MODEL_2
+}
+
+/// Classifies an outbound JT-4000 SysEx frame by `WriteSafetyClass`.
+pub fn classify_jt4000_sysex(frame: [u8]) -> blood_dsp_hw.binding.WriteSafetyClass {
+    if !has_jt4000_header(frame) { return .Unknown }
+    let cmd = frame[7]
+    if cmd == CMD_DFU_REBOOT { return .FirmwareOrReset }
+    if cmd == CMD_SINGLE || cmd == CMD_BANK32 { return .PersistentSlotWrite }
+    if cmd == CMD_QUERY_FW || cmd == CMD_QUERY_MODEL || cmd == CMD_DUMP_REQ {
+        return .VolatileEditBuffer
+    }
+    .Unknown
+}
+
+/// Hard-blocks `cmd == 0x02` (DFU bootloader reboot) and rejects malformed headers,
+/// non-7-bit interior bytes, wrong lengths, or bad checksums before any outbound TX.
+pub fn validate_outbound_sysex(frame: [u8]) -> bool {
+    if !has_jt4000_header(frame) { return false }
+    let n = frame.len()
+    // Ensure every interior byte is strictly 7-bit clean
+    let i = 1u64
+    while i < n - 1u64 {
+        if frame[i] >= 0x80u8 { return false }
+        i = i + 1u64
+    }
+    let cmd = frame[7]
+    if cmd == CMD_DFU_REBOOT { return false }
+    if cmd == CMD_QUERY_FW || cmd == CMD_QUERY_MODEL {
+        return n == 9u64
+    }
+    if cmd == CMD_DUMP_REQ {
+        return n == 10u64 && frame[8] <= 0x20u8
+    }
+    if cmd == CMD_SINGLE {
+        if n != SINGLE_FRAME_LEN { return false }
+        if frame[72] != 0x00u8 { return false }
+        return roland_checksum_7bit(frame[8u64..72u64]) == frame[73]
+    }
+    if cmd == CMD_BANK32 {
+        if n != BANK32_FRAME_LEN { return false }
+        return roland_checksum_7bit(frame[8u64..2056u64]) == frame[2056]
+    }
+    false
+}
+
+pub enum JT4000SysexReply {
+    Unknown
+    BadChecksum { cmd: u8, expected: u8, got: u8 }
+    FirmwareVersion { major: u8, minor: u8, patch: u8 }
+    ModelCode { code: str }
+    SinglePreset { patch: example.jt4000_editor.contract.JT4000Patch, checksum: u8 }
+    Bank32 { patches: Vec<example.jt4000_editor.contract.JT4000Patch>, checksum: u8 }
+}
+
+/// Decodes inbound JT-4000 SysEx replies: `09` (FW), `05` (Model), `15..17` (75 B single),
+/// and `10..12` (2,058 B 32-slot bank) with full Roland 7-bit checksum verification.
+pub fn parse_inbound_sysex(frame: [u8]) -> JT4000SysexReply {
+    if !has_jt4000_header(frame) { return .Unknown }
+    let n = frame.len()
+    let cmd = frame[7]
+
+    // Firmware version reply: F0 00 20 32 00 01 38 09 00 <maj> <min> <pat> F7 (13 B)
+    if cmd == CMD_REPLY_FW && n >= 13u64 {
+        return .FirmwareVersion { major: frame[9], minor: frame[10], patch: frame[11] }
+    }
+
+    // Model code reply: F0 00 20 32 00 01 38 05 <ASCII...> [00] F7
+    if cmd == CMD_REPLY_MODEL && n >= 10u64 {
+        let bs = Vec.with_capacity<u8>(n - 9u64)
+        let i = 8u64
+        while i < n - 1u64 {
+            let b = frame[i]
+            if b == 0u8 { break }
+            if b >= 32u8 && b <= 126u8 { bs.push(b) }
+            i = i + 1u64
+        }
+        let code = std.text.from_utf8(bs) ?? "P0EJW"
+        return .ModelCode { code }
+    }
+
+    // Single preset dump: cmd 0x15..0x17, 75 bytes
+    if cmd >= 0x15u8 && cmd <= 0x17u8 && n == SINGLE_FRAME_LEN {
+        let expected = roland_checksum_7bit(frame[8u64..72u64])
+        let got = frame[73]
+        if expected != got {
+            return .BadChecksum { cmd, expected, got }
+        }
+        let raw: [u8; 64] = [0u8; 64]
+        let i = 0u64
+        while i < 64u64 {
+            raw[i] = frame[8u64 + i]
+            i = i + 1u64
+        }
+        let patch = decode_preset_64(raw)
+        return .SinglePreset { patch, checksum: got }
+    }
+
+    // 32-slot bank dump: cmd 0x10..0x12, 2,058 bytes
+    if cmd >= 0x10u8 && cmd <= 0x12u8 && n == BANK32_FRAME_LEN {
+        let expected = roland_checksum_7bit(frame[8u64..2056u64])
+        let got = frame[2056]
+        if expected != got {
+            return .BadChecksum { cmd, expected, got }
+        }
+        let patches = Vec.with_capacity<example.jt4000_editor.contract.JT4000Patch>(BANK_SLOTS)
+        let s = 0u64
+        while s < BANK_SLOTS {
+            let raw: [u8; 64] = [0u8; 64]
+            let base = 8u64 + s * 64u64
+            let i = 0u64
+            while i < 64u64 {
+                raw[i] = frame[base + i]
+                i = i + 1u64
+            }
+            patches.push(decode_preset_64(raw))
+            s = s + 1u64
+        }
+        return .Bank32 { patches: move patches, checksum: got }
+    }
+
+    .Unknown
+}
+
+pub fn fw_is_ge_1_1_5(major: u8, minor: u8, patch: u8) -> bool {
+    if major > 1u8 { return true }
+    if major < 1u8 { return false }
+    if minor > 1u8 { return true }
+    if minor < 1u8 { return false }
+    patch >= 5u8
+}
+
+pub fn format_fw_version(major: u8, minor: u8, patch: u8) -> str {
+    let a = example.jt4000_editor.contract.fmt_u32(major.to_u32())
+    let b = example.jt4000_editor.contract.fmt_u32(minor.to_u32())
+    let c = example.jt4000_editor.contract.fmt_u32(patch.to_u32())
+    "${a}.${b}.${c}"
+}
+
+// ============================================================================
+// 3. Exact 32 Firmware-Verified MIDI CCs & Bucket-Safe Encoding
+// ============================================================================
+
+/// Maps JT-4000 parameter ID (`0..32`) to its firmware-verified MIDI CC number.
+/// `PARAM_PORTA_MODE` (30) is SysEx-only and returns `.None`.
+pub fn param_to_cc(param_id: u32) -> Option<u8> {
+    if param_id == example.jt4000_editor.contract.PARAM_O1_WAVE     { return .Some(24u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O1_SHAPE    { return .Some(113u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O1_COARSE   { return .Some(115u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O1_FINE     { return .Some(111u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O2_WAVE     { return .Some(25u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O2_PWM      { return .Some(114u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O2_COARSE   { return .Some(116u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_O2_FINE     { return .Some(112u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_OSC_BAL     { return .Some(29u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_RING_SW     { return .Some(96u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_RING_AMT    { return .Some(95u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_CUTOFF  { return .Some(74u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_RESO    { return .Some(71u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_ENV_AMT { return .Some(47u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_A       { return .Some(85u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_D       { return .Some(86u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_S       { return .Some(87u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCF_R       { return .Some(88u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCA_A       { return .Some(81u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCA_D       { return .Some(82u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCA_S       { return .Some(83u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_VCA_R       { return .Some(84u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO1_WAVE   { return .Some(54u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO1_DEST   { return .Some(56u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO1_SPEED  { return .Some(72u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO1_AMT    { return .Some(70u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO2_WAVE   { return .Some(55u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO2_SPEED  { return .Some(73u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_LFO2_AMT    { return .Some(28u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_PORTA_TIME  { return .Some(5u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_PORTA_MODE  { return .None }
+    if param_id == example.jt4000_editor.contract.PARAM_MOD_WHEEL   { return .Some(1u8) }
+    if param_id == example.jt4000_editor.contract.PARAM_HOLD        { return .Some(64u8) }
+    .None
+}
+
+/// Firmware-gated CC lookup: suppresses `CC 29` (OSC Balance) when `fw < 1.1.5`.
+pub fn param_to_cc_for_fw(param_id: u32, fw_ge_1_1_5: bool) -> Option<u8> {
+    if param_id == example.jt4000_editor.contract.PARAM_OSC_BAL && !fw_ge_1_1_5 {
+        return .None
+    }
+    param_to_cc(param_id)
+}
+
+/// Reverse CC lookup (firmware `midi_handle_cc` `FUN_08015600`; CC 22 is intentionally unmapped).
+pub fn cc_to_param(cc: u8) -> Option<u32> {
+    if cc == 1u8   { return .Some(example.jt4000_editor.contract.PARAM_MOD_WHEEL) }
+    if cc == 5u8   { return .Some(example.jt4000_editor.contract.PARAM_PORTA_TIME) }
+    if cc == 24u8  { return .Some(example.jt4000_editor.contract.PARAM_O1_WAVE) }
+    if cc == 25u8  { return .Some(example.jt4000_editor.contract.PARAM_O2_WAVE) }
+    if cc == 28u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO2_AMT) }
+    if cc == 29u8  { return .Some(example.jt4000_editor.contract.PARAM_OSC_BAL) }
+    if cc == 47u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_ENV_AMT) }
+    if cc == 54u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO1_WAVE) }
+    if cc == 55u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO2_WAVE) }
+    if cc == 56u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO1_DEST) }
+    if cc == 64u8  { return .Some(example.jt4000_editor.contract.PARAM_HOLD) }
+    if cc == 70u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO1_AMT) }
+    if cc == 71u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_RESO) }
+    if cc == 72u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO1_SPEED) }
+    if cc == 73u8  { return .Some(example.jt4000_editor.contract.PARAM_LFO2_SPEED) }
+    if cc == 74u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_CUTOFF) }
+    if cc == 81u8  { return .Some(example.jt4000_editor.contract.PARAM_VCA_A) }
+    if cc == 82u8  { return .Some(example.jt4000_editor.contract.PARAM_VCA_D) }
+    if cc == 83u8  { return .Some(example.jt4000_editor.contract.PARAM_VCA_S) }
+    if cc == 84u8  { return .Some(example.jt4000_editor.contract.PARAM_VCA_R) }
+    if cc == 85u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_A) }
+    if cc == 86u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_D) }
+    if cc == 87u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_S) }
+    if cc == 88u8  { return .Some(example.jt4000_editor.contract.PARAM_VCF_R) }
+    if cc == 95u8  { return .Some(example.jt4000_editor.contract.PARAM_RING_AMT) }
+    if cc == 96u8  { return .Some(example.jt4000_editor.contract.PARAM_RING_SW) }
+    if cc == 111u8 { return .Some(example.jt4000_editor.contract.PARAM_O1_FINE) }
+    if cc == 112u8 { return .Some(example.jt4000_editor.contract.PARAM_O2_FINE) }
+    if cc == 113u8 { return .Some(example.jt4000_editor.contract.PARAM_O1_SHAPE) }
+    if cc == 114u8 { return .Some(example.jt4000_editor.contract.PARAM_O2_PWM) }
+    if cc == 115u8 { return .Some(example.jt4000_editor.contract.PARAM_O1_COARSE) }
+    if cc == 116u8 { return .Some(example.jt4000_editor.contract.PARAM_O2_COARSE) }
+    .None
+}
+
+/// Encodes a raw JT-4000 parameter value into a 7-bit MIDI CC byte (`0..127`):
+///   - Discrete enums use bucket-safe `ceil(i * 127 / N)` so firmware `v * N / 127` NEVER mis-buckets
+///     (e.g. OSC1 Wave `0..7` -> `0, 19, 37, 55, 73, 91, 109, 127`).
+///   - Binary switches (`RING_SW`, `LFO1_DEST`, `HOLD`) encode `0` or `127`.
+///   - Continuous parameters use `round(v * 127 / max)`.
+pub fn encode_cc_value(param_id: u32, raw_val: u8) -> u8 {
+    let max_v = example.jt4000_editor.contract.param_max(param_id)
+    let v = clamp_u8(raw_val, max_v)
+    if param_id == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+        return v & 127u8
+    }
+    if max_v == 0u8 { return 0u8 }
+    if max_v == 1u8 {
+        return if v != 0u8 { 127u8 } else { 0u8 }
+    }
+    let vn = v.to_u32()
+    let mn = max_v.to_u32()
+    if example.jt4000_editor.contract.param_is_enum(param_id) {
+        let cc = (vn * 127u32 + mn - 1u32) / mn
+        return if cc > 127u32 { 127u8 } else { cc.to_u8() }
+    }
+    let cc = (vn * 127u32 + (mn / 2u32)) / mn
+    if cc > 127u32 { 127u8 } else { cc.to_u8() }
+}
+
+/// Models exact JT-4000 `v1.1.5` `midi_handle_cc` (`FUN_08015600`) decoding:
+/// binary switches threshold at `>= 64`, all others floor-divide `cc * max / 127`.
+pub fn decode_cc_value(param_id: u32, cc_val: u8) -> u8 {
+    let c = cc_val & 127u8
+    let max_v = example.jt4000_editor.contract.param_max(param_id)
+    if param_id == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+        return c
+    }
+    if max_v == 1u8 {
+        return if c >= 64u8 { 1u8 } else { 0u8 }
+    }
+    ((c.to_u32() * max_v.to_u32()) / 127u32).to_u8()
+}
+
+// ============================================================================
+// 4. Paced Diff-Minimized Volatile CC Queue (`CcPacer`)
+// ============================================================================
+
+/// Zero-realloc FIFO CC pacer with configurable `25..100 ms` spacing (default `25 ms`),
+/// latest-value-wins coalescing per CC, and `diff_patch` dirty-only hydration.
+@derive(Copy)
+pub struct CcPacer {
+    pub spacing_ms: u32
+    pub cooldown_ms: u32
+    pub ring: [u8; 128]
+    pub head: u32
+    pub tail: u32
+    pub count: u32
+    pub latest_val: [u8; 128]
+    pub is_queued: [bool; 128]
+}
+
+pub fn CcPacer.new(spacing_ms: u32) -> CcPacer {
+    let sp = if spacing_ms < CC_PACING_MIN_MS { CC_PACING_MIN_MS }
+        else if spacing_ms > CC_PACING_MAX_MS { CC_PACING_MAX_MS }
+        else { spacing_ms }
+    CcPacer {
+        spacing_ms: sp
+        cooldown_ms: 0u32
+        ring: [0u8; 128]
+        head: 0u32
+        tail: 0u32
+        count: 0u32
+        latest_val: [0u8; 128]
+        is_queued: [false; 128]
+    }
+}
+
+pub fn CcPacer.default() -> CcPacer {
+    CcPacer.new(CC_PACING_DEFAULT_MS)
+}
+
+pub fn CcPacer.set_spacing_ms(mut p: CcPacer, ms: u32) {
+    p.spacing_ms = if ms < CC_PACING_MIN_MS { CC_PACING_MIN_MS }
+        else if ms > CC_PACING_MAX_MS { CC_PACING_MAX_MS }
+        else { ms }
+}
+
+pub fn CcPacer.clear(mut p: CcPacer) {
+    p.head = 0u32
+    p.tail = 0u32
+    p.count = 0u32
+    let i = 0u64
+    while i < 128u64 {
+        p.is_queued[i] = false
+        i = i + 1u64
+    }
+}
+
+pub fn CcPacer.pending_count(p: CcPacer) -> u32 {
+    p.count
+}
+
+/// Enqueues `(cc, val)` with latest-value-wins coalescing per CC number.
+pub fn CcPacer.enqueue(mut p: CcPacer, cc: u8, val: u8) {
+    let c = cc & 127u8
+    let v = val & 127u8
+    let idx = c.to_u64()
+    p.latest_val[idx] = v
+    if !p.is_queued[idx] && p.count < 128u32 {
+        p.ring[p.tail.to_u64()] = c
+        p.tail = (p.tail + 1u32) & 127u32
+        p.count = p.count + 1u32
+        p.is_queued[idx] = true
+    }
+}
+
+/// Enqueues a single JT-4000 parameter edit as a bucket-safe CC (gating CC 29 on `fw >= 1.1.5`
+/// and skipping SysEx-only `PARAM_PORTA_MODE`).
+pub fn CcPacer.enqueue_param(mut p: CcPacer, param_id: u32, raw_val: u8, fw_ge_1_1_5: bool) -> bool {
+    match param_to_cc_for_fw(param_id, fw_ge_1_1_5) {
+        .Some(cc) => {
+            p.enqueue(cc, encode_cc_value(param_id, raw_val))
+            true
+        }
+        .None => false
+    }
+}
+
+/// Diff-minimized volatile edit-buffer hydration: queues ONLY CCs whose values changed
+/// between `old_p` and `new_p`. Returns the number of CCs enqueued.
+pub fn CcPacer.diff_patch(
+    mut p: CcPacer,
+    old_p: example.jt4000_editor.contract.JT4000Patch,
+    new_p: example.jt4000_editor.contract.JT4000Patch,
+    fw_ge_1_1_5: bool,
+) -> u32 {
+    let queued = 0u32
+    let id = 0u32
+    while id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        let nv = new_p.values[id.to_u64()]
+        if old_p.values[id.to_u64()] != nv {
+            if p.enqueue_param(id, nv, fw_ge_1_1_5) {
+                queued = queued + 1u32
+            }
+        }
+        id = id + 1u32
+    }
+    queued
+}
+
+/// Full patch hydration (queues all CC-addressable stored params).
+pub fn CcPacer.hydrate_patch(
+    mut p: CcPacer,
+    patch: example.jt4000_editor.contract.JT4000Patch,
+    fw_ge_1_1_5: bool,
+) -> u32 {
+    let queued = 0u32
+    let id = 0u32
+    while id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        if p.enqueue_param(id, patch.values[id.to_u64()], fw_ge_1_1_5) {
+            queued = queued + 1u32
+        }
+        id = id + 1u32
+    }
+    queued
+}
+
+/// Advances the inter-CC pacing timer by `dt_ms` milliseconds.
+pub fn CcPacer.tick_ms(mut p: CcPacer, dt_ms: u32) {
+    if dt_ms >= p.cooldown_ms {
+        p.cooldown_ms = 0u32
+    } else {
+        p.cooldown_ms = p.cooldown_ms - dt_ms
+    }
+}
+
+/// Pops the next due 3-byte MIDI CC message `(0xB0|ch, cc, val)` if pacing cooldown elapsed.
+pub fn CcPacer.pop_due(mut p: CcPacer, channel_0based: u8) -> Option<(u8, u8, u8)> {
+    if p.count == 0u32 || p.cooldown_ms > 0u32 {
+        return .None
+    }
+    let cc = p.ring[p.head.to_u64()]
+    p.head = (p.head + 1u32) & 127u32
+    p.count = p.count - 1u32
+    let idx = cc.to_u64()
+    p.is_queued[idx] = false
+    let val = p.latest_val[idx]
+    p.cooldown_ms = p.spacing_ms
+    let status = 0xB0u8 | (channel_0based & 0x0Fu8)
+    .Some((status, cc, val))
+}

@@ -1,0 +1,402 @@
+namespace example.jt4000_editor.library
+
+// Pure Blood (`caps: []`) JT-4000 Patch Librarian:
+//   - All 40 seeded patches matching `docs/design/jt4000-editor/Main.dc.html`
+//     (32 factory `FATSAW..PARKUTI` + 8 user `HOOVER..NIGHTPAD`, deterministic PRNG & tag heuristics).
+//   - Fuzzy subsequence search + 7 filter chips (`ALL, SUPSAW, FM, RING, BASS, PAD, ★`)
+//     + default favorites (`0`, `9`, `30`).
+//   - `.syx` single (75 B) and 32-slot bank (2,058 B) import / export codecs.
+
+pub const SEEDED_FACTORY_COUNT: u32 = 32u32
+pub const SEEDED_USER_COUNT: u32    = 8u32
+pub const SEEDED_TOTAL_COUNT: u32   = 40u32
+
+// ============================================================================
+// 1. Deterministic PRNG & Tag Heuristics (Exact Port of Main.dc.html)
+// ============================================================================
+
+@overflow(wrap)
+priv fn prng_init(seed: u32) -> u32 {
+    let s = seed * 2654435761u32
+    if s == 0u32 { 1u32 } else { s }
+}
+
+@overflow(wrap)
+priv fn prng_next(mut s: u32) -> f64 {
+    s = s ^ (s << 13u32)
+    s = s ^ (s >> 17u32)
+    s = s ^ (s << 5u32)
+    s.to_f64() / 4294967296.0
+}
+
+priv fn prng_int(mut s: u32, count: u32) -> u8 {
+    let f = prng_next(mut s) * count.to_f64()
+    let v = std.f64.floor(f).to_u32()
+    if v >= count { (count - 1u32).to_u8() } else { v.to_u8() }
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII substring check.
+pub fn str_contains_ci(haystack: str, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    let hlen = haystack.len()
+    if nlen > hlen { return false }
+    let limit = hlen - nlen
+    let i = 0u64
+    while i <= limit {
+        let j = 0u64
+        let matched = true
+        while j < nlen {
+            if ascii_upper(haystack.byte(i + j)) != ascii_upper(needle.byte(j)) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Case-insensitive subsequence fuzzy matcher matching `Main.dc.html`'s `fz()`.
+pub fn fuzzy_match_subseq(query: str, haystack: str) -> bool {
+    let qlen = query.len()
+    if qlen == 0u64 { return true }
+    let hlen = haystack.len()
+    let qi = 0u64
+    let hi = 0u64
+    while hi < hlen && qi < qlen {
+        if ascii_lower(haystack.byte(hi)) == ascii_lower(query.byte(qi)) {
+            qi = qi + 1u64
+        }
+        hi = hi + 1u64
+    }
+    qi >= qlen
+}
+
+pub fn name_is_bass(name: str) -> bool {
+    str_contains_ci(name, "BASS") || str_contains_ci(name, "SUB")
+}
+
+pub fn name_is_pad(name: str) -> bool {
+    str_contains_ci(name, "PAD")
+        || str_contains_ci(name, "SOFT")
+        || str_contains_ci(name, "SLOW")
+        || str_contains_ci(name, "STR")
+        || str_contains_ci(name, "DEEP")
+}
+
+pub fn seeded_patch_name(idx: u32) -> str {
+    let names: [str; 40] = [
+        // 32 Factory patches (verified hardware bank order)
+        "FATSAW", "SUPULSE", "KRAFT", "WARMFIFTH", "SEQ5", "VINTSTRNG", "RUBBASS", "BASS",
+        "PORTBASS", "TRANCYPAD", "12DBGLORY", "BRIGHTSTR", "REZOPAD", "SOFT", "RINGBASS", "PIVUEMME",
+        "FASTPORTA", "BASSOON", "DEEPSYNTH", "VIBRA", "SLOW", "SYNBASS", "STRANGE", "GLISR'",
+        "AVTODA", "OP3RA", "DRAC", "OLDVYNIL", "WIND", "SNARE", "FM-BELL", "PARKUTI",
+        // 8 User patches
+        "HOOVER", "ACIDLINE", "GLASSPAD", "SUBDROP", "PWMSTRNG", "FMGROWL", "DETUNED", "NIGHTPAD",
+    ]
+    if idx < SEEDED_TOTAL_COUNT { names[idx.to_u64()].clone() } else { "INIT" }
+}
+
+/// Generates seeded patch `i` (`0..39`) identically to `Main.dc.html`'s `gen(i, name)`.
+pub fn generate_seeded_patch(idx: u32, name: str) -> example.jt4000_editor.contract.JT4000Patch {
+    if idx == 0u32 {
+        return example.jt4000_editor.contract.JT4000Patch.fatsaw()
+    }
+    let s = prng_init(idx + 7u32)
+    let p = example.jt4000_editor.contract.JT4000Patch.init_patch()
+
+    let pid = 0u32
+    while pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        let lo = example.jt4000_editor.contract.param_min(pid)
+        let hi = example.jt4000_editor.contract.param_max(pid)
+        let span = (hi - lo).to_u32() + 1u32
+        p.values[pid.to_u64()] = lo + prng_int(mut s, span)
+        pid = pid + 1u32
+    }
+
+    let o1c_tbl: [u8; 5] = [12u8, 12u8, 12u8, 0u8, 24u8]
+    let o2c_tbl: [u8; 5] = [12u8, 12u8, 0u8, 19u8, 24u8]
+    p.values[example.jt4000_editor.contract.PARAM_O1_COARSE.to_u64()] = o1c_tbl[prng_int(mut s, 5u32).to_u64()]
+    p.values[example.jt4000_editor.contract.PARAM_O2_COARSE.to_u64()] = o2c_tbl[prng_int(mut s, 5u32).to_u64()]
+    p.values[example.jt4000_editor.contract.PARAM_O1_FINE.to_u64()]   = prng_int(mut s, 10u32)
+    p.values[example.jt4000_editor.contract.PARAM_O2_FINE.to_u64()]   = prng_int(mut s, 14u32)
+    p.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] = 35u8 + prng_int(mut s, 64u32)
+    p.values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()]  = prng_int(mut s, 70u32)
+    p.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()]   = if prng_next(mut s) < 0.12 { 1u8 } else { 0u8 }
+    p.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()] = 0u8
+    p.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()] = if prng_next(mut s) < 0.25 { prng_int(mut s, 40u32) } else { 0u8 }
+    p.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()]   = 12u8 + prng_int(mut s, 40u32)
+
+    if p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] == 0u8 {
+        p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = 4u8
+    }
+    if str_contains_ci(name, "FM") {
+        p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = 6u8
+    }
+    if str_contains_ci(name, "PULSE") || str_contains_ci(name, "PWM") {
+        p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = 3u8
+    }
+    if str_contains_ci(name, "TRANC") || str_contains_ci(name, "DETUN")
+        || str_contains_ci(name, "HOOVER") || str_contains_ci(name, "STR")
+    {
+        p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = 5u8
+    }
+    if str_contains_ci(name, "SNARE") || str_contains_ci(name, "WIND") || str_contains_ci(name, "VYNIL") {
+        p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = 7u8
+    }
+    if str_contains_ci(name, "RING") {
+        p.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()] = 1u8
+        p.values[example.jt4000_editor.contract.PARAM_RING_AMT.to_u64()] = 60u8 + prng_int(mut s, 39u32)
+    }
+    if name_is_bass(name) {
+        p.values[example.jt4000_editor.contract.PARAM_O2_COARSE.to_u64()] = 0u8
+        p.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] = 30u8 + prng_int(mut s, 30u32)
+    }
+    if str_contains_ci(name, "PORT") || str_contains_ci(name, "GLIS") {
+        p.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()] = 35u8 + prng_int(mut s, 50u32)
+        p.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()] =
+            if str_contains_ci(name, "GLIS") { 1u8 } else { 0u8 }
+    }
+    if name_is_pad(name) {
+        p.values[example.jt4000_editor.contract.PARAM_VCA_A.to_u64()] = 40u8 + prng_int(mut s, 50u32)
+        p.values[example.jt4000_editor.contract.PARAM_VCA_R.to_u64()] = 50u8 + prng_int(mut s, 49u32)
+    }
+
+    p.set_name_str(name)
+    p
+}
+
+// ============================================================================
+// 2. Patch Library Store, Filter Chips & Fuzzy Search
+// ============================================================================
+
+pub struct JT4000LibEntry {
+    pub id: u32
+    pub idx_label: str
+    pub bank_label: str
+    pub favorite: bool
+    pub patch: example.jt4000_editor.contract.JT4000Patch
+}
+
+pub fn JT4000LibEntry.to_meta(e: JT4000LibEntry) -> example.jt4000_editor.contract.JT4000PatchMeta {
+    let nm = e.patch.name_trimmed()
+    let o1w = e.patch.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()]
+    example.jt4000_editor.contract.JT4000PatchMeta {
+        id: e.id
+        idx_label: e.idx_label.clone()
+        name: nm.clone()
+        tag: example.jt4000_editor.contract.o1w_label(o1w)
+        bank_label: e.bank_label.clone()
+        favorite: e.favorite
+        ring: e.patch.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()] == 1u8
+        bass: name_is_bass(nm)
+        pad: name_is_pad(nm)
+        o1w
+    }
+}
+
+pub struct JT4000Library {
+    pub entries: Vec<JT4000LibEntry>
+}
+
+/// Builds the 40-patch seeded library matching `Main.dc.html` (default favorites: `0`, `9`, `30`).
+pub fn JT4000Library.seeded() -> JT4000Library {
+    let entries = Vec.with_capacity<JT4000LibEntry>(64u64)
+    let i = 0u32
+    while i < SEEDED_TOTAL_COUNT {
+        let name = seeded_patch_name(i)
+        let patch = generate_seeded_patch(i, name)
+        let is_fact = i < SEEDED_FACTORY_COUNT
+        let idx_label = if is_fact {
+            example.jt4000_editor.contract.fmt_pad2(i + 1u32)
+        } else {
+            let u = example.jt4000_editor.contract.fmt_u32(i - 31u32)
+            "U${u}"
+        }
+        let fav = i == 0u32 || i == 9u32 || i == 30u32
+        entries.push(JT4000LibEntry {
+            id: i
+            idx_label
+            bank_label: if is_fact { "FACT" } else { "USER" }
+            favorite: fav
+            patch
+        })
+        i = i + 1u32
+    }
+    JT4000Library { entries: move entries }
+}
+
+pub fn JT4000Library.len(lib: JT4000Library) -> u32 {
+    lib.entries.len().to_u32()
+}
+
+pub fn JT4000Library.get_patch(lib: JT4000Library, id: u32) -> Option<example.jt4000_editor.contract.JT4000Patch> {
+    let u = id.to_u64()
+    if u < lib.entries.len() && lib.entries[u].id == id {
+        return .Some(lib.entries[u].patch)
+    }
+    let i = 0u64
+    while i < lib.entries.len() {
+        if lib.entries[i].id == id { return .Some(lib.entries[i].patch) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn JT4000Library.is_favorite(lib: JT4000Library, id: u32) -> bool {
+    let u = id.to_u64()
+    if u < lib.entries.len() && lib.entries[u].id == id {
+        return lib.entries[u].favorite
+    }
+    let i = 0u64
+    while i < lib.entries.len() {
+        if lib.entries[i].id == id { return lib.entries[i].favorite }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn JT4000Library.toggle_favorite(mut lib: JT4000Library, id: u32) -> bool {
+    let u = id.to_u64()
+    if u < lib.entries.len() && lib.entries[u].id == id {
+        lib.entries[u].favorite = !lib.entries[u].favorite
+        return lib.entries[u].favorite
+    }
+    let i = 0u64
+    while i < lib.entries.len() {
+        if lib.entries[i].id == id {
+            lib.entries[i].favorite = !lib.entries[i].favorite
+            return lib.entries[i].favorite
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn JT4000Library.add_patch(
+    mut lib: JT4000Library,
+    patch: example.jt4000_editor.contract.JT4000Patch,
+    bank_label: str,
+) -> u32 {
+    let new_id = lib.entries.len().to_u32()
+    let u_num = if new_id >= SEEDED_FACTORY_COUNT { new_id - 31u32 } else { new_id + 1u32 }
+    let u_str = example.jt4000_editor.contract.fmt_u32(u_num)
+    let idx_label = if bank_label == "IMP" { "I${u_str}" } else { "U${u_str}" }
+    lib.entries.push(JT4000LibEntry {
+        id: new_id
+        idx_label
+        bank_label: bank_label.clone()
+        favorite: false
+        patch
+    })
+    new_id
+}
+
+/// Filters all library patches by active chip (`ALL, SUPSAW, FM, RING, BASS, PAD, ★`)
+/// and case-insensitive fuzzy subsequence query over `"<name> <tag> <bank>"`.
+pub fn JT4000Library.filter_rows(
+    lib: JT4000Library,
+    query: str,
+    chip: u8,
+) -> Vec<example.jt4000_editor.contract.JT4000PatchMeta> {
+    let out = Vec.with_capacity<example.jt4000_editor.contract.JT4000PatchMeta>(lib.entries.len())
+    let i = 0u64
+    while i < lib.entries.len() {
+        let meta = lib.entries[i].to_meta()
+        let keep = true
+        if chip == example.jt4000_editor.contract.CHIP_SUPSAW && meta.o1w != 5u8 { keep = false }
+        if chip == example.jt4000_editor.contract.CHIP_FM && meta.o1w != 6u8 { keep = false }
+        if chip == example.jt4000_editor.contract.CHIP_RING && !meta.ring { keep = false }
+        if chip == example.jt4000_editor.contract.CHIP_BASS && !meta.bass { keep = false }
+        if chip == example.jt4000_editor.contract.CHIP_PAD && !meta.pad { keep = false }
+        if chip == example.jt4000_editor.contract.CHIP_FAV && !meta.favorite { keep = false }
+        if keep && query.len() > 0u64 {
+            let hay = "${meta.name} ${meta.tag} ${meta.bank_label}"
+            if !fuzzy_match_subseq(query, hay) { keep = false }
+        }
+        if keep {
+            out.push(move meta)
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+// ============================================================================
+// 3. `.syx` Single & 32-Slot Bank Import / Export Codecs
+// ============================================================================
+
+pub enum SyxImportResult {
+    Invalid
+    Single { patch: example.jt4000_editor.contract.JT4000Patch }
+    Bank32 { patches: Vec<example.jt4000_editor.contract.JT4000Patch> }
+}
+
+/// Scans a raw `.syx` byte buffer for valid JT-4000 single (75 B) or 32-slot bank (2,058 B)
+/// SysEx frames with Roland 7-bit checksum verification.
+pub fn import_syx_bytes(raw: [u8]) -> SyxImportResult {
+    let n = raw.len()
+    let i = 0u64
+    let found_single = false
+    let first_single = example.jt4000_editor.contract.JT4000Patch.init_patch()
+
+    while i < n {
+        if raw[i] == example.jt4000_editor.protocol.SYSEX_START {
+            let start = i
+            i = i + 1u64
+            let valid_bytes = true
+            while i < n && raw[i] != example.jt4000_editor.protocol.SYSEX_END {
+                if raw[i] >= 0x80u8 && raw[i] < 0xF8u8 {
+                    valid_bytes = false
+                    break
+                }
+                i = i + 1u64
+            }
+            if valid_bytes && i < n && raw[i] == example.jt4000_editor.protocol.SYSEX_END {
+                let end_excl = i + 1u64
+                let frame = raw[start..end_excl]
+                match example.jt4000_editor.protocol.parse_inbound_sysex(frame) {
+                    .Bank32 { patches, checksum: _ } => {
+                        return .Bank32 { patches: move patches }
+                    }
+                    .SinglePreset { patch, checksum: _ } => {
+                        if !found_single {
+                            first_single = patch
+                            found_single = true
+                        }
+                    }
+                    _ => {}
+                }
+                i = end_excl
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    if found_single {
+        return .Single { patch: first_single }
+    }
+    .Invalid
+}
+
+/// Exports a single JT-4000 patch as a standard 75-byte `.syx` (`cmd 0x15`) frame.
+pub fn export_single_syx(p: example.jt4000_editor.contract.JT4000Patch) -> Vec<u8> {
+    example.jt4000_editor.protocol.build_commit_single(p)
+}
+
+/// Exports a 32-slot JT-4000 bank as a standard 2,058-byte `.syx` (`cmd 0x10`) frame.
+pub fn export_bank32_syx(bank: Vec<example.jt4000_editor.contract.JT4000Patch>) -> Vec<u8> {
+    example.jt4000_editor.protocol.build_commit_bank32(bank)
+}

@@ -20,8 +20,9 @@
  *
  * CLI flags:
  *   --snapshot <path.png>      Render headless PNG (1x or 2x with --scale 2) and exit
- *   --scale <f>                Snapshot scale factor (default 1.0; use 2.0 for Retina)
- *   --click <x> <y>            Simulate a left-click before snapshot (e.g. switch tabs!)
+ *   --scale <f>                Snapshot scale factor (default 2.0 for Retina)
+ *   --click <x> <y>            Simulate a left-click in sequence (repeatable, up to 16 clicks!)
+ *   --key <name>               Simulate a key press in sequence (enter/escape/backspace/up/down/left/right/tab/space/chars)
  *   --bench                    Measure UI build & Retina render frame latency
  */
 
@@ -40,6 +41,10 @@ extern int32_t blood_dsp_v1_gui_render_bgra(
     uint32_t phys_h,
     float scale
 );
+#endif
+
+#ifdef BLOOD_STANDALONE_HW_MIDI
+#import "blood_midi_hw_macos.h"
 #endif
 
 #ifdef BLOOD_STANDALONE_AUDIO
@@ -64,6 +69,14 @@ extern int32_t blood_dsp_v1_gui_render_bgra(
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+static double mach_ms_since(uint64_t t0) {
+    static mach_timebase_info_data_t tb = { 0, 0 };
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    uint64_t dt = mach_absolute_time() - t0;
+    return (double)dt * (double)tb.numer / (double)tb.denom / 1e6;
+}
 
 #ifndef BLOOD_STANDALONE_TITLE
 #define BLOOD_STANDALONE_TITLE "Blood DSP Standalone"
@@ -357,6 +370,11 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     int            _octaveBase;
     uint8_t        _heldNoteForKey[256];
 #endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    BloodMidiHwMac *_hwMidi;
+    uint64_t        _lastTickMach;
+    BOOL            _inFileDialog;
+#endif
 }
 - (instancetype)initWithFrame:(NSRect)frame
                  sharedHandle:(uint64_t)sharedHandle
@@ -365,8 +383,12 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 #ifdef BLOOD_STANDALONE_AUDIO
                   audioEngine:(StandaloneAudioEngine *)audio
 #endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+                       hwMidi:(BloodMidiHwMac *)hwMidi
+#endif
 ;
 - (void)tickFrame;
+- (void)syncHwMidiPorts;
 - (void)releaseAllQwertyNotes;
 @end
 
@@ -378,6 +400,9 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
                      logicalH:(uint32_t)h
 #ifdef BLOOD_STANDALONE_AUDIO
                   audioEngine:(StandaloneAudioEngine *)audio
+#endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+                       hwMidi:(BloodMidiHwMac *)hwMidi
 #endif
 {
     self = [super initWithFrame:frame];
@@ -407,6 +432,11 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         _octaveBase = 48; /* C3 matches real Awakth 3-octave keybed C3..B5 */
         memset(_heldNoteForKey, 0xFF, sizeof(_heldNoteForKey));
 #endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+        _hwMidi = hwMidi;
+        _lastTickMach = 0u;
+        _inFileDialog = NO;
+#endif
         NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect;
         _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
         [self addTrackingArea:_trackingArea];
@@ -430,15 +460,108 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 
+- (void)syncHwMidiPorts {
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    if (!_hwMidi) return;
+    blood_midi_hw_mac_refresh_ports(_hwMidi);
+    uint8_t name_buf[4096];
+    uint32_t names_len = 0u;
+    uint32_t count = blood_midi_hw_mac_copy_port_names_nul(_hwMidi, name_buf, sizeof(name_buf), &names_len);
+    blood_dsp_v1_hw_sync_ports(_sharedHandle, count, name_buf, names_len);
+#endif
+}
+
 - (void)drainGuiMidi {
-#ifdef BLOOD_STANDALONE_AUDIO
-    if (!_audio) return;
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    uint32_t sel_port = 0u;
+    bool has_hw_port = (_hwMidi != NULL
+        && blood_dsp_v1_hw_get_selected_port(_sharedHandle, &sel_port) > 0
+        && blood_midi_hw_mac_port_is_valid_hw(_hwMidi, sel_port));
+#endif
     uint8_t st = 0, d1 = 0, d2 = 0;
     while (blood_dsp_v1_gui_pop_midi(_sharedHandle, &st, &d1, &d2) > 0) {
-        midi_ring_push(_audio, st, d1, d2);
+#ifdef BLOOD_STANDALONE_AUDIO
+        if (_audio) midi_ring_push(_audio, st, d1, d2);
+#endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+        if (has_hw_port) {
+            blood_midi_hw_mac_send_midi(_hwMidi, sel_port, st, d1, d2);
+        }
+#endif
     }
 #endif
 }
+
+#ifdef BLOOD_STANDALONE_HW_MIDI
+- (void)tickHwMidi {
+    if (_hwMidi && blood_midi_hw_mac_ports_dirty(_hwMidi)) {
+        [self syncHwMidiPorts];
+    }
+    if (_hwMidi) {
+        uint8_t rx_buf[BLOOD_MIDI_HW_MAC_MAX_SYSEX];
+        uint32_t rx_len = 0u;
+        while (blood_midi_hw_mac_pop_rx_sysex(_hwMidi, rx_buf, sizeof(rx_buf), &rx_len) > 0) {
+            if (rx_len > 0u) {
+                blood_dsp_v1_hw_push_rx_sysex(_sharedHandle, rx_buf, rx_len);
+            }
+        }
+    }
+
+    uint64_t now = mach_absolute_time();
+    uint32_t dt_ms = 16u;
+    if (_lastTickMach != 0u) {
+        double elapsed = mach_ms_since(_lastTickMach);
+        if (elapsed < 1.0) elapsed = 1.0;
+        if (elapsed > 100.0) elapsed = 100.0;
+        dt_ms = (uint32_t)(elapsed + 0.5);
+    }
+    _lastTickMach = now;
+    blood_dsp_v1_hw_tick(_sharedHandle, dt_ms);
+
+    [self drainGuiMidi];
+
+    if (_hwMidi) {
+        uint32_t sel_port = 0u;
+        bool has_hw_port = (blood_dsp_v1_hw_get_selected_port(_sharedHandle, &sel_port) > 0
+            && blood_midi_hw_mac_port_is_valid_hw(_hwMidi, sel_port));
+        uint8_t tx_buf[BLOOD_MIDI_HW_MAC_MAX_SYSEX];
+        uint32_t tx_len = 0u;
+        while (blood_dsp_v1_hw_pop_tx_sysex(_sharedHandle, tx_buf, sizeof(tx_buf), &tx_len) > 0) {
+            if (has_hw_port && tx_len > 0u) {
+                blood_midi_hw_mac_send_sysex(_hwMidi, sel_port, tx_buf, tx_len);
+            }
+        }
+    }
+
+    if (!_inFileDialog) {
+        uint32_t action_kind = BLOOD_FILE_ACTION_NONE;
+        if (blood_dsp_v1_hw_pop_file_action(_sharedHandle, &action_kind) > 0
+            && action_kind != BLOOD_FILE_ACTION_NONE) {
+            _inFileDialog = YES;
+            if (action_kind == BLOOD_FILE_ACTION_IMPORT_SYX) {
+                uint8_t syx_buf[65536];
+                uint32_t syx_len = 0u;
+                if (blood_macos_open_syx_file(syx_buf, sizeof(syx_buf), &syx_len) > 0 && syx_len > 0u) {
+                    blood_dsp_v1_hw_apply_imported_syx(_sharedHandle, syx_buf, syx_len);
+                }
+            } else if (action_kind == BLOOD_FILE_ACTION_EXPORT_SYX
+                       || action_kind == BLOOD_FILE_ACTION_BACKUP_BANK) {
+                uint8_t syx_buf[65536];
+                uint32_t syx_len = 0u;
+                if (blood_dsp_v1_hw_build_export_syx(_sharedHandle, action_kind, syx_buf, sizeof(syx_buf), &syx_len) > 0
+                    && syx_len > 0u) {
+                    const char *def_name = (action_kind == BLOOD_FILE_ACTION_BACKUP_BANK)
+                        ? "jt4000_bank32.syx"
+                        : "jt4000_patch.syx";
+                    blood_macos_save_syx_file(def_name, syx_buf, syx_len);
+                }
+            }
+            _inFileDialog = NO;
+        }
+    }
+}
+#endif
 
 - (void)applyCursor:(uint32_t)cur {
     if (cur == _lastCursor) return;
@@ -472,6 +595,9 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 #endif
 
 - (void)tickFrame {
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    [self tickHwMidi];
+#endif
 #ifdef BLOOD_UI_CANVAS
     uint32_t clen = 0u, slen = 0u, tlen = 0u, cur = BLOOD_CURSOR_ARROW;
     int32_t changed = blood_dsp_v1_gui_build_canvas(
@@ -624,8 +750,10 @@ static int semitone_for_keycode(unsigned short kc) {
         default: return -1;
     }
 }
+#endif
 
 - (void)releaseAllQwertyNotes {
+#ifdef BLOOD_STANDALONE_AUDIO
     if (!_audio) return;
     for (int k = 0; k < 256; ++k) {
         if (_heldNoteForKey[k] < 128u) {
@@ -633,13 +761,66 @@ static int semitone_for_keycode(unsigned short kc) {
             _heldNoteForKey[k] = 0xFFu;
         }
     }
+#endif
 }
 
+#if defined(BLOOD_UI_KEY_INPUT) || defined(BLOOD_STANDALONE_AUDIO)
 - (void)keyDown:(NSEvent *)event {
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         [super keyDown:event];
         return;
     }
+#ifdef BLOOD_UI_KEY_INPUT
+    {
+        bool has_key = true;
+        uint32_t kind = BLOOD_KEY_CHAR;
+        uint32_t cp = 0u;
+        unsigned short kc = event.keyCode;
+        switch (kc) {
+            case 51:  /* Backspace */
+            case 117: /* Forward Delete */
+                kind = BLOOD_KEY_BACKSPACE; break;
+            case 36:  /* Return */
+            case 76:  /* Keypad Enter */
+                kind = BLOOD_KEY_ENTER; break;
+            case 53:  /* Escape */
+                kind = BLOOD_KEY_ESCAPE; break;
+            case 126: /* Up Arrow */
+                kind = BLOOD_KEY_UP; break;
+            case 125: /* Down Arrow */
+                kind = BLOOD_KEY_DOWN; break;
+            case 123: /* Left Arrow */
+                kind = BLOOD_KEY_LEFT; break;
+            case 124: /* Right Arrow */
+                kind = BLOOD_KEY_RIGHT; break;
+            case 48:  /* Tab */
+                kind = BLOOD_KEY_TAB; break;
+            default: {
+                NSString *chars = event.characters;
+                if (chars && chars.length > 0) {
+                    unichar ch = [chars characterAtIndex:0];
+                    if (ch >= 32 && ch <= 126) {
+                        kind = BLOOD_KEY_CHAR;
+                        cp = (uint32_t)ch;
+                    } else {
+                        has_key = false;
+                    }
+                } else {
+                    has_key = false;
+                }
+                break;
+            }
+        }
+        if (has_key) {
+            int32_t consumed = blood_dsp_v1_gui_key(_sharedHandle, kind, cp, [self modsFromEvent:event]);
+            if (consumed > 0) {
+                [self drainGuiMidi];
+                return;
+            }
+        }
+    }
+#endif
+#ifdef BLOOD_STANDALONE_AUDIO
     if (event.isARepeat) return;
     unsigned short kc = event.keyCode;
     if (kc == 6) {
@@ -665,8 +846,11 @@ static int semitone_for_keycode(unsigned short kc) {
             midi_ring_push(_audio, 0x90u, (uint8_t)note, 110u);
         }
     }
+#endif
 }
+#endif
 
+#ifdef BLOOD_STANDALONE_AUDIO
 - (void)keyUp:(NSEvent *)event {
     unsigned short kc = event.keyCode;
     if (kc < 256u && _heldNoteForKey[kc] < 128u && _audio) {
@@ -674,9 +858,6 @@ static int semitone_for_keycode(unsigned short kc) {
         _heldNoteForKey[kc] = 0xFFu;
     }
 }
-
-#else
-- (void)releaseAllQwertyNotes {}
 #endif
 
 @end
@@ -690,6 +871,9 @@ static int semitone_for_keycode(unsigned short kc) {
     uint32_t _h;
 #ifdef BLOOD_STANDALONE_AUDIO
     StandaloneAudioEngine *_audio;
+#endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    BloodMidiHwMac *_hwMidi;
 #endif
 }
 - (instancetype)initWithHandles:(BloodInstanceHandlesV1)handles w:(uint32_t)w h:(uint32_t)h;
@@ -705,6 +889,9 @@ static int semitone_for_keycode(unsigned short kc) {
         _h = h;
 #ifdef BLOOD_STANDALONE_AUDIO
         _audio = (StandaloneAudioEngine *)calloc(1, sizeof(StandaloneAudioEngine));
+#endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+        _hwMidi = NULL;
 #endif
     }
     return self;
@@ -726,6 +913,9 @@ static int semitone_for_keycode(unsigned short kc) {
 #ifdef BLOOD_STANDALONE_AUDIO
     if (_audio) audio_engine_start(_audio, _handles);
 #endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    _hwMidi = blood_midi_hw_mac_create(BLOOD_STANDALONE_TITLE);
+#endif
     NSRect rect = NSMakeRect(0, 0, _w, _h);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
     _window = [[NSWindow alloc] initWithContentRect:rect
@@ -743,12 +933,16 @@ static int semitone_for_keycode(unsigned short kc) {
 #ifdef BLOOD_STANDALONE_AUDIO
                                     audioEngine:_audio
 #endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+                                         hwMidi:_hwMidi
+#endif
     ];
     _window.contentView = _view;
     [_window makeFirstResponder:_view];
     [_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
+    [_view syncHwMidiPorts];
     [_view tickFrame];
     _timer = [NSTimer timerWithTimeInterval:(1.0 / 60.0)
                                      target:_view
@@ -771,6 +965,12 @@ static int semitone_for_keycode(unsigned short kc) {
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
     if (_timer) { [_timer invalidate]; _timer = nil; }
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    if (_hwMidi) {
+        blood_midi_hw_mac_destroy(_hwMidi);
+        _hwMidi = NULL;
+    }
+#endif
 #ifdef BLOOD_STANDALONE_AUDIO
     if (_audio) {
         audio_engine_stop(_audio);
@@ -785,11 +985,59 @@ static int semitone_for_keycode(unsigned short kc) {
 
 @end
 
-static double mach_ms_since(uint64_t t0) {
-    static mach_timebase_info_data_t tb = { 0, 0 };
-    if (tb.denom == 0) mach_timebase_info(&tb);
-    uint64_t dt = mach_absolute_time() - t0;
-    return (double)dt * (double)tb.numer / (double)tb.denom / 1e6;
+#define CLI_MAX_ACTIONS 32
+
+typedef enum CliActionKind {
+    CLI_ACT_CLICK = 0,
+    CLI_ACT_KEY   = 1,
+} CliActionKind;
+
+typedef struct CliAction {
+    CliActionKind kind;
+    float         x;
+    float         y;
+    const char   *key_name;
+} CliAction;
+
+static void replay_cli_action(uint64_t shared_handle, const CliAction *act) {
+    if (!act) return;
+    if (act->kind == CLI_ACT_CLICK) {
+        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_MOVE, act->x, act->y, 0.0f, 0u);
+        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, act->x, act->y, 0.0f, 0u);
+        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP,   act->x, act->y, 0.0f, 0u);
+    } else if (act->kind == CLI_ACT_KEY) {
+#ifdef BLOOD_UI_KEY_INPUT
+        const char *name = act->key_name;
+        if (!name || !name[0]) return;
+        if (strcasecmp(name, "enter") == 0 || strcasecmp(name, "return") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ENTER, 0u, 0u);
+        } else if (strcasecmp(name, "escape") == 0 || strcasecmp(name, "esc") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ESCAPE, 0u, 0u);
+        } else if (strcasecmp(name, "backspace") == 0 || strcasecmp(name, "bs") == 0 || strcasecmp(name, "delete") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_BACKSPACE, 0u, 0u);
+        } else if (strcasecmp(name, "up") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_UP, 0u, 0u);
+        } else if (strcasecmp(name, "down") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_DOWN, 0u, 0u);
+        } else if (strcasecmp(name, "left") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_LEFT, 0u, 0u);
+        } else if (strcasecmp(name, "right") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_RIGHT, 0u, 0u);
+        } else if (strcasecmp(name, "tab") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_TAB, 0u, 0u);
+        } else if (strcasecmp(name, "space") == 0) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, (uint32_t)' ', 0u);
+        } else {
+            for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+                if (*p >= 32u && *p <= 126u) {
+                    blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, (uint32_t)*p, 0u);
+                }
+            }
+        }
+#else
+        (void)shared_handle;
+#endif
+    }
 }
 
 static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
@@ -853,18 +1101,41 @@ static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
 #endif
 }
 
-static int write_png_snapshot(const char *path, uint64_t shared_handle, uint32_t w, uint32_t h, float scale) {
+static int write_png_snapshot(
+    const char      *path,
+    uint64_t         shared_handle,
+    uint32_t         w,
+    uint32_t         h,
+    float            scale,
+    const CliAction *actions,
+    int              action_count
+) {
 #ifdef BLOOD_UI_CANVAS
     BloodMacCanvasCtx *r = blood_mac_canvas_create();
     BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
     BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
     uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
     uint32_t clen = 0, slen = 0, tlen = 0, cur = 0;
+
+    /* Initial build populates hit-test rects before any sequential --click / --key actions! */
     int32_t rc = blood_dsp_v1_gui_build_canvas(
         shared_handle, cmds, CANVAS_MAX_CMDS, &clen, segs, CANVAS_MAX_SEGS, &slen, text, CANVAS_MAX_TEXT, &tlen, &cur
     );
+    for (int i = 0; i < action_count && rc >= 0; ++i) {
+        replay_cli_action(shared_handle, &actions[i]);
+        uint32_t tc = 0, ts = 0, tt = 0;
+        rc = blood_dsp_v1_gui_build_canvas(
+            shared_handle, cmds, CANVAS_MAX_CMDS, &tc, segs, CANVAS_MAX_SEGS, &ts, text, CANVAS_MAX_TEXT, &tt, &cur
+        );
+        if (rc > 0) {
+            clen = tc;
+            slen = ts;
+            tlen = tt;
+        }
+    }
+
     int out = 1;
-    if (rc >= 0) {
+    if (rc >= 0 && clen > 0u) {
         out = blood_mac_canvas_write_png(r, path, w, h, scale, cmds, clen, segs, slen, text, tlen);
     }
     blood_mac_canvas_destroy(r);
@@ -877,6 +1148,13 @@ static int write_png_snapshot(const char *path, uint64_t shared_handle, uint32_t
     if (blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f) < 0) {
         free(px);
         return 1;
+    }
+    for (int i = 0; i < action_count; ++i) {
+        replay_cli_action(shared_handle, &actions[i]);
+        if (blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f) < 0) {
+            free(px);
+            return 1;
+        }
     }
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, px, (size_t)w * (size_t)h * 4u, NULL);
@@ -916,6 +1194,8 @@ int main(int argc, const char **argv) {
         float snap_scale = 2.0f;
         const char *snap_path = NULL;
         bool do_bench = false;
+        CliAction actions[CLI_MAX_ACTIONS];
+        int action_count = 0;
 
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
@@ -923,8 +1203,22 @@ int main(int argc, const char **argv) {
             } else if (strcmp(argv[i], "--click") == 0 && i + 2 < argc) {
                 float cx = strtof(argv[++i], NULL);
                 float cy = strtof(argv[++i], NULL);
-                blood_dsp_v1_gui_pointer(handles.shared_handle, BLOOD_PTR_DOWN, cx, cy, 0.0f, 0u);
-                blood_dsp_v1_gui_pointer(handles.shared_handle, BLOOD_PTR_UP, cx, cy, 0.0f, 0u);
+                if (action_count < CLI_MAX_ACTIONS) {
+                    actions[action_count].kind = CLI_ACT_CLICK;
+                    actions[action_count].x = cx;
+                    actions[action_count].y = cy;
+                    actions[action_count].key_name = NULL;
+                    action_count++;
+                }
+            } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
+                const char *kn = argv[++i];
+                if (action_count < CLI_MAX_ACTIONS) {
+                    actions[action_count].kind = CLI_ACT_KEY;
+                    actions[action_count].x = 0.0f;
+                    actions[action_count].y = 0.0f;
+                    actions[action_count].key_name = kn;
+                    action_count++;
+                }
             } else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
                 snap_path = argv[++i];
             } else if (strcmp(argv[i], "--bench") == 0) {
@@ -933,6 +1227,9 @@ int main(int argc, const char **argv) {
         }
 
         if (do_bench) {
+            for (int i = 0; i < action_count; ++i) {
+                replay_cli_action(handles.shared_handle, &actions[i]);
+            }
             int rc = run_gui_bench(handles.shared_handle, w, h);
             blood_dsp_v1_deactivate(&handles);
             blood_dsp_v1_destroy(&handles);
@@ -940,11 +1237,15 @@ int main(int argc, const char **argv) {
             return rc;
         }
         if (snap_path) {
-            int rc = write_png_snapshot(snap_path, handles.shared_handle, w, h, snap_scale);
+            int rc = write_png_snapshot(snap_path, handles.shared_handle, w, h, snap_scale, actions, action_count);
             blood_dsp_v1_deactivate(&handles);
             blood_dsp_v1_destroy(&handles);
             blood_dsp_v1_module_deinit();
             return rc;
+        }
+
+        for (int i = 0; i < action_count; ++i) {
+            replay_cli_action(handles.shared_handle, &actions[i]);
         }
 
         [NSApplication sharedApplication];

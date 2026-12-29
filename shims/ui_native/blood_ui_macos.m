@@ -3,11 +3,13 @@
  *
  * High-performance CoreGraphics + CoreText backend executing Blood's plugin-agnostic
  * `BloodDrawCmdV1` + `BloodPathSegV1` vector command stream at native 2x Retina:
- *   - Embedded SIL OFL 1.1 TrueType fonts (Inter Regular/Bold + Audiowide)
- *   - Cached `CTFontRef`, `CTLineRef` (512-slot hash cache), and `CGGradientRef` (64-slot cache)
- *   - Persistent 2x Retina backing surface with prefix/suffix command-list diffing
+ *   - Embedded SIL OFL 1.1 TrueType fonts (Inter, Audiowide, Chakra Petch, JetBrains Mono, VT323)
+ *   - Shadows/glows (`SET_SHADOW`/`CLEAR_SHADOW`), dashed strokes (`BLOOD_STROKE_DASHED`),
+ *     and bottom-only rounded rects (`BLOOD_RRECT_BOTTOM_ONLY`)
+ *   - Cached `CTFontRef`, `CTLineRef` (1024-slot hash cache), and `CGGradientRef` (64-slot cache)
+ *   - Persistent 2x Retina backing surface with shadow-aware prefix/suffix command-list diffing
  *     so knob drags, hover highlights, key presses, and meter ticks only re-rasterize
- *     the tiny changed bounding rectangle (< 1 ms at full 2400x1488 Retina!).
+ *     the tiny changed bounding rectangle (< 1 ms at full Retina!).
  */
 
 #import "blood_ui_macos.h"
@@ -20,11 +22,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BLOOD_FONT_SLOTS       4
-#define BLOOD_CTFONT_CACHE_CAP 96
+#define BLOOD_FONT_SLOTS       11
+#define BLOOD_CTFONT_CACHE_CAP 256
 #define BLOOD_GRAD_CACHE_CAP   64
-#define BLOOD_LINE_CACHE_SIZE  512 /* power of 2 */
+#define BLOOD_LINE_CACHE_SIZE  1024 /* power of 2 */
 #define BLOOD_LINE_CACHE_MASK  (BLOOD_LINE_CACHE_SIZE - 1u)
+#define BLOOD_GSTATE_STACK_MAX 32
 
 typedef struct CtFontCacheEntry {
     uint32_t  slot;
@@ -86,10 +89,17 @@ BloodMacCanvasCtx *blood_mac_canvas_create(void) {
     if (!r) return NULL;
     r->cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!r->cs) r->cs = CGColorSpaceCreateDeviceRGB();
-    r->cg_fonts[BLOOD_FONT_REGULAR]  = load_cgfont_from_bytes(kBloodFontRegular,  kBloodFontRegular_len);
-    r->cg_fonts[BLOOD_FONT_BOLD]     = load_cgfont_from_bytes(kBloodFontBold,     kBloodFontBold_len);
-    r->cg_fonts[BLOOD_FONT_WORDMARK] = load_cgfont_from_bytes(kBloodFontWordmark, kBloodFontWordmark_len);
-    r->cg_fonts[BLOOD_FONT_MONO]     = NULL;
+    r->cg_fonts[BLOOD_FONT_REGULAR]         = load_cgfont_from_bytes(kBloodFontRegular,          kBloodFontRegular_len);
+    r->cg_fonts[BLOOD_FONT_BOLD]            = load_cgfont_from_bytes(kBloodFontBold,             kBloodFontBold_len);
+    r->cg_fonts[BLOOD_FONT_WORDMARK]        = load_cgfont_from_bytes(kBloodFontWordmark,         kBloodFontWordmark_len);
+    r->cg_fonts[BLOOD_FONT_MONO]            = NULL;
+    r->cg_fonts[BLOOD_FONT_CHAKRA_MEDIUM]   = load_cgfont_from_bytes(kBloodFontChakraMedium,     kBloodFontChakraMedium_len);
+    r->cg_fonts[BLOOD_FONT_CHAKRA_SEMIBOLD] = load_cgfont_from_bytes(kBloodFontChakraSemiBold,   kBloodFontChakraSemiBold_len);
+    r->cg_fonts[BLOOD_FONT_CHAKRA_BOLD]     = load_cgfont_from_bytes(kBloodFontChakraBold,       kBloodFontChakraBold_len);
+    r->cg_fonts[BLOOD_FONT_CHAKRA_ITALIC]   = load_cgfont_from_bytes(kBloodFontChakraBoldItalic, kBloodFontChakraBoldItalic_len);
+    r->cg_fonts[BLOOD_FONT_JBMONO_MEDIUM]   = load_cgfont_from_bytes(kBloodFontJBMonoMedium,     kBloodFontJBMonoMedium_len);
+    r->cg_fonts[BLOOD_FONT_JBMONO_BOLD]     = load_cgfont_from_bytes(kBloodFontJBMonoBold,       kBloodFontJBMonoBold_len);
+    r->cg_fonts[BLOOD_FONT_VT323]           = load_cgfont_from_bytes(kBloodFontVT323,            kBloodFontVT323_len);
     return r;
 }
 
@@ -167,10 +177,20 @@ static CGGradientRef get_cached_gradient(BloodMacCanvasCtx *r, uint32_t c0, uint
     return g;
 }
 
-static void add_rrect_path(CGContextRef ctx, float x, float y, float w, float h, float rad) {
+static void add_rrect_path(CGContextRef ctx, float x, float y, float w, float h, float rad, bool bottom_only) {
     if (w <= 0.0f || h <= 0.0f) return;
     if (rad <= 0.15f) {
         CGContextAddRect(ctx, CGRectMake(x, y, w, h));
+        return;
+    }
+    if (bottom_only) {
+        float max_r = (w * 0.5f < h) ? (w * 0.5f) : h;
+        if (rad > max_r) rad = max_r;
+        CGContextMoveToPoint(ctx, x, y);
+        CGContextAddLineToPoint(ctx, x + w, y);
+        CGContextAddArcToPoint(ctx, x + w, y + h, x, y + h, rad);
+        CGContextAddArcToPoint(ctx, x, y + h, x, y, rad);
+        CGContextClosePath(ctx);
         return;
     }
     float max_r = (w < h ? w : h) * 0.5f;
@@ -178,6 +198,21 @@ static void add_rrect_path(CGContextRef ctx, float x, float y, float w, float h,
     CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x, y, w, h), rad, rad, NULL);
     CGContextAddPath(ctx, path);
     CGPathRelease(path);
+}
+
+static inline void apply_stroke_dash(CGContextRef ctx, const BloodDrawCmdV1 *c) {
+    if ((c->flags & BLOOD_STROKE_DASHED) && c->gx0 > 0.0f) {
+        CGFloat dash = (CGFloat)c->gx0;
+        CGFloat gap  = (CGFloat)(c->gy0 > 0.0f ? c->gy0 : c->gx0);
+        CGFloat lengths[2] = { dash, gap };
+        CGContextSetLineDash(ctx, (CGFloat)c->gx1, lengths, 2);
+    }
+}
+
+static inline void reset_stroke_dash(CGContextRef ctx, const BloodDrawCmdV1 *c) {
+    if (c->flags & BLOOD_STROKE_DASHED) {
+        CGContextSetLineDash(ctx, 0.0, NULL, 0);
+    }
 }
 
 static void add_segments_path(
@@ -423,6 +458,77 @@ static CGRect cmd_bounds(
     }
 }
 
+typedef struct ShadowState {
+    bool     active;
+    uint32_t color0;
+    float    dx;
+    float    dy;
+    float    blur;
+} ShadowState;
+
+typedef struct ShadowStack {
+    ShadowState items[BLOOD_GSTATE_STACK_MAX];
+    int         depth;
+} ShadowStack;
+
+static inline void shadow_stack_init(ShadowStack *st) {
+    memset(st, 0, sizeof(*st));
+}
+
+static inline ShadowState shadow_stack_top(const ShadowStack *st) {
+    return st->items[st->depth];
+}
+
+static inline bool shadow_state_equal(ShadowState a, ShadowState b) {
+    if (!a.active && !b.active) return true;
+    return a.active == b.active && a.color0 == b.color0
+        && a.dx == b.dx && a.dy == b.dy && a.blur == b.blur;
+}
+
+static inline void shadow_stack_step(ShadowStack *st, const BloodDrawCmdV1 *c) {
+    switch (c->op) {
+        case BLOOD_DRAW_SAVE:
+            if (st->depth + 1 < BLOOD_GSTATE_STACK_MAX) {
+                st->items[st->depth + 1] = st->items[st->depth];
+                st->depth++;
+            }
+            break;
+        case BLOOD_DRAW_RESTORE:
+            if (st->depth > 0) {
+                st->depth--;
+            }
+            break;
+        case BLOOD_DRAW_SET_SHADOW:
+            st->items[st->depth].active = ((c->color0 >> 24u) & 0xFFu) > 0u;
+            st->items[st->depth].color0 = c->color0;
+            st->items[st->depth].dx     = c->gx0;
+            st->items[st->depth].dy     = c->gy0;
+            st->items[st->depth].blur   = c->radius > 0.0f ? c->radius : 0.0f;
+            break;
+        case BLOOD_DRAW_CLEAR_SHADOW:
+            st->items[st->depth].active = false;
+            st->items[st->depth].color0 = 0u;
+            st->items[st->depth].dx     = 0.0f;
+            st->items[st->depth].dy     = 0.0f;
+            st->items[st->depth].blur   = 0.0f;
+            break;
+        default:
+            break;
+    }
+}
+
+static inline bool is_draw_op(uint32_t op) {
+    return op >= BLOOD_DRAW_FILL_RRECT && op <= BLOOD_DRAW_TEXT;
+}
+
+static inline CGRect expand_bounds_for_shadow(CGRect b, ShadowState sh) {
+    if (!sh.active || CGRectIsNull(b) || CGRectIsEmpty(b)) return b;
+    CGFloat pad = (CGFloat)(sh.blur * 1.6f + 4.0f);
+    CGRect sb = CGRectOffset(b, (CGFloat)sh.dx, (CGFloat)sh.dy);
+    sb = CGRectInset(sb, -pad, -pad);
+    return CGRectUnion(b, sb);
+}
+
 void blood_mac_canvas_draw(
     BloodMacCanvasCtx    *r,
     CGContextRef          ctx,
@@ -433,6 +539,7 @@ void blood_mac_canvas_draw(
 ) {
     if (!r || !ctx || !cmds || cmds_len == 0u) return;
 
+    CGContextSaveGState(ctx);
     CGContextSetAllowsAntialiasing(ctx, true);
     CGContextSetShouldAntialias(ctx, true);
     CGContextSetAllowsFontSmoothing(ctx, true);
@@ -440,12 +547,16 @@ void blood_mac_canvas_draw(
     CGContextSetAllowsFontSubpixelPositioning(ctx, true);
     CGContextSetShouldSubpixelPositionFonts(ctx, true);
 
+    ShadowStack sh_stack;
+    shadow_stack_init(&sh_stack);
+
     for (uint32_t i = 0; i < cmds_len; ++i) {
         const BloodDrawCmdV1 *c = &cmds[i];
-        if (clip_rect && c->op >= BLOOD_DRAW_FILL_RRECT) {
-            CGRect b = cmd_bounds(c, segs, segs_len);
+        if (clip_rect && is_draw_op(c->op)) {
+            CGRect b = expand_bounds_for_shadow(cmd_bounds(c, segs, segs_len), shadow_stack_top(&sh_stack));
             if (!CGRectIntersectsRect(*clip_rect, b)) continue;
         }
+        shadow_stack_step(&sh_stack, c);
         switch (c->op) {
             case BLOOD_DRAW_SAVE:
                 CGContextSaveGState(ctx);
@@ -453,14 +564,41 @@ void blood_mac_canvas_draw(
             case BLOOD_DRAW_RESTORE:
                 CGContextRestoreGState(ctx);
                 break;
+            case BLOOD_DRAW_SET_SHADOW: {
+                CGFloat rgba[4];
+                unpack_rgba(c->color0, rgba);
+                if (rgba[3] <= 0.0) {
+                    CGContextSetShadowWithColor(ctx, CGSizeZero, 0.0, NULL);
+                } else {
+                    CGAffineTransform ctm = CGContextGetCTM(ctx);
+                    CGFloat sx = hypot(ctm.a, ctm.b);
+                    CGFloat sy = hypot(ctm.c, ctm.d);
+                    CGFloat sc = (sx + sy) * 0.5;
+                    if (sc < 0.5) sc = 1.0;
+                    CGSize off = CGSizeMake(
+                        ctm.a * (CGFloat)c->gx0 + ctm.c * (CGFloat)c->gy0,
+                        ctm.b * (CGFloat)c->gx0 + ctm.d * (CGFloat)c->gy0
+                    );
+                    CGFloat blur = (CGFloat)(c->radius > 0.0f ? c->radius : 0.0f) * sc;
+                    CGColorRef scCol = CGColorCreate(r->cs, rgba);
+                    if (scCol) {
+                        CGContextSetShadowWithColor(ctx, off, blur, scCol);
+                        CGColorRelease(scCol);
+                    }
+                }
+                break;
+            }
+            case BLOOD_DRAW_CLEAR_SHADOW:
+                CGContextSetShadowWithColor(ctx, CGSizeZero, 0.0, NULL);
+                break;
             case BLOOD_DRAW_CLIP_RRECT:
                 CGContextBeginPath(ctx);
-                add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius);
+                add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0u);
                 CGContextClip(ctx);
                 break;
             case BLOOD_DRAW_FILL_RRECT:
                 CGContextBeginPath(ctx);
-                add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius);
+                add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0u);
                 fill_current_path_with_paint(r, ctx, c);
                 break;
             case BLOOD_DRAW_STROKE_RRECT: {
@@ -470,9 +608,11 @@ void blood_mac_canvas_draw(
                 CGContextSetLineWidth(ctx, c->stroke_w);
                 CGContextSetLineCap(ctx, kCGLineCapButt);
                 CGContextSetLineJoin(ctx, kCGLineJoinMiter);
+                apply_stroke_dash(ctx, c);
                 CGContextBeginPath(ctx);
-                add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius);
+                add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0u);
                 CGContextStrokePath(ctx);
+                reset_stroke_dash(ctx, c);
                 break;
             }
             case BLOOD_DRAW_FILL_CIRCLE:
@@ -485,9 +625,12 @@ void blood_mac_canvas_draw(
                 unpack_rgba(c->color0, rgba);
                 CGContextSetRGBStrokeColor(ctx, rgba[0], rgba[1], rgba[2], rgba[3]);
                 CGContextSetLineWidth(ctx, c->stroke_w);
+                CGContextSetLineCap(ctx, (c->flags & BLOOD_STROKE_CAP_ROUND) ? kCGLineCapRound : kCGLineCapButt);
+                apply_stroke_dash(ctx, c);
                 CGContextBeginPath(ctx);
                 CGContextAddEllipseInRect(ctx, CGRectMake(c->x - c->w, c->y - c->w, c->w * 2.0f, c->w * 2.0f));
                 CGContextStrokePath(ctx);
+                reset_stroke_dash(ctx, c);
                 break;
             }
             case BLOOD_DRAW_LINE: {
@@ -497,10 +640,12 @@ void blood_mac_canvas_draw(
                 CGContextSetLineWidth(ctx, c->stroke_w);
                 CGContextSetLineCap(ctx, (c->flags & BLOOD_STROKE_CAP_ROUND) ? kCGLineCapRound : kCGLineCapButt);
                 CGContextSetLineJoin(ctx, (c->flags & BLOOD_STROKE_JOIN_ROUND) ? kCGLineJoinRound : kCGLineJoinMiter);
+                apply_stroke_dash(ctx, c);
                 CGContextBeginPath(ctx);
                 CGContextMoveToPoint(ctx, c->x, c->y);
                 CGContextAddLineToPoint(ctx, c->w, c->h);
                 CGContextStrokePath(ctx);
+                reset_stroke_dash(ctx, c);
                 break;
             }
             case BLOOD_DRAW_ARC: {
@@ -509,9 +654,11 @@ void blood_mac_canvas_draw(
                 CGContextSetRGBStrokeColor(ctx, rgba[0], rgba[1], rgba[2], rgba[3]);
                 CGContextSetLineWidth(ctx, c->stroke_w);
                 CGContextSetLineCap(ctx, (c->flags & BLOOD_STROKE_CAP_ROUND) ? kCGLineCapRound : kCGLineCapButt);
+                apply_stroke_dash(ctx, c);
                 CGContextBeginPath(ctx);
                 CGContextAddArc(ctx, c->x, c->y, c->w, c->h, c->radius, 0);
                 CGContextStrokePath(ctx);
+                reset_stroke_dash(ctx, c);
                 break;
             }
             case BLOOD_DRAW_FILL_PATH:
@@ -525,8 +672,10 @@ void blood_mac_canvas_draw(
                 CGContextSetLineWidth(ctx, c->stroke_w);
                 CGContextSetLineCap(ctx, (c->flags & BLOOD_STROKE_CAP_ROUND) ? kCGLineCapRound : kCGLineCapButt);
                 CGContextSetLineJoin(ctx, (c->flags & BLOOD_STROKE_JOIN_ROUND) ? kCGLineJoinRound : kCGLineJoinMiter);
+                apply_stroke_dash(ctx, c);
                 add_segments_path(ctx, segs, segs_len, c->u0, c->u1);
                 CGContextStrokePath(ctx);
+                reset_stroke_dash(ctx, c);
                 break;
             }
             case BLOOD_DRAW_TEXT:
@@ -536,6 +685,7 @@ void blood_mac_canvas_draw(
                 break;
         }
     }
+    CGContextRestoreGState(ctx);
 }
 
 /* ========================================================================= */
@@ -664,16 +814,37 @@ float blood_mac_surface_update(
     if (!s->has_prev) {
         dirty = full;
     } else if (cmds_len == s->prev_cmds_len) {
+        ShadowStack cur_sh, prev_sh;
+        shadow_stack_init(&cur_sh);
+        shadow_stack_init(&prev_sh);
         for (uint32_t i = 0; i < cmds_len; ++i) {
-            if (!cmd_equal_deep(&cmds[i], segs, segs_len, text, text_len,
-                                &s->prev_cmds[i], s->prev_segs, s->prev_segs_len, s->prev_text, s->prev_text_len)) {
-                CGRect ba = cmd_bounds(&cmds[i], segs, segs_len);
-                CGRect bb = cmd_bounds(&s->prev_cmds[i], s->prev_segs, s->prev_segs_len);
-                dirty = CGRectUnion(dirty, CGRectUnion(ba, bb));
+            shadow_stack_step(&cur_sh, &cmds[i]);
+            shadow_stack_step(&prev_sh, &s->prev_cmds[i]);
+            ShadowState sa = shadow_stack_top(&cur_sh);
+            ShadowState sb = shadow_stack_top(&prev_sh);
+            bool cmd_diff = !cmd_equal_deep(&cmds[i], segs, segs_len, text, text_len,
+                                            &s->prev_cmds[i], s->prev_segs, s->prev_segs_len, s->prev_text, s->prev_text_len);
+            bool sh_diff = !shadow_state_equal(sa, sb);
+            if (cmd_diff || (sh_diff && (is_draw_op(cmds[i].op) || is_draw_op(s->prev_cmds[i].op)))) {
+                if (is_draw_op(cmds[i].op)) {
+                    CGRect ba = expand_bounds_for_shadow(cmd_bounds(&cmds[i], segs, segs_len), sa);
+                    dirty = CGRectUnion(dirty, ba);
+                } else if (cmds[i].op == BLOOD_DRAW_CLIP_RRECT || cmds[i].op == BLOOD_DRAW_SAVE || cmds[i].op == BLOOD_DRAW_RESTORE) {
+                    dirty = full;
+                    break;
+                }
+                if (is_draw_op(s->prev_cmds[i].op)) {
+                    CGRect bb = expand_bounds_for_shadow(cmd_bounds(&s->prev_cmds[i], s->prev_segs, s->prev_segs_len), sb);
+                    dirty = CGRectUnion(dirty, bb);
+                } else if (s->prev_cmds[i].op == BLOOD_DRAW_CLIP_RRECT || s->prev_cmds[i].op == BLOOD_DRAW_SAVE || s->prev_cmds[i].op == BLOOD_DRAW_RESTORE) {
+                    dirty = full;
+                    break;
+                }
             }
         }
     } else {
-        /* Prefix + suffix diff so inserting/removing a single hover outline only repaints that widget! */
+        /* Shadow-aware prefix + suffix diff so inserting/removing a hover outline or LED glow
+         * only repaints that widget and its shadow halo! */
         uint32_t min_len = cmds_len < s->prev_cmds_len ? cmds_len : s->prev_cmds_len;
         uint32_t pref = 0u;
         while (pref < min_len && cmd_equal_deep(
@@ -687,11 +858,34 @@ float blood_mac_surface_update(
             &s->prev_cmds[s->prev_cmds_len - 1u - suff], s->prev_segs, s->prev_segs_len, s->prev_text, s->prev_text_len)) {
             suff++;
         }
+        ShadowStack cur_sh, prev_sh;
+        shadow_stack_init(&cur_sh);
+        shadow_stack_init(&prev_sh);
+        for (uint32_t i = 0; i < pref; ++i) {
+            shadow_stack_step(&cur_sh, &cmds[i]);
+            shadow_stack_step(&prev_sh, &s->prev_cmds[i]);
+        }
         for (uint32_t i = pref; i < cmds_len - suff; ++i) {
-            dirty = CGRectUnion(dirty, cmd_bounds(&cmds[i], segs, segs_len));
+            shadow_stack_step(&cur_sh, &cmds[i]);
+            if (is_draw_op(cmds[i].op)) {
+                CGRect b = expand_bounds_for_shadow(cmd_bounds(&cmds[i], segs, segs_len), shadow_stack_top(&cur_sh));
+                dirty = CGRectUnion(dirty, b);
+            } else if (cmds[i].op == BLOOD_DRAW_CLIP_RRECT) {
+                dirty = CGRectUnion(dirty, CGRectMake(cmds[i].x, cmds[i].y, cmds[i].w, cmds[i].h));
+            }
         }
         for (uint32_t i = pref; i < s->prev_cmds_len - suff; ++i) {
-            dirty = CGRectUnion(dirty, cmd_bounds(&s->prev_cmds[i], s->prev_segs, s->prev_segs_len));
+            shadow_stack_step(&prev_sh, &s->prev_cmds[i]);
+            if (is_draw_op(s->prev_cmds[i].op)) {
+                CGRect b = expand_bounds_for_shadow(cmd_bounds(&s->prev_cmds[i], s->prev_segs, s->prev_segs_len), shadow_stack_top(&prev_sh));
+                dirty = CGRectUnion(dirty, b);
+            } else if (s->prev_cmds[i].op == BLOOD_DRAW_CLIP_RRECT) {
+                dirty = CGRectUnion(dirty, CGRectMake(s->prev_cmds[i].x, s->prev_cmds[i].y, s->prev_cmds[i].w, s->prev_cmds[i].h));
+            }
+        }
+        /* If an active shadow or gstate stack depth differs entering the shared suffix, repaint full. */
+        if (cur_sh.depth != prev_sh.depth || !shadow_state_equal(shadow_stack_top(&cur_sh), shadow_stack_top(&prev_sh))) {
+            dirty = full;
         }
     }
 
@@ -700,7 +894,7 @@ float blood_mac_surface_update(
         return 0.0f;
     }
 
-    dirty = CGRectIntersection(CGRectInset(dirty, -4.0, -4.0), full);
+    dirty = CGRectIntersection(CGRectIntegral(CGRectInset(dirty, -4.0, -4.0)), full);
     if (CGRectIsEmpty(dirty)) {
         save_prev_stream(s, cmds, cmds_len, segs, segs_len, text, text_len);
         return 0.0f;

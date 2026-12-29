@@ -1,0 +1,2458 @@
+namespace example.jt4000_editor
+
+// Flagship Pure Blood (`caps: []`) Behringer JT-4000 / JT-4000M Micro Hardware Editor,
+// 32-Slot SysEx Librarian, Guided Commit FSM, FakeJT400 Simulator & 4-Voice Paraphonic Preview Synth.
+
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+// Host file-dialog action codes popped via `JT4000Shared.pop_file_action`
+pub const FILE_ACTION_NONE: u32              = 0u32
+pub const FILE_ACTION_IMPORT_SYX: u32        = 1u32
+pub const FILE_ACTION_EXPORT_SINGLE_SYX: u32 = 2u32
+pub const FILE_ACTION_EXPORT_BANK32_SYX: u32 = 3u32
+
+const MAX_PREVIEW_VOICES: u64 = 4u64
+const TX_MIDI_RING_CAP: u64   = 256u64
+const TX_MIDI_RING_MASK: u64  = 255u64
+const LED_PULSE_MS: u32       = 180u32
+const COMMIT_SINGLE_MS: u32   = 500u32
+const COMMIT_BANK_MS: u32     = 1000u32
+
+// ============================================================================
+// 1. Plugin Metadata, 36 Flat ParamSpecs & Remote Controls
+// ============================================================================
+
+pub fn plugin_meta() -> blood_dsp_plugin.meta.PluginMeta {
+    blood_dsp_plugin.meta.PluginMeta {
+        id: "com.helgesverre.blood-dsp.jt4000-editor"
+        lv2_uri: "https://helge.audio/plugins/blood-dsp-jt4000-editor"
+        name: "JT4000Editor"
+        vendor: "Helge Sverre"
+        url: "https://github.com/HelgeSverre/blood-dsp"
+        version: "0.1.0"
+        au_type: "aumu"
+        au_subtype: "Jt4k"
+        au_manufacturer: "BlDs"
+        vst3_subcategories: "Instrument|Synth"
+        hw_topology: .Instrument02
+    }
+}
+
+priv fn make_enum_labels_o1() -> Vec<str> {
+    let v = Vec.with_capacity<str>(8u64)
+    v.push("OFF"); v.push("TRI"); v.push("SQR"); v.push("PWM")
+    v.push("SAW"); v.push("SUPSAW"); v.push("FM"); v.push("NOISE")
+    move v
+}
+
+priv fn make_enum_labels_o2() -> Vec<str> {
+    let v = Vec.with_capacity<str>(6u64)
+    v.push("OFF"); v.push("TRI"); v.push("SQR"); v.push("PWM"); v.push("SAW"); v.push("NOISE")
+    move v
+}
+
+priv fn make_enum_labels_lfo() -> Vec<str> {
+    let v = Vec.with_capacity<str>(3u64)
+    v.push("TRI"); v.push("SQR"); v.push("SAW")
+    move v
+}
+
+priv fn make_enum_labels_pair(a: str, b: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(2u64)
+    v.push(a.clone()); v.push(b.clone())
+    move v
+}
+
+pub fn param_default_plain(id: u32) -> f64 {
+    if id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        let fatsaw = example.jt4000_editor.contract.JT4000Patch.fatsaw()
+        return fatsaw.values[id.to_u64()].to_f64()
+    }
+    if id == example.jt4000_editor.contract.PARAM_CC_PACING_MS {
+        return example.jt4000_editor.protocol.CC_PACING_DEFAULT_MS.to_f64()
+    }
+    0.0
+}
+
+pub fn param_symbol(id: u32) -> str {
+    let syms: [str; 36] = [
+        "osc1_wave", "osc1_shape", "osc1_coarse", "osc1_fine",
+        "osc2_wave", "osc2_pwm", "osc2_coarse", "osc2_fine",
+        "osc_balance", "ring_mod_sw", "ring_mod_amt",
+        "vcf_cutoff", "vcf_resonance", "vcf_env_amt",
+        "vcf_attack", "vcf_decay", "vcf_sustain", "vcf_release",
+        "vca_attack", "vca_decay", "vca_sustain", "vca_release",
+        "lfo1_wave", "lfo1_dest", "lfo1_speed", "lfo1_amount",
+        "lfo2_wave", "lfo2_speed", "lfo2_amount",
+        "porta_time", "porta_mode",
+        "mod_wheel", "hold",
+        "active_slot", "midi_channel", "cc_pacing_ms",
+    ]
+    if id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT { syms[id.to_u64()].clone() } else { "param" }
+}
+
+pub fn param_display_name(id: u32) -> str {
+    let names: [str; 36] = [
+        "OSC 1 Wave", "OSC 1 Shape", "OSC 1 Coarse", "OSC 1 Fine",
+        "OSC 2 Wave", "OSC 2 PWM", "OSC 2 Coarse", "OSC 2 Fine",
+        "OSC Balance", "Ring Mod Switch", "Ring Mod Amount",
+        "VCF Cutoff", "VCF Resonance", "VCF Env Amount",
+        "VCF Attack", "VCF Decay", "VCF Sustain", "VCF Release",
+        "VCA Attack", "VCA Decay", "VCA Sustain", "VCA Release",
+        "LFO 1 Wave", "LFO 1 Dest", "LFO 1 Speed", "LFO 1 Amount",
+        "LFO 2 Wave", "LFO 2 Speed", "LFO 2 Amount",
+        "Porta Time", "Porta Mode",
+        "Mod Wheel", "Hold",
+        "Active Slot", "MIDI Channel", "CC Pacing (ms)",
+    ]
+    if id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT { names[id.to_u64()].clone() } else { "Param" }
+}
+
+pub fn param_group_name(id: u32) -> str {
+    if id <= 3u32  { return "OSC 1" }
+    if id <= 7u32  { return "OSC 2" }
+    if id <= 10u32 { return "Mixer" }
+    if id <= 13u32 { return "VCF" }
+    if id <= 17u32 { return "VCF Env" }
+    if id <= 21u32 { return "VCA Env" }
+    if id <= 25u32 { return "LFO 1" }
+    if id <= 28u32 { return "LFO 2" }
+    if id <= 30u32 { return "Portamento" }
+    if id <= 32u32 { return "Perform" }
+    "Bridge"
+}
+
+/// Returns the complete `ParamSpec` for each of the 36 flat JT-4000 host parameters (`0..35`).
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let lo: f64 = if id == example.jt4000_editor.contract.PARAM_CC_PACING_MS {
+        example.jt4000_editor.protocol.CC_PACING_MIN_MS.to_f64()
+    } else {
+        example.jt4000_editor.contract.param_min(id).to_f64()
+    }
+    let hi: f64 = example.jt4000_editor.contract.param_max(id).to_f64()
+    let def = param_default_plain(id)
+    let unit = if id == example.jt4000_editor.contract.PARAM_CC_PACING_MS {
+        blood_dsp_params.spec.UnitKind.Milliseconds
+    } else {
+        blood_dsp_params.spec.UnitKind.None
+    }
+    let s = blood_dsp_params.spec.ParamSpec.linear(
+        id,
+        param_symbol(id),
+        param_display_name(id),
+        param_group_name(id),
+        lo,
+        hi,
+        def,
+        unit,
+    )
+    s.decimals = 0u8
+    if id >= 33u32 { s.scope = .Routing }
+    if id == example.jt4000_editor.contract.PARAM_O1_WAVE {
+        s.scale = .Enum { count: 8u32 }
+        s.enum_labels = make_enum_labels_o1()
+    } else if id == example.jt4000_editor.contract.PARAM_O2_WAVE {
+        s.scale = .Enum { count: 6u32 }
+        s.enum_labels = make_enum_labels_o2()
+    } else if id == example.jt4000_editor.contract.PARAM_LFO1_WAVE
+        || id == example.jt4000_editor.contract.PARAM_LFO2_WAVE
+    {
+        s.scale = .Enum { count: 3u32 }
+        s.enum_labels = make_enum_labels_lfo()
+    } else if id == example.jt4000_editor.contract.PARAM_RING_SW
+        || id == example.jt4000_editor.contract.PARAM_HOLD
+    {
+        s.scale = .Toggle
+        s.enum_labels = make_enum_labels_pair("OFF", "ON")
+    } else if id == example.jt4000_editor.contract.PARAM_LFO1_DEST {
+        s.scale = .Enum { count: 2u32 }
+        s.enum_labels = make_enum_labels_pair("VCF", "OSC")
+    } else if id == example.jt4000_editor.contract.PARAM_PORTA_MODE {
+        s.scale = .Enum { count: 2u32 }
+        s.enum_labels = make_enum_labels_pair("PORT", "GLIS")
+    } else {
+        s.scale = .Stepped
+    }
+    move s
+}
+
+pub fn build_param_table() -> blood_dsp_params.spec.ParamTable {
+    let specs = Vec.with_capacity<blood_dsp_params.spec.ParamSpec>(
+        example.jt4000_editor.contract.TOTAL_PARAM_COUNT.to_u64()
+    )
+    let id = 0u32
+    while id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT {
+        specs.push(param_spec_of(id))
+        id = id + 1u32
+    }
+    blood_dsp_params.spec.ParamTable.new(move specs)
+}
+
+pub fn build_remote_control_pages() -> blood_dsp_params.remote_controls.RemoteControlBank {
+    let b = blood_dsp_params.remote_controls.RemoteControlBank.new()
+    let p0 = blood_dsp_params.remote_controls.RemoteControlPage.new(
+        0u32, "Filter", "VCF & Mixer",
+        [11u32, 12u32, 13u32, 8u32, 9u32, 10u32, 29u32, 31u32],
+    )
+    let p1 = blood_dsp_params.remote_controls.RemoteControlPage.new(
+        1u32, "Oscillators", "OSC 1 & OSC 2",
+        [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+    )
+    let p2 = blood_dsp_params.remote_controls.RemoteControlPage.new(
+        2u32, "Envelopes", "VCF & VCA ADSR",
+        [14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32],
+    )
+    let p3 = blood_dsp_params.remote_controls.RemoteControlPage.new(
+        3u32, "Modulation", "LFO 1, LFO 2 & Perform",
+        [22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32, 32u32],
+    )
+    b.add_page(move p0); b.add_page(move p1); b.add_page(move p2); b.add_page(move p3)
+    move b
+}
+
+// ============================================================================
+// 2. Deterministic Hardware Simulator (`FakeJT4000`)
+// ============================================================================
+
+/// Deterministic hardware JT-4000 / JT-4000M Micro simulator for zero-hardware CI and
+/// local virtual-device fallback:
+///   - Models `normal` vs `SETTINGS -> SYSEX RECEIVE` screen mode (`sysex_receive_mode`).
+///   - Silently drops `15` (single) and `10` (bank) unless `sysex_receive_mode == true`
+///     (latching `sysex_rx_status = 3` "WRONG FILE", matching firmware `0x08016f28`).
+///   - Maintains 32-slot EEPROM + separate volatile RAM `edit_buf` (CC edits NEVER touch EEPROM;
+///     `00 00` / `00 20` ALWAYS dump saved EEPROM!).
+///   - Replies to `08` (FW), `04` (Model `"P0EJW"`), `00 00` (75 B single), `00 20` (2,058 B bank).
+///   - Rejects dangerous `02` (DFU bootloader reboot).
+pub struct FakeJT4000 {
+    pub eeprom: [example.jt4000_editor.contract.JT4000Patch; 32]
+    pub edit_buf: example.jt4000_editor.contract.JT4000Patch
+    pub selected_slot: u8
+    pub sysex_receive_mode: bool
+    pub sysex_rx_status: u8
+    pub fw_major: u8
+    pub fw_minor: u8
+    pub fw_patch: u8
+    pub model_code: str
+    pub cc_receive_enabled: bool
+    pub midi_channel: u8
+    pub dropped_writes: u32
+    pub rejected_dfu: u32
+    pub committed_single_count: u32
+    pub committed_bank_count: u32
+    pub cc_rx_count: u32
+}
+
+pub fn FakeJT4000.new() -> FakeJT4000 {
+    let seeded = example.jt4000_editor.library.JT4000Library.seeded()
+    let eeprom: [example.jt4000_editor.contract.JT4000Patch; 32] =
+        [example.jt4000_editor.contract.JT4000Patch.init_patch(); 32]
+    let i = 0u64
+    while i < 32u64 && i < seeded.entries.len() {
+        eeprom[i] = seeded.entries[i].patch
+        i = i + 1u64
+    }
+    FakeJT4000 {
+        eeprom
+        edit_buf: eeprom[0]
+        selected_slot: 0u8
+        sysex_receive_mode: false
+        sysex_rx_status: 0u8
+        fw_major: 1u8
+        fw_minor: 1u8
+        fw_patch: 6u8
+        model_code: "P0EJW"
+        cc_receive_enabled: true
+        midi_channel: 0u8
+        dropped_writes: 0u32
+        rejected_dfu: 0u32
+        committed_single_count: 0u32
+        committed_bank_count: 0u32
+        cc_rx_count: 0u32
+    }
+}
+
+pub fn FakeJT4000.set_sysex_receive_mode(mut f: FakeJT4000, armed: bool) {
+    f.sysex_receive_mode = armed
+}
+
+pub fn FakeJT4000.select_slot(mut f: FakeJT4000, slot: u8) {
+    let sl = slot % 32u8
+    f.selected_slot = sl
+    f.edit_buf = f.eeprom[sl.to_u64()]
+}
+
+pub fn FakeJT4000.handle_midi_3b(mut f: FakeJT4000, status: u8, d1: u8, d2: u8) {
+    let kind = status & 0xF0u8
+    let ch = status & 0x0Fu8
+    if ch != f.midi_channel { return }
+
+    // Program Change reloads stored EEPROM slot unless parked in SYSEX RECEIVE
+    if kind == 0xC0u8 {
+        if !f.sysex_receive_mode {
+            f.select_slot(d1 & 31u8)
+        }
+        return
+    }
+
+    // CC updates volatile RAM edit_buf ONLY (NEVER touches EEPROM!)
+    if kind == 0xB0u8 && f.cc_receive_enabled {
+        let cc = d1 & 127u8
+        let val = d2 & 127u8
+        let fw_ok = example.jt4000_editor.protocol.fw_is_ge_1_1_5(f.fw_major, f.fw_minor, f.fw_patch)
+        if cc == 29u8 && !fw_ok { return }
+        match example.jt4000_editor.protocol.cc_to_param(cc) {
+            .Some(pid) => {
+                f.cc_rx_count = f.cc_rx_count + 1u32
+                if pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                    f.edit_buf.values[pid.to_u64()] = example.jt4000_editor.protocol.decode_cc_value(pid, val)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn FakeJT4000.handle_sysex(mut f: FakeJT4000, frame: [u8]) -> Option<Vec<u8>> {
+    let n = frame.len()
+    if n < 9u64
+        || frame[0] != example.jt4000_editor.protocol.SYSEX_START
+        || frame[n - 1u64] != example.jt4000_editor.protocol.SYSEX_END
+        || frame[1] != example.jt4000_editor.protocol.MFR_0
+        || frame[2] != example.jt4000_editor.protocol.MFR_1
+        || frame[3] != example.jt4000_editor.protocol.MFR_2
+        || frame[4] != example.jt4000_editor.protocol.MODEL_0
+        || frame[5] != example.jt4000_editor.protocol.MODEL_1
+        || frame[6] != example.jt4000_editor.protocol.MODEL_2
+    {
+        return .None
+    }
+    let cmd = frame[7]
+
+    // Reject dangerous DFU bootloader reboot (`0x02`)
+    if cmd == example.jt4000_editor.protocol.CMD_DFU_REBOOT {
+        f.rejected_dfu = f.rejected_dfu + 1u32
+        return .None
+    }
+
+    // Query FW version (`08`) -> `09 00 <maj> <min> <pat>` (13 B)
+    if cmd == example.jt4000_editor.protocol.CMD_QUERY_FW && n == 9u64 {
+        let rep = Vec.with_capacity<u8>(13u64)
+        rep.push(0xF0u8); rep.push(0x00u8); rep.push(0x20u8); rep.push(0x32u8)
+        rep.push(0x00u8); rep.push(0x01u8); rep.push(0x38u8)
+        rep.push(example.jt4000_editor.protocol.CMD_REPLY_FW)
+        rep.push(0x00u8); rep.push(f.fw_major); rep.push(f.fw_minor); rep.push(f.fw_patch)
+        rep.push(0xF7u8)
+        return .Some(move rep)
+    }
+
+    // Query Model Code (`04`) -> `05 <ASCII...> 00` (15 B for "P0EJW")
+    if cmd == example.jt4000_editor.protocol.CMD_QUERY_MODEL && n == 9u64 {
+        let mlen = f.model_code.len()
+        let rep = Vec.with_capacity<u8>(10u64 + mlen)
+        rep.push(0xF0u8); rep.push(0x00u8); rep.push(0x20u8); rep.push(0x32u8)
+        rep.push(0x00u8); rep.push(0x01u8); rep.push(0x38u8)
+        rep.push(example.jt4000_editor.protocol.CMD_REPLY_MODEL)
+        let i = 0u64
+        while i < mlen {
+            rep.push(f.model_code.byte(i) & 0x7Fu8)
+            i = i + 1u64
+        }
+        rep.push(0x00u8)
+        rep.push(0xF7u8)
+        return .Some(move rep)
+    }
+
+    // Dump requests (`00 00` single / `00 20` 32-slot bank): ALWAYS read EEPROM, NEVER edit_buf!
+    if cmd == example.jt4000_editor.protocol.CMD_DUMP_REQ && n == 10u64 {
+        let arg = frame[8]
+        if arg == 0x20u8 {
+            let v = Vec.with_capacity<example.jt4000_editor.contract.JT4000Patch>(32u64)
+            let i = 0u64
+            while i < 32u64 { v.push(f.eeprom[i]); i = i + 1u64 }
+            return .Some(example.jt4000_editor.protocol.build_commit_bank32(v))
+        }
+        if arg < 0x20u8 {
+            return .Some(example.jt4000_editor.protocol.build_commit_single(f.eeprom[f.selected_slot.to_u64()]))
+        }
+        return .None
+    }
+
+    // Persistent single write (`15`, 75 B): silently dropped unless `sysex_receive_mode == true`!
+    if cmd == example.jt4000_editor.protocol.CMD_SINGLE && n == example.jt4000_editor.protocol.SINGLE_FRAME_LEN {
+        if !f.sysex_receive_mode {
+            f.sysex_rx_status = 3u8
+            f.dropped_writes = f.dropped_writes + 1u32
+            return .None
+        }
+        match example.jt4000_editor.protocol.parse_inbound_sysex(frame) {
+            .SinglePreset { patch, checksum: _ } => {
+                f.eeprom[f.selected_slot.to_u64()] = patch
+                f.edit_buf = patch
+                f.sysex_rx_status = 1u8
+                f.committed_single_count = f.committed_single_count + 1u32
+            }
+            _ => {
+                f.sysex_rx_status = 3u8
+                f.dropped_writes = f.dropped_writes + 1u32
+            }
+        }
+        return .None
+    }
+
+    // Persistent 32-slot bank write (`10`, 2,058 B): silently dropped unless `sysex_receive_mode == true`!
+    if cmd == example.jt4000_editor.protocol.CMD_BANK32 && n == example.jt4000_editor.protocol.BANK32_FRAME_LEN {
+        if !f.sysex_receive_mode {
+            f.sysex_rx_status = 3u8
+            f.dropped_writes = f.dropped_writes + 1u32
+            return .None
+        }
+        match example.jt4000_editor.protocol.parse_inbound_sysex(frame) {
+            .Bank32 { patches, checksum: _ } => {
+                let i = 0u64
+                while i < 32u64 && i < patches.len() {
+                    f.eeprom[i] = patches[i]
+                    i = i + 1u64
+                }
+                f.edit_buf = f.eeprom[f.selected_slot.to_u64()]
+                f.sysex_rx_status = 1u8
+                f.committed_bank_count = f.committed_bank_count + 1u32
+            }
+            _ => {
+                f.sysex_rx_status = 3u8
+                f.dropped_writes = f.dropped_writes + 1u32
+            }
+        }
+        return .None
+    }
+
+    .None
+}
+
+// ============================================================================
+// 3. Lightweight 4-Voice Paraphonic Preview Synth (`@budget(0)` Zero-Alloc RT)
+// ============================================================================
+
+@derive(Copy)
+pub struct JT4000Voice {
+    pub active: bool
+    pub held: bool
+    pub key: u8
+    pub vel: f32
+    pub order: u64
+    pub cur_note: f64
+    pub target_note: f64
+    pub o1_phases: [f32; 5]
+    pub o2_phase: f32
+    pub vca_env: f32
+    pub vca_stage: u8
+    pub rng: u32
+}
+
+pub fn JT4000Voice.empty(seed: u32) -> JT4000Voice {
+    JT4000Voice {
+        active: false
+        held: false
+        key: 60u8
+        vel: 0.0f32
+        order: 0u64
+        cur_note: 60.0
+        target_note: 60.0
+        o1_phases: [0.0f32, 0.19f32, 0.37f32, 0.61f32, 0.83f32]
+        o2_phase: 0.0f32
+        vca_env: 0.0f32
+        vca_stage: 0u8
+        rng: if seed == 0u32 { 0x9E37_79B9u32 } else { seed }
+    }
+}
+
+@overflow(wrap)
+priv fn dsp_xorshift32(in_x: u32) -> u32 {
+    let x = if in_x == 0u32 { 0x9E37_79B9u32 } else { in_x }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    if x == 0u32 { 1u32 } else { x }
+}
+
+priv fn jt_env_sec(raw_0_99: u8) -> f64 {
+    let x = (if raw_0_99 > 99u8 { 99u8 } else { raw_0_99 }).to_f64() / 99.0
+    0.002 * std.f64.exp2(11.5 * x)
+}
+
+priv fn jt_cutoff_hz(raw_0_99: u8) -> f64 {
+    let x = (if raw_0_99 > 99u8 { 99u8 } else { raw_0_99 }).to_f64() / 99.0
+    40.0 * std.f64.pow(300.0, x)
+}
+
+priv fn jt_lfo_hz(raw_0_99: u8) -> f64 {
+    let x = (if raw_0_99 > 99u8 { 99u8 } else { raw_0_99 }).to_f64() / 99.0
+    0.15 * std.f64.exp2(6.5 * x)
+}
+
+priv fn step_adsr_rt(val: f32, stage: u8, atk_inc: f32, dec_k: f32, sus: f32, rel_k: f32) -> (f32, u8) {
+    let v = val
+    let s = stage
+    if s == 1u8 {
+        v = v + atk_inc
+        if v >= 1.0f32 { v = 1.0f32; s = 2u8 }
+    } else if s == 2u8 {
+        v = v + (sus - v) * dec_k
+    } else if s == 3u8 {
+        v = v * rel_k
+        if v < 1.0e-4f32 { v = 0.0f32; s = 0u8 }
+    }
+    (v, s)
+}
+
+priv fn eval_jt_lfo(wave: u8, phase: f32) -> f32 {
+    if wave == 1u8 { return if phase < 0.5f32 { 1.0f32 } else { -1.0f32 } }
+    if wave == 2u8 { return 1.0f32 - 2.0f32 * phase }
+    1.0f32 - 4.0f32 * std.f32.abs(phase - 0.5f32)
+}
+
+priv fn eval_pwm_blep(phase: f32, dt: f32, pw: f32) -> f32 {
+    let s = if phase < pw { 1.0f32 } else { -1.0f32 }
+    let b1 = blood_dsp_core.math.poly_blep_f32(phase, dt)
+    let p2 = phase - pw
+    let p2w = if p2 < 0.0f32 { p2 + 1.0f32 } else { p2 }
+    let b2 = blood_dsp_core.math.poly_blep_f32(p2w, dt)
+    s + b1 - b2
+}
+
+priv fn eval_o2_wave(wave: u8, phase: f32, dt: f32, pwm_norm: f32, rng: u32) -> (f32, u32) {
+    if wave == 0u8 { return (0.0f32, rng) }
+    if wave == 1u8 { return (1.0f32 - 4.0f32 * std.f32.abs(phase - 0.5f32), rng) }
+    if wave == 2u8 { return (eval_pwm_blep(phase, dt, 0.5f32), rng) }
+    if wave == 3u8 {
+        let pw = blood_dsp_core.math.clamp_f32(0.5f32 - pwm_norm * 0.42f32, 0.06f32, 0.5f32)
+        return (eval_pwm_blep(phase, dt, pw), rng)
+    }
+    if wave == 4u8 {
+        return (2.0f32 * phase - 1.0f32 - blood_dsp_core.math.poly_blep_f32(phase, dt), rng)
+    }
+    let nx = dsp_xorshift32(rng)
+    let n = ((nx >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+    (n * 0.7f32, nx)
+}
+
+@derive(Copy)
+pub struct JT4000SynthDsp {
+    pub sample_rate: f64
+    pub values: [u8; 31]
+    pub mod_wheel: u8
+    pub hold_down: bool
+    pub voices: [JT4000Voice; 4]
+    pub note_order: u64
+    pub last_note: f64
+    // Shared paraphonic VCF + VCF ADSR + LFO1/LFO2
+    pub vcf_env: f32
+    pub vcf_stage: u8
+    pub svf_s1: f32
+    pub svf_s2: f32
+    pub lfo1_phase: f32
+    pub lfo2_phase: f32
+}
+
+pub fn JT4000SynthDsp.new(sample_rate: f64) -> JT4000SynthDsp {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let fatsaw = example.jt4000_editor.contract.JT4000Patch.fatsaw()
+    JT4000SynthDsp {
+        sample_rate: sr
+        values: fatsaw.values
+        mod_wheel: 0u8
+        hold_down: false
+        voices: [
+            JT4000Voice.empty(0x1357_9BDFu32),
+            JT4000Voice.empty(0x2468_ACE1u32),
+            JT4000Voice.empty(0x369C_F258u32),
+            JT4000Voice.empty(0x48BF_159Du32),
+        ]
+        note_order: 0u64
+        last_note: 60.0
+        vcf_env: 0.0f32
+        vcf_stage: 0u8
+        svf_s1: 0.0f32
+        svf_s2: 0.0f32
+        lfo1_phase: 0.0f32
+        lfo2_phase: 0.0f32
+    }
+}
+
+pub fn JT4000SynthDsp.prepare(mut d: JT4000SynthDsp, sample_rate: f64) {
+    d.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    d.reset()
+}
+
+pub fn JT4000SynthDsp.reset(mut d: JT4000SynthDsp) {
+    let i = 0u64
+    while i < MAX_PREVIEW_VOICES {
+        d.voices[i] = JT4000Voice.empty((i.to_u32() + 1u32) * 0x1234_5679u32)
+        i = i + 1u64
+    }
+    d.vcf_env = 0.0f32
+    d.vcf_stage = 0u8
+    d.svf_s1 = 0.0f32
+    d.svf_s2 = 0.0f32
+    d.lfo1_phase = 0.0f32
+    d.lfo2_phase = 0.0f32
+    d.hold_down = false
+}
+
+pub fn JT4000SynthDsp.note_on(mut d: JT4000SynthDsp, key: u8, vel: f32) {
+    let k = key & 127u8
+    let v = blood_dsp_core.math.clamp_f32(vel, 0.05f32, 1.0f32)
+    let held_before = 0u32
+    let idx = 0u64
+    let found_slot = false
+    let oldest_idx = 0u64
+    let oldest_ord = 0xFFFF_FFFF_FFFF_FFFFu64
+
+    let i = 0u64
+    while i < MAX_PREVIEW_VOICES {
+        if d.voices[i].held { held_before = held_before + 1u32 }
+        if d.voices[i].active && d.voices[i].key == k {
+            idx = i
+            found_slot = true
+        }
+        if !found_slot && !d.voices[i].active {
+            idx = i
+            found_slot = true
+        }
+        if d.voices[i].order < oldest_ord {
+            oldest_ord = d.voices[i].order
+            oldest_idx = i
+        }
+        i = i + 1u64
+    }
+    if !found_slot { idx = oldest_idx }
+
+    d.note_order = d.note_order + 1u64
+    let target = k.to_f64()
+    let porta = d.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()]
+    d.voices[idx].active = true
+    d.voices[idx].held = true
+    d.voices[idx].key = k
+    d.voices[idx].vel = v
+    d.voices[idx].order = d.note_order
+    d.voices[idx].cur_note = if porta > 0u8 { d.last_note } else { target }
+    d.voices[idx].target_note = target
+    d.voices[idx].vca_env = 0.0f32
+    d.voices[idx].vca_stage = 1u8
+    d.last_note = target
+
+    // Shared paraphonic VCF envelope retriggers when starting from idle / 0 held notes
+    if held_before == 0u32 || d.vcf_stage == 0u8 || d.vcf_stage == 3u8 {
+        d.vcf_stage = 1u8
+    }
+}
+
+pub fn JT4000SynthDsp.note_off(mut d: JT4000SynthDsp, key: u8) {
+    let k = key & 127u8
+    let any_held = false
+    let i = 0u64
+    while i < MAX_PREVIEW_VOICES {
+        if d.voices[i].active && d.voices[i].key == k {
+            d.voices[i].held = false
+            if !d.hold_down && d.voices[i].vca_stage != 0u8 {
+                d.voices[i].vca_stage = 3u8
+            }
+        }
+        if d.voices[i].active && (d.voices[i].held || d.hold_down) {
+            any_held = true
+        }
+        i = i + 1u64
+    }
+    if !any_held && d.vcf_stage != 0u8 {
+        d.vcf_stage = 3u8
+    }
+}
+
+pub fn JT4000SynthDsp.set_hold(mut d: JT4000SynthDsp, down: bool) {
+    d.hold_down = down
+    if !down {
+        let any_held = false
+        let i = 0u64
+        while i < MAX_PREVIEW_VOICES {
+            if d.voices[i].active && !d.voices[i].held && d.voices[i].vca_stage != 0u8 {
+                d.voices[i].vca_stage = 3u8
+            }
+            if d.voices[i].active && d.voices[i].held { any_held = true }
+            i = i + 1u64
+        }
+        if !any_held && d.vcf_stage != 0u8 {
+            d.vcf_stage = 3u8
+        }
+    }
+}
+
+pub fn JT4000SynthDsp.all_notes_off(mut d: JT4000SynthDsp) {
+    d.hold_down = false
+    let i = 0u64
+    while i < MAX_PREVIEW_VOICES {
+        d.voices[i].held = false
+        if d.voices[i].vca_stage != 0u8 { d.voices[i].vca_stage = 3u8 }
+        i = i + 1u64
+    }
+    if d.vcf_stage != 0u8 { d.vcf_stage = 3u8 }
+}
+
+pub fn JT4000SynthDsp.active_voice_count(d: JT4000SynthDsp) -> u32 {
+    let c = 0u32
+    let i = 0u64
+    while i < MAX_PREVIEW_VOICES {
+        if d.voices[i].active { c = c + 1u32 }
+        i = i + 1u64
+    }
+    c
+}
+
+/// Renders one dual-mono stereo sample frame (`@budget(0)` zero-alloc RT safe).
+pub fn JT4000SynthDsp.tick(mut d: JT4000SynthDsp) -> (f32, f32) {
+    let sr = d.sample_rate
+    let inv_sr = 1.0 / sr
+
+    // 1. LFO1 & LFO2
+    let l1_dt = (jt_lfo_hz(d.values[example.jt4000_editor.contract.PARAM_LFO1_SPEED.to_u64()]) * inv_sr).to_f32()
+    let l2_dt = (jt_lfo_hz(d.values[example.jt4000_editor.contract.PARAM_LFO2_SPEED.to_u64()]) * inv_sr).to_f32()
+    d.lfo1_phase = d.lfo1_phase + l1_dt
+    if d.lfo1_phase >= 1.0f32 { d.lfo1_phase = d.lfo1_phase - 1.0f32 }
+    d.lfo2_phase = d.lfo2_phase + l2_dt
+    if d.lfo2_phase >= 1.0f32 { d.lfo2_phase = d.lfo2_phase - 1.0f32 }
+
+    let lfo1_raw = eval_jt_lfo(d.values[example.jt4000_editor.contract.PARAM_LFO1_WAVE.to_u64()], d.lfo1_phase)
+    let lfo1_amt = d.values[example.jt4000_editor.contract.PARAM_LFO1_AMT.to_u64()].to_f32() / 99.0f32
+    let lfo1_dest = d.values[example.jt4000_editor.contract.PARAM_LFO1_DEST.to_u64()]
+    let lfo2_raw = eval_jt_lfo(d.values[example.jt4000_editor.contract.PARAM_LFO2_WAVE.to_u64()], d.lfo2_phase)
+    let lfo2_amt = d.values[example.jt4000_editor.contract.PARAM_LFO2_AMT.to_u64()].to_f32() / 99.0f32
+    let mw_norm = d.mod_wheel.to_f32() / 127.0f32
+    let pitch_lfo_st = (lfo2_raw * (lfo2_amt * 1.5f32 + mw_norm * 2.0f32)
+        + (if lfo1_dest == 1u8 { lfo1_raw * lfo1_amt * 3.0f32 } else { 0.0f32 })).to_f64()
+
+    // 2. Shared VCF ADSR + per-voice VCA ADSR rates
+    let va_inc = (1.0 / (sr * jt_env_sec(d.values[example.jt4000_editor.contract.PARAM_VCA_A.to_u64()]))).to_f32()
+    let vd_k   = (1.0 - std.f64.exp(-5.0 / (sr * jt_env_sec(d.values[example.jt4000_editor.contract.PARAM_VCA_D.to_u64()])))).to_f32()
+    let vs_lvl = d.values[example.jt4000_editor.contract.PARAM_VCA_S.to_u64()].to_f32() / 99.0f32
+    let vr_k   = std.f64.exp(-7.5 / (sr * jt_env_sec(d.values[example.jt4000_editor.contract.PARAM_VCA_R.to_u64()]))).to_f32()
+
+    let fa_inc = (1.0 / (sr * jt_env_sec(d.values[example.jt4000_editor.contract.PARAM_VCF_A.to_u64()]))).to_f32()
+    let fd_k   = (1.0 - std.f64.exp(-5.0 / (sr * jt_env_sec(d.values[example.jt4000_editor.contract.PARAM_VCF_D.to_u64()])))).to_f32()
+    let fs_lvl = d.values[example.jt4000_editor.contract.PARAM_VCF_S.to_u64()].to_f32() / 99.0f32
+    let fr_k   = std.f64.exp(-7.5 / (sr * jt_env_sec(d.values[example.jt4000_editor.contract.PARAM_VCF_R.to_u64()]))).to_f32()
+    let (nfe, nfst) = step_adsr_rt(d.vcf_env, d.vcf_stage, fa_inc, fd_k, fs_lvl, fr_k)
+    d.vcf_env = nfe
+    d.vcf_stage = nfst
+
+    // 3. Oscillator & Mixer params
+    let o1_wave = d.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()]
+    let o1_shape = d.values[example.jt4000_editor.contract.PARAM_O1_SHAPE.to_u64()].to_f32() / 99.0f32
+    let o1_semi = (d.values[example.jt4000_editor.contract.PARAM_O1_COARSE.to_u64()].to_i32() - 12i32).to_f64()
+        + (d.values[example.jt4000_editor.contract.PARAM_O1_FINE.to_u64()].to_f64() * 0.01)
+
+    let o2_wave = d.values[example.jt4000_editor.contract.PARAM_O2_WAVE.to_u64()]
+    let o2_pwm = d.values[example.jt4000_editor.contract.PARAM_O2_PWM.to_u64()].to_f32() / 99.0f32
+    let o2_semi = (d.values[example.jt4000_editor.contract.PARAM_O2_COARSE.to_u64()].to_i32() - 12i32).to_f64()
+        + (d.values[example.jt4000_editor.contract.PARAM_O2_FINE.to_u64()].to_f64() * 0.01)
+
+    let bal_f = d.values[example.jt4000_editor.contract.PARAM_OSC_BAL.to_u64()].to_f32() / 63.0f32
+    let g_o1 = 1.0f32 - bal_f
+    let g_o2 = bal_f
+    let ring_on = d.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()] != 0u8
+    let ring_amt = d.values[example.jt4000_editor.contract.PARAM_RING_AMT.to_u64()].to_f32() / 99.0f32
+
+    let porta_raw = d.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()]
+    let porta_glis = d.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()] != 0u8
+    let porta_k = if porta_raw == 0u8 { 1.0 } else { 1.0 - std.f64.exp(-4.0 / (sr * jt_env_sec(porta_raw))) }
+
+    let ss_det_offsets: [f64; 5] = [-1.0, -0.45, 0.0, 0.45, 1.0]
+    let ss_spread = 0.004 + 0.036 * o1_shape.to_f64()
+
+    // 4. Sum 4 digital voices
+    let mono_sum = 0.0f32
+    let vi = 0u64
+    while vi < MAX_PREVIEW_VOICES {
+        if d.voices[vi].active {
+            let (nv, ns) = step_adsr_rt(d.voices[vi].vca_env, d.voices[vi].vca_stage, va_inc, vd_k, vs_lvl, vr_k)
+            d.voices[vi].vca_env = nv
+            d.voices[vi].vca_stage = ns
+            if ns == 0u8 {
+                d.voices[vi].active = false
+                d.voices[vi].held = false
+                vi = vi + 1u64
+                continue
+            }
+
+            d.voices[vi].cur_note = d.voices[vi].cur_note + (d.voices[vi].target_note - d.voices[vi].cur_note) * porta_k
+            let base_note = if porta_glis { std.f64.round(d.voices[vi].cur_note) } else { d.voices[vi].cur_note }
+            let hz1 = blood_dsp_core.math.midi_note_to_hz_f64(base_note + o1_semi + pitch_lfo_st)
+            let hz2 = blood_dsp_core.math.midi_note_to_hz_f64(base_note + o2_semi + pitch_lfo_st)
+            let dt1 = blood_dsp_core.math.clamp_f64(hz1 * inv_sr, 1.0e-6, 0.45).to_f32()
+            let dt2 = blood_dsp_core.math.clamp_f64(hz2 * inv_sr, 1.0e-6, 0.45).to_f32()
+
+            // OSC 1 (incl. Supersaw 5-voice cluster, 2-op FM, Noise)
+            let s1 = 0.0f32
+            if o1_wave == 5u8 { // SUPSAW
+                let k = 0u64
+                while k < 5u64 {
+                    let dtk = blood_dsp_core.math.clamp_f64(hz1 * (1.0 + ss_det_offsets[k] * ss_spread) * inv_sr, 1.0e-6, 0.45).to_f32()
+                    let ph = d.voices[vi].o1_phases[k] + dtk
+                    let pw = ph - std.f32.floor(ph)
+                    d.voices[vi].o1_phases[k] = pw
+                    let w = if k == 2u64 { 0.40f32 } else { 0.22f32 }
+                    s1 = s1 + (2.0f32 * pw - 1.0f32 - blood_dsp_core.math.poly_blep_f32(pw, dtk)) * w
+                    k = k + 1u64
+                }
+            } else {
+                let ph = d.voices[vi].o1_phases[2] + dt1
+                let pw = ph - std.f32.floor(ph)
+                d.voices[vi].o1_phases[2] = pw
+                if o1_wave == 1u8 {
+                    s1 = 1.0f32 - 4.0f32 * std.f32.abs(pw - 0.5f32)
+                } else if o1_wave == 2u8 {
+                    s1 = eval_pwm_blep(pw, dt1, 0.5f32)
+                } else if o1_wave == 3u8 {
+                    let pw_w = blood_dsp_core.math.clamp_f32(0.5f32 - o1_shape * 0.42f32, 0.06f32, 0.5f32)
+                    s1 = eval_pwm_blep(pw, dt1, pw_w)
+                } else if o1_wave == 4u8 {
+                    s1 = 2.0f32 * pw - 1.0f32 - blood_dsp_core.math.poly_blep_f32(pw, dt1)
+                } else if o1_wave == 6u8 { // 2-op FM
+                    let fm_idx = 0.5f32 + o1_shape * 4.2f32
+                    s1 = std.f32.sin(6.2831853f32 * pw + fm_idx * std.f32.sin(12.5663706f32 * pw))
+                } else if o1_wave == 7u8 { // Noise
+                    let nx = dsp_xorshift32(d.voices[vi].rng)
+                    d.voices[vi].rng = nx
+                    s1 = (((nx >> 8u32).to_f32() / 8388608.0f32) - 1.0f32) * 0.7f32
+                }
+            }
+
+            // OSC 2
+            let ph2 = d.voices[vi].o2_phase + dt2
+            let pw2 = ph2 - std.f32.floor(ph2)
+            d.voices[vi].o2_phase = pw2
+            let (s2, nrng) = eval_o2_wave(o2_wave, pw2, dt2, o2_pwm, d.voices[vi].rng)
+            d.voices[vi].rng = nrng
+
+            let mixed = s1 * g_o1 + s2 * g_o2
+            let voiced = if ring_on {
+                mixed * (1.0f32 - 0.5f32 * ring_amt) + (s1 * s2 * 1.4f32) * ring_amt
+            } else {
+                mixed
+            }
+            mono_sum = mono_sum + voiced * nv * d.voices[vi].vel * 0.35f32
+        }
+        vi = vi + 1u64
+    }
+
+    // 5. Shared Paraphonic 12 dB/oct Analog-Style Low-Pass VCF
+    let base_cut = d.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()].to_f64()
+    let env_amt = d.values[example.jt4000_editor.contract.PARAM_VCF_ENV_AMT.to_u64()].to_f64()
+    let lfo1_cut = if lfo1_dest == 0u8 { lfo1_raw.to_f64() * lfo1_amt.to_f64() * 35.0 } else { 0.0 }
+    let eff_cut_idx = blood_dsp_core.math.clamp_f64(base_cut + env_amt * d.vcf_env.to_f64() * 0.85 + lfo1_cut, 0.0, 99.0)
+    let fc_hz = 40.0 * std.f64.pow(300.0, eff_cut_idx / 99.0)
+    let g = blood_dsp_core.math.clamp_f32((fc_hz * 3.14159265 * inv_sr).to_f32(), 0.002f32, 0.78f32)
+    let reso_norm = d.values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()].to_f32() / 99.0f32
+    let k = blood_dsp_core.math.clamp_f32(2.0f32 - 1.88f32 * reso_norm, 0.12f32, 2.0f32)
+
+    let hp = (mono_sum - k * d.svf_s1 - d.svf_s2) / (1.0f32 + g * (g + k))
+    let bp = g * hp + d.svf_s1
+    let lp = g * bp + d.svf_s2
+    d.svf_s1 = blood_dsp_core.math.flush_denormal_f32(g * hp + bp)
+    d.svf_s2 = blood_dsp_core.math.flush_denormal_f32(g * bp + lp)
+
+    let out = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.soft_clip_f32(lp * 1.15f32), 1.5f32)
+    (out, out)
+}
+
+// ============================================================================
+// 4. Shared / Audio Engine Pair, Guided Commit FSM, Host Hooks & State Codec
+// ============================================================================
+
+pub linear struct JT4000Shared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub lib: example.jt4000_editor.library.JT4000Library
+    pub buf_a: example.jt4000_editor.contract.JT4000Patch
+    pub buf_b: example.jt4000_editor.contract.JT4000Patch
+    pub ab_is_b: bool
+    pub active_slot: u8
+    pub cur_patch_id: u32
+    pub edited: bool
+    pub bank_slots: [example.jt4000_editor.contract.JT4000Patch; 32]
+    pub bank_patch_ids: [u32; 32]
+    pub pending: [bool; 32]
+    pub locks: [bool; 9]
+    pub morph_open: bool
+    pub morph_active: bool
+    pub morph_pct: u8
+    pub sidebar_tab: u8
+    pub search_query: str
+    pub active_chip: u8
+    pub mod_wheel: u8
+    pub hold: bool
+    pub octave_offset: i8
+    pub active_note: i32
+    pub active_notes_mask: u64
+    pub audio_preview_enabled: bool
+
+    // OLED & LED pulse timers
+    pub oled_last_msg: str
+    pub tx_timer_ms: u32
+    pub rx_timer_ms: u32
+
+    // Hardware port, channel, FW, CC pacer, outbound queues & FakeJT400 fallback
+    pub port_names: Vec<str>
+    pub selected_port: u32
+    pub hw_ports_synced: bool
+    pub midi_channel: u8
+    pub fw_major: u8
+    pub fw_minor: u8
+    pub fw_patch: u8
+    pub last_sent_patch: example.jt4000_editor.contract.JT4000Patch
+    pub cc_pacer: example.jt4000_editor.protocol.CcPacer
+    pub tx_midi_st: [u8; 256]
+    pub tx_midi_d1: [u8; 256]
+    pub tx_midi_d2: [u8; 256]
+    pub tx_midi_head: u64
+    pub tx_midi_tail: u64
+    pub tx_midi_count: u64
+    pub tx_sysex_queue: Vec<Vec<u8>>
+    pub tx_sysex_head: u64
+    pub pending_file_action: u32
+    pub fake_hw: FakeJT4000
+    pub rand_rng: u32
+
+    // Guided Commit Modal FSM (armed -> sending -> sent -> verify read-back)
+    pub commit_open: bool
+    pub commit_bank_mode: bool
+    pub commit_target_slot: u8
+    pub commit_armed: bool
+    pub commit_sending: bool
+    pub commit_progress_pct: u8
+    pub commit_elapsed_ms: u32
+    pub commit_sent: bool
+    pub commit_awaiting_verify: bool
+    pub commit_verified: bool
+    pub commit_verify_failed: bool
+    pub commit_expected_single: example.jt4000_editor.contract.JT4000Patch
+    pub commit_expected_bank: [example.jt4000_editor.contract.JT4000Patch; 32]
+    pub commit_status_text: str
+}
+
+pub linear struct JT4000Audio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub last_gen: u64
+    pub dsp: JT4000SynthDsp
+}
+
+pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
+    let store = std.sync.Shared.new(
+        blood_dsp_params.store.ParamStore.new(example.jt4000_editor.contract.TOTAL_PARAM_COUNT.to_u64())
+    )
+    let id = 0u32
+    while id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT {
+        let spec = param_spec_of(id)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        std.sync.Shared.with(store, { st => st.set_normalized_from(id.to_u64(), norm, .StateRestore) })
+        id = id + 1u32
+    }
+
+    let lib = example.jt4000_editor.library.JT4000Library.seeded()
+    let bank_slots: [example.jt4000_editor.contract.JT4000Patch; 32] =
+        [example.jt4000_editor.contract.JT4000Patch.init_patch(); 32]
+    let bank_patch_ids: [u32; 32] = [0u32; 32]
+    let i = 0u64
+    while i < 32u64 && i < lib.entries.len() {
+        bank_slots[i] = lib.entries[i].patch
+        bank_patch_ids[i] = lib.entries[i].id
+        i = i + 1u64
+    }
+    let fatsaw = bank_slots[0]
+
+    let ports = Vec.with_capacity<str>(3u64)
+    ports.push("JT-4000M MICRO (USB)")
+    ports.push("JT-4000 MICRO (USB)")
+    ports.push("NO DEVICE")
+
+    let sh = JT4000Shared {
+        store: std.sync.Shared.share(store)
+        lib: move lib
+        buf_a: fatsaw
+        buf_b: fatsaw
+        ab_is_b: false
+        active_slot: 0u8
+        cur_patch_id: 0u32
+        edited: false
+        bank_slots
+        bank_patch_ids
+        pending: [false; 32]
+        locks: [false; 9]
+        morph_open: false
+        morph_active: false
+        morph_pct: 0u8
+        sidebar_tab: example.jt4000_editor.contract.TAB_LIBRARY
+        search_query: ""
+        active_chip: example.jt4000_editor.contract.CHIP_ALL
+        mod_wheel: 0u8
+        hold: false
+        octave_offset: 0i8
+        active_note: -1i32
+        active_notes_mask: 0u64
+        audio_preview_enabled: true
+
+        oled_last_msg: ""
+        tx_timer_ms: 0u32
+        rx_timer_ms: 0u32
+
+        port_names: move ports
+        selected_port: 0u32
+        hw_ports_synced: false
+        midi_channel: 1u8
+        fw_major: 1u8
+        fw_minor: 1u8
+        fw_patch: 6u8
+        last_sent_patch: fatsaw
+        cc_pacer: example.jt4000_editor.protocol.CcPacer.default()
+        tx_midi_st: [0u8; 256]
+        tx_midi_d1: [0u8; 256]
+        tx_midi_d2: [0u8; 256]
+        tx_midi_head: 0u64
+        tx_midi_tail: 0u64
+        tx_midi_count: 0u64
+        tx_sysex_queue: Vec.new<Vec<u8>>()
+        tx_sysex_head: 0u64
+        pending_file_action: FILE_ACTION_NONE
+        fake_hw: FakeJT4000.new()
+        rand_rng: 0x4000_BEEFu32
+
+        commit_open: false
+        commit_bank_mode: false
+        commit_target_slot: 0u8
+        commit_armed: false
+        commit_sending: false
+        commit_progress_pct: 0u8
+        commit_elapsed_ms: 0u32
+        commit_sent: false
+        commit_awaiting_verify: false
+        commit_verified: false
+        commit_verify_failed: false
+        commit_expected_single: fatsaw
+        commit_expected_bank: bank_slots
+        commit_status_text: "WAITING FOR SEND"
+    }
+
+    let au = JT4000Audio {
+        store: .Some(move store)
+        last_gen: 0u64
+        dsp: JT4000SynthDsp.new(48000.0)
+    }
+    (move sh, move au)
+}
+
+pub fn JT4000Audio.empty_sentinel() -> JT4000Audio {
+    JT4000Audio {
+        store: .None
+        last_gen: 0u64
+        dsp: JT4000SynthDsp.new(48000.0)
+    }
+}
+
+pub fn JT4000Shared.destroy(move s: JT4000Shared) {
+    let JT4000Shared {
+        store, lib, buf_a: _, buf_b: _, ab_is_b: _, active_slot: _, cur_patch_id: _, edited: _,
+        bank_slots: _, bank_patch_ids: _, pending: _, locks: _, morph_open: _, morph_active: _,
+        morph_pct: _, sidebar_tab: _, search_query, active_chip: _, mod_wheel: _, hold: _,
+        octave_offset: _, active_note: _, active_notes_mask: _, audio_preview_enabled: _,
+        oled_last_msg, tx_timer_ms: _, rx_timer_ms: _, port_names, selected_port: _,
+        hw_ports_synced: _, midi_channel: _, fw_major: _, fw_minor: _, fw_patch: _,
+        last_sent_patch: _, cc_pacer: _, tx_midi_st: _, tx_midi_d1: _, tx_midi_d2: _,
+        tx_midi_head: _, tx_midi_tail: _, tx_midi_count: _, tx_sysex_queue, tx_sysex_head: _,
+        pending_file_action: _, fake_hw, rand_rng: _, commit_open: _, commit_bank_mode: _,
+        commit_target_slot: _, commit_armed: _, commit_sending: _, commit_progress_pct: _,
+        commit_elapsed_ms: _, commit_sent: _, commit_awaiting_verify: _, commit_verified: _,
+        commit_verify_failed: _, commit_expected_single: _, commit_expected_bank: _, commit_status_text,
+    } = move s
+    let _ = move lib
+    let _ = move search_query
+    let _ = move oled_last_msg
+    let _ = move port_names
+    let _ = move tx_sysex_queue
+    let _ = move fake_hw
+    let _ = move commit_status_text
+    store.release()
+}
+
+pub fn JT4000Audio.destroy(move a: JT4000Audio) {
+    let JT4000Audio { store, last_gen: _, dsp: _ } = move a
+    match move store {
+        .Some(st) => st.release()
+        .None => {}
+    }
+}
+
+// ============================================================================
+// 5. Internal Helpers (Morph, Store Sync, Queues, Virtual Hardware Detection)
+// ============================================================================
+
+/// Pure patch morph: continuous values interpolate linearly; discrete enums flip at 50%.
+pub fn morph_patches(
+    a: example.jt4000_editor.contract.JT4000Patch,
+    b: example.jt4000_editor.contract.JT4000Patch,
+    pct: u8,
+) -> example.jt4000_editor.contract.JT4000Patch {
+    let p = if pct > 100u8 { 100u8 } else { pct }
+    let t = p.to_f64() / 100.0
+    let out = if p < 50u8 { a } else { b }
+    let id = 0u32
+    while id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        let va = a.values[id.to_u64()]
+        let vb = b.values[id.to_u64()]
+        if example.jt4000_editor.contract.param_is_enum(id) {
+            out.values[id.to_u64()] = if p < 50u8 { va } else { vb }
+        } else {
+            let interp = va.to_f64() + (vb.to_f64() - va.to_f64()) * t
+            let r = std.f64.round(interp).to_i32()
+            let mx = example.jt4000_editor.contract.param_max(id).to_i32()
+            out.values[id.to_u64()] = if r < 0i32 { 0u8 } else if r > mx { mx.to_u8() } else { r.to_u8() }
+        }
+        id = id + 1u32
+    }
+    out
+}
+
+pub fn JT4000Shared.effective_patch(s: JT4000Shared) -> example.jt4000_editor.contract.JT4000Patch {
+    if s.morph_active {
+        return morph_patches(s.buf_a, s.buf_b, s.morph_pct)
+    }
+    if s.ab_is_b { s.buf_b } else { s.buf_a }
+}
+
+priv fn effective_bank_vec(s: JT4000Shared) -> Vec<example.jt4000_editor.contract.JT4000Patch> {
+    let cur = s.effective_patch()
+    let v = Vec.with_capacity<example.jt4000_editor.contract.JT4000Patch>(32u64)
+    let i = 0u64
+    while i < 32u64 {
+        if i == s.active_slot.to_u64() {
+            v.push(cur)
+        } else {
+            v.push(s.bank_slots[i])
+        }
+        i = i + 1u64
+    }
+    move v
+}
+
+priv fn use_virtual_hw(s: JT4000Shared) -> bool {
+    if !s.hw_ports_synced { return true }
+    let idx = s.selected_port.to_u64()
+    if idx >= s.port_names.len() { return true }
+    let nm = s.port_names[idx]
+    nm == "NO DEVICE" || example.jt4000_editor.library.str_contains_ci(nm, "VIRTUAL")
+}
+
+priv fn fw_ge_1_1_5_of(s: JT4000Shared) -> bool {
+    example.jt4000_editor.protocol.fw_is_ge_1_1_5(s.fw_major, s.fw_minor, s.fw_patch)
+}
+
+priv fn push_tx_midi_imm(mut s: JT4000Shared, st: u8, d1: u8, d2: u8) {
+    if s.tx_midi_count >= TX_MIDI_RING_CAP {
+        // Drop oldest to avoid deadlock under burst
+        s.tx_midi_head = (s.tx_midi_head + 1u64) & TX_MIDI_RING_MASK
+        s.tx_midi_count = s.tx_midi_count - 1u64
+    }
+    let idx = s.tx_midi_tail
+    s.tx_midi_st[idx] = st
+    s.tx_midi_d1[idx] = d1
+    s.tx_midi_d2[idx] = d2
+    s.tx_midi_tail = (idx + 1u64) & TX_MIDI_RING_MASK
+    s.tx_midi_count = s.tx_midi_count + 1u64
+}
+
+priv fn push_tx_sysex_checked(mut s: JT4000Shared, move frame: Vec<u8>) -> bool {
+    if !example.jt4000_editor.protocol.validate_outbound_sysex(frame.view_of()) {
+        return false
+    }
+    s.tx_sysex_queue.push(move frame)
+    true
+}
+
+priv fn sync_param_to_store(s: JT4000Shared, param_id: u32, plain: f64, src: blood_dsp_params.store.ParamSource) {
+    if param_id >= example.jt4000_editor.contract.TOTAL_PARAM_COUNT { return }
+    let spec = param_spec_of(param_id)
+    let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(param_id.to_u64(), norm, src) })
+}
+
+priv fn sync_patch_to_store(s: JT4000Shared, p: example.jt4000_editor.contract.JT4000Patch, src: blood_dsp_params.store.ParamSource) {
+    let id = 0u32
+    while id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        sync_param_to_store(s, id, p.values[id.to_u64()].to_f64(), src)
+        id = id + 1u32
+    }
+}
+
+priv fn diff_hydrate_to_patch(mut s: JT4000Shared, target: example.jt4000_editor.contract.JT4000Patch) {
+    let _ = s.cc_pacer.diff_patch(s.last_sent_patch, target, fw_ge_1_1_5_of(s))
+    s.last_sent_patch = target
+    s.tx_timer_ms = LED_PULSE_MS
+}
+
+priv fn set_active_buf(mut s: JT4000Shared, p: example.jt4000_editor.contract.JT4000Patch) {
+    if s.ab_is_b { s.buf_b = p } else { s.buf_a = p }
+}
+
+priv fn reset_commit_progress(mut s: JT4000Shared) {
+    s.commit_sending = false
+    s.commit_progress_pct = 0u8
+    s.commit_elapsed_ms = 0u32
+    s.commit_sent = false
+    s.commit_awaiting_verify = false
+    s.commit_verified = false
+    s.commit_verify_failed = false
+    s.commit_status_text = "WAITING FOR SEND"
+}
+
+// ============================================================================
+// 6. Host Parameter Accessors (`get_param_plain` / `set_param_plain`)
+// ============================================================================
+
+pub fn JT4000Shared.get_param_plain(s: JT4000Shared, id: u32) -> Option<f64> {
+    if id >= example.jt4000_editor.contract.TOTAL_PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn JT4000Shared.set_param_plain(mut s: JT4000Shared, id: u32, plain: f64) -> bool {
+    if id >= example.jt4000_editor.contract.TOTAL_PARAM_COUNT { return false }
+    let spec = param_spec_of(id)
+    let clamped = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    let raw = std.f64.round(clamped).to_u8()
+    if id == example.jt4000_editor.contract.PARAM_ACTIVE_SLOT {
+        // Host automation on Active Slot updates target slot without clobbering sibling params.
+        let sl = raw & 31u8
+        s.active_slot = sl
+        sync_param_to_store(s, id, sl.to_f64(), .DawAutomation)
+        return true
+    }
+    s.apply_ui_action(.SetPatchParam { param: id, raw_val: raw })
+    true
+}
+
+/// Pulls any audio-thread `ParamStore` automation back into `JT4000Shared` before state save.
+pub fn JT4000Shared.pull_store_automation(mut s: JT4000Shared) {
+    let base = s.effective_patch()
+    let changed = false
+    let id = 0u32
+    while id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        match s.get_param_plain(id) {
+            .Some(v) => {
+                let raw = std.f64.round(v).to_u8()
+                if base.values[id.to_u64()] != raw {
+                    base.values[id.to_u64()] = raw
+                    changed = true
+                }
+            }
+            .None => {}
+        }
+        id = id + 1u32
+    }
+    if changed { set_active_buf(mut s, base) }
+    match s.get_param_plain(example.jt4000_editor.contract.PARAM_MOD_WHEEL) {
+        .Some(v) => s.mod_wheel = std.f64.round(v).to_u8() & 127u8
+        .None => {}
+    }
+    match s.get_param_plain(example.jt4000_editor.contract.PARAM_HOLD) {
+        .Some(v) => s.hold = v >= 0.5
+        .None => {}
+    }
+    match s.get_param_plain(example.jt4000_editor.contract.PARAM_ACTIVE_SLOT) {
+        .Some(v) => s.active_slot = std.f64.round(v).to_u8() & 31u8
+        .None => {}
+    }
+    match s.get_param_plain(example.jt4000_editor.contract.PARAM_MIDI_CHANNEL) {
+        .Some(v) => {
+            let ch = (std.f64.round(v).to_u8() & 15u8) + 1u8
+            s.midi_channel = ch
+            s.fake_hw.midi_channel = ch - 1u8
+        }
+        .None => {}
+    }
+    match s.get_param_plain(example.jt4000_editor.contract.PARAM_CC_PACING_MS) {
+        .Some(v) => s.cc_pacer.set_spacing_ms(std.f64.round(v).to_u32())
+        .None => {}
+    }
+}
+
+// ============================================================================
+// 7. UI Snapshot & Action Dispatcher (`snapshot` / `apply_ui_action`)
+// ============================================================================
+
+pub fn JT4000Shared.snapshot(s: JT4000Shared) -> example.jt4000_editor.contract.JT4000UiSnapshot {
+    let eff = s.effective_patch()
+    let nm = eff.name_trimmed()
+    let sl2 = example.jt4000_editor.contract.fmt_pad2(s.active_slot.to_u32() + 1u32)
+    let star_sfx = if s.edited { " *" } else { "" }
+    let oled1 = "${sl2} ${nm}${star_sfx}"
+    let fw_str = example.jt4000_editor.protocol.format_fw_version(s.fw_major, s.fw_minor, s.fw_patch)
+    let ch_str = example.jt4000_editor.contract.fmt_u32(s.midi_channel.to_u32())
+    let dev_conn = s.selected_port.to_u64() < s.port_names.len()
+        && s.port_names[s.selected_port.to_u64()] != "NO DEVICE"
+    let oled2 = if s.oled_last_msg.len() > 0u64 {
+        s.oled_last_msg.clone()
+    } else if dev_conn {
+        "USB OK  CH${ch_str}  FW ${fw_str}"
+    } else {
+        "NO DEVICE  CH${ch_str}  VIRTUAL"
+    }
+
+    let ports_copy = Vec.with_capacity<str>(s.port_names.len())
+    let pi = 0u64
+    while pi < s.port_names.len() {
+        ports_copy.push(s.port_names[pi].clone())
+        pi = pi + 1u64
+    }
+
+    let rows = s.lib.filter_rows(s.search_query, s.active_chip)
+    let slot_views = Vec.with_capacity<example.jt4000_editor.contract.JT4000SlotView>(32u64)
+    let pend_cnt = 0u32
+    let si = 0u64
+    while si < 32u64 {
+        if s.pending[si] { pend_cnt = pend_cnt + 1u32 }
+        slot_views.push(example.jt4000_editor.contract.JT4000SlotView {
+            slot: si.to_u8()
+            patch_id: s.bank_patch_ids[si]
+            name: s.bank_slots[si].name_trimmed()
+            pending: s.pending[si]
+        })
+        si = si + 1u64
+    }
+
+    let bvec = effective_bank_vec(s)
+    let commit_st = example.jt4000_editor.contract.JT4000CommitState {
+        open: s.commit_open
+        bank_mode: s.commit_bank_mode
+        target_slot: s.commit_target_slot
+        armed: s.commit_armed
+        progress_pct: s.commit_progress_pct
+        sent: s.commit_sent
+        verified: s.commit_verified
+        verify_failed: s.commit_verify_failed
+        checksum_hex: example.jt4000_editor.protocol.patch_checksum_hex(eff)
+        bank_checksum_hex: example.jt4000_editor.protocol.bank32_checksum_hex(bvec)
+        status_text: s.commit_status_text.clone()
+    }
+
+    example.jt4000_editor.contract.JT4000UiSnapshot {
+        values: eff.values
+        mod_wheel: s.mod_wheel
+        hold: s.hold
+        slot: s.active_slot
+        cur_patch_id: s.cur_patch_id
+        name: nm
+        edited: s.edited
+        oled_line1: oled1
+        oled_line2: oled2
+        port_names: move ports_copy
+        selected_port: s.selected_port
+        device_connected: dev_conn
+        midi_channel: s.midi_channel
+        fw_version: fw_str
+        fw_ge_1_1_5: fw_ge_1_1_5_of(s)
+        tx_lit: s.tx_timer_ms > 0u32
+        rx_lit: s.rx_timer_ms > 0u32
+        cc_pacing_ms: s.cc_pacer.spacing_ms.to_u16()
+        ab_is_b: s.ab_is_b
+        locks: s.locks
+        morph_open: s.morph_open
+        morph_active: s.morph_active
+        morph_pct: s.morph_pct
+        sidebar_tab: s.sidebar_tab
+        search_query: s.search_query.clone()
+        active_chip: s.active_chip
+        cur_is_fav: s.lib.is_favorite(s.cur_patch_id)
+        filtered_rows: move rows
+        bank_slots: move slot_views
+        pending_count: pend_cnt
+        octave_offset: s.octave_offset
+        active_note: s.active_note
+        active_notes_mask: s.active_notes_mask
+        commit: move commit_st
+        audio_preview_enabled: s.audio_preview_enabled
+    }
+}
+
+priv fn load_patch_audition(mut s: JT4000Shared, patch: example.jt4000_editor.contract.JT4000Patch, patch_id: u32) {
+    s.buf_a = patch
+    s.buf_b = patch
+    s.ab_is_b = false
+    s.cur_patch_id = patch_id
+    s.edited = false
+    s.morph_active = false
+    sync_patch_to_store(s, patch, .PluginUi)
+    diff_hydrate_to_patch(mut s, patch)
+    s.oled_last_msg = "AUDITION VIA CC"
+}
+
+pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_editor.contract.JT4000UiAction) {
+    match act {
+        .None => {}
+        .SetPatchParam { param, raw_val } => {
+            if param < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                let hi = example.jt4000_editor.contract.param_max(param)
+                let v = if raw_val > hi { hi } else { raw_val }
+                let base = s.effective_patch()
+                if base.values[param.to_u64()] == v && !s.morph_active { return }
+                base.values[param.to_u64()] = v
+                set_active_buf(mut s, base)
+                s.morph_active = false
+                s.edited = true
+                sync_param_to_store(s, param, v.to_f64(), .PluginUi)
+                let pname = example.jt4000_editor.contract.param_oled_name(param)
+                let pval = example.jt4000_editor.contract.format_param_value(param, v)
+                s.oled_last_msg = "${pname}: ${pval}"
+                s.tx_timer_ms = LED_PULSE_MS
+                if s.cc_pacer.enqueue_param(param, v, fw_ge_1_1_5_of(s)) {
+                    s.last_sent_patch.values[param.to_u64()] = v
+                }
+            } else if param == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+                s.apply_ui_action(.SetModWheel { val: raw_val })
+            } else if param == example.jt4000_editor.contract.PARAM_HOLD {
+                let want = raw_val != 0u8
+                if want != s.hold { s.apply_ui_action(.ToggleHold) }
+            } else if param == example.jt4000_editor.contract.PARAM_ACTIVE_SLOT {
+                s.apply_ui_action(.SelectSlot { slot: raw_val })
+            } else if param == example.jt4000_editor.contract.PARAM_MIDI_CHANNEL {
+                s.apply_ui_action(.SelectMidiChannel { ch: (raw_val & 15u8) + 1u8 })
+            } else if param == example.jt4000_editor.contract.PARAM_CC_PACING_MS {
+                s.cc_pacer.set_spacing_ms(raw_val.to_u32())
+                sync_param_to_store(s, param, s.cc_pacer.spacing_ms.to_f64(), .PluginUi)
+            }
+        }
+        .ResetPatchParam { param } => {
+            if param < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                let def = example.jt4000_editor.contract.param_init_default(param)
+                s.apply_ui_action(.SetPatchParam { param, raw_val: def })
+            }
+        }
+        .SetModWheel { val } => {
+            let v = val & 127u8
+            s.mod_wheel = v
+            sync_param_to_store(s, example.jt4000_editor.contract.PARAM_MOD_WHEEL, v.to_f64(), .PluginUi)
+            s.cc_pacer.enqueue(1u8, v)
+            let vs = example.jt4000_editor.contract.fmt_u32(v.to_u32())
+            s.oled_last_msg = "MOD WHEEL: ${vs}"
+            s.tx_timer_ms = LED_PULSE_MS
+        }
+        .ToggleHold => {
+            s.hold = !s.hold
+            let hv: u8 = if s.hold { 127u8 } else { 0u8 }
+            sync_param_to_store(s, example.jt4000_editor.contract.PARAM_HOLD, if s.hold { 1.0 } else { 0.0 }, .PluginUi)
+            let ch0 = (s.midi_channel - 1u8) & 15u8
+            push_tx_midi_imm(mut s, 0xB0u8 | ch0, 64u8, hv)
+            if !s.hold {
+                s.active_note = -1i32
+                s.active_notes_mask = 0u64
+            }
+            s.oled_last_msg = if s.hold { "HOLD: ON" } else { "HOLD: OFF" }
+            s.tx_timer_ms = LED_PULSE_MS
+        }
+        .SelectSlot { slot } => {
+            let sl = slot % 32u8
+            s.active_slot = sl
+            sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, sl.to_f64(), .PluginUi)
+            let p = s.bank_slots[sl.to_u64()]
+            let pid = s.bank_patch_ids[sl.to_u64()]
+            if use_virtual_hw(s) {
+                s.fake_hw.select_slot(sl)
+            }
+            load_patch_audition(mut s, p, pid)
+        }
+        .StepSlot { delta } => {
+            let next_i = (s.active_slot.to_i32() + delta.to_i32() + 32i32) % 32i32
+            s.apply_ui_action(.SelectSlot { slot: next_i.to_u8() })
+        }
+        .SelectPort { idx } => {
+            if idx.to_u64() < s.port_names.len() {
+                s.selected_port = idx
+                s.oled_last_msg = ""
+                if !use_virtual_hw(s) {
+                    let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_fw())
+                    let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_model())
+                    s.tx_timer_ms = LED_PULSE_MS
+                }
+            }
+        }
+        .SelectMidiChannel { ch } => {
+            let c = if ch < 1u8 { 1u8 } else if ch > 16u8 { 16u8 } else { ch }
+            s.midi_channel = c
+            s.fake_hw.midi_channel = c - 1u8
+            sync_param_to_store(s, example.jt4000_editor.contract.PARAM_MIDI_CHANNEL, (c - 1u8).to_f64(), .PluginUi)
+            s.oled_last_msg = ""
+        }
+        .SetPatchName { name } => {
+            let p = s.effective_patch()
+            p.set_name_str(name)
+            set_active_buf(mut s, p)
+            s.morph_active = false
+            s.edited = true
+            s.oled_last_msg = "NAME: SENT ON COMMIT"
+        }
+        .ToggleCurFavorite => {
+            let _ = s.lib.toggle_favorite(s.cur_patch_id)
+        }
+        .TogglePatchFavorite { patch_id } => {
+            let _ = s.lib.toggle_favorite(patch_id)
+        }
+        .ToggleAB => {
+            s.ab_is_b = !s.ab_is_b
+            s.morph_active = false
+            let p = s.effective_patch()
+            sync_patch_to_store(s, p, .PluginUi)
+            diff_hydrate_to_patch(mut s, p)
+            s.oled_last_msg = if s.ab_is_b { "COMPARE: BUFFER B" } else { "COMPARE: BUFFER A" }
+        }
+        .InitPatch => {
+            let p = example.jt4000_editor.contract.JT4000Patch.init_patch()
+            set_active_buf(mut s, p)
+            s.edited = true
+            s.morph_active = false
+            sync_patch_to_store(s, p, .PluginUi)
+            diff_hydrate_to_patch(mut s, p)
+            s.oled_last_msg = "INIT PATCH"
+        }
+        .RandomizeUnlocked => {
+            let p = s.effective_patch()
+            let pid = 0u32
+            while pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                let sec = example.jt4000_editor.contract.param_section(pid)
+                if !s.locks[sec.to_u64()] {
+                    s.rand_rng = dsp_xorshift32(s.rand_rng)
+                    let lo = example.jt4000_editor.contract.param_min(pid).to_u32()
+                    let hi = example.jt4000_editor.contract.param_max(pid).to_u32()
+                    let span = (hi - lo) + 1u32
+                    p.values[pid.to_u64()] = (lo + (s.rand_rng % span)).to_u8()
+                }
+                pid = pid + 1u32
+            }
+            if p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] == 0u8
+                && !s.locks[example.jt4000_editor.contract.SEC_OSC1.to_u64()]
+            {
+                p.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = 4u8
+            }
+            set_active_buf(mut s, p)
+            s.edited = true
+            s.morph_active = false
+            sync_patch_to_store(s, p, .PluginUi)
+            diff_hydrate_to_patch(mut s, p)
+            let locked_n = 0u32
+            let li = 0u64
+            while li < 9u64 { if s.locks[li] { locked_n = locked_n + 1u32 }; li = li + 1u64 }
+            let unl = example.jt4000_editor.contract.fmt_u32(9u32 - locked_n)
+            s.oled_last_msg = "RANDOMIZED ${unl}/9 SECTIONS"
+        }
+        .ToggleLock { section } => {
+            if section < 9u8 {
+                let idx = section.to_u64()
+                s.locks[idx] = !s.locks[idx]
+            }
+        }
+        .ToggleMorphPopover => {
+            s.morph_open = !s.morph_open
+        }
+        .SetMorph { pct } => {
+            let p = if pct > 100u8 { 100u8 } else { pct }
+            s.morph_pct = p
+            s.morph_active = true
+            let morphed = morph_patches(s.buf_a, s.buf_b, p)
+            sync_patch_to_store(s, morphed, .PluginUi)
+            diff_hydrate_to_patch(mut s, morphed)
+            let ps = example.jt4000_editor.contract.fmt_u32(p.to_u32())
+            s.oled_last_msg = "MORPH A>B: ${ps}%"
+        }
+        .PullSynth => {
+            let req = example.jt4000_editor.protocol.build_pull_bank32()
+            s.tx_timer_ms = LED_PULSE_MS
+            if use_virtual_hw(s) {
+                match s.fake_hw.handle_sysex(req.view_of()) {
+                    .Some(rep) => s.push_rx_sysex(rep.view_of())
+                    .None => { s.oled_last_msg = "PULL FAILED" }
+                }
+            } else {
+                let _ = push_tx_sysex_checked(mut s, move req)
+                s.oled_last_msg = "PULLING 32 SLOTS..."
+            }
+        }
+        .OpenCommitModal => {
+            s.commit_open = true
+            s.morph_open = false
+            s.commit_target_slot = s.active_slot
+            s.commit_armed = false
+            if use_virtual_hw(s) { s.fake_hw.set_sysex_receive_mode(false) }
+            reset_commit_progress(mut s)
+        }
+        .CloseCommitModal => {
+            s.commit_open = false
+            s.commit_sending = false
+            s.commit_awaiting_verify = false
+            if use_virtual_hw(s) { s.fake_hw.set_sysex_receive_mode(false) }
+        }
+        .CommitSetBankMode { bank_mode } => {
+            s.commit_bank_mode = bank_mode
+            reset_commit_progress(mut s)
+        }
+        .CommitStepSlot { delta } => {
+            let next_i = (s.commit_target_slot.to_i32() + delta.to_i32() + 32i32) % 32i32
+            s.commit_target_slot = next_i.to_u8()
+            s.commit_bank_mode = false
+            reset_commit_progress(mut s)
+        }
+        .CommitToggleArmed => {
+            s.commit_armed = !s.commit_armed
+            if use_virtual_hw(s) { s.fake_hw.set_sysex_receive_mode(s.commit_armed) }
+            reset_commit_progress(mut s)
+        }
+        .CommitSend => {
+            if !s.commit_armed || s.commit_sending { return }
+            let frame = if s.commit_bank_mode {
+                let bvec = effective_bank_vec(s)
+                let i = 0u64
+                while i < 32u64 {
+                    s.commit_expected_bank[i] = bvec[i]
+                    i = i + 1u64
+                }
+                example.jt4000_editor.protocol.build_commit_bank32(bvec)
+            } else {
+                let cur = s.effective_patch()
+                s.commit_expected_single = cur
+                example.jt4000_editor.protocol.build_commit_single(cur)
+            }
+            if !example.jt4000_editor.protocol.validate_outbound_sysex(frame.view_of()) {
+                s.commit_status_text = "BLOCKED BY SAFETY CHECK"
+                return
+            }
+            s.tx_timer_ms = LED_PULSE_MS
+            s.commit_sending = true
+            s.commit_progress_pct = 10u8
+            s.commit_elapsed_ms = 0u32
+            s.commit_sent = false
+            s.commit_awaiting_verify = false
+            s.commit_verified = false
+            s.commit_verify_failed = false
+            s.commit_status_text = "SENDING..."
+            if use_virtual_hw(s) {
+                if !s.commit_bank_mode {
+                    s.fake_hw.select_slot(s.commit_target_slot)
+                }
+                let _ = s.fake_hw.handle_sysex(frame.view_of())
+            } else {
+                let _ = push_tx_sysex_checked(mut s, move frame)
+            }
+        }
+        .CommitVerify => {
+            if !s.commit_sent { return }
+            s.commit_awaiting_verify = true
+            s.commit_verified = false
+            s.commit_verify_failed = false
+            s.commit_status_text = "VERIFYING READ-BACK..."
+            s.tx_timer_ms = LED_PULSE_MS
+            let req = if s.commit_bank_mode {
+                example.jt4000_editor.protocol.build_pull_bank32()
+            } else {
+                example.jt4000_editor.protocol.build_pull_single()
+            }
+            if use_virtual_hw(s) {
+                if !s.commit_bank_mode {
+                    s.fake_hw.select_slot(s.commit_target_slot)
+                }
+                match s.fake_hw.handle_sysex(req.view_of()) {
+                    .Some(rep) => s.push_rx_sysex(rep.view_of())
+                    .None => {
+                        s.commit_awaiting_verify = false
+                        s.commit_verify_failed = true
+                        s.commit_status_text = "VERIFY FAILED · NO REPLY"
+                    }
+                }
+            } else {
+                let _ = push_tx_sysex_checked(mut s, move req)
+            }
+        }
+        .SetSidebarTab { tab } => {
+            s.sidebar_tab = if tab == example.jt4000_editor.contract.TAB_SYNTH32 {
+                example.jt4000_editor.contract.TAB_SYNTH32
+            } else {
+                example.jt4000_editor.contract.TAB_LIBRARY
+            }
+        }
+        .SetSearchQuery { query } => {
+            s.search_query = query.clone()
+        }
+        .SetFilterChip { chip } => {
+            s.active_chip = if chip <= example.jt4000_editor.contract.CHIP_FAV {
+                chip
+            } else {
+                example.jt4000_editor.contract.CHIP_ALL
+            }
+        }
+        .AuditionPatch { patch_id } => {
+            match s.lib.get_patch(patch_id) {
+                .Some(p) => load_patch_audition(mut s, p, patch_id)
+                .None => {}
+            }
+        }
+        .AssignPatchToSlot { patch_id, slot } => {
+            let sl = slot % 32u8
+            match s.lib.get_patch(patch_id) {
+                .Some(p) => {
+                    s.bank_slots[sl.to_u64()] = p
+                    s.bank_patch_ids[sl.to_u64()] = patch_id
+                    s.pending[sl.to_u64()] = true
+                    let sl2 = example.jt4000_editor.contract.fmt_pad2(sl.to_u32() + 1u32)
+                    s.oled_last_msg = "SLOT ${sl2} PENDING"
+                }
+                .None => {}
+            }
+        }
+        .ImportSyx => {
+            s.pending_file_action = FILE_ACTION_IMPORT_SYX
+        }
+        .ExportSyx => {
+            s.pending_file_action = FILE_ACTION_EXPORT_SINGLE_SYX
+        }
+        .BackupBank32 => {
+            s.pending_file_action = FILE_ACTION_EXPORT_BANK32_SYX
+        }
+        .StepOctave { delta } => {
+            let next = s.octave_offset.to_i32() + delta.to_i32()
+            s.octave_offset = if next < -2i32 { -2i8 } else if next > 2i32 { 2i8 } else { next.to_i8() }
+        }
+        .NoteOn { key_idx } => {
+            let k = if key_idx > 36u8 { 36u8 } else { key_idx }
+            let note_i = 36i32 + s.octave_offset.to_i32() * 12i32 + k.to_i32()
+            let note = if note_i < 0i32 { 0u8 } else if note_i > 127i32 { 127u8 } else { note_i.to_u8() }
+            s.active_note = k.to_i32()
+            s.active_notes_mask = s.active_notes_mask | (1u64 << k.to_u64())
+            let ch0 = (s.midi_channel - 1u8) & 15u8
+            push_tx_midi_imm(mut s, 0x90u8 | ch0, note, 100u8)
+            s.tx_timer_ms = LED_PULSE_MS
+        }
+        .NoteOff { key_idx } => {
+            let k = if key_idx > 36u8 { 36u8 } else { key_idx }
+            if !s.hold {
+                let bit = 1u64 << k.to_u64()
+                s.active_notes_mask = s.active_notes_mask & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit)
+                if s.active_note == k.to_i32() { s.active_note = -1i32 }
+                let note_i = 36i32 + s.octave_offset.to_i32() * 12i32 + k.to_i32()
+                let note = if note_i < 0i32 { 0u8 } else if note_i > 127i32 { 127u8 } else { note_i.to_u8() }
+                let ch0 = (s.midi_channel - 1u8) & 15u8
+                push_tx_midi_imm(mut s, 0x80u8 | ch0, note, 0u8)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Host Bridge Hooks (MIDI/SysEx Queues, Ports, Tick, `.syx` Import/Export)
+// ============================================================================
+
+/// Pops next due 3-byte MIDI message (immediate notes/hold first, then paced CCs).
+pub fn JT4000Shared.pop_tx_midi(mut s: JT4000Shared) -> Option<(u8, u8, u8)> {
+    if s.tx_midi_count > 0u64 {
+        let idx = s.tx_midi_head
+        let st = s.tx_midi_st[idx]
+        let d1 = s.tx_midi_d1[idx]
+        let d2 = s.tx_midi_d2[idx]
+        s.tx_midi_head = (idx + 1u64) & TX_MIDI_RING_MASK
+        s.tx_midi_count = s.tx_midi_count - 1u64
+        if use_virtual_hw(s) {
+            s.fake_hw.handle_midi_3b(st, d1, d2)
+        }
+        return .Some((st, d1, d2))
+    }
+    let ch0 = (s.midi_channel - 1u8) & 15u8
+    match s.cc_pacer.pop_due(ch0) {
+        .Some((st, d1, d2)) => {
+            s.tx_timer_ms = LED_PULSE_MS
+            if use_virtual_hw(s) {
+                s.fake_hw.handle_midi_3b(st, d1, d2)
+            }
+            .Some((st, d1, d2))
+        }
+        .None => .None
+    }
+}
+
+/// Pops next validated outbound SysEx frame (guaranteed non-`0x02`!).
+pub fn JT4000Shared.pop_tx_sysex(mut s: JT4000Shared) -> Option<Vec<u8>> {
+    while s.tx_sysex_head < s.tx_sysex_queue.len() {
+        let idx = s.tx_sysex_head
+        s.tx_sysex_head = idx + 1u64
+        let n = s.tx_sysex_queue[idx].len()
+        let copy = Vec.with_capacity<u8>(n)
+        let i = 0u64
+        while i < n {
+            copy.push(s.tx_sysex_queue[idx][i])
+            i = i + 1u64
+        }
+        if s.tx_sysex_head >= s.tx_sysex_queue.len() {
+            s.tx_sysex_queue.clear()
+            s.tx_sysex_head = 0u64
+        }
+        if example.jt4000_editor.protocol.validate_outbound_sysex(copy.view_of()) {
+            return .Some(move copy)
+        }
+    }
+    .None
+}
+
+/// Processes an inbound SysEx reply (`09` FW, `05` Model, `15..17` Single, `10..12` Bank32).
+pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
+    s.rx_timer_ms = LED_PULSE_MS
+    match example.jt4000_editor.protocol.parse_inbound_sysex(data) {
+        .FirmwareVersion { major, minor, patch } => {
+            s.fw_major = major
+            s.fw_minor = minor
+            s.fw_patch = patch
+            let fw = example.jt4000_editor.protocol.format_fw_version(major, minor, patch)
+            s.oled_last_msg = "FW ${fw} DETECTED"
+        }
+        .ModelCode { code } => {
+            s.oled_last_msg = "MODEL: ${code}"
+        }
+        .SinglePreset { patch, checksum } => {
+            if s.commit_awaiting_verify && !s.commit_bank_mode {
+                s.commit_awaiting_verify = false
+                if example.jt4000_editor.protocol.presets_equal_64(patch, s.commit_expected_single) {
+                    s.commit_verified = true
+                    s.commit_verify_failed = false
+                    let hx = example.jt4000_editor.contract.fmt_hex2(checksum)
+                    s.commit_status_text = "VERIFIED · CHECKSUM ${hx}"
+                    let sl = s.commit_target_slot.to_u64()
+                    s.bank_slots[sl] = patch
+                    s.pending[sl] = false
+                    if s.commit_target_slot == s.active_slot {
+                        s.edited = false
+                    }
+                    let sl2 = example.jt4000_editor.contract.fmt_pad2(s.commit_target_slot.to_u32() + 1u32)
+                    s.oled_last_msg = "VERIFIED SLOT ${sl2}  CS ${hx}"
+                } else {
+                    s.commit_verified = false
+                    s.commit_verify_failed = true
+                    s.commit_status_text = "VERIFY FAILED · CHECK SCREEN"
+                    s.oled_last_msg = "VERIFY MISMATCH!"
+                }
+            } else {
+                let sl = s.active_slot.to_u64()
+                s.bank_slots[sl] = patch
+                s.pending[sl] = false
+                s.buf_a = patch
+                s.buf_b = patch
+                s.ab_is_b = false
+                s.edited = false
+                s.morph_active = false
+                s.last_sent_patch = patch
+                sync_patch_to_store(s, patch, .BulkSync)
+                let sl2 = example.jt4000_editor.contract.fmt_pad2(s.active_slot.to_u32() + 1u32)
+                s.oled_last_msg = "PULLED SLOT ${sl2}  75 B"
+            }
+        }
+        .Bank32 { patches, checksum } => {
+            if s.commit_awaiting_verify && s.commit_bank_mode {
+                s.commit_awaiting_verify = false
+                let all_ok = patches.len() >= 32u64
+                let i = 0u64
+                while all_ok && i < 32u64 {
+                    if !example.jt4000_editor.protocol.presets_equal_64(patches[i], s.commit_expected_bank[i]) {
+                        all_ok = false
+                    }
+                    i = i + 1u64
+                }
+                if all_ok {
+                    s.commit_verified = true
+                    s.commit_verify_failed = false
+                    let hx = example.jt4000_editor.contract.fmt_hex2(checksum)
+                    s.commit_status_text = "VERIFIED · CHECKSUM ${hx}"
+                    let j = 0u64
+                    while j < 32u64 {
+                        s.bank_slots[j] = patches[j]
+                        s.pending[j] = false
+                        j = j + 1u64
+                    }
+                    s.edited = false
+                    s.oled_last_msg = "VERIFIED 32 SLOTS  CS ${hx}"
+                } else {
+                    s.commit_verified = false
+                    s.commit_verify_failed = true
+                    s.commit_status_text = "VERIFY FAILED · CHECK SCREEN"
+                    s.oled_last_msg = "BANK VERIFY MISMATCH!"
+                }
+            } else {
+                let i = 0u64
+                while i < 32u64 && i < patches.len() {
+                    s.bank_slots[i] = patches[i]
+                    s.pending[i] = false
+                    i = i + 1u64
+                }
+                let cur = s.bank_slots[s.active_slot.to_u64()]
+                s.buf_a = cur
+                s.buf_b = cur
+                s.ab_is_b = false
+                s.edited = false
+                s.morph_active = false
+                s.last_sent_patch = cur
+                sync_patch_to_store(s, cur, .BulkSync)
+                s.oled_last_msg = "PULLED 32 SLOTS  2058 B"
+            }
+        }
+        .BadChecksum { cmd: _, expected: _, got: _ } => {
+            if s.commit_awaiting_verify {
+                s.commit_awaiting_verify = false
+                s.commit_verify_failed = true
+                s.commit_status_text = "VERIFY FAILED · BAD CHECKSUM"
+            }
+            s.oled_last_msg = "RX SYSEX BAD CHECKSUM"
+        }
+        .Unknown => {}
+    }
+}
+
+/// Replaces discovered hardware port list from OS CoreMIDI/ALSA/WinMM.
+pub fn JT4000Shared.set_hw_ports(mut s: JT4000Shared, names: Vec<str>) {
+    let prev_name = if s.selected_port.to_u64() < s.port_names.len() {
+        s.port_names[s.selected_port.to_u64()].clone()
+    } else {
+        ""
+    }
+    let next_ports = Vec.with_capacity<str>(names.len() + 1u64)
+    let i = 0u64
+    while i < names.len() {
+        next_ports.push(names[i].clone())
+        i = i + 1u64
+    }
+    if next_ports.len() == 0u64 {
+        next_ports.push("NO DEVICE")
+    }
+    let next_sel = 0u32
+    if prev_name.len() > 0u64 {
+        let j = 0u64
+        while j < next_ports.len() {
+            if next_ports[j] == prev_name {
+                next_sel = j.to_u32()
+                break
+            }
+            j = j + 1u64
+        }
+    }
+    let same_active = s.hw_ports_synced
+        && next_sel.to_u64() < next_ports.len()
+        && next_ports[next_sel.to_u64()] == prev_name
+    s.port_names = move next_ports
+    s.selected_port = next_sel
+    s.hw_ports_synced = true
+    if !same_active && !use_virtual_hw(s) {
+        let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_fw())
+        let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_model())
+        s.tx_timer_ms = LED_PULSE_MS
+    }
+}
+
+/// Advances LED timers, CC pacer cooldown, and Guided Commit progress animation by `dt_ms`.
+pub fn JT4000Shared.tick_ms(mut s: JT4000Shared, dt_ms: u32) {
+    if dt_ms >= s.tx_timer_ms { s.tx_timer_ms = 0u32 } else { s.tx_timer_ms = s.tx_timer_ms - dt_ms }
+    if dt_ms >= s.rx_timer_ms { s.rx_timer_ms = 0u32 } else { s.rx_timer_ms = s.rx_timer_ms - dt_ms }
+    s.cc_pacer.tick_ms(dt_ms)
+
+    if s.commit_sending {
+        s.commit_elapsed_ms = s.commit_elapsed_ms + dt_ms
+        let total = if s.commit_bank_mode { COMMIT_BANK_MS } else { COMMIT_SINGLE_MS }
+        if s.commit_elapsed_ms >= total {
+            s.commit_progress_pct = 100u8
+            s.commit_sending = false
+            s.commit_sent = true
+            s.commit_status_text = "SENT · NOT VERIFIED"
+            s.oled_last_msg = if s.commit_bank_mode { "BANK SENT · VERIFY!" } else { "SLOT SENT · VERIFY!" }
+        } else {
+            let pct = 10u32 + (s.commit_elapsed_ms * 90u32) / total
+            s.commit_progress_pct = if pct > 99u32 { 99u8 } else { pct.to_u8() }
+        }
+    }
+}
+
+/// Pops pending host file-dialog action (`0=None, 1=Import, 2=ExportSingle, 3=ExportBank32`).
+pub fn JT4000Shared.pop_file_action(mut s: JT4000Shared) -> u32 {
+    let act = s.pending_file_action
+    s.pending_file_action = FILE_ACTION_NONE
+    act
+}
+
+/// Imports a `.syx` single preset (75 B) or 32-slot bank (2,058 B) from disk.
+pub fn JT4000Shared.apply_imported_syx(mut s: JT4000Shared, data: [u8]) -> bool {
+    match example.jt4000_editor.library.import_syx_bytes(data) {
+        .Single { patch } => {
+            let new_id = s.lib.add_patch(patch, "IMP")
+            load_patch_audition(mut s, patch, new_id)
+            s.rx_timer_ms = LED_PULSE_MS
+            let nm = patch.name_trimmed()
+            s.oled_last_msg = "IMPORTED ${nm}"
+            true
+        }
+        .Bank32 { patches } => {
+            let i = 0u64
+            while i < 32u64 && i < patches.len() {
+                let p = patches[i]
+                let new_id = s.lib.add_patch(p, "IMP")
+                s.bank_slots[i] = p
+                s.bank_patch_ids[i] = new_id
+                s.pending[i] = true
+                i = i + 1u64
+            }
+            s.active_slot = 0u8
+            load_patch_audition(mut s, s.bank_slots[0], s.bank_patch_ids[0])
+            s.rx_timer_ms = LED_PULSE_MS
+            s.oled_last_msg = "IMPORTED 32-SLOT BANK"
+            true
+        }
+        .Invalid => {
+            s.oled_last_msg = "INVALID .SYX FILE"
+            false
+        }
+    }
+}
+
+/// Builds a `.syx` payload for export (`kind == 3` -> 2,058 B bank32; else 75 B single).
+pub fn JT4000Shared.build_export_syx(s: JT4000Shared, kind: u32) -> Vec<u8> {
+    if kind == FILE_ACTION_EXPORT_BANK32_SYX {
+        let bvec = effective_bank_vec(s)
+        return example.jt4000_editor.library.export_bank32_syx(bvec)
+    }
+    example.jt4000_editor.library.export_single_syx(s.effective_patch())
+}
+
+// ============================================================================
+// 9. Binary State Save / Restore (Preserves Bank, A/B, Favorites, Locks, Custom Lib)
+// ============================================================================
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn push_patch_64(mut out: Vec<u8>, p: example.jt4000_editor.contract.JT4000Patch) {
+    let raw = example.jt4000_editor.protocol.encode_preset_64(p)
+    let i = 0u64
+    while i < 64u64 { out.push(raw[i]); i = i + 1u64 }
+}
+
+priv fn read_patch_64(b: [u8], off: u64) -> example.jt4000_editor.contract.JT4000Patch {
+    let raw: [u8; 64] = [0u8; 64]
+    let i = 0u64
+    while i < 64u64 { raw[i] = b[off + i]; i = i + 1u64 }
+    example.jt4000_editor.protocol.decode_preset_64(raw)
+}
+
+/// Encodes complete editor/librarian state payload for `"BDSP"` CRC32 framing:
+/// header flags, locks, pending mask, A/B buffers, 32-slot bank + IDs, favorites, & custom patches.
+pub fn encode_state_payload(s: JT4000Shared) -> Vec<u8> {
+    let seeded_n = example.jt4000_editor.library.SEEDED_TOTAL_COUNT.to_u64()
+    let lib_n = s.lib.entries.len()
+    let custom_n = if lib_n > seeded_n { lib_n - seeded_n } else { 0u64 }
+    let est = 32u64 + 64u64 * 34u64 + 128u64 + lib_n + custom_n * 66u64
+    let out = Vec.with_capacity<u8>(est)
+
+    // Magic "JT4K" + format v1
+    out.push(74u8); out.push(84u8); out.push(52u8); out.push(75u8)
+    let flags: u8 = (if s.ab_is_b { 1u8 } else { 0u8 })
+        | (if s.edited { 2u8 } else { 0u8 })
+        | (if s.morph_active { 4u8 } else { 0u8 })
+        | (if s.hold { 8u8 } else { 0u8 })
+    out.push(flags)
+    out.push(s.active_slot)
+    out.push(s.midi_channel)
+    out.push(s.morph_pct)
+    out.push(s.mod_wheel)
+    out.push((s.octave_offset.to_i32() + 2i32).to_u8())
+    push_u16_le(mut out, s.cc_pacer.spacing_ms.to_u16())
+
+    let lock_mask = 0u16
+    let li = 0u64
+    while li < 9u64 {
+        if s.locks[li] { lock_mask = lock_mask | (1u16 << li.to_u16()) }
+        li = li + 1u64
+    }
+    push_u16_le(mut out, lock_mask)
+
+    let pend_mask = 0u32
+    let pi = 0u64
+    while pi < 32u64 {
+        if s.pending[pi] { pend_mask = pend_mask | (1u32 << pi.to_u32()) }
+        pi = pi + 1u64
+    }
+    push_u32_le(mut out, pend_mask)
+    push_u32_le(mut out, s.cur_patch_id)
+
+    // A/B buffers (128 B)
+    push_patch_64(mut out, s.buf_a)
+    push_patch_64(mut out, s.buf_b)
+
+    // 32-slot EEPROM bank (2,048 B) + patch IDs (128 B)
+    let bi = 0u64
+    while bi < 32u64 {
+        push_patch_64(mut out, s.bank_slots[bi])
+        bi = bi + 1u64
+    }
+    let bj = 0u64
+    while bj < 32u64 {
+        push_u32_le(mut out, s.bank_patch_ids[bj])
+        bj = bj + 1u64
+    }
+
+    // Seeded 40 favorites + custom library patches (beyond 40)
+    push_u32_le(mut out, seeded_n.to_u32())
+    let fi = 0u64
+    while fi < seeded_n {
+        let fav = if fi < lib_n && s.lib.entries[fi].favorite { 1u8 } else { 0u8 }
+        out.push(fav)
+        fi = fi + 1u64
+    }
+    push_u32_le(mut out, custom_n.to_u32())
+    let ci = 0u64
+    while ci < custom_n {
+        let e = s.lib.entries[seeded_n + ci]
+        let bank_tag: u8 = if e.bank_label == "IMP" { 1u8 } else { 0u8 }
+        out.push(bank_tag)
+        out.push(if e.favorite { 1u8 } else { 0u8 })
+        push_patch_64(mut out, e.patch)
+        ci = ci + 1u64
+    }
+    move out
+}
+
+/// Restores complete editor/librarian state payload; rejects corrupt payloads without clobbering.
+pub fn decode_state_payload(mut s: JT4000Shared, payload: [u8]) -> bool {
+    let min_len = 22u64 + 128u64 + 2048u64 + 128u64 + 4u64 + 40u64 + 4u64
+    if payload.len() < min_len { return false }
+    if payload[0] != 74u8 || payload[1] != 84u8 || payload[2] != 52u8 || payload[3] != 75u8 {
+        return false
+    }
+
+    let flags = payload[4]
+    let slot = payload[5]
+    let ch = payload[6]
+    let mpct = payload[7]
+    let mw = payload[8] & 127u8
+    let oct_enc = payload[9]
+    let pacing = read_u16_le(payload, 10u64)
+    let lock_mask = read_u16_le(payload, 12u64)
+    let pend_mask = read_u32_le(payload, 14u64)
+    let cur_pid = read_u32_le(payload, 18u64)
+    if slot >= 32u8 || ch < 1u8 || ch > 16u8 || mpct > 100u8 || oct_enc > 4u8 {
+        return false
+    }
+
+    let off = 22u64
+    let ba = read_patch_64(payload, off); off = off + 64u64
+    let bb = read_patch_64(payload, off); off = off + 64u64
+
+    let next_bank: [example.jt4000_editor.contract.JT4000Patch; 32] =
+        [example.jt4000_editor.contract.JT4000Patch.init_patch(); 32]
+    let bi = 0u64
+    while bi < 32u64 {
+        next_bank[bi] = read_patch_64(payload, off)
+        off = off + 64u64
+        bi = bi + 1u64
+    }
+    let next_ids: [u32; 32] = [0u32; 32]
+    let bj = 0u64
+    while bj < 32u64 {
+        next_ids[bj] = read_u32_le(payload, off)
+        off = off + 4u64
+        bj = bj + 1u64
+    }
+
+    let fav_n = read_u32_le(payload, off).to_u64(); off = off + 4u64
+    if off + fav_n + 4u64 > payload.len() { return false }
+    let fav_off = off
+    off = off + fav_n
+
+    let custom_n = read_u32_le(payload, off).to_u64(); off = off + 4u64
+    if custom_n > 2048u64 || off + custom_n * 66u64 > payload.len() { return false }
+
+    // Rebuild seeded + custom library atomically
+    let next_lib = example.jt4000_editor.library.JT4000Library.seeded()
+    let fi = 0u64
+    while fi < fav_n && fi < next_lib.entries.len() {
+        next_lib.entries[fi].favorite = payload[fav_off + fi] != 0u8
+        fi = fi + 1u64
+    }
+    let ci = 0u64
+    while ci < custom_n {
+        let bank_tag = payload[off]
+        let is_fav = payload[off + 1u64] != 0u8
+        let cp = read_patch_64(payload, off + 2u64)
+        off = off + 66u64
+        let lbl = if bank_tag == 1u8 { "IMP" } else { "USER" }
+        let cid = next_lib.add_patch(cp, lbl)
+        next_lib.entries[cid.to_u64()].favorite = is_fav
+        ci = ci + 1u64
+    }
+
+    // Commit decoded state
+    s.ab_is_b = (flags & 1u8) != 0u8
+    s.edited = (flags & 2u8) != 0u8
+    s.morph_active = (flags & 4u8) != 0u8
+    s.hold = (flags & 8u8) != 0u8
+    s.active_slot = slot
+    s.midi_channel = ch
+    s.fake_hw.midi_channel = ch - 1u8
+    s.morph_pct = mpct
+    s.mod_wheel = mw
+    s.octave_offset = (oct_enc.to_i32() - 2i32).to_i8()
+    s.cc_pacer.set_spacing_ms(pacing.to_u32())
+    s.cur_patch_id = if cur_pid.to_u64() < next_lib.entries.len() { cur_pid } else { 0u32 }
+
+    let li = 0u64
+    while li < 9u64 {
+        s.locks[li] = (lock_mask & (1u16 << li.to_u16())) != 0u16
+        li = li + 1u64
+    }
+    let pi = 0u64
+    while pi < 32u64 {
+        s.pending[pi] = (pend_mask & (1u32 << pi.to_u32())) != 0u32
+        pi = pi + 1u64
+    }
+
+    s.buf_a = ba
+    s.buf_b = bb
+    s.bank_slots = next_bank
+    s.bank_patch_ids = next_ids
+    s.lib = move next_lib
+
+    let eff = s.effective_patch()
+    s.last_sent_patch = eff
+    sync_patch_to_store(s, eff, .StateRestore)
+    sync_param_to_store(s, example.jt4000_editor.contract.PARAM_MOD_WHEEL, s.mod_wheel.to_f64(), .StateRestore)
+    sync_param_to_store(s, example.jt4000_editor.contract.PARAM_HOLD, if s.hold { 1.0 } else { 0.0 }, .StateRestore)
+    sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, s.active_slot.to_f64(), .StateRestore)
+    sync_param_to_store(s, example.jt4000_editor.contract.PARAM_MIDI_CHANNEL, (s.midi_channel - 1u8).to_f64(), .StateRestore)
+    sync_param_to_store(s, example.jt4000_editor.contract.PARAM_CC_PACING_MS, s.cc_pacer.spacing_ms.to_f64(), .StateRestore)
+    true
+}
+
+pub fn save_bdsp_state(s: JT4000Shared) -> Vec<u8> {
+    let payload = encode_state_payload(s)
+    blood_dsp_params.state.encode_bdsp_frame(STATE_SCHEMA_VER, payload.view_of())
+}
+
+pub fn load_bdsp_state(mut s: JT4000Shared, raw: [u8]) -> bool {
+    match blood_dsp_params.state.decode_bdsp_frame(raw) {
+        .Some((ver, payload)) => {
+            if ver != STATE_SCHEMA_VER { return false }
+            decode_state_payload(mut s, payload.view_of())
+        }
+        .None => false
+    }
+}
+
+// ============================================================================
+// 10. Real-Time Audio Processing (`JT4000Audio` & `JT4000Plugin.process`, `@budget(0)`)
+// ============================================================================
+
+pub fn JT4000Audio.prepare(mut a: JT4000Audio, sample_rate: f64) {
+    a.dsp.prepare(sample_rate)
+    a.sync_from_store_rt()
+}
+
+pub fn JT4000Audio.reset(mut a: JT4000Audio) {
+    a.dsp.reset()
+    a.sync_from_store_rt()
+}
+
+priv fn denorm_param_rt(id: u32, norm: f32) -> u8 {
+    let n = blood_dsp_core.math.clamp_f32(norm, 0.0f32, 1.0f32)
+    let hi = example.jt4000_editor.contract.param_max(id).to_f32()
+    let lo = if id == example.jt4000_editor.contract.PARAM_CC_PACING_MS { 25.0f32 } else { 0.0f32 }
+    let r = std.f32.round(lo + (hi - lo) * n).to_i32()
+    let mx = hi.to_i32()
+    if r < 0i32 { 0u8 } else if r > mx { mx.to_u8() } else { r.to_u8() }
+}
+
+/// Drains dirty parameters from lock-free `ParamStore` into `JT4000SynthDsp` with ZERO allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn JT4000Audio.sync_from_store_rt(mut a: JT4000Audio) {
+    let lg = a.last_gen
+    let ids: [u32; 36] = [0u32; 36]
+    let vals: [u8; 36] = [0u8; 36]
+    let cnt = 0u64
+    match a.store {
+        .Some(sh) => {
+            std.sync.Shared.with(sh, { st =>
+                st.drain_dirty(mut lg, { slot, norm, _mmod, _src =>
+                    if cnt < 36u64 {
+                        let id = slot.to_u32()
+                        ids[cnt] = id
+                        vals[cnt] = denorm_param_rt(id, norm)
+                        cnt = cnt + 1u64
+                    }
+                })
+            })
+        }
+        .None => {}
+    }
+    a.last_gen = lg
+    let i = 0u64
+    while i < cnt {
+        let id = ids[i]
+        let v = vals[i]
+        if id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+            a.dsp.values[id.to_u64()] = v
+        } else if id == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+            a.dsp.mod_wheel = v
+        } else if id == example.jt4000_editor.contract.PARAM_HOLD {
+            a.dsp.set_hold(v != 0u8)
+        }
+        i = i + 1u64
+    }
+}
+
+/// Handles a single `AudioEvent` in real time (`@budget(0)` zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn JT4000Audio.handle_event_rt(mut a: JT4000Audio, ev: blood_dsp_core.events.AudioEvent) {
+    match ev.kind {
+        .ParamValue { param_id, plain_or_norm } => {
+            if param_id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                let hi = example.jt4000_editor.contract.param_max(param_id).to_f64()
+                let v = std.f64.round(blood_dsp_core.math.clamp_f64(plain_or_norm, 0.0, hi)).to_u8()
+                a.dsp.values[param_id.to_u64()] = v
+            } else if param_id == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+                a.dsp.mod_wheel = std.f64.round(blood_dsp_core.math.clamp_f64(plain_or_norm, 0.0, 127.0)).to_u8()
+            } else if param_id == example.jt4000_editor.contract.PARAM_HOLD {
+                a.dsp.set_hold(plain_or_norm >= 0.5)
+            }
+        }
+        .NoteOn { port: _, channel: _, key, note_id: _, velocity } => {
+            if key >= 0i16 && key <= 127i16 {
+                a.dsp.note_on(key.to_u8(), velocity)
+            }
+        }
+        .NoteOff { port: _, channel: _, key, note_id: _, velocity: _ } => {
+            if key >= 0i16 && key <= 127i16 {
+                a.dsp.note_off(key.to_u8())
+            }
+        }
+        .NoteChoke { port: _, channel: _, key, note_id: _ } => {
+            if key >= 0i16 && key <= 127i16 {
+                a.dsp.note_off(key.to_u8())
+            } else {
+                a.dsp.all_notes_off()
+            }
+        }
+        .Midi1 { port: _, status, data1, data2 } => {
+            let st = status & 0xF0u8
+            let d1 = data1 & 127u8
+            let d2 = data2 & 127u8
+            if st == 0x90u8 && d2 > 0u8 {
+                a.dsp.note_on(d1, d2.to_f32() / 127.0f32)
+            } else if st == 0x80u8 || (st == 0x90u8 && d2 == 0u8) {
+                a.dsp.note_off(d1)
+            } else if st == 0xB0u8 {
+                if d1 == 1u8 {
+                    a.dsp.mod_wheel = d2
+                } else if d1 == 64u8 {
+                    a.dsp.set_hold(d2 >= 64u8)
+                } else if d1 == 120u8 || d1 == 123u8 {
+                    a.dsp.all_notes_off()
+                } else {
+                    match example.jt4000_editor.protocol.cc_to_param(d1) {
+                        .Some(pid) => {
+                            if pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                                a.dsp.values[pid.to_u64()] = example.jt4000_editor.protocol.decode_cc_value(pid, d2)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Plugin facade implementing Blood DSP's 36-param hardware-editor + preview-synth interface.
+pub struct JT4000Plugin {}
+
+pub fn JT4000Plugin.meta() -> blood_dsp_plugin.meta.PluginMeta {
+    plugin_meta()
+}
+
+pub fn JT4000Plugin.param_count() -> u32 {
+    example.jt4000_editor.contract.TOTAL_PARAM_COUNT
+}
+
+pub fn JT4000Plugin.param_spec(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    param_spec_of(id)
+}
+
+pub fn JT4000Plugin.param_table() -> blood_dsp_params.spec.ParamTable {
+    build_param_table()
+}
+
+pub fn JT4000Plugin.remote_controls() -> blood_dsp_params.remote_controls.RemoteControlBank {
+    build_remote_control_pages()
+}
+
+/// Zero-allocation `@budget(0)` real-time block processor for the 4-voice paraphonic preview synth.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn JT4000Plugin.process(
+    mut audio: JT4000Audio,
+    events: blood_dsp_core.events.EventBuffer,
+    mut out_l: Vec<f32>,
+    mut out_r: Vec<f32>,
+    frames: u64,
+) -> blood_dsp_core.events.ProcessStatus {
+    audio.sync_from_store_rt()
+    let ev_n = events.items.len()
+    let ev_idx = 0u64
+    let n_l = out_l.len()
+    let n_r = out_r.len()
+    let n = frames
+    if n_l < n { n = n_l }
+    if n_r < n { n = n_r }
+
+    let i = 0u64
+    while i < n {
+        while ev_idx < ev_n {
+            let ev = events.items[ev_idx]
+            if ev.sample_offset.to_u64() > i { break }
+            audio.handle_event_rt(ev)
+            ev_idx = ev_idx + 1u64
+        }
+        let (sl, sr) = audio.dsp.tick()
+        out_l[i] = sl
+        out_r[i] = sr
+        i = i + 1u64
+    }
+    while ev_idx < ev_n {
+        audio.handle_event_rt(events.items[ev_idx])
+        ev_idx = ev_idx + 1u64
+    }
+    if audio.dsp.active_voice_count() > 0u32 {
+        .Normal
+    } else {
+        .ContinueIfNotQuiet
+    }
+}
