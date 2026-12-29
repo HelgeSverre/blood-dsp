@@ -1,0 +1,143 @@
+namespace blood_dsp_core.osc
+
+@derive(Copy, Eq)
+pub enum WaveShape {
+    Sine
+    Saw
+    Pulse
+    Square303
+    Triangle
+}
+
+/// Polynomial Band-Limited Step (PolyBLEP) residual in f64 for step +2 at phase 0.
+pub fn poly_blep_f64(t: f64, dt: f64) -> f64 {
+    if t < dt {
+        let u = t / dt
+        return u + u - u * u - 1.0
+    }
+    if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        return u * u + u + u + 1.0
+    }
+    0.0
+}
+
+/// Anti-aliased PolyBLEP oscillator supporting Sine, Saw, Pulse, TB-303 shaped square,
+/// and leaky-integrated Triangle with Nyquist fadeout guard.
+pub struct PolyBlepOsc {
+    pub sample_rate: f64
+    pub phase: f64
+    pub tri_state: f64
+}
+
+pub fn PolyBlepOsc.new(sample_rate: f64) -> PolyBlepOsc {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    PolyBlepOsc { sample_rate: sr, phase: 0.0, tri_state: 0.0 }
+}
+
+pub fn PolyBlepOsc.prepare(mut o: PolyBlepOsc, sample_rate: f64) {
+    o.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+}
+
+pub fn PolyBlepOsc.reset(mut o: PolyBlepOsc, phase: f64) {
+    o.phase = phase
+    o.tri_state = 0.0
+}
+
+/// Generates one sample at normalized phase increment `dt = freq / sr`.
+/// For `Square303`, `width` is the pitch-dependent hardware pulse width (~0.45..0.71).
+pub fn PolyBlepOsc.next_inc(mut o: PolyBlepOsc, shape: WaveShape, increment: f64, width: f64) -> f64 {
+    let dt = blood_dsp_core.math.clamp_f64(increment, 1.0e-7, 0.5)
+    let t = o.phase
+    o.phase = o.phase + dt
+    if o.phase >= 1.0 { o.phase = o.phase - 1.0 }
+
+    match shape {
+        .Sine => std.f64.sin(6.28318530717958647692 * t)
+        .Saw => 2.0 * t - 1.0 - poly_blep_f64(t, dt)
+        .Pulse => {
+            let w = blood_dsp_core.math.clamp_f64(width, 0.02, 0.98)
+            let sq = if t < w { 1.0 } else { -1.0 }
+            let fall = if t - w < 0.0 { t - w + 1.0 } else { t - w }
+            sq + poly_blep_f64(t, dt) - poly_blep_f64(fall, dt)
+        }
+        .Square303 => {
+            let w = blood_dsp_core.math.clamp_f64(width, 0.05, 0.95)
+            let sq = if t < w { 1.0 } else { -1.0 }
+            let fall = if t - w < 0.0 { t - w + 1.0 } else { t - w }
+            let blep_sq = sq + poly_blep_f64(t, dt) - poly_blep_f64(fall, dt)
+            std.f64.tanh(1.5 * blep_sq)
+        }
+        .Triangle => {
+            let sq = if t < 0.5 { 1.0 } else { -1.0 }
+            let fall = if t - 0.5 < 0.0 { t + 0.5 } else { t - 0.5 }
+            let blep_sq = sq + poly_blep_f64(t, dt) - poly_blep_f64(fall, dt)
+            o.tri_state = blood_dsp_core.math.flush_denormal_f64(dt * blep_sq + (1.0 - dt) * o.tri_state)
+            o.tri_state * 4.0
+        }
+    }
+}
+
+pub fn PolyBlepOsc.next_hz(mut o: PolyBlepOsc, shape: WaveShape, freq_hz: f64, width: f64) -> f64 {
+    o.next_inc(shape, freq_hz / o.sample_rate, width)
+}
+
+/// Deterministic zero-alloc noise generator: White (SplitMix64), Paul Kellet 7-pole Pink,
+/// and 31-bit clocked LFSR (TR-909 percussion noise).
+pub struct NoiseGen {
+    pub rng_state: u64
+    pub lfsr: u32
+    pub pink_b: [f32; 7]
+}
+
+pub fn NoiseGen.new(seed: u64) -> NoiseGen {
+    let s = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    NoiseGen {
+        rng_state: s
+        lfsr: 0x7FFF_FFFFu32
+        pink_b: [0.0f32; 7]
+    }
+}
+
+pub fn NoiseGen.reset(mut n: NoiseGen, seed: u64) {
+    n.rng_state = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    n.lfsr = 0x7FFF_FFFFu32
+    let i = 0u64
+    while i < 7u64 {
+        n.pink_b[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn NoiseGen.next_white(mut n: NoiseGen) -> f32 {
+    n.rng_state = n.rng_state + 0x9E37_79B9_7F4A_7C15u64
+    let z = n.rng_state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31u64)
+    let u = ((z >> 40u64).to_f32()) * (1.0f32 / 16777216.0f32)
+    u * 2.0f32 - 1.0f32
+}
+
+pub fn NoiseGen.next_pink(mut n: NoiseGen) -> f32 {
+    let w = n.next_white()
+    n.pink_b[0] = blood_dsp_core.math.flush_denormal_f32(0.99886f32 * n.pink_b[0] + w * 0.0555179f32)
+    n.pink_b[1] = blood_dsp_core.math.flush_denormal_f32(0.99332f32 * n.pink_b[1] + w * 0.0750759f32)
+    n.pink_b[2] = blood_dsp_core.math.flush_denormal_f32(0.96900f32 * n.pink_b[2] + w * 0.1538520f32)
+    n.pink_b[3] = blood_dsp_core.math.flush_denormal_f32(0.86650f32 * n.pink_b[3] + w * 0.3104856f32)
+    n.pink_b[4] = blood_dsp_core.math.flush_denormal_f32(0.55000f32 * n.pink_b[4] + w * 0.5329522f32)
+    n.pink_b[5] = blood_dsp_core.math.flush_denormal_f32(-0.7616f32 * n.pink_b[5] - w * 0.0168980f32)
+    let out = n.pink_b[0] + n.pink_b[1] + n.pink_b[2] + n.pink_b[3] + n.pink_b[4] + n.pink_b[5] + n.pink_b[6] + w * 0.5362f32
+    n.pink_b[6] = w * 0.115926f32
+    out * 0.11f32
+}
+
+@overflow(wrap)
+pub fn NoiseGen.next_lfsr31(mut n: NoiseGen) -> f32 {
+    // 31-bit maximal LFSR (taps 31 and 28, matching TR-909 percussion noise)
+    let bit = ((n.lfsr >> 30u32) ^ (n.lfsr >> 27u32)) & 1u32
+    n.lfsr = ((n.lfsr << 1u32) | bit) & 0x7FFF_FFFFu32
+    if n.lfsr == 0u32 { n.lfsr = 1u32 }
+    if bit != 0u32 { 1.0f32 } else { -1.0f32 }
+}

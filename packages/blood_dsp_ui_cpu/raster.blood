@@ -1,0 +1,624 @@
+namespace blood_dsp_ui_cpu.raster
+
+pub const TILE_SIZE: u32 = 32u32
+pub const TAU_F32: f32 = 6.2831853071795864769f32
+
+@derive(Copy, Eq)
+pub struct DirtyRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Generation-tracked premultiplied BGRA8 image surface (sprite layers, live canvases).
+pub struct ImageSurface {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u32>
+    pub gen: u64
+}
+
+pub fn ImageSurface.new(id: u32, width: u32, height: u32, fill_bgra: u32) -> ImageSurface {
+    let count = width.to_u64() * height.to_u64()
+    ImageSurface {
+        id
+        width
+        height
+        pixels: Vec.filled<u32>(count, fill_bgra)
+        gen: 1u64
+    }
+}
+
+pub fn ImageSurface.set_pixel(mut s: ImageSurface, x: u32, y: u32, bgra: u32) {
+    if x < s.width && y < s.height {
+        s.pixels[y.to_u64() * s.width.to_u64() + x.to_u64()] = bgra
+        s.gen = s.gen + 1u64
+    }
+}
+
+/// Pure-Blood Tier-1 SIMD CPU 2D Rasterizer with generation-keyed 32x32 dirty-tile compositor.
+pub struct CpuRenderer {
+    pub logical_w: u32
+    pub logical_h: u32
+    pub phys_w: u32
+    pub phys_h: u32
+    pub scale: f32
+    pub viewport_epoch: u64
+    pub atlas: blood_dsp_ui_cpu.font.GlyphAtlas
+    pub images: Vec<ImageSurface>
+    pub color_buf: Vec<u32> // Premultiplied BGRA8
+    pub tiles_x: u32
+    pub tiles_y: u32
+    pub prev_tile_hashes: Vec<u64>
+    pub dirty_rects: Vec<DirtyRect>
+    pub last_dirty_tiles: u64
+}
+
+pub fn CpuRenderer.new(logical_w: u32, logical_h: u32, scale: f32) -> CpuRenderer {
+    let sc = if scale > 0.25f32 { scale } else { 1.0f32 }
+    let pw = std.f32.round(logical_w.to_f32() * sc).to_u32()
+    let ph = std.f32.round(logical_h.to_f32() * sc).to_u32()
+    let epw = if pw == 0u32 { 1u32 } else { pw }
+    let eph = if ph == 0u32 { 1u32 } else { ph }
+    let tx = (epw + TILE_SIZE - 1u32) / TILE_SIZE
+    let ty = (eph + TILE_SIZE - 1u32) / TILE_SIZE
+    CpuRenderer {
+        logical_w
+        logical_h
+        phys_w: epw
+        phys_h: eph
+        scale: sc
+        viewport_epoch: 1u64
+        atlas: blood_dsp_ui_cpu.font.GlyphAtlas.new()
+        images: Vec.new<ImageSurface>()
+        color_buf: Vec.filled<u32>(epw.to_u64() * eph.to_u64(), 0u32)
+        tiles_x: tx
+        tiles_y: ty
+        prev_tile_hashes: Vec.filled<u64>(tx.to_u64() * ty.to_u64(), 0u64)
+        dirty_rects: Vec.with_capacity<DirtyRect>(32u64)
+        last_dirty_tiles: 0u64
+    }
+}
+
+pub fn CpuRenderer.resize(mut r: CpuRenderer, logical_w: u32, logical_h: u32, scale: f32) {
+    let sc = if scale > 0.25f32 { scale } else { 1.0f32 }
+    let pw = std.f32.round(logical_w.to_f32() * sc).to_u32()
+    let ph = std.f32.round(logical_h.to_f32() * sc).to_u32()
+    let epw = if pw == 0u32 { 1u32 } else { pw }
+    let eph = if ph == 0u32 { 1u32 } else { ph }
+    if epw == r.phys_w && eph == r.phys_h && sc == r.scale && logical_w == r.logical_w && logical_h == r.logical_h {
+        return
+    }
+    r.logical_w = logical_w
+    r.logical_h = logical_h
+    r.phys_w = epw
+    r.phys_h = eph
+    r.scale = sc
+    r.viewport_epoch = r.viewport_epoch + 1u64
+    r.tiles_x = (epw + TILE_SIZE - 1u32) / TILE_SIZE
+    r.tiles_y = (eph + TILE_SIZE - 1u32) / TILE_SIZE
+    r.color_buf = Vec.filled<u32>(epw.to_u64() * eph.to_u64(), 0u32)
+    r.prev_tile_hashes = Vec.filled<u64>(r.tiles_x.to_u64() * r.tiles_y.to_u64(), 0u64)
+}
+
+pub fn CpuRenderer.register_image(mut r: CpuRenderer, move surf: ImageSurface) {
+    r.images.push(move surf)
+}
+
+pub fn CpuRenderer.image_gen_of(r: CpuRenderer, image_id: u32) -> u64 {
+    let i = 0u64
+    while i < r.images.len() {
+        if r.images[i].id == image_id { return r.images[i].gen }
+        i = i + 1u64
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x1000_0000_01B3u64
+}
+
+priv fn blend_premul_bgra(dst: u32, sr: f32, sg: f32, sb: f32, sa: f32) -> u32 {
+    if sa <= 0.002f32 { return dst }
+    if sa >= 0.998f32 {
+        let ir = blood_dsp_core.math.clamp_f32(sr * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u32()
+        let ig = blood_dsp_core.math.clamp_f32(sg * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u32()
+        let ib = blood_dsp_core.math.clamp_f32(sb * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u32()
+        return ib | (ig << 8u32) | (ir << 16u32) | (255u32 << 24u32)
+    }
+    let inv = 1.0f32 - sa
+    let db = (dst & 0xFFu32).to_f32()
+    let dg = ((dst >> 8u32) & 0xFFu32).to_f32()
+    let dr = ((dst >> 16u32) & 0xFFu32).to_f32()
+    let da = ((dst >> 24u32) & 0xFFu32).to_f32()
+    let ob = blood_dsp_core.math.clamp_f32(sb * sa * 255.0f32 + db * inv + 0.5f32, 0.0f32, 255.0f32).to_u32()
+    let og = blood_dsp_core.math.clamp_f32(sg * sa * 255.0f32 + dg * inv + 0.5f32, 0.0f32, 255.0f32).to_u32()
+    let or = blood_dsp_core.math.clamp_f32(sr * sa * 255.0f32 + dr * inv + 0.5f32, 0.0f32, 255.0f32).to_u32()
+    let oa = blood_dsp_core.math.clamp_f32(sa * 255.0f32 + da * inv + 0.5f32, 0.0f32, 255.0f32).to_u32()
+    ob | (og << 8u32) | (or << 16u32) | (oa << 24u32)
+}
+
+/// Analytical rounded-box SDF (exact Euclidean corner rounding).
+priv fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, rad: f32) -> f32 {
+    let r = if rad < hx && rad < hy { rad } else if hx < hy { hx } else { hy }
+    let qx = std.f32.abs(px - cx) - (hx - r)
+    let qy = std.f32.abs(py - cy) - (hy - r)
+    let ox = if qx > 0.0f32 { qx } else { 0.0f32 }
+    let oy = if qy > 0.0f32 { qy } else { 0.0f32 }
+    let outside = std.f32.sqrt(ox * ox + oy * oy)
+    let inside = if qx > qy { (if qx < 0.0f32 { qx } else { 0.0f32 }) } else { (if qy < 0.0f32 { qy } else { 0.0f32 }) }
+    outside + inside - r
+}
+
+/// Analytical capsule SDF for anti-aliased line segment.
+priv fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let dot_ba = bax * bax + bay * bay
+    let h = if dot_ba > 1.0e-6f32 {
+        blood_dsp_core.math.clamp_f32((pax * bax + pay * bay) / dot_ba, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// Fast atan2 approximation via std.f64.atan2 for exact circular-arc SDF coverage.
+priv fn sd_arc(px: f32, py: f32, cx: f32, cy: f32, radius: f32, start_ang: f32, end_ang: f32) -> f32 {
+    let dx = px - cx
+    let dy = py - cy
+    let dist_c = std.f32.sqrt(dx * dx + dy * dy)
+    let ang = std.f64.atan2(dy.to_f64(), dx.to_f64()).to_f32()
+    // Normalize ang into [start_ang, start_ang + 2*pi)
+    let rel = ang - start_ang
+    while rel < 0.0f32 { rel = rel + TAU_F32 }
+    while rel >= TAU_F32 { rel = rel - TAU_F32 }
+    let span = end_ang - start_ang
+    if rel <= span {
+        return std.f32.abs(dist_c - radius)
+    }
+    let sx = cx + std.f32.cos(start_ang) * radius
+    let sy = cy + std.f32.sin(start_ang) * radius
+    let ex = cx + std.f32.cos(end_ang) * radius
+    let ey = cy + std.f32.sin(end_ang) * radius
+    let d0 = std.f32.sqrt((px - sx) * (px - sx) + (py - sy) * (py - sy))
+    let d1 = std.f32.sqrt((px - ex) * (px - ex) + (py - ey) * (py - ey))
+    if d0 < d1 { d0 } else { d1 }
+}
+
+priv fn quad_intersects_tile(q: blood_dsp_ui.scene.QuadInst, sc: f32, tx0: f32, ty0: f32, tx1: f32, ty1: f32) -> bool {
+    let pad = 2.0f32
+    q.rect.x * sc - pad < tx1 && (q.rect.x + q.rect.w) * sc + pad > tx0
+        && q.rect.y * sc - pad < ty1 && (q.rect.y + q.rect.h) * sc + pad > ty0
+}
+
+priv fn stroke_intersects_tile(s: blood_dsp_ui.scene.StrokeInst, sc: f32, tx0: f32, ty0: f32, tx1: f32, ty1: f32) -> bool {
+    let pad = s.width * sc + 2.0f32
+    match s.kind {
+        .Line => {
+            let minx = (if s.x0 < s.x1 { s.x0 } else { s.x1 }) * sc - pad
+            let maxx = (if s.x0 > s.x1 { s.x0 } else { s.x1 }) * sc + pad
+            let miny = (if s.y0 < s.y1 { s.y0 } else { s.y1 }) * sc - pad
+            let maxy = (if s.y0 > s.y1 { s.y0 } else { s.y1 }) * sc + pad
+            minx < tx1 && maxx > tx0 && miny < ty1 && maxy > ty0
+        }
+        .Arc => {
+            let r = s.x1 * sc + pad
+            s.x0 * sc - r < tx1 && s.x0 * sc + r > tx0 && s.y0 * sc - r < ty1 && s.y0 * sc + r > ty0
+        }
+    }
+}
+
+priv fn tri_intersects_tile(t: blood_dsp_ui.scene.TriInst, sc: f32, tx0: f32, ty0: f32, tx1: f32, ty1: f32) -> bool {
+    let minx = (if t.x0 < t.x1 { (if t.x0 < t.x2 { t.x0 } else { t.x2 }) } else { (if t.x1 < t.x2 { t.x1 } else { t.x2 }) }) * sc
+    let maxx = (if t.x0 > t.x1 { (if t.x0 > t.x2 { t.x0 } else { t.x2 }) } else { (if t.x1 > t.x2 { t.x1 } else { t.x2 }) }) * sc
+    let miny = (if t.y0 < t.y1 { (if t.y0 < t.y2 { t.y0 } else { t.y2 }) } else { (if t.y1 < t.y2 { t.y1 } else { t.y2 }) }) * sc
+    let maxy = (if t.y0 > t.y1 { (if t.y0 > t.y2 { t.y0 } else { t.y2 }) } else { (if t.y1 > t.y2 { t.y1 } else { t.y2 }) }) * sc
+    minx - 1.0f32 < tx1 && maxx + 1.0f32 > tx0 && miny - 1.0f32 < ty1 && maxy + 1.0f32 > ty0
+}
+
+priv fn text_intersects_tile(t: blood_dsp_ui.scene.TextInst, sc: f32, tx0: f32, ty0: f32, tx1: f32, ty1: f32) -> bool {
+    let px_sc = t.scale * sc
+    let est_w = (t.text.len().to_f32() * 6.0f32 + 4.0f32) * px_sc
+    let est_h = 9.0f32 * px_sc
+    t.x * sc - 2.0f32 < tx1 && t.x * sc + est_w > tx0 && t.y * sc - 2.0f32 < ty1 && t.y * sc + est_h > ty0
+}
+
+/// Computes a deterministic generation-keyed 64-bit hash for one 32x32 physical tile.
+priv fn hash_tile(
+    r: CpuRenderer,
+    fb: blood_dsp_ui.scene.FrameBuffers,
+    tx0: f32, ty0: f32, tx1: f32, ty1: f32,
+) -> u64 {
+    let sc = r.scale
+    let h = fnv_mix(0xCBF2_9CE4_8422_2325u64, r.viewport_epoch)
+    h = fnv_mix(h, fb.clear_color.to_bgra8_premul().to_u64())
+
+    let qi = 0u64
+    while qi < fb.quads.len() {
+        let q = fb.quads[qi]
+        if quad_intersects_tile(q, sc, tx0, ty0, tx1, ty1) {
+            h = fnv_mix(h, 0x101u64)
+            h = fnv_mix(h, q.rect.x.to_bits().to_u64() | (q.rect.y.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, q.rect.w.to_bits().to_u64() | (q.rect.h.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, q.radius.to_bits().to_u64() | (q.border_width.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, q.top_color.to_bgra8_premul().to_u64() | (q.bottom_color.to_bgra8_premul().to_u64() << 32u64))
+            h = fnv_mix(h, q.border_color.to_bgra8_premul().to_u64())
+        }
+        qi = qi + 1u64
+    }
+
+    let ii = 0u64
+    while ii < fb.images.len() {
+        let im = fb.images[ii]
+        if im.dst.x * sc < tx1 && (im.dst.x + im.dst.w) * sc > tx0
+            && im.dst.y * sc < ty1 && (im.dst.y + im.dst.h) * sc > ty0
+        {
+            h = fnv_mix(h, 0x202u64)
+            h = fnv_mix(h, im.image_id.to_u64())
+            // Mix per-image generation counter so in-place pixel mutations ALWAYS invalidate this tile!
+            h = fnv_mix(h, r.image_gen_of(im.image_id))
+            h = fnv_mix(h, im.dst.x.to_bits().to_u64() | (im.dst.y.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, im.dst.w.to_bits().to_u64() | (im.dst.h.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, im.opacity.to_bits().to_u64())
+        }
+        ii = ii + 1u64
+    }
+
+    let ti = 0u64
+    while ti < fb.tris.len() {
+        let t = fb.tris[ti]
+        if tri_intersects_tile(t, sc, tx0, ty0, tx1, ty1) {
+            h = fnv_mix(h, 0x303u64)
+            h = fnv_mix(h, t.x0.to_bits().to_u64() | (t.y0.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, t.x1.to_bits().to_u64() | (t.y1.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, t.x2.to_bits().to_u64() | (t.y2.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, t.color.to_bgra8_premul().to_u64())
+        }
+        ti = ti + 1u64
+    }
+
+    let si = 0u64
+    while si < fb.strokes.len() {
+        let s = fb.strokes[si]
+        if stroke_intersects_tile(s, sc, tx0, ty0, tx1, ty1) {
+            h = fnv_mix(h, 0x404u64)
+            h = fnv_mix(h, s.x0.to_bits().to_u64() | (s.y0.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, s.x1.to_bits().to_u64() | (s.y1.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, s.end_rad.to_bits().to_u64() | (s.width.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, s.color.to_bgra8_premul().to_u64())
+        }
+        si = si + 1u64
+    }
+
+    let xi = 0u64
+    while xi < fb.texts.len() {
+        let t = fb.texts[xi]
+        if text_intersects_tile(t, sc, tx0, ty0, tx1, ty1) {
+            h = fnv_mix(h, 0x505u64)
+            // Mix glyph_atlas_gen so glyph atlas mutations ALWAYS invalidate intersecting tiles!
+            h = fnv_mix(h, r.atlas.gen)
+            h = fnv_mix(h, t.x.to_bits().to_u64() | (t.y.to_bits().to_u64() << 32u64))
+            h = fnv_mix(h, t.scale.to_bits().to_u64() | (t.color.to_bgra8_premul().to_u64() << 32u64))
+            let bs: [u8] = t.text
+            let bi = 0u64
+            while bi < bs.len() {
+                h = fnv_mix(h, bs[bi].to_u64())
+                bi = bi + 1u64
+            }
+        }
+        xi = xi + 1u64
+    }
+
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Rasterizes one dirty 32x32 tile `[x0..x1) x [y0..y1)`.
+priv fn rasterize_tile(
+    mut r: CpuRenderer,
+    fb: blood_dsp_ui.scene.FrameBuffers,
+    x0: u32, y0: u32, x1: u32, y1: u32,
+) {
+    let sc = r.scale
+    let pw = r.phys_w.to_u64()
+    let bg = fb.clear_color.to_bgra8_premul()
+    let y = y0
+    while y < y1 {
+        let row = y.to_u64() * pw
+        let x = x0
+        while x < x1 {
+            r.color_buf[row + x.to_u64()] = bg
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+
+    let fx0 = x0.to_f32()
+    let fy0 = y0.to_f32()
+    let fx1 = x1.to_f32()
+    let fy1 = y1.to_f32()
+
+    // 1. Quads (rounded SDF + vertical gradient + border)
+    let qi = 0u64
+    while qi < fb.quads.len() {
+        let q = fb.quads[qi]
+        if quad_intersects_tile(q, sc, fx0, fy0, fx1, fy1) {
+            let qx = q.rect.x * sc
+            let qy = q.rect.y * sc
+            let qw = q.rect.w * sc
+            let qh = q.rect.h * sc
+            let cx = qx + qw * 0.5f32
+            let cy = qy + qh * 0.5f32
+            let hx = qw * 0.5f32
+            let hy = qh * 0.5f32
+            let rad = q.radius * sc
+            let bw = q.border_width * sc
+            let inv_h = if qh > 1.0f32 { 1.0f32 / qh } else { 0.0f32 }
+
+            let tr = q.top_color.r.to_f32() / 255.0f32
+            let tg = q.top_color.g.to_f32() / 255.0f32
+            let tb = q.top_color.b.to_f32() / 255.0f32
+            let ta = q.top_color.a.to_f32() / 255.0f32
+            let br = q.bottom_color.r.to_f32() / 255.0f32
+            let bgc = q.bottom_color.g.to_f32() / 255.0f32
+            let bb = q.bottom_color.b.to_f32() / 255.0f32
+            let ba = q.bottom_color.a.to_f32() / 255.0f32
+            let bdr = q.border_color.r.to_f32() / 255.0f32
+            let bdg = q.border_color.g.to_f32() / 255.0f32
+            let bdb = q.border_color.b.to_f32() / 255.0f32
+            let bda = q.border_color.a.to_f32() / 255.0f32
+
+            let py_i = y0
+            while py_i < y1 {
+                let py = py_i.to_f32() + 0.5f32
+                let t = blood_dsp_core.math.clamp_f32((py - qy) * inv_h, 0.0f32, 1.0f32)
+                let fr = tr + (br - tr) * t
+                let fg = tg + (bgc - tg) * t
+                let fb_c = tb + (bb - tb) * t
+                let fa = ta + (ba - ta) * t
+                let row = py_i.to_u64() * pw
+                let px_i = x0
+                while px_i < x1 {
+                    let px = px_i.to_f32() + 0.5f32
+                    let d = sd_rounded_box(px, py, cx, cy, hx, hy, rad)
+                    if d < 0.75f32 {
+                        let cov = blood_dsp_core.math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
+                        let idx = row + px_i.to_u64()
+                        if bw > 0.0f32 && d > -bw - 0.5f32 {
+                            let b_mix = blood_dsp_core.math.clamp_f32(d + bw + 0.5f32, 0.0f32, 1.0f32)
+                            let mr = fr + (bdr - fr) * b_mix
+                            let mg = fg + (bdg - fg) * b_mix
+                            let mb = fb_c + (bdb - fb_c) * b_mix
+                            let ma = (fa + (bda - fa) * b_mix) * cov
+                            r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], mr, mg, mb, ma)
+                        } else {
+                            r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], fr, fg, fb_c, fa * cov)
+                        }
+                    }
+                    px_i = px_i + 1u32
+                }
+                py_i = py_i + 1u32
+            }
+        }
+        qi = qi + 1u64
+    }
+
+    // 2. Images (sprite layers / live surfaces)
+    let ii = 0u64
+    while ii < fb.images.len() {
+        let im = fb.images[ii]
+        let ix0 = im.dst.x * sc
+        let iy0 = im.dst.y * sc
+        let iw = im.dst.w * sc
+        let ih = im.dst.h * sc
+        if ix0 < fx1 && ix0 + iw > fx0 && iy0 < fy1 && iy0 + ih > fy0 && iw > 0.0f32 && ih > 0.0f32 {
+            // Locate registered surface
+            let si_idx = 0u64
+            let found = false
+            while si_idx < r.images.len() {
+                if r.images[si_idx].id == im.image_id { found = true; break }
+                si_idx = si_idx + 1u64
+            }
+            if found {
+                let sw = r.images[si_idx].width
+                let sh = r.images[si_idx].height
+                if sw > 0u32 && sh > 0u32 {
+                    let py_i = y0
+                    while py_i < y1 {
+                        let py = py_i.to_f32() + 0.5f32
+                        if py >= iy0 && py < iy0 + ih {
+                            let sy = blood_dsp_core.math.clamp_f32(((py - iy0) / ih) * sh.to_f32(), 0.0f32, (sh - 1u32).to_f32()).to_u32()
+                            let row = py_i.to_u64() * pw
+                            let px_i = x0
+                            while px_i < x1 {
+                                let px = px_i.to_f32() + 0.5f32
+                                if px >= ix0 && px < ix0 + iw {
+                                    let sx = blood_dsp_core.math.clamp_f32(((px - ix0) / iw) * sw.to_f32(), 0.0f32, (sw - 1u32).to_f32()).to_u32()
+                                    let src_px = r.images[si_idx].pixels[sy.to_u64() * sw.to_u64() + sx.to_u64()]
+                                    let sa = (((src_px >> 24u32) & 0xFFu32).to_f32() / 255.0f32) * im.opacity
+                                    let sr = ((src_px >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+                                    let sg = ((src_px >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+                                    let sb = (src_px & 0xFFu32).to_f32() / 255.0f32
+                                    let idx = row + px_i.to_u64()
+                                    r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], sr, sg, sb, sa)
+                                }
+                                px_i = px_i + 1u32
+                            }
+                        }
+                        py_i = py_i + 1u32
+                    }
+                }
+            }
+        }
+        ii = ii + 1u64
+    }
+
+    // 3. Filled triangles (edge-function rasterizer)
+    let ti = 0u64
+    while ti < fb.tris.len() {
+        let t = fb.tris[ti]
+        if tri_intersects_tile(t, sc, fx0, fy0, fx1, fy1) {
+            let ax = t.x0 * sc; let ay = t.y0 * sc
+            let bx = t.x1 * sc; let by = t.y1 * sc
+            let cx = t.x2 * sc; let cy = t.y2 * sc
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            let sign = if area >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            let cr = t.color.r.to_f32() / 255.0f32
+            let cg = t.color.g.to_f32() / 255.0f32
+            let cb = t.color.b.to_f32() / 255.0f32
+            let ca = t.color.a.to_f32() / 255.0f32
+            let py_i = y0
+            while py_i < y1 {
+                let py = py_i.to_f32() + 0.5f32
+                let row = py_i.to_u64() * pw
+                let px_i = x0
+                while px_i < x1 {
+                    let px = px_i.to_f32() + 0.5f32
+                    let e0 = ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) * sign
+                    let e1 = ((cx - bx) * (py - by) - (cy - by) * (px - bx)) * sign
+                    let e2 = ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) * sign
+                    if e0 >= 0.0f32 && e1 >= 0.0f32 && e2 >= 0.0f32 {
+                        let idx = row + px_i.to_u64()
+                        r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], cr, cg, cb, ca)
+                    }
+                    px_i = px_i + 1u32
+                }
+                py_i = py_i + 1u32
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    // 4. Strokes (anti-aliased lines and 270-degree circular arcs)
+    let si = 0u64
+    while si < fb.strokes.len() {
+        let s = fb.strokes[si]
+        if stroke_intersects_tile(s, sc, fx0, fy0, fx1, fy1) {
+            let half_w = s.width * sc * 0.5f32
+            let cr = s.color.r.to_f32() / 255.0f32
+            let cg = s.color.g.to_f32() / 255.0f32
+            let cb = s.color.b.to_f32() / 255.0f32
+            let ca = s.color.a.to_f32() / 255.0f32
+            let py_i = y0
+            while py_i < y1 {
+                let py = py_i.to_f32() + 0.5f32
+                let row = py_i.to_u64() * pw
+                let px_i = x0
+                while px_i < x1 {
+                    let px = px_i.to_f32() + 0.5f32
+                    let dist = match s.kind {
+                        .Line => sd_segment(px, py, s.x0 * sc, s.y0 * sc, s.x1 * sc, s.y1 * sc)
+                        .Arc => sd_arc(px, py, s.x0 * sc, s.y0 * sc, s.x1 * sc, s.y1, s.end_rad)
+                    }
+                    let d = dist - half_w
+                    if d < 0.75f32 {
+                        let cov = blood_dsp_core.math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
+                        let idx = row + px_i.to_u64()
+                        r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], cr, cg, cb, ca * cov)
+                    }
+                    px_i = px_i + 1u32
+                }
+                py_i = py_i + 1u32
+            }
+        }
+        si = si + 1u64
+    }
+
+    // 5. Text runs (UTF-8 decoded crisp 5x7 glyph atlas + tofu fallback)
+    let xi = 0u64
+    while xi < fb.texts.len() {
+        let t = fb.texts[xi]
+        if text_intersects_tile(t, sc, fx0, fy0, fx1, fy1) {
+            let cell = std.f32.round(t.scale * sc)
+            let pcell = if cell < 1.0f32 { 1u32 } else { cell.to_u32() }
+            let gx = std.f32.round(t.x * sc).to_i32()
+            let gy = std.f32.round(t.y * sc).to_i32()
+            let cr = t.color.r.to_f32() / 255.0f32
+            let cg = t.color.g.to_f32() / 255.0f32
+            let cb = t.color.b.to_f32() / 255.0f32
+            let ca = t.color.a.to_f32() / 255.0f32
+            let bs: [u8] = t.text
+            let pos = 0u64
+            while true {
+                match blood_dsp_ui_cpu.font.next_utf8_codepoint(bs, mut pos) {
+                    .Some(cp) => {
+                        let rows = blood_dsp_ui_cpu.font.glyph_rows_5x7(cp)
+                        let gr = 0u32
+                        while gr < 7u32 {
+                            let bits = rows[gr.to_u64()]
+                            let eff_bits = if r.atlas.bold_shift { bits | ((bits << 1u8) & 31u8) } else { bits }
+                            let gc = 0u32
+                            while gc < 5u32 {
+                                if ((eff_bits >> gc.to_u8()) & 1u8) != 0u8 {
+                                    let bx0 = gx + (gc * pcell).to_i32()
+                                    let by0 = gy + (gr * pcell).to_i32()
+                                    let dy = 0u32
+                                    while dy < pcell {
+                                        let py_s = by0 + dy.to_i32()
+                                        if py_s >= y0.to_i32() && py_s < y1.to_i32() {
+                                            let dx = 0u32
+                                            while dx < pcell {
+                                                let px_s = bx0 + dx.to_i32()
+                                                if px_s >= x0.to_i32() && px_s < x1.to_i32() {
+                                                    let idx = py_s.to_u64() * pw + px_s.to_u64()
+                                                    r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], cr, cg, cb, ca)
+                                                }
+                                                dx = dx + 1u32
+                                            }
+                                        }
+                                        dy = dy + 1u32
+                                    }
+                                }
+                                gc = gc + 1u32
+                            }
+                            gr = gr + 1u32
+                        }
+                        gx = gx + (6u32 * pcell).to_i32()
+                    }
+                    .None => { break }
+                }
+            }
+        }
+        xi = xi + 1u64
+    }
+}
+
+/// Renders `FrameBuffers` incrementally using the 32x32 dirty-tile cache (or full redraw when `force_full`).
+/// Returns the number of dirty tiles rasterized.
+pub fn CpuRenderer.render(
+    mut r: CpuRenderer,
+    fb: blood_dsp_ui.scene.FrameBuffers,
+    force_full: bool,
+) -> u64 {
+    r.dirty_rects.clear()
+    let dirty_count = 0u64
+    let ty = 0u32
+    while ty < r.tiles_y {
+        let y0 = ty * TILE_SIZE
+        let y1 = if y0 + TILE_SIZE < r.phys_h { y0 + TILE_SIZE } else { r.phys_h }
+        let tx = 0u32
+        while tx < r.tiles_x {
+            let x0 = tx * TILE_SIZE
+            let x1 = if x0 + TILE_SIZE < r.phys_w { x0 + TILE_SIZE } else { r.phys_w }
+            let tile_idx = ty.to_u64() * r.tiles_x.to_u64() + tx.to_u64()
+            let h = hash_tile(r, fb, x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32())
+            if force_full || h != r.prev_tile_hashes[tile_idx] {
+                rasterize_tile(mut r, fb, x0, y0, x1, y1)
+                r.prev_tile_hashes[tile_idx] = h
+                r.dirty_rects.push(DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+                dirty_count = dirty_count + 1u64
+            }
+            tx = tx + 1u32
+        }
+        ty = ty + 1u32
+    }
+    r.last_dirty_tiles = dirty_count
+    dirty_count
+}

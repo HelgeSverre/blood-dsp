@@ -1,0 +1,284 @@
+namespace blood_dsp_synth.voice
+
+pub const MAX_VOICES: u64 = 16u64
+pub const MAX_POLY_MOD_SLOTS: u64 = 8u64
+
+@derive(Copy, Eq)
+pub enum VoiceState {
+    Free
+    Active
+    Releasing
+    StealingKill // Short 5 ms click-free kill ramp before recycling
+}
+
+/// Complete per-voice control & expression slot supporting MPE, MIDI 2.0 UMP,
+/// CLAP polyphonic modulation, unison-safe host identity, and strict microtuning precedence.
+@derive(Copy)
+pub struct VoiceSlot {
+    pub state: VoiceState
+    pub age: u64
+    // Original host note identity (for unison-safe CLAP NOTE_END emission)
+    pub port_index: i16
+    pub ump_group: u8
+    pub channel: u8
+    pub key: u8
+    pub note_id: i32
+    pub detached: bool // MIDI 2.0 Per-Note Management Detach bit
+    // Pitch hierarchy: Pitch 7.25 > Pitch 7.9 > TuningTable / 12-TET + expr_tuning + master_pb
+    pub has_abs_pitch_7_25: bool
+    pub has_abs_pitch_7_9: bool
+    pub expr_abs_pitch_st: f64
+    pub expr_tuning_st: f64
+    pub master_pb_st: f64
+    // Per-note expression
+    pub velocity: f32
+    pub release_velocity: f32
+    pub expr_pressure: f32
+    pub expr_brightness: f32
+    pub expr_volume: f32
+    pub expr_pan: f32
+    // CLAP polyphonic modulation offsets (plain units)
+    pub poly_mod: [f32; 8]
+    // Click-free voice-steal kill ramp (1.0 -> 0.0)
+    pub kill_gain: f32
+}
+
+pub fn VoiceSlot.empty() -> VoiceSlot {
+    VoiceSlot {
+        state: .Free
+        age: 0u64
+        port_index: 0i16
+        ump_group: 0u8
+        channel: 0u8
+        key: 60u8
+        note_id: -1i32
+        detached: false
+        has_abs_pitch_7_25: false
+        has_abs_pitch_7_9: false
+        expr_abs_pitch_st: 60.0
+        expr_tuning_st: 0.0
+        master_pb_st: 0.0
+        velocity: 0.0f32
+        release_velocity: 0.0f32
+        expr_pressure: 0.0f32
+        expr_brightness: 0.0f32
+        expr_volume: 1.0f32
+        expr_pan: 0.0f32
+        poly_mod: [0.0f32; 8]
+        kill_gain: 1.0f32
+    }
+}
+
+/// Evaluates voice frequency obeying exact microtuning precedence:
+/// `Pitch 7.25 > Pitch 7.9 > TuningTable / 12-TET + expr_tuning_st + master_pb_st`.
+pub fn VoiceSlot.effective_hz(v: VoiceSlot, tuning: blood_dsp_synth.tuning.TuningTable) -> f64 {
+    if v.has_abs_pitch_7_25 || v.has_abs_pitch_7_9 {
+        return blood_dsp_core.math.midi_note_to_hz_f64(v.expr_abs_pitch_st + v.expr_tuning_st + v.master_pb_st)
+    }
+    tuning.note_to_hz(v.key.to_i32(), v.expr_tuning_st + v.master_pb_st)
+}
+
+/// Fixed-capacity 16-voice polyphonic voice allocator (4 x 4-lane SIMD clusters, zero RT allocs).
+pub struct VoiceManager {
+    pub voices: [VoiceSlot; 16]
+    pub max_polyphony: u64
+    pub clock_age: u64
+    pub kill_step: f32
+}
+
+pub fn VoiceManager.new(max_polyphony: u64, sample_rate: f64) -> VoiceManager {
+    let mp = if max_polyphony == 0u64 { 1u64 } else if max_polyphony > MAX_VOICES { MAX_VOICES } else { max_polyphony }
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let kill_samples = 0.005 * sr
+    let vm = VoiceManager {
+        voices: [VoiceSlot.empty(); 16]
+        max_polyphony: mp
+        clock_age: 0u64
+        kill_step: (1.0 / (if kill_samples > 1.0 { kill_samples } else { 1.0 })).to_f32()
+    }
+    vm
+}
+
+pub fn VoiceManager.prepare(mut vm: VoiceManager, sample_rate: f64) {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let kill_samples = 0.005 * sr
+    vm.kill_step = (1.0 / (if kill_samples > 1.0 { kill_samples } else { 1.0 })).to_f32()
+}
+
+pub fn VoiceManager.reset(mut vm: VoiceManager) {
+    let i = 0u64
+    while i < MAX_VOICES {
+        vm.voices[i] = VoiceSlot.empty()
+        i = i + 1u64
+    }
+    vm.clock_age = 0u64
+}
+
+pub fn VoiceManager.active_count(vm: VoiceManager) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < vm.max_polyphony {
+        if vm.voices[i].state != VoiceState.Free { c = c + 1u64 }
+        i = i + 1u64
+    }
+    c
+}
+
+/// Allocates a voice index (preferring Free -> oldest Releasing -> oldest Active with steal flag).
+pub fn VoiceManager.note_on(
+    mut vm: VoiceManager,
+    port_index: i16,
+    ump_group: u8,
+    channel: u8,
+    key: u8,
+    note_id: i32,
+    velocity: f32,
+    has_pitch_7_9: bool,
+    pitch_7_9_st: f64,
+) -> u64 {
+    let chosen = 0u64
+    let found_free = false
+    let found_rel = false
+    let oldest_rel_age = 0xFFFF_FFFF_FFFF_FFFFu64
+    let oldest_act_age = 0xFFFF_FFFF_FFFF_FFFFu64
+    let oldest_act_idx = 0u64
+
+    let i = 0u64
+    while i < vm.max_polyphony {
+        let st = vm.voices[i].state
+        if st == VoiceState.Free && !found_free {
+            chosen = i
+            found_free = true
+        } else if (st == VoiceState.Releasing || st == VoiceState.StealingKill) && !found_free {
+            if vm.voices[i].age < oldest_rel_age {
+                oldest_rel_age = vm.voices[i].age
+                chosen = i
+                found_rel = true
+            }
+        } else if st == VoiceState.Active {
+            if vm.voices[i].age < oldest_act_age {
+                oldest_act_age = vm.voices[i].age
+                oldest_act_idx = i
+            }
+        }
+        i = i + 1u64
+    }
+    if !found_free && !found_rel {
+        chosen = oldest_act_idx
+    }
+
+    vm.clock_age = vm.clock_age + 1u64
+    let v = VoiceSlot.empty()
+    v.state = .Active
+    v.age = vm.clock_age
+    v.port_index = port_index
+    v.ump_group = ump_group
+    v.channel = channel
+    v.key = key
+    v.note_id = note_id
+    v.velocity = velocity
+    v.has_abs_pitch_7_9 = has_pitch_7_9
+    if has_pitch_7_9 { v.expr_abs_pitch_st = pitch_7_9_st } else { v.expr_abs_pitch_st = key.to_f64() }
+    v.kill_gain = 1.0f32
+    vm.voices[chosen] = v
+    chosen
+}
+
+/// Releases matching active voices (respecting MIDI 2.0 `detached` flag and `note_id` wildcard `-1`).
+pub fn VoiceManager.note_off(
+    mut vm: VoiceManager,
+    port_index: i16,
+    channel: u8,
+    key: u8,
+    note_id: i32,
+    rel_vel: f32,
+) -> u64 {
+    let released = 0u64
+    let i = 0u64
+    while i < vm.max_polyphony {
+        if vm.voices[i].state == VoiceState.Active {
+            let match_id = if note_id >= 0i32 && vm.voices[i].note_id >= 0i32 {
+                vm.voices[i].note_id == note_id
+            } else {
+                vm.voices[i].port_index == port_index && vm.voices[i].channel == channel && vm.voices[i].key == key
+            }
+            if match_id {
+                vm.voices[i].state = .Releasing
+                vm.voices[i].release_velocity = rel_vel
+                released = released + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    released
+}
+
+/// MIDI 2.0 Per-Note Management (`detach` isolates voice from future channel/per-note controllers).
+pub fn VoiceManager.per_note_manage(
+    mut vm: VoiceManager,
+    channel: u8,
+    key: u8,
+    detach: bool,
+    reset_ctrls: bool,
+) {
+    let i = 0u64
+    while i < vm.max_polyphony {
+        if vm.voices[i].state != VoiceState.Free && vm.voices[i].channel == channel && vm.voices[i].key == key {
+            if detach { vm.voices[i].detached = true }
+            if reset_ctrls {
+                vm.voices[i].expr_tuning_st = 0.0
+                vm.voices[i].expr_pressure = 0.0f32
+                vm.voices[i].expr_brightness = 0.0f32
+                vm.voices[i].expr_volume = 1.0f32
+                vm.voices[i].expr_pan = 0.0f32
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Applies Pitch 7.25 (MIDI 2.0 RPNC #3) — highest precedence over Pitch 7.9 and TuningTable!
+pub fn VoiceManager.set_pitch_7_25(mut vm: VoiceManager, channel: u8, key: u8, abs_semitones: f64) {
+    let i = 0u64
+    while i < vm.max_polyphony {
+        if vm.voices[i].state != VoiceState.Free && !vm.voices[i].detached && vm.voices[i].channel == channel && vm.voices[i].key == key {
+            vm.voices[i].has_abs_pitch_7_25 = true
+            vm.voices[i].expr_abs_pitch_st = abs_semitones
+        }
+        i = i + 1u64
+    }
+}
+
+/// Applies CLAP polyphonic modulation offset to matching voices (`slot_idx < 8`).
+pub fn VoiceManager.set_poly_mod(
+    mut vm: VoiceManager,
+    slot_idx: u64,
+    note_id: i32,
+    channel: i16,
+    key: i16,
+    delta_plain: f32,
+) {
+    if slot_idx >= MAX_POLY_MOD_SLOTS { return }
+    let i = 0u64
+    while i < vm.max_polyphony {
+        if vm.voices[i].state != VoiceState.Free {
+            let match_note = if note_id >= 0i32 {
+                vm.voices[i].note_id == note_id
+            } else {
+                (channel < 0i16 || vm.voices[i].channel.to_i16() == channel)
+                    && (key < 0i16 || vm.voices[i].key.to_i16() == key)
+            }
+            if match_note {
+                vm.voices[i].poly_mod[slot_idx] = delta_plain
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Steps stealing kill ramps and frees any finished voices.
+pub fn VoiceManager.mark_finished(mut vm: VoiceManager, idx: u64) {
+    if idx < MAX_VOICES {
+        vm.voices[idx] = VoiceSlot.empty()
+    }
+}

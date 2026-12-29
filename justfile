@@ -6,7 +6,6 @@ set positional-arguments
 
 blood_cc      := env_var_or_default("BLOOD_CC", "/opt/homebrew/opt/llvm@22/bin/clang")
 wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld")
-rt_prefix     := "bloodgain"
 lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
 pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
 
@@ -16,57 +15,73 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build all formats (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 core
+# Build all reference plugins (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
 [group('build')]
 build: build-core
-    mkdir -p build/m1 output/Gain.lv2
+    mkdir -p build/m1 output/Gain.lv2 output/Reverberb.lv2 output/ThreeOhThree.lv2
     bash scripts/fetch_m1_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
     cmake -S shims/clap_wrapper -B build/m1/clap-wrapper-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-    cmake --build build/m1/clap-wrapper-build --target blood_gain_all
-    codesign --force --sign - --timestamp=none output/Gain.clap output/Gain.vst3 output/Gain.component
-    python3 tools/gen_lv2_ttl.py --out-dir output/Gain.lv2 --binary gain.dylib
+    cmake --build build/m1/clap-wrapper-build --target blood_all_plugins
+    for p in Gain Reverberb ThreeOhThree; do \
+      codesign --force --sign - --timestamp=none "output/${p}.clap" "output/${p}.vst3" "output/${p}.component"; \
+    done
+    # LV2 bundles (auto-generated TTL + strict single-symbol dylibs)
+    python3 tools/gen_lv2_ttl.py --plugin gain --out-dir output/Gain.lv2 --binary gain.dylib
     "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX={{rt_prefix}} \
-      -dynamiclib \
-      -I "$(brew --prefix lv2)/include" \
-      -I shims/include \
-      shims/lv2/lv2_adapter.c \
-      build/m0/libgain_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor \
-      -o output/Gain.lv2/gain.dylib
-    codesign --force --sign - --timestamp=none output/Gain.lv2/gain.dylib
+      -DBLOOD_PLUGIN_PROFILE=1 -DBLOOD_RT_PREFIX=bloodgain -dynamiclib \
+      -I "$(brew --prefix lv2)/include" -I shims/include \
+      shims/lv2/lv2_adapter.c build/m0/libgain_core.a \
+      -Wl,-exported_symbol,_lv2_descriptor -o output/Gain.lv2/gain.dylib
+    python3 tools/gen_lv2_ttl.py --plugin reverberb --out-dir output/Reverberb.lv2 --binary reverberb.dylib
     "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX={{rt_prefix}} \
-      -I build/deps/miniaudio \
-      -I shims/include \
-      shims/standalone/standalone_main.c \
-      build/m0/libgain_core.a \
+      -DBLOOD_PLUGIN_PROFILE=2 -DBLOOD_RT_PREFIX=bloodrvrb -dynamiclib \
+      -I "$(brew --prefix lv2)/include" -I shims/include \
+      shims/lv2/lv2_adapter.c build/m2/libreverberb_core.a \
+      -Wl,-exported_symbol,_lv2_descriptor -o output/Reverberb.lv2/reverberb.dylib
+    python3 tools/gen_lv2_ttl.py --plugin threeohthree --out-dir output/ThreeOhThree.lv2 --binary threeohthree.dylib
+    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
+      -DBLOOD_PLUGIN_PROFILE=3 -DBLOOD_RT_PREFIX=blood303 -dynamiclib \
+      -I "$(brew --prefix lv2)/include" -I shims/include \
+      shims/lv2/lv2_adapter.c build/m2/libthreeohthree_core.a \
+      -Wl,-exported_symbol,_lv2_descriptor -o output/ThreeOhThree.lv2/threeohthree.dylib
+    codesign --force --sign - --timestamp=none \
+      output/Gain.lv2/gain.dylib output/Reverberb.lv2/reverberb.dylib output/ThreeOhThree.lv2/threeohthree.dylib
+    # Standalone miniaudio host
+    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodgain -I build/deps/miniaudio -I shims/include \
+      shims/standalone/standalone_main.c build/m0/libgain_core.a \
       -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
-      -lpthread -lm \
-      -o output/blood_dsp_gain_standalone
+      -lpthread -lm -o output/blood_dsp_gain_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
 build-core: _preflight
-    mkdir -p build/m0
+    mkdir -p build/m0 build/m2
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols \
-      --emit cdylib --rt-prefix {{rt_prefix}} \
-      --emit-header build/m0/gain_native.h \
-      -o build/m0/libgain_core.dylib
+      --emit cdylib --rt-prefix bloodgain --emit-header build/m0/gain_native.h -o build/m0/libgain_core.dylib
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols \
-      --emit staticlib --rt-prefix {{rt_prefix}} \
-      -o build/m0/libgain_core.a
+      --emit staticlib --rt-prefix bloodgain -o build/m0/libgain_core.a
     BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build gain_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix {{rt_prefix}} \
-      --emit-header build/m0/gain_wasm32.h \
-      -o build/m0/gain_core.wasm
+      --target wasm32-unknown --emit cdylib --rt-prefix bloodgain --emit-header build/m0/gain_wasm32.h -o build/m0/gain_core.wasm
+    BLOOD_CC="{{blood_cc}}" blood build reverberb_entry --release --symbols \
+      --emit cdylib --rt-prefix bloodrvrb -o build/m2/libreverberb_core.dylib
+    BLOOD_CC="{{blood_cc}}" blood build reverberb_entry --release --symbols \
+      --emit staticlib --rt-prefix bloodrvrb -o build/m2/libreverberb_core.a
+    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build reverberb_entry --release \
+      --target wasm32-unknown --emit cdylib --rt-prefix bloodrvrb -o build/m2/reverberb_core.wasm
+    BLOOD_CC="{{blood_cc}}" blood build threeohthree_entry --release --symbols \
+      --emit cdylib --rt-prefix blood303 -o build/m2/libthreeohthree_core.dylib
+    BLOOD_CC="{{blood_cc}}" blood build threeohthree_entry --release --symbols \
+      --emit staticlib --rt-prefix blood303 -o build/m2/libthreeohthree_core.a
+    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build threeohthree_entry --release \
+      --target wasm32-unknown --emit cdylib --rt-prefix blood303 -o build/m2/threeohthree_core.wasm
 
 # Remove build and output artifacts (keeps build/deps)
 [group('build')]
 clean:
-    rm -rf build/m0 build/m1 output
+    rm -rf build/m0 build/m1 build/m2 output
 
 # ── run ───────────────────────────────────────────────────────────────
 
@@ -108,40 +123,56 @@ fuzz secs="5s": _preflight
 
 # ── validate ──────────────────────────────────────────────────────────
 
-# Validate all plugin formats (CLAP, VST3, AUv2, LV2)
+# Validate all plugin formats (CLAP, VST3, AUv2, LV2) across all reference plugins
 [group('validate')]
 validate: validate-clap validate-vst3 validate-au validate-lv2
 
-# Validate CLAP bundle with clap-validator
+# Validate CLAP bundles with clap-validator and symbol-export checks
 [group('validate')]
 validate-clap: build
-    @test "$(nm -gU output/Gain.clap/Contents/MacOS/Gain | wc -l | tr -d ' ')" -eq 1
-    clap-validator validate output/Gain.clap
+    for p in Gain Reverberb ThreeOhThree; do \
+      test "$(nm -gU "output/${p}.clap/Contents/MacOS/${p}" | wc -l | tr -d ' ')" -eq 1; \
+      clap-validator validate "output/${p}.clap"; \
+    done
 
-# Validate VST3 bundle with pluginval (strictness 10)
+# Validate VST3 bundles with pluginval (strictness 10)
 [group('validate')]
 validate-vst3: build
-    "{{pluginval_bin}}" --strictness-level 10 --validate-in-process output/Gain.vst3
+    for p in Gain Reverberb ThreeOhThree; do \
+      "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "output/${p}.vst3"; \
+    done
 
-# Validate AUv2 bundle with plutil, auval -strict, and pluginval
+# Validate AUv2 bundles with plutil, auval -strict, and pluginval
 [group('validate')]
 validate-au: build
-    @plist="$(plutil -p output/Gain.component/Contents/Info.plist)"; \
-    echo "$plist" | grep -q '"sandboxSafe" => 1' || { echo "ERROR: AUv2 sandboxSafe missing!" >&2; exit 1; }; \
-    if echo "$plist" | grep -q 'resourceUsage'; then echo "ERROR: AUv2 plist contains resourceUsage!" >&2; exit 1; fi
     mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
-    rm -rf "$HOME/Library/Audio/Plug-Ins/Components/Gain.component"
-    cp -R output/Gain.component "$HOME/Library/Audio/Plug-Ins/Components/Gain.component"
+    for p in Gain Reverberb ThreeOhThree; do \
+      plist="$(plutil -p "output/${p}.component/Contents/Info.plist")"; \
+      echo "$plist" | grep -q '"sandboxSafe" => 1' || { echo "ERROR: ${p} AUv2 sandboxSafe missing!" >&2; exit 1; }; \
+      if echo "$plist" | grep -q 'resourceUsage'; then echo "ERROR: ${p} AUv2 plist contains resourceUsage!" >&2; exit 1; fi; \
+      rm -rf "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
+      cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
+    done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
     auval -v aufx Gain BlDs -strict
-    "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "$HOME/Library/Audio/Plug-Ins/Components/Gain.component"
+    auval -v aufx Rvrb BlDs -strict
+    auval -v aumu 303B BlDs -strict
+    for p in Gain Reverberb ThreeOhThree; do \
+      "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
+    done
 
-# Validate LV2 bundle with sord_validate and lv2lint
+# Validate LV2 bundles with sord_validate and lv2lint
 [group('validate')]
 validate-lv2: build
     @test "$(nm -gU output/Gain.lv2/gain.dylib | wc -l | tr -d ' ')" -eq 1
+    @test "$(nm -gU output/Reverberb.lv2/reverberb.dylib | wc -l | tr -d ' ')" -eq 1
+    @test "$(nm -gU output/ThreeOhThree.lv2/threeohthree.dylib | wc -l | tr -d ' ')" -eq 1
     sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/Gain.lv2/*.ttl
+    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/Reverberb.lv2/*.ttl
+    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/ThreeOhThree.lv2/*.ttl
     LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/Gain.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-gain
+    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/Reverberb.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-reverberb
+    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/ThreeOhThree.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-threeohthree
 
 # ── helpers ───────────────────────────────────────────────────────────
 

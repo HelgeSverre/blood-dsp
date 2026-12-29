@@ -1,0 +1,308 @@
+namespace blood_dsp_synth.sequencer
+
+pub const STEP_COUNT: u64 = 16u64
+pub const TRIPLET_STEP_COUNT: u64 = 12u64
+pub const KEY_COUNT: i32 = 13i32
+pub const PATTERN_TEXT_LEN: u64 = 85u64 // 5-byte header + 16 * 5-byte steps
+
+@derive(Copy, Eq)
+pub enum StepTime {
+    Note
+    Tie
+    Rest
+}
+
+@derive(Copy, Eq)
+pub struct PitchEntry {
+    pub key: i32     // 0..12 (C..C')
+    pub octave: i32  // -1, 0, +1
+    pub accent: bool
+    pub slide: bool
+}
+
+pub fn PitchEntry.default() -> PitchEntry {
+    PitchEntry { key: 0i32, octave: 0i32, accent: false, slide: false }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn PitchEntry.clamped(e: PitchEntry) -> PitchEntry {
+    PitchEntry {
+        key: clamp_i32(e.key, 0i32, KEY_COUNT - 1i32)
+        octave: clamp_i32(e.octave, -1i32, 1i32)
+        accent: e.accent
+        slide: e.slide
+    }
+}
+
+pub fn PitchEntry.midi_note(e: PitchEntry) -> i32 {
+    60i32 + e.key + 12i32 * e.octave
+}
+
+/// Exact TB-303 pattern representation (`threeohthree/plugin/Pattern.hpp`):
+/// Separate `time[16]` (Note/Tie/Rest) and `pitch[16]` lists where Tie/Rest do not advance pitch index.
+@derive(Copy, Eq)
+pub struct StepPattern {
+    pub triplet: bool
+    pub steps: i32
+    pub time: [StepTime; 16]
+    pub pitch: [PitchEntry; 16]
+}
+
+pub fn StepPattern.default() -> StepPattern {
+    let tm = [StepTime.Rest; 16]
+    tm[0] = StepTime.Note
+    StepPattern {
+        triplet: false
+        steps: 16i32
+        time: tm
+        pitch: [PitchEntry.default(); 16]
+    }
+}
+
+pub fn StepPattern.step_count(p: StepPattern) -> i32 {
+    let max_s = if p.triplet { 12i32 } else { 16i32 }
+    clamp_i32(p.steps, 1i32, max_s)
+}
+
+pub fn StepPattern.notes_before(p: StepPattern, step: i32) -> i32 {
+    let count = 0i32
+    let end = clamp_i32(step, 0i32, 16i32)
+    let i = 0i32
+    while i < end {
+        if p.time[i.to_u64()] == StepTime.Note { count = count + 1i32 }
+        i = i + 1i32
+    }
+    count
+}
+
+pub fn StepPattern.pitch_index_at(p: StepPattern, step: i32) -> i32 {
+    let count = 0i32
+    let idx = -1i32
+    let end = clamp_i32(step, 0i32, 15i32)
+    let i = 0i32
+    while i <= end {
+        let tm = p.time[i.to_u64()]
+        if tm == StepTime.Note {
+            idx = count
+            count = count + 1i32
+        } else if tm == StepTime.Rest {
+            idx = -1i32
+        }
+        i = i + 1i32
+    }
+    idx
+}
+
+/// Exact `v1` 85-byte ASCII pattern serialization matching `threeohthree/plugin/Pattern.hpp`.
+pub fn format_pattern_bytes(p: StepPattern, mut out: Vec<u8>) {
+    out.clear()
+    out.push(118u8) // 'v'
+    out.push(49u8)  // '1'
+    out.push(if p.triplet { 49u8 } else { 48u8 })
+    let sc = p.step_count()
+    out.push((48i32 + (sc / 10i32)).to_u8())
+    out.push((48i32 + (sc % 10i32)).to_u8())
+    let i = 0u64
+    while i < STEP_COUNT {
+        let e = p.pitch[i].clamped()
+        let td = match p.time[i] {
+            .Note => 0i32
+            .Tie => 1i32
+            .Rest => 2i32
+        }
+        let fl = (if e.accent { 1i32 } else { 0i32 }) + (if e.slide { 2i32 } else { 0i32 })
+        out.push((48i32 + td).to_u8())
+        out.push((48i32 + (e.key / 10i32)).to_u8())
+        out.push((48i32 + (e.key % 10i32)).to_u8())
+        out.push((48i32 + (e.octave + 1i32)).to_u8())
+        out.push((48i32 + fl).to_u8())
+        i = i + 1u64
+    }
+}
+
+pub fn parse_pattern_bytes(raw: [u8]) -> Option<StepPattern> {
+    if raw.len() != PATTERN_TEXT_LEN || raw[0] != 118u8 || raw[1] != 49u8 { return .None }
+    let pat = StepPattern.default()
+    pat.triplet = raw[2] == 49u8
+    if raw[3] < 48u8 || raw[3] > 57u8 || raw[4] < 48u8 || raw[4] > 57u8 { return .None }
+    let steps = (raw[3] - 48u8).to_i32() * 10i32 + (raw[4] - 48u8).to_i32()
+    pat.steps = clamp_i32(steps, 1i32, if pat.triplet { 12i32 } else { 16i32 })
+    let i = 0u64
+    while i < STEP_COUNT {
+        let base = 5u64 + i * 5u64
+        let d = 0u64
+        while d < 5u64 {
+            let b = raw[base + d]
+            if b < 48u8 || b > 57u8 { return .None }
+            d = d + 1u64
+        }
+        let td = (raw[base] - 48u8).to_i32()
+        let key = (raw[base + 1u64] - 48u8).to_i32() * 10i32 + (raw[base + 2u64] - 48u8).to_i32()
+        let oct = (raw[base + 3u64] - 48u8).to_i32() - 1i32
+        let fl = (raw[base + 4u64] - 48u8).to_i32()
+        if td > 2i32 || key >= KEY_COUNT || oct < -1i32 || oct > 1i32 || fl > 3i32 { return .None }
+        pat.time[i] = if td == 0i32 { StepTime.Note } else if td == 1i32 { StepTime.Tie } else { StepTime.Rest }
+        pat.pitch[i] = PitchEntry {
+            key
+            octave: oct
+            accent: (fl & 1i32) != 0i32
+            slide: (fl & 2i32) != 0i32
+        }
+        i = i + 1u64
+    }
+    .Some(pat)
+}
+
+@derive(Copy, Eq)
+pub struct SeqTick {
+    pub note_off: bool
+    pub note_on: bool
+    pub glide: bool
+    pub accent: bool
+    pub slide: bool
+    pub note: i32
+}
+
+pub fn SeqTick.empty() -> SeqTick {
+    SeqTick { note_off: false, note_on: false, glide: false, accent: false, slide: false, note: 60i32 }
+}
+
+/// TB-303 step sequencer driven by `TransportTracker` with drift hysteresis & MIDI transposition.
+pub struct StepSequencer {
+    pub tracker: blood_dsp_synth.transport.TransportTracker
+    pub step: i32
+    pub pitch_index: i32
+    pub gate: bool
+    pub slide_pending: bool
+    pub slide_line: bool
+    pub accent: bool
+    pub transpose: i32
+    pub held_key: i32
+    pub triplet: bool
+}
+
+pub fn StepSequencer.new(sample_rate: f64) -> StepSequencer {
+    StepSequencer {
+        tracker: blood_dsp_synth.transport.TransportTracker.new(sample_rate)
+        step: -1i32
+        pitch_index: 0i32
+        gate: false
+        slide_pending: false
+        slide_line: false
+        accent: false
+        transpose: 0i32
+        held_key: -1i32
+        triplet: false
+    }
+}
+
+pub fn StepSequencer.prepare(mut s: StepSequencer, sample_rate: f64) {
+    s.tracker.prepare(sample_rate)
+}
+
+pub fn StepSequencer.reset(mut s: StepSequencer) {
+    s.tracker.reset()
+    s.step = -1i32
+    s.pitch_index = 0i32
+    s.gate = false
+    s.slide_pending = false
+    s.slide_line = false
+    s.accent = false
+    s.transpose = 0i32
+    s.held_key = -1i32
+}
+
+pub fn StepSequencer.begin_block(
+    mut s: StepSequencer,
+    tempo_bpm: f64,
+    playing: bool,
+    has_position: bool,
+    host_quarters: f64,
+    run: bool,
+) {
+    let spq = if s.triplet { 3.0 } else { 4.0 }
+    s.tracker.begin_block(tempo_bpm, run && playing, has_position, host_quarters, spq)
+}
+
+pub fn StepSequencer.key_down(mut s: StepSequencer, midi_note: i32) {
+    s.held_key = midi_note
+    s.transpose = midi_note - 60i32
+}
+
+pub fn StepSequencer.key_up(mut s: StepSequencer, midi_note: i32) {
+    if midi_note == s.held_key {
+        s.held_key = -1i32
+        s.transpose = 0i32
+    }
+}
+
+pub fn StepSequencer.all_keys_up(mut s: StepSequencer) {
+    s.held_key = -1i32
+    s.transpose = 0i32
+}
+
+pub fn StepSequencer.advance(mut s: StepSequencer, pat: StepPattern) -> SeqTick {
+    let tick = SeqTick.empty()
+    s.triplet = pat.triplet
+    if !s.tracker.playing {
+        if s.gate {
+            s.gate = false
+            tick.note_off = true
+        }
+        s.step = -1i32
+        s.tracker.has_last_step = false
+        return tick
+    }
+
+    match s.tracker.advance_sample() {
+        .Some(step_num) => {
+            let count = pat.step_count().to_i64()
+            let index = (((step_num % count) + count) % count).to_i32()
+            s.pitch_index = pat.notes_before(index)
+            s.step = index
+            let tm = pat.time[index.to_u64()]
+            tick.accent = s.accent
+            if tm == StepTime.Rest {
+                if s.gate {
+                    s.gate = false
+                    tick.note_off = true
+                }
+                s.slide_pending = false
+                s.slide_line = false
+                return tick
+            }
+            if tm == StepTime.Tie {
+                if !s.gate {
+                    s.slide_pending = false
+                    s.slide_line = false
+                }
+                tick.slide = s.slide_line
+                return tick
+            }
+            let pidx = clamp_i32(s.pitch_index, 0i32, 15i32).to_u64()
+            let entry = pat.pitch[pidx].clamped()
+            tick.note = entry.midi_note() + s.transpose
+            s.accent = entry.accent
+            tick.accent = s.accent
+            if s.gate && s.slide_pending {
+                tick.glide = true
+            } else {
+                if s.gate { tick.note_off = true }
+                tick.note_on = true
+            }
+            s.gate = true
+            s.slide_pending = entry.slide
+            s.slide_line = entry.slide
+            tick.slide = s.slide_line
+            tick
+        }
+        .None => {
+            tick.accent = s.accent
+            tick.slide = s.slide_line
+            tick
+        }
+    }
+}

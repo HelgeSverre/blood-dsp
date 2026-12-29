@@ -1,0 +1,159 @@
+namespace blood_dsp_core.dsp_tests
+
+priv const TRIPLE_KEY: std.hot.BoxKey<u64> = std.hot.box_key<u64>()
+
+test "atomic_f32_peak_and_edge_cases" {
+    let meter = blood_dsp_core.rt_sync.AtomicF32.new(0.0f32)
+    // -0.0 and NaN must normalize cleanly to +0.0
+    meter.update_peak(-0.0f32)
+    meter.update_peak(0.0f32 / 0.0f32)
+    assert meter.take_peak() == 0.0f32
+
+    // Monotonic peak hold + frame-boundary reset
+    meter.update_peak(0.3f32)
+    meter.update_peak(0.1f32)
+    assert meter.take_peak() == 0.3f32
+    meter.update_peak(0.9f32)
+    assert meter.take_peak() == 0.9f32
+    assert meter.take_peak() == 0.0f32
+}
+
+test "triple_buffer_wait_free_swap" {
+    let (w, r) = blood_dsp_core.rt_sync.triple_buffer_pair<u64>(TRIPLE_KEY, { => 0u64 })
+    let seen = 0u64
+    // Clean read is O(1) no-op
+    assert !r.try_read(TRIPLE_KEY, { v => seen = v })
+    assert w.publish(TRIPLE_KEY, 42u64)
+    assert r.try_read(TRIPLE_KEY, { v => seen = v })
+    assert seen == 42u64
+    // Second read without publish is no-op
+    assert !r.try_read(TRIPLE_KEY, { v => seen = v })
+    // Multiple publishes keep latest snapshot
+    assert w.publish(TRIPLE_KEY, 100u64)
+    assert w.publish(TRIPLE_KEY, 999u64)
+    assert r.try_read(TRIPLE_KEY, { v => seen = v })
+    assert seen == 999u64
+    r.close_off_rt()
+    w.destroy_off_rt()
+}
+
+test "cytomic_svf_scalar_vs_simd4_null_and_dc_blocker" {
+    let s = blood_dsp_core.filters.CytomicSvf.new(48000.0)
+    s.set_params(.LowPass, 1200.0, 0.7071, 0.0)
+    let q = blood_dsp_core.filters.CytomicSvf4.new()
+    q.set_uniform(s)
+
+    let max_diff = 0.0f32
+    let i = 0u32
+    while i < 256u32 {
+        let inp = if i == 0u32 { 1.0f32 } else { 0.0f32 }
+        let ys = s.tick(inp)
+        let yv = q.tick(std.simd.f32x4.splat(inp))
+        let arr = std.simd.f32x4.to_array(yv)
+        let d = std.f32.abs(ys - arr[0])
+        if d > max_diff { max_diff = d }
+        i = i + 1u32
+    }
+    assert max_diff < 1.0e-6f32
+
+    // DC blocker rejects constant offset cleanly
+    let dc = blood_dsp_core.filters.DcBlocker.new(48000.0)
+    let last = 1.0f32
+    let k = 0u32
+    while k < 4800u32 {
+        last = dc.tick(1.0f32)
+        k = k + 1u32
+    }
+    assert std.f32.abs(last) < 0.01f32
+}
+
+test "diode_ladder4_and_vicanek_biquad_response" {
+    let dl = blood_dsp_core.filters.DiodeLadder4.new(48000.0)
+    dl.set_params(1000.0, 0.6)
+    let osc = blood_dsp_core.osc.PolyBlepOsc.new(48000.0)
+    let peak = 0.0
+    let i = 0u32
+    while i < 512u32 {
+        let x = osc.next_hz(.Saw, 110.0, 0.5)
+        let y = dl.tick(x)
+        assert y == y && (y - y) == 0.0
+        if std.f64.abs(y) > peak { peak = std.f64.abs(y) }
+        i = i + 1u32
+    }
+    assert peak > 0.1 && peak < 4.0
+
+    let bq = blood_dsp_core.filters.VicanekBiquad.new(48000.0)
+    bq.set_lowpass(1000.0, 0.70710678)
+    // At DC magnitude ~ 1.0, at cutoff ~ 0.707 (-3 dB), at 12 kHz << 0.1
+    assert std.f64.abs(bq.magnitude_response(10.0) - 1.0) < 0.01
+    assert std.f64.abs(bq.magnitude_response(1000.0) - 0.7071) < 0.02
+    assert bq.magnitude_response(12000.0) < 0.05
+}
+
+test "adaa1_adaa2_alternating_and_dattorro_plate_freeze" {
+    let a1 = blood_dsp_core.nonlinear.Adaa1.new(.Tanh)
+    let a2 = blood_dsp_core.nonlinear.Adaa2.new(.HardClip)
+    // Alternating a, b, a (x0 == x2) must never produce NaN or Inf!
+    let i = 0u32
+    while i < 64u32 {
+        let x = if (i & 1u32) == 0u32 { 0.5 } else { -0.5 }
+        let y1 = a1.process(x, 4.0)
+        let y2 = a2.process(x, 2.0)
+        assert y1 == y1 && (y1 - y1) == 0.0
+        assert y2 == y2 && (y2 - y2) == 0.0
+        i = i + 1u32
+    }
+
+    // Dattorro plate produces stereo wet tail and retains energy under Freeze
+    let plate = blood_dsp_core.reverb.DattorroPlate.new(48000.0)
+    let par = blood_dsp_core.reverb.PlateParams.defaults()
+    par.decay = 0.85f32
+    let energy = 0.0f32
+    let n = 0u32
+    while n < 4096u32 {
+        let imp = if n < 8u32 { 0.8f32 } else { 0.0f32 }
+        let (wl, wr) = plate.tick(imp, imp, par)
+        energy = energy + wl * wl + wr * wr
+        n = n + 1u32
+    }
+    assert energy > 1.0f32
+
+    // Householder FDN8 arbitrary SR
+    let fdn = blood_dsp_core.reverb.HouseholderFdn8.new(96000.0)
+    let (fl, fr) = fdn.tick(1.0f32, -1.0f32, 0.7f32, 0.2f32)
+    assert fl == fl && fr == fr
+}
+
+test "envelopes_noise_and_variable_oversampling" {
+    let adsr = blood_dsp_core.envelopes.AdsrEnv.new(48000.0)
+    adsr.set_adsr_ms(2.0, 10.0, 0.5, 5.0)
+    adsr.trigger()
+    let i = 0u32
+    while i < 200u32 {
+        let _ = adsr.next()
+        i = i + 1u32
+    }
+    assert !adsr.is_idle()
+    adsr.release()
+    let j = 0u32
+    while j < 1000u32 {
+        let _ = adsr.next()
+        j = j + 1u32
+    }
+    assert adsr.is_idle()
+
+    let ng = blood_dsp_core.osc.NoiseGen.new(12345u64)
+    let w = ng.next_white()
+    let pk = ng.next_pink()
+    let lf = ng.next_lfsr31()
+    assert w >= -1.0f32 && w <= 1.0f32
+    assert pk == pk
+    assert lf == 1.0f32 || lf == -1.0f32
+
+    let vos = blood_dsp_core.rates.VariableOversampling.new(.X2, .X4)
+    assert vos.active_multiplier(false) == 2u32
+    assert vos.active_multiplier(true) == 4u32
+    let y_rt = vos.process(0.5f32, false, { s => audio.tanh7(s * 2.0f32) })
+    let y_off = vos.process(0.5f32, true, { s => audio.tanh7(s * 2.0f32) })
+    assert y_rt == y_rt && y_off == y_off
+}

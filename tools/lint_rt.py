@@ -20,8 +20,13 @@ PURE_PACKAGES = [
     ROOT / "packages" / "blood_dsp_core",
     ROOT / "packages" / "blood_dsp_params",
     ROOT / "packages" / "blood_dsp_midi",
+    ROOT / "packages" / "blood_dsp_synth",
     ROOT / "packages" / "blood_dsp_plugin",
+    ROOT / "packages" / "blood_dsp_ui",
+    ROOT / "packages" / "blood_dsp_ui_cpu",
     ROOT / "examples" / "gain",
+    ROOT / "examples" / "reverberb",
+    ROOT / "examples" / "threeohthree",
 ]
 
 ALL_SOURCE_DIRS = [

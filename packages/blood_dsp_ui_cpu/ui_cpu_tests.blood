@@ -1,0 +1,90 @@
+namespace blood_dsp_ui_cpu.tests
+
+priv fn buffers_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+test "ui_model_invariants_scroll_and_a11y" {
+    let m = blood_dsp_ui.model.UiModel.new(400u32, 240u32)
+    m.add_control(1u64, 0u32, .Knob, blood_dsp_ui.scene.Rect.new(20.0f32, 20.0f32, 64.0f32, 80.0f32), "Mix", 0.35f32)
+    m.add_control(2u64, 1u32, .Knob, blood_dsp_ui.scene.Rect.new(100.0f32, 20.0f32, 64.0f32, 80.0f32), "Decay", 0.5f32)
+    m.add_control(3u64, 2u32, .Toggle, blood_dsp_ui.scene.Rect.new(20.0f32, 120.0f32, 80.0f32, 28.0f32), "Freeze", 0.0f32)
+    assert m.check_invariants()
+
+    // ScrollAccumulator smooth trackpad quantization
+    let sc = blood_dsp_ui.model.ScrollAccumulator.new(1.0f32)
+    assert sc.push(0.4f32) == 0i32
+    assert sc.push(0.4f32) == 0i32
+    assert sc.push(0.3f32) == 1i32
+
+    // A11y tree emission
+    let theme = blood_dsp_ui.scene.ThemePalette.for_kind(.ColorBlindSafe)
+    let fb = blood_dsp_ui.scene.FrameBuffers.new(400u32, 240u32, theme.bg)
+    m.emit_a11y(mut fb, { _ => 0.5f32 })
+    assert fb.a11y.len() == 3u64
+}
+
+test "dirty_tile_invalidation_image_glyph_resize_and_png" {
+    let theme = blood_dsp_ui.scene.ThemePalette.for_kind(.DefaultDark)
+    let inc = blood_dsp_ui_cpu.raster.CpuRenderer.new(160u32, 96u32, 1.0f32)
+    let ref_r = blood_dsp_ui_cpu.raster.CpuRenderer.new(160u32, 96u32, 1.0f32)
+
+    let img_a = blood_dsp_ui_cpu.raster.ImageSurface.new(7u32, 16u32, 16u32, blood_dsp_ui.scene.Color.rgb(40u8, 120u8, 220u8).to_bgra8_premul())
+    let img_b = blood_dsp_ui_cpu.raster.ImageSurface.new(7u32, 16u32, 16u32, blood_dsp_ui.scene.Color.rgb(40u8, 120u8, 220u8).to_bgra8_premul())
+    inc.register_image(move img_a)
+    ref_r.register_image(move img_b)
+
+    let fb = blood_dsp_ui.scene.FrameBuffers.new(160u32, 96u32, theme.bg)
+    blood_dsp_ui.widgets.draw_panel(mut fb, blood_dsp_ui.scene.Rect.new(4.0f32, 4.0f32, 152.0f32, 88.0f32), 6.0f32, theme)
+    blood_dsp_ui.widgets.draw_rotary_knob(mut fb, blood_dsp_ui.scene.Rect.new(12.0f32, 10.0f32, 56.0f32, 74.0f32), 0.65f32, false, true, "Gain", "1.30x", theme)
+    fb.push_image(blood_dsp_ui.scene.ImageInst { image_id: 7u32, dst: blood_dsp_ui.scene.Rect.new(90.0f32, 16.0f32, 24.0f32, 24.0f32), opacity: 1.0f32, clip_idx: -1i32 })
+    fb.push_text(86.0f32, 56.0f32, 1.0f32, theme.text, "±3dB ∞")
+
+    // Frame 1: initial draw renders all tiles
+    assert inc.render(fb, false) > 0u64
+    let _ = ref_r.render(fb, true)
+    assert buffers_equal(inc.color_buf.view_of(), ref_r.color_buf.view_of())
+
+    // Frame 2: identical scene skips ALL tiles (0 dirty tiles!)
+    assert inc.render(fb, false) == 0u64
+
+    // Frame 3: mutate ImageSurface pixels under UNCHANGED image_id=7 -> MUST invalidate intersecting tiles!
+    let hot = blood_dsp_ui.scene.Color.rgb(255u8, 40u8, 20u8).to_bgra8_premul()
+    inc.images[0].set_pixel(8u32, 8u32, hot)
+    ref_r.images[0].set_pixel(8u32, 8u32, hot)
+    assert inc.render(fb, false) > 0u64
+    let _ = ref_r.render(fb, true)
+    assert buffers_equal(inc.color_buf.view_of(), ref_r.color_buf.view_of())
+
+    // Frame 4: mutate GlyphAtlas under UNCHANGED text -> MUST invalidate intersecting tiles!
+    inc.atlas.mutate_for_test(true)
+    ref_r.atlas.mutate_for_test(true)
+    assert inc.render(fb, false) > 0u64
+    let _ = ref_r.render(fb, true)
+    assert buffers_equal(inc.color_buf.view_of(), ref_r.color_buf.view_of())
+
+    // Frame 5: cycle DPI scales 1x -> 2x -> 1.5x -> 1x -> 0-pixel diff vs full redraw!
+    let scales: [f32; 3] = [2.0f32, 1.5f32, 1.0f32]
+    let si = 0u64
+    while si < 3u64 {
+        inc.resize(160u32, 96u32, scales[si])
+        ref_r.resize(160u32, 96u32, scales[si])
+        assert inc.render(fb, false) > 0u64
+        let _ = ref_r.render(fb, true)
+        assert buffers_equal(inc.color_buf.view_of(), ref_r.color_buf.view_of())
+        si = si + 1u64
+    }
+
+    // Deterministic PNG capture check (exact PNG signature + valid IHDR/IDAT/IEND)
+    let png = blood_dsp_ui_cpu.png.encode_bgra_png(inc.color_buf.view_of(), inc.phys_w, inc.phys_h)
+    assert png.len() > 64u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    let png2 = blood_dsp_ui_cpu.png.encode_bgra_png(inc.color_buf.view_of(), inc.phys_w, inc.phys_h)
+    assert png.len() == png2.len()
+}

@@ -1,0 +1,365 @@
+namespace blood_dsp_core.filters
+
+pub const PI_F64: f64 = 3.14159265358979323846
+pub const TAU_F64: f64 = 6.28318530717958647692
+
+/// Full 9-mode Andy Simper Cytomic ZDF/TPT State Variable Filter.
+@derive(Copy, Eq)
+pub enum SvfMode {
+    LowPass
+    BandPass
+    HighPass
+    Notch
+    Peak
+    Allpass
+    Bell
+    LowShelf
+    HighShelf
+}
+
+pub struct CytomicSvf {
+    pub sample_rate: f64
+    pub g: f32
+    pub k: f32
+    pub a1: f32
+    pub a2: f32
+    pub a3: f32
+    pub m0: f32
+    pub m1: f32
+    pub m2: f32
+    pub ic1eq: f32
+    pub ic2eq: f32
+}
+
+pub fn CytomicSvf.new(sample_rate: f64) -> CytomicSvf {
+    let f = CytomicSvf {
+        sample_rate: if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+        g: 0.0f32, k: 1.0f32
+        a1: 0.0f32, a2: 0.0f32, a3: 0.0f32
+        m0: 0.0f32, m1: 0.0f32, m2: 1.0f32
+        ic1eq: 0.0f32, ic2eq: 0.0f32
+    }
+    f.set_params(.LowPass, 1000.0, 0.7071, 0.0)
+    f
+}
+
+pub fn CytomicSvf.prepare(mut f: CytomicSvf, sample_rate: f64) {
+    f.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    f.reset()
+}
+
+pub fn CytomicSvf.reset(mut f: CytomicSvf) {
+    f.ic1eq = 0.0f32
+    f.ic2eq = 0.0f32
+}
+
+pub fn CytomicSvf.set_params(mut f: CytomicSvf, mode: SvfMode, cutoff_hz: f64, q: f64, gain_db: f64) {
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, 10.0, 0.49 * f.sample_rate)
+    let qq = blood_dsp_core.math.clamp_f64(q, 0.1, 40.0)
+    let a_lin = std.f64.pow(10.0, gain_db / 40.0)
+    let g0 = std.f64.tan(PI_F64 * fc / f.sample_rate)
+    let g = match mode {
+        .LowShelf => g0 / std.f64.sqrt(a_lin)
+        .HighShelf => g0 * std.f64.sqrt(a_lin)
+        _ => g0
+    }
+    let k = match mode {
+        .Bell => 1.0 / (qq * a_lin)
+        _ => 1.0 / qq
+    }
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    f.g = g.to_f32()
+    f.k = k.to_f32()
+    f.a1 = a1.to_f32()
+    f.a2 = a2.to_f32()
+    f.a3 = a3.to_f32()
+
+    match mode {
+        .LowPass   => { f.m0 = 0.0f32; f.m1 = 0.0f32; f.m2 = 1.0f32 }
+        .BandPass  => { f.m0 = 0.0f32; f.m1 = 1.0f32; f.m2 = 0.0f32 }
+        .HighPass  => { f.m0 = 1.0f32; f.m1 = -f.k;   f.m2 = -1.0f32 }
+        .Notch     => { f.m0 = 1.0f32; f.m1 = -f.k;   f.m2 = 0.0f32 }
+        .Peak      => { f.m0 = 1.0f32; f.m1 = -f.k;   f.m2 = -2.0f32 }
+        .Allpass   => { f.m0 = 1.0f32; f.m1 = -2.0f32 * f.k; f.m2 = 0.0f32 }
+        .Bell      => { f.m0 = 1.0f32; f.m1 = (k * (a_lin * a_lin - 1.0)).to_f32(); f.m2 = 0.0f32 }
+        .LowShelf  => { f.m0 = 1.0f32; f.m1 = (k * (a_lin - 1.0)).to_f32(); f.m2 = (a_lin * a_lin - 1.0).to_f32() }
+        .HighShelf => {
+            f.m0 = (a_lin * a_lin).to_f32()
+            f.m1 = (k * (1.0 - a_lin) * a_lin).to_f32()
+            f.m2 = (1.0 - a_lin * a_lin).to_f32()
+        }
+    }
+}
+
+pub fn CytomicSvf.tick(mut f: CytomicSvf, v0: f32) -> f32 {
+    let v3 = v0 - f.ic2eq
+    let v1 = f.a1 * f.ic1eq + f.a2 * v3
+    let v2 = f.ic2eq + f.a2 * f.ic1eq + f.a3 * v3
+    f.ic1eq = blood_dsp_core.math.flush_denormal_f32(2.0f32 * v1 - f.ic1eq)
+    f.ic2eq = blood_dsp_core.math.flush_denormal_f32(2.0f32 * v2 - f.ic2eq)
+    f.m0 * v0 + f.m1 * v1 + f.m2 * v2
+}
+
+/// 4-lane cross-voice / quad-channel SIMD Cytomic SVF (`simd<f32, 4>`).
+pub struct CytomicSvf4 {
+    pub a1: simd<f32, 4>
+    pub a2: simd<f32, 4>
+    pub a3: simd<f32, 4>
+    pub m0: simd<f32, 4>
+    pub m1: simd<f32, 4>
+    pub m2: simd<f32, 4>
+    pub ic1eq: simd<f32, 4>
+    pub ic2eq: simd<f32, 4>
+}
+
+pub fn CytomicSvf4.new() -> CytomicSvf4 {
+    let z = std.simd.f32x4.splat(0.0f32)
+    CytomicSvf4 {
+        a1: z, a2: z, a3: z
+        m0: z, m1: z, m2: std.simd.f32x4.splat(1.0f32)
+        ic1eq: z, ic2eq: z
+    }
+}
+
+pub fn CytomicSvf4.reset(mut f: CytomicSvf4) {
+    let z = std.simd.f32x4.splat(0.0f32)
+    f.ic1eq = z
+    f.ic2eq = z
+}
+
+pub fn CytomicSvf4.set_uniform(mut f: CytomicSvf4, svf: CytomicSvf) {
+    f.a1 = std.simd.f32x4.splat(svf.a1)
+    f.a2 = std.simd.f32x4.splat(svf.a2)
+    f.a3 = std.simd.f32x4.splat(svf.a3)
+    f.m0 = std.simd.f32x4.splat(svf.m0)
+    f.m1 = std.simd.f32x4.splat(svf.m1)
+    f.m2 = std.simd.f32x4.splat(svf.m2)
+}
+
+pub fn CytomicSvf4.tick(mut f: CytomicSvf4, v0: simd<f32, 4>) -> simd<f32, 4> {
+    let two = std.simd.f32x4.splat(2.0f32)
+    let bias = audio.denorm_bias4()
+    let v3 = v0 - f.ic2eq
+    let v1 = std.simd.f32x4.fma(f.a1, f.ic1eq, f.a2 * v3)
+    let v2 = f.ic2eq + std.simd.f32x4.fma(f.a2, f.ic1eq, f.a3 * v3)
+    f.ic1eq = std.simd.f32x4.fma(two, v1, -f.ic1eq) + bias - bias
+    f.ic2eq = std.simd.f32x4.fma(two, v2, -f.ic2eq) + bias - bias
+    std.simd.f32x4.fma(f.m0, v0, std.simd.f32x4.fma(f.m1, v1, f.m2 * v2))
+}
+
+/// 4-pole Moog TPT ladder wrapper over Blood 0.0.26 `pkg/audio` `audio.LadderFilter`.
+pub struct TptLadder4 {
+    pub sample_rate: f32
+    pub inner: audio.LadderFilter
+}
+
+pub fn TptLadder4.new(sample_rate: f64) -> TptLadder4 {
+    let sr = if sample_rate > 1000.0 { sample_rate.to_f32() } else { 48000.0f32 }
+    TptLadder4 {
+        sample_rate: sr
+        inner: audio.LadderFilter.new_at_sr(1000.0f32, 0.2f32, 1.0f32, sr)
+    }
+}
+
+pub fn TptLadder4.prepare(mut l: TptLadder4, sample_rate: f64) {
+    l.sample_rate = if sample_rate > 1000.0 { sample_rate.to_f32() } else { 48000.0f32 }
+    l.inner = audio.LadderFilter.new_at_sr(1000.0f32, 0.2f32, 1.0f32, l.sample_rate)
+}
+
+pub fn TptLadder4.set_params(mut l: TptLadder4, cutoff_hz: f32, resonance: f32, drive: f32) {
+    l.inner.set_params_at_sr(cutoff_hz, resonance, drive, l.sample_rate)
+}
+
+pub fn TptLadder4.tick(mut l: TptLadder4, x: f32) -> f32 {
+    l.inner.step(x)
+}
+
+/// TB-303 4-pole diode ladder with 20 Hz feedback HPF and 4x 15-tap half-band FIR oversampling.
+/// Exact match to `threeohthree/dsp/filter.h` `DiodeLadder`!
+pub struct DiodeLadder4 {
+    pub sample_rate: f64
+    pub h: f64
+    pub cutoff: f64
+    pub resonance: f64
+    pub hp_coeff: f64
+    pub gain: [f64; 4]
+    pub state: [f64; 4]
+    pub hp_state: f64
+    pub hp_input: f64
+    pub up1: blood_dsp_core.rates.HalfBandFir15
+    pub up2: blood_dsp_core.rates.HalfBandFir15
+    pub down2: blood_dsp_core.rates.HalfBandFir15
+    pub down1: blood_dsp_core.rates.HalfBandFir15
+}
+
+pub fn DiodeLadder4.new(sample_rate: f64) -> DiodeLadder4 {
+    let f = DiodeLadder4 {
+        sample_rate: if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+        h: 1.0 / 192000.0
+        cutoff: 1000.0
+        resonance: 0.0
+        hp_coeff: 0.0
+        gain: [0.0; 4]
+        state: [0.0; 4]
+        hp_state: 0.0
+        hp_input: 0.0
+        up1: blood_dsp_core.rates.HalfBandFir15.new()
+        up2: blood_dsp_core.rates.HalfBandFir15.new()
+        down2: blood_dsp_core.rates.HalfBandFir15.new()
+        down1: blood_dsp_core.rates.HalfBandFir15.new()
+    }
+    f.prepare(f.sample_rate)
+    f
+}
+
+pub fn DiodeLadder4.prepare(mut f: DiodeLadder4, sample_rate: f64) {
+    f.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    f.h = 1.0 / (f.sample_rate * 4.0)
+    f.up1.reset()
+    f.up2.reset()
+    f.down2.reset()
+    f.down1.reset()
+    f.reset()
+    f.set_params(f.cutoff, f.resonance)
+}
+
+pub fn DiodeLadder4.reset(mut f: DiodeLadder4) {
+    f.state[0] = 0.0
+    f.state[1] = 0.0
+    f.state[2] = 0.0
+    f.state[3] = 0.0
+    f.hp_state = 0.0
+    f.hp_input = 0.0
+}
+
+pub fn DiodeLadder4.set_params(mut f: DiodeLadder4, cutoff_hz: f64, resonance: f64) {
+    f.cutoff = blood_dsp_core.math.clamp_f64(cutoff_hz, 20.0, 0.45 * f.sample_rate)
+    f.resonance = blood_dsp_core.math.clamp_f64(resonance, 0.0, 1.0)
+    let ratios: [f64; 4] = [0.80, 0.95, 1.05, 1.20]
+    let sr4 = f.sample_rate * 4.0
+    let max_f = 0.49 * sr4
+    let k = 0u64
+    while k < 4u64 {
+        let freq = f.cutoff * ratios[k] * 1.6
+        let cf = if freq < max_f { freq } else { max_f }
+        let g = std.f64.tan(PI_F64 * cf / sr4)
+        f.gain[k] = g / (1.0 + g)
+        k = k + 1u64
+    }
+    f.hp_coeff = 1.0 / (1.0 + TAU_F64 * 20.0 * f.h)
+}
+
+priv fn diode_solve(mut f: DiodeLadder4, input: f64) -> f64 {
+    let x = std.f64.tanh(input - 3.6 * f.resonance * f.hp_state)
+    let k = 0u64
+    while k < 4u64 {
+        let v = (x - f.state[k]) * f.gain[k]
+        let y = v + f.state[k]
+        f.state[k] = blood_dsp_core.math.flush_denormal_f64(y + v)
+        x = y
+        k = k + 1u64
+    }
+    f.hp_state = blood_dsp_core.math.flush_denormal_f64(f.hp_coeff * (f.hp_state + x - f.hp_input))
+    f.hp_input = x
+    x
+}
+
+pub fn DiodeLadder4.tick(mut f: DiodeLadder4, input: f64) -> f64 {
+    let (a, b) = f.up1.up(input)
+    let (c0, d0) = f.up2.up(a)
+    let y0 = diode_solve(mut f, c0)
+    let y1 = diode_solve(mut f, d0)
+    let (c1, d1) = f.up2.up(b)
+    let y2 = diode_solve(mut f, c1)
+    let y3 = diode_solve(mut f, d1)
+    let low = f.down2.down(y0, y1)
+    let high = f.down2.down(y2, y3)
+    f.down1.down(low, high) * (1.0 + 1.2 * f.resonance)
+}
+
+/// Transposed Direct Form II f64 Biquad with Cookbook design + analytical `magnitude_response`
+/// for shared DSP <-> UI response plots.
+pub struct VicanekBiquad {
+    pub sample_rate: f64
+    pub b0: f64, pub b1: f64, pub b2: f64
+    pub a1: f64, pub a2: f64
+    pub s1: f64, pub s2: f64
+}
+
+pub fn VicanekBiquad.new(sample_rate: f64) -> VicanekBiquad {
+    VicanekBiquad {
+        sample_rate: if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+        b0: 1.0, b1: 0.0, b2: 0.0
+        a1: 0.0, a2: 0.0
+        s1: 0.0, s2: 0.0
+    }
+}
+
+pub fn VicanekBiquad.reset(mut q: VicanekBiquad) {
+    q.s1 = 0.0
+    q.s2 = 0.0
+}
+
+pub fn VicanekBiquad.set_lowpass(mut q: VicanekBiquad, cutoff_hz: f64, q_val: f64) {
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, 10.0, 0.49 * q.sample_rate)
+    let w0 = TAU_F64 * fc / q.sample_rate
+    let cw = std.f64.cos(w0)
+    let sw = std.f64.sin(w0)
+    let alpha = sw / (2.0 * blood_dsp_core.math.clamp_f64(q_val, 0.1, 40.0))
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    q.b0 = ((1.0 - cw) * 0.5) * inv_a0
+    q.b1 = (1.0 - cw) * inv_a0
+    q.b2 = q.b0
+    q.a1 = (-2.0 * cw) * inv_a0
+    q.a2 = (1.0 - alpha) * inv_a0
+}
+
+pub fn VicanekBiquad.tick(mut q: VicanekBiquad, x: f64) -> f64 {
+    let y = q.b0 * x + q.s1
+    q.s1 = blood_dsp_core.math.flush_denormal_f64(q.b1 * x - q.a1 * y + q.s2)
+    q.s2 = blood_dsp_core.math.flush_denormal_f64(q.b2 * x - q.a2 * y)
+    y
+}
+
+/// Exact analytical magnitude response `|H(e^{jw})|` at `freq_hz` for DSP-exact UI plots.
+pub fn VicanekBiquad.magnitude_response(q: VicanekBiquad, freq_hz: f64) -> f64 {
+    let w = TAU_F64 * blood_dsp_core.math.clamp_f64(freq_hz, 1.0, 0.499 * q.sample_rate) / q.sample_rate
+    let cw = std.f64.cos(w)
+    let c2w = std.f64.cos(2.0 * w)
+    let sw = std.f64.sin(w)
+    let s2w = std.f64.sin(2.0 * w)
+    let nr = q.b0 + q.b1 * cw + q.b2 * c2w
+    let ni = -(q.b1 * sw + q.b2 * s2w)
+    let dr = 1.0 + q.a1 * cw + q.a2 * c2w
+    let di = -(q.a1 * sw + q.a2 * s2w)
+    let den = dr * dr + di * di
+    if den <= 1.0e-30 { return 1.0 }
+    std.f64.sqrt((nr * nr + ni * ni) / den)
+}
+
+/// Sample-rate-parameterized 1-pole DC blocker (~10 Hz cutoff).
+pub struct DcBlocker {
+    pub r: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+pub fn DcBlocker.new(sample_rate: f64) -> DcBlocker {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let r = (1.0 - (TAU_F64 * 10.0 / sr)).to_f32()
+    DcBlocker { r: blood_dsp_core.math.clamp_f32(r, 0.9f32, 0.9999f32), x1: 0.0f32, y1: 0.0f32 }
+}
+
+pub fn DcBlocker.reset(mut d: DcBlocker) {
+    d.x1 = 0.0f32
+    d.y1 = 0.0f32
+}
+
+pub fn DcBlocker.tick(mut d: DcBlocker, x: f32) -> f32 {
+    let y = blood_dsp_core.math.flush_denormal_f32(x - d.x1 + d.r * d.y1)
+    d.x1 = x
+    d.y1 = y
+    y
+}

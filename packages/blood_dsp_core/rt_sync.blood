@@ -121,6 +121,161 @@ pub fn RtDiagEvent.unpack(word: u64) -> RtDiagEvent {
 }
 
 // ============================================================================
+// 2b. AtomicF32: Lock-free IEEE-754 peak meter (bounded CAS retry, -0.0/NaN safe)
+// ============================================================================
+
+pub struct AtomicF32 {
+    priv bits: std.sync.Atomic<u32>
+}
+
+pub fn AtomicF32.new(v: f32) -> AtomicF32 {
+    AtomicF32 { bits: std.sync.Atomic.new(v.to_bits()) }
+}
+
+pub fn AtomicF32.load_relaxed(a: AtomicF32) -> f32 {
+    std.f32.from_bits(a.bits.load(std.sync.Ordering.Relaxed))
+}
+
+pub fn AtomicF32.store_relaxed(a: AtomicF32, v: f32) {
+    a.bits.store(v.to_bits(), std.sync.Ordering.Relaxed)
+}
+
+/// Lock-free monotonic peak hold for non-negative linear amplitudes.
+/// Normalizes `-0.0f32` and `NaN` to `+0.0f32`; retries CAS on UI `take_peak` interleaving.
+pub fn AtomicF32.update_peak(a: AtomicF32, sample_abs: f32) {
+    let clamped = if sample_abs > 0.0f32 { sample_abs } else { 0.0f32 }
+    let cand = clamped.to_bits()
+    let cur = a.bits.load(std.sync.Ordering.Relaxed)
+    while cand > cur {
+        let (actual, ok) = a.bits.compare_exchange(
+            cur,
+            cand,
+            std.sync.Ordering.Relaxed,
+            std.sync.Ordering.Relaxed,
+        )
+        if ok { return }
+        cur = actual
+    }
+}
+
+pub fn AtomicF32.take_peak(a: AtomicF32) -> f32 {
+    std.f32.from_bits(a.bits.swap(0u32, std.sync.Ordering.Relaxed))
+}
+
+// ============================================================================
+// 2c. TripleBuffer<T>: Wait-free 3-slot latest-snapshot swap (0 alloc, 0 _free on RT!)
+// ============================================================================
+
+pub struct TripleSync {
+    priv shared_idx_dirty: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+pub linear struct TripleWriter<T> {
+    pub pool_handles: [u64; 3]
+    pub writer_slot: u64
+    priv sync: std.sync.Shared<TripleSync>
+}
+
+pub linear struct TripleReader<T> {
+    pub pool_handles: [u64; 3]
+    pub reader_slot: u64
+    priv sync: std.sync.Shared<TripleSync>
+}
+
+pub fn triple_buffer_pair<T: std.Portable + std.Storable>(
+    key: std.hot.BoxKey<T>,
+    make_init: () -> T,
+) -> (TripleWriter<T>, TripleReader<T>) {
+    let handles: [u64; 3] = [0u64, 0u64, 0u64]
+    let i = 0u64
+    while i < 3u64 {
+        let v = make_init()
+        handles[i] = match std.hot.try_box_new_shared_with_key(move v, key) {
+            .Ok(h) => h
+            .Err(_) => 0u64
+        }
+        i = i + 1u64
+    }
+    // Initial layout: writer=0, shared=1 (dirty=0), reader=2
+    let sy = std.sync.Shared.new(TripleSync {
+        shared_idx_dirty: std.sync.CachePadded.new(std.sync.Atomic.new(1u64 << 1u64))
+    })
+    let w = TripleWriter<T> { pool_handles: handles, writer_slot: 0u64, sync: std.sync.Shared.share(sy) }
+    let r = TripleReader<T> { pool_handles: handles, reader_slot: 2u64, sync: move sy }
+    (move w, move r)
+}
+
+/// Publishes `val` into the writer's private slot and atomically swaps with the shared slot.
+pub fn TripleWriter.publish<T: std.Portable + std.Storable>(
+    mut w: TripleWriter<T>,
+    key: std.hot.BoxKey<T>,
+    move val: T,
+) -> bool {
+    let h = w.pool_handles[w.writer_slot]
+    let ok = match std.hot.try_box_ticket(h, key) {
+        .Claimed(ticket) => {
+            let (lease, _old) = std.hot.box_open(move ticket)
+            std.hot.box_restore(move lease, move val)
+            true
+        }
+        .Invalid => false
+        .Busy => false
+    }
+    if !ok { return false }
+    let next_shared = (w.writer_slot << 1u64) | 1u64
+    let prev = std.sync.Shared.with(w.sync, { s =>
+        s.shared_idx_dirty.value.swap(next_shared, std.sync.Ordering.AcqRel)
+    })
+    w.writer_slot = prev >> 1u64
+    true
+}
+
+/// Wait-free read: O(1) single Relaxed atomic check when clean; swaps slot & invokes `on_val` when dirty.
+pub fn TripleReader.try_read<T: std.Portable + std.Storable>(
+    mut r: TripleReader<T>,
+    key: std.hot.BoxKey<T>,
+    on_val: (T) -> (),
+) -> bool {
+    let cur = std.sync.Shared.with(r.sync, { s =>
+        s.shared_idx_dirty.value.load(std.sync.Ordering.Relaxed)
+    })
+    if (cur & 1u64) == 0u64 { return false }
+    let next_shared = r.reader_slot << 1u64
+    let prev = std.sync.Shared.with(r.sync, { s =>
+        s.shared_idx_dirty.value.swap(next_shared, std.sync.Ordering.AcqRel)
+    })
+    r.reader_slot = prev >> 1u64
+    let h = r.pool_handles[r.reader_slot]
+    match std.hot.try_box_ticket(h, key) {
+        .Claimed(ticket) => {
+            let (lease, val) = std.hot.box_open(move ticket)
+            on_val(val)
+            std.hot.box_restore(move lease, move val)
+            true
+        }
+        .Invalid => false
+        .Busy => false
+    }
+}
+
+pub fn TripleReader.close_off_rt<T>(move r: TripleReader<T>) {
+    let TripleReader { pool_handles: _, reader_slot: _, sync } = move r
+    sync.release()
+}
+
+pub fn TripleWriter.destroy_off_rt<T: std.Portable + std.Storable>(move w: TripleWriter<T>) {
+    let TripleWriter { pool_handles, writer_slot: _, sync } = move w
+    sync.release()
+    let i = 0u64
+    while i < 3u64 {
+        if pool_handles[i] != 0u64 {
+            let _ = std.hot.try_box_into_inner<T>(pool_handles[i])
+        }
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
 // 3. LinearAssetPipe<T>: Reusable std.hot slot pool (0 allocs & 0 _free on RT!)
 //    Uses exact Blood 0.0.26 try_box_ticket -> box_open -> box_restore API,
 //    stalled-reaper backpressure, and ReaperCap-gated off-RT reclamation.

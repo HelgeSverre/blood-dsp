@@ -1,0 +1,180 @@
+namespace blood_dsp_synth.tuning
+
+/// Heap-owned microtuning table (`linear struct`: cannot be implicitly dropped on RT thread!).
+/// Hot-swappable across threads via `blood_dsp_core.rt_sync.AssetPipeWorker/Audio` and
+/// reclaimed strictly off-RT with `blood_dsp_core.rt_sync.ReaperCap`.
+pub linear struct TuningTable {
+    pub degree_cents: Vec<f64> // Length = degrees (last entry = period_cents, e.g. 1200.0)
+    pub period_cents: f64
+    pub root_midi: i32
+    pub root_hz: f64
+}
+
+/// Standard 12-TET tuning table (A4 = 440 Hz, C4 = 261.625565 Hz).
+pub fn TuningTable.twelve_tet() -> TuningTable {
+    let cents = Vec.with_capacity<f64>(12u64)
+    let i = 1u32
+    while i <= 12u32 {
+        cents.push(i.to_f64() * 100.0)
+        i = i + 1u32
+    }
+    TuningTable {
+        degree_cents: move cents
+        period_cents: 1200.0
+        root_midi: 69i32
+        root_hz: 440.0
+    }
+}
+
+/// Empty zero-alloc placeholder for `AssetPipe` slots.
+pub fn TuningTable.empty() -> TuningTable {
+    TuningTable {
+        degree_cents: Vec.new<f64>()
+        period_cents: 1200.0
+        root_midi: 69i32
+        root_hz: 440.0
+    }
+}
+
+/// Non-RT destructor sealed behind `ReaperCap`.
+pub fn reclaim_tuning_table(_cap: blood_dsp_core.rt_sync.ReaperCap, move t: TuningTable) {
+    let TuningTable { degree_cents, period_cents: _, root_midi: _, root_hz: _ } = move t
+    let _ = move degree_cents
+}
+
+/// Maps `(midi_note, detune_semitones)` to exact frequency in Hz (zero heap allocations).
+pub fn TuningTable.note_to_hz(t: TuningTable, midi_note: i32, detune_st: f64) -> f64 {
+    let n = t.degree_cents.len().to_i64()
+    if n <= 0i64 {
+        return blood_dsp_core.math.midi_note_to_hz_f64(midi_note.to_f64() + detune_st)
+    }
+    let rel = (midi_note - t.root_midi).to_i64()
+    let oct = if rel >= 0i64 { rel / n } else { -((-rel + n - 1i64) / n) }
+    let deg = rel - oct * n
+    let deg_cents = if deg == 0i64 { 0.0 } else { t.degree_cents[(deg - 1i64).to_u64()] }
+    let total_cents = oct.to_f64() * t.period_cents + deg_cents + detune_st * 100.0
+    t.root_hz * std.f64.exp2(total_cents / 1200.0)
+}
+
+priv fn parse_u64_digits(line: [u8], p_start: u64) -> Option<u64> {
+    let p = p_start
+    let val = 0u64
+    let saw = false
+    while p < line.len() && line[p] >= 48u8 && line[p] <= 57u8 {
+        val = val * 10u64 + (line[p] - 48u8).to_u64()
+        saw = true
+        p = p + 1u64
+    }
+    if saw { .Some(val) } else { .None }
+}
+
+priv fn parse_scl_pitch_cents(line: [u8]) -> Option<f64> {
+    // Trim leading whitespace
+    let p = 0u64
+    while p < line.len() && (line[p] == 32u8 || line[p] == 9u8) { p = p + 1u64 }
+    if p >= line.len() { return .None }
+    // Look for '.' (cents) vs '/' (ratio) vs integer ratio
+    let end = p
+    let has_dot = false
+    let slash_pos = 0u64
+    let has_slash = false
+    while end < line.len() && line[end] != 32u8 && line[end] != 9u8 && line[end] != 13u8 && line[end] != 10u8 {
+        if line[end] == 46u8 { has_dot = true }
+        if line[end] == 47u8 && !has_slash { has_slash = true; slash_pos = end }
+        end = end + 1u64
+    }
+    if has_dot {
+        // Parse float cents
+        let neg = false
+        if line[p] == 45u8 { neg = true; p = p + 1u64 }
+        let v: f64 = 0.0
+        let saw = false
+        while p < end && line[p] >= 48u8 && line[p] <= 57u8 {
+            v = v * 10.0 + (line[p] - 48u8).to_f64()
+            saw = true
+            p = p + 1u64
+        }
+        if p < end && line[p] == 46u8 {
+            p = p + 1u64
+            let sc = 0.1
+            while p < end && line[p] >= 48u8 && line[p] <= 57u8 {
+                v = v + (line[p] - 48u8).to_f64() * sc
+                sc = sc * 0.1
+                saw = true
+                p = p + 1u64
+            }
+        }
+        if !saw { return .None }
+        return .Some(if neg { -v } else { v })
+    }
+    if has_slash {
+        let num = match parse_u64_digits(line[p..slash_pos], 0u64) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let den = match parse_u64_digits(line[(slash_pos + 1u64)..end], 0u64) {
+            .Some(x) => x
+            .None => return .None
+        }
+        if num == 0u64 || den == 0u64 { return .None }
+        return .Some(1200.0 * std.f64.log2(num.to_f64() / den.to_f64()))
+    }
+    let int_ratio = match parse_u64_digits(line[p..end], 0u64) {
+        .Some(x) => x
+        .None => return .None
+    }
+    if int_ratio == 0u64 { return .None }
+    .Some(1200.0 * std.f64.log2(int_ratio.to_f64()))
+}
+
+/// Pure-Blood Scala `.scl` parser (non-RT). Supports cents (`100.0`) and ratios (`3/2`, `2`).
+pub fn parse_scl_bytes(raw: [u8], root_midi: i32, root_hz: f64) -> Option<TuningTable> {
+    let lines_seen = 0u32
+    let expected_notes = 0u64
+    let cents = Vec.new<f64>()
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        let start = pos
+        while pos < n && raw[pos] != 10u8 { pos = pos + 1u64 }
+        let line_end = pos
+        if line_end > start && raw[line_end - 1u64] == 13u8 { line_end = line_end - 1u64 }
+        if pos < n { pos = pos + 1u64 }
+
+        let line = raw[start..line_end]
+        // Skip '!' comment lines
+        if line.len() > 0u64 && line[0] == 33u8 { continue }
+        if lines_seen == 0u32 {
+            // Description line
+            lines_seen = 1u32
+            continue
+        }
+        if lines_seen == 1u32 {
+            // Note count line
+            let tp = 0u64
+            while tp < line.len() && (line[tp] == 32u8 || line[tp] == 9u8) { tp = tp + 1u64 }
+            expected_notes = match parse_u64_digits(line, tp) {
+                .Some(c) => c
+                .None => return .None
+            }
+            if expected_notes == 0u64 || expected_notes > 128u64 { return .None }
+            lines_seen = 2u32
+            continue
+        }
+        if cents.len() < expected_notes {
+            match parse_scl_pitch_cents(line) {
+                .Some(c) => cents.push(c)
+                .None => return .None
+            }
+        }
+    }
+    if cents.len() != expected_notes || expected_notes == 0u64 { return .None }
+    let period = cents[expected_notes - 1u64]
+    if !(period > 0.0) { return .None }
+    .Some(TuningTable {
+        degree_cents: move cents
+        period_cents: period
+        root_midi
+        root_hz
+    })
+}

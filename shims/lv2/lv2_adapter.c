@@ -1,15 +1,15 @@
 /*
- * Blood DSP — Direct C99 LV2 1.18.10 Adapter (M1)
+ * Blood DSP — Direct C99 LV2 1.18.10 Adapter (M1/M2 Unified)
  *
- * Bridges LV2's C99 descriptor ABI onto Blood's `blood_dsp_v1_*` exports:
- *   - Deterministic ports 0..9:
- *       0: in_l, 1: in_r, 2: out_l, 3: out_r
- *       4: events_in  (atom:Sequence, midi:MidiEvent, rsz:minimumSize 8192)
- *       5: events_out (atom:Sequence, midi:MidiEvent, rsz:minimumSize 8192)
- *       6: latency    (ControlPort Output, lv2:latency — updated even on run(0)!)
- *       7: gain       (ControlPort Input, 0.0..2.0, default 1.0)
- *       8: enabled    (ControlPort Input, lv2:enabled, toggled, default 1.0 -> inverted to bypass!)
- *       9: freewheel  (ControlPort Input, lv2:freeWheeling, optional, default 0.0 -> OFFLINE!)
+ * Bridges LV2's C99 descriptor ABI onto Blood's `blood_dsp_v1_*` exports for any
+ * plugin profile in `blood_plugin_profile.h` (Gain, Reverberb, ThreeOhThree):
+ *   - Deterministic port layout matching `tools/gen_lv2_ttl.py`:
+ *       Effect (BLOOD_AUDIO_IN_PORTS == 1):
+ *         0: in_l, 1: in_r, 2: out_l, 3: out_r, 4: events_in, 5: events_out,
+ *         6: latency, 7..(7+N-1): N params, (7+N): freewheel
+ *       Instrument (BLOOD_AUDIO_IN_PORTS == 0):
+ *         0: out_l, 1: out_r, 2: events_in, 3: events_out, 4: latency,
+ *         5..(5+N-1): N params, (5+N): freewheel
  *   - Required feature: LV2_URID__map
  *   - Optional features: LV2_OPTIONS__options (`buf-size:maxBlockLength`)
  *   - Extension data: LV2_STATE__interface (`atom:Chunk` with "BDSP" framing;
@@ -29,6 +29,7 @@
 #include <lv2/urid/urid.h>
 
 #include "blood_dsp_v1.h"
+#include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
 
 #include <math.h>
@@ -39,24 +40,28 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BLOOD_LV2_URI          "https://helge.audio/plugins/blood-dsp-gain"
-#define BLOOD_LV2_STATE_KEY    "https://helge.audio/plugins/blood-dsp-gain#state"
 #define BLOOD_LV2_MAX_EVENTS   2048u
 #define BLOOD_LV2_SYSEX_CAP    65536u
 #define BLOOD_LV2_DEFAULT_MAXF 4096u
 
-typedef enum BloodLv2Port {
-    PORT_IN_L       = 0,
-    PORT_IN_R       = 1,
-    PORT_OUT_L      = 2,
-    PORT_OUT_R      = 3,
-    PORT_EVENTS_IN  = 4,
-    PORT_EVENTS_OUT = 5,
-    PORT_LATENCY    = 6,
-    PORT_GAIN       = 7,
-    PORT_ENABLED    = 8,
-    PORT_FREEWHEEL  = 9,
-} BloodLv2Port;
+#if BLOOD_AUDIO_IN_PORTS > 0u
+#define PORT_IN_L        0u
+#define PORT_IN_R        1u
+#define PORT_OUT_L       2u
+#define PORT_OUT_R       3u
+#define PORT_EVENTS_IN   4u
+#define PORT_EVENTS_OUT  5u
+#define PORT_LATENCY     6u
+#define PORT_PARAM_BASE  7u
+#else
+#define PORT_OUT_L       0u
+#define PORT_OUT_R       1u
+#define PORT_EVENTS_IN   2u
+#define PORT_EVENTS_OUT  3u
+#define PORT_LATENCY     4u
+#define PORT_PARAM_BASE  5u
+#endif
+#define PORT_FREEWHEEL   (PORT_PARAM_BASE + BLOOD_PARAM_META_COUNT)
 
 static pthread_mutex_t g_lv2_mod_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int32_t g_lv2_instances = 0;
@@ -90,15 +95,13 @@ typedef struct BloodLv2Plugin {
     const LV2_Atom_Sequence *events_in;
     LV2_Atom_Sequence       *events_out;
     float                   *latency_out;
-    const float             *gain_in;
-    const float             *enabled_in;
+    const float             *param_ports[BLOOD_PARAM_META_COUNT];
     const float             *freewheel_in;
 
     /* Control change tracking */
     bool  have_port_baseline;
     bool  state_restored_pending;
-    float last_gain_port;
-    float last_enabled_port;
+    float last_param_port[BLOOD_PARAM_META_COUNT];
 
     /* Instance-owned RT scratch (zero RT heap allocation!) */
     BloodEventV1 in_events[BLOOD_LV2_MAX_EVENTS];
@@ -192,7 +195,7 @@ static LV2_Handle lv2_instantiate(
         goto fail_dec;
     }
 
-    BloodChannelPairConfigV1 layout = { 2u, 2u };
+    BloodChannelPairConfigV1 layout = { BLOOD_AUDIO_IN_PORTS ? 2u : 0u, 2u };
     if (blood_dsp_v1_activate(&p->handles, p->sample_rate, 1u, p->max_frames, &layout) != BLOOD_OK
         || BLOOD_RT_LAST_TRAP_CODE() != 0) {
         blood_dsp_v1_destroy(&p->handles);
@@ -213,18 +216,18 @@ fail_dec:
 static void lv2_connect_port(LV2_Handle instance, uint32_t port, void *data_location) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
-    switch ((BloodLv2Port)port) {
-        case PORT_IN_L:       p->in_l         = (const float *)data_location; break;
-        case PORT_IN_R:       p->in_r         = (const float *)data_location; break;
-        case PORT_OUT_L:      p->out_l        = (float *)data_location; break;
-        case PORT_OUT_R:      p->out_r        = (float *)data_location; break;
-        case PORT_EVENTS_IN:  p->events_in    = (const LV2_Atom_Sequence *)data_location; break;
-        case PORT_EVENTS_OUT: p->events_out   = (LV2_Atom_Sequence *)data_location; break;
-        case PORT_LATENCY:    p->latency_out  = (float *)data_location; break;
-        case PORT_GAIN:       p->gain_in      = (const float *)data_location; break;
-        case PORT_ENABLED:    p->enabled_in   = (const float *)data_location; break;
-        case PORT_FREEWHEEL:  p->freewheel_in = (const float *)data_location; break;
-        default: break;
+#if BLOOD_AUDIO_IN_PORTS > 0u
+    if (port == PORT_IN_L) { p->in_l = (const float *)data_location; return; }
+    if (port == PORT_IN_R) { p->in_r = (const float *)data_location; return; }
+#endif
+    if (port == PORT_OUT_L)      { p->out_l        = (float *)data_location; return; }
+    if (port == PORT_OUT_R)      { p->out_r        = (float *)data_location; return; }
+    if (port == PORT_EVENTS_IN)  { p->events_in    = (const LV2_Atom_Sequence *)data_location; return; }
+    if (port == PORT_EVENTS_OUT) { p->events_out   = (LV2_Atom_Sequence *)data_location; return; }
+    if (port == PORT_LATENCY)    { p->latency_out  = (float *)data_location; return; }
+    if (port == PORT_FREEWHEEL)  { p->freewheel_in = (const float *)data_location; return; }
+    if (port >= PORT_PARAM_BASE && port < PORT_PARAM_BASE + BLOOD_PARAM_META_COUNT) {
+        p->param_ports[port - PORT_PARAM_BASE] = (const float *)data_location;
     }
 }
 
@@ -284,47 +287,39 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         return;
     }
 
-    /* Sync LV2 control ports (noting inverted lv2:enabled -> Blood bypass!) */
+    /* Sync LV2 control ports */
     uint32_t ev_count = 0u;
-    float cur_gain = p->gain_in ? *p->gain_in : 1.0f;
-    float cur_enabled = p->enabled_in ? *p->enabled_in : 1.0f;
-    if (isnan(cur_gain) || isinf(cur_gain)) cur_gain = 1.0f;
-    if (isnan(cur_enabled) || isinf(cur_enabled)) cur_enabled = 1.0f;
-
     if (!p->have_port_baseline) {
-        p->last_gain_port = cur_gain;
-        p->last_enabled_port = cur_enabled;
-        p->have_port_baseline = true;
-        if (!p->state_restored_pending) {
-            BloodEventV1 *g_ev = &p->in_events[ev_count++];
-            memset(g_ev, 0, sizeof(*g_ev));
-            g_ev->kind = BLOOD_EVT_PARAM_VALUE;
-            g_ev->target_id = 0u;
-            g_ev->value = (double)cur_gain;
-
-            BloodEventV1 *b_ev = &p->in_events[ev_count++];
-            memset(b_ev, 0, sizeof(*b_ev));
-            b_ev->kind = BLOOD_EVT_PARAM_VALUE;
-            b_ev->target_id = 1u;
-            b_ev->value = (cur_enabled < 0.5f) ? 1.0 : 0.0;
+        for (uint32_t i = 0u; i < BLOOD_PARAM_META_COUNT; ++i) {
+            const BloodParamMeta *m = &kBloodParamMeta[i];
+            float def_lv2 = m->lv2_invert_enabled ? 1.0f : (float)m->def_val;
+            float cur = p->param_ports[i] ? *p->param_ports[i] : def_lv2;
+            if (isnan(cur) || isinf(cur)) cur = def_lv2;
+            p->last_param_port[i] = cur;
+            if (!p->state_restored_pending && ev_count < BLOOD_LV2_MAX_EVENTS) {
+                BloodEventV1 *ev = &p->in_events[ev_count++];
+                memset(ev, 0, sizeof(*ev));
+                ev->kind = BLOOD_EVT_PARAM_VALUE;
+                ev->target_id = m->id;
+                ev->value = m->lv2_invert_enabled ? ((cur < 0.5f) ? 1.0 : 0.0) : (double)cur;
+            }
         }
+        p->have_port_baseline = true;
         p->state_restored_pending = false;
     } else {
-        if (cur_gain != p->last_gain_port && ev_count < BLOOD_LV2_MAX_EVENTS) {
-            p->last_gain_port = cur_gain;
-            BloodEventV1 *g_ev = &p->in_events[ev_count++];
-            memset(g_ev, 0, sizeof(*g_ev));
-            g_ev->kind = BLOOD_EVT_PARAM_VALUE;
-            g_ev->target_id = 0u;
-            g_ev->value = (double)cur_gain;
-        }
-        if (cur_enabled != p->last_enabled_port && ev_count < BLOOD_LV2_MAX_EVENTS) {
-            p->last_enabled_port = cur_enabled;
-            BloodEventV1 *b_ev = &p->in_events[ev_count++];
-            memset(b_ev, 0, sizeof(*b_ev));
-            b_ev->kind = BLOOD_EVT_PARAM_VALUE;
-            b_ev->target_id = 1u;
-            b_ev->value = (cur_enabled < 0.5f) ? 1.0 : 0.0;
+        for (uint32_t i = 0u; i < BLOOD_PARAM_META_COUNT; ++i) {
+            const BloodParamMeta *m = &kBloodParamMeta[i];
+            float def_lv2 = m->lv2_invert_enabled ? 1.0f : (float)m->def_val;
+            float cur = p->param_ports[i] ? *p->param_ports[i] : def_lv2;
+            if (isnan(cur) || isinf(cur)) cur = def_lv2;
+            if (cur != p->last_param_port[i] && ev_count < BLOOD_LV2_MAX_EVENTS) {
+                p->last_param_port[i] = cur;
+                BloodEventV1 *ev = &p->in_events[ev_count++];
+                memset(ev, 0, sizeof(*ev));
+                ev->kind = BLOOD_EVT_PARAM_VALUE;
+                ev->target_id = m->id;
+                ev->value = m->lv2_invert_enabled ? ((cur < 0.5f) ? 1.0 : 0.0) : (double)cur;
+            }
         }
     }
 
@@ -385,7 +380,6 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         bp.out_dropped_events = &out_dropped;
         rc = blood_dsp_v1_process(p->handles.audio_handle, &bp);
     } else {
-        /* Chunk if host passes sample_count > p->max_frames (zero RT alloc!) */
         uint32_t done = 0u;
         while (done < sample_count) {
             uint32_t chunk = sample_count - done;
@@ -409,9 +403,9 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
             bp.steady_time = -1;
             bp.frames_count = chunk;
             bp.process_flags = proc_flags;
-            bp.audio_input_count = 1u;
+            bp.audio_input_count = BLOOD_AUDIO_IN_PORTS;
             bp.audio_output_count = 1u;
-            bp.audio_inputs = &in_bus;
+            bp.audio_inputs = (BLOOD_AUDIO_IN_PORTS > 0u) ? &in_bus : NULL;
             bp.audio_outputs = &out_bus;
             bp.in_events = (done == 0u && ev_count > 0u) ? p->in_events : NULL;
             bp.in_event_count = (done == 0u) ? ev_count : 0u;
@@ -445,7 +439,6 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         return;
     }
 
-    /* Emit output MIDI/SysEx events respecting exact LV2 framing + 8-byte alignment budget! */
     if (p->events_out && total_out_events > 0u && out_seq_cap >= sizeof(LV2_Atom_Sequence_Body)) {
         uint8_t *base = (uint8_t *)&p->events_out->body;
         uint32_t used_body = sizeof(LV2_Atom_Sequence_Body);

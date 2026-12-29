@@ -1,0 +1,284 @@
+namespace blood_dsp_core.reverb
+
+pub const TAU_F32: f32 = 6.2831853071795864769f32
+
+@derive(Copy)
+pub struct PlateParams {
+    pub decay: f32
+    pub damping: f32
+    pub predelay_ms: f32
+    pub low_cut_hz: f32
+    pub diffusion: f32
+    pub mod_depth: f32
+    pub mod_rate_hz: f32
+    pub width: f32
+    pub high_cut_hz: f32
+    pub freeze: f32
+    pub room_size: f32
+}
+
+pub fn PlateParams.defaults() -> PlateParams {
+    PlateParams {
+        decay: 0.5f32
+        damping: 0.3f32
+        predelay_ms: 10.0f32
+        low_cut_hz: 250.0f32
+        diffusion: 0.75f32
+        mod_depth: 0.25f32
+        mod_rate_hz: 0.9f32
+        width: 1.0f32
+        high_cut_hz: 10000.0f32
+        freeze: 0.0f32
+        room_size: 1.0f32
+    }
+}
+
+pub struct PlateBranch {
+    pub modulated: blood_dsp_core.delay.DelayLine
+    pub first: blood_dsp_core.delay.DelayLine
+    pub allpass: blood_dsp_core.delay.DelayLine
+    pub last: blood_dsp_core.delay.DelayLine
+    pub lowpass: f32
+    pub feedback: f32
+    pub low_cut: f32
+}
+
+pub fn PlateBranch.reset(mut b: PlateBranch) {
+    b.modulated.reset()
+    b.first.reset()
+    b.allpass.reset()
+    b.last.reset()
+    b.lowpass = 0.0f32
+    b.feedback = 0.0f32
+    b.low_cut = 0.0f32
+}
+
+/// Complete Jon Dattorro figure-8 stereo modulated plate reverb with integer-tap `Freeze`
+/// snapping (zero fractional-interpolation energy leak in frozen tanks).
+/// Matches `reverberb/plugin/Plate.hpp` topology & reference lengths at 29,761 Hz.
+pub struct DattorroPlate {
+    pub sample_rate: f32
+    pub scale: f32
+    pub input_lp: f32
+    pub phase: f32
+    pub predelay: blood_dsp_core.delay.DelayLine
+    pub diff0: blood_dsp_core.delay.DelayLine
+    pub diff1: blood_dsp_core.delay.DelayLine
+    pub diff2: blood_dsp_core.delay.DelayLine
+    pub diff3: blood_dsp_core.delay.DelayLine
+    pub tank0: PlateBranch
+    pub tank1: PlateBranch
+}
+
+priv fn make_branch(mod_ref: f32, first_ref: f32, ap_ref: f32, last_ref: f32, scale: f32) -> PlateBranch {
+    PlateBranch {
+        modulated: blood_dsp_core.delay.DelayLine.new((mod_ref * 2.0f32 + 48.0f32) * scale)
+        first: blood_dsp_core.delay.DelayLine.new(first_ref * 2.0f32 * scale)
+        allpass: blood_dsp_core.delay.DelayLine.new(ap_ref * 2.0f32 * scale)
+        last: blood_dsp_core.delay.DelayLine.new(last_ref * 2.0f32 * scale)
+        lowpass: 0.0f32
+        feedback: 0.0f32
+        low_cut: 0.0f32
+    }
+}
+
+pub fn DattorroPlate.new(sample_rate: f64) -> DattorroPlate {
+    let sr = if sample_rate > 1000.0 { sample_rate.to_f32() } else { 48000.0f32 }
+    let sc = sr / 29761.0f32
+    DattorroPlate {
+        sample_rate: sr
+        scale: sc
+        input_lp: 0.0f32
+        phase: 0.0f32
+        predelay: blood_dsp_core.delay.DelayLine.new(0.25f32 * sr)
+        diff0: blood_dsp_core.delay.DelayLine.new(142.0f32 * sc)
+        diff1: blood_dsp_core.delay.DelayLine.new(107.0f32 * sc)
+        diff2: blood_dsp_core.delay.DelayLine.new(379.0f32 * sc)
+        diff3: blood_dsp_core.delay.DelayLine.new(277.0f32 * sc)
+        tank0: make_branch(672.0f32, 4453.0f32, 1800.0f32, 3720.0f32, sc)
+        tank1: make_branch(908.0f32, 4217.0f32, 2656.0f32, 3163.0f32, sc)
+    }
+}
+
+pub fn DattorroPlate.prepare(mut p: DattorroPlate, sample_rate: f64) {
+    let sr = if sample_rate > 1000.0 { sample_rate.to_f32() } else { 48000.0f32 }
+    let sc = sr / 29761.0f32
+    p.sample_rate = sr
+    p.scale = sc
+    p.predelay.prepare(0.25f32 * sr)
+    p.diff0.prepare(142.0f32 * sc)
+    p.diff1.prepare(107.0f32 * sc)
+    p.diff2.prepare(379.0f32 * sc)
+    p.diff3.prepare(277.0f32 * sc)
+    p.tank0 = make_branch(672.0f32, 4453.0f32, 1800.0f32, 3720.0f32, sc)
+    p.tank1 = make_branch(908.0f32, 4217.0f32, 2656.0f32, 3163.0f32, sc)
+    p.reset()
+}
+
+pub fn DattorroPlate.reset(mut p: DattorroPlate) {
+    p.predelay.reset()
+    p.diff0.reset()
+    p.diff1.reset()
+    p.diff2.reset()
+    p.diff3.reset()
+    p.tank0.reset()
+    p.tank1.reset()
+    p.phase = 0.0f32
+    p.input_lp = 0.0f32
+}
+
+priv fn coeff_hz(hz: f32, sr: f32) -> f32 {
+    1.0f32 - std.f32.exp(-TAU_F32 * hz / sr)
+}
+
+priv fn snap_freeze(n: f32, freeze: f32) -> f32 {
+    n + (std.f32.round(n) - n) * freeze
+}
+
+pub fn DattorroPlate.tick(mut p: DattorroPlate, left: f32, right: f32, par: PlateParams) -> (f32, f32) {
+    let freeze = par.freeze
+    let decay = if par.decay < 0.98f32 { par.decay } else { 0.98f32 }
+    let feedback = decay + (1.0f32 - decay) * freeze
+    let damp = par.damping * 0.8f32 * (1.0f32 - freeze)
+    let size = par.room_size
+    let sc = p.scale
+
+    let delayed = p.predelay.tap_linear(par.predelay_ms * 0.001f32 * p.sample_rate)
+    p.predelay.push(0.5f32 * (left + right))
+    p.input_lp = blood_dsp_core.math.flush_denormal_f32(
+        p.input_lp + coeff_hz(par.high_cut_hz, p.sample_rate) * (delayed - p.input_lp)
+    )
+    let diff = if par.diffusion < 0.96f32 { par.diffusion } else { 0.96f32 }
+    let diff_b = diff * (0.625f32 / 0.75f32)
+    let x = p.diff0.allpass(p.input_lp, 142.0f32 * sc, diff)
+    x = p.diff1.allpass(x, 107.0f32 * sc, diff)
+    x = p.diff2.allpass(x, 379.0f32 * sc, diff_b)
+    x = p.diff3.allpass(x, 277.0f32 * sc, diff_b)
+    let in_scale = 1.0f32 - 1.25f32 * freeze
+    x = x * (if in_scale > 0.0f32 { in_scale } else { 0.0f32 })
+
+    let lfo0 = std.f32.sin(p.phase)
+    let lfo1 = std.f32.cos(p.phase)
+    p.phase = p.phase + TAU_F32 * par.mod_rate_hz / p.sample_rate
+    if p.phase > TAU_F32 { p.phase = p.phase - TAU_F32 }
+    let excursion = par.mod_depth * 48.0f32 * sc
+
+    // Branch 0 reads tank1.feedback (exact Plate.hpp order: tank0 updates before tank1 reads tank0.feedback!)
+    let len0 = 672.0f32 * sc * size + excursion * lfo0
+    let clen0 = if len0 > 1.0f32 { len0 } else { 1.0f32 }
+    let a0 = p.tank0.modulated.allpass(x + p.tank1.feedback * feedback, snap_freeze(clen0, freeze), 0.7f32)
+    let d0 = p.tank0.first.tap_linear(snap_freeze(4453.0f32 * sc * size, freeze))
+    p.tank0.first.push(a0)
+    p.tank0.lowpass = blood_dsp_core.math.flush_denormal_f32(p.tank0.lowpass + (1.0f32 - damp) * (d0 - p.tank0.lowpass))
+    let v0 = p.tank0.allpass.allpass(p.tank0.lowpass * feedback, snap_freeze(1800.0f32 * sc * size, freeze), 0.5f32)
+    p.tank0.feedback = p.tank0.last.tap_linear(snap_freeze(3720.0f32 * sc * size, freeze))
+    p.tank0.last.push(v0)
+
+    // Branch 1 reads updated tank0.feedback
+    let len1 = 908.0f32 * sc * size + excursion * lfo1
+    let clen1 = if len1 > 1.0f32 { len1 } else { 1.0f32 }
+    let a1 = p.tank1.modulated.allpass(x + p.tank0.feedback * feedback, snap_freeze(clen1, freeze), 0.7f32)
+    let d1 = p.tank1.first.tap_linear(snap_freeze(4217.0f32 * sc * size, freeze))
+    p.tank1.first.push(a1)
+    p.tank1.lowpass = blood_dsp_core.math.flush_denormal_f32(p.tank1.lowpass + (1.0f32 - damp) * (d1 - p.tank1.lowpass))
+    let v1 = p.tank1.allpass.allpass(p.tank1.lowpass * feedback, snap_freeze(2656.0f32 * sc * size, freeze), 0.5f32)
+    p.tank1.feedback = p.tank1.last.tap_linear(snap_freeze(3163.0f32 * sc * size, freeze))
+    p.tank1.last.push(v1)
+
+    let cut = coeff_hz(par.low_cut_hz, p.sample_rate)
+    let factor = sc * size
+
+    let wet_l = 0.6f32 * (
+        p.tank1.first.tap_linear(266.0f32 * factor)
+        + p.tank1.first.tap_linear(2974.0f32 * factor)
+        - p.tank1.allpass.tap_linear(1913.0f32 * factor)
+        + p.tank1.last.tap_linear(1996.0f32 * factor)
+        - p.tank0.first.tap_linear(1990.0f32 * factor)
+        - p.tank0.allpass.tap_linear(187.0f32 * factor)
+        - p.tank0.last.tap_linear(1066.0f32 * factor)
+    )
+    p.tank0.low_cut = blood_dsp_core.math.flush_denormal_f32(p.tank0.low_cut + cut * (wet_l - p.tank0.low_cut))
+    let l = wet_l - p.tank0.low_cut
+
+    let wet_r = 0.6f32 * (
+        p.tank0.first.tap_linear(353.0f32 * factor)
+        + p.tank0.first.tap_linear(3627.0f32 * factor)
+        - p.tank0.allpass.tap_linear(1228.0f32 * factor)
+        + p.tank0.last.tap_linear(2673.0f32 * factor)
+        - p.tank1.first.tap_linear(2111.0f32 * factor)
+        - p.tank1.allpass.tap_linear(335.0f32 * factor)
+        - p.tank1.last.tap_linear(121.0f32 * factor)
+    )
+    p.tank1.low_cut = blood_dsp_core.math.flush_denormal_f32(p.tank1.low_cut + cut * (wet_r - p.tank1.low_cut))
+    let r = wet_r - p.tank1.low_cut
+
+    let mid = 0.5f32 * (l + r)
+    let side = 0.5f32 * (l - r) * par.width
+    (mid + side, mid - side)
+}
+
+/// Arbitrary-sample-rate 8-line unitary Householder Feedback Delay Network reverb.
+pub struct HouseholderFdn8 {
+    pub sample_rate: f32
+    pub delays: Vec<blood_dsp_core.delay.DelayLine>
+    pub delay_lens: [f32; 8]
+    pub lp_states: [f32; 8]
+}
+
+pub fn HouseholderFdn8.new(sample_rate: f64) -> HouseholderFdn8 {
+    let sr = if sample_rate > 1000.0 { sample_rate.to_f32() } else { 48000.0f32 }
+    let primes: [f32; 8] = [1117.0f32, 1327.0f32, 1559.0f32, 1811.0f32, 2087.0f32, 2389.0f32, 2713.0f32, 3067.0f32]
+    let sc = sr / 48000.0f32
+    let ds = Vec.with_capacity<blood_dsp_core.delay.DelayLine>(8u64)
+    let lens: [f32; 8] = [0.0f32; 8]
+    let i = 0u64
+    while i < 8u64 {
+        let dl = primes[i] * sc
+        lens[i] = if dl > 2.0f32 { dl } else { 2.0f32 }
+        ds.push(blood_dsp_core.delay.DelayLine.new(lens[i] + 16.0f32))
+        i = i + 1u64
+    }
+    HouseholderFdn8 {
+        sample_rate: sr
+        delays: move ds
+        delay_lens: lens
+        lp_states: [0.0f32; 8]
+    }
+}
+
+pub fn HouseholderFdn8.reset(mut f: HouseholderFdn8) {
+    let i = 0u64
+    while i < 8u64 {
+        f.delays[i].reset()
+        f.lp_states[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
+pub fn HouseholderFdn8.tick(mut f: HouseholderFdn8, l_in: f32, r_in: f32, feedback: f32, damp: f32) -> (f32, f32) {
+    let fb = blood_dsp_core.math.clamp_f32(feedback, 0.0f32, 0.99f32)
+    let dm = blood_dsp_core.math.clamp_f32(damp, 0.0f32, 0.95f32)
+    let y: [f32; 8] = [0.0f32; 8]
+    let sum = 0.0f32
+    let i = 0u64
+    while i < 8u64 {
+        let raw = f.delays[i].tap_linear(f.delay_lens[i])
+        f.lp_states[i] = blood_dsp_core.math.flush_denormal_f32(f.lp_states[i] + (1.0f32 - dm) * (raw - f.lp_states[i]))
+        y[i] = f.lp_states[i]
+        sum = sum + y[i]
+        i = i + 1u64
+    }
+    // Unitary Householder reflection: H * y = y - (2/N) * sum(y)
+    let refl = sum * 0.25f32
+    let out_l = 0.0f32
+    let out_r = 0.0f32
+    let j = 0u64
+    while j < 8u64 {
+        let inp = if (j & 1u64) == 0u64 { l_in } else { r_in }
+        let next_v = inp * 0.35f32 + (y[j] - refl) * fb
+        f.delays[j].push(next_v)
+        if (j & 1u64) == 0u64 { out_l = out_l + y[j] } else { out_r = out_r + y[j] }
+        j = j + 1u64
+    }
+    (out_l * 0.25f32, out_r * 0.25f32)
+}

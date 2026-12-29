@@ -1,0 +1,98 @@
+namespace blood_dsp_synth.tests
+
+test "transport_drift_hysteresis_no_double_trigger" {
+    let tr = blood_dsp_synth.transport.TransportTracker.new(48000.0)
+    // 120 BPM @ 48 kHz -> 8 steps/sec -> 6000 samples/step; run 6002 samples to cross step 0 -> 1
+    tr.begin_block(120.0, true, true, 0.0, 4.0)
+    let triggers = 0u32
+    let last_step = -1i64
+    let i = 0u32
+    while i < 6002u32 {
+        match tr.advance_sample() {
+            .Some(sn) => {
+                triggers = triggers + 1u32
+                last_step = sn
+            }
+            .None => {}
+        }
+        i = i + 1u32
+    }
+    assert triggers == 2u32 && last_step == 1i64
+    // Small DAW jitter backward (0.249 quarters = 0.996 steps; |0.996 - 1.0003| < 0.05 hysteresis)
+    // MUST NOT rewind into step 0 or double-trigger step 1!
+    tr.begin_block(120.0, true, true, 0.249, 4.0)
+    match tr.advance_sample() {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "scala_scl_parser_and_linear_reaper_cap" {
+    let scl_str: [u8] = "! just_pythagorean.scl\n5-note pentatonic\n5\n!\n200.0\n400.0\n700.0\n900.0\n2/1\n"
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    match blood_dsp_synth.tuning.parse_scl_bytes(scl_str, 69i32, 440.0) {
+        .Some(tbl) => {
+            assert std.f64.abs(tbl.note_to_hz(69i32, 0.0) - 440.0) < 1.0e-6
+            // +5 degrees = 1 octave -> 880 Hz!
+            assert std.f64.abs(tbl.note_to_hz(74i32, 0.0) - 880.0) < 1.0e-6
+            blood_dsp_synth.tuning.reclaim_tuning_table(cap, move tbl)
+        }
+        .None => assert false
+    }
+}
+
+test "voice_manager_pitch_precedence_detach_and_polymod" {
+    let vm = blood_dsp_synth.voice.VoiceManager.new(4u64, 48000.0)
+    let tbl = blood_dsp_synth.tuning.TuningTable.twelve_tet()
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+
+    // Pitch 7.9 note-on (A4 + 50 cents -> 69.5)
+    let v0 = vm.note_on(0i16, 0u8, 0u8, 69u8, 100i32, 0.8f32, true, 69.5)
+    assert vm.active_count() == 1u64
+    let hz_79 = vm.voices[v0].effective_hz(tbl)
+    assert std.f64.abs(hz_79 - blood_dsp_core.math.midi_note_to_hz_f64(69.5)) < 1.0e-6
+
+    // Pitch 7.25 overrides Pitch 7.9 (highest precedence!)
+    vm.set_pitch_7_25(0u8, 69u8, 72.0)
+    let hz_725 = vm.voices[v0].effective_hz(tbl)
+    assert std.f64.abs(hz_725 - blood_dsp_core.math.midi_note_to_hz_f64(72.0)) < 1.0e-6
+
+    // Detach isolates voice from subsequent per-note pitch updates
+    vm.per_note_manage(0u8, 69u8, true, false)
+    vm.set_pitch_7_25(0u8, 69u8, 60.0)
+    assert std.f64.abs(vm.voices[v0].effective_hz(tbl) - blood_dsp_core.math.midi_note_to_hz_f64(72.0)) < 1.0e-6
+
+    // CLAP poly-mod targets specific note_id
+    vm.set_poly_mod(0u64, 100i32, -1i16, -1i16, 12.5f32)
+    assert vm.voices[v0].poly_mod[0] == 12.5f32
+
+    assert vm.note_off(0i16, 0u8, 69u8, 100i32, 0.5f32) == 1u64
+    assert vm.voices[v0].state == blood_dsp_synth.voice.VoiceState.Releasing
+
+    blood_dsp_synth.tuning.reclaim_tuning_table(cap, move tbl)
+}
+
+test "mod_matrix_and_step_sequencer_roundtrip" {
+    let mm = blood_dsp_synth.mod_matrix.ModMatrix.new()
+    mm.set_route(0u64, blood_dsp_synth.mod_matrix.ModRoute { active: true, src: 0u8, via_src: 1u8, dst: 2u8, amount: 0.5f32 })
+    let srcs: [f32; 16] = [0.0f32; 16]
+    srcs[0] = 2.0f32
+    srcs[1] = 0.5f32
+    let out = mm.evaluate(srcs)
+    assert std.f32.abs(out[2] - 0.5f32) < 1.0e-6f32
+
+    let pat = blood_dsp_synth.sequencer.StepPattern.default()
+    pat.time[0] = .Note
+    pat.time[1] = .Note
+    pat.pitch[0] = blood_dsp_synth.sequencer.PitchEntry { key: 0i32, octave: -1i32, accent: true, slide: true }
+    pat.pitch[1] = blood_dsp_synth.sequencer.PitchEntry { key: 7i32, octave: 0i32, accent: false, slide: false }
+    let txt = Vec.with_capacity<u8>(90u64)
+    blood_dsp_synth.sequencer.format_pattern_bytes(pat, mut txt)
+    assert txt.len() == 85u64
+    assert blood_dsp_synth.sequencer.parse_pattern_bytes(txt.view_of()) == .Some(pat)
+
+    let seq = blood_dsp_synth.sequencer.StepSequencer.new(48000.0)
+    seq.begin_block(120.0, true, true, 0.0, true)
+    let t0 = seq.advance(pat)
+    assert t0.note_on && t0.accent && t0.slide && t0.note == 48i32
+}

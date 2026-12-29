@@ -1,0 +1,150 @@
+namespace blood_dsp_core.nonlinear
+
+@derive(Copy, Eq)
+pub enum ShaperKind {
+    Tanh
+    HardClip
+    SoftClipCubic
+}
+
+/// Evaluates base nonlinear curve `f(x)`.
+pub fn eval_f(kind: ShaperKind, x: f64) -> f64 {
+    match kind {
+        .Tanh => std.f64.tanh(x)
+        .HardClip => blood_dsp_core.math.clamp_f64(x, -1.0, 1.0)
+        .SoftClipCubic => {
+            let c = blood_dsp_core.math.clamp_f64(x, -1.5, 1.5)
+            c - (c * c * c) * (4.0 / 27.0)
+        }
+    }
+}
+
+/// First antiderivative `F1(x) = integral f(x) dx` with overflow guards.
+pub fn eval_f1(kind: ShaperKind, x: f64) -> f64 {
+    match kind {
+        .Tanh => {
+            let ax = std.f64.abs(x)
+            if ax > 10.0 {
+                ax - 0.6931471805599453
+            } else {
+                // ln(cosh(x)) = ax + ln(0.5 * (1 + exp(-2*ax)))
+                ax + std.f64.ln(0.5 * (1.0 + std.f64.exp(-2.0 * ax)))
+            }
+        }
+        .HardClip => {
+            if x < -1.0 { -x - 0.5 }
+            else if x > 1.0 { x - 0.5 }
+            else { 0.5 * x * x }
+        }
+        .SoftClipCubic => {
+            let ax = std.f64.abs(x)
+            if ax > 1.5 {
+                ax - 0.5625
+            } else {
+                let x2 = x * x
+                0.5 * x2 - (x2 * x2) / 27.0
+            }
+        }
+    }
+}
+
+/// Second antiderivative `F2(x) = integral F1(x) dx` (analytical for HardClip & SoftClipCubic;
+/// midpoint/high-accuracy fallback for Tanh).
+pub fn eval_f2(kind: ShaperKind, x: f64) -> f64 {
+    match kind {
+        .HardClip => {
+            if x < -1.0 { -0.5 * x * x - 0.5 * x - (1.0 / 6.0) }
+            else if x > 1.0 { 0.5 * x * x - 0.5 * x + (1.0 / 6.0) }
+            else { (x * x * x) / 6.0 }
+        }
+        .SoftClipCubic => {
+            if x < -1.5 { -0.5 * x * x - 0.5625 * x - 0.16875 }
+            else if x > 1.5 { 0.5 * x * x - 0.5625 * x + 0.16875 }
+            else { (x * x * x) / 6.0 - (x * x * x * x * x) / 135.0 }
+        }
+        .Tanh => {
+            // Smooth second-order numerical Simpson approximation over [0, x] (exact at 0, odd-symmetric)
+            let h = x * 0.25
+            let s = eval_f1(.Tanh, 0.0)
+                + 4.0 * eval_f1(.Tanh, h)
+                + 2.0 * eval_f1(.Tanh, 2.0 * h)
+                + 4.0 * eval_f1(.Tanh, 3.0 * h)
+                + eval_f1(.Tanh, x)
+            s * (h / 3.0)
+        }
+    }
+}
+
+/// 1st-order Antiderivative Antialiasing (`ADAA1`, Parker/Zavalishin DAFx 2016).
+/// Stores raw `x_prev` and applies current `drive` to BOTH endpoints (crackle-free modulated drive!).
+pub struct Adaa1 {
+    pub kind: ShaperKind
+    pub x_prev: f64
+}
+
+pub fn Adaa1.new(kind: ShaperKind) -> Adaa1 {
+    Adaa1 { kind, x_prev: 0.0 }
+}
+
+pub fn Adaa1.reset(mut a: Adaa1) {
+    a.x_prev = 0.0
+}
+
+pub fn Adaa1.process(mut a: Adaa1, x: f64, drive: f64) -> f64 {
+    let k = if drive > 1.0e-6 { drive } else { 1.0e-6 }
+    let x1 = k * x
+    let x0 = k * a.x_prev
+    a.x_prev = x
+    let dx = x1 - x0
+    if std.f64.abs(dx) < 1.0e-5 {
+        eval_f(a.kind, 0.5 * (x1 + x0))
+    } else {
+        (eval_f1(a.kind, x1) - eval_f1(a.kind, x0)) / dx
+    }
+}
+
+/// 2nd-order ADAA (`ADAA2`, Chowdhury DAFx 2020) with all 3 repeated-value ill-conditioned guards.
+pub struct Adaa2 {
+    pub kind: ShaperKind
+    pub x1: f64
+    pub x2: f64
+}
+
+pub fn Adaa2.new(kind: ShaperKind) -> Adaa2 {
+    Adaa2 { kind, x1: 0.0, x2: 0.0 }
+}
+
+pub fn Adaa2.reset(mut a: Adaa2) {
+    a.x1 = 0.0
+    a.x2 = 0.0
+}
+
+priv fn adaa2_d1(kind: ShaperKind, a: f64, b: f64) -> f64 {
+    let d = a - b
+    if std.f64.abs(d) < 1.0e-5 {
+        eval_f1(kind, 0.5 * (a + b))
+    } else {
+        (eval_f2(kind, a) - eval_f2(kind, b)) / d
+    }
+}
+
+pub fn Adaa2.process(mut a: Adaa2, x: f64, drive: f64) -> f64 {
+    let k = if drive > 1.0e-6 { drive } else { 1.0e-6 }
+    let x0 = k * x
+    let xp1 = k * a.x1
+    let xp2 = k * a.x2
+    a.x2 = a.x1
+    a.x1 = x
+
+    let d02 = x0 - xp2
+    if std.f64.abs(d02) < 1.0e-5 {
+        // Guard against alternating a, b, a (x0 ≈ x2)
+        let mid = 0.5 * (x0 + xp2)
+        let dm = mid - xp1
+        if std.f64.abs(dm) < 1.0e-5 {
+            return eval_f(a.kind, 0.5 * (mid + xp1))
+        }
+        return (2.0 / dm) * (eval_f1(a.kind, mid) - adaa2_d1(a.kind, mid, xp1))
+    }
+    (2.0 / d02) * (adaa2_d1(a.kind, x0, xp1) - adaa2_d1(a.kind, xp1, xp2))
+}
