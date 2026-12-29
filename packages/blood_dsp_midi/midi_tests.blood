@@ -1,0 +1,101 @@
+namespace blood_dsp_midi.tests
+
+test "m2_115_u_bit_scaling_exhaustive_and_vel_guard" {
+    // Exact Min-Center-Max invariants for 7->16 and 7->32
+    assert blood_dsp_midi.scaling.scale_7_to_16(0u8) == 0x0000u16
+    assert blood_dsp_midi.scaling.scale_7_to_16(64u8) == 0x8000u16
+    assert blood_dsp_midi.scaling.scale_7_to_16(127u8) == 0xFFFFu16
+    assert blood_dsp_midi.scaling.scale_7_to_32(0u8) == 0x0000_0000u32
+    assert blood_dsp_midi.scaling.scale_7_to_32(64u8) == 0x8000_0000u32
+    assert blood_dsp_midi.scaling.scale_7_to_32(127u8) == 0xFFFF_FFFFu32
+    assert blood_dsp_midi.scaling.scale_14_to_32(0u16) == 0x0000_0000u32
+    assert blood_dsp_midi.scaling.scale_14_to_32(0x2000u16) == 0x8000_0000u32
+    assert blood_dsp_midi.scaling.scale_14_to_32(0x3FFFu16) == 0xFFFF_FFFFu32
+
+    // Exhaustive 0..127 strict monotonicity + bit-exact downscale round-trip
+    let prev = 0u32
+    let v = 0u32
+    while v <= 127u32 {
+        let up = blood_dsp_midi.scaling.scale_7_to_32(v.to_u8())
+        if v > 0u32 { assert up > prev }
+        assert blood_dsp_midi.scaling.downscale_32_to_7(up) == v.to_u8()
+        prev = up
+        v = v + 1u32
+    }
+
+    // Appendix D.2 Note-On velocity guard: 0x0000..0x01FF MUST clamp to 1 (never 0!)
+    assert blood_dsp_midi.scaling.downscale_note_on_vel_16_to_7(0x0000u16) == 1u8
+    assert blood_dsp_midi.scaling.downscale_note_on_vel_16_to_7(0x01FFu16) == 1u8
+    assert blood_dsp_midi.scaling.downscale_note_on_vel_16_to_7(0x0200u16) == 1u8
+    assert blood_dsp_midi.scaling.downscale_note_on_vel_16_to_7(0xFFFFu16) == 127u8
+}
+
+test "midi1_running_status_and_mid_sysex_realtime_interleave" {
+    let p = blood_dsp_midi.midi1_parser.Midi1ByteParser.new()
+    assert p.feed(0x90u8) == .None
+    assert p.feed(60u8) == .None
+    // Clock 0xF8 interleaved mid-NoteOn does not disrupt Running Status!
+    assert p.feed(0xF8u8) == .SystemRealtime { byte: 0xF8u8 }
+    assert p.feed(100u8) == .ChannelMsg { status: 0x90u8, data1: 60u8, data2: 100u8 }
+    // Running Status second note with vel == 0 -> normalized Note Off (0x80)!
+    assert p.feed(60u8) == .None
+    assert p.feed(0u8) == .ChannelMsg { status: 0x80u8, data1: 60u8, data2: 0u8 }
+    // SysEx with interleaved 0xF8 clock
+    assert p.feed(0xF0u8) == .SysExStart
+    assert p.feed(0x7Eu8) == .SysExByte { byte: 0x7Eu8 }
+    assert p.feed(0xF8u8) == .SystemRealtime { byte: 0xF8u8 }
+    assert p.feed(0x7Fu8) == .SysExByte { byte: 0x7Fu8 }
+    assert p.feed(0xF7u8) == .SysExEnd
+}
+
+test "mpe_mcm_collision_arbitration_and_note_off_latching" {
+    let cfg = blood_dsp_midi.mpe.MpeZoneConfig.disabled()
+    cfg.apply_mcm(0u8, 10u8) // Lower: Master 0, Members 1..10
+    assert cfg.role_of_channel(0u8) == .LowerMaster
+    assert cfg.role_of_channel(10u8) == .LowerMember
+    assert cfg.role_of_channel(11u8) == .NonMpe
+
+    // Upper asks for 8 -> shrinks Lower to 14 - 8 = 6!
+    cfg.apply_mcm(15u8, 8u8)
+    assert cfg.upper_members == 8u8
+    assert cfg.lower_members == 6u8
+    assert cfg.role_of_channel(6u8) == .LowerMember
+    assert cfg.role_of_channel(7u8) == .UpperMember
+
+    // Lower asks for 15 -> disables Upper completely!
+    cfg.apply_mcm(0u8, 15u8)
+    assert cfg.lower_members == 15u8
+    assert cfg.upper_members == 0u8
+
+    // Note-Off member latching: live member PB changes to 0.0, released note keeps latched +12.0 while Master PB +1.0 stays live!
+    let eff = cfg.effective_pitch_bend_st(.LowerMember, 0.5f32, 0.0f32, 12.0f32, true)
+    assert eff == 13.0f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_ump_zero_alloc_check() -> bool {
+    // Velocity 0x0000 in MIDI 2.0 MT=0x4 is a VALID Note On (NEVER Note Off!) + Pitch 7.9 + port/group preserved!
+    let pkt = blood_dsp_midi.ump.encode_midi2_note_on(3u8, 5u8, 60u8, 0x03u8, 0x0000u16, 60u16 << 9u16)
+    match blood_dsp_midi.normalizer.normalize_ump(12u32, 2i16, pkt) {
+        .Some(ev) => {
+            ev.port_index == 2i16
+                && ev.ump_group == 3u8
+                && ev.channel == 5u8
+                && ev.kind == .NoteOn { key: 60u8, velocity16: 0u16, pitch_7_9_raw: 60u16 << 9u16, has_pitch_7_9: true }
+        }
+        .None => false
+    }
+}
+
+test "ump_midi2_zero_alloc_and_port_group_preservation" {
+    assert run_ump_zero_alloc_check()
+    let mgmt = blood_dsp_midi.ump.encode_midi2_per_note_mgmt(7u8, 1u8, 64u8, true, false)
+    match blood_dsp_midi.normalizer.normalize_ump(0u32, 1i16, mgmt) {
+        .Some(ev) => {
+            assert ev.port_index == 1i16
+            assert ev.ump_group == 7u8
+            assert ev.kind == .PerNoteMgmt { key: 64u8, detach: true, reset: false }
+        }
+        .None => assert false
+    }
+}

@@ -1,0 +1,186 @@
+namespace blood_dsp_midi.normalizer
+
+/// Canonical normalized MIDI 1.0 / MPE / MIDI 2.0 UMP event preserving BOTH `port_index` & `ump_group`!
+@derive(Copy, Eq)
+pub enum NormalizedEventKind {
+    NoteOn { key: u8, velocity16: u16, pitch_7_9_raw: u16, has_pitch_7_9: bool }
+    NoteOff { key: u8, velocity16: u16 }
+    PitchBend { value32: u32 }
+    PerNotePitchBend { key: u8, value32: u32 }
+    ControlChange { cc: u8, value32: u32 }
+    ChannelPressure { value32: u32 }
+    PolyPressure { key: u8, value32: u32 }
+    PerNotePitch725 { key: u8, raw_7_25: u32 }
+    PerNoteMgmt { key: u8, detach: bool, reset: bool }
+    ProgramChange { program: u8, bank_msb: u8, bank_lsb: u8, bank_valid: bool }
+}
+
+@derive(Copy, Eq)
+pub struct NormalizedEvent {
+    pub sample_offset: u32
+    pub port_index: i16
+    pub ump_group: u8
+    pub channel: u8
+    pub kind: NormalizedEventKind
+}
+
+/// Decodes a MIDI 1.0 3-byte Channel Voice message into a canonical `NormalizedEvent`
+/// with exact M2-115-U bit-repeat upscaling (zero heap allocations).
+pub fn normalize_midi1_cv(
+    sample_offset: u32,
+    port_index: i16,
+    ump_group: u8,
+    status: u8,
+    d1: u8,
+    d2: u8,
+) -> Option<NormalizedEvent> {
+    let hi = status & 0xF0u8
+    let ch = status & 0x0Fu8
+    let k1 = d1 & 0x7Fu8
+    let k2 = d2 & 0x7Fu8
+    if hi == 0x90u8 {
+        if k2 == 0u8 {
+            return .Some(NormalizedEvent {
+                sample_offset, port_index, ump_group, channel: ch
+                kind: .NoteOff { key: k1, velocity16: 0u16 }
+            })
+        }
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .NoteOn {
+                key: k1
+                velocity16: blood_dsp_midi.scaling.scale_7_to_16(k2)
+                pitch_7_9_raw: 0u16
+                has_pitch_7_9: false
+            }
+        })
+    }
+    if hi == 0x80u8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .NoteOff { key: k1, velocity16: blood_dsp_midi.scaling.scale_7_to_16(k2) }
+        })
+    }
+    if hi == 0xA0u8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .PolyPressure { key: k1, value32: blood_dsp_midi.scaling.scale_7_to_32(k2) }
+        })
+    }
+    if hi == 0xB0u8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .ControlChange { cc: k1, value32: blood_dsp_midi.scaling.scale_7_to_32(k2) }
+        })
+    }
+    if hi == 0xC0u8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .ProgramChange { program: k1, bank_msb: 0u8, bank_lsb: 0u8, bank_valid: false }
+        })
+    }
+    if hi == 0xD0u8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .ChannelPressure { value32: blood_dsp_midi.scaling.scale_7_to_32(k1) }
+        })
+    }
+    if hi == 0xE0u8 {
+        let pb14 = k1.to_u16() | (k2.to_u16() << 7u16)
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group, channel: ch
+            kind: .PitchBend { value32: blood_dsp_midi.scaling.scale_14_to_32(pb14) }
+        })
+    }
+    .None
+}
+
+/// Decodes a UMP packet (`MT=0x2` MIDI 1.0 CV or `MT=0x4` MIDI 2.0 CV) into a canonical `NormalizedEvent`.
+/// Preserves BOTH `port_index` AND `ump_group`; in MIDI 2.0 `MT=0x4`, Note On velocity `0x0000` is a valid Note On!
+pub fn normalize_ump(sample_offset: u32, port_index: i16, pkt: blood_dsp_midi.ump.UmpPacket) -> Option<NormalizedEvent> {
+    let mt = pkt.message_type()
+    let grp = pkt.group()
+    let w0 = pkt.words[0]
+    if mt == blood_dsp_midi.ump.MT_MIDI1_CV {
+        let status = ((w0 >> 16u32) & 0xFFu32).to_u8()
+        let d1 = ((w0 >> 8u32) & 0xFFu32).to_u8()
+        let d2 = (w0 & 0xFFu32).to_u8()
+        return normalize_midi1_cv(sample_offset, port_index, grp, status, d1, d2)
+    }
+    if mt != blood_dsp_midi.ump.MT_MIDI2_CV { return .None }
+    let op = ((w0 >> 20u32) & 0x0Fu32).to_u8()
+    let ch = ((w0 >> 16u32) & 0x0Fu32).to_u8()
+    let b2 = ((w0 >> 8u32) & 0x7Fu32).to_u8()
+    let b3 = (w0 & 0xFFu32).to_u8()
+    let w1 = pkt.words[1]
+
+    if op == 0x9u8 {
+        let vel16 = ((w1 >> 16u32) & 0xFFFFu32).to_u16()
+        let attr_data = (w1 & 0xFFFFu32).to_u16()
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .NoteOn { key: b2, velocity16: vel16, pitch_7_9_raw: attr_data, has_pitch_7_9: b3 == 0x03u8 }
+        })
+    }
+    if op == 0x8u8 {
+        let vel16 = ((w1 >> 16u32) & 0xFFFFu32).to_u16()
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .NoteOff { key: b2, velocity16: vel16 }
+        })
+    }
+    if op == 0xAu8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .PolyPressure { key: b2, value32: w1 }
+        })
+    }
+    if op == 0xBu8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .ControlChange { cc: b2, value32: w1 }
+        })
+    }
+    if op == 0xDu8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .ChannelPressure { value32: w1 }
+        })
+    }
+    if op == 0xEu8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .PitchBend { value32: w1 }
+        })
+    }
+    if op == 0x6u8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .PerNotePitchBend { key: b2, value32: w1 }
+        })
+    }
+    if op == 0x0u8 && b3 == 3u8 {
+        // Registered Per-Note Controller #3 = Pitch 7.25
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .PerNotePitch725 { key: b2, raw_7_25: w1 }
+        })
+    }
+    if op == 0xFu8 {
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .PerNoteMgmt { key: b2, detach: (b3 & 2u8) != 0u8, reset: (b3 & 1u8) != 0u8 }
+        })
+    }
+    if op == 0xCu8 {
+        let bank_valid = (b3 & 1u8) != 0u8
+        let prog = ((w1 >> 24u32) & 0x7Fu32).to_u8()
+        let msb = ((w1 >> 8u32) & 0x7Fu32).to_u8()
+        let lsb = (w1 & 0x7Fu32).to_u8()
+        return .Some(NormalizedEvent {
+            sample_offset, port_index, ump_group: grp, channel: ch
+            kind: .ProgramChange { program: prog, bank_msb: msb, bank_lsb: lsb, bank_valid }
+        })
+    }
+    .None
+}

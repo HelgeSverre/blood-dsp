@@ -1,11 +1,32 @@
 namespace example.gain
 
+pub const PARAM_COUNT: u32 = 2u32
 pub const PARAM_GAIN_ID: u32 = 0u32
+pub const PARAM_BYPASS_ID: u32 = 1u32
 pub const GAIN_MIN: f64 = 0.0
 pub const GAIN_MAX: f64 = 2.0
 pub const GAIN_DEFAULT: f64 = 1.0
 pub const STATE_SCHEMA_VER: u32 = 1u32
 pub const HISTORY_LEN: u64 = 16384u64
+
+pub fn gain_param_spec() -> blood_dsp_params.spec.ParamSpec {
+    let s = blood_dsp_params.spec.ParamSpec.linear(
+        PARAM_GAIN_ID, "gain", "Gain", "Output", GAIN_MIN, GAIN_MAX, GAIN_DEFAULT, .None,
+    )
+    blood_dsp_params.spec.ParamSpec {
+        id: s.id, symbol: s.symbol, name: s.name, group: s.group,
+        min: s.min, max: s.max, default_plain: s.default_plain,
+        scale: s.scale, unit: s.unit, custom_unit: s.custom_unit,
+        scope: s.scope, modulatable: s.modulatable, is_bypass: s.is_bypass,
+        display_scale: s.display_scale, decimals: 3u8, flags: s.flags,
+        poly_mod_slot: s.poly_mod_slot, version_added: s.version_added,
+        enum_labels: move s.enum_labels
+    }
+}
+
+pub fn bypass_param_spec() -> blood_dsp_params.spec.ParamSpec {
+    blood_dsp_params.spec.ParamSpec.bypass(PARAM_BYPASS_ID, "bypass", "Bypass")
+}
 
 /// Linear heap-backed gain-scaling lookup table (cannot be dropped or freed on RT!).
 pub linear struct GainLutAsset {
@@ -34,9 +55,9 @@ pub fn reclaim_gain_lut(_cap: blood_dsp_core.rt_sync.ReaperCap, move asset: Gain
     let _ = move table
 }
 
-/// Shared / MainThread domain (atomic parameters, metadata, off-RT asset worker endpoint).
+/// Shared / MainThread domain: coherent `ParamStore` + metadata + off-RT asset worker.
 pub linear struct GainShared {
-    pub gain_bits: std.sync.Shared<std.sync.Atomic<u32>>
+    pub params: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub latency_samples: std.sync.Shared<std.sync.Atomic<u32>>
     pub tail_samples: std.sync.Shared<std.sync.Atomic<u32>>
     pub render_mode: std.sync.Shared<std.sync.Atomic<u32>>
@@ -44,11 +65,9 @@ pub linear struct GainShared {
 }
 
 /// AudioProcessor domain: compact `linear struct` stored DIRECTLY in `std.hot` (no `Box.new`!).
-/// Holds a realistic 16,384-element heap-backed buffer + preallocated alias scratch + asset pipe.
-/// All `Shared<Atomic<...>>` / pipe fields are `Option<...>` so `empty_sentinel()` performs
-/// strictly ZERO allocations and ZERO `_free` calls during same-thread trap unstranding!
+/// All `Shared` / pipe fields are `Option<...>` so `empty_sentinel()` performs 0 allocs & 0 frees.
 pub linear struct GainAudioState {
-    pub gain_bits: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub params: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
     pub history: Vec<f32>
     pub write_idx: blood_dsp_core.math.WrapIndex
     pub scratch_l: Vec<f32>
@@ -56,31 +75,42 @@ pub linear struct GainAudioState {
     pub active_lut: GainLutAsset
     pub lut_audio: Option<blood_dsp_core.rt_sync.AssetPipeAudio<GainLutAsset>>
     pub events: blood_dsp_core.events.EventBuffer
+    pub soft_bypass: blood_dsp_plugin.bypass.SoftBypass
     pub sample_rate: f64
+    pub current_bpm: f64
+    pub song_pos_beats: f64
+    pub ramp_active: bool
+    pub ramp_start: f64
+    pub ramp_end: f64
+    pub ramp_total: u32
+    pub ramp_elapsed: u32
+    pub active_notes: u32
     pub is_offline: bool
     pub trap_armed: bool
     pub is_sentinel: bool
 }
 
-/// Creates linked (GainShared, GainAudioState) pair off-RT.
 pub fn create_pair(max_block: u32) -> (GainShared, GainAudioState) {
     let cap = if max_block > 4096u32 { max_block.to_u64() } else { 4096u64 }
-    let gain_atom = std.sync.Shared.new(std.sync.Atomic.new(1.0f32.to_bits()))
-    let gain_audio_ref = std.sync.Shared.share(gain_atom)
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    store.set_normalized_from(0u64, 0.5f32, .StateRestore) // plain 1.0 in [0..2]
+    store.set_normalized_from(1u64, 0.0f32, .StateRestore) // bypass Off
+    let shared_params = std.sync.Shared.new(move store)
+    let audio_params = std.sync.Shared.share(shared_params)
     let (lut_worker, lut_audio) = blood_dsp_core.rt_sync.asset_pipe_pair<GainLutAsset>(
         GAIN_LUT_KEY,
         { => GainLutAsset.empty() },
         { c, move x => reclaim_gain_lut(c, move x) },
     )
     let shared = GainShared {
-        gain_bits: move gain_atom
+        params: move shared_params
         latency_samples: std.sync.Shared.new(std.sync.Atomic.new(0u32))
         tail_samples: std.sync.Shared.new(std.sync.Atomic.new(0u32))
         render_mode: std.sync.Shared.new(std.sync.Atomic.new(0u32))
         lut_worker: move lut_worker
     }
     let audio_st = GainAudioState {
-        gain_bits: .Some(move gain_audio_ref)
+        params: .Some(move audio_params)
         history: Vec.filled<f32>(HISTORY_LEN, 0.0f32)
         write_idx: blood_dsp_core.math.WrapIndex.new(HISTORY_LEN)
         scratch_l: Vec.filled<f32>(cap, 0.0f32)
@@ -91,7 +121,16 @@ pub fn create_pair(max_block: u32) -> (GainShared, GainAudioState) {
             blood_dsp_core.events.MAX_EVENTS_PER_BLOCK,
             4096u64,
         )
+        soft_bypass: blood_dsp_plugin.bypass.SoftBypass.new(64u64)
         sample_rate: 48000.0
+        current_bpm: 120.0
+        song_pos_beats: 0.0
+        ramp_active: false
+        ramp_start: 1.0
+        ramp_end: 1.0
+        ramp_total: 0u32
+        ramp_elapsed: 0u32
+        active_notes: 0u32
         is_offline: false
         trap_armed: false
         is_sentinel: false
@@ -102,7 +141,7 @@ pub fn create_pair(max_block: u32) -> (GainShared, GainAudioState) {
 /// Strictly zero-alloc / zero-_free sentinel used by `blood_dsp_v1_unstrand_after_trap`.
 pub fn GainAudioState.empty_sentinel() -> GainAudioState {
     GainAudioState {
-        gain_bits: .None
+        params: .None
         history: Vec.new<f32>()
         write_idx: blood_dsp_core.math.WrapIndex.new(2u64)
         scratch_l: Vec.new<f32>()
@@ -117,7 +156,24 @@ pub fn GainAudioState.empty_sentinel() -> GainAudioState {
             sysex_cap: 0u64
             dropped_count: 0u32
         }
+        soft_bypass: blood_dsp_plugin.bypass.SoftBypass {
+            dry_l: Vec.new<f32>()
+            dry_r: Vec.new<f32>()
+            ring_mask: 0u64
+            write_pos: 0u64
+            latency_samples: 0u64
+            bypassed: false
+            mix: blood_dsp_params.smoother.Smoother.new(1.0f32, .None)
+        }
         sample_rate: 48000.0
+        current_bpm: 120.0
+        song_pos_beats: 0.0
+        ramp_active: false
+        ramp_start: 0.0
+        ramp_end: 0.0
+        ramp_total: 0u32
+        ramp_elapsed: 0u32
+        active_notes: 0u32
         is_offline: false
         trap_armed: false
         is_sentinel: true
@@ -126,8 +182,8 @@ pub fn GainAudioState.empty_sentinel() -> GainAudioState {
 
 pub fn GainShared.destroy(move s: GainShared) {
     let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
-    let GainShared { gain_bits, latency_samples, tail_samples, render_mode, lut_worker } = move s
-    gain_bits.release()
+    let GainShared { params, latency_samples, tail_samples, render_mode, lut_worker } = move s
+    params.release()
     latency_samples.release()
     tail_samples.release()
     render_mode.release()
@@ -137,11 +193,14 @@ pub fn GainShared.destroy(move s: GainShared) {
 pub fn GainAudioState.destroy(move a: GainAudioState) {
     let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
     let GainAudioState {
-        gain_bits, history, write_idx: _, scratch_l, scratch_r,
-        active_lut, lut_audio, events, sample_rate: _, is_offline: _, trap_armed: _, is_sentinel: _
+        params, history, write_idx: _, scratch_l, scratch_r,
+        active_lut, lut_audio, events, soft_bypass,
+        sample_rate: _, current_bpm: _, song_pos_beats: _,
+        ramp_active: _, ramp_start: _, ramp_end: _, ramp_total: _, ramp_elapsed: _,
+        active_notes: _, is_offline: _, trap_armed: _, is_sentinel: _
     } = move a
-    match move gain_bits {
-        .Some(g) => g.release()
+    match move params {
+        .Some(p) => p.release()
         .None => {}
     }
     reclaim_gain_lut(cap, move active_lut)
@@ -153,17 +212,56 @@ pub fn GainAudioState.destroy(move a: GainAudioState) {
     let _ = move scratch_l
     let _ = move scratch_r
     let _ = move events
+    let _ = move soft_bypass
+}
+
+pub fn GainShared.get_param_plain(s: GainShared, param_id: u32) -> Option<f64> {
+    if param_id == PARAM_GAIN_ID {
+        let norm = std.sync.Shared.with(s.params, { st => st.get_normalized(0u64) })
+        return .Some(norm.to_f64() * GAIN_MAX)
+    }
+    if param_id == PARAM_BYPASS_ID {
+        let norm = std.sync.Shared.with(s.params, { st => st.get_normalized(1u64) })
+        return .Some(if norm >= 0.5f32 { 1.0 } else { 0.0 })
+    }
+    .None
+}
+
+pub fn GainShared.set_param_plain(s: GainShared, param_id: u32, plain: f64, source: blood_dsp_params.store.ParamSource) -> bool {
+    if param_id == PARAM_GAIN_ID {
+        let clamped = blood_dsp_core.math.clamp_f64(plain, GAIN_MIN, GAIN_MAX)
+        let norm = (clamped / GAIN_MAX).to_f32()
+        std.sync.Shared.with(s.params, { st => st.set_normalized_from(0u64, norm, source) })
+        return true
+    }
+    if param_id == PARAM_BYPASS_ID {
+        let norm = if plain >= 0.5 { 1.0f32 } else { 0.0f32 }
+        std.sync.Shared.with(s.params, { st => st.set_normalized_from(1u64, norm, source) })
+        return true
+    }
+    false
 }
 
 pub fn GainShared.get_gain(s: GainShared) -> f64 {
-    let bits = std.sync.Shared.with(s.gain_bits, { a => a.load(std.sync.Ordering.Relaxed) })
-    std.f32.from_bits(bits).to_f64()
+    match s.get_param_plain(PARAM_GAIN_ID) {
+        .Some(v) => v
+        .None => GAIN_DEFAULT
+    }
 }
 
 pub fn GainShared.set_gain(s: GainShared, plain: f64) {
-    let clamped = blood_dsp_core.math.clamp_f64(plain, GAIN_MIN, GAIN_MAX).to_f32()
-    let bits = clamped.to_bits()
-    std.sync.Shared.with(s.gain_bits, { a => a.store(bits, std.sync.Ordering.Release) })
+    let _ = s.set_param_plain(PARAM_GAIN_ID, plain, .DawAutomation)
+}
+
+pub fn GainShared.get_bypass(s: GainShared) -> f64 {
+    match s.get_param_plain(PARAM_BYPASS_ID) {
+        .Some(v) => v
+        .None => 0.0
+    }
+}
+
+pub fn GainShared.set_bypass(s: GainShared, plain: f64) {
+    let _ = s.set_param_plain(PARAM_BYPASS_ID, plain, .DawAutomation)
 }
 
 pub fn GainShared.publish_lut_off_rt(mut s: GainShared, scale: f32, version: u32) -> bool {
@@ -186,7 +284,7 @@ pub fn GainShared.drain_reaper_off_rt(mut s: GainShared) -> u64 {
     )
 }
 
-/// Non-RT activation preserving live parameters & loaded linear assets.
+/// Non-RT activation preserving live parameters & loaded linear assets across SR changes.
 pub fn GainAudioState.prepare(mut a: GainAudioState, sample_rate: f64, max_block: u32) {
     a.sample_rate = sample_rate
     let need = max_block.to_u64()
@@ -194,10 +292,10 @@ pub fn GainAudioState.prepare(mut a: GainAudioState, sample_rate: f64, max_block
         a.scratch_l = Vec.filled<f32>(need, 0.0f32)
         a.scratch_r = Vec.filled<f32>(need, 0.0f32)
     }
+    a.soft_bypass.prepare(sample_rate, 0u64)
     a.reset()
 }
 
-/// RT-safe zero-alloc history reset (preserves parameters and loaded linear LUT).
 pub fn GainAudioState.reset(mut a: GainAudioState) {
     let i = 0u64
     let n = a.history.len()
@@ -206,30 +304,86 @@ pub fn GainAudioState.reset(mut a: GainAudioState) {
         i = i + 1u64
     }
     a.write_idx.pos = 0u64
+    a.soft_bypass.reset()
+    a.ramp_active = false
+    a.ramp_elapsed = 0u32
+    a.ramp_total = 0u32
+    a.active_notes = 0u32
+    a.song_pos_beats = 0.0
 }
 
-/// RT-safe atomic gain load (zero allocs).
 pub fn GainAudioState.load_gain_rt(a: GainAudioState) -> f32 {
-    match a.gain_bits {
-        .Some(ref_g) => {
-            let bits = std.sync.Shared.with(ref_g, { x => x.load(std.sync.Ordering.Acquire) })
-            std.f32.from_bits(bits)
+    match a.params {
+        .Some(ref_p) => {
+            let norm = std.sync.Shared.with(ref_p, { st => st.get_normalized(0u64) })
+            norm * 2.0f32
         }
         .None => 0.0f32
     }
 }
 
-/// RT-safe atomic gain write when processing a sample-accurate ParamValue event.
-pub fn GainAudioState.store_gain_rt(a: GainAudioState, plain: f64) {
-    let clamped = blood_dsp_core.math.clamp_f64(plain, GAIN_MIN, GAIN_MAX).to_f32()
-    let bits = clamped.to_bits()
-    match a.gain_bits {
-        .Some(ref_g) => std.sync.Shared.with(ref_g, { x => x.store(bits, std.sync.Ordering.Release) })
+pub fn GainAudioState.load_bypass_rt(a: GainAudioState) -> bool {
+    match a.params {
+        .Some(ref_p) => {
+            let norm = std.sync.Shared.with(ref_p, { st => st.get_normalized(1u64) })
+            norm >= 0.5f32
+        }
+        .None => false
+    }
+}
+
+pub fn GainAudioState.store_gain_rt(mut a: GainAudioState, plain: f64) {
+    a.ramp_active = false
+    let clamped = blood_dsp_core.math.clamp_f64(plain, GAIN_MIN, GAIN_MAX)
+    let norm = (clamped / GAIN_MAX).to_f32()
+    match a.params {
+        .Some(ref_p) => std.sync.Shared.with(ref_p, { st => st.set_normalized_from(0u64, norm, .DawAutomation) })
         .None => {}
     }
 }
 
-/// Polls reusable `std.hot` asset pipe on RT thread (0 allocs, 0 _free!).
+pub fn GainAudioState.store_bypass_rt(mut a: GainAudioState, plain: f64) {
+    let bypassed = plain >= 0.5
+    let norm = if bypassed { 1.0f32 } else { 0.0f32 }
+    match a.params {
+        .Some(ref_p) => std.sync.Shared.with(ref_p, { st => st.set_normalized_from(1u64, norm, .DawAutomation) })
+        .None => {}
+    }
+    a.soft_bypass.set_bypassed(bypassed)
+}
+
+pub fn GainAudioState.start_gain_ramp_rt(mut a: GainAudioState, start_val: f64, end_val: f64, duration_frames: u32) {
+    if duration_frames == 0u32 {
+        a.store_gain_rt(end_val)
+        return
+    }
+    a.ramp_active = true
+    a.ramp_start = blood_dsp_core.math.clamp_f64(start_val, GAIN_MIN, GAIN_MAX)
+    a.ramp_end = blood_dsp_core.math.clamp_f64(end_val, GAIN_MIN, GAIN_MAX)
+    a.ramp_total = duration_frames
+    a.ramp_elapsed = 0u32
+}
+
+/// Steps active AUv2 linear parameter ramp by 1 sample (persists across block boundaries!).
+pub fn GainAudioState.next_gain_sample_rt(mut a: GainAudioState, base_gain: f32) -> f32 {
+    if !a.ramp_active { return base_gain }
+    let t = a.ramp_elapsed.to_f64() / a.ramp_total.to_f64()
+    let val = a.ramp_start + (a.ramp_end - a.ramp_start) * t
+    a.ramp_elapsed = a.ramp_elapsed + 1u32
+    if a.ramp_elapsed >= a.ramp_total {
+        a.ramp_active = false
+        a.store_gain_rt(a.ramp_end)
+        return a.ramp_end.to_f32()
+    }
+    val.to_f32()
+}
+
+pub fn GainAudioState.advance_transport_rt(mut a: GainAudioState, frames: u64) {
+    if a.sample_rate > 0.0 && a.current_bpm > 0.0 {
+        a.song_pos_beats = a.song_pos_beats + (frames.to_f64() / a.sample_rate) * (a.current_bpm / 60.0)
+    }
+}
+
 pub fn GainAudioState.poll_lut_swap_rt(mut a: GainAudioState) -> bool {
     match a.lut_audio {
         .Some(pipe) => pipe.try_swap_rt(GAIN_LUT_KEY, mut a.active_lut)
@@ -237,10 +391,8 @@ pub fn GainAudioState.poll_lut_swap_rt(mut a: GainAudioState) -> bool {
     }
 }
 
-/// Pure `needs {}` per-sample DSP step using Blood 0.0.26's `caps: []` `pkg/audio` `DENORM_BIAS`.
 pub fn GainAudioState.process_sample_rt(mut a: GainAudioState, x: f32, gain: f32, frame_idx: u64) -> f32 {
     if a.trap_armed {
-        // Deliberate bounds trap for M0 trap -> unstrand -> destroy -> recreate testing
         return a.history[HISTORY_LEN]
     }
     let lut_scale = GainLutAsset.scale_at(a.active_lut, frame_idx)
@@ -251,25 +403,65 @@ pub fn GainAudioState.process_sample_rt(mut a: GainAudioState, x: f32, gain: f32
     y
 }
 
-/// Encodes 4-byte little-endian gain payload for `"BDSP"` framing.
-pub fn encode_gain_payload(gain: f64) -> Vec<u8> {
-    let bits = blood_dsp_core.math.clamp_f64(gain, GAIN_MIN, GAIN_MAX).to_f32().to_bits()
-    let out = Vec.with_capacity<u8>(4u64)
-    out.push((bits & 0xFFu32).to_u8())
-    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
-    out.push(((bits >> 16u32) & 0xFFu32).to_u8())
-    out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+/// Encodes 8-byte little-endian `(gain_f32, bypass_f32)` payload for `"BDSP"` framing.
+pub fn encode_state_payload(gain: f64, bypass: f64) -> Vec<u8> {
+    let g_bits = blood_dsp_core.math.clamp_f64(gain, GAIN_MIN, GAIN_MAX).to_f32().to_bits()
+    let b_bits = (if bypass >= 0.5 { 1.0f32 } else { 0.0f32 }).to_bits()
+    let out = Vec.with_capacity<u8>(8u64)
+    out.push((g_bits & 0xFFu32).to_u8())
+    out.push(((g_bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((g_bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((g_bits >> 24u32) & 0xFFu32).to_u8())
+    out.push((b_bits & 0xFFu32).to_u8())
+    out.push(((b_bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((b_bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((b_bits >> 24u32) & 0xFFu32).to_u8())
     out
 }
 
-/// Decodes 4-byte little-endian gain payload; rejects invalid length / NaN / out-of-range.
-pub fn decode_gain_payload(bytes: [u8]) -> Option<f64> {
-    if bytes.len() != 4u64 { return .None }
-    let bits = bytes[0].to_u32()
+/// Decodes 8-byte `(gain, bypass)` or legacy 4-byte `(gain)` payload; rejects corrupt values.
+pub fn decode_state_payload(bytes: [u8]) -> Option<(f64, f64)> {
+    if bytes.len() != 8u64 && bytes.len() != 4u64 { return .None }
+    let g_bits = bytes[0].to_u32()
         | (bytes[1].to_u32() << 8u32)
         | (bytes[2].to_u32() << 16u32)
         | (bytes[3].to_u32() << 24u32)
-    let g = std.f32.from_bits(bits).to_f64()
+    let g = std.f32.from_bits(g_bits).to_f64()
     if !(g >= GAIN_MIN && g <= GAIN_MAX) { return .None }
-    .Some(g)
+    let b: f64 = if bytes.len() == 8u64 {
+        let b_bits = bytes[4].to_u32()
+            | (bytes[5].to_u32() << 8u32)
+            | (bytes[6].to_u32() << 16u32)
+            | (bytes[7].to_u32() << 24u32)
+        let bv = std.f32.from_bits(b_bits).to_f64()
+        if !(bv >= 0.0 && bv <= 1.0) { return .None }
+        if bv >= 0.5 { 1.0 } else { 0.0 }
+    } else {
+        0.0
+    }
+    .Some((g, b))
+}
+
+pub fn format_param_bytes(param_id: u32, plain: f64, mut out: Vec<u8>) -> bool {
+    if param_id == PARAM_GAIN_ID {
+        let spec = gain_param_spec()
+        blood_dsp_params.format.format_plain_bytes(spec, plain, mut out)
+        return true
+    }
+    if param_id == PARAM_BYPASS_ID {
+        let spec = bypass_param_spec()
+        blood_dsp_params.format.format_plain_bytes(spec, plain, mut out)
+        return true
+    }
+    false
+}
+
+pub fn parse_param_bytes(param_id: u32, raw: [u8]) -> Option<f64> {
+    if param_id == PARAM_GAIN_ID {
+        return blood_dsp_params.format.parse_plain_bytes(gain_param_spec(), raw)
+    }
+    if param_id == PARAM_BYPASS_ID {
+        return blood_dsp_params.format.parse_plain_bytes(bypass_param_spec(), raw)
+    }
+    .None
 }

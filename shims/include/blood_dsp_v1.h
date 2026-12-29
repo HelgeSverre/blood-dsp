@@ -221,6 +221,9 @@ extern int32_t  blood_dsp_v1_flush(
 );
 extern int32_t  blood_dsp_v1_param_get(uint64_t shared_handle, uint32_t param_id, double *out_val);
 extern int32_t  blood_dsp_v1_param_set(uint64_t shared_handle, uint32_t param_id, double plain);
+extern uint32_t blood_dsp_v1_param_count(void);
+extern int32_t  blood_dsp_v1_param_format(uint64_t shared_handle, uint32_t param_id, double value, uint8_t *buf, uint32_t cap);
+extern int32_t  blood_dsp_v1_param_parse(uint64_t shared_handle, uint32_t param_id, const char *text, double *out_val);
 extern uint32_t blood_dsp_v1_latency_samples(uint64_t shared_handle);
 extern uint32_t blood_dsp_v1_tail_samples(uint64_t shared_handle);
 extern int32_t  blood_dsp_v1_state_save(uint64_t shared_handle, const BloodStreamV1 *stream, uint32_t context);

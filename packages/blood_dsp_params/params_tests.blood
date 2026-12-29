@@ -1,0 +1,122 @@
+namespace blood_dsp_params.tests
+
+test "param_curves_bijective_roundtrip" {
+    let lin = blood_dsp_params.spec.ParamSpec.linear(0u32, "gain", "Gain", "Output", 0.0, 2.0, 1.0, .None)
+    assert std.f64.abs(blood_dsp_params.spec.normalize_plain(lin, 1.0) - 0.5) < 1.0e-9
+    assert std.f64.abs(blood_dsp_params.spec.denormalize_norm(lin, 0.5) - 1.0) < 1.0e-9
+
+    let log_spec = blood_dsp_params.spec.ParamSpec {
+        id: 1u32, symbol: "cutoff", name: "Cutoff", group: "Filter",
+        min: 20.0, max: 20000.0, default_plain: 1000.0,
+        scale: .Logarithmic, unit: .Hertz, custom_unit: "",
+        scope: .Sound, modulatable: true, is_bypass: false,
+        display_scale: 1.0, decimals: 1u8, flags: blood_dsp_params.spec.FLAG_AUTOMATABLE,
+        poly_mod_slot: -1i16, version_added: 1u16, enum_labels: Vec.new<str>()
+    }
+    let n_log = blood_dsp_params.spec.normalize_plain(log_spec, 2000.0)
+    let p_log = blood_dsp_params.spec.denormalize_norm(log_spec, n_log)
+    assert std.f64.abs(p_log - 2000.0) < 1.0e-6
+
+    let pwr = blood_dsp_params.spec.ParamSpec {
+        id: 2u32, symbol: "detune", name: "Detune", group: "Osc",
+        min: 0.0, max: 72.0, default_plain: 18.0,
+        scale: .Power { exponent: 2.0 }, unit: .Cents, custom_unit: "",
+        scope: .Sound, modulatable: true, is_bypass: false,
+        display_scale: 1.0, decimals: 1u8, flags: blood_dsp_params.spec.FLAG_AUTOMATABLE,
+        poly_mod_slot: -1i16, version_added: 1u16, enum_labels: Vec.new<str>()
+    }
+    assert std.f64.abs(blood_dsp_params.spec.normalize_plain(pwr, 18.0) - 0.5) < 1.0e-9
+    assert std.f64.abs(blood_dsp_params.spec.denormalize_norm(pwr, 0.5) - 18.0) < 1.0e-9
+
+    let byp = blood_dsp_params.spec.ParamSpec.bypass(3u32, "bypass", "Bypass")
+    assert blood_dsp_params.spec.normalize_plain(byp, 1.0) == 1.0
+    assert blood_dsp_params.spec.denormalize_norm(byp, 0.4) == 0.0
+    assert blood_dsp_params.spec.denormalize_norm(byp, 0.6) == 1.0
+}
+
+test "param_format_and_locale_parse_roundtrip" {
+    let buf = Vec.with_capacity<u8>(64u64)
+    let hz = blood_dsp_params.spec.ParamSpec {
+        id: 1u32, symbol: "cutoff", name: "Cutoff", group: "Filter",
+        min: 20.0, max: 20000.0, default_plain: 1000.0,
+        scale: .Logarithmic, unit: .Hertz, custom_unit: "",
+        scope: .Sound, modulatable: true, is_bypass: false,
+        display_scale: 1.0, decimals: 1u8, flags: blood_dsp_params.spec.FLAG_AUTOMATABLE,
+        poly_mod_slot: -1i16, version_added: 1u16, enum_labels: Vec.new<str>()
+    }
+    blood_dsp_params.format.format_plain_bytes(hz, 2400.0, mut buf)
+    match blood_dsp_params.format.parse_plain_bytes(hz, buf.view_of()) {
+        .Some(v) => assert std.f64.abs(v - 2400.0) < 10.0
+        .None => assert false
+    }
+    // Locale comma + kHz suffix
+    let khz_raw: [u8] = "4,5 kHz"
+    match blood_dsp_params.format.parse_plain_bytes(hz, khz_raw) {
+        .Some(v) => assert std.f64.abs(v - 4500.0) < 1.0e-6
+        .None => assert false
+    }
+    // Toggle label case-insensitive
+    let byp = blood_dsp_params.spec.ParamSpec.bypass(2u32, "bypass", "Bypass")
+    let on_raw: [u8] = "ON"
+    let off_raw: [u8] = "off"
+    assert blood_dsp_params.format.parse_plain_bytes(byp, on_raw) == .Some(1.0)
+    assert blood_dsp_params.format.parse_plain_bytes(byp, off_raw) == .Some(0.0)
+}
+
+test "param_store_coherent_source_and_dirty_drain" {
+    let store = blood_dsp_params.store.ParamStore.new(192u64)
+    store.set_normalized_from(0u64, 0.75f32, .PluginUi)
+    store.set_normalized_from(188u64, 0.25f32, .HardwarePanel)
+    store.set_mono_mod_plain(188u64, 12.0f32)
+
+    let (v188, src188) = store.get_normalized_and_source(188u64)
+    assert v188 == 0.25f32
+    assert src188 == blood_dsp_params.store.ParamSource.HardwarePanel
+
+    let last_gen = 0u64
+    let seen = 0u64
+    let saw_hw = false
+    store.drain_dirty(mut last_gen, { slot, norm, mmod, src =>
+        seen = seen + 1u64
+        if slot == 188u64 && norm == 0.25f32 && mmod == 12.0f32 && src == blood_dsp_params.store.ParamSource.HardwarePanel {
+            saw_hw = true
+        }
+    })
+    assert seen == 2u64
+    assert saw_hw
+    // Steady-state second drain is O(1) no-op
+    let seen2 = 0u64
+    store.drain_dirty(mut last_gen, { _, _, _, _ => seen2 = seen2 + 1u64 })
+    assert seen2 == 0u64
+}
+
+test "smoother_and_undo_stack" {
+    let sm = blood_dsp_params.smoother.Smoother.new(0.0f32, .Linear)
+    sm.prepare(48000.0, 1.0) // 48 samples
+    sm.set_target(1.0f32)
+    assert sm.is_smoothing()
+    let i = 0u32
+    while i < 48u32 {
+        let _ = sm.next()
+        i = i + 1u32
+    }
+    assert !sm.is_smoothing()
+    assert sm.current == 1.0f32
+
+    let undo = blood_dsp_params.undo.UndoStack.new(8u64)
+    undo.push_single("Gain", 0u32, 1.0, 0.5)
+    assert undo.can_undo()
+    assert !undo.can_redo()
+    match undo.undo_last() {
+        .Some(d) => {
+            assert d.old_plain == 1.0
+            assert d.new_plain == 0.5
+        }
+        .None => assert false
+    }
+    assert undo.can_redo()
+    match undo.redo_next() {
+        .Some(d) => assert d.new_plain == 0.5
+        .None => assert false
+    }
+}

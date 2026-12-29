@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 PURE_PACKAGES = [
     ROOT / "packages" / "blood_dsp_core",
+    ROOT / "packages" / "blood_dsp_params",
+    ROOT / "packages" / "blood_dsp_midi",
+    ROOT / "packages" / "blood_dsp_plugin",
     ROOT / "examples" / "gain",
 ]
 

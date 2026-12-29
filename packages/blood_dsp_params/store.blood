@@ -1,0 +1,133 @@
+namespace blood_dsp_params.store
+
+/// Identifies who initiated a parameter mutation (Layer 1 of hardware echo suppression).
+@derive(Copy, Eq)
+pub enum ParamSource {
+    PluginUi
+    DawAutomation
+    HardwarePanel
+    BulkSync
+    StateRestore
+}
+
+pub fn encode_source(s: ParamSource) -> u32 {
+    match s {
+        .PluginUi => 0u32
+        .DawAutomation => 1u32
+        .HardwarePanel => 2u32
+        .BulkSync => 3u32
+        .StateRestore => 4u32
+    }
+}
+
+pub fn decode_source(tag: u32) -> ParamSource {
+    if tag == 1u32 { return .DawAutomation }
+    if tag == 2u32 { return .HardwarePanel }
+    if tag == 3u32 { return .BulkSync }
+    if tag == 4u32 { return .StateRestore }
+    .PluginUi
+}
+
+/// Lock-free dirty-bitmask parameter store packing `(norm_f32_bits: u32, source_tag: u32)`
+/// into a SINGLE `Atomic<u64>` so concurrent UI & hardware writers can NEVER tear!
+/// Also separates base values (`packed_values`) from CLAP monophonic plain-unit offsets (`mono_mods`).
+pub struct ParamStore {
+    pub count: u64
+    priv packed_values: Vec<std.sync.Atomic<u64>>
+    priv mono_mods: Vec<std.sync.Atomic<u32>>
+    priv dirty_words: Vec<std.sync.Atomic<u64>>
+    priv generation: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv preset_gen: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+pub fn ParamStore.new(count: u64) -> ParamStore {
+    let words = (count + 63u64) / 64u64
+    let eff_words = if words == 0u64 { 1u64 } else { words }
+    ParamStore {
+        count
+        packed_values: std.Vec.zeroed_atomic_u64(count)
+        mono_mods: std.Vec.zeroed_atomic_u32(count)
+        dirty_words: std.Vec.zeroed_atomic_u64(eff_words)
+        generation: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        preset_gen: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    }
+}
+
+/// Coherently publishes `(norm, source)` in ONE 64-bit atomic store (zero tearing).
+pub fn ParamStore.set_normalized_from(store: ParamStore, slot: u64, norm: f32, source: ParamSource) {
+    if slot >= store.count { return }
+    let clamped = blood_dsp_core.math.clamp_f32(norm, 0.0f32, 1.0f32)
+    let packed = clamped.to_bits().to_u64() | (encode_source(source).to_u64() << 32u64)
+    store.packed_values[slot].store(packed, std.sync.Ordering.Release)
+    let word = slot >> 6u64
+    let bit = 1u64 << (slot & 63u64)
+    let _ = store.dirty_words[word].fetch_or(bit, std.sync.Ordering.Release)
+    let _ = store.generation.value.fetch_add(1u64, std.sync.Ordering.Release)
+}
+
+/// Reads coherent `(norm, source)` in ONE atomic load.
+pub fn ParamStore.get_normalized_and_source(store: ParamStore, slot: u64) -> (f32, ParamSource) {
+    if slot >= store.count { return (0.0f32, .PluginUi) }
+    let packed = store.packed_values[slot].load(std.sync.Ordering.Acquire)
+    let norm = std.f32.from_bits((packed & 0xFFFF_FFFFu64).to_u32())
+    let source = decode_source((packed >> 32u64).to_u32())
+    (norm, source)
+}
+
+pub fn ParamStore.get_normalized(store: ParamStore, slot: u64) -> f32 {
+    let (norm, _) = store.get_normalized_and_source(slot)
+    norm
+}
+
+/// Publishes a CLAP monophonic modulation offset in PLAIN physical units (separate from base!).
+pub fn ParamStore.set_mono_mod_plain(store: ParamStore, slot: u64, delta_plain: f32) {
+    if slot >= store.count { return }
+    store.mono_mods[slot].store(delta_plain.to_bits(), std.sync.Ordering.Release)
+    let word = slot >> 6u64
+    let bit = 1u64 << (slot & 63u64)
+    let _ = store.dirty_words[word].fetch_or(bit, std.sync.Ordering.Release)
+    let _ = store.generation.value.fetch_add(1u64, std.sync.Ordering.Release)
+}
+
+pub fn ParamStore.get_mono_mod_plain(store: ParamStore, slot: u64) -> f32 {
+    if slot >= store.count { return 0.0f32 }
+    std.f32.from_bits(store.mono_mods[slot].load(std.sync.Ordering.Acquire))
+}
+
+pub fn ParamStore.bump_preset_generation(store: ParamStore) -> u64 {
+    store.preset_gen.value.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+}
+
+pub fn ParamStore.preset_generation(store: ParamStore) -> u64 {
+    store.preset_gen.value.load(std.sync.Ordering.Acquire)
+}
+
+/// Audio/worker O(1) steady-state check + O(dirty) drain passing coherent `(slot, norm, mono_mod, source)`.
+pub fn ParamStore.drain_dirty(
+    store: ParamStore,
+    mut last_gen: u64,
+    on_changed: (u64, f32, f32, ParamSource) -> (),
+) {
+    let gen = store.generation.value.load(std.sync.Ordering.Acquire)
+    if gen == last_gen { return }
+    last_gen = gen
+    let w = 0u64
+    let wn = store.dirty_words.len()
+    while w < wn {
+        let bits = store.dirty_words[w].swap(0u64, std.sync.Ordering.AcqRel)
+        let pending = bits
+        while pending != 0u64 {
+            let tz = pending.trailing_zeros()
+            let slot = (w << 6u64) + tz
+            if slot < store.count {
+                let packed = store.packed_values[slot].load(std.sync.Ordering.Acquire)
+                let norm = std.f32.from_bits((packed & 0xFFFF_FFFFu64).to_u32())
+                let source = decode_source((packed >> 32u64).to_u32())
+                let mmod = std.f32.from_bits(store.mono_mods[slot].load(std.sync.Ordering.Acquire))
+                on_changed(slot, norm, mmod, source)
+            }
+            pending = pending & (pending - 1u64)
+        }
+        w = w + 1u64
+    }
+}
