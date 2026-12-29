@@ -1,0 +1,132 @@
+namespace blood_dsp_params.state
+
+// Pure Blood `caps: []` versioned `"BDSP"` CRC32 framing & pre-BDSP legacy DPF state decoder.
+// Matches ADR-8 §5: if incoming state starts with `"BDSP"` magic, decode versioned CRC frame;
+// otherwise attempt pre-BDSP legacy DPF key-value migration without clobbering state on corrupt input.
+
+pub const BDSP_MAGIC_0: u8 = 0x42u8 // 'B'
+pub const BDSP_MAGIC_1: u8 = 0x44u8 // 'D'
+pub const BDSP_MAGIC_2: u8 = 0x53u8 // 'S'
+pub const BDSP_MAGIC_3: u8 = 0x50u8 // 'P'
+
+pub fn is_bdsp_frame(raw: [u8]) -> bool {
+    raw.len() >= 16u64
+        && raw[0] == BDSP_MAGIC_0
+        && raw[1] == BDSP_MAGIC_1
+        && raw[2] == BDSP_MAGIC_2
+        && raw[3] == BDSP_MAGIC_3
+}
+
+priv fn write_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+/// Encodes `(schema_ver, payload)` into a `"BDSP"` + version + len + CRC32 frame.
+pub fn encode_bdsp_frame(schema_ver: u32, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64 + payload.len())
+    out.push(BDSP_MAGIC_0); out.push(BDSP_MAGIC_1); out.push(BDSP_MAGIC_2); out.push(BDSP_MAGIC_3)
+    write_u32_le(mut out, schema_ver)
+    write_u32_le(mut out, payload.len().to_u32())
+    write_u32_le(mut out, blood_dsp_core.math.crc32_ieee(payload))
+    let i = 0u64
+    while i < payload.len() { out.push(payload[i]); i = i + 1u64 }
+    out
+}
+
+/// Decodes and CRC32-verifies a `"BDSP"` frame, returning `(schema_ver, payload_copy)`.
+pub fn decode_bdsp_frame(raw: [u8]) -> Option<(u32, Vec<u8>)> {
+    if !is_bdsp_frame(raw) { return .None }
+    let ver = read_u32_le(raw, 4u64)
+    let len = read_u32_le(raw, 8u64).to_u64()
+    let expected_crc = read_u32_le(raw, 12u64)
+    if 16u64 + len != raw.len() { return .None }
+    let payload = raw[16u64..(16u64 + len)]
+    if blood_dsp_core.math.crc32_ieee(payload) != expected_crc { return .None }
+    let copy = Vec.with_capacity<u8>(len)
+    let i = 0u64
+    while i < len { copy.push(payload[i]); i = i + 1u64 }
+    .Some((ver, move copy))
+}
+
+/// Parsed key-value entry from a pre-`BDSP` legacy DPF text/chunk state payload.
+/// Supports BOTH line-delimited `key=value\n` (DPF CLAP/VST3/AU text dumps) AND
+/// NUL-delimited `key\0value\0` (DPF binary state arrays).
+pub struct LegacyKvEntry {
+    pub key: Vec<u8>
+    pub val: Vec<u8>
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_legacy_dpf_kv(raw: [u8]) -> Option<Vec<LegacyKvEntry>> {
+    if raw.len() == 0u64 || is_bdsp_frame(raw) { return .None }
+    // Detect NUL-delimited vs newline `key=value` format
+    let has_nul = false
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 { has_nul = true; break }
+        i = i + 1u64
+    }
+
+    let entries = Vec.new<LegacyKvEntry>()
+    if has_nul {
+        let p = 0u64
+        while p < raw.len() {
+            let ks = p
+            while p < raw.len() && raw[p] != 0u8 { p = p + 1u64 }
+            if p >= raw.len() { return .None } // Missing value terminator -> corrupt!
+            let ke = p
+            p = p + 1u64
+            let vs = p
+            while p < raw.len() && raw[p] != 0u8 { p = p + 1u64 }
+            if p >= raw.len() { return .None }
+            let ve = p
+            p = p + 1u64
+            if ke == ks { return .None }
+            let kbuf = Vec.with_capacity<u8>(ke - ks)
+            let ki = ks; while ki < ke { kbuf.push(raw[ki]); ki = ki + 1u64 }
+            let vbuf = Vec.with_capacity<u8>(ve - vs)
+            let vi = vs; while vi < ve { vbuf.push(raw[vi]); vi = vi + 1u64 }
+            entries.push(LegacyKvEntry { key: move kbuf, val: move vbuf })
+        }
+    } else {
+        let p = 0u64
+        while p < raw.len() {
+            let ls = p
+            while p < raw.len() && raw[p] != 10u8 { p = p + 1u64 }
+            let le = p
+            if le > ls && raw[le - 1u64] == 13u8 { le = le - 1u64 }
+            if p < raw.len() { p = p + 1u64 }
+            if le == ls { continue }
+            // Find '=' separator
+            let eq = ls
+            while eq < le && raw[eq] != 61u8 { eq = eq + 1u64 }
+            if eq == ls || eq >= le { return .None } // Non-KV garbage -> reject cleanly!
+            let kbuf = Vec.with_capacity<u8>(eq - ls)
+            let ki = ls; while ki < eq { kbuf.push(raw[ki]); ki = ki + 1u64 }
+            let vbuf = Vec.with_capacity<u8>(le - (eq + 1u64))
+            let vi = eq + 1u64; while vi < le { vbuf.push(raw[vi]); vi = vi + 1u64 }
+            entries.push(LegacyKvEntry { key: move kbuf, val: move vbuf })
+        }
+    }
+    if entries.len() == 0u64 { return .None }
+    .Some(move entries)
+}

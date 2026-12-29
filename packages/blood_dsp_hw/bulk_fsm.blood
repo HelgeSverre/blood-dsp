@@ -1,0 +1,198 @@
+namespace blood_dsp_hw.bulk_fsm
+
+// Async Bulk Transfer Finite State Machine supporting both open-loop timed dumps
+// (`sysex_group_gap_ms` silence completion) and closed-loop Universal 0x7E
+// ACK / NAK / WAIT / CANCEL / EOF handshakes, streaming packed progress over SpscU64Ring.
+
+@derive(Copy, Eq)
+pub enum BulkMode {
+    OpenLoopTimed
+    ClosedLoopHandshake
+}
+
+@derive(Copy, Eq)
+pub enum BulkFsmState {
+    Idle
+    ProbingIdentity
+    StreamingPackets
+    Waiting
+    Retrying
+    Completed
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum BulkFailReason {
+    None
+    Cancelled
+    Timeout
+    RetriesExhausted
+    UnsafeCommandUnconfirmed
+}
+
+/// Packs `(state_u8, packets_done_u16, packets_total_u16)` into one lock-free `u64` progress word.
+pub fn pack_bulk_progress(st: BulkFsmState, done: u16, total: u16) -> u64 {
+    let code: u64 = match st {
+        .Idle => 0u64
+        .ProbingIdentity => 1u64
+        .StreamingPackets => 2u64
+        .Waiting => 3u64
+        .Retrying => 4u64
+        .Completed => 5u64
+        .Failed => 6u64
+    }
+    code | (done.to_u64() << 8u64) | (total.to_u64() << 24u64)
+}
+
+pub struct BulkTransferFsm {
+    pub state: BulkFsmState
+    pub mode: BulkMode
+    pub fail_reason: BulkFailReason
+    pub packets_total: u16
+    pub packets_done: u16
+    pub retries: u8
+    pub max_retries: u8
+    pub timeout_ms: u64
+    pub group_gap_ms: u64
+    pub last_activity_ms: u64
+}
+
+pub fn BulkTransferFsm.new(mode: BulkMode, max_retries: u8, timeout_ms: u64, group_gap_ms: u64) -> BulkTransferFsm {
+    BulkTransferFsm {
+        state: .Idle
+        mode
+        fail_reason: .None
+        packets_total: 0u16
+        packets_done: 0u16
+        retries: 0u8
+        max_retries: if max_retries == 0u8 { 3u8 } else { max_retries }
+        timeout_ms: if timeout_ms == 0u64 { 1000u64 } else { timeout_ms }
+        group_gap_ms: if group_gap_ms == 0u64 { 350u64 } else { group_gap_ms }
+        last_activity_ms: 0u64
+    }
+}
+
+pub fn BulkTransferFsm.start(
+    mut fsm: BulkTransferFsm,
+    total_packets: u16,
+    probe_first: bool,
+    safety: blood_dsp_hw.binding.WriteSafetyClass,
+    user_confirmed: bool,
+    now_ms: u64,
+    progress_ring: blood_dsp_core.rt_sync.SpscU64Producer,
+) -> bool {
+    if safety != blood_dsp_hw.binding.WriteSafetyClass.VolatileEditBuffer && !user_confirmed {
+        fsm.state = .Failed
+        fsm.fail_reason = .UnsafeCommandUnconfirmed
+        let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, 0u16, total_packets))
+        return false
+    }
+    fsm.packets_total = total_packets
+    fsm.packets_done = 0u16
+    fsm.retries = 0u8
+    fsm.fail_reason = .None
+    fsm.last_activity_ms = now_ms
+    fsm.state = if probe_first { .ProbingIdentity } else { .StreamingPackets }
+    let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, 0u16, total_packets))
+    true
+}
+
+pub fn BulkTransferFsm.on_identity_ok(
+    mut fsm: BulkTransferFsm,
+    now_ms: u64,
+    progress_ring: blood_dsp_core.rt_sync.SpscU64Producer,
+) {
+    if fsm.state == BulkFsmState.ProbingIdentity {
+        fsm.state = .StreamingPackets
+        fsm.last_activity_ms = now_ms
+        let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, fsm.packets_done, fsm.packets_total))
+    }
+}
+
+/// Processes a Universal 0x7E Handshake byte (`0x7F` ACK, `0x7E` NAK, `0x7D` CANCEL, `0x7C` WAIT, `0x7B` EOF).
+pub fn BulkTransferFsm.on_handshake(
+    mut fsm: BulkTransferFsm,
+    kind: blood_dsp_midi.sysex.UniversalHandshake,
+    now_ms: u64,
+    progress_ring: blood_dsp_core.rt_sync.SpscU64Producer,
+) {
+    fsm.last_activity_ms = now_ms
+    match kind {
+        .Ack => {
+            fsm.retries = 0u8
+            if fsm.packets_done < fsm.packets_total {
+                fsm.packets_done = fsm.packets_done + 1u16
+            }
+            if fsm.packets_total > 0u16 && fsm.packets_done >= fsm.packets_total {
+                fsm.state = .Completed
+            } else {
+                fsm.state = .StreamingPackets
+            }
+        }
+        .Wait => {
+            fsm.state = .Waiting
+        }
+        .Nak => {
+            fsm.retries = fsm.retries + 1u8
+            if fsm.retries > fsm.max_retries {
+                fsm.state = .Failed
+                fsm.fail_reason = .RetriesExhausted
+            } else {
+                fsm.state = .Retrying
+            }
+        }
+        .Cancel => {
+            fsm.state = .Failed
+            fsm.fail_reason = .Cancelled
+        }
+        .Eof => {
+            fsm.state = .Completed
+        }
+    }
+    let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, fsm.packets_done, fsm.packets_total))
+}
+
+/// Records an open-loop timed packet arrival/send.
+pub fn BulkTransferFsm.on_open_loop_packet(
+    mut fsm: BulkTransferFsm,
+    now_ms: u64,
+    progress_ring: blood_dsp_core.rt_sync.SpscU64Producer,
+) {
+    if fsm.state != BulkFsmState.StreamingPackets { return }
+    fsm.packets_done = fsm.packets_done + 1u16
+    fsm.last_activity_ms = now_ms
+    if fsm.packets_total > 0u16 && fsm.packets_done >= fsm.packets_total {
+        fsm.state = .Completed
+    }
+    let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, fsm.packets_done, fsm.packets_total))
+}
+
+/// Periodic timer tick detecting open-loop `sysex_group_gap_ms` completion or handshake timeouts.
+pub fn BulkTransferFsm.tick(
+    mut fsm: BulkTransferFsm,
+    now_ms: u64,
+    progress_ring: blood_dsp_core.rt_sync.SpscU64Producer,
+) {
+    if fsm.state == BulkFsmState.Idle || fsm.state == BulkFsmState.Completed || fsm.state == BulkFsmState.Failed {
+        return
+    }
+    let elapsed = if now_ms >= fsm.last_activity_ms { now_ms - fsm.last_activity_ms } else { 0u64 }
+    if fsm.mode == BulkMode.OpenLoopTimed && fsm.state == BulkFsmState.StreamingPackets && fsm.packets_done > 0u16 {
+        if elapsed >= fsm.group_gap_ms {
+            fsm.state = .Completed
+            let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, fsm.packets_done, fsm.packets_total))
+            return
+        }
+    }
+    if elapsed >= fsm.timeout_ms {
+        fsm.retries = fsm.retries + 1u8
+        if fsm.retries > fsm.max_retries {
+            fsm.state = .Failed
+            fsm.fail_reason = .Timeout
+        } else {
+            fsm.state = .Retrying
+            fsm.last_activity_ms = now_ms
+        }
+        let _ = progress_ring.try_push(pack_bulk_progress(fsm.state, fsm.packets_done, fsm.packets_total))
+    }
+}

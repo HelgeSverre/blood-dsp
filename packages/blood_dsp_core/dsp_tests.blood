@@ -213,3 +213,78 @@ test "core_rate_adapter_95tap_latency_and_null_and_bitcrusher" {
     let (rml, rmr) = blood_dsp_core.nonlinear.ring_mod_stereo(0.5, 0.5, 0.5, -0.5, 1.0)
     assert std.f64.abs(rml - 0.25) < 1.0e-9 && std.f64.abs(rmr + 0.25) < 1.0e-9
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_stft_rt_step(mut stft: blood_dsp_core.spectral.StftProcessor, inp: f32) -> f32 {
+    let out = stft.tick_io(inp)
+    while stft.can_process_hop() {
+        stft.begin_hop()
+        stft.commit_hop()
+    }
+    out
+}
+
+test "m4_simd_fft_stft_identity_convolver_and_zero_alloc_budget" {
+    // 1. RealFftF64 round-trip precision < 1e-13
+    let f64_fft = blood_dsp_core.spectral.RealFftF64.new(256u64)
+    let td = Vec.filled<f64>(256u64, 0.0)
+    let rd = Vec.filled<f64>(256u64, 0.0)
+    let id = Vec.filled<f64>(256u64, 0.0)
+    let od = Vec.filled<f64>(256u64, 0.0)
+    let i = 0u64
+    while i < 256u64 {
+        td[i] = std.f64.sin(6.283185307179586 * 7.0 * i.to_f64() / 256.0) + 0.35 * std.f64.cos(6.283185307179586 * 23.0 * i.to_f64() / 256.0)
+        i = i + 1u64
+    }
+    let rdm = rd.view_of_mut()
+    let idm = id.view_of_mut()
+    let odm = od.view_of_mut()
+    f64_fft.forward(td.view_of(), mut rdm, mut idm)
+    f64_fft.inverse(mut rdm, mut idm, mut odm)
+    let max_err64 = 0.0
+    let j = 0u64
+    while j < 256u64 {
+        let e = std.f64.abs(td[j] - od[j])
+        if e > max_err64 { max_err64 = e }
+        j = j + 1u64
+    }
+    assert max_err64 < 1.0e-13
+
+    // 2. StftProcessor (SIMD RealFftF32) exact latency N=512 COLA identity + @budget(0) RT safety!
+    let stft = blood_dsp_core.spectral.StftProcessor.new(512u64, 4u64)
+    let lat = stft.latency_samples()
+    assert lat == 512u32
+    let max_stft_err = 0.0f32
+    let k = 0u32
+    while k < 2048u32 {
+        let x = std.f64.sin(6.283185307179586 * 440.0 * k.to_f64() / 48000.0).to_f32()
+        let y = run_stft_rt_step(mut stft, x)
+        if k >= 1024u32 {
+            let ref_x = std.f64.sin(6.283185307179586 * 440.0 * (k - lat).to_f64() / 48000.0).to_f32()
+            let err = std.f32.abs(y - ref_x)
+            if err > max_stft_err { max_stft_err = err }
+        }
+        k = k + 1u32
+    }
+    assert max_stft_err < 1.0e-5f32
+
+    // 3. PartitionedConvolver + linear IrAsset + ReaperCap reclamation
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let ir_l = Vec.filled<f32>(64u64, 0.0f32); ir_l[0] = 0.5f32
+    let ir_r = Vec.filled<f32>(64u64, 0.0f32); ir_r[0] = -0.25f32
+    let ir = blood_dsp_core.spectral.IrAsset.new(move ir_l, move ir_r, 48000.0)
+    let conv = blood_dsp_core.spectral.PartitionedConvolver.new(64u64)
+    conv.load_ir(ir)
+    blood_dsp_core.spectral.reclaim_ir_asset(cap, move ir)
+    let peak_l = 0.0f32
+    let peak_r = 0.0f32
+    let n = 0u32
+    while n < 160u32 {
+        let imp = if n == 0u32 { 1.0f32 } else { 0.0f32 }
+        let (ol, or_) = conv.process_sample(imp, imp)
+        if std.f32.abs(ol) > peak_l { peak_l = std.f32.abs(ol) }
+        if std.f32.abs(or_) > peak_r { peak_r = std.f32.abs(or_) }
+        n = n + 1u32
+    }
+    assert std.f32.abs(peak_l - 0.5f32) < 1.0e-4f32 && std.f32.abs(peak_r - 0.25f32) < 1.0e-4f32
+}

@@ -96,3 +96,41 @@ test "mod_matrix_and_step_sequencer_roundtrip" {
     let t0 = seq.advance(pat)
     assert t0.note_on && t0.accent && t0.slide && t0.note == 48i32
 }
+
+test "m4_kbm_mts_esp_pitch_precedence_and_mpe_note_off_latching" {
+    let scl: [u8] = "! 5-tet\n5-TET\n5\n!\n240.0\n480.0\n720.0\n960.0\n1200.0\n"
+    let kbm: [u8] = "! map 5 keys\n5\n0\n127\n60\n69\n432.0\n5\n0\n1\n2\n3\n4\n"
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let tbl = match blood_dsp_synth.tuning.parse_scl_bytes(scl, 69i32, 440.0) {
+        .Some(t) => move t
+        .None => { assert false; blood_dsp_synth.tuning.TuningTable.twelve_tet() }
+    }
+    match blood_dsp_synth.tuning.parse_kbm_bytes(kbm) {
+        .Some(km) => {
+            // Ref MIDI 69 maps to exact 432.0 Hz; +5 keys = 1 octave -> 864.0 Hz!
+            assert std.f64.abs(tbl.note_to_hz_kbm(km, 69i32, 0.0) - 432.0) < 1.0e-6
+            assert std.f64.abs(tbl.note_to_hz_kbm(km, 74i32, 0.0) - 864.0) < 1.0e-6
+        }
+        .None => assert false
+    }
+
+    // Strict pitch precedence: Pitch 7.25 > Pitch 7.9 > MTS-ESP > Scala > 12-TET
+    let vm = blood_dsp_synth.voice.VoiceManager.new(4u64, 48000.0)
+    let mts = blood_dsp_synth.tuning.MtsEspOverride.disconnected()
+    mts.connected = true
+    mts.retune_semitones[69] = 0.25 // +25 cents MTS-ESP
+    let v_mts = vm.note_on(0i16, 0u8, 2u8, 69u8, 10i32, 0.8f32, false, 0.0)
+    assert std.f64.abs(vm.voices[v_mts].effective_hz_with_mts(tbl, mts) - blood_dsp_core.math.midi_note_to_hz_f64(69.25)) < 1.0e-6
+
+    // MPE Note-Off expression latching: update active voice -> release -> reuse same member channel -> released voice keeps latched bend!
+    vm.set_mpe_member_expr(0i16, 0u8, 2u8, .Some(5.0), .Some(0.7f32), .Some(0.4f32))
+    assert std.f64.abs(vm.voices[v_mts].expr_tuning_st - 5.0) < 1.0e-9
+    assert vm.note_off(0i16, 2u8, 69u8, 10i32, 0.0f32) == 1u64
+    let v_new = vm.note_on(0i16, 0u8, 2u8, 72u8, 11i32, 0.9f32, false, 0.0)
+    vm.set_mpe_member_expr(0i16, 0u8, 2u8, .Some(-12.0), .Some(0.1f32), .Some(0.9f32))
+    // Released voice MUST stay latched at +5.0 st while active voice gets -12.0 st!
+    assert std.f64.abs(vm.voices[v_mts].expr_tuning_st - 5.0) < 1.0e-9
+    assert std.f64.abs(vm.voices[v_new].expr_tuning_st + 12.0) < 1.0e-9
+
+    blood_dsp_synth.tuning.reclaim_tuning_table(cap, move tbl)
+}

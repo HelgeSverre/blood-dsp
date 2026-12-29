@@ -1,0 +1,135 @@
+namespace blood_dsp_hw.binding
+
+// Declarative SysEx parameter bindings, byte-level write-safety classification,
+// and base-byte-preserving patch buffers (so undocumented firmware bytes round-trip verbatim!).
+
+@derive(Copy, Eq)
+pub enum WriteSafetyClass {
+    VolatileEditBuffer   // Safe for auto-recall if locally authorized
+    PersistentSlotWrite  // Writes RAM/Flash preset slot -> ALWAYS requires explicit user confirmation!
+    FirmwareOrReset      // OS/Firmware/Factory reset -> ALWAYS requires explicit confirmation!
+    Unknown              // Unclassified command -> blocked from auto-recall
+}
+
+@derive(Copy, Eq)
+pub struct SysExParamBinding {
+    pub param_id: u32
+    pub page: u8
+    pub address: u8
+    pub dump_offset: u16
+    pub encoding: blood_dsp_midi.sysex.FieldEncoding
+    pub min_raw: u16
+    pub max_raw: u16
+    pub preferred_cc: Option<u8>
+    pub is_destructive: bool
+}
+
+/// Preserves exact `base_raw_dump` bytes from hardware/file dumps alongside live parameter edits,
+/// preventing corruption of undocumented or newer-firmware bytes on round-trip.
+pub struct PatchBuffer {
+    pub os_version: u16
+    pub base_raw_dump: Vec<u8>
+    pub dirty: bool
+}
+
+pub fn PatchBuffer.from_raw(os_version: u16, raw: [u8]) -> PatchBuffer {
+    let copy = Vec.with_capacity<u8>(raw.len())
+    let i = 0u64
+    while i < raw.len() { copy.push(raw[i]); i = i + 1u64 }
+    PatchBuffer { os_version, base_raw_dump: move copy, dirty: false }
+}
+
+/// Patches a single bound parameter directly into `base_raw_dump`, leaving all other bytes untouched.
+pub fn PatchBuffer.apply_binding(mut pb: PatchBuffer, b: SysExParamBinding, raw_val: u16) -> bool {
+    let clamped = if raw_val < b.min_raw { b.min_raw } else if raw_val > b.max_raw { b.max_raw } else { raw_val }
+    let off = b.dump_offset.to_u64()
+    if off >= pb.base_raw_dump.len() { return false }
+    match b.encoding {
+        .U7 => {
+            pb.base_raw_dump[off] = (clamped & 0x7Fu16).to_u8()
+            pb.dirty = true
+            true
+        }
+        .SignedOffset7 { zero: _ } => {
+            pb.base_raw_dump[off] = (clamped & 0x7Fu16).to_u8()
+            pb.dirty = true
+            true
+        }
+        .U14MsbFirst => {
+            if off + 1u64 >= pb.base_raw_dump.len() { return false }
+            pb.base_raw_dump[off] = ((clamped >> 7u16) & 0x7Fu16).to_u8()
+            pb.base_raw_dump[off + 1u64] = (clamped & 0x7Fu16).to_u8()
+            pb.dirty = true
+            true
+        }
+        .U14LsbFirst => {
+            if off + 1u64 >= pb.base_raw_dump.len() { return false }
+            pb.base_raw_dump[off] = (clamped & 0x7Fu16).to_u8()
+            pb.base_raw_dump[off + 1u64] = ((clamped >> 7u16) & 0x7Fu16).to_u8()
+            pb.dirty = true
+            true
+        }
+        .NibbleMsbFirst { count } => {
+            let cnt = count.to_u64()
+            if cnt == 0u64 || off + cnt > pb.base_raw_dump.len() { return false }
+            let i = 0u64
+            while i < cnt {
+                let shift = ((cnt - 1u64 - i) * 4u64).to_u16()
+                pb.base_raw_dump[off + i] = ((clamped >> shift) & 0x0Fu16).to_u8()
+                i = i + 1u64
+            }
+            pb.dirty = true
+            true
+        }
+        .BitField7 { shift, mask } => {
+            let cur = pb.base_raw_dump[off]
+            let m = (mask << shift) & 0x7Fu8
+            let next = (cur & (0x7Fu8 ^ m)) | (((clamped.to_u8() & mask) << shift) & m)
+            pb.base_raw_dump[off] = next
+            pb.dirty = true
+            true
+        }
+    }
+}
+
+/// Byte-level raw SysEx command classifier (Access Virus / Universal 0x7E reference profile).
+/// Prevents untrusted raw dumps from writing persistent RAM/Flash slots or triggering resets!
+pub fn classify_raw_sysex_command(msg: [u8]) -> WriteSafetyClass {
+    let n = msg.len()
+    if n < 6u64 || msg[0] != 0xF0u8 || msg[n - 1u64] != 0xF7u8 {
+        return .Unknown
+    }
+    // Universal Non-RT Identity Request (read-only)
+    if msg[1] == 0x7Eu8 && msg[3] == 0x06u8 && msg[4] == 0x01u8 {
+        return .VolatileEditBuffer
+    }
+    // Access Music (00 20 33 01 <dev> <cmd> ...)
+    if n >= 8u64 && msg[1] == 0x00u8 && msg[2] == 0x20u8 && msg[3] == 0x33u8 && msg[4] == 0x01u8 {
+        let cmd = msg[6]
+        // Parameter change to volatile edit buffer ($70/$71/$72/$73)
+        if cmd == 0x70u8 || cmd == 0x71u8 || cmd == 0x72u8 || cmd == 0x73u8 {
+            return .VolatileEditBuffer
+        }
+        // Single dump ($10): bank == 0x00 is volatile edit buffer; bank >= 0x01 writes RAM/Flash!
+        if cmd == 0x10u8 {
+            if msg[7] == 0x00u8 { return .VolatileEditBuffer }
+            return .PersistentSlotWrite
+        }
+        // Multi dump ($11): bank == 0x00 is volatile edit buffer; else persistent
+        if cmd == 0x11u8 {
+            if msg[7] == 0x00u8 { return .VolatileEditBuffer }
+            return .PersistentSlotWrite
+        }
+        // Firmware update / factory reset commands
+        if cmd == 0x02u8 || cmd == 0x7Fu8 {
+            return .FirmwareOrReset
+        }
+    }
+    .Unknown
+}
+
+/// Searches patch names with Blood `0.0.26`'s pure `caps: []` `pkg/fuzzy` matcher.
+pub fn fuzzy_score_patch_name(query: [u8], patch_name: [u8]) -> Option<i64> {
+    let m = fuzzy.Matcher.new(.Smart)
+    m.score_only(query, patch_name)
+}

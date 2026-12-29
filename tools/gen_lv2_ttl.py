@@ -159,6 +159,125 @@ BUNDLES = {
         ],
     }],
     "pathogen-suite": [PATHOGEN_FX_META, PATHOGEN_ARP_META],
+    "nineohnine": [{
+        "uri": "https://helge.audio/plugins/blood-dsp-nineohnine",
+        "lv2_class": "lv2:InstrumentPlugin",
+        "name": "Blood DSP NineOhNine",
+        "comment": "0->12 multi-out procedural TR-909 drum machine and 48-pattern sequencer written in Blood 0.0.26",
+        "audio_in_buses": 0,
+        "audio_out_buses": 11,
+        "aux_out_ports": [
+            ("out_bd", "BD Out"),
+            ("out_sd", "SD Out"),
+            ("out_lt", "LT Out"),
+            ("out_mt", "MT Out"),
+            ("out_ht", "HT Out"),
+            ("out_rs", "RS Out"),
+            ("out_cp", "CP Out"),
+            ("out_hh", "HH Out"),
+            ("out_cr", "CR Out"),
+            ("out_rd", "RD Out"),
+        ],
+        "ttl": "nineohnine.ttl",
+        "params": [
+            ("total_accent", "Total Accent", 0.5, 0.0, 1.0, []),
+            ("bd_tune", "BD Tune", 0.5, 0.0, 1.0, []),
+            ("bd_level", "BD Level", 0.75, 0.0, 1.0, []),
+            ("bd_attack", "BD Attack", 0.5, 0.0, 1.0, []),
+            ("bd_decay", "BD Decay", 0.5, 0.0, 1.0, []),
+            ("sd_tune", "SD Tune", 0.5, 0.0, 1.0, []),
+            ("sd_level", "SD Level", 0.75, 0.0, 1.0, []),
+            ("sd_tone", "SD Tone", 0.5, 0.0, 1.0, []),
+            ("sd_snappy", "SD Snappy", 0.5, 0.0, 1.0, []),
+            ("lt_tune", "LT Tune", 0.5, 0.0, 1.0, []),
+            ("lt_level", "LT Level", 0.75, 0.0, 1.0, []),
+            ("lt_decay", "LT Decay", 0.5, 0.0, 1.0, []),
+            ("mt_tune", "MT Tune", 0.5, 0.0, 1.0, []),
+            ("mt_level", "MT Level", 0.75, 0.0, 1.0, []),
+            ("mt_decay", "MT Decay", 0.5, 0.0, 1.0, []),
+            ("ht_tune", "HT Tune", 0.5, 0.0, 1.0, []),
+            ("ht_level", "HT Level", 0.75, 0.0, 1.0, []),
+            ("ht_decay", "HT Decay", 0.5, 0.0, 1.0, []),
+            ("rs_level", "RS Level", 0.75, 0.0, 1.0, []),
+            ("cp_level", "CP Level", 0.75, 0.0, 1.0, []),
+            ("hh_level", "HH Level", 0.75, 0.0, 1.0, []),
+            ("ch_decay", "CH Decay", 0.35, 0.0, 1.0, []),
+            ("oh_decay", "OH Decay", 0.6, 0.0, 1.0, []),
+            ("cr_level", "CR Level", 0.75, 0.0, 1.0, []),
+            ("rd_level", "RD Level", 0.75, 0.0, 1.0, []),
+            ("cr_tune", "CR Tune", 0.5, 0.0, 1.0, []),
+            ("rd_tune", "RD Tune", 0.5, 0.0, 1.0, []),
+            ("volume", "Volume", 0.7, 0.0, 1.0, []),
+            ("bd_pitch", "BD Pitch", 0.5, 0.0, 1.0, []),
+            ("bd_depth", "BD Depth", 0.5, 0.0, 1.0, []),
+            ("bd_drive", "BD Drive", 0.0, 0.0, 1.0, []),
+            ("sd_decay", "SD Decay", 0.5, 0.0, 1.0, []),
+            ("sd_depth", "SD Depth", 0.5, 0.0, 1.0, []),
+            ("sd_snap_decay", "SD Snap Decay", 0.5, 0.0, 1.0, []),
+            ("lt_depth", "LT Depth", 0.5, 0.0, 1.0, []),
+            ("lt_bend", "LT Bend", 0.5, 0.0, 1.0, []),
+            ("lt_tone", "LT Tone", 0.5, 0.0, 1.0, []),
+            ("mt_depth", "MT Depth", 0.5, 0.0, 1.0, []),
+            ("mt_bend", "MT Bend", 0.5, 0.0, 1.0, []),
+            ("mt_tone", "MT Tone", 0.5, 0.0, 1.0, []),
+            ("ht_depth", "HT Depth", 0.5, 0.0, 1.0, []),
+            ("ht_bend", "HT Bend", 0.5, 0.0, 1.0, []),
+            ("ht_tone", "HT Tone", 0.5, 0.0, 1.0, []),
+            ("rs_tune", "RS Tune", 0.5, 0.0, 1.0, []),
+            ("rs_decay", "RS Decay", 0.5, 0.0, 1.0, []),
+            ("cp_tune", "CP Tune", 0.5, 0.0, 1.0, []),
+            ("cp_tail", "CP Tail", 0.5, 0.0, 1.0, []),
+            ("hh_tune", "HH Tune", 0.5, 0.0, 1.0, []),
+            ("hh_tone", "HH Tone", 0.5, 0.0, 1.0, []),
+            ("cr_decay", "CR Decay", 1.0, 0.0, 1.0, []),
+            ("rd_decay", "RD Decay", 1.0, 0.0, 1.0, []),
+            ("mode", "Mode", 1.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("run", "Run", 0.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("pattern", "Pattern", 0.0, 0.0, 47.0, ["lv2:integer"]),
+            ("play_mode", "Play Mode", 0.0, 0.0, 2.0, ["lv2:integer"]),
+            ("int_seq", "Internal Seq", 1.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("host_sync", "Host Sync", 1.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("tempo", "Tempo", 120.0, 37.0, 290.0, []),
+            ("duck_amount", "Duck Amount", 0.0, 0.0, 1.0, []),
+            ("duck_release", "Duck Release", 0.5, 0.0, 1.0, []),
+            ("delay_hh", "Delay HH", 0.0, 0.0, 1.0, []),
+            ("delay_cp", "Delay CP", 0.0, 0.0, 1.0, []),
+            ("delay_rd", "Delay RD", 0.0, 0.0, 1.0, []),
+            ("delay_time", "Delay Time", 3.0, 0.0, 4.0, ["lv2:integer"]),
+            ("delay_feedback", "Delay Feedback", 0.35, 0.0, 1.0, []),
+            ("delay_tone", "Delay Tone", 0.5, 0.0, 1.0, []),
+            ("comp_amount", "Comp Amount", 0.0, 0.0, 1.0, []),
+            ("drive", "Drive", 0.0, 0.0, 1.0, []),
+            ("outputs", "Outputs", 0.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("kit", "Kit", 0.0, 0.0, 5.0, ["lv2:integer"]),
+        ],
+    }],
+    "spectral-afterimage": [{
+        "uri": "https://helge.audio/plugins/blood-dsp-spectral-afterimage",
+        "lv2_class": "lv2:SpectralPlugin",
+        "name": "Blood DSP Spectral Afterimage",
+        "comment": "2->2 / 1->1 SIMD STFT spectral freeze, warp, and formant afterimage written in Blood 0.0.26",
+        "audio_in_buses": 1,
+        "audio_out_buses": 1,
+        "ttl": "spectral_afterimage.ttl",
+        "params": [
+            ("memory", "Memory", 3.0, 0.1, 12.0, []),
+            ("bend", "Bend", 0.15, -1.0, 1.0, []),
+            ("pivot", "Pivot", 110.0, 40.0, 2000.0, []),
+            ("evolution_mode", "Evolution Mode", 1.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("evolution_time", "Evolution Time", 0.75, 0.02, 6.0, []),
+            ("body_amount", "Body Amount", 0.0, 0.0, 1.0, []),
+            ("body_target", "Body Target", 1.0, 0.0, 3.0, ["lv2:integer"]),
+            ("capture_mode", "Capture Mode", 1.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("onset_sens", "Onset Sensitivity", 0.5, 0.0, 1.0, []),
+            ("hold", "Hold", 0.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("low_anchor", "Low Anchor", 1.0, 0.0, 1.0, ["lv2:toggled"]),
+            ("anchor_cutoff", "Anchor Cutoff", 100.0, 40.0, 400.0, []),
+            ("mix", "Mix", 0.35, 0.0, 1.0, []),
+            ("output", "Output", -6.0, -24.0, 12.0, []),
+            ("enabled", "Enabled", 1.0, 0.0, 1.0, ["lv2:toggled", "DESIGNATION:lv2:enabled"]),
+        ],
+    }],
 }
 
 
@@ -245,6 +364,19 @@ def generate_plugin_ttl(meta: dict) -> str:
         lv2:name "Output Right" ;
         pg:group <{uri}#out> ;
         lv2:designation pg:right ;
+    ]""")
+        idx += 1
+
+    for aux_sym, aux_name in meta.get("aux_out_ports", []):
+        ports.append(f"""    [
+        a lv2:AudioPort ,
+          lv2:OutputPort ;
+        lv2:index {idx} ;
+        lv2:symbol "{aux_sym}" ;
+        lv2:name "{aux_name}" ;
+        lv2:portProperty lv2:connectionOptional ;
+        pg:group <{uri}#{aux_sym}> ;
+        lv2:designation pg:center ;
     ]""")
         idx += 1
 
@@ -349,6 +481,12 @@ def generate_plugin_ttl(meta: dict) -> str:
     lv2:name "Stereo Output" ;
     lv2:symbol "out"{src} .""")
         bus_props.append(f"    pg:mainOutput <{uri}#out> ;")
+    for aux_sym, aux_name in meta.get("aux_out_ports", []):
+        groups.append(f"""<{uri}#{aux_sym}>
+    a pg:MonoGroup ,
+      pg:OutputGroup ;
+    lv2:name "{aux_name}" ;
+    lv2:symbol "{aux_sym}" .""")
 
     groups_block = ("\n\n".join(groups) + "\n\n") if groups else ""
     bus_props_block = ("\n".join(bus_props) + "\n") if bus_props else ""

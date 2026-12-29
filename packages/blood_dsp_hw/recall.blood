@@ -1,0 +1,120 @@
+namespace blood_dsp_hw.recall
+
+// Local-Authorized Total Recall (`02-dsp-stdlib-and-rt-safety.md` §8.4).
+//
+// Security & Hardware Safety Rule:
+//   - Untrusted DAW project files MUST NEVER blindly overwrite hardware patches!
+//   - Automatic hardware recall proceeds ONLY when ALL THREE hold:
+//       1. The LOCAL installation config explicitly authorized `(endpoint_id, verified_identity_hash)`
+//          with `allow_auto_volatile_recall == true` (NEVER read from the project chunk!).
+//       2. Live `0x7E 06 02` Identity Reply matches the authorized device identity hash.
+//       3. Byte-level `classify_raw_sysex_command(bytes)` proves every outgoing message is a
+//          `WriteSafetyClass.VolatileEditBuffer` write!
+//   - Otherwise: emit ZERO unexpected transmissions and return `RecallDecision.AskUserConfirmation`!
+
+@derive(Copy, Eq)
+pub enum ProjectLoadSyncPolicy {
+    AskUser
+    AutoSendToHardware
+    ManualOnly
+}
+
+@derive(Copy, Eq)
+pub struct LocalEndpointAuth {
+    pub endpoint_id: u64
+    pub verified_identity_crc32: u32
+    pub allow_auto_volatile_recall: bool
+}
+
+pub struct TotalRecallChunk {
+    pub policy_requested: ProjectLoadSyncPolicy
+    pub port_fingerprint_crc32: u32
+    pub disable_master_volume: bool
+    pub raw_sysex_payload: Vec<u8>
+    pub payload_crc32: u32
+}
+
+pub fn TotalRecallChunk.new(
+    policy_requested: ProjectLoadSyncPolicy,
+    port_fingerprint_crc32: u32,
+    disable_master_volume: bool,
+    raw: [u8],
+) -> TotalRecallChunk {
+    let copy = Vec.with_capacity<u8>(raw.len())
+    let i = 0u64
+    while i < raw.len() { copy.push(raw[i]); i = i + 1u64 }
+    let crc = blood_dsp_core.math.crc32_ieee(raw)
+    TotalRecallChunk {
+        policy_requested
+        port_fingerprint_crc32
+        disable_master_volume
+        raw_sysex_payload: move copy
+        payload_crc32: crc
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RecallDecision {
+    SendVolatileNow
+    AskUserConfirmation
+    SkipManualOnly
+    RejectCorrupt
+}
+
+/// Evaluates whether a loaded project's `TotalRecallChunk` may transmit automatically.
+pub fn evaluate_recall_decision(
+    chunk: TotalRecallChunk,
+    local_auth: Option<LocalEndpointAuth>,
+    live_endpoint_id: u64,
+    live_identity_reply: Option<[u8]>,
+) -> RecallDecision {
+    if chunk.raw_sysex_payload.len() < 6u64 { return .RejectCorrupt }
+    if blood_dsp_core.math.crc32_ieee(chunk.raw_sysex_payload.view_of()) != chunk.payload_crc32 {
+        return .RejectCorrupt
+    }
+    if chunk.policy_requested == ProjectLoadSyncPolicy.ManualOnly {
+        return .SkipManualOnly
+    }
+    if chunk.policy_requested == ProjectLoadSyncPolicy.AskUser {
+        return .AskUserConfirmation
+    }
+    // Requested AutoSendToHardware -> require ALL THREE local-authorization invariants!
+    let auth = match local_auth {
+        .Some(a) => a
+        .None => return .AskUserConfirmation
+    }
+    if !auth.allow_auto_volatile_recall || auth.endpoint_id != live_endpoint_id {
+        return .AskUserConfirmation
+    }
+    let id_crc = match live_identity_reply {
+        .Some(rep) => blood_dsp_core.math.crc32_ieee(rep)
+        .None => return .AskUserConfirmation
+    }
+    if id_crc != auth.verified_identity_crc32 {
+        return .AskUserConfirmation
+    }
+    let cls = blood_dsp_hw.binding.classify_raw_sysex_command(chunk.raw_sysex_payload.view_of())
+    if cls != blood_dsp_hw.binding.WriteSafetyClass.VolatileEditBuffer {
+        return .AskUserConfirmation
+    }
+    .SendVolatileNow
+}
+
+/// Executes local-authorized project-load recall over `MidiHardware`:
+/// returns `true` ONLY if authorized & transmitted; returns `false` with ZERO TX otherwise!
+pub fn execute_project_recall(
+    port: blood_dsp_hw.service.MidiPortId,
+    chunk: TotalRecallChunk,
+    local_auth: Option<LocalEndpointAuth>,
+    live_identity_reply: Option<[u8]>,
+) -> (RecallDecision, bool)
+    needs { blood_dsp_hw.service.MidiHardware }
+    fails { blood_dsp_hw.service.MidiHwError }
+{
+    let dec = evaluate_recall_decision(chunk, local_auth, port.id, live_identity_reply)
+    if dec == RecallDecision.SendVolatileNow {
+        blood_dsp_hw.service.MidiHardware.send_bytes(port, chunk.raw_sysex_payload.view_of(), 0u64)?
+        return (dec, true)
+    }
+    (dec, false)
+}

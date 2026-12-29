@@ -13,10 +13,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BLOOD_PROFILE_GAIN           1
-#define BLOOD_PROFILE_REVERBERB      2
-#define BLOOD_PROFILE_THREEOHTHREE   3
-#define BLOOD_PROFILE_PATHOGEN_SUITE 4
+#define BLOOD_PROFILE_GAIN                1
+#define BLOOD_PROFILE_REVERBERB           2
+#define BLOOD_PROFILE_THREEOHTHREE        3
+#define BLOOD_PROFILE_PATHOGEN_SUITE      4
+#define BLOOD_PROFILE_NINEOHNINE          5
+#define BLOOD_PROFILE_SPECTRAL_AFTERIMAGE 6
 
 #ifndef BLOOD_PLUGIN_PROFILE
 #define BLOOD_PLUGIN_PROFILE BLOOD_PROFILE_GAIN
@@ -43,8 +45,10 @@ typedef struct BloodPluginProfile {
     uint8_t               vst3_cid[16];
     const char           *auv2_type;
     const char           *auv2_subt;
-    uint32_t              audio_in_buses;   /* 0, 1 (2ch), or 2 (2ch main + 2ch sidechain) */
-    uint32_t              audio_out_buses;  /* 0 or 1 (2ch) */
+    uint32_t              audio_in_buses;   /* 0, 1 (2ch or 1ch), or 2 (2ch main + 2ch sidechain) */
+    uint32_t              audio_out_buses;  /* 0, 1 (2ch or 1ch), or 11 (2ch main + 10x1ch aux) */
+    bool                  supports_mono;    /* true => advertises 2->2 Stereo + 1->1 Mono configs */
+    const char *const    *aux_out_names;    /* names for output buses 1..N-1 (NULL if none) */
     bool                  has_note_in;
     bool                  has_note_out;
     const char *const    *clap_features;
@@ -68,7 +72,7 @@ static const BloodPluginProfile kBloodPlugins[] = {
         "Blood DSP stereo gain reference plugin compiled with Blood 0.0.26",
         "Fx|Tools",
         { 0x01, 0xD5, 0x00, 0xB1, 0x4E, 0x01, 0x6A, 0x1A, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x01 },
-        "aufx", "Gain", 1u, 1u, true, false, kGainClapFeatures,
+        "aufx", "Gain", 1u, 1u, false, NULL, true, false, kGainClapFeatures,
         "https://helge.audio/plugins/blood-dsp-gain",
         "https://helge.audio/plugins/blood-dsp-gain#state",
         kGainParams, 2u,
@@ -107,7 +111,7 @@ static const BloodPluginProfile kBloodPlugins[] = {
         "Morphing 3-bank Dattorro plate reverb written in Blood 0.0.26",
         "Fx|Reverb",
         { 0x02, 0xD5, 0x00, 0xB1, 0x52, 0x56, 0x52, 0x42, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x02 },
-        "aufx", "Rvrb", 1u, 1u, false, false, kRvrbClapFeatures,
+        "aufx", "Rvrb", 1u, 1u, false, NULL, false, false, kRvrbClapFeatures,
         "https://helge.audio/plugins/blood-dsp-reverberb",
         "https://helge.audio/plugins/blood-dsp-reverberb#state",
         kRvrbParams, 36u,
@@ -138,7 +142,7 @@ static const BloodPluginProfile kBloodPlugins[] = {
         "TB-303 acid bassline synthesizer and 16-step sequencer written in Blood 0.0.26",
         "Instrument|Synth",
         { 0x03, 0xD5, 0x00, 0xB1, 0x33, 0x30, 0x33, 0x42, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x03 },
-        "aumu", "303B", 0u, 1u, true, false, k303ClapFeatures,
+        "aumu", "303B", 0u, 1u, false, NULL, true, false, k303ClapFeatures,
         "https://helge.audio/plugins/blood-dsp-threeohthree",
         "https://helge.audio/plugins/blood-dsp-threeohthree#state",
         k303Params, 12u,
@@ -215,7 +219,7 @@ static const BloodPluginProfile kBloodPlugins[] = {
         "4->2 46.875 kHz 7-unit multi-FX with stereo sidechain written in Blood 0.0.26",
         "Fx|Reverb|Delay",
         { 0x04, 0xD5, 0x00, 0xB1, 0x50, 0x46, 0x58, 0x31, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x04 },
-        "aufx", "Pfx1", 2u, 1u, false, false, kPfxClapFeatures,
+        "aufx", "Pfx1", 2u, 1u, false, NULL, false, false, kPfxClapFeatures,
         "https://helge.audio/plugins/blood-dsp-pathogen-fx",
         "https://helge.audio/plugins/blood-dsp-pathogen-fx#state",
         kPfxParams, 44u,
@@ -226,10 +230,140 @@ static const BloodPluginProfile kBloodPlugins[] = {
         "0->0 64-pattern MIDI arpeggiator note effect written in Blood 0.0.26",
         "Fx|Tools",
         { 0x05, 0xD5, 0x00, 0xB1, 0x50, 0x41, 0x52, 0x31, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x05 },
-        "aumi", "Par1", 0u, 0u, true, true, kParpClapFeatures,
+        "aumi", "Par1", 0u, 0u, false, NULL, true, true, kParpClapFeatures,
         "https://helge.audio/plugins/blood-dsp-pathogen-arp",
         "https://helge.audio/plugins/blood-dsp-pathogen-arp#state",
         kParpParams, 8u,
+    },
+};
+
+#elif BLOOD_PLUGIN_PROFILE == BLOOD_PROFILE_NINEOHNINE
+
+static const char *const k909ClapFeatures[] = { "instrument", "drum-machine", "stereo", NULL };
+static const char *const k909AuxOutNames[] = {
+    "BD", "SD", "LT", "MT", "HT", "RS", "CP", "HH", "CR", "RD", NULL
+};
+
+static const BloodParamMeta k909Params[] = {
+    {  0u, "total_accent",   "Total Accent",   "Master",     0.0,   1.0,   0.50, false, true, false },
+    {  1u, "bd_tune",        "BD Tune",        "Bass Drum",  0.0,   1.0,   0.50, false, true, false },
+    {  2u, "bd_level",       "BD Level",       "Bass Drum",  0.0,   1.0,   0.75, false, true, false },
+    {  3u, "bd_attack",      "BD Attack",      "Bass Drum",  0.0,   1.0,   0.50, false, true, false },
+    {  4u, "bd_decay",       "BD Decay",       "Bass Drum",  0.0,   1.0,   0.50, false, true, false },
+    {  5u, "sd_tune",        "SD Tune",        "Snare Drum", 0.0,   1.0,   0.50, false, true, false },
+    {  6u, "sd_level",       "SD Level",       "Snare Drum", 0.0,   1.0,   0.75, false, true, false },
+    {  7u, "sd_tone",        "SD Tone",        "Snare Drum", 0.0,   1.0,   0.50, false, true, false },
+    {  8u, "sd_snappy",      "SD Snappy",      "Snare Drum", 0.0,   1.0,   0.50, false, true, false },
+    {  9u, "lt_tune",        "LT Tune",        "Low Tom",    0.0,   1.0,   0.50, false, true, false },
+    { 10u, "lt_level",       "LT Level",       "Low Tom",    0.0,   1.0,   0.75, false, true, false },
+    { 11u, "lt_decay",       "LT Decay",       "Low Tom",    0.0,   1.0,   0.50, false, true, false },
+    { 12u, "mt_tune",        "MT Tune",        "Mid Tom",    0.0,   1.0,   0.50, false, true, false },
+    { 13u, "mt_level",       "MT Level",       "Mid Tom",    0.0,   1.0,   0.75, false, true, false },
+    { 14u, "mt_decay",       "MT Decay",       "Mid Tom",    0.0,   1.0,   0.50, false, true, false },
+    { 15u, "ht_tune",        "HT Tune",        "Hi Tom",     0.0,   1.0,   0.50, false, true, false },
+    { 16u, "ht_level",       "HT Level",       "Hi Tom",     0.0,   1.0,   0.75, false, true, false },
+    { 17u, "ht_decay",       "HT Decay",       "Hi Tom",     0.0,   1.0,   0.50, false, true, false },
+    { 18u, "rs_level",       "RS Level",       "Rim Shot",   0.0,   1.0,   0.75, false, true, false },
+    { 19u, "cp_level",       "CP Level",       "Hand Clap",  0.0,   1.0,   0.75, false, true, false },
+    { 20u, "hh_level",       "HH Level",       "Hi-Hat",     0.0,   1.0,   0.75, false, true, false },
+    { 21u, "ch_decay",       "CH Decay",       "Hi-Hat",     0.0,   1.0,   0.35, false, true, false },
+    { 22u, "oh_decay",       "OH Decay",       "Hi-Hat",     0.0,   1.0,   0.60, false, true, false },
+    { 23u, "cr_level",       "CR Level",       "Crash",      0.0,   1.0,   0.75, false, true, false },
+    { 24u, "rd_level",       "RD Level",       "Ride",       0.0,   1.0,   0.75, false, true, false },
+    { 25u, "cr_tune",        "CR Tune",        "Crash",      0.0,   1.0,   0.50, false, true, false },
+    { 26u, "rd_tune",        "RD Tune",        "Ride",       0.0,   1.0,   0.50, false, true, false },
+    { 27u, "volume",         "Volume",         "Master",     0.0,   1.0,   0.70, false, true, false },
+    { 28u, "bd_pitch",       "BD Pitch",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 29u, "bd_depth",       "BD Depth",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 30u, "bd_drive",       "BD Drive",       "Extended",   0.0,   1.0,   0.00, false, true, false },
+    { 31u, "sd_decay",       "SD Decay",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 32u, "sd_depth",       "SD Depth",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 33u, "sd_snap_decay",  "SD Snap Decay",  "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 34u, "lt_depth",       "LT Depth",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 35u, "lt_bend",        "LT Bend",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 36u, "lt_tone",        "LT Tone",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 37u, "mt_depth",       "MT Depth",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 38u, "mt_bend",        "MT Bend",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 39u, "mt_tone",        "MT Tone",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 40u, "ht_depth",       "HT Depth",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 41u, "ht_bend",        "HT Bend",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 42u, "ht_tone",        "HT Tone",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 43u, "rs_tune",        "RS Tune",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 44u, "rs_decay",       "RS Decay",       "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 45u, "cp_tune",        "CP Tune",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 46u, "cp_tail",        "CP Tail",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 47u, "hh_tune",        "HH Tune",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 48u, "hh_tone",        "HH Tone",        "Extended",   0.0,   1.0,   0.50, false, true, false },
+    { 49u, "cr_decay",       "CR Decay",       "Extended",   0.0,   1.0,   1.00, false, true, false },
+    { 50u, "rd_decay",       "RD Decay",       "Extended",   0.0,   1.0,   1.00, false, true, false },
+    { 51u, "mode",           "Mode",           "Sequencer",  0.0,   1.0,   1.00, true,  true, false },
+    { 52u, "run",            "Run",            "Sequencer",  0.0,   1.0,   0.00, true,  true, false },
+    { 53u, "pattern",        "Pattern",        "Sequencer",  0.0,  47.0,   0.00, true,  true, false },
+    { 54u, "play_mode",      "Play Mode",      "Sequencer",  0.0,   2.0,   0.00, true,  true, false },
+    { 55u, "int_seq",        "Internal Seq",   "Sequencer",  0.0,   1.0,   1.00, true,  true, false },
+    { 56u, "host_sync",      "Host Sync",      "Sequencer",  0.0,   1.0,   1.00, true,  true, false },
+    { 57u, "tempo",          "Tempo",          "Sequencer", 37.0, 290.0, 120.00, false, true, false },
+    { 58u, "duck_amount",    "Duck Amount",    "Bus FX",     0.0,   1.0,   0.00, false, true, false },
+    { 59u, "duck_release",   "Duck Release",   "Bus FX",     0.0,   1.0,   0.50, false, true, false },
+    { 60u, "delay_hh",       "Delay HH",       "Bus FX",     0.0,   1.0,   0.00, false, true, false },
+    { 61u, "delay_cp",       "Delay CP",       "Bus FX",     0.0,   1.0,   0.00, false, true, false },
+    { 62u, "delay_rd",       "Delay RD",       "Bus FX",     0.0,   1.0,   0.00, false, true, false },
+    { 63u, "delay_time",     "Delay Time",     "Bus FX",     0.0,   4.0,   3.00, true,  true, false },
+    { 64u, "delay_feedback", "Delay Feedback", "Bus FX",     0.0,   1.0,   0.35, false, true, false },
+    { 65u, "delay_tone",     "Delay Tone",     "Bus FX",     0.0,   1.0,   0.50, false, true, false },
+    { 66u, "comp_amount",    "Comp Amount",    "Bus FX",     0.0,   1.0,   0.00, false, true, false },
+    { 67u, "drive",          "Drive",          "Bus FX",     0.0,   1.0,   0.00, false, true, false },
+    { 68u, "outputs",        "Outputs",        "Master",     0.0,   1.0,   0.00, true,  true, false },
+    { 69u, "kit",            "Kit",            "Master",     0.0,   5.0,   0.00, true,  true, false },
+};
+
+static const BloodPluginProfile kBloodPlugins[] = {
+    {
+        "com.helgesverre.blood-dsp.nineohnine",
+        "Blood DSP NineOhNine",
+        "0->12 multi-out procedural TR-909 drum machine and 48-pattern sequencer written in Blood 0.0.26",
+        "Instrument|Drum",
+        { 0x06, 0xD5, 0x00, 0xB1, 0x39, 0x30, 0x39, 0x42, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x06 },
+        "aumu", "N9o9", 0u, 11u, false, k909AuxOutNames, true, false, k909ClapFeatures,
+        "https://helge.audio/plugins/blood-dsp-nineohnine",
+        "https://helge.audio/plugins/blood-dsp-nineohnine#state",
+        k909Params, 70u,
+    },
+};
+
+#elif BLOOD_PLUGIN_PROFILE == BLOOD_PROFILE_SPECTRAL_AFTERIMAGE
+
+static const char *const kSpAfClapFeatures[] = { "audio-effect", "filter", "stereo", "mono", NULL };
+
+static const BloodParamMeta kSpAfParams[] = {
+    {  0u, "memory",         "Memory",            "Afterimage",   0.10,   12.0,   3.00, false, true, false },
+    {  1u, "bend",           "Bend",              "Afterimage",  -1.00,    1.0,   0.15, false, true, false },
+    {  2u, "pivot",          "Pivot",             "Afterimage",  40.00, 2000.0, 110.00, false, true, false },
+    {  3u, "evolution_mode", "Evolution Mode",    "Afterimage",   0.00,    1.0,   1.00, true,  true, false },
+    {  4u, "evolution_time", "Evolution Time",    "Afterimage",   0.02,    6.0,   0.75, false, true, false },
+    {  5u, "body_amount",    "Body Amount",       "Body",         0.00,    1.0,   0.00, false, true, false },
+    {  6u, "body_target",    "Body Target",       "Body",         0.00,    3.0,   1.00, true,  true, false },
+    {  7u, "capture_mode",   "Capture Mode",      "Capture",      0.00,    1.0,   1.00, true,  true, false },
+    {  8u, "onset_sens",     "Onset Sensitivity", "Capture",      0.00,    1.0,   0.50, false, true, false },
+    {  9u, "hold",           "Hold",              "Capture",      0.00,    1.0,   0.00, true,  true, false },
+    { 10u, "low_anchor",     "Low Anchor",        "Anchor",       0.00,    1.0,   1.00, true,  true, false },
+    { 11u, "anchor_cutoff",  "Anchor Cutoff",     "Anchor",      40.00,  400.0, 100.00, false, true, false },
+    { 12u, "mix",            "Mix",               "Output",       0.00,    1.0,   0.35, false, true, false },
+    { 13u, "output",         "Output",            "Output",     -24.00,   12.0,  -6.00, false, true, false },
+    { 14u, "enabled",        "Bypass",            "Output",       0.00,    1.0,   0.00, true,  true, true  },
+};
+
+static const BloodPluginProfile kBloodPlugins[] = {
+    {
+        "com.helgesverre.blood-dsp.spectral-afterimage",
+        "Blood DSP Spectral Afterimage",
+        "2->2 / 1->1 SIMD STFT spectral freeze, warp, and formant afterimage written in Blood 0.0.26",
+        "Fx|Filter",
+        { 0x07, 0xD5, 0x00, 0xB1, 0x53, 0x50, 0x41, 0x46, 0x9C, 0x3D, 0x8F, 0x11, 0x00, 0x00, 0x00, 0x07 },
+        "aufx", "SpAf", 1u, 1u, true, NULL, false, false, kSpAfClapFeatures,
+        "https://helge.audio/plugins/blood-dsp-spectral-afterimage",
+        "https://helge.audio/plugins/blood-dsp-spectral-afterimage#state",
+        kSpAfParams, 15u,
     },
 };
 
@@ -238,6 +372,6 @@ static const BloodPluginProfile kBloodPlugins[] = {
 #endif
 
 #define BLOOD_PLUGIN_PROFILE_COUNT ((uint32_t)(sizeof(kBloodPlugins) / sizeof(kBloodPlugins[0])))
-#define BLOOD_MAX_PARAMS_PER_PLUGIN 64u
+#define BLOOD_MAX_PARAMS_PER_PLUGIN 128u
 
 #endif /* BLOOD_PLUGIN_PROFILE_H */

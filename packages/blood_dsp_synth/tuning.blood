@@ -178,3 +178,156 @@ pub fn parse_scl_bytes(raw: [u8], root_midi: i32, root_hz: f64) -> Option<Tuning
         root_hz
     })
 }
+
+/// Scala `.kbm` keyboard mapping (mapping size, first/last/middle note, ref note + Hz, degree map).
+pub struct KbmMapping {
+    pub map_size: u64
+    pub first_midi: i32
+    pub last_midi: i32
+    pub middle_midi: i32
+    pub ref_midi: i32
+    pub ref_hz: f64
+    pub formal_octave_deg: i32
+    pub degree_map: Vec<i32> // -1 = unmapped ("x"), else scale degree >= 0
+}
+
+priv fn parse_f64_token(line: [u8]) -> Option<f64> {
+    let p = 0u64
+    while p < line.len() && (line[p] == 32u8 || line[p] == 9u8) { p = p + 1u64 }
+    if p >= line.len() { return .None }
+    let neg = false
+    if line[p] == 45u8 { neg = true; p = p + 1u64 }
+    let v: f64 = 0.0
+    let saw = false
+    while p < line.len() && line[p] >= 48u8 && line[p] <= 57u8 {
+        v = v * 10.0 + (line[p] - 48u8).to_f64()
+        saw = true
+        p = p + 1u64
+    }
+    if p < line.len() && line[p] == 46u8 {
+        p = p + 1u64
+        let sc = 0.1
+        while p < line.len() && line[p] >= 48u8 && line[p] <= 57u8 {
+            v = v + (line[p] - 48u8).to_f64() * sc
+            sc = sc * 0.1
+            saw = true
+            p = p + 1u64
+        }
+    }
+    if !saw { return .None }
+    .Some(if neg { -v } else { v })
+}
+
+/// Pure-Blood Scala `.kbm` parser (non-RT).
+pub fn parse_kbm_bytes(raw: [u8]) -> Option<KbmMapping> {
+    let header_vals: [i32; 7] = [0i32; 7]
+    let ref_hz = 440.0
+    let field_idx = 0u32
+    let degs = Vec.new<i32>()
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        let start = pos
+        while pos < n && raw[pos] != 10u8 { pos = pos + 1u64 }
+        let le = pos
+        if le > start && raw[le - 1u64] == 13u8 { le = le - 1u64 }
+        if pos < n { pos = pos + 1u64 }
+        let line = raw[start..le]
+        if line.len() > 0u64 && line[0] == 33u8 { continue }
+        let tp = 0u64
+        while tp < line.len() && (line[tp] == 32u8 || line[tp] == 9u8) { tp = tp + 1u64 }
+        if tp >= line.len() { continue }
+        if field_idx < 7u32 {
+            if field_idx == 5u32 {
+                ref_hz = match parse_f64_token(line[tp..line.len()]) {
+                    .Some(x) => x
+                    .None => return .None
+                }
+            } else {
+                let v = match parse_u64_digits(line, tp) {
+                    .Some(x) => x.to_i32()
+                    .None => return .None
+                }
+                header_vals[field_idx.to_u64()] = v
+            }
+            field_idx = field_idx + 1u32
+        } else {
+            if line[tp] == 120u8 || line[tp] == 88u8 {
+                degs.push(-1i32)
+            } else {
+                let d = match parse_u64_digits(line, tp) {
+                    .Some(x) => x.to_i32()
+                    .None => return .None
+                }
+                degs.push(d)
+            }
+        }
+    }
+    if field_idx < 7u32 || !(ref_hz > 1.0) { return .None }
+    .Some(KbmMapping {
+        map_size: header_vals[0].to_u64()
+        first_midi: header_vals[1]
+        last_midi: header_vals[2]
+        middle_midi: header_vals[3]
+        ref_midi: header_vals[4]
+        ref_hz
+        formal_octave_deg: header_vals[6]
+        degree_map: move degs
+    })
+}
+
+/// Applies a `.kbm` keyboard mapping on top of a `.scl` `TuningTable` to map any MIDI note to Hz.
+pub fn TuningTable.note_to_hz_kbm(t: TuningTable, kbm: KbmMapping, midi_note: i32, detune_st: f64) -> f64 {
+    let n = t.degree_cents.len().to_i64()
+    if n <= 0i64 || kbm.map_size == 0u64 || kbm.degree_map.len() < kbm.map_size {
+        return t.note_to_hz(midi_note, detune_st)
+    }
+    let ms = kbm.map_size.to_i64()
+    let formal = if kbm.formal_octave_deg > 0i32 { kbm.formal_octave_deg.to_i64() } else { n }
+    // Compute scale pitch in cents for both `midi_note` and `kbm.ref_midi` relative to `middle_midi`
+    let rel_note = (midi_note - kbm.middle_midi).to_i64()
+    let oct_n = if rel_note >= 0i64 { rel_note / ms } else { -((-rel_note + ms - 1i64) / ms) }
+    let idx_n = (rel_note - oct_n * ms).to_u64()
+    let deg_n = kbm.degree_map[idx_n].to_i64()
+    if deg_n < 0i64 { return t.note_to_hz(midi_note, detune_st) }
+    let total_deg_n = oct_n * formal + deg_n
+    let po_n = if total_deg_n >= 0i64 { total_deg_n / n } else { -((-total_deg_n + n - 1i64) / n) }
+    let pd_n = total_deg_n - po_n * n
+    let cents_n = po_n.to_f64() * t.period_cents + (if pd_n == 0i64 { 0.0 } else { t.degree_cents[(pd_n - 1i64).to_u64()] })
+
+    let rel_ref = (kbm.ref_midi - kbm.middle_midi).to_i64()
+    let oct_r = if rel_ref >= 0i64 { rel_ref / ms } else { -((-rel_ref + ms - 1i64) / ms) }
+    let idx_r = (rel_ref - oct_r * ms).to_u64()
+    let deg_r = kbm.degree_map[idx_r].to_i64()
+    let total_deg_r = oct_r * formal + (if deg_r < 0i64 { 0i64 } else { deg_r })
+    let po_r = if total_deg_r >= 0i64 { total_deg_r / n } else { -((-total_deg_r + n - 1i64) / n) }
+    let pd_r = total_deg_r - po_r * n
+    let cents_r = po_r.to_f64() * t.period_cents + (if pd_r == 0i64 { 0.0 } else { t.degree_cents[(pd_r - 1i64).to_u64()] })
+
+    kbm.ref_hz * std.f64.exp2((cents_n - cents_r + detune_st * 100.0) / 1200.0)
+}
+
+/// Lock-free MTS-ESP / `clap.tuning/2` live retuning override table (0 allocations on RT).
+@derive(Copy)
+pub struct MtsEspOverride {
+    pub connected: bool
+    pub retune_semitones: [f64; 128]
+}
+
+pub fn MtsEspOverride.disconnected() -> MtsEspOverride {
+    MtsEspOverride { connected: false, retune_semitones: [0.0; 128] }
+}
+
+pub fn TuningTable.note_to_hz_with_mts(
+    t: TuningTable,
+    mts: MtsEspOverride,
+    midi_note: i32,
+    detune_st: f64,
+) -> f64 {
+    if mts.connected && midi_note >= 0i32 && midi_note < 128i32 {
+        return blood_dsp_core.math.midi_note_to_hz_f64(
+            midi_note.to_f64() + mts.retune_semitones[midi_note.to_u64()] + detune_st
+        )
+    }
+    t.note_to_hz(midi_note, detune_st)
+}

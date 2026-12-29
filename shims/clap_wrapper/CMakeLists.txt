@@ -105,7 +105,21 @@ blood_add_plugin(
     blood_pathogen_suite "PathogenSuite" "com.helgesverre.blood-dsp.pathogen-suite"
     4 "bloodptgn" "${BLOOD_REPO_ROOT}/build/m3/libpathogen_suite_core.a" 2
 )
+blood_add_plugin(
+    blood_nineohnine "NineOhNine" "com.helgesverre.blood-dsp.nineohnine"
+    5 "blood909" "${BLOOD_REPO_ROOT}/build/m4/libnineohnine_core.a" 1
+)
+blood_add_plugin(
+    blood_spectral_afterimage "SpectralAfterimage" "com.helgesverre.blood-dsp.spectral-afterimage"
+    6 "bloodspaf" "${BLOOD_REPO_ROOT}/build/m4/libspectral_afterimage_core.a" 1
+)
 
 add_custom_target(blood_all_plugins
-    DEPENDS blood_gain_all blood_reverberb_all blood_threeohthree_all blood_pathogen_suite_all
+    DEPENDS
+        blood_gain_all
+        blood_reverberb_all
+        blood_threeohthree_all
+        blood_pathogen_suite_all
+        blood_nineohnine_all
+        blood_spectral_afterimage_all
 )

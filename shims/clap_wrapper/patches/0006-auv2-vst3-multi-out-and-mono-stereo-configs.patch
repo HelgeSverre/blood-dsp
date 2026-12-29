@@ -1,0 +1,544 @@
+diff --git a/src/clap_proxy.cpp b/src/clap_proxy.cpp
+index dd6a704..f283eef 100644
+--- a/src/clap_proxy.cpp
++++ b/src/clap_proxy.cpp
+@@ -225,6 +225,7 @@ void Plugin::connectClap(const clap_plugin_t *clap)
+   getExtension(_plugin, _ext._state, CLAP_EXT_STATE);
+   getExtension(_plugin, _ext._params, CLAP_EXT_PARAMS);
+   getExtension(_plugin, _ext._audioports, CLAP_EXT_AUDIO_PORTS);
++  getExtension(_plugin, _ext._audioportsconfig, CLAP_EXT_AUDIO_PORTS_CONFIG);
+   getExtension(_plugin, _ext._noteports, CLAP_EXT_NOTE_PORTS);
+   getExtension(_plugin, _ext._latency, CLAP_EXT_LATENCY);
+   getExtension(_plugin, _ext._render, CLAP_EXT_RENDER);
+diff --git a/src/clap_proxy.h b/src/clap_proxy.h
+index abe8d6a..614c560 100644
+--- a/src/clap_proxy.h
++++ b/src/clap_proxy.h
+@@ -107,6 +107,7 @@ struct ClapPluginExtensions
+   const clap_plugin_state_t *_state = nullptr;
+   const clap_plugin_params_t *_params = nullptr;
+   const clap_plugin_audio_ports_t *_audioports = nullptr;
++  const clap_plugin_audio_ports_config_t *_audioportsconfig = nullptr;
+   const clap_plugin_gui_t *_gui = nullptr;
+   const clap_plugin_note_ports_t *_noteports = nullptr;
+   const clap_plugin_latency_t *_latency = nullptr;
+diff --git a/src/detail/auv2/process.cpp b/src/detail/auv2/process.cpp
+index 57b53ae..e0bba83 100644
+--- a/src/detail/auv2/process.cpp
++++ b/src/detail/auv2/process.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cassert>
++#include <thread>
+ 
+ namespace Clap::AUv2
+ {
+@@ -83,11 +84,12 @@ void ProcessAdapter::setupProcessing(ausdk::AUScope &audioInputs, ausdk::AUScope
+       clap_audio_buffer_t &bus = _input_ports[i];
+       auto &info = static_cast<ausdk::AUInputElement &>(*_audioInputScope->SafeGetElement(i));
+       {
+-        bus.channel_count = info.NumberChannels();
++        const uint32_t ch = info.NumberChannels();
++        bus.channel_count = ch;
+         bus.constant_mask = 0;
+         bus.latency = 0;
+         bus.data64 = nullptr;
+-        bus.data32 = new float *[info.NumberChannels()];
++        bus.data32 = new float *[std::max<uint32_t>(ch, 2u)]();
+       }
+     }
+     _processData.audio_inputs = _input_ports;
+@@ -110,11 +112,12 @@ void ProcessAdapter::setupProcessing(ausdk::AUScope &audioInputs, ausdk::AUScope
+ 
+       auto &info = static_cast<ausdk::AUOutputElement &>(*_audioOutputScope->SafeGetElement(i));
+       {
+-        bus.channel_count = info.NumberChannels();
++        const uint32_t ch = info.NumberChannels();
++        bus.channel_count = ch;
+         bus.constant_mask = 0;
+         bus.latency = 0;
+         bus.data64 = nullptr;
+-        bus.data32 = new float *[info.NumberChannels()];
++        bus.data32 = new float *[std::max<uint32_t>(ch, 2u)]();
+       }
+     }
+     _processData.audio_outputs = _output_ports;
+@@ -177,7 +180,14 @@ void ProcessAdapter::sortEventIndices()
+ void ProcessAdapter::process(ProcessData &data)
+ {
+   _processEvents.clear();
+-  while (_eventLock.test_and_set(std::memory_order_acquire)) {}
++  while (_eventLock.test_and_set(std::memory_order_acquire))
++  {
++#if defined(__aarch64__)
++    __asm__ __volatile__("yield");
++#elif defined(__x86_64__)
++    __asm__ __volatile__("pause");
++#endif
++  }
+   _processEvents.swap(_events);
+   _sysexBank ^= 1u;
+   _sysexInUsed = 0;
+@@ -584,7 +594,7 @@ void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData
+ void ProcessAdapter::addSysExEvent(const uint8_t *inData, uint32_t inLength)
+ {
+   if (!inData || inLength == 0u) return;
+-  while (_eventLock.test_and_set(std::memory_order_acquire)) {}
++  while (_eventLock.test_and_set(std::memory_order_acquire)) { std::this_thread::yield(); }
+   if (inLength <= sizeof(_sysexInBuf[0]) - _sysexInUsed && _events.size() < kMaxPendingEvents)
+   {
+     uint8_t *dst = _sysexInBuf[_sysexBank] + _sysexInUsed;
+@@ -624,7 +634,7 @@ void ProcessAdapter::addParameterEvent(const clap_param_info_t &info, double val
+   n.param.channel = -1;
+   n.param.note_id = -1;
+ 
+-  while (_eventLock.test_and_set(std::memory_order_acquire)) {}
++  while (_eventLock.test_and_set(std::memory_order_acquire)) { std::this_thread::yield(); }
+   if (this->_events.size() < kMaxPendingEvents) this->_events.emplace_back(n);
+   _eventLock.clear(std::memory_order_release);
+ }
+diff --git a/src/detail/vst3/process.cpp b/src/detail/vst3/process.cpp
+index d7a6ee7..9975337 100644
+--- a/src/detail/vst3/process.cpp
++++ b/src/detail/vst3/process.cpp
+@@ -401,10 +401,17 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
+     auto inbusses = _audioinputs->size();
+     for (auto i = 0U; i < inbusses; ++i)
+     {
+-      if (_vstdata->inputs[i].numChannels == (Steinberg::int32)_input_ports[i].channel_count)
++      if (i < (uint32_t)_vstdata->numInputs &&
++          _vstdata->inputs[i].numChannels == (Steinberg::int32)_input_ports[i].channel_count &&
++          _vstdata->inputs[i].channelBuffers32 != nullptr)
+       {
+         _input_ports[i].data32 = _vstdata->inputs[i].channelBuffers32;
+       }
++      else if (i > 0U && (i >= (uint32_t)_vstdata->numInputs || _vstdata->inputs[i].numChannels == 0 ||
++                          _vstdata->inputs[i].channelBuffers32 == nullptr))
++      {
++        _input_ports[i].data32 = nullptr;
++      }
+       else
+       {
+         doProcess = false;
+@@ -414,10 +421,17 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
+     auto outbusses = _audiooutputs->size();
+     for (auto i = 0U; i < outbusses; ++i)
+     {
+-      if (_vstdata->outputs[i].numChannels == (Steinberg::int32)_output_ports[i].channel_count)
++      if (i < (uint32_t)_vstdata->numOutputs &&
++          _vstdata->outputs[i].numChannels == (Steinberg::int32)_output_ports[i].channel_count &&
++          _vstdata->outputs[i].channelBuffers32 != nullptr)
+       {
+         _output_ports[i].data32 = _vstdata->outputs[i].channelBuffers32;
+       }
++      else if (i > 0U && (i >= (uint32_t)_vstdata->numOutputs || _vstdata->outputs[i].numChannels == 0 ||
++                          _vstdata->outputs[i].channelBuffers32 == nullptr))
++      {
++        _output_ports[i].data32 = nullptr;
++      }
+       else
+       {
+         doProcess = false;
+diff --git a/src/wrapasauv2.cpp b/src/wrapasauv2.cpp
+index 3772792..e6e8a0c 100644
+--- a/src/wrapasauv2.cpp
++++ b/src/wrapasauv2.cpp
+@@ -200,6 +200,35 @@ OSStatus WrapAsAUV2::Initialize()
+   // CLAP does not want it, therefore the wrapper insists on being in the
+   // main thread
+   auto guarantee_mainthread = _plugin->AlwaysMainThread();
++
++  if (_plugin->_ext._audioportsconfig && Inputs().GetNumberOfElements() > 0 &&
++      Outputs().GetNumberOfElements() > 0)
++  {
++    const auto auIn = Input(0).GetStreamFormat().mChannelsPerFrame;
++    const auto auOut = Output(0).GetStreamFormat().mChannelsPerFrame;
++    auto *cfgExt = _plugin->_ext._audioportsconfig;
++    auto cnt = cfgExt->count(_plugin->_plugin);
++    bool matched = false;
++    for (uint32_t i = 0; i < cnt; ++i)
++    {
++      clap_audio_ports_config_t cfg{};
++      if (cfgExt->get(_plugin->_plugin, i, &cfg))
++      {
++        const uint32_t cIn = cfg.has_main_input ? cfg.main_input_channel_count : 0u;
++        const uint32_t cOut = cfg.has_main_output ? cfg.main_output_channel_count : 0u;
++        if (cIn == auIn && cOut == auOut)
++        {
++          matched = true;
++          break;
++        }
++      }
++    }
++    if (!matched)
++    {
++      return kAudioUnitErr_FormatNotSupported;
++    }
++  }
++
+   activateCLAP();
+ 
+ #if 0
+@@ -663,8 +692,12 @@ Float64 WrapAsAUV2::GetTailTime()
+                           ? this->GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate
+                           : _zeroBusFormat.mSampleRate;
+     if (samplerate <= 0.0) samplerate = ausdk::AUBase::kAUDefaultSampleRate;
+-    auto tailtime_in_samples = (double)(_plugin->_ext._tail->get(_plugin->_plugin));
+-    Float64 tailtime = tailtime_in_samples / samplerate;
++    auto raw_tail = _plugin->_ext._tail->get(_plugin->_plugin);
++    if (raw_tail >= static_cast<uint32_t>(INT32_MAX))
++    {
++      return 1000.0;
++    }
++    Float64 tailtime = static_cast<double>(raw_tail) / samplerate;
+ 
+     return tailtime;
+   }
+@@ -1036,6 +1069,30 @@ void WrapAsAUV2::activateCLAP()
+     if (sr <= 0.0) sr = ausdk::AUBase::kAUDefaultSampleRate;
+     _plugin->setSampleRate(sr);
+ 
++    if (_plugin->_ext._audioportsconfig)
++    {
++      auto *cfgExt = _plugin->_ext._audioportsconfig;
++      auto cnt = cfgExt->count(_plugin->_plugin);
++      const uint32_t curIn =
++          (Inputs().GetNumberOfElements() > 0) ? Input(0).GetStreamFormat().mChannelsPerFrame : 0u;
++      const uint32_t curOut =
++          (Outputs().GetNumberOfElements() > 0) ? Output(0).GetStreamFormat().mChannelsPerFrame : 0u;
++      for (uint32_t i = 0; i < cnt; ++i)
++      {
++        clap_audio_ports_config_t cfg{};
++        if (cfgExt->get(_plugin->_plugin, i, &cfg))
++        {
++          const uint32_t cIn = cfg.has_main_input ? cfg.main_input_channel_count : 0u;
++          const uint32_t cOut = cfg.has_main_output ? cfg.main_output_channel_count : 0u;
++          if (cIn == curIn && cOut == curOut)
++          {
++            cfgExt->select(_plugin->_plugin, cfg.id);
++            break;
++          }
++        }
++      }
++    }
++
+     _processAdapter->setupProcessing(Inputs(), Outputs(), _plugin->_plugin, _plugin->_ext._params, this,
+                                      &_parametertree, this, maxSampleFrames, _midi_preferred_dialect);
+ 
+@@ -1416,9 +1473,22 @@ bool WrapAsAUV2::ValidFormat(AudioUnitScope inScope, AudioUnitElement inElement,
+     ap->get(pl, inElement, true, &inf);
+     if (inNewFormat.mChannelsPerFrame == inf.channel_count)
+     {
+-      // LOGINFO("In True");
+       return true;
+     }
++    if (inElement == 0 && _plugin->_ext._audioportsconfig)
++    {
++      auto *cfgExt = _plugin->_ext._audioportsconfig;
++      auto cnt = cfgExt->count(pl);
++      for (uint32_t i = 0; i < cnt; ++i)
++      {
++        clap_audio_ports_config_t cfg{};
++        if (cfgExt->get(pl, i, &cfg) && cfg.has_main_input &&
++            cfg.main_input_channel_count == inNewFormat.mChannelsPerFrame)
++        {
++          return true;
++        }
++      }
++    }
+   }
+   else if (inScope == kAudioUnitScope_Output)
+   {
+@@ -1432,9 +1502,22 @@ bool WrapAsAUV2::ValidFormat(AudioUnitScope inScope, AudioUnitElement inElement,
+     ap->get(pl, inElement, false, &inf);
+     if (inNewFormat.mChannelsPerFrame == inf.channel_count)
+     {
+-      // LOGINFO("Out True");
+       return true;
+     }
++    if (inElement == 0 && _plugin->_ext._audioportsconfig)
++    {
++      auto *cfgExt = _plugin->_ext._audioportsconfig;
++      auto cnt = cfgExt->count(pl);
++      for (uint32_t i = 0; i < cnt; ++i)
++      {
++        clap_audio_ports_config_t cfg{};
++        if (cfgExt->get(pl, i, &cfg) && cfg.has_main_output &&
++            cfg.main_output_channel_count == inNewFormat.mChannelsPerFrame)
++        {
++          return true;
++        }
++      }
++    }
+   }
+   else if (inScope == kAudioUnitScope_Global)
+   {
+@@ -1476,40 +1559,68 @@ UInt32 WrapAsAUV2::SupportedNumChannels(const AUChannelInfo **outInfo)
+   {
+     auto ap = _plugin->_ext._audioports;
+     auto pl = _plugin->_plugin;
+-    auto numAudioInputs = ap->count(pl, true);
+-    auto numAudioOutputs = ap->count(pl, false);
+-
+-    std::set<int> inSets, outSets;
+ 
+-    bool hasInMain{false};
+-    for (int i = 0; i < numAudioInputs; ++i)
++    if (_plugin->_ext._audioportsconfig)
+     {
+-      clap_audio_port_info inf;
+-      ap->get(pl, i, true, &inf);
+-      inSets.insert(inf.channel_count);
+-      hasInMain |= (inf.flags & CLAP_AUDIO_PORT_IS_MAIN);
++      auto *cfgExt = _plugin->_ext._audioportsconfig;
++      auto cnt = cfgExt->count(pl);
++      std::set<std::pair<SInt16, SInt16>> pairs;
++      for (uint32_t i = 0; i < cnt; ++i)
++      {
++        clap_audio_ports_config_t cfg{};
++        if (cfgExt->get(pl, i, &cfg))
++        {
++          SInt16 ic = cfg.has_main_input ? static_cast<SInt16>(cfg.main_input_channel_count) : 0;
++          SInt16 oc = cfg.has_main_output ? static_cast<SInt16>(cfg.main_output_channel_count) : 0;
++          if (pairs.insert({ic, oc}).second)
++          {
++            cinfo.push_back(AUChannelInfo{ic, oc});
++          }
++        }
++      }
+     }
+-    if (!hasInMain) inSets.insert(0);
+ 
+-    bool hasOutMain{false};
+-    for (int i = 0; i < numAudioOutputs; ++i)
++    if (cinfo.empty())
+     {
+-      clap_audio_port_info inf;
+-      ap->get(pl, i, false, &inf);
+-      outSets.insert(inf.channel_count);
+-      hasOutMain |= (inf.flags & CLAP_AUDIO_PORT_IS_MAIN);
+-    }
+-    if (!hasOutMain) outSets.insert(0);
++      auto numAudioInputs = ap->count(pl, true);
++      auto numAudioOutputs = ap->count(pl, false);
+ 
+-    cinfo.clear();
++      std::set<int> inSets, outSets;
+ 
+-    for (auto &iv : inSets)
+-    {
+-      for (auto &ov : outSets)
++      bool hasInMain{false};
++      for (uint32_t i = 0; i < numAudioInputs; ++i)
+       {
+-        cinfo.emplace_back();
+-        cinfo.back().inChannels = iv;
+-        cinfo.back().outChannels = ov;
++        clap_audio_port_info inf;
++        if (ap->get(pl, i, true, &inf) && (inf.flags & CLAP_AUDIO_PORT_IS_MAIN))
++        {
++          inSets.insert(inf.channel_count);
++          hasInMain = true;
++        }
++      }
++      if (!hasInMain) inSets.insert(0);
++
++      bool hasOutMain{false};
++      for (uint32_t i = 0; i < numAudioOutputs; ++i)
++      {
++        clap_audio_port_info inf;
++        if (ap->get(pl, i, false, &inf) && (inf.flags & CLAP_AUDIO_PORT_IS_MAIN))
++        {
++          outSets.insert(inf.channel_count);
++          hasOutMain = true;
++        }
++      }
++      if (!hasOutMain) outSets.insert(0);
++
++      cinfo.clear();
++
++      for (auto &iv : inSets)
++      {
++        for (auto &ov : outSets)
++        {
++          cinfo.emplace_back();
++          cinfo.back().inChannels = iv;
++          cinfo.back().outChannels = ov;
++        }
+       }
+     }
+   }
+@@ -1534,38 +1645,30 @@ void WrapAsAUV2::PostConstructor()
+ 
+     SetNumberOfElements(kAudioUnitScope_Input, numAudioInputs);
+     Inputs().SetNumberOfElements(numAudioInputs);
+-    for (int i = 0; i < numAudioInputs; ++i)
++    for (uint32_t i = 0; i < numAudioInputs; ++i)
+     {
+       clap_audio_port_info inf;
+       ap->get(pl, i, true, &inf);
+       auto b = CFStringCreateWithCString(nullptr, inf.name, kCFStringEncodingUTF8);
+       Inputs().GetElement(i)->SetName(b);
+-
+-      /*
+-      AudioChannelLayout layout;
+-      layout.mNumberChannelDescriptions = 1;
+-      layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+-      memset(&layout, 0, sizeof(layout));
+-      Inputs().GetIOElement(i)->SetAudioChannelLayout(layout);
+-      */
++      CFRelease(b);
++      auto sf = Input(i).GetStreamFormat();
++      sf.mChannelsPerFrame = inf.channel_count;
++      Input(i).SetStreamFormat(sf);
+     }
+ 
+     SetNumberOfElements(kAudioUnitScope_Output, numAudioOutputs);
+     Outputs().SetNumberOfElements(numAudioOutputs);
+-    for (int i = 0; i < numAudioOutputs; ++i)
++    for (uint32_t i = 0; i < numAudioOutputs; ++i)
+     {
+       clap_audio_port_info inf;
+       ap->get(pl, i, false, &inf);
+       auto b = CFStringCreateWithCString(nullptr, inf.name, kCFStringEncodingUTF8);
+       Outputs().GetElement(i)->SetName(b);
+-
+-      /*
+-      AudioChannelLayout layout;
+-      memset(&layout, 0, sizeof(layout));
+-      layout.mNumberChannelDescriptions = 1;
+-      layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+-      Outputs().GetIOElement(i)->SetAudioChannelLayout(layout);
+-      */
++      CFRelease(b);
++      auto sf = Output(i).GetStreamFormat();
++      sf.mChannelsPerFrame = inf.channel_count;
++      Output(i).SetStreamFormat(sf);
+     }
+     LOGINFO("[clap-wrapper] PostConstructor: Ins={} Outs={}", numAudioInputs, numAudioOutputs);
+   }
+diff --git a/src/wrapasvst3.cpp b/src/wrapasvst3.cpp
+index b071cc0..89f4a1a 100644
+--- a/src/wrapasvst3.cpp
++++ b/src/wrapasvst3.cpp
+@@ -349,6 +349,23 @@ tresult PLUGIN_API ClapAsVst3::setProcessing(TBool state)
+   return result;
+ }
+ 
++static Vst::SpeakerArrangement speakerArrMatchesPort(const clap_audio_port_info_t &info)
++{
++  if (info.port_type)
++  {
++    if (!strcmp(info.port_type, CLAP_PORT_MONO)) return Vst::SpeakerArr::kMono;
++    if (!strcmp(info.port_type, CLAP_PORT_STEREO)) return Vst::SpeakerArr::kStereo;
++  }
++  if (info.channel_count == 1u) return Vst::SpeakerArr::kMono;
++  if (info.channel_count == 2u) return Vst::SpeakerArr::kStereo;
++  Vst::SpeakerArrangement sa{0};
++  for (auto c = 0U; c < info.channel_count; ++c)
++  {
++    sa = (sa << 1) + 1;
++  }
++  return sa;
++}
++
+ tresult PLUGIN_API ClapAsVst3::setBusArrangements(Vst::SpeakerArrangement *inputs, int32 numIns,
+                                                   Vst::SpeakerArrangement *outputs, int32 numOuts)
+ {
+@@ -359,6 +376,34 @@ tresult PLUGIN_API ClapAsVst3::setBusArrangements(Vst::SpeakerArrangement *input
+ 
+   auto raise = _plugin->AlwaysMainThread();
+ 
++  if (_plugin->_ext._audioportsconfig && !_active)
++  {
++    auto *cfgExt = _plugin->_ext._audioportsconfig;
++    auto cnt = cfgExt->count(_plugin->_plugin);
++    for (uint32_t ci = 0; ci < cnt; ++ci)
++    {
++      clap_audio_ports_config_t cfg{};
++      if (cfgExt->get(_plugin->_plugin, ci, &cfg) &&
++          cfg.input_port_count == (uint32_t)numIns &&
++          cfg.output_port_count == (uint32_t)numOuts)
++      {
++        const bool inOk = !cfg.has_main_input ||
++                          (numIns > 0 &&
++                           (uint32_t)Vst::SpeakerArr::getChannelCount(inputs[0]) ==
++                               cfg.main_input_channel_count);
++        const bool outOk = !cfg.has_main_output ||
++                           (numOuts > 0 &&
++                            (uint32_t)Vst::SpeakerArr::getChannelCount(outputs[0]) ==
++                                cfg.main_output_channel_count);
++        if (inOk && outOk)
++        {
++          cfgExt->select(_plugin->_plugin, cfg.id);
++          break;
++        }
++      }
++    }
++  }
++
+   int32_t inc = _plugin->_ext._audioports->count(_plugin->_plugin, true);
+   int32_t ouc = _plugin->_ext._audioports->count(_plugin->_plugin, false);
+   if (inc != numIns || ouc != numOuts)
+@@ -370,12 +415,8 @@ tresult PLUGIN_API ClapAsVst3::setBusArrangements(Vst::SpeakerArrangement *input
+   {
+     clap_audio_port_info_t info;
+     _plugin->_ext._audioports->get(_plugin->_plugin, i, true, &info);
+-    Vst::SpeakerArrangement sa{0};
+-    for (auto c = 0U; c < info.channel_count; ++c)
+-    {
+-      sa = (sa << 1) + 1;
+-    }
+-    if (inputs[i] != sa)
++    if (inputs[i] != speakerArrMatchesPort(info) &&
++        (uint32_t)Vst::SpeakerArr::getChannelCount(inputs[i]) != info.channel_count)
+     {
+       return kResultFalse;
+     }
+@@ -385,12 +426,8 @@ tresult PLUGIN_API ClapAsVst3::setBusArrangements(Vst::SpeakerArrangement *input
+   {
+     clap_audio_port_info_t info;
+     _plugin->_ext._audioports->get(_plugin->_plugin, i, false, &info);
+-    Vst::SpeakerArrangement sa{0};
+-    for (auto c = 0U; c < info.channel_count; ++c)
+-    {
+-      sa = (sa << 1) + 1;
+-    }
+-    if (outputs[i] != sa)
++    if (outputs[i] != speakerArrMatchesPort(info) &&
++        (uint32_t)Vst::SpeakerArr::getChannelCount(outputs[i]) != info.channel_count)
+     {
+       return kResultFalse;
+     }
+@@ -731,12 +768,7 @@ static Vst::SpeakerArrangement speakerArrFromPortType(const char *port_type)
+ void ClapAsVst3::addAudioBusFrom(const clap_audio_port_info_t *info, bool is_input)
+ {
+   auto spk = speakerArrFromPortType(info->port_type);
+-  auto bustype = Vst::BusTypes::kMain;  // actually, everything is main, except
+-  if (is_input && !(info->flags & CLAP_AUDIO_PORT_IS_MAIN))
+-  {
+-    // only inputs can be sidechains, everything that is not the MAIN bus is a sidechain
+-    bustype = Vst::BusTypes::kAux;
+-  }
++  auto bustype = (info->flags & CLAP_AUDIO_PORT_IS_MAIN) ? Vst::BusTypes::kMain : Vst::BusTypes::kAux;
+ 
+   // bool supports64bit = (info->flags & CLAP_AUDIO_PORT_SUPPORTS_64BITS);
+   Steinberg::char16 name16[256];
+@@ -1754,15 +1786,7 @@ tresult ClapAsVst3::getBusInfo(Vst::MediaType type, Vst::BusDirection dir, int32
+         bus.channelCount = info.channel_count;
+         bus.direction = dir;
+         bus.flags = Vst::BusInfo::kDefaultActive;
+-
+-        if (dir == Vst::BusDirections::kOutput)
+-        {
+-          bus.busType = Vst::kMain;  // outputs are always main
+-        }
+-        else
+-        {
+-          bus.busType = (info.flags & CLAP_AUDIO_PORT_IS_MAIN) ? Vst::kMain : Vst::kAux;
+-        }
++        bus.busType = (info.flags & CLAP_AUDIO_PORT_IS_MAIN) ? Vst::kMain : Vst::kAux;
+ 
+         utf8_to_utf16l(info.name, (uint16_t *)&bus.name[0], str16BufferSize(Steinberg::Vst::String128));
+ 

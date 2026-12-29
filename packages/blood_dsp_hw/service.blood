@@ -1,0 +1,205 @@
+namespace blood_dsp_hw.service
+
+// Effect-isolated Direct OS MIDI Hardware Service (`caps: []`, strictly off audio thread!).
+// AudioProcessor.process() has `needs {}` -> statically FORBIDDEN from calling `MidiHardware`.
+// In CI (`blood test`), provide `layer MidiHardware.FakeSynth(...)` for deterministic hardware-free testing.
+
+@derive(Copy, Eq)
+pub enum MidiHwError {
+    PortDisconnected
+    Timeout
+    InvalidSysEx
+    ChecksumMismatch
+    QueueFull
+}
+
+@derive(Copy, Eq)
+pub enum MidiBackendKind {
+    Din31250
+    UsbMidi1
+    UmpMidi2
+    WebMidi
+}
+
+@derive(Copy, Eq)
+pub struct MidiPortId {
+    pub id: u64
+}
+
+/// Typed capability service for direct OS MIDI hardware I/O (CoreMIDI UMP, WinMIDI, ALSA/PipeWire, WebMIDI).
+/// Explicit `deadline_ns` separates DSP sample-offset computation from OS transmit jitter.
+pub service MidiHardware {
+    fn send_bytes(port: MidiPortId, payload: [u8], deadline_ns: u64) -> () fails { MidiHwError }
+    fn poll_rx(port: MidiPortId) -> Option<Vec<u8>> fails { MidiHwError }
+    fn now_ns() -> u64
+}
+
+/// Sends a Universal Non-RT Identity Request (`F0 7E 7F 06 01 F7`) and polls for the reply.
+pub fn probe_device_identity(port: MidiPortId) -> Option<Vec<u8>>
+    needs { MidiHardware }
+    fails { MidiHwError }
+{
+    let req: [u8; 6] = [0xF0u8, 0x7Eu8, 0x7Fu8, 0x06u8, 0x01u8, 0xF7u8]
+    MidiHardware.send_bytes(port, req, 0u64)?
+    MidiHardware.poll_rx(port)?
+}
+
+// ============================================================================
+// Deterministic In-Memory Virtual Synth Layer (`MidiHardware.FakeSynth`) for CI
+// ============================================================================
+
+/// Simulates an Access Virus C-class hardware synth over MIDI 1.0 DIN/USB wire:
+/// - Validates wire-level SysEx atomicity (flags `interleave_violation` if any non-RT status
+///   byte `0x80..0xF6` arrives while an `F0..F7` SysEx message is open!)
+/// - Allows System Real-Time bytes (`0xF8..0xFF`) mid-SysEx without aborting the dump
+/// - Responds to Identity Request (`F0 7E 7F 06 01 F7`) with an Access Music (`00 20 33`) reply
+/// - Applies volatile edit-buffer parameter edits (`F0 00 20 33 01 dev 70/71 part param val F7`)
+pub struct VirtualSynthState {
+    pub device_id: u8
+    pub edit_buf: [u8; 256]
+    pub persistent_writes: u32
+    pub tx_chunks: u32
+    pub total_tx_bytes: u64
+    pub rt_clock_count: u32
+    pub note_on_count: u32
+    pub in_open_sysex: bool
+    pub interleave_violations: u32
+    pub sysex_acc: Vec<u8>
+    pub rx_queue: Vec<Vec<u8>>
+    pub clock_ns: u64
+}
+
+pub fn make_virtual_synth(device_id: u8) -> std.sync.Shared<std.sync.Mutex<VirtualSynthState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(VirtualSynthState {
+        device_id
+        edit_buf: [64u8; 256]
+        persistent_writes: 0u32
+        tx_chunks: 0u32
+        total_tx_bytes: 0u64
+        rt_clock_count: 0u32
+        note_on_count: 0u32
+        in_open_sysex: false
+        interleave_violations: 0u32
+        sysex_acc: Vec.new<u8>()
+        rx_queue: Vec.new<Vec<u8>>()
+        clock_ns: 1_000_000u64
+    }))
+}
+
+priv fn handle_completed_sysex(mut s: VirtualSynthState) {
+    let n = s.sysex_acc.len()
+    if n < 6u64 { return }
+    // Universal Identity Request: F0 7E 7F 06 01 F7
+    if s.sysex_acc[1] == 0x7Eu8 && s.sysex_acc[3] == 0x06u8 && s.sysex_acc[4] == 0x01u8 {
+        let rep = Vec.with_capacity<u8>(17u64)
+        let raw: [u8; 17] = [
+            0xF0u8, 0x7Eu8, s.device_id, 0x06u8, 0x02u8,
+            0x00u8, 0x20u8, 0x33u8, // Access Music extended manufacturer ID
+            0x01u8, 0x00u8, 0x06u8, 0x00u8,
+            0x06u8, 0x06u8, 0x00u8, 0x00u8, 0xF7u8,
+        ]
+        let i = 0u64
+        while i < 17u64 { rep.push(raw[i]); i = i + 1u64 }
+        s.rx_queue.push(move rep)
+        return
+    }
+    // Access Virus header: F0 00 20 33 01 <dev> <cmd> ...
+    if n >= 11u64 && s.sysex_acc[1] == 0x00u8 && s.sysex_acc[2] == 0x20u8
+        && s.sysex_acc[3] == 0x33u8 && s.sysex_acc[4] == 0x01u8
+    {
+        let cmd = s.sysex_acc[6]
+        if cmd == 0x70u8 || cmd == 0x71u8 {
+            // Volatile parameter change (Page A $70 / Page B $71)
+            let param = s.sysex_acc[8].to_u64()
+            let val = s.sysex_acc[9] & 0x7Fu8
+            let slot = if cmd == 0x70u8 { param & 0x7Fu64 } else { 128u64 + (param & 0x7Fu64) }
+            s.edit_buf[slot] = val
+        } else if cmd == 0x10u8 {
+            // Single Dump: bank 0x00 = volatile edit buffer; bank >= 0x01 = persistent RAM/Flash!
+            let bank = s.sysex_acc[7]
+            if bank == 0x00u8 {
+                let copy_len = if n > 10u64 { n - 10u64 } else { 0u64 }
+                let k = 0u64
+                while k < copy_len && k < 256u64 {
+                    s.edit_buf[k] = s.sysex_acc[9u64 + k]
+                    k = k + 1u64
+                }
+            } else {
+                s.persistent_writes = s.persistent_writes + 1u32
+            }
+        }
+    }
+}
+
+pub layer MidiHardware.FakeSynth(
+    synth: std.sync.Shared<std.sync.Mutex<VirtualSynthState>>,
+): MidiHardware {
+    fn send_bytes(_port: MidiPortId, payload: [u8], _deadline_ns: u64) -> () fails { MidiHwError } {
+        std.sync.Shared.with_mutex(synth, { mut s =>
+            s.tx_chunks = s.tx_chunks + 1u32
+            s.total_tx_bytes = s.total_tx_bytes + payload.len()
+            let i = 0u64
+            while i < payload.len() {
+                let b = payload[i]
+                if b >= 0xF8u8 {
+                    // System Real-Time (0xF8..0xFF): LEGAL even mid-SysEx!
+                    if b == 0xF8u8 { s.rt_clock_count = s.rt_clock_count + 1u32 }
+                } else if b == 0xF0u8 {
+                    if s.in_open_sysex { s.interleave_violations = s.interleave_violations + 1u32 }
+                    s.in_open_sysex = true
+                    s.sysex_acc = Vec.new<u8>()
+                    s.sysex_acc.push(b)
+                } else if b == 0xF7u8 {
+                    if s.in_open_sysex {
+                        s.sysex_acc.push(b)
+                        s.in_open_sysex = false
+                        handle_completed_sysex(mut s)
+                    }
+                } else if (b & 0x80u8) != 0u8 {
+                    // Non-RT status byte (e.g. Note On 0x90, CC 0xB0, PB 0xE0)
+                    if s.in_open_sysex {
+                        s.interleave_violations = s.interleave_violations + 1u32
+                        s.in_open_sysex = false
+                        s.sysex_acc = Vec.new<u8>()
+                    }
+                    if (b & 0xF0u8) == 0x90u8 { s.note_on_count = s.note_on_count + 1u32 }
+                } else if s.in_open_sysex {
+                    s.sysex_acc.push(b)
+                }
+                i = i + 1u64
+            }
+        })
+    }
+
+    fn poll_rx(_port: MidiPortId) -> Option<Vec<u8>> fails { MidiHwError } {
+        std.sync.Shared.with_mutex(synth, { mut s =>
+            if s.rx_queue.len() == 0u64 {
+                Option.None
+            } else {
+                // Pop FIFO front
+                let first = Vec.with_capacity<u8>(s.rx_queue[0].len())
+                let j = 0u64
+                while j < s.rx_queue[0].len() { first.push(s.rx_queue[0][j]); j = j + 1u64 }
+                let rest = Vec.with_capacity<Vec<u8>>(s.rx_queue.len() - 1u64)
+                let k = 1u64
+                while k < s.rx_queue.len() {
+                    let item = Vec.with_capacity<u8>(s.rx_queue[k].len())
+                    let m = 0u64
+                    while m < s.rx_queue[k].len() { item.push(s.rx_queue[k][m]); m = m + 1u64 }
+                    rest.push(move item)
+                    k = k + 1u64
+                }
+                s.rx_queue = move rest
+                Option.Some(move first)
+            }
+        })
+    }
+
+    fn now_ns() -> u64 {
+        std.sync.Shared.with_mutex(synth, { mut s =>
+            let t = s.clock_ns
+            s.clock_ns = s.clock_ns + 1_000_000u64 // +1 ms deterministic step
+            t
+        })
+    }
+}

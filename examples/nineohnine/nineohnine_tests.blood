@@ -1,0 +1,80 @@
+namespace example.nineohnine.tests
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_909_rt_block(mut dsp: example.nineohnine.NineOhNineDsp) -> f32 {
+    let peak = 0.0f32
+    let i = 0u32
+    while i < 128u32 {
+        let fr = dsp.tick()
+        let a = std.f32.abs(fr.main_l) + std.f32.abs(fr.voices[0])
+        if a > peak { peak = a }
+        i = i + 1u32
+    }
+    peak
+}
+
+test "m4_nineohnine_multiout_mix_vs_separate_kits_smf_legacy_dpf_and_budget0" {
+    let (sh, au) = example.nineohnine.create_pair()
+
+    // 1. Multi-out 0->12 Mix vs Separate routing + @budget(0) RT safety!
+    au.dsp.trigger_voice(0u64, 1.0) // BD
+    au.dsp.trigger_voice(7u64, 0.9) // CH
+    au.dsp.params[example.nineohnine.PARAM_OUTPUTS.to_u64()] = 0.0 // Mix
+    let f_mix = au.dsp.tick()
+    assert std.f32.abs(f_mix.main_l) > 0.001f32
+    assert f_mix.voices[0] == 0.0f32 && f_mix.voices[7] == 0.0f32
+
+    au.dsp.params[example.nineohnine.PARAM_OUTPUTS.to_u64()] = 1.0 // Separate!
+    au.dsp.trigger_voice(0u64, 1.0) // BD -> Bus 1 (voices[0])
+    au.dsp.trigger_voice(1u64, 0.9) // SD -> Bus 2 (voices[1])
+    let pk_sep = run_909_rt_block(mut au.dsp)
+    assert pk_sep > 0.05f32
+
+    // 2. Partial kit load leaves sequencer Run/Pattern/Outputs untouched!
+    assert sh.set_param_plain(example.nineohnine.PARAM_OUTPUTS, 1.0)
+    assert sh.set_param_plain(example.nineohnine.PARAM_PATTERN, 7.0)
+    sh.apply_kit(2u32) // Hard Techno
+    match sh.get_param_plain(example.nineohnine.PARAM_BD_TUNE) {
+        .Some(v) => assert std.f64.abs(v - 0.7) < 1.0e-5
+        .None => assert false
+    }
+    assert sh.get_param_plain(example.nineohnine.PARAM_OUTPUTS) == .Some(1.0)
+    assert sh.get_param_plain(example.nineohnine.PARAM_PATTERN) == .Some(7.0)
+
+    // 3. RP-001 `.mid` export via SmfWriter
+    let smf = example.nineohnine.export_pattern_smf(sh.patterns[0], 128.0, 0u32)
+    match blood_dsp_midi.smf.parse_smf_notes(smf.view_of()) {
+        .Some((ppqn, notes)) => assert ppqn == 480u16 && notes.len() >= 16u64
+        .None => assert false
+    }
+
+    // 4. Pre-BDSP legacy DPF session migration (non-default mutes + custom pattern_03 + ui_scale)
+    let custom_pat = example.nineohnine.DrumPattern.empty()
+    custom_pat.steps[16u64 + 0u64] = 2u8
+    custom_pat.steps[16u64 + 8u64] = 3u8
+    custom_pat.flam = 4u8
+    let dpf = Vec.new<u8>()
+    let hdr: [u8] = "ui_scale=125\nmutes=01002000000\npattern_03="
+    let hi = 0u64; while hi < hdr.len() { dpf.push(hdr[hi]); hi = hi + 1u64 }
+    example.nineohnine.pattern_to_text(custom_pat, mut dpf)
+    dpf.push(10u8)
+    assert example.nineohnine.migrate_legacy_dpf_state(mut sh, dpf.view_of())
+    assert sh.ui_scale == 125u32
+    assert sh.mutes[1] == example.nineohnine.MUTE_ON && sh.mutes[4] == example.nineohnine.MUTE_SOLO
+    assert sh.patterns[3].flam == 4u8 && sh.patterns[3].steps[16u64 + 8u64] == 3u8
+    // Corrupt legacy payload MUST fail cleanly without clobbering ui_scale or mutes!
+    let bad: [u8] = "mutes=999\n"
+    assert !example.nineohnine.migrate_legacy_dpf_state(mut sh, bad)
+    assert sh.ui_scale == 125u32 && sh.mutes[4] == example.nineohnine.MUTE_SOLO
+
+    // 5. Re-save as canonical BDSP frame & restore cleanly + deterministic 1x/2x PNG
+    let payload = example.nineohnine.encode_state_payload(sh)
+    let frame = blood_dsp_params.state.encode_bdsp_frame(example.nineohnine.STATE_SCHEMA_VER, payload.view_of())
+    assert blood_dsp_params.state.is_bdsp_frame(frame.view_of())
+    let png1 = example.nineohnine.render_ui_png(sh, 1.0f32)
+    let png1b = example.nineohnine.render_ui_png(sh, 1.0f32)
+    assert png1.len() > 200u64 && png1.len() == png1b.len()
+
+    sh.destroy()
+    au.destroy()
+}

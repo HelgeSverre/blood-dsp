@@ -1,0 +1,321 @@
+namespace blood_dsp_hw.pacer
+
+// Endpoint-Atomic Complete MIDI Message Scheduler & 30-60 Hz Latest-Value-Wins Drag Coalescer.
+//
+// Strict MIDI 1.0 Wire Atomicity Rule:
+//   - On an open `0xF0 ... 0xF7` SysEx stream, ONLY System Real-Time bytes (`0xF8..0xFF`,
+//     e.g., MIDI Clock `0xF8`) may legally interleave mid-SysEx!
+//   - Notes, Pitch Bend, and CCs in the High lane MUST wait until the active SysEx packet
+//     finishes (`0xF7`) so a bulk dump is NEVER aborted mid-flight.
+//   - 6-byte chunk alignment (`max_chunk_bytes = (n / 6) * 6`) is applied strictly for DIN /
+//     legacy USB-MIDI1 backends; WebMIDI always sends complete messages; UMP SysEx7 strips F0/F7.
+
+@derive(Copy, Eq)
+pub struct TxPacingProfile {
+    pub backend: blood_dsp_hw.service.MidiBackendKind
+    pub bytes_per_sec: u32        // 3125 for classic DIN-MIDI; 0 = unthrottled USB-MIDI 2.0
+    pub min_inter_msg_ms: u16     // e.g. 20 ms (Virus), 40 ms (JP-8000)
+    pub max_chunk_bytes: u16      // Enforced multiple of 6 (e.g. 240 or 252; never 256!)
+    pub inter_chunk_ms: u16
+    pub coalesce_interval_ms: u16 // 16..33 ms (30-60 Hz)
+}
+
+pub fn align_chunk_6(requested: u16) -> u16 {
+    let aligned = (requested / 6u16) * 6u16
+    if aligned < 6u16 { 6u16 } else { aligned }
+}
+
+pub fn TxPacingProfile.din_classic() -> TxPacingProfile {
+    TxPacingProfile {
+        backend: .Din31250
+        bytes_per_sec: 3125u32
+        min_inter_msg_ms: 20u16
+        max_chunk_bytes: align_chunk_6(240u16)
+        inter_chunk_ms: 80u16
+        coalesce_interval_ms: 25u16
+    }
+}
+
+pub fn TxPacingProfile.usb_midi2() -> TxPacingProfile {
+    TxPacingProfile {
+        backend: .UmpMidi2
+        bytes_per_sec: 0u32
+        min_inter_msg_ms: 2u16
+        max_chunk_bytes: align_chunk_6(252u16)
+        inter_chunk_ms: 2u16
+        coalesce_interval_ms: 16u16
+    }
+}
+
+pub fn TxPacingProfile.web_midi() -> TxPacingProfile {
+    TxPacingProfile {
+        backend: .WebMidi
+        bytes_per_sec: 0u32
+        min_inter_msg_ms: 5u16
+        max_chunk_bytes: 0u16 // Complete F0..F7 messages only!
+        inter_chunk_ms: 0u16
+        coalesce_interval_ms: 20u16
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TxLane {
+    RealTime // 0xF8..0xFF only — may legally interleave mid-SysEx!
+    High     // Notes, Pitch Bend, Mod Wheel — dispatched at complete message boundaries
+    Medium   // Coalesced live parameter edits
+    Low      // Multi-KB paced bulk dumps
+}
+
+pub struct ScheduledMsg {
+    pub bytes: Vec<u8>
+    pub deadline_ns: u64
+}
+
+/// Endpoint-atomic scheduler keeping an in-flight chunked SysEx isolated from non-RT traffic.
+pub struct EndpointTxScheduler {
+    pub profile: TxPacingProfile
+    pub rt_queue: Vec<u8>
+    pub high_queue: Vec<ScheduledMsg>
+    pub med_queue: Vec<ScheduledMsg>
+    pub low_queue: Vec<ScheduledMsg>
+    pub active_sysex: Vec<u8>
+    pub active_sysex_pos: u64
+    pub active_sysex_deadline: u64
+    pub next_allowed_ns: u64
+}
+
+pub fn EndpointTxScheduler.new(profile: TxPacingProfile) -> EndpointTxScheduler {
+    let p = profile
+    if p.backend == blood_dsp_hw.service.MidiBackendKind.Din31250
+        || p.backend == blood_dsp_hw.service.MidiBackendKind.UsbMidi1
+    {
+        p.max_chunk_bytes = align_chunk_6(p.max_chunk_bytes)
+    }
+    EndpointTxScheduler {
+        profile: p
+        rt_queue: Vec.new<u8>()
+        high_queue: Vec.new<ScheduledMsg>()
+        med_queue: Vec.new<ScheduledMsg>()
+        low_queue: Vec.new<ScheduledMsg>()
+        active_sysex: Vec.new<u8>()
+        active_sysex_pos: 0u64
+        active_sysex_deadline: 0u64
+        next_allowed_ns: 0u64
+    }
+}
+
+pub fn EndpointTxScheduler.enqueue_realtime_byte(mut sc: EndpointTxScheduler, rt_byte: u8) -> bool {
+    if rt_byte < 0xF8u8 { return false }
+    sc.rt_queue.push(rt_byte)
+    true
+}
+
+pub fn EndpointTxScheduler.enqueue_message(
+    mut sc: EndpointTxScheduler,
+    lane: TxLane,
+    bytes: [u8],
+    deadline_ns: u64,
+) {
+    if bytes.len() == 0u64 { return }
+    if lane == TxLane.RealTime {
+        if bytes[0] >= 0xF8u8 { sc.rt_queue.push(bytes[0]) }
+        return
+    }
+    let copy = Vec.with_capacity<u8>(bytes.len())
+    let i = 0u64
+    while i < bytes.len() { copy.push(bytes[i]); i = i + 1u64 }
+    let msg = ScheduledMsg { bytes: move copy, deadline_ns }
+    match lane {
+        .RealTime => {}
+        .High => sc.high_queue.push(move msg)
+        .Medium => sc.med_queue.push(move msg)
+        .Low => sc.low_queue.push(move msg)
+    }
+}
+
+pub fn EndpointTxScheduler.has_pending(sc: EndpointTxScheduler) -> bool {
+    sc.rt_queue.len() > 0u64
+        || sc.active_sysex_pos < sc.active_sysex.len()
+        || sc.high_queue.len() > 0u64
+        || sc.med_queue.len() > 0u64
+        || sc.low_queue.len() > 0u64
+}
+
+priv fn pop_front_msg(mut q: Vec<ScheduledMsg>) -> Option<ScheduledMsg> {
+    if q.len() == 0u64 { return .None }
+    let first_bytes = Vec.with_capacity<u8>(q[0].bytes.len())
+    let j = 0u64
+    while j < q[0].bytes.len() { first_bytes.push(q[0].bytes[j]); j = j + 1u64 }
+    let first = ScheduledMsg { bytes: move first_bytes, deadline_ns: q[0].deadline_ns }
+    let rest = Vec.with_capacity<ScheduledMsg>(q.len() - 1u64)
+    let k = 1u64
+    while k < q.len() {
+        let cb = Vec.with_capacity<u8>(q[k].bytes.len())
+        let m = 0u64
+        while m < q[k].bytes.len() { cb.push(q[k].bytes[m]); m = m + 1u64 }
+        rest.push(ScheduledMsg { bytes: move cb, deadline_ns: q[k].deadline_ns })
+        k = k + 1u64
+    }
+    q = move rest
+    .Some(move first)
+}
+
+/// Pumps one scheduling step to `MidiHardware`:
+/// 1. Drains ALL pending System Real-Time bytes (`0xF8..0xFF`) immediately (even mid-SysEx!).
+/// 2. If a chunked SysEx is in flight (`active_sysex_pos < len`), continues ONLY that SysEx
+///    (with 6-byte aligned DIN chunks) — NEVER interleaving High/Med/Low messages!
+/// 3. Otherwise pops next complete message by priority `High > Medium > Low`.
+pub fn EndpointTxScheduler.pump_once(
+    mut sc: EndpointTxScheduler,
+    port: blood_dsp_hw.service.MidiPortId,
+    now_ns: u64,
+) -> u64
+    needs { blood_dsp_hw.service.MidiHardware }
+    fails { blood_dsp_hw.service.MidiHwError }
+{
+    let sent_bytes = 0u64
+
+    // 1. Always emit pending System Real-Time bytes (0xF8..0xFF) first — legal mid-SysEx!
+    if sc.rt_queue.len() > 0u64 {
+        let i = 0u64
+        while i < sc.rt_queue.len() {
+            let b: [u8; 1] = [sc.rt_queue[i]]
+            blood_dsp_hw.service.MidiHardware.send_bytes(port, b, now_ns)?
+            sent_bytes = sent_bytes + 1u64
+            i = i + 1u64
+        }
+        sc.rt_queue = Vec.new<u8>()
+    }
+
+    if now_ns < sc.next_allowed_ns { return sent_bytes }
+
+    // 2. If an active chunked SysEx is in flight, finish it atomically before ANY High/Med/Low msg!
+    if sc.active_sysex_pos < sc.active_sysex.len() {
+        let rem = sc.active_sysex.len() - sc.active_sysex_pos
+        let chunk_max = if sc.profile.max_chunk_bytes >= 6u16 { sc.profile.max_chunk_bytes.to_u64() } else { rem }
+        let take = if rem <= chunk_max { rem } else { chunk_max }
+        let slice = sc.active_sysex.view_of()[sc.active_sysex_pos..(sc.active_sysex_pos + take)]
+        blood_dsp_hw.service.MidiHardware.send_bytes(port, slice, sc.active_sysex_deadline)?
+        sc.active_sysex_pos = sc.active_sysex_pos + take
+        sent_bytes = sent_bytes + take
+        let wait_ms = if sc.active_sysex_pos < sc.active_sysex.len() {
+            sc.profile.inter_chunk_ms.to_u64()
+        } else {
+            sc.profile.min_inter_msg_ms.to_u64()
+        }
+        sc.next_allowed_ns = now_ns + wait_ms * 1_000_000u64
+        return sent_bytes
+    }
+
+    // 3. Pick next complete message: High > Medium > Low
+    let next_opt = match pop_front_msg(mut sc.high_queue) {
+        .Some(m) => Option.Some(move m)
+        .None => match pop_front_msg(mut sc.med_queue) {
+            .Some(m) => Option.Some(move m)
+            .None => pop_front_msg(mut sc.low_queue)
+        }
+    }
+    let msg = match move next_opt {
+        .Some(m) => move m
+        .None => return sent_bytes
+    }
+    let is_sysex = msg.bytes.len() >= 2u64 && msg.bytes[0] == 0xF0u8
+    let use_din_chunks = is_sysex
+        && (sc.profile.backend == blood_dsp_hw.service.MidiBackendKind.Din31250
+            || sc.profile.backend == blood_dsp_hw.service.MidiBackendKind.UsbMidi1)
+        && sc.profile.max_chunk_bytes >= 6u16
+        && msg.bytes.len() > sc.profile.max_chunk_bytes.to_u64()
+
+    if use_din_chunks {
+        let take = sc.profile.max_chunk_bytes.to_u64()
+        let first_slice = msg.bytes.view_of()[0u64..take]
+        blood_dsp_hw.service.MidiHardware.send_bytes(port, first_slice, msg.deadline_ns)?
+        sc.active_sysex = move msg.bytes
+        sc.active_sysex_pos = take
+        sc.active_sysex_deadline = msg.deadline_ns
+        sent_bytes = sent_bytes + take
+        sc.next_allowed_ns = now_ns + sc.profile.inter_chunk_ms.to_u64() * 1_000_000u64
+    } else {
+        let len = msg.bytes.len()
+        blood_dsp_hw.service.MidiHardware.send_bytes(port, msg.bytes.view_of(), msg.deadline_ns)?
+        sent_bytes = sent_bytes + len
+        if is_sysex {
+            sc.next_allowed_ns = now_ns + sc.profile.min_inter_msg_ms.to_u64() * 1_000_000u64
+        }
+    }
+    sent_bytes
+}
+
+// ============================================================================
+// 2. 30-60 Hz Latest-Value-Wins Drag Coalescer (O(1) slots, round-robin fairness)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct CoalescedTxSlot {
+    pub param_id: u32
+    pub raw_value: u16
+    pub preferred_cc: i16 // >= 0 means prefer 3-byte CC over 11-byte SysEx!
+    pub dirty: bool
+}
+
+pub struct DragCoalescer {
+    pub slots: Vec<CoalescedTxSlot>
+    pub rr_cursor: u64
+    pub last_drain_ms: u64
+    pub interval_ms: u64
+}
+
+pub fn DragCoalescer.new(capacity: u64, interval_ms: u64) -> DragCoalescer {
+    let cap = if capacity == 0u64 { 64u64 } else { capacity }
+    let iv = if interval_ms == 0u64 { 25u64 } else { interval_ms }
+    DragCoalescer {
+        slots: Vec.filled<CoalescedTxSlot>(
+            cap,
+            CoalescedTxSlot { param_id: 0u32, raw_value: 0u16, preferred_cc: -1i16, dirty: false },
+        )
+        rr_cursor: 0u64
+        last_drain_ms: 0u64
+        interval_ms: iv
+    }
+}
+
+/// O(1) latest-value-wins update (zero heap allocations).
+pub fn DragCoalescer.mark_dirty(
+    mut dc: DragCoalescer,
+    slot_idx: u64,
+    param_id: u32,
+    raw_value: u16,
+    preferred_cc: i16,
+) {
+    if slot_idx >= dc.slots.len() { return }
+    dc.slots[slot_idx] = CoalescedTxSlot { param_id, raw_value, preferred_cc, dirty: true }
+}
+
+/// Drains up to `max_per_tick` dirty slots in round-robin order when `force || elapsed >= interval_ms`.
+pub fn DragCoalescer.drain_round_robin(
+    mut dc: DragCoalescer,
+    now_ms: u64,
+    force: bool,
+    max_per_tick: u64,
+    on_emit: (CoalescedTxSlot) -> (),
+) -> u64 {
+    if !force && now_ms < dc.last_drain_ms + dc.interval_ms { return 0u64 }
+    dc.last_drain_ms = now_ms
+    let n = dc.slots.len()
+    let emitted = 0u64
+    let checked = 0u64
+    while checked < n && emitted < max_per_tick {
+        let idx = (dc.rr_cursor + checked) % n
+        if dc.slots[idx].dirty {
+            let s = dc.slots[idx]
+            dc.slots[idx].dirty = false
+            on_emit(s)
+            emitted = emitted + 1u64
+        }
+        checked = checked + 1u64
+    }
+    if n > 0u64 {
+        dc.rr_cursor = (dc.rr_cursor + checked) % n
+    }
+    emitted
+}

@@ -25,6 +25,8 @@
 #define BLOOD_SHIM_MAX_TRANSPORTS 64u
 #define BLOOD_SHIM_SYSEX_CAP 65536u
 #define BLOOD_SHIM_MAX_SUITE 4u
+#define BLOOD_SHIM_MAX_IN_BUSES 4u
+#define BLOOD_SHIM_MAX_OUT_BUSES 12u
 
 /* --- C11-compatible ABI mirrors of clapwrapper/vst3.h and clapwrapper/auv2.h --- */
 static const char kClapFactoryInfoVst3Id[] = "clap.plugin-factory-info-as-vst3/0";
@@ -146,6 +148,7 @@ typedef struct BloodClapPlugin {
     ShimState                  state;
     uint32_t                   render_mode;
     uint32_t                   cached_latency;
+    uint32_t                   active_main_channels; /* 2 by default; 1 when Mono config selected */
     atomic_int                 fault_latched;
     int32_t                    last_trap_code;
     char                       last_trap_msg[256];
@@ -376,7 +379,7 @@ static void zero_clap_outputs(const clap_process_t *proc) {
     }
 }
 
-/* --- clap.audio-ports (0->0, 0->2, 2->2, 4->2 sidechain) --- */
+/* --- clap.audio-ports (0->0, 0->2, 0->12 multi-out, 1->1/2->2 flexible, 4->2 sidechain) --- */
 static uint32_t CLAP_ABI ext_audio_ports_count(const clap_plugin_t *pl, bool is_input) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     return is_input ? p->profile->audio_in_buses : p->profile->audio_out_buses;
@@ -393,16 +396,18 @@ static bool CLAP_ABI ext_audio_ports_get(
     uint32_t cnt = is_input ? p->profile->audio_in_buses : p->profile->audio_out_buses;
     if (index >= cnt) return false;
     memset(info, 0, sizeof(*info));
+    uint32_t main_ch = (p->profile->supports_mono && p->active_main_channels == 1u) ? 1u : 2u;
+    const char *main_type = (main_ch == 1u) ? CLAP_PORT_MONO : CLAP_PORT_STEREO;
     if (is_input) {
         if (index == 0u) {
             info->id = 0u;
             snprintf(info->name, sizeof(info->name), "Main Input");
             info->flags = CLAP_AUDIO_PORT_IS_MAIN;
-            info->channel_count = 2u;
-            info->port_type = CLAP_PORT_STEREO;
+            info->channel_count = main_ch;
+            info->port_type = main_type;
             info->in_place_pair = (p->profile->audio_out_buses > 0u) ? 1u : CLAP_INVALID_ID;
         } else {
-            info->id = 2u;
+            info->id = 100u + index;
             snprintf(info->name, sizeof(info->name), "Sidechain Input");
             info->flags = 0u; /* Aux sidechain bus (!CLAP_AUDIO_PORT_IS_MAIN) */
             info->channel_count = 2u;
@@ -410,12 +415,24 @@ static bool CLAP_ABI ext_audio_ports_get(
             info->in_place_pair = CLAP_INVALID_ID;
         }
     } else {
-        info->id = 1u;
-        snprintf(info->name, sizeof(info->name), "Main Output");
-        info->flags = CLAP_AUDIO_PORT_IS_MAIN;
-        info->channel_count = 2u;
-        info->port_type = CLAP_PORT_STEREO;
-        info->in_place_pair = (p->profile->audio_in_buses > 0u) ? 0u : CLAP_INVALID_ID;
+        if (index == 0u) {
+            info->id = 1u;
+            snprintf(info->name, sizeof(info->name), "Main Output");
+            info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+            info->channel_count = main_ch;
+            info->port_type = main_type;
+            info->in_place_pair = (p->profile->audio_in_buses > 0u) ? 0u : CLAP_INVALID_ID;
+        } else {
+            info->id = 10u + index;
+            const char *aname = (p->profile->aux_out_names && p->profile->aux_out_names[index - 1u])
+                                    ? p->profile->aux_out_names[index - 1u]
+                                    : "Aux Output";
+            snprintf(info->name, sizeof(info->name), "%s", aname);
+            info->flags = 0u; /* Aux mono individual output bus */
+            info->channel_count = 1u;
+            info->port_type = CLAP_PORT_MONO;
+            info->in_place_pair = CLAP_INVALID_ID;
+        }
     }
     return true;
 }
@@ -423,6 +440,55 @@ static bool CLAP_ABI ext_audio_ports_get(
 static const clap_plugin_audio_ports_t kExtAudioPorts = {
     .count = ext_audio_ports_count,
     .get   = ext_audio_ports_get,
+};
+
+/* --- clap.audio-ports-config (2->2 Stereo + 1->1 Mono for flexible mono/stereo plugins) --- */
+static uint32_t CLAP_ABI ext_audio_ports_config_count(const clap_plugin_t *pl) {
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    return p->profile->supports_mono ? 2u : 0u;
+}
+
+static bool CLAP_ABI ext_audio_ports_config_get(
+    const clap_plugin_t *pl,
+    uint32_t index,
+    clap_audio_ports_config_t *config
+) {
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!config || !p->profile->supports_mono || index >= 2u) return false;
+    memset(config, 0, sizeof(*config));
+    uint32_t ch = (index == 0u) ? 2u : 1u;
+    config->id = index;
+    snprintf(config->name, sizeof(config->name), "%s", (ch == 2u) ? "Stereo" : "Mono");
+    config->input_port_count = p->profile->audio_in_buses;
+    config->output_port_count = p->profile->audio_out_buses;
+    config->has_main_input = (p->profile->audio_in_buses > 0u);
+    config->main_input_channel_count = config->has_main_input ? ch : 0u;
+    config->main_input_port_type = config->has_main_input ? ((ch == 2u) ? CLAP_PORT_STEREO : CLAP_PORT_MONO) : NULL;
+    config->has_main_output = (p->profile->audio_out_buses > 0u);
+    config->main_output_channel_count = config->has_main_output ? ch : 0u;
+    config->main_output_port_type = config->has_main_output ? ((ch == 2u) ? CLAP_PORT_STEREO : CLAP_PORT_MONO) : NULL;
+    return true;
+}
+
+static bool CLAP_ABI ext_audio_ports_config_select(const clap_plugin_t *pl, clap_id config_id) {
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!p->profile->supports_mono) return false;
+    if (p->state == SHIM_ACTIVE || p->state == SHIM_PROCESSING) return false;
+    if (config_id == 0u) {
+        p->active_main_channels = 2u;
+        return true;
+    }
+    if (config_id == 1u) {
+        p->active_main_channels = 1u;
+        return true;
+    }
+    return false;
+}
+
+static const clap_plugin_audio_ports_config_t kExtAudioPortsConfig = {
+    .count  = ext_audio_ports_config_count,
+    .get    = ext_audio_ports_config_get,
+    .select = ext_audio_ports_config_select,
 };
 
 /* --- clap.note-ports --- */
@@ -636,7 +702,14 @@ static bool CLAP_ABI plugin_activate(
 ) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     p->state = SHIM_BEING_ACTIVATED;
-    BloodChannelPairConfigV1 layout = { p->profile->audio_in_buses * 2u, p->profile->audio_out_buses * 2u };
+    uint32_t main_ch = (p->profile->supports_mono && p->active_main_channels == 1u) ? 1u : 2u;
+    uint32_t in_ch = (p->profile->audio_in_buses > 0u)
+                         ? (main_ch + (p->profile->audio_in_buses - 1u) * 2u)
+                         : 0u;
+    uint32_t out_ch = (p->profile->audio_out_buses > 0u)
+                          ? (main_ch + (p->profile->audio_out_buses - 1u))
+                          : 0u;
+    BloodChannelPairConfigV1 layout = { in_ch, out_ch };
     int32_t rc = blood_dsp_v1_activate(&p->handles, sample_rate, min_frames_count, max_frames_count, &layout);
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) {
         p->state = SHIM_DEACTIVATED;
@@ -687,16 +760,20 @@ static int32_t invoke_blood_slice(
     uint32_t ev_count,
     uint32_t tr_count
 ) {
-    BloodInF32ChanV1 in_chs[2][2] = { { { NULL }, { NULL } }, { { NULL }, { NULL } } };
-    BloodOutF32ChanV1 out_chs[2] = { { NULL }, { NULL } };
-    BloodAudioBusPtrsV1 in_buses[2];
-    BloodAudioBusPtrsV1 out_bus;
+    BloodInF32ChanV1 in_chs[BLOOD_SHIM_MAX_IN_BUSES][2];
+    BloodOutF32ChanV1 out_chs[BLOOD_SHIM_MAX_OUT_BUSES][2];
+    BloodAudioBusPtrsV1 in_buses[BLOOD_SHIM_MAX_IN_BUSES];
+    BloodAudioBusPtrsV1 out_buses[BLOOD_SHIM_MAX_OUT_BUSES];
+    memset(in_chs, 0, sizeof(in_chs));
+    memset(out_chs, 0, sizeof(out_chs));
     memset(in_buses, 0, sizeof(in_buses));
-    memset(&out_bus, 0, sizeof(out_bus));
+    memset(out_buses, 0, sizeof(out_buses));
 
     uint32_t in_bus_n = 0u;
     if (proc->audio_inputs_count > 0u && proc->audio_inputs) {
-        in_bus_n = (proc->audio_inputs_count > 2u) ? 2u : proc->audio_inputs_count;
+        in_bus_n = (proc->audio_inputs_count > BLOOD_SHIM_MAX_IN_BUSES)
+                       ? BLOOD_SHIM_MAX_IN_BUSES
+                       : proc->audio_inputs_count;
         for (uint32_t b = 0u; b < in_bus_n; ++b) {
             if (proc->audio_inputs[b].data32) {
                 uint32_t ic = proc->audio_inputs[b].channel_count;
@@ -711,15 +788,21 @@ static int32_t invoke_blood_slice(
     }
 
     uint32_t out_bus_n = 0u;
-    if (proc->audio_outputs_count > 0u && proc->audio_outputs && proc->audio_outputs[0].data32) {
-        out_bus_n = 1u;
-        uint32_t oc = proc->audio_outputs[0].channel_count;
-        if (oc > 0u && proc->audio_outputs[0].data32[0]) out_chs[0].ptr = proc->audio_outputs[0].data32[0] + slice_start;
-        if (oc > 1u && proc->audio_outputs[0].data32[1]) out_chs[1].ptr = proc->audio_outputs[0].data32[1] + slice_start;
-        out_bus.out_f32 = out_chs;
-        out_bus.channel_count = oc;
-        out_bus.sample_bits = 32u;
-        out_bus.constant_mask = proc->audio_outputs[0].constant_mask;
+    if (proc->audio_outputs_count > 0u && proc->audio_outputs) {
+        out_bus_n = (proc->audio_outputs_count > BLOOD_SHIM_MAX_OUT_BUSES)
+                        ? BLOOD_SHIM_MAX_OUT_BUSES
+                        : proc->audio_outputs_count;
+        for (uint32_t b = 0u; b < out_bus_n; ++b) {
+            if (proc->audio_outputs[b].data32) {
+                uint32_t oc = proc->audio_outputs[b].channel_count;
+                if (oc > 0u && proc->audio_outputs[b].data32[0]) out_chs[b][0].ptr = proc->audio_outputs[b].data32[0] + slice_start;
+                if (oc > 1u && proc->audio_outputs[b].data32[1]) out_chs[b][1].ptr = proc->audio_outputs[b].data32[1] + slice_start;
+                out_buses[b].out_f32 = out_chs[b];
+                out_buses[b].channel_count = oc;
+                out_buses[b].sample_bits = 32u;
+                out_buses[b].constant_mask = proc->audio_outputs[b].constant_mask;
+            }
+        }
     }
 
     uint32_t out_ev_count = 0u;
@@ -736,7 +819,7 @@ static int32_t invoke_blood_slice(
         .audio_input_count     = in_bus_n,
         .audio_output_count    = out_bus_n,
         .audio_inputs          = in_bus_n > 0u ? in_buses : NULL,
-        .audio_outputs         = out_bus_n > 0u ? &out_bus : NULL,
+        .audio_outputs         = out_bus_n > 0u ? out_buses : NULL,
         .in_events             = ev_count > 0u ? p->in_events_buf : NULL,
         .in_event_count        = ev_count,
         .out_event_cap         = BLOOD_SHIM_MAX_EVENTS,
@@ -839,6 +922,9 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     if (!id) return NULL;
     if (strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0)         return &kExtAudioPorts;
+    if (strcmp(id, CLAP_EXT_AUDIO_PORTS_CONFIG) == 0) {
+        return p->profile->supports_mono ? &kExtAudioPortsConfig : NULL;
+    }
     if (strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) {
         return (p->profile->has_note_in || p->profile->has_note_out) ? &kExtNotePorts : NULL;
     }
@@ -890,6 +976,7 @@ static const clap_plugin_t *CLAP_ABI factory_create_plugin(
     p->host = host;
     p->plugin_index = found;
     p->profile = &kBloodPlugins[found];
+    p->active_main_channels = 2u;
     p->state = SHIM_CREATED;
     p->plugin.desc             = &g_descs[found];
     p->plugin.plugin_data      = p;

@@ -1,0 +1,711 @@
+namespace blood_dsp_core.spectral
+
+// Pure Blood `caps: []` SIMD Real FFT (`RealFftF32` + `RealFftF64`),
+// centered COLA-normalized `StftProcessor`, spectral analysis helpers,
+// and `linear struct IrAsset` + `PartitionedConvolver` (zero RT allocations).
+
+const TWO_PI_F64: f64 = 6.283185307179586476925286766559
+
+priv fn is_pow2(n: u64) -> bool {
+    n >= 16u64 && (n & (n - 1u64)) == 0u64
+}
+
+priv fn log2_pow2(n: u64) -> u32 {
+    let v = n
+    let k = 0u32
+    while v > 1u64 {
+        v = v >> 1u64
+        k = k + 1u32
+    }
+    k
+}
+
+priv fn bit_reverse(x: u64, bits: u32) -> u64 {
+    let r = 0u64
+    let v = x
+    let i = 0u32
+    while i < bits {
+        r = (r << 1u64) | (v & 1u64)
+        v = v >> 1u64
+        i = i + 1u32
+    }
+    r
+}
+
+// ============================================================================
+// 1. RealFftF32 — Pre-allocated radix-2 complex/real FFT with f32x4 SIMD stages
+// ============================================================================
+
+pub struct RealFftF32 {
+    pub size: u64
+    pub bitrev: Vec<u64>
+    pub tw_re: Vec<f32>
+    pub tw_im: Vec<f32>
+    pub inv_n: f32
+}
+
+pub fn RealFftF32.new(fft_size: u64) -> RealFftF32 {
+    let n = if is_pow2(fft_size) { fft_size } else { 2048u64 }
+    let f = RealFftF32 {
+        size: n
+        bitrev: Vec.new<u64>()
+        tw_re: Vec.new<f32>()
+        tw_im: Vec.new<f32>()
+        inv_n: 1.0f32 / n.to_f32()
+    }
+    f.prepare(n)
+    f
+}
+
+pub fn RealFftF32.prepare(mut f: RealFftF32, fft_size: u64) {
+    let n = if is_pow2(fft_size) { fft_size } else { 2048u64 }
+    f.size = n
+    f.inv_n = 1.0f32 / n.to_f32()
+    let bits = log2_pow2(n)
+    f.bitrev = Vec.filled<u64>(n, 0u64)
+    let i = 0u64
+    while i < n {
+        f.bitrev[i] = bit_reverse(i, bits)
+        i = i + 1u64
+    }
+    // Precompute contiguous stage twiddle tables: stage half=1,2,4,...,n/2 (total n-1 entries)
+    f.tw_re = Vec.filled<f32>(n, 1.0f32)
+    f.tw_im = Vec.filled<f32>(n, 0.0f32)
+    let half = 1u64
+    let off = 0u64
+    while half < n {
+        let step_angle = -TWO_PI_F64 / (half * 2u64).to_f64()
+        let k = 0u64
+        while k < half {
+            let ang = step_angle * k.to_f64()
+            f.tw_re[off + k] = std.f64.cos(ang).to_f32()
+            f.tw_im[off + k] = std.f64.sin(ang).to_f32()
+            k = k + 1u64
+        }
+        off = off + half
+        half = half * 2u64
+    }
+}
+
+/// In-place complex radix-2 FFT (`inverse == false` -> forward, `true` -> inverse scaled by 1/N).
+/// Zero heap allocations; uses 4-wide `simd<f32, 4>` butterfly loops on stages `half >= 4`.
+pub fn RealFftF32.transform_complex(
+    f: RealFftF32,
+    mut re: [f32],
+    mut im: [f32],
+    inverse: bool,
+) {
+    let n = f.size
+    if re.len() < n || im.len() < n { return }
+    // Bit-reversal permutation
+    let i = 0u64
+    while i < n {
+        let j = f.bitrev[i]
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+        i = i + 1u64
+    }
+    if inverse {
+        let k = 0u64
+        while k < n {
+            im[k] = -im[k]
+            k = k + 1u64
+        }
+    }
+
+    let half = 1u64
+    let tw_off = 0u64
+    while half < n {
+        let step = half * 2u64
+        if half < 4u64 {
+            let base = 0u64
+            while base < n {
+                let k = 0u64
+                while k < half {
+                    let wr = f.tw_re[tw_off + k]
+                    let wi = f.tw_im[tw_off + k]
+                    let i0 = base + k
+                    let i1 = i0 + half
+                    let ur = re[i0]
+                    let ui = im[i0]
+                    let vr = re[i1]
+                    let vi = im[i1]
+                    let tr = wr * vr - wi * vi
+                    let ti = wr * vi + wi * vr
+                    re[i0] = ur + tr
+                    im[i0] = ui + ti
+                    re[i1] = ur - tr
+                    im[i1] = ui - ti
+                    k = k + 1u64
+                }
+                base = base + step
+            }
+        } else {
+            // 4-wide SIMD butterfly loop (1:1 ARM64 NEON / x86 SSE2 / WASM SIMD128)
+            let base = 0u64
+            while base < n {
+                let k = 0u64
+                while k < half {
+                    let w_off = tw_off + k
+                    let wr = std.simd.f32x4.load_slice(f.tw_re.view_of(), w_off)
+                    let wi = std.simd.f32x4.load_slice(f.tw_im.view_of(), w_off)
+                    let i0 = base + k
+                    let i1 = i0 + half
+                    let ur = std.simd.f32x4.load_slice(re, i0)
+                    let ui = std.simd.f32x4.load_slice(im, i0)
+                    let vr = std.simd.f32x4.load_slice(re, i1)
+                    let vi = std.simd.f32x4.load_slice(im, i1)
+                    let tr = std.simd.f32x4.fma(wr, vr, -(wi * vi))
+                    let ti = std.simd.f32x4.fma(wr, vi, wi * vr)
+                    std.simd.f32x4.store_slice(ur + tr, mut re, i0)
+                    std.simd.f32x4.store_slice(ui + ti, mut im, i0)
+                    std.simd.f32x4.store_slice(ur - tr, mut re, i1)
+                    std.simd.f32x4.store_slice(ui - ti, mut im, i1)
+                    k = k + 4u64
+                }
+                base = base + step
+            }
+        }
+        tw_off = tw_off + half
+        half = step
+    }
+
+    if inverse {
+        let scale = f.inv_n
+        let k = 0u64
+        while k < n {
+            re[k] = re[k] * scale
+            im[k] = -im[k] * scale
+            k = k + 1u64
+        }
+    }
+}
+
+/// Forward real-to-complex FFT (`time[0..N]` -> `re[0..N], im[0..N]`, Hermitian bins `0..=N/2`).
+pub fn RealFftF32.forward(f: RealFftF32, time: [f32], mut re: [f32], mut im: [f32]) {
+    let n = f.size
+    if time.len() < n || re.len() < n || im.len() < n { return }
+    let i = 0u64
+    while i < n {
+        re[i] = time[i]
+        im[i] = 0.0f32
+        i = i + 1u64
+    }
+    f.transform_complex(mut re, mut im, false)
+}
+
+/// Inverse Hermitian complex-to-real FFT (`re[0..=N/2], im[0..=N/2]` -> `time[0..N]`).
+/// Reconstructs conjugate upper half `N/2+1..N` automatically before inverse transform.
+pub fn RealFftF32.inverse(f: RealFftF32, mut re: [f32], mut im: [f32], mut time: [f32]) {
+    let n = f.size
+    if time.len() < n || re.len() < n || im.len() < n { return }
+    let half = n / 2u64
+    im[0] = 0.0f32
+    im[half] = 0.0f32
+    let k = 1u64
+    while k < half {
+        re[n - k] = re[k]
+        im[n - k] = -im[k]
+        k = k + 1u64
+    }
+    f.transform_complex(mut re, mut im, true)
+    let i = 0u64
+    while i < n {
+        time[i] = re[i]
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 2. RealFftF64 — High-precision double FFT for analytical identity verification
+// ============================================================================
+
+pub struct RealFftF64 {
+    pub size: u64
+    pub bitrev: Vec<u64>
+    pub tw_re: Vec<f64>
+    pub tw_im: Vec<f64>
+    pub inv_n: f64
+}
+
+pub fn RealFftF64.new(fft_size: u64) -> RealFftF64 {
+    let n = if is_pow2(fft_size) { fft_size } else { 1024u64 }
+    let f = RealFftF64 {
+        size: n
+        bitrev: Vec.new<u64>()
+        tw_re: Vec.new<f64>()
+        tw_im: Vec.new<f64>()
+        inv_n: 1.0 / n.to_f64()
+    }
+    f.prepare(n)
+    f
+}
+
+pub fn RealFftF64.prepare(mut f: RealFftF64, fft_size: u64) {
+    let n = if is_pow2(fft_size) { fft_size } else { 1024u64 }
+    f.size = n
+    f.inv_n = 1.0 / n.to_f64()
+    let bits = log2_pow2(n)
+    f.bitrev = Vec.filled<u64>(n, 0u64)
+    let i = 0u64
+    while i < n {
+        f.bitrev[i] = bit_reverse(i, bits)
+        i = i + 1u64
+    }
+    f.tw_re = Vec.filled<f64>(n, 1.0)
+    f.tw_im = Vec.filled<f64>(n, 0.0)
+    let half = 1u64
+    let off = 0u64
+    while half < n {
+        let step_angle = -TWO_PI_F64 / (half * 2u64).to_f64()
+        let k = 0u64
+        while k < half {
+            let ang = step_angle * k.to_f64()
+            f.tw_re[off + k] = std.f64.cos(ang)
+            f.tw_im[off + k] = std.f64.sin(ang)
+            k = k + 1u64
+        }
+        off = off + half
+        half = half * 2u64
+    }
+}
+
+pub fn RealFftF64.transform_complex(
+    f: RealFftF64,
+    mut re: [f64],
+    mut im: [f64],
+    inverse: bool,
+) {
+    let n = f.size
+    if re.len() < n || im.len() < n { return }
+    let i = 0u64
+    while i < n {
+        let j = f.bitrev[i]
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+        i = i + 1u64
+    }
+    if inverse {
+        let k = 0u64
+        while k < n { im[k] = -im[k]; k = k + 1u64 }
+    }
+    let half = 1u64
+    let tw_off = 0u64
+    while half < n {
+        let step = half * 2u64
+        let base = 0u64
+        while base < n {
+            let k = 0u64
+            while k < half {
+                let wr = f.tw_re[tw_off + k]
+                let wi = f.tw_im[tw_off + k]
+                let i0 = base + k
+                let i1 = i0 + half
+                let ur = re[i0]; let ui = im[i0]
+                let vr = re[i1]; let vi = im[i1]
+                let tr = wr * vr - wi * vi
+                let ti = wr * vi + wi * vr
+                re[i0] = ur + tr; im[i0] = ui + ti
+                re[i1] = ur - tr; im[i1] = ui - ti
+                k = k + 1u64
+            }
+            base = base + step
+        }
+        tw_off = tw_off + half
+        half = step
+    }
+    if inverse {
+        let sc = f.inv_n
+        let k = 0u64
+        while k < n {
+            re[k] = re[k] * sc
+            im[k] = -im[k] * sc
+            k = k + 1u64
+        }
+    }
+}
+
+pub fn RealFftF64.forward(f: RealFftF64, time: [f64], mut re: [f64], mut im: [f64]) {
+    let n = f.size
+    if time.len() < n || re.len() < n || im.len() < n { return }
+    let i = 0u64
+    while i < n { re[i] = time[i]; im[i] = 0.0; i = i + 1u64 }
+    f.transform_complex(mut re, mut im, false)
+}
+
+pub fn RealFftF64.inverse(f: RealFftF64, mut re: [f64], mut im: [f64], mut time: [f64]) {
+    let n = f.size
+    if time.len() < n || re.len() < n || im.len() < n { return }
+    let half = n / 2u64
+    im[0] = 0.0
+    im[half] = 0.0
+    let k = 1u64
+    while k < half {
+        re[n - k] = re[k]
+        im[n - k] = -im[k]
+        k = k + 1u64
+    }
+    f.transform_complex(mut re, mut im, true)
+    let i = 0u64
+    while i < n { time[i] = re[i]; i = i + 1u64 }
+}
+
+// ============================================================================
+// 3. StftProcessor — Block-size-invariant COLA WOLA STFT (latency = N samples)
+// ============================================================================
+
+pub struct StftProcessor {
+    pub fft: RealFftF32
+    pub fft_size: u64
+    pub hop_size: u64
+    pub ring_mask: u64
+    pub ana_win: Vec<f32>
+    pub syn_win: Vec<f32>
+    pub in_ring: Vec<f32>
+    pub out_ring: Vec<f32>
+    pub write_pos: u64
+    pub read_pos: u64
+    pub samples_since_hop: u64
+    pub time_buf: Vec<f32>
+    pub spec_re: Vec<f32>
+    pub spec_im: Vec<f32>
+}
+
+pub fn StftProcessor.new(fft_size: u64, hop_div: u64) -> StftProcessor {
+    let s = StftProcessor {
+        fft: RealFftF32.new(fft_size)
+        fft_size: 2048u64
+        hop_size: 512u64
+        ring_mask: 4095u64
+        ana_win: Vec.new<f32>()
+        syn_win: Vec.new<f32>()
+        in_ring: Vec.new<f32>()
+        out_ring: Vec.new<f32>()
+        write_pos: 0u64
+        read_pos: 0u64
+        samples_since_hop: 0u64
+        time_buf: Vec.new<f32>()
+        spec_re: Vec.new<f32>()
+        spec_im: Vec.new<f32>()
+    }
+    s.prepare(fft_size, hop_div)
+    s
+}
+
+pub fn StftProcessor.prepare(mut s: StftProcessor, fft_size: u64, hop_div: u64) {
+    let n = if is_pow2(fft_size) { fft_size } else { 2048u64 }
+    let div = if hop_div == 2u64 || hop_div == 4u64 || hop_div == 8u64 { hop_div } else { 4u64 }
+    let h = n / div
+    let ring_len = n * 2u64
+    s.fft.prepare(n)
+    s.fft_size = n
+    s.hop_size = h
+    s.ring_mask = ring_len - 1u64
+    s.ana_win = Vec.filled<f32>(n, 0.0f32)
+    s.syn_win = Vec.filled<f32>(n, 0.0f32)
+
+    // Periodic Hann analysis window + exact WOLA COLA-normalized synthesis window (sum(w^2) = 1)
+    let i = 0u64
+    while i < n {
+        let w = 0.5 * (1.0 - std.f64.cos(TWO_PI_F64 * i.to_f64() / n.to_f64()))
+        s.ana_win[i] = w.to_f32()
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < n {
+        let denom = 0.0
+        let off = j % h
+        while off < n {
+            let wv = s.ana_win[off].to_f64()
+            denom = denom + wv * wv
+            off = off + h
+        }
+        s.syn_win[j] = if denom > 1.0e-12 { (s.ana_win[j].to_f64() / denom).to_f32() } else { 0.0f32 }
+        j = j + 1u64
+    }
+
+    s.in_ring = Vec.filled<f32>(ring_len, 0.0f32)
+    s.out_ring = Vec.filled<f32>(ring_len, 0.0f32)
+    s.time_buf = Vec.filled<f32>(n, 0.0f32)
+    s.spec_re = Vec.filled<f32>(n, 0.0f32)
+    s.spec_im = Vec.filled<f32>(n, 0.0f32)
+    s.reset()
+}
+
+pub fn StftProcessor.reset(mut s: StftProcessor) {
+    let i = 0u64
+    while i < s.in_ring.len() {
+        s.in_ring[i] = 0.0f32
+        s.out_ring[i] = 0.0f32
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < s.fft_size {
+        s.time_buf[k] = 0.0f32
+        s.spec_re[k] = 0.0f32
+        s.spec_im[k] = 0.0f32
+        k = k + 1u64
+    }
+    // Exact latency = N samples: read pointer trails write pointer by N samples
+    s.write_pos = s.fft_size
+    s.read_pos = 0u64
+    s.samples_since_hop = 0u64
+}
+
+pub fn StftProcessor.latency_samples(s: StftProcessor) -> u32 {
+    s.fft_size.to_u32()
+}
+
+/// Pushes one input sample and pops one latency-aligned synthesized output sample.
+/// Call `can_process_hop()` immediately after; when true, run `begin_hop()`, edit `spec_re`/`spec_im`,
+/// then call `commit_hop()`. Block-size invariant down to 1-sample blocks!
+@overflow(wrap)
+pub fn StftProcessor.tick_io(mut s: StftProcessor, input: f32) -> f32 {
+    let wp = s.write_pos & s.ring_mask
+    s.in_ring[wp] = input
+    s.write_pos = s.write_pos + 1u64
+    s.samples_since_hop = s.samples_since_hop + 1u64
+
+    let rp = s.read_pos & s.ring_mask
+    let out = s.out_ring[rp]
+    s.out_ring[rp] = 0.0f32
+    s.read_pos = s.read_pos + 1u64
+    out
+}
+
+pub fn StftProcessor.can_process_hop(s: StftProcessor) -> bool {
+    s.samples_since_hop >= s.hop_size
+}
+
+/// Windows the latest `N` samples (centered FFT-shift option = false: standard causal WOLA)
+/// and computes forward FFT into `s.spec_re` / `s.spec_im` (zero heap allocations).
+@overflow(wrap)
+pub fn StftProcessor.begin_hop(mut s: StftProcessor) {
+    let n = s.fft_size
+    let start = s.write_pos - n
+    let mask = s.ring_mask
+    let i = 0u64
+    while i < n {
+        s.time_buf[i] = s.in_ring[(start + i) & mask] * s.ana_win[i]
+        i = i + 1u64
+    }
+    let r = s.spec_re.view_of_mut()
+    let im = s.spec_im.view_of_mut()
+    s.fft.forward(s.time_buf.view_of(), mut r, mut im)
+}
+
+/// Inverse-transforms `s.spec_re` / `s.spec_im`, applies COLA synthesis window, and overlap-adds
+/// into `s.out_ring` at exact latency `N` (zero heap allocations).
+@overflow(wrap)
+pub fn StftProcessor.commit_hop(mut s: StftProcessor) {
+    let n = s.fft_size
+    let r = s.spec_re.view_of_mut()
+    let im = s.spec_im.view_of_mut()
+    let tb = s.time_buf.view_of_mut()
+    s.fft.inverse(mut r, mut im, mut tb)
+    // Overlap-add aligned so frame starting at (write_pos - N) exits at read_pos + (0..N)
+    let out_start = s.read_pos
+    let mask = s.ring_mask
+    let i = 0u64
+    while i < n {
+        let idx = (out_start + i) & mask
+        s.out_ring[idx] = s.out_ring[idx] + s.time_buf[i] * s.syn_win[i]
+        i = i + 1u64
+    }
+    s.samples_since_hop = s.samples_since_hop - s.hop_size
+}
+
+// ============================================================================
+// 4. Spectral Analysis Helpers (Onset Flux, Parabolic Peak, Cepstral Lifter)
+// ============================================================================
+
+/// Half-wave rectified spectral flux between current magnitudes and previous frame magnitudes.
+pub fn spectral_flux(cur_re: [f32], cur_im: [f32], mut prev_mag: [f32], bins: u64) -> f32 {
+    let flux = 0.0f32
+    let k = 1u64
+    while k < bins {
+        let m = std.f32.sqrt(cur_re[k] * cur_re[k] + cur_im[k] * cur_im[k])
+        let d = m - prev_mag[k]
+        if d > 0.0f32 { flux = flux + d }
+        prev_mag[k] = m
+        k = k + 1u64
+    }
+    flux
+}
+
+/// Parabolic log-magnitude peak bin offset in `[-0.5, +0.5]` for bin `k` given neighbors `a, b, c`.
+pub fn parabolic_peak_offset(mag_prev: f32, mag_mid: f32, mag_next: f32) -> f32 {
+    let eps = 1.0e-12f32
+    let a = std.f32.ln(if mag_prev > eps { mag_prev } else { eps })
+    let b = std.f32.ln(if mag_mid > eps { mag_mid } else { eps })
+    let c = std.f32.ln(if mag_next > eps { mag_next } else { eps })
+    let denom = a - 2.0f32 * b + c
+    if std.f32.abs(denom) < 1.0e-9f32 { return 0.0f32 }
+    blood_dsp_core.math.clamp_f32(0.5f32 * (a - c) / denom, -0.5f32, 0.5f32)
+}
+
+/// Smooths a log-magnitude spectral envelope with a simple low-quefrency moving average lifter.
+pub fn smooth_spectral_envelope(mag: [f32], mut env_out: [f32], bins: u64, radius: u64) {
+    let r = if radius < 1u64 { 1u64 } else { radius }
+    let k = 0u64
+    while k < bins {
+        let lo = if k > r { k - r } else { 0u64 }
+        let hi = if k + r + 1u64 < bins { k + r + 1u64 } else { bins }
+        let sum = 0.0f32
+        let j = lo
+        while j < hi {
+            sum = sum + mag[j]
+            j = j + 1u64
+        }
+        env_out[k] = sum / (hi - lo).to_f32()
+        k = k + 1u64
+    }
+}
+
+// ============================================================================
+// 5. PartitionedConvolver + Linear IrAsset (ReaperCap-sealed hot-swap!)
+// ============================================================================
+
+/// Linear heap-owned stereo impulse response asset — statically un-droppable on RT thread.
+pub linear struct IrAsset {
+    pub ir_l: Vec<f32>
+    pub ir_r: Vec<f32>
+    pub sample_rate: f64
+}
+
+pub fn IrAsset.new(move ir_l: Vec<f32>, move ir_r: Vec<f32>, sample_rate: f64) -> IrAsset {
+    IrAsset { ir_l: move ir_l, ir_r: move ir_r, sample_rate }
+}
+
+pub fn IrAsset.empty() -> IrAsset {
+    IrAsset { ir_l: Vec.new<f32>(), ir_r: Vec.new<f32>(), sample_rate: 48000.0 }
+}
+
+/// Non-RT destructor sealed behind `ReaperCap`.
+pub fn reclaim_ir_asset(_cap: blood_dsp_core.rt_sync.ReaperCap, move ir: IrAsset) {
+    let IrAsset { ir_l, ir_r, sample_rate: _ } = move ir
+    let _ = move ir_l
+    let _ = move ir_r
+}
+
+/// Single-partition zero-alloc overlap-save stereo FFT convolver (`block_size = N / 2`).
+pub struct PartitionedConvolver {
+    pub fft: RealFftF32
+    pub block_size: u64
+    pub ir_re_l: Vec<f32>
+    pub ir_im_l: Vec<f32>
+    pub ir_re_r: Vec<f32>
+    pub ir_im_r: Vec<f32>
+    pub in_l: Vec<f32>
+    pub in_r: Vec<f32>
+    pub out_l: Vec<f32>
+    pub out_r: Vec<f32>
+    pub scr_re: Vec<f32>
+    pub scr_im: Vec<f32>
+    pub scr_time: Vec<f32>
+    pub pos: u64
+}
+
+pub fn PartitionedConvolver.new(block_size: u64) -> PartitionedConvolver {
+    let b = if is_pow2(block_size) { block_size } else { 256u64 }
+    let n = b * 2u64
+    PartitionedConvolver {
+        fft: RealFftF32.new(n)
+        block_size: b
+        ir_re_l: Vec.filled<f32>(n, 1.0f32)
+        ir_im_l: Vec.filled<f32>(n, 0.0f32)
+        ir_re_r: Vec.filled<f32>(n, 1.0f32)
+        ir_im_r: Vec.filled<f32>(n, 0.0f32)
+        in_l: Vec.filled<f32>(n, 0.0f32)
+        in_r: Vec.filled<f32>(n, 0.0f32)
+        out_l: Vec.filled<f32>(b, 0.0f32)
+        out_r: Vec.filled<f32>(b, 0.0f32)
+        scr_re: Vec.filled<f32>(n, 0.0f32)
+        scr_im: Vec.filled<f32>(n, 0.0f32)
+        scr_time: Vec.filled<f32>(n, 0.0f32)
+        pos: 0u64
+    }
+}
+
+pub fn PartitionedConvolver.load_ir(mut c: PartitionedConvolver, ir: IrAsset) {
+    let n = c.block_size * 2u64
+    let i = 0u64
+    while i < n {
+        c.scr_time[i] = if i < c.block_size && i < ir.ir_l.len() { ir.ir_l[i] } else { 0.0f32 }
+        i = i + 1u64
+    }
+    let irl = c.ir_re_l.view_of_mut()
+    let iil = c.ir_im_l.view_of_mut()
+    c.fft.forward(c.scr_time.view_of(), mut irl, mut iil)
+    let j = 0u64
+    while j < n {
+        c.scr_time[j] = if j < c.block_size && j < ir.ir_r.len() { ir.ir_r[j] } else { 0.0f32 }
+        j = j + 1u64
+    }
+    let irr = c.ir_re_r.view_of_mut()
+    let iir = c.ir_im_r.view_of_mut()
+    c.fft.forward(c.scr_time.view_of(), mut irr, mut iir)
+}
+
+pub fn PartitionedConvolver.reset(mut c: PartitionedConvolver) {
+    let i = 0u64
+    while i < c.in_l.len() { c.in_l[i] = 0.0f32; c.in_r[i] = 0.0f32; i = i + 1u64 }
+    let j = 0u64
+    while j < c.block_size { c.out_l[j] = 0.0f32; c.out_r[j] = 0.0f32; j = j + 1u64 }
+    c.pos = 0u64
+}
+
+pub fn PartitionedConvolver.process_sample(mut c: PartitionedConvolver, l: f32, r: f32) -> (f32, f32) {
+    let b = c.block_size
+    let n = b * 2u64
+    c.in_l[b + c.pos] = l
+    c.in_r[b + c.pos] = r
+    let ol = c.out_l[c.pos]
+    let or_ = c.out_r[c.pos]
+    c.pos = c.pos + 1u64
+    if c.pos >= b {
+        // Convolve L via overlap-save
+        let sre = c.scr_re.view_of_mut()
+        let sim = c.scr_im.view_of_mut()
+        let stm = c.scr_time.view_of_mut()
+        c.fft.forward(c.in_l.view_of(), mut sre, mut sim)
+        let k = 0u64
+        while k <= b {
+            let ar = sre[k]; let ai = sim[k]
+            let br = c.ir_re_l[k]; let bi = c.ir_im_l[k]
+            sre[k] = ar * br - ai * bi
+            sim[k] = ar * bi + ai * br
+            k = k + 1u64
+        }
+        c.fft.inverse(mut sre, mut sim, mut stm)
+        let m = 0u64
+        while m < b {
+            c.out_l[m] = stm[b + m]
+            c.in_l[m] = c.in_l[b + m]
+            m = m + 1u64
+        }
+        // Convolve R
+        c.fft.forward(c.in_r.view_of(), mut sre, mut sim)
+        let k2 = 0u64
+        while k2 <= b {
+            let ar = sre[k2]; let ai = sim[k2]
+            let br = c.ir_re_r[k2]; let bi = c.ir_im_r[k2]
+            sre[k2] = ar * br - ai * bi
+            sim[k2] = ar * bi + ai * br
+            k2 = k2 + 1u64
+        }
+        c.fft.inverse(mut sre, mut sim, mut stm)
+        let m2 = 0u64
+        while m2 < b {
+            c.out_r[m2] = stm[b + m2]
+            c.in_r[m2] = c.in_r[b + m2]
+            m2 = m2 + 1u64
+        }
+        c.pos = 0u64
+    }
+    (ol, or_)
+}

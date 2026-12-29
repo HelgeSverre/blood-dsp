@@ -1,0 +1,725 @@
+namespace example.spectral_afterimage
+
+// Pure Blood `caps: []` `Spectral Afterimage` — 2->2 / 1->1 flexible mono/stereo STFT freeze/warp:
+//   - SIMD `RealFftF32` + centered COLA `StftProcessor` (N=2048 @ <=64kHz, N=4096 @ >64kHz, H=N/4)
+//   - 15 parameters matching exact Spectral Afterimage IDs (0..14)
+//   - 4-voice snapshot capture/evolution, frequency warp above Pivot, Body formant targets
+//     (Flat / Hollow / A-like / E-like), Low Anchor crossover, Hold infinite sustain (`tail = u32::MAX`)
+//   - Out-of-process safe `TripleBuffer<Spectrum160>` 160-band waterfall + `SpscU64Ring` CommandChannel
+//     (Capture / Clear work identically in Bitwig sandbox, AUv3, and Web — ZERO `WANT_DIRECT_ACCESS`!)
+//   - Accessible Tier-1 CPU GUI (`760x620` resizable) with deterministic 1x/2x PNG capture
+
+pub const PARAM_MEMORY: u32         = 0u32
+pub const PARAM_BEND: u32           = 1u32
+pub const PARAM_PIVOT: u32          = 2u32
+pub const PARAM_EVOLUTION_MODE: u32 = 3u32
+pub const PARAM_EVOLUTION_TIME: u32 = 4u32
+pub const PARAM_BODY_AMOUNT: u32    = 5u32
+pub const PARAM_BODY_TARGET: u32    = 6u32
+pub const PARAM_CAPTURE_MODE: u32   = 7u32
+pub const PARAM_ONSET_SENS: u32     = 8u32
+pub const PARAM_HOLD: u32           = 9u32
+pub const PARAM_LOW_ANCHOR: u32     = 10u32
+pub const PARAM_ANCHOR_CUTOFF: u32  = 11u32
+pub const PARAM_MIX: u32            = 12u32
+pub const PARAM_OUTPUT: u32         = 13u32
+pub const PARAM_BYPASS: u32         = 14u32
+pub const PARAM_COUNT: u32          = 15u32
+pub const STATE_SCHEMA_VER: u32     = 1u32
+
+pub const CMD_CAPTURE: u64          = 1u64
+pub const CMD_CLEAR: u64            = 2u64
+pub const SPECTRUM_BANDS: u64       = 160u64
+pub const MAX_SNAP_VOICES: u64      = 4u64
+pub const INFINITE_TAIL: u32        = 0xFFFF_FFFFu32
+
+const TWO_PI_F32: f32               = 6.2831853f32
+
+pub fn param_bounds_default(id: u32) -> (f64, f64, f64, bool, bool) {
+    // (min, max, default, is_log, is_discrete)
+    if id == PARAM_MEMORY         { return (0.10, 12.0, 3.0, true, false) }
+    if id == PARAM_BEND           { return (-1.0, 1.0, 0.15, false, false) }
+    if id == PARAM_PIVOT          { return (40.0, 2000.0, 110.0, true, false) }
+    if id == PARAM_EVOLUTION_MODE { return (0.0, 1.0, 1.0, false, true) }
+    if id == PARAM_EVOLUTION_TIME { return (0.02, 6.0, 0.75, true, false) }
+    if id == PARAM_BODY_AMOUNT    { return (0.0, 1.0, 0.0, false, false) }
+    if id == PARAM_BODY_TARGET    { return (0.0, 3.0, 1.0, false, true) }
+    if id == PARAM_CAPTURE_MODE   { return (0.0, 1.0, 1.0, false, true) }
+    if id == PARAM_ONSET_SENS     { return (0.0, 1.0, 0.5, false, false) }
+    if id == PARAM_HOLD           { return (0.0, 1.0, 0.0, false, true) }
+    if id == PARAM_LOW_ANCHOR     { return (0.0, 1.0, 1.0, false, true) }
+    if id == PARAM_ANCHOR_CUTOFF  { return (40.0, 400.0, 100.0, true, false) }
+    if id == PARAM_MIX            { return (0.0, 1.0, 0.35, false, false) }
+    if id == PARAM_OUTPUT         { return (-24.0, 12.0, -6.0, false, false) }
+    (0.0, 1.0, 0.0, false, true) // PARAM_BYPASS
+}
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let (lo, hi, def, is_log, is_disc) = param_bounds_default(id)
+    if id == PARAM_BYPASS {
+        return blood_dsp_params.spec.ParamSpec.bypass(id, "dpf_bypass", "Bypass")
+    }
+    let unit = if id == PARAM_MEMORY || id == PARAM_EVOLUTION_TIME { blood_dsp_params.spec.UnitKind.Seconds }
+        else if id == PARAM_PIVOT || id == PARAM_ANCHOR_CUTOFF { blood_dsp_params.spec.UnitKind.Hertz }
+        else if id == PARAM_OUTPUT { blood_dsp_params.spec.UnitKind.Decibels }
+        else { blood_dsp_params.spec.UnitKind.None }
+    let s = blood_dsp_params.spec.ParamSpec.linear(id, "param", "Param", "Afterimage", lo, hi, def, unit)
+    if is_log { s.scale = .Logarithmic }
+    if is_disc { s.scale = .Stepped; s.decimals = 0u8 }
+    s
+}
+
+pub fn transform_size_for(sample_rate: f64) -> u64 {
+    if sample_rate < 22050.0 || sample_rate > 192000.0 { return 0u64 }
+    if sample_rate <= 64000.0 { 2048u64 } else { 4096u64 }
+}
+
+/// Out-of-process wait-free 160-band log-spaced spectrum snapshot published via `TripleBuffer`.
+@derive(Copy)
+pub struct Spectrum160 {
+    pub bands: [f32; 160]
+    pub active_voices: u32
+    pub capture_count: u32
+    pub hold_active: bool
+}
+
+pub fn Spectrum160.empty() -> Spectrum160 {
+    Spectrum160 { bands: [0.0f32; 160], active_voices: 0u32, capture_count: 0u32, hold_active: false }
+}
+
+/// Pre-allocated spectral snapshot voice (zero RT allocations during capture/evolution).
+pub struct SnapshotVoice {
+    pub active: bool
+    pub retiring: bool
+    pub gain: f32
+    pub age_hops: f32
+    pub evol_hops: f32
+    pub mag_l: Vec<f32>
+    pub mag_r: Vec<f32>
+    pub phase_l: Vec<f32>
+    pub phase_r: Vec<f32>
+    pub dphase_l: Vec<f32>
+    pub dphase_r: Vec<f32>
+}
+
+pub fn SnapshotVoice.new(bins: u64) -> SnapshotVoice {
+    SnapshotVoice {
+        active: false
+        retiring: false
+        gain: 0.0f32
+        age_hops: 0.0f32
+        evol_hops: 10.0f32
+        mag_l: Vec.filled<f32>(bins, 0.0f32)
+        mag_r: Vec.filled<f32>(bins, 0.0f32)
+        phase_l: Vec.filled<f32>(bins, 0.0f32)
+        phase_r: Vec.filled<f32>(bins, 0.0f32)
+        dphase_l: Vec.filled<f32>(bins, 0.0f32)
+        dphase_r: Vec.filled<f32>(bins, 0.0f32)
+    }
+}
+
+pub fn SnapshotVoice.clear(mut v: SnapshotVoice) {
+    v.active = false
+    v.retiring = false
+    v.gain = 0.0f32
+    v.age_hops = 0.0f32
+}
+
+priv fn body_target_gain(target: i32, hz: f32) -> f32 {
+    if target == 0i32 { return 1.0f32 } // Flat
+    if target == 1i32 {
+        // Hollow: notch around 600 Hz, lift highs
+        let d = (hz - 600.0f32) / 350.0f32
+        return 0.35f32 + 0.85f32 * (1.0f32 - std.f32.exp(-(d * d)))
+    }
+    if target == 2i32 {
+        // A-like vowel formants (~730 Hz, 1090 Hz, 2440 Hz)
+        let d1 = (hz - 730.0f32) / 140.0f32
+        let d2 = (hz - 1090.0f32) / 180.0f32
+        let d3 = (hz - 2440.0f32) / 300.0f32
+        return 0.25f32 + 1.1f32 * std.f32.exp(-(d1 * d1)) + 0.7f32 * std.f32.exp(-(d2 * d2)) + 0.4f32 * std.f32.exp(-(d3 * d3))
+    }
+    // E-like vowel formants (~530 Hz, 1840 Hz, 2480 Hz)
+    let d1 = (hz - 530.0f32) / 120.0f32
+    let d2 = (hz - 1840.0f32) / 220.0f32
+    let d3 = (hz - 2480.0f32) / 300.0f32
+    0.25f32 + 1.0f32 * std.f32.exp(-(d1 * d1)) + 0.85f32 * std.f32.exp(-(d2 * d2)) + 0.5f32 * std.f32.exp(-(d3 * d3))
+}
+
+pub struct AfterimageDsp {
+    pub sample_rate: f64
+    pub channels: u32 // 1 = mono, 2 = stereo
+    pub supported: bool
+    pub fft_size: u64
+    pub hop_size: u64
+    pub bins: u64
+    pub params: [f64; 15]
+    pub stft_l: blood_dsp_core.spectral.StftProcessor
+    pub stft_r: blood_dsp_core.spectral.StftProcessor
+    pub dry_l: blood_dsp_core.delay.DelayLine
+    pub dry_r: blood_dsp_core.delay.DelayLine
+    pub prev_mag: Vec<f32>
+    pub prev_phase_l: Vec<f32>
+    pub prev_phase_r: Vec<f32>
+    pub flux_avg: f32
+    pub refractory_hops: u32
+    pub voices: Vec<SnapshotVoice>
+    pub next_voice_slot: u64
+    pub capture_count: u32
+    pub low_lp_l: f32
+    pub low_lp_r: f32
+    pub bypass_gain: f32
+    pub band_edges: [u64; 161]
+    pub latest_spectrum: Spectrum160
+    pub spectrum_dirty: bool
+}
+
+pub fn AfterimageDsp.new(sample_rate: f64, channels: u32) -> AfterimageDsp {
+    let p: [f64; 15] = [0.0; 15]
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let (_, _, def, _, _) = param_bounds_default(i)
+        p[i.to_u64()] = def
+        i = i + 1u32
+    }
+    let d = AfterimageDsp {
+        sample_rate: 48000.0
+        channels: if channels == 1u32 { 1u32 } else { 2u32 }
+        supported: true
+        fft_size: 2048u64
+        hop_size: 512u64
+        bins: 1025u64
+        params: p
+        stft_l: blood_dsp_core.spectral.StftProcessor.new(2048u64, 4u64)
+        stft_r: blood_dsp_core.spectral.StftProcessor.new(2048u64, 4u64)
+        dry_l: blood_dsp_core.delay.DelayLine.new(8192.0f32)
+        dry_r: blood_dsp_core.delay.DelayLine.new(8192.0f32)
+        prev_mag: Vec.new<f32>()
+        prev_phase_l: Vec.new<f32>()
+        prev_phase_r: Vec.new<f32>()
+        flux_avg: 0.0f32
+        refractory_hops: 0u32
+        voices: Vec.new<SnapshotVoice>()
+        next_voice_slot: 0u64
+        capture_count: 0u32
+        low_lp_l: 0.0f32
+        low_lp_r: 0.0f32
+        bypass_gain: 1.0f32
+        band_edges: [1u64; 161]
+        latest_spectrum: Spectrum160.empty()
+        spectrum_dirty: false
+    }
+    d.prepare(sample_rate, channels)
+    d
+}
+
+pub fn AfterimageDsp.prepare(mut d: AfterimageDsp, sample_rate: f64, channels: u32) {
+    d.sample_rate = sample_rate
+    d.channels = if channels == 1u32 { 1u32 } else { 2u32 }
+    let n = transform_size_for(sample_rate)
+    if n == 0u64 {
+        d.supported = false
+        d.fft_size = 0u64
+        d.hop_size = 0u64
+        d.bins = 0u64
+        return
+    }
+    d.supported = true
+    d.fft_size = n
+    d.hop_size = n / 4u64
+    d.bins = n / 2u64 + 1u64
+    d.stft_l.prepare(n, 4u64)
+    d.stft_r.prepare(n, 4u64)
+    d.dry_l.reset()
+    d.dry_r.reset()
+    d.prev_mag = Vec.filled<f32>(d.bins, 0.0f32)
+    d.prev_phase_l = Vec.filled<f32>(d.bins, 0.0f32)
+    d.prev_phase_r = Vec.filled<f32>(d.bins, 0.0f32)
+
+    let vs = Vec.with_capacity<SnapshotVoice>(MAX_SNAP_VOICES)
+    let vi = 0u64
+    while vi < MAX_SNAP_VOICES { vs.push(SnapshotVoice.new(d.bins)); vi = vi + 1u64 }
+    d.voices = move vs
+
+    // 160 log-spaced spectrum band edges (20 Hz .. 20 kHz)
+    let bins_per_hz = n.to_f64() / sample_rate
+    let nyq = d.bins - 1u64
+    let b = 0u64
+    while b <= SPECTRUM_BANDS {
+        let x = (b.to_f64() - 0.5) / 159.0
+        let hz = 20.0 * std.f64.exp2(x * std.f64.log2(1000.0))
+        let edge = std.f64.ceil(hz * bins_per_hz).to_u64()
+        let clamped = if edge < 1u64 { 1u64 } else if edge > nyq { nyq } else { edge }
+        d.band_edges[b] = clamped
+        b = b + 1u64
+    }
+    d.band_edges[0] = 1u64
+    d.reset()
+}
+
+pub fn AfterimageDsp.reset(mut d: AfterimageDsp) {
+    d.stft_l.reset()
+    d.stft_r.reset()
+    d.dry_l.reset()
+    d.dry_r.reset()
+    let i = 0u64
+    while i < d.prev_mag.len() {
+        d.prev_mag[i] = 0.0f32; d.prev_phase_l[i] = 0.0f32; d.prev_phase_r[i] = 0.0f32
+        i = i + 1u64
+    }
+    let vi = 0u64
+    while vi < d.voices.len() { d.voices[vi].clear(); vi = vi + 1u64 }
+    d.flux_avg = 0.0f32
+    d.refractory_hops = 0u32
+    d.next_voice_slot = 0u64
+    d.low_lp_l = 0.0f32
+    d.low_lp_r = 0.0f32
+    d.bypass_gain = if d.params[PARAM_BYPASS.to_u64()] >= 0.5 { 0.0f32 } else { 1.0f32 }
+    d.latest_spectrum = Spectrum160.empty()
+    d.spectrum_dirty = false
+}
+
+pub fn AfterimageDsp.latency_samples(d: AfterimageDsp) -> u32 {
+    if !d.supported { return 0u32 }
+    d.fft_size.to_u32()
+}
+
+pub fn AfterimageDsp.trigger_clear(mut d: AfterimageDsp) {
+    let vi = 0u64
+    while vi < d.voices.len() {
+        if d.voices[vi].active { d.voices[vi].retiring = true }
+        vi = vi + 1u64
+    }
+}
+
+priv fn capture_current_frame(mut d: AfterimageDsp, stereo: bool) {
+    let bins = d.bins
+    // Compute RMS energy to avoid capturing pure digital silence
+    let energy = 0.0f32
+    let k = 1u64
+    while k < bins {
+        let ml = d.stft_l.spec_re[k] * d.stft_l.spec_re[k] + d.stft_l.spec_im[k] * d.stft_l.spec_im[k]
+        energy = energy + ml
+        k = k + 1u64
+    }
+    if energy < 1.0e-8f32 { return }
+
+    let slot = d.next_voice_slot % MAX_SNAP_VOICES
+    d.next_voice_slot = d.next_voice_slot + 1u64
+    let hop_sec = d.hop_size.to_f64() / d.sample_rate
+    let ev_hops = (d.params[PARAM_EVOLUTION_TIME.to_u64()] / (if hop_sec > 1.0e-5 { hop_sec } else { 0.01 })).to_f32()
+    d.voices[slot].active = true
+    d.voices[slot].retiring = false
+    d.voices[slot].gain = 1.0f32
+    d.voices[slot].age_hops = 0.0f32
+    d.voices[slot].evol_hops = if ev_hops > 1.0f32 { ev_hops } else { 1.0f32 }
+
+    let b = 0u64
+    while b < bins {
+        let rl = d.stft_l.spec_re[b]; let il = d.stft_l.spec_im[b]
+        let ml = std.f32.sqrt(rl * rl + il * il)
+        let pl = std.f32.atan2(il, rl)
+        d.voices[slot].mag_l[b] = ml
+        d.voices[slot].phase_l[b] = pl
+        d.voices[slot].dphase_l[b] = pl - d.prev_phase_l[b]
+        if stereo {
+            let rr = d.stft_r.spec_re[b]; let ir = d.stft_r.spec_im[b]
+            let mr = std.f32.sqrt(rr * rr + ir * ir)
+            let pr = std.f32.atan2(ir, rr)
+            d.voices[slot].mag_r[b] = mr
+            d.voices[slot].phase_r[b] = pr
+            d.voices[slot].dphase_r[b] = pr - d.prev_phase_r[b]
+        }
+        b = b + 1u64
+    }
+    d.capture_count = d.capture_count + 1u32
+}
+
+priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
+    let stereo = d.channels >= 2u32
+    d.stft_l.begin_hop()
+    if stereo { d.stft_r.begin_hop() }
+
+    let bins = d.bins
+    let pm = d.prev_mag.view_of_mut()
+    let flux = blood_dsp_core.spectral.spectral_flux(
+        d.stft_l.spec_re.view_of(),
+        d.stft_l.spec_im.view_of(),
+        mut pm,
+        bins,
+    )
+    let want_onset_cap = false
+    let onset_mode = d.params[PARAM_CAPTURE_MODE.to_u64()] >= 0.5
+    if d.refractory_hops > 0u32 {
+        d.refractory_hops = d.refractory_hops - 1u32
+    } else if onset_mode {
+        let sens = d.params[PARAM_ONSET_SENS.to_u64()].to_f32()
+        let thresh = (3.5f32 - sens * 2.5f32) * (d.flux_avg + 0.5f32)
+        if flux > thresh {
+            want_onset_cap = true
+            let ref_h = std.f64.round(0.060 * d.sample_rate / d.hop_size.to_f64()).to_u32()
+            d.refractory_hops = if ref_h < 2u32 { 2u32 } else { ref_h }
+        }
+    }
+    d.flux_avg = d.flux_avg * 0.85f32 + flux * 0.15f32
+
+    if manual_capture || want_onset_cap {
+        capture_current_frame(mut d, stereo)
+    }
+
+    // Store current frame phase for next hop's phase delta
+    let pk = 0u64
+    while pk < bins {
+        d.prev_phase_l[pk] = std.f32.atan2(d.stft_l.spec_im[pk], d.stft_l.spec_re[pk])
+        if stereo {
+            d.prev_phase_r[pk] = std.f32.atan2(d.stft_r.spec_im[pk], d.stft_r.spec_re[pk])
+        }
+        pk = pk + 1u64
+    }
+
+    // Zero synthesis spectrum and accumulate all active warped snapshot voices!
+    let z = 0u64
+    while z < bins {
+        d.stft_l.spec_re[z] = 0.0f32; d.stft_l.spec_im[z] = 0.0f32
+        if stereo { d.stft_r.spec_re[z] = 0.0f32; d.stft_r.spec_im[z] = 0.0f32 }
+        z = z + 1u64
+    }
+
+    let hop_sec = d.hop_size.to_f64() / d.sample_rate
+    let mem_sec = blood_dsp_core.math.clamp_f64(d.params[PARAM_MEMORY.to_u64()], 0.10, 12.0)
+    // T60 decay factor per hop: exp(-6.907755 * hop_sec / mem_sec)
+    let hold = d.params[PARAM_HOLD.to_u64()] >= 0.5
+    let decay_hop = if hold { 1.0f32 } else { std.f64.exp(-6.907755278982137 * hop_sec / mem_sec).to_f32() }
+    let bend = d.params[PARAM_BEND.to_u64()].to_f32()
+    let pivot_bin = (d.params[PARAM_PIVOT.to_u64()] * d.fft_size.to_f64() / d.sample_rate).to_f32()
+    let over_tail = d.params[PARAM_EVOLUTION_MODE.to_u64()] >= 0.5
+    let body_amt = d.params[PARAM_BODY_AMOUNT.to_u64()].to_f32()
+    let body_tgt = std.f64.round(d.params[PARAM_BODY_TARGET.to_u64()]).to_i32()
+    let hz_per_bin = (d.sample_rate / d.fft_size.to_f64()).to_f32()
+
+    let active_cnt = 0u32
+    let vi = 0u64
+    while vi < d.voices.len() {
+        if d.voices[vi].active {
+            if d.voices[vi].retiring {
+                d.voices[vi].gain = d.voices[vi].gain * 0.55f32
+            } else {
+                d.voices[vi].gain = d.voices[vi].gain * decay_hop
+            }
+            if d.voices[vi].gain < 1.5e-5f32 {
+                d.voices[vi].clear()
+                vi = vi + 1u64
+                continue
+            }
+            active_cnt = active_cnt + 1u32
+            d.voices[vi].age_hops = d.voices[vi].age_hops + 1.0f32
+            let evo = if over_tail {
+                blood_dsp_core.math.clamp_f32(d.voices[vi].age_hops / d.voices[vi].evol_hops, 0.0f32, 1.0f32)
+            } else { 1.0f32 }
+            let cur_bend = bend * evo
+            let cur_body = body_amt * evo
+            let vgain = d.voices[vi].gain * 0.5f32
+
+            let b = 1u64
+            while b < bins - 1u64 {
+                let bf = b.to_f32()
+                let dst_b = b
+                if bf > pivot_bin && std.f32.abs(cur_bend) > 0.001f32 {
+                    let ratio = bf / (if pivot_bin > 1.0f32 { pivot_bin } else { 1.0f32 })
+                    let warped = pivot_bin * (1.0f32 + (ratio - 1.0f32) * (1.0f32 + cur_bend * 0.5f32))
+                    let wi = std.f32.round(warped).to_i64()
+                    if wi >= 1i64 && wi < (bins - 1u64).to_i64() { dst_b = wi.to_u64() }
+                }
+                let bgain = if cur_body > 0.001f32 {
+                    1.0f32 + cur_body * (body_target_gain(body_tgt, dst_b.to_f32() * hz_per_bin) - 1.0f32)
+                } else { 1.0f32 }
+                let g = vgain * bgain
+
+                let pl = d.voices[vi].phase_l[b] + d.voices[vi].dphase_l[b]
+                d.voices[vi].phase_l[b] = pl
+                let ml = d.voices[vi].mag_l[b] * g
+                d.stft_l.spec_re[dst_b] = d.stft_l.spec_re[dst_b] + ml * std.f32.cos(pl)
+                d.stft_l.spec_im[dst_b] = d.stft_l.spec_im[dst_b] + ml * std.f32.sin(pl)
+
+                if stereo {
+                    let pr = d.voices[vi].phase_r[b] + d.voices[vi].dphase_r[b]
+                    d.voices[vi].phase_r[b] = pr
+                    let mr = d.voices[vi].mag_r[b] * g
+                    d.stft_r.spec_re[dst_b] = d.stft_r.spec_re[dst_b] + mr * std.f32.cos(pr)
+                    d.stft_r.spec_im[dst_b] = d.stft_r.spec_im[dst_b] + mr * std.f32.sin(pr)
+                }
+                b = b + 1u64
+            }
+        }
+        vi = vi + 1u64
+    }
+
+    // Compute 160-band waterfall spectrum (ready for lock-free TripleBuffer publish!)
+    let inv_scale = 2.0f32 / d.fft_size.to_f32()
+    let band = 0u64
+    while band < SPECTRUM_BANDS {
+        let lo = d.band_edges[band]
+        let hi = d.band_edges[band + 1u64]
+        let max_p2 = 0.0f32
+        let k = lo
+        while k < hi && k < bins {
+            let p2l = d.stft_l.spec_re[k] * d.stft_l.spec_re[k] + d.stft_l.spec_im[k] * d.stft_l.spec_im[k]
+            if p2l > max_p2 { max_p2 = p2l }
+            if stereo {
+                let p2r = d.stft_r.spec_re[k] * d.stft_r.spec_re[k] + d.stft_r.spec_im[k] * d.stft_r.spec_im[k]
+                if p2r > max_p2 { max_p2 = p2r }
+            }
+            k = k + 1u64
+        }
+        d.latest_spectrum.bands[band] = blood_dsp_core.math.clamp_f32(std.f32.sqrt(max_p2) * inv_scale * 8.0f32, 0.0f32, 1.0f32)
+        band = band + 1u64
+    }
+    d.latest_spectrum.active_voices = active_cnt
+    d.latest_spectrum.capture_count = d.capture_count
+    d.latest_spectrum.hold_active = hold
+    d.spectrum_dirty = true
+
+    d.stft_l.commit_hop()
+    if stereo { d.stft_r.commit_hop() }
+}
+
+/// Processes one sample pair (or mono when `d.channels == 1`), zero heap allocations.
+pub fn AfterimageDsp.tick(mut d: AfterimageDsp, in_l: f32, in_r: f32, mut pending_capture: bool) -> (f32, f32) {
+    if !d.supported { return (in_l, in_r) }
+    let stereo = d.channels >= 2u32
+    let lat_f = d.fft_size.to_f32()
+
+    let dry_d_l = d.dry_l.tap_linear(lat_f)
+    let dry_d_r = if stereo { d.dry_r.tap_linear(lat_f) } else { dry_d_l }
+    d.dry_l.push(in_l)
+    if stereo { d.dry_r.push(in_r) }
+
+    let wet_l = d.stft_l.tick_io(in_l)
+    let wet_r = if stereo { d.stft_r.tick_io(in_r) } else { wet_l }
+
+    while d.stft_l.can_process_hop() {
+        process_spectral_hop(mut d, pending_capture)
+        pending_capture = false
+    }
+
+    // First-order Low Anchor crossover keeping dry lows intact below Anchor cutoff
+    let low_anchor = d.params[PARAM_LOW_ANCHOR.to_u64()] >= 0.5
+    let mix = d.params[PARAM_MIX.to_u64()].to_f32()
+    let out_gain = std.f64.exp2(d.params[PARAM_OUTPUT.to_u64()] / 6.020599913279624).to_f32()
+
+    let eff_l = dry_d_l * (1.0f32 - mix) + wet_l * mix
+    let eff_r = dry_d_r * (1.0f32 - mix) + wet_r * mix
+    if low_anchor {
+        let cut = d.params[PARAM_ANCHOR_CUTOFF.to_u64()]
+        let alpha = (1.0 - std.f64.exp(-6.283185307179586 * cut / d.sample_rate)).to_f32()
+        d.low_lp_l = blood_dsp_core.math.flush_denormal_f32(d.low_lp_l + alpha * (dry_d_l - d.low_lp_l))
+        eff_l = d.low_lp_l + (dry_d_l - d.low_lp_l) * (1.0f32 - mix) + wet_l * mix
+        if stereo {
+            d.low_lp_r = blood_dsp_core.math.flush_denormal_f32(d.low_lp_r + alpha * (dry_d_r - d.low_lp_r))
+            eff_r = d.low_lp_r + (dry_d_r - d.low_lp_r) * (1.0f32 - mix) + wet_r * mix
+        } else {
+            eff_r = eff_l
+        }
+    }
+
+    // Latency-aligned click-free bypass crossfade
+    let target_bp = if d.params[PARAM_BYPASS.to_u64()] >= 0.5 { 0.0f32 } else { 1.0f32 }
+    d.bypass_gain = d.bypass_gain + (target_bp - d.bypass_gain) * 0.01f32
+    let final_l = dry_d_l * (1.0f32 - d.bypass_gain) + eff_l * out_gain * d.bypass_gain
+    let final_r = dry_d_r * (1.0f32 - d.bypass_gain) + eff_r * out_gain * d.bypass_gain
+    (
+        blood_dsp_core.math.safe_output_f32(final_l, 4.0f32),
+        blood_dsp_core.math.safe_output_f32(final_r, 4.0f32),
+    )
+}
+
+// ============================================================================
+// Out-of-Process Safe Shared / Audio Pair (TripleBuffer + CommandChannel) & UI
+// ============================================================================
+
+pub linear struct AfterimageShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub latency: std.sync.Shared<std.sync.Atomic<u32>>
+    pub cmd_tx: blood_dsp_core.rt_sync.SpscU64Producer
+    pub spec_key: std.hot.BoxKey<Spectrum160>
+    pub spec_rx: blood_dsp_core.rt_sync.TripleReader<Spectrum160>
+    pub last_spectrum: Spectrum160
+}
+
+pub linear struct AfterimageAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub latency: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub last_gen: u64
+    pub dsp: AfterimageDsp
+    pub cmd_rx: Option<blood_dsp_core.rt_sync.SpscU64Consumer>
+    pub spec_key: std.hot.BoxKey<Spectrum160>
+    pub spec_tx: blood_dsp_core.rt_sync.TripleWriter<Spectrum160>
+    pub scratch_l: Vec<f32>
+    pub scratch_r: Vec<f32>
+    pub pending_capture: bool
+}
+
+pub fn create_pair() -> (AfterimageShared, AfterimageAudio) {
+    let store = std.sync.Shared.new(blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64()))
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        std.sync.Shared.with(store, { st => st.set_normalized_from(i.to_u64(), norm, .StateRestore) })
+        i = i + 1u32
+    }
+    let lat = std.sync.Shared.new(std.sync.Atomic.new(2048u32))
+    let (cmd_tx, cmd_rx) = blood_dsp_core.rt_sync.spsc_u64_pair(32u64)
+    let key = std.hot.box_key<Spectrum160>()
+    let (spec_tx, spec_rx) = blood_dsp_core.rt_sync.triple_buffer_pair<Spectrum160>(key, { => Spectrum160.empty() })
+
+    let shared = AfterimageShared {
+        store: std.sync.Shared.share(store)
+        latency: std.sync.Shared.share(lat)
+        cmd_tx: move cmd_tx
+        spec_key: key
+        spec_rx: move spec_rx
+        last_spectrum: Spectrum160.empty()
+    }
+    let audio_st = AfterimageAudio {
+        store: .Some(move store)
+        latency: .Some(move lat)
+        last_gen: 0u64
+        dsp: AfterimageDsp.new(48000.0, 2u32)
+        cmd_rx: .Some(move cmd_rx)
+        spec_key: key
+        spec_tx: move spec_tx
+        scratch_l: Vec.filled<f32>(4096u64, 0.0f32)
+        scratch_r: Vec.filled<f32>(4096u64, 0.0f32)
+        pending_capture: false
+    }
+    (move shared, move audio_st)
+}
+
+pub fn AfterimageAudio.empty_sentinel() -> AfterimageAudio {
+    AfterimageAudio {
+        store: .None
+        latency: .None
+        last_gen: 0u64
+        dsp: AfterimageDsp.new(48000.0, 1u32)
+        cmd_rx: .None
+        spec_key: std.hot.box_key<Spectrum160>()
+        spec_tx: blood_dsp_core.rt_sync.TripleWriter.empty<Spectrum160>()
+        scratch_l: Vec.new<f32>()
+        scratch_r: Vec.new<f32>()
+        pending_capture: false
+    }
+}
+
+pub fn AfterimageShared.destroy(move s: AfterimageShared) {
+    let AfterimageShared { store, latency, cmd_tx, spec_key, spec_rx, last_spectrum: _ } = move s
+    let _ = spec_key
+    cmd_tx.close()
+    spec_rx.close_off_rt()
+    store.release()
+    latency.release()
+}
+
+pub fn AfterimageAudio.destroy(move a: AfterimageAudio) {
+    let AfterimageAudio { store, latency, last_gen: _, dsp, cmd_rx, spec_key, spec_tx, scratch_l, scratch_r, pending_capture: _ } = move a
+    let _ = move dsp; let _ = move scratch_l; let _ = move scratch_r; let _ = spec_key
+    match move cmd_rx { .Some(c) => c.close(), .None => {} }
+    spec_tx.destroy_off_rt()
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move latency { .Some(l) => l.release(), .None => {} }
+}
+
+pub fn AfterimageShared.send_command(s: AfterimageShared, cmd: u64) -> bool {
+    s.cmd_tx.try_push(cmd)
+}
+
+pub fn AfterimageShared.poll_spectrum(mut s: AfterimageShared) -> bool {
+    let got = false
+    let latest = s.last_spectrum
+    if s.spec_rx.try_read(s.spec_key, { sp => latest = sp; got = true }) {
+        s.last_spectrum = latest
+    }
+    got
+}
+
+pub fn AfterimageShared.get_param_plain(s: AfterimageShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn AfterimageShared.set_param_plain(s: AfterimageShared, id: u32, plain: f64) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let spec = param_spec_of(id)
+    let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .PluginUi) })
+    true
+}
+
+pub fn encode_state_payload(s: AfterimageShared) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(PARAM_COUNT.to_u64() * 4u64)
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let v = match s.get_param_plain(i) { .Some(x) => x.to_f32(), .None => 0.0f32 }
+        let b = v.to_bits()
+        out.push((b & 0xFFu32).to_u8())
+        out.push(((b >> 8u32) & 0xFFu32).to_u8())
+        out.push(((b >> 16u32) & 0xFFu32).to_u8())
+        out.push(((b >> 24u32) & 0xFFu32).to_u8())
+        i = i + 1u32
+    }
+    out
+}
+
+pub fn decode_state_payload(s: AfterimageShared, payload: [u8]) -> bool {
+    if payload.len() < PARAM_COUNT.to_u64() * 4u64 { return false }
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let off = i.to_u64() * 4u64
+        let bits = payload[off].to_u32()
+            | (payload[off + 1u64].to_u32() << 8u32)
+            | (payload[off + 2u64].to_u32() << 16u32)
+            | (payload[off + 3u64].to_u32() << 24u32)
+        let _ = s.set_param_plain(i, std.f32.from_bits(bits).to_f64())
+        i = i + 1u32
+    }
+    true
+}
+
+/// Renders the Tier-1 CPU GUI (`760x620` @ `scale`) with live 160-band waterfall & Capture/Clear controls.
+pub fn render_ui_png(s: AfterimageShared, scale: f32) -> Vec<u8> {
+    let theme = blood_dsp_ui.scene.ThemePalette.for_kind(.DefaultDark)
+    let fb = blood_dsp_ui.scene.FrameBuffers.new(760u32, 620u32, theme.bg)
+    blood_dsp_ui.widgets.draw_panel(mut fb, blood_dsp_ui.scene.Rect.new(12.0f32, 12.0f32, 736.0f32, 54.0f32), 8.0f32, theme)
+    fb.push_text(26.0f32, 26.0f32, 1.8f32, theme.text, "SPECTRAL AFTERIMAGE")
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(430.0f32, 22.0f32, 92.0f32, 32.0f32), true, false, "CAPTURE", theme)
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(532.0f32, 22.0f32, 86.0f32, 32.0f32), false, false, "CLEAR", theme)
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(628.0f32, 22.0f32, 84.0f32, 32.0f32), s.last_spectrum.hold_active, false, "HOLD", theme)
+
+    // 160-band waterfall spectrum panel
+    let wf = blood_dsp_ui.scene.Rect.new(20.0f32, 82.0f32, 720.0f32, 260.0f32)
+    blood_dsp_ui.widgets.draw_panel(mut fb, wf, 6.0f32, theme)
+    let bw = wf.w / 160.0f32
+    let b = 0u64
+    while b < SPECTRUM_BANDS {
+        let mag = s.last_spectrum.bands[b]
+        let bh = mag * (wf.h - 12.0f32)
+        if bh > 1.0f32 {
+            let red = blood_dsp_ui.scene.Color.rgb(239u8, 68u8, 68u8)
+            fb.push_quad(blood_dsp_ui.scene.QuadInst {
+                rect: blood_dsp_ui.scene.Rect.new(wf.x + b.to_f32() * bw, wf.y + wf.h - bh - 4.0f32, bw, bh)
+                radius: 0.0f32
+                border_width: 0.0f32
+                top_color: red
+                bottom_color: red
+                border_color: blood_dsp_ui.scene.Color.rgba(0u8, 0u8, 0u8, 0u8)
+                clip_idx: -1i32
+            })
+        }
+        b = b + 1u64
+    }
+    let r = blood_dsp_ui_cpu.raster.CpuRenderer.new(760u32, 620u32, scale)
+    let _ = r.render(fb, true)
+    blood_dsp_ui_cpu.png.encode_bgra_png(r.color_buf.view_of(), r.phys_w, r.phys_h)
+}

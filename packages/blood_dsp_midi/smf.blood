@@ -1,0 +1,305 @@
+namespace blood_dsp_midi.smf
+
+// Zero-dependency RP-001 Standard MIDI File (SMF Format 0) writer & reader (`caps: []`).
+// Powers `NineOhNine` `.mid` drag-out and hardware bank `.mid` SysEx export!
+
+/// Encodes an unsigned 28-bit integer as MIDI Variable-Length Quantity (1..4 bytes).
+pub fn encode_smf_vlq(val: u32, mut out: Vec<u8>) {
+    let v = val & 0x0FFF_FFFFu32
+    let buf: [u8; 4] = [0u8; 4]
+    let len = 1u64
+    buf[0] = (v & 0x7Fu32).to_u8()
+    let rem = v >> 7u32
+    while rem > 0u32 && len < 4u64 {
+        buf[len] = ((rem & 0x7Fu32) | 0x80u32).to_u8()
+        rem = rem >> 7u32
+        len = len + 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(buf[i])
+    }
+}
+
+/// Decodes a MIDI VLQ starting at `pos`, returning `(value, next_pos)`.
+pub fn decode_smf_vlq(bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    let v = 0u32
+    let p = pos
+    let count = 0u32
+    while p < bytes.len() && count < 4u32 {
+        let b = bytes[p]
+        p = p + 1u64
+        v = (v << 7u32) | (b & 0x7Fu8).to_u32()
+        count = count + 1u32
+        if (b & 0x80u8) == 0u8 {
+            return .Some((v, p))
+        }
+    }
+    .None
+}
+
+priv fn push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+@derive(Copy, Eq)
+pub struct SmfNoteEvent {
+    pub tick: u32
+    pub is_on: bool
+    pub channel: u8
+    pub note: u8
+    pub velocity: u8
+}
+
+/// Format-0 single-track SMF builder with automatic tick sorting & exact delta-time VLQ encoding.
+pub struct SmfWriter {
+    pub ppqn: u16
+    pub track_name: Vec<u8>
+    pub tempo_us_per_quarter: u32
+    pub tsig_num: u8
+    pub tsig_denom_pow2: u8
+    pub notes: Vec<SmfNoteEvent>
+    pub sysex_ticks: Vec<u32>
+    pub sysex_offsets: Vec<u64>
+    pub sysex_lens: Vec<u64>
+    pub sysex_arena: Vec<u8>
+}
+
+pub fn SmfWriter.new(ppqn: u16) -> SmfWriter {
+    let q = if ppqn == 0u16 { 480u16 } else { ppqn }
+    SmfWriter {
+        ppqn: q
+        track_name: Vec.new<u8>()
+        tempo_us_per_quarter: 500000u32 // 120 BPM
+        tsig_num: 4u8
+        tsig_denom_pow2: 2u8 // 4/4
+        notes: Vec.new<SmfNoteEvent>()
+        sysex_ticks: Vec.new<u32>()
+        sysex_offsets: Vec.new<u64>()
+        sysex_lens: Vec.new<u64>()
+        sysex_arena: Vec.new<u8>()
+    }
+}
+
+pub fn SmfWriter.set_track_name(mut w: SmfWriter, name: [u8]) {
+    w.track_name = Vec.with_capacity<u8>(name.len())
+    let i = 0u64
+    while i < name.len() { w.track_name.push(name[i]); i = i + 1u64 }
+}
+
+pub fn SmfWriter.set_tempo_bpm(mut w: SmfWriter, bpm: f64) {
+    let clamped = blood_dsp_core.math.clamp_f64(bpm, 20.0, 360.0)
+    w.tempo_us_per_quarter = std.f64.round(60_000_000.0 / clamped).to_u32()
+}
+
+pub fn SmfWriter.set_time_sig(mut w: SmfWriter, num: u8, denom_pow2: u8) {
+    w.tsig_num = if num == 0u8 { 4u8 } else { num }
+    w.tsig_denom_pow2 = denom_pow2
+}
+
+pub fn SmfWriter.add_note(
+    mut w: SmfWriter,
+    start_tick: u32,
+    duration_ticks: u32,
+    channel: u8,
+    note: u8,
+    velocity: u8,
+) {
+    let ch = channel & 0x0Fu8
+    let k = note & 0x7Fu8
+    let vel = if velocity == 0u8 { 1u8 } else { velocity & 0x7Fu8 }
+    let dur = if duration_ticks == 0u32 { 1u32 } else { duration_ticks }
+    w.notes.push(SmfNoteEvent { tick: start_tick, is_on: true, channel: ch, note: k, velocity: vel })
+    w.notes.push(SmfNoteEvent { tick: start_tick + dur, is_on: false, channel: ch, note: k, velocity: 0u8 })
+}
+
+/// Appends a complete SysEx message (`0xF0 ... 0xF7`) at `tick`.
+pub fn SmfWriter.add_sysex(mut w: SmfWriter, tick: u32, msg: [u8]) {
+    if msg.len() < 2u64 || msg[0] != 0xF0u8 || msg[msg.len() - 1u64] != 0xF7u8 { return }
+    let off = w.sysex_arena.len()
+    let i = 1u64 // SMF `F0 <len> <payload..F7>` strips leading 0xF0
+    while i < msg.len() {
+        w.sysex_arena.push(msg[i])
+        i = i + 1u64
+    }
+    w.sysex_ticks.push(tick)
+    w.sysex_offsets.push(off)
+    w.sysex_lens.push(msg.len() - 1u64)
+}
+
+/// Finalizes into a complete RP-001 Standard MIDI File byte buffer (`MThd` + `MTrk`).
+pub fn SmfWriter.build(w: SmfWriter, end_tick: u32) -> Vec<u8> {
+    // Stable insertion sort on note events (NoteOff before NoteOn at identical tick)
+    let sorted = Vec.with_capacity<SmfNoteEvent>(w.notes.len())
+    let i = 0u64
+    while i < w.notes.len() { sorted.push(w.notes[i]); i = i + 1u64 }
+    let a = 1u64
+    while a < sorted.len() {
+        let key = sorted[a]
+        let b = a
+        while b > 0u64 {
+            let prev = sorted[b - 1u64]
+            let after = prev.tick > key.tick || (prev.tick == key.tick && prev.is_on && !key.is_on)
+            if !after { break }
+            sorted[b] = prev
+            b = b - 1u64
+        }
+        sorted[b] = key
+        a = a + 1u64
+    }
+
+    let trk = Vec.with_capacity<u8>(256u64 + sorted.len() * 6u64 + w.sysex_arena.len())
+
+    // Meta 0x03 Track Name
+    if w.track_name.len() > 0u64 {
+        trk.push(0x00u8); trk.push(0xFFu8); trk.push(0x03u8)
+        encode_smf_vlq(w.track_name.len().to_u32(), mut trk)
+        let ti = 0u64
+        while ti < w.track_name.len() { trk.push(w.track_name[ti]); ti = ti + 1u64 }
+    }
+    // Meta 0x51 Set Tempo (3 bytes big-endian microseconds/quarter)
+    trk.push(0x00u8); trk.push(0xFFu8); trk.push(0x51u8); trk.push(0x03u8)
+    trk.push(((w.tempo_us_per_quarter >> 16u32) & 0xFFu32).to_u8())
+    trk.push(((w.tempo_us_per_quarter >> 8u32) & 0xFFu32).to_u8())
+    trk.push((w.tempo_us_per_quarter & 0xFFu32).to_u8())
+
+    // Meta 0x58 Time Signature
+    trk.push(0x00u8); trk.push(0xFFu8); trk.push(0x58u8); trk.push(0x04u8)
+    trk.push(w.tsig_num)
+    trk.push(w.tsig_denom_pow2)
+    trk.push(24u8)
+    trk.push(8u8)
+
+    // Merge sorted notes and SysEx events chronologically
+    let last_tick = 0u32
+    let ni = 0u64
+    let si = 0u64
+    while ni < sorted.len() || si < w.sysex_ticks.len() {
+        let take_note = if ni >= sorted.len() {
+            false
+        } else if si >= w.sysex_ticks.len() {
+            true
+        } else {
+            sorted[ni].tick <= w.sysex_ticks[si]
+        }
+        if take_note {
+            let ev = sorted[ni]
+            ni = ni + 1u64
+            let delta = if ev.tick >= last_tick { ev.tick - last_tick } else { 0u32 }
+            last_tick = ev.tick
+            encode_smf_vlq(delta, mut trk)
+            let status = if ev.is_on { 0x90u8 | ev.channel } else { 0x80u8 | ev.channel }
+            trk.push(status)
+            trk.push(ev.note)
+            trk.push(ev.velocity)
+        } else {
+            let st = w.sysex_ticks[si]
+            let off = w.sysex_offsets[si]
+            let ln = w.sysex_lens[si]
+            si = si + 1u64
+            let delta = if st >= last_tick { st - last_tick } else { 0u32 }
+            last_tick = st
+            encode_smf_vlq(delta, mut trk)
+            trk.push(0xF0u8)
+            encode_smf_vlq(ln.to_u32(), mut trk)
+            let k = 0u64
+            while k < ln { trk.push(w.sysex_arena[off + k]); k = k + 1u64 }
+        }
+    }
+
+    // End of Track (Meta 0x2F)
+    let eot_delta = if end_tick > last_tick { end_tick - last_tick } else { 0u32 }
+    encode_smf_vlq(eot_delta, mut trk)
+    trk.push(0xFFu8); trk.push(0x2Fu8); trk.push(0x00u8)
+
+    // Assemble MThd + MTrk
+    let out = Vec.with_capacity<u8>(22u64 + trk.len())
+    out.push(0x4Du8); out.push(0x54u8); out.push(0x68u8); out.push(0x64u8) // "MThd"
+    push_be32(mut out, 6u32)
+    push_be16(mut out, 0u16) // Format 0
+    push_be16(mut out, 1u16) // 1 track
+    push_be16(mut out, w.ppqn)
+
+    out.push(0x4Du8); out.push(0x54u8); out.push(0x72u8); out.push(0x6Bu8) // "MTrk"
+    push_be32(mut out, trk.len().to_u32())
+    let k = 0u64
+    while k < trk.len() { out.push(trk[k]); k = k + 1u64 }
+    out
+}
+
+/// Validates an SMF header and parses NoteOn/NoteOff events from Track 0.
+pub fn parse_smf_notes(bytes: [u8]) -> Option<(u16, Vec<SmfNoteEvent>)> {
+    if bytes.len() < 22u64 { return .None }
+    if bytes[0] != 0x4Du8 || bytes[1] != 0x54u8 || bytes[2] != 0x68u8 || bytes[3] != 0x64u8 { return .None }
+    let ppqn = (bytes[12].to_u16() << 8u16) | bytes[13].to_u16()
+    if bytes[14] != 0x4Du8 || bytes[15] != 0x54u8 || bytes[16] != 0x72u8 || bytes[17] != 0x6Bu8 { return .None }
+    let trk_len = (bytes[18].to_u64() << 24u64) | (bytes[19].to_u64() << 16u64)
+                | (bytes[20].to_u64() << 8u64) | bytes[21].to_u64()
+    if 22u64 + trk_len > bytes.len() { return .None }
+
+    let end = 22u64 + trk_len
+    let p = 22u64
+    let tick = 0u32
+    let run_status = 0u8
+    let notes = Vec.new<SmfNoteEvent>()
+
+    while p < end {
+        let (delta, np) = match decode_smf_vlq(bytes, p) {
+            .Some(pair) => pair
+            .None => return .None
+        }
+        tick = tick + delta
+        p = np
+        if p >= end { break }
+        let st = bytes[p]
+        if (st & 0x80u8) != 0u8 {
+            p = p + 1u64
+            if st < 0xF0u8 { run_status = st }
+        } else {
+            st = run_status
+        }
+        if st == 0xFFu8 {
+            if p >= end { return .None }
+            let meta_t = bytes[p]; p = p + 1u64
+            let (mlen, mp) = match decode_smf_vlq(bytes, p) {
+                .Some(pair) => pair
+                .None => return .None
+            }
+            p = mp + mlen.to_u64()
+            if meta_t == 0x2Fu8 { break }
+        } else if st == 0xF0u8 || st == 0xF7u8 {
+            let (slen, sp) = match decode_smf_vlq(bytes, p) {
+                .Some(pair) => pair
+                .None => return .None
+            }
+            p = sp + slen.to_u64()
+        } else {
+            let hi = st & 0xF0u8
+            let ch = st & 0x0Fu8
+            if hi == 0xC0u8 || hi == 0xD0u8 {
+                if p >= end { return .None }
+                p = p + 1u64
+            } else if hi == 0x80u8 || hi == 0x90u8 || hi == 0xA0u8 || hi == 0xB0u8 || hi == 0xE0u8 {
+                if p + 1u64 >= end { return .None }
+                let d1 = bytes[p]; let d2 = bytes[p + 1u64]; p = p + 2u64
+                if hi == 0x90u8 && d2 > 0u8 {
+                    notes.push(SmfNoteEvent { tick, is_on: true, channel: ch, note: d1, velocity: d2 })
+                } else if hi == 0x80u8 || (hi == 0x90u8 && d2 == 0u8) {
+                    notes.push(SmfNoteEvent { tick, is_on: false, channel: ch, note: d1, velocity: d2 })
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some((ppqn, move notes))
+}

@@ -1,0 +1,100 @@
+namespace blood_dsp_hw.echo
+
+// 2-Layer Echo-Loop Suppressor + 4-Flag Anti-Loop Routing Defaults (`08-sysex-and-hardware-editors.md` §5.2 & §6.3).
+
+/// Asymmetric 4-flag anti-loop MIDI/SysEx routing defaults.
+@derive(Copy, Eq)
+pub struct SysExRoutingDefaults {
+    pub midi_daw_sysex: bool   // false: block DAW-routed SysEx echo loops
+    pub midi_hw_sysex: bool    // true:  direct OS MidiHardware SysEx I/O
+    pub midi_hw_notes: bool    // false: avoid double-triggering notes via HW port
+    pub midi_daw_notes: bool   // true:  notes & CCs flow through DAW track
+}
+
+pub fn SysExRoutingDefaults.hardware_editor() -> SysExRoutingDefaults {
+    SysExRoutingDefaults {
+        midi_daw_sysex: false
+        midi_hw_sysex: true
+        midi_hw_notes: false
+        midi_daw_notes: true
+    }
+}
+
+/// Layer 1: Only `.PluginUi`, `.DawAutomation`, and authorized `.StateRestore` enqueue to HW TX.
+/// `.HardwarePanel` and `.BulkSync` NEVER re-enqueue to hardware TX (eliminating feedback loops!).
+pub fn should_enqueue_hw_tx(src: blood_dsp_params.store.ParamSource) -> bool {
+    match src {
+        .PluginUi => true
+        .DawAutomation => true
+        .StateRestore => true
+        .HardwarePanel => false
+        .BulkSync => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EchoGuardEntry {
+    pub param_id: u32
+    pub last_tx_raw: u16
+    pub tx_time_ms: u64
+    pub active: bool
+}
+
+/// Layer 2: Per-parameter TX shadow window suppressing exact Soft-Thru echoes within
+/// `window_ms` (150 ms USB / 350 ms DIN), while immediately accepting differing physical knob turns!
+pub struct EchoSuppressor {
+    pub entries: Vec<EchoGuardEntry>
+    pub window_ms: u64
+}
+
+pub fn EchoSuppressor.new(slot_count: u64, window_ms: u64) -> EchoSuppressor {
+    let cap = if slot_count == 0u64 { 256u64 } else { slot_count }
+    let win = if window_ms == 0u64 { 150u64 } else { window_ms }
+    EchoSuppressor {
+        entries: Vec.filled<EchoGuardEntry>(
+            cap,
+            EchoGuardEntry { param_id: 0u32, last_tx_raw: 0u16, tx_time_ms: 0u64, active: false },
+        )
+        window_ms: win
+    }
+}
+
+pub fn EchoSuppressor.record_tx(mut e: EchoSuppressor, slot_idx: u64, param_id: u32, raw_val: u16, now_ms: u64) {
+    if slot_idx >= e.entries.len() { return }
+    e.entries[slot_idx] = EchoGuardEntry {
+        param_id
+        last_tx_raw: raw_val
+        tx_time_ms: now_ms
+        active: true
+    }
+}
+
+/// Returns `true` if the inbound hardware RX message is a Soft-Thru echo that MUST be dropped.
+/// Returns `false` (and clears the guard immediately!) if the user turned a physical knob (`rx_raw != last_tx_raw`)
+/// or the shadow window elapsed.
+pub fn EchoSuppressor.should_suppress_rx(
+    mut e: EchoSuppressor,
+    slot_idx: u64,
+    param_id: u32,
+    rx_raw: u16,
+    now_ms: u64,
+    ui_knob_held: bool,
+) -> bool {
+    if slot_idx >= e.entries.len() { return false }
+    let g = e.entries[slot_idx]
+    if !g.active || g.param_id != param_id { return false }
+    let elapsed = if now_ms >= g.tx_time_ms { now_ms - g.tx_time_ms } else { 0u64 }
+    if elapsed > e.window_ms {
+        e.entries[slot_idx].active = false
+        return false
+    }
+    if rx_raw == g.last_tx_raw {
+        return true // Exact Soft-Thru echo -> suppress!
+    }
+    if ui_knob_held {
+        return true // User still dragging UI knob -> don't fight cursor
+    }
+    // Physical hardware knob moved to a new value -> clear guard and accept immediately!
+    e.entries[slot_idx].active = false
+    false
+}
