@@ -1,0 +1,239 @@
+namespace blood_dsp_cabi.bridge
+
+/// Indirect host stream vtable (loops on partial read/write calls per CLAP buffered-stream rules).
+/// `@ptr` lowers `[u8]` / `mut [u8]` to flat `const uint8_t *` / `uint8_t *`, matching
+/// `BloodStreamV1.{read,write}(void *ctx, ... uint64_t)` on both 64-bit native and wasm32!
+extern service HostStreamVtable {
+    @indirect priv fn call_read(fp: u64, ctx: std.ffi.Ptr<u8>, @ptr mut buf: [u8], cap: u64) -> i64
+    @indirect priv fn call_write(fp: u64, ctx: std.ffi.Ptr<u8>, @ptr buf: [u8], len: u64) -> i64
+}
+
+pub const BDSP_HEADER_LEN: u64 = 16u64 // "BDSP"(4) + schema_ver(4) + payload_len(4) + crc32(4)
+pub const BDSP_FOOTER_LEN: u64 = 4u64  // "ENDS"(4)
+pub const BDSP_MAX_PAYLOAD: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+/// Encodes a versioned `"BDSP"` framed state blob:
+///   [0..4]   "BDSP"
+///   [4..8]   schema_ver (u32 LE)
+///   [8..12]  payload_len (u32 LE)
+///   [12..16] crc32_ieee(payload) (u32 LE)
+///   [16..16+N] payload bytes
+///   [16+N..20+N] "ENDS"
+pub fn encode_bdsp_frame(schema_ver: u32, payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let crc = blood_dsp_core.math.crc32_ieee(payload)
+    let out = Vec.with_capacity<u8>(BDSP_HEADER_LEN + n + BDSP_FOOTER_LEN)
+    // "BDSP"
+    out.push(66u8)
+    out.push(68u8)
+    out.push(83u8)
+    out.push(80u8)
+    push_u32_le(mut out, schema_ver)
+    push_u32_le(mut out, n.to_u32())
+    push_u32_le(mut out, crc)
+    let i = 0u64
+    while i < n {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    // "ENDS"
+    out.push(69u8)
+    out.push(78u8)
+    out.push(68u8)
+    out.push(83u8)
+    out
+}
+
+/// Validates and decodes a `"BDSP"` framed state blob.
+/// Rejects wrong magic, truncated frames, bad CRC-32, or missing `"ENDS"` footer!
+pub fn decode_bdsp_frame(frame: [u8]) -> Option<(u32, Vec<u8>)> {
+    if frame.len() < BDSP_HEADER_LEN + BDSP_FOOTER_LEN {
+        return .None
+    }
+    if frame[0] != 66u8 || frame[1] != 68u8 || frame[2] != 83u8 || frame[3] != 80u8 {
+        return .None
+    }
+    let schema_ver = read_u32_le(frame, 4u64)
+    let payload_len = read_u32_le(frame, 8u64).to_u64()
+    let expected_crc = read_u32_le(frame, 12u64)
+    if payload_len > BDSP_MAX_PAYLOAD {
+        return .None
+    }
+    if frame.len() != BDSP_HEADER_LEN + payload_len + BDSP_FOOTER_LEN {
+        return .None
+    }
+    let footer_off = BDSP_HEADER_LEN + payload_len
+    if frame[footer_off] != 69u8
+        || frame[footer_off + 1u64] != 78u8
+        || frame[footer_off + 2u64] != 68u8
+        || frame[footer_off + 3u64] != 83u8
+    {
+        return .None
+    }
+    let payload = Vec.with_capacity<u8>(payload_len)
+    let i = 0u64
+    while i < payload_len {
+        payload.push(frame[BDSP_HEADER_LEN + i])
+        i = i + 1u64
+    }
+    let actual_crc = blood_dsp_core.math.crc32_ieee(payload.view_of())
+    if actual_crc != expected_crc {
+        return .None
+    }
+    .Some((schema_ver, move payload))
+}
+
+/// Writes `bytes` completely through `BloodStreamV1.write_fn`, looping on partial writes.
+pub fn stream_write_all(stream: blood_dsp_cabi.abi.BloodStreamV1, bytes: [u8]) -> bool
+    needs { std.Unsafe, HostStreamVtable }
+{
+    let fp = std.ffi.Ptr.raw(stream.write_fn)
+    if fp == 0u64 { return false }
+    let total = bytes.len()
+    let off = 0u64
+    while off < total {
+        let rem = total - off
+        let n = HostStreamVtable.call_write(fp, stream.ctx, bytes[off..total], rem)
+        if n <= 0i64 { return false }
+        off = off + n.to_u64()
+    }
+    true
+}
+
+/// Reads an exact byte count through `BloodStreamV1.read_fn`, looping on partial reads (incl. 1-byte chunks!).
+pub fn stream_read_exact(stream: blood_dsp_cabi.abi.BloodStreamV1, count: u64) -> Option<Vec<u8>>
+    needs { std.Unsafe, HostStreamVtable }
+{
+    let fp = std.ffi.Ptr.raw(stream.read_fn)
+    if fp == 0u64 { return .None }
+    let buf = Vec.filled<u8>(count, 0u8)
+    let off = 0u64
+    while off < count {
+        let rem = count - off
+        let n = HostStreamVtable.call_read(fp, stream.ctx, mut buf.slice_mut(off, count), rem)
+        if n <= 0i64 { return .None }
+        off = off + n.to_u64()
+    }
+    .Some(move buf)
+}
+
+/// Reads and validates a full `"BDSP"` frame directly from `BloodStreamV1` without over-reading past EOF!
+pub fn stream_read_bdsp_frame(stream: blood_dsp_cabi.abi.BloodStreamV1) -> Option<(u32, Vec<u8>)>
+    needs { std.Unsafe, HostStreamVtable }
+{
+    let hdr = match stream_read_exact(stream, BDSP_HEADER_LEN) {
+        .Some(h) => h
+        .None => return .None
+    }
+    let hv = hdr.view_of()
+    if hv[0] != 66u8 || hv[1] != 68u8 || hv[2] != 83u8 || hv[3] != 80u8 {
+        return .None
+    }
+    let schema_ver = read_u32_le(hv, 4u64)
+    let payload_len = read_u32_le(hv, 8u64).to_u64()
+    let expected_crc = read_u32_le(hv, 12u64)
+    if payload_len > BDSP_MAX_PAYLOAD {
+        return .None
+    }
+    let payload = match stream_read_exact(stream, payload_len) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let footer = match stream_read_exact(stream, BDSP_FOOTER_LEN) {
+        .Some(f) => f
+        .None => return .None
+    }
+    let fv = footer.view_of()
+    if fv[0] != 69u8 || fv[1] != 78u8 || fv[2] != 68u8 || fv[3] != 83u8 {
+        return .None
+    }
+    if blood_dsp_core.math.crc32_ieee(payload.view_of()) != expected_crc {
+        return .None
+    }
+    .Some((schema_ver, move payload))
+}
+
+/// Helper to convert a `BloodEventV1` into a core `AudioEvent` (zero allocs).
+pub fn decode_cabi_event(ev: blood_dsp_cabi.abi.BloodEventV1) -> Option<blood_dsp_core.events.AudioEvent> {
+    let off = ev.sample_offset
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE {
+        return .Some(blood_dsp_core.events.AudioEvent {
+            sample_offset: off
+            kind: .ParamValue { param_id: ev.target_id, plain_or_norm: ev.value }
+        })
+    }
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_RAMP {
+        return .Some(blood_dsp_core.events.AudioEvent {
+            sample_offset: off
+            kind: .ParamRamp {
+                param_id: ev.target_id
+                start_value: ev.value
+                end_value: ev.value2
+                duration_frames: ev.ramp_frames
+            }
+        })
+    }
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_MOD {
+        return .Some(blood_dsp_core.events.AudioEvent {
+            sample_offset: off
+            kind: .ParamMod {
+                param_id: ev.target_id
+                port: ev.port_index
+                channel: ev.channel
+                key: ev.key
+                note_id: ev.note_id
+                amount: ev.value
+            }
+        })
+    }
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON {
+        return .Some(blood_dsp_core.events.AudioEvent {
+            sample_offset: off
+            kind: .NoteOn {
+                port: ev.port_index
+                channel: ev.channel
+                key: ev.key
+                note_id: ev.note_id
+                velocity: ev.value.to_f32()
+            }
+        })
+    }
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF {
+        return .Some(blood_dsp_core.events.AudioEvent {
+            sample_offset: off
+            kind: .NoteOff {
+                port: ev.port_index
+                channel: ev.channel
+                key: ev.key
+                note_id: ev.note_id
+                velocity: ev.value.to_f32()
+            }
+        })
+    }
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 {
+        return .Some(blood_dsp_core.events.AudioEvent {
+            sample_offset: off
+            kind: .Midi1 {
+                port: ev.port_index.to_u16()
+                status: ev.midi_bytes[0]
+                data1: ev.midi_bytes[1]
+                data2: ev.midi_bytes[2]
+            }
+        })
+    }
+    .None
+}

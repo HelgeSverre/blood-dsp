@@ -1,0 +1,79 @@
+namespace blood_dsp_test.rt_budget
+
+/// Full-path RT allocation & buffer-copy budget wrapper exercising the real exported path:
+///   1. Scoped unwindable `std.hot.try_with_box_mut` over compact `linear struct GainAudioState`
+///      holding a 16,384-element heap-backed `Vec<f32>`
+///   2. Reusable-slot `LinearAssetPipe` polling (`try_box_ticket -> box_open -> box_restore`)
+///   3. Event buffer ingestion + sample-accurate ParamValue update
+///   4. Stereo heap-backed DSP processing over arbitrary block sizes `{0, 1, 17, 53, 64, 127, 256, 1000, 4096}`
+/// Kept `priv` in test package so production inlining is never inhibited by `@budget`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_guarded_rt_callback(audio_handle: u64, n: u64, target_gain: f64) -> i32 {
+    match std.hot.try_with_box_mut<example.gain.GainAudioState, i32>(audio_handle, { mut st =>
+        let _ = st.poll_lut_swap_rt()
+        st.events.clear()
+        let _ = st.events.try_push(blood_dsp_core.events.AudioEvent {
+            sample_offset: 0u32
+            kind: .ParamValue { param_id: example.gain.PARAM_GAIN_ID, plain_or_norm: target_gain }
+        })
+        if st.events.items.len() > 0u64 {
+            match st.events.items[0u64].kind {
+                .ParamValue { param_id: _, plain_or_norm } => st.store_gain_rt(plain_or_norm)
+                _ => {}
+            }
+        }
+        let g = st.load_gain_rt()
+        let i = 0u64
+        while i < n {
+            let x = st.scratch_l[i]
+            let y = st.process_sample_rt(x, g, i)
+            st.scratch_r[i] = y
+            i = i + 1u64
+        }
+        1i32
+    }) {
+        .Some(rc) => rc
+        .None => -1i32
+    }
+}
+
+test "m0_full_path_rt_budget_zero_alloc_across_block_sizes" {
+    let (shared, audio_st) = example.gain.create_pair(4096u32)
+    // Seed non-zero input samples into scratch_l off-RT
+    let k = 0u64
+    while k < 4096u64 {
+        audio_st.scratch_l[k] = 0.75f32
+        k = k + 1u64
+    }
+    let ah = match std.hot.try_box_new_shared(move audio_st) {
+        .Ok(h) => h
+        .Err(dropped) => {
+            dropped.destroy()
+            shared.destroy()
+            assert false
+            0u64
+        }
+    }
+
+    // Queue a live linear LUT swap to verify 0 allocs during swap under `@budget(0)` too!
+    assert shared.publish_lut_off_rt(0.5f32, 2u32)
+
+    let sizes: [u64; 9] = [0u64, 1u64, 17u64, 53u64, 64u64, 127u64, 256u64, 1000u64, 4096u64]
+    let s = 0u64
+    while s < 9u64 {
+        let rc = run_guarded_rt_callback(ah, sizes[s], 0.5)
+        assert rc == 1i32
+        s = s + 1u64
+    }
+
+    // Verify reaper receives displaced LUT & output matches 0.75 * 0.5 * 0.5 = 0.1875
+    assert shared.drain_reaper_off_rt() == 1u64
+    match std.hot.try_box_into_inner<example.gain.GainAudioState>(ah) {
+        .Some(st) => {
+            assert st.scratch_r[0u64] == 0.1875f32
+            st.destroy()
+        }
+        .None => assert false
+    }
+    shared.destroy()
+}

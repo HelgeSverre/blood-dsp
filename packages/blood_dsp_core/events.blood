@@ -1,0 +1,128 @@
+namespace blood_dsp_core.events
+
+@derive(Copy, Eq)
+pub enum NoteExprKind {
+    Volume
+    Pan
+    Tuning
+    Vibrato
+    Expression
+    Brightness
+    Pressure
+}
+
+@derive(Copy, Eq)
+pub enum AudioEventKind {
+    ParamValue { param_id: u32, plain_or_norm: f64 }
+    ParamRamp { param_id: u32, start_value: f64, end_value: f64, duration_frames: u32 }
+    ParamMod { param_id: u32, port: i16, channel: i16, key: i16, note_id: i32, amount: f64 }
+    ParamGestureBegin { param_id: u32 }
+    ParamGestureEnd { param_id: u32 }
+    Transport { bpm: f64, song_pos_beats: f64, bar_start_beats: f64, time_sig_num: u16, time_sig_den: u16, flags: u32 }
+    NoteOn { port: i16, channel: i16, key: i16, note_id: i32, velocity: f32 }
+    NoteOff { port: i16, channel: i16, key: i16, note_id: i32, velocity: f32 }
+    NoteChoke { port: i16, channel: i16, key: i16, note_id: i32 }
+    NoteEnd { port: i16, channel: i16, key: i16, note_id: i32 }
+    NoteExpr { kind: NoteExprKind, port: i16, channel: i16, key: i16, note_id: i32, value: f64 }
+    Midi1 { port: u16, status: u8, data1: u8, data2: u8 }
+    Midi2 { port: u16, words: [u32; 4], word_count: u8 }
+    SysExRef { port: u16, offset: u32, len: u32 }
+}
+
+@derive(Copy, Eq)
+pub struct AudioEvent {
+    pub sample_offset: u32
+    pub kind: AudioEventKind
+}
+
+@derive(Copy, Eq)
+pub enum ProcessStatus {
+    Normal
+    ContinueIfNotQuiet
+    Tail { samples: u32 }
+    KeepAlive
+    Sleep
+}
+
+pub const MAX_EVENTS_PER_BLOCK: u64 = 2048
+pub const TERMINATION_RESERVE: u64 = 256
+pub const DEFAULT_SYSEX_ARENA: u64 = 131072
+
+pub fn AudioEventKind.is_termination(k: AudioEventKind) -> bool {
+    match k {
+        .NoteOff { port: _, channel: _, key: _, note_id: _, velocity: _ } => true
+        .NoteChoke { port: _, channel: _, key: _, note_id: _ } => true
+        .NoteEnd { port: _, channel: _, key: _, note_id: _ } => true
+        .ParamGestureEnd { param_id: _ } => true
+        _ => false
+    }
+}
+
+/// Fixed-capacity pre-allocated event queue with a dedicated termination reserve
+/// so NoteOff / NoteChoke / NoteEnd / ParamGestureEnd are never dropped under saturation.
+pub struct EventBuffer {
+    pub items: Vec<AudioEvent>
+    pub cap: u64
+    pub reserve: u64
+    pub sysex_bytes: Vec<u8>
+    pub sysex_cap: u64
+    pub dropped_count: u32
+}
+
+pub fn EventBuffer.with_capacity(event_cap: u64, sysex_cap: u64) -> EventBuffer {
+    let eff_cap = if event_cap < 16u64 { 16u64 } else { event_cap }
+    let eff_reserve = if eff_cap > TERMINATION_RESERVE { TERMINATION_RESERVE } else { eff_cap / 4u64 }
+    EventBuffer {
+        items: Vec.with_capacity<AudioEvent>(eff_cap)
+        cap: eff_cap
+        reserve: eff_reserve
+        sysex_bytes: Vec.with_capacity<u8>(sysex_cap)
+        sysex_cap
+        dropped_count: 0u32
+    }
+}
+
+pub fn EventBuffer.clear(mut b: EventBuffer) {
+    b.items.clear()
+    b.sysex_bytes.clear()
+    b.dropped_count = 0u32
+}
+
+/// Pushes an event without ever allocating (never grows beyond `b.cap`).
+/// Non-termination events stop at `cap - reserve` so termination events always have room.
+pub fn EventBuffer.try_push(mut b: EventBuffer, ev: AudioEvent) -> bool {
+    let len = b.items.len()
+    let limit = if ev.kind.is_termination() { b.cap } else { b.cap - b.reserve }
+    if len >= limit {
+        b.dropped_count = b.dropped_count + 1u32
+        return false
+    }
+    b.items.push(ev)
+    true
+}
+
+/// Copies a SysEx payload into the instance-owned arena and appends a SysExRef event.
+/// Never truncates half-framed bytes; returns false and increments dropped_count on overflow.
+pub fn EventBuffer.try_push_sysex(mut b: EventBuffer, sample_offset: u32, port: u16, payload: [u8]) -> bool {
+    let payload_len = payload.len()
+    let used = b.sysex_bytes.len()
+    if used + payload_len > b.sysex_cap {
+        b.dropped_count = b.dropped_count + 1u32
+        return false
+    }
+    if b.items.len() >= (b.cap - b.reserve) {
+        b.dropped_count = b.dropped_count + 1u32
+        return false
+    }
+    let off = used.to_u32()
+    let i = 0u64
+    while i < payload_len {
+        b.sysex_bytes.push(payload[i])
+        i = i + 1u64
+    }
+    b.items.push(AudioEvent {
+        sample_offset
+        kind: .SysExRef { port, offset: off, len: payload_len.to_u32() }
+    })
+    true
+}

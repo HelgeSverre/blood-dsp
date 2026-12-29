@@ -1,0 +1,121 @@
+namespace blood_dsp_core.buffers
+
+pub const MAX_BUSES: u64 = 16
+pub const MAX_CHANNELS_PER_BUS: u64 = 16
+pub const DEFAULT_SUB_BLOCK: u64 = 32
+
+@derive(Copy, Eq)
+pub enum BusRole {
+    Main
+    Sidechain
+    AuxOut
+}
+
+@derive(Copy, Eq)
+pub struct BusSpec {
+    pub role: BusRole
+    pub channels: u32
+    pub optional: bool
+}
+
+/// Negotiated sample precision (`F32` primary default; `F64` strictly opt-in).
+@derive(Copy, Eq)
+pub enum SampleFormat {
+    F32
+    F64
+}
+
+pub fn SampleFormat.byte_width(fmt: SampleFormat) -> u64 {
+    match fmt {
+        .F32 => 4u64
+        .F64 => 8u64
+    }
+}
+
+/// Aliasing-safe per-channel classification constructed by `blood_dsp_cabi` after a
+/// FULL PAIRWISE overlap check across all live input and output channel pointer ranges.
+@derive(Copy, Eq)
+pub enum ChannelAccess {
+    InPlace { ch_idx: u32 }
+    Disjoint { in_idx: u32, out_idx: u32 }
+    StagedScratch { in_idx: u32 }
+    InputOnly { in_idx: u32 }
+    OutputOnly { out_idx: u32 }
+}
+
+/// Host silence/constant flags mapped from CLAP/VST3/AU.
+@derive(Copy, Eq)
+pub struct BufferFlags {
+    pub sample_format: SampleFormat
+    pub input_constant_mask: u64
+    pub output_constant_mask: u64
+    pub is_offline: bool
+}
+
+/// Full pairwise cross-channel aliasing check across ALL live input & output channels.
+/// Catches legal LV2 cross-channel aliasing (`out[0] == in[1]`, `out[1] == in[0]`,
+/// partial overlaps such as `in[0] == out[0]` WITH `out[1]` overlapping `in[0]`, or
+/// sidechain sharing an output) for BOTH `f32` (`sample_bytes = 4`) and `f64` (`sample_bytes = 8`).
+/// Scans EVERY output before accepting `.InPlace`; any other overlap forces `.StagedScratch`.
+pub fn check_any_cross_alias(
+    in_ch_addr: u64,
+    in_idx: u32,
+    all_out_addrs: [u64],
+    frames: u64,
+    sample_bytes: u64,
+) -> ChannelAccess {
+    let byte_span: u64 = frames * sample_bytes
+    if in_ch_addr == 0u64 || byte_span == 0u64 {
+        return .Disjoint { in_idx, out_idx: in_idx }
+    }
+    let matched_same_idx: bool = false
+    let j: u64 = 0u64
+    while j < all_out_addrs.len() {
+        let out_addr = all_out_addrs[j]
+        if out_addr != 0u64 {
+            let overlaps = (in_ch_addr < out_addr + byte_span) && (out_addr < in_ch_addr + byte_span)
+            if overlaps {
+                if j == in_idx.to_u64() && in_ch_addr == out_addr {
+                    matched_same_idx = true
+                } else {
+                    return .StagedScratch { in_idx }
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    if matched_same_idx {
+        return .InPlace { ch_idx: in_idx }
+    }
+    return .Disjoint { in_idx, out_idx: in_idx }
+}
+
+/// Pairwise output-to-output overlap check (LV2 `connect_port` allows shared output buffers).
+/// Must run BEFORE lending independent mutable output views: if any two live outputs overlap
+/// (`a < b`), the adapter stages outputs or rejects unsupported overlapping-output layouts.
+pub fn has_overlapping_outputs(
+    all_out_addrs: [u64],
+    frames: u64,
+    sample_bytes: u64,
+) -> bool {
+    let byte_span: u64 = frames * sample_bytes
+    if byte_span == 0u64 { return false }
+    let a: u64 = 0u64
+    while a < all_out_addrs.len() {
+        let addr_a = all_out_addrs[a]
+        if addr_a != 0u64 {
+            let b: u64 = a + 1u64
+            while b < all_out_addrs.len() {
+                let addr_b = all_out_addrs[b]
+                if addr_b != 0u64 {
+                    if (addr_a < addr_b + byte_span) && (addr_b < addr_a + byte_span) {
+                        return true
+                    }
+                }
+                b = b + 1u64
+            }
+        }
+        a = a + 1u64
+    }
+    return false
+}

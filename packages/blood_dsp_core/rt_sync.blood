@@ -1,0 +1,308 @@
+namespace blood_dsp_core.rt_sync
+
+/// Canonical module-private capability token constructible ONLY inside non-RT reaper code.
+/// `AudioProcessor.process()` never receives a `ReaperCap`, statically rejecting RT reclamation
+/// with `privacy_violation` while linear asset types reject implicit drop with `linear_not_consumed`.
+pub struct ReaperCap {
+    priv _seal: u8
+}
+
+/// Constructs a `ReaperCap` for non-RT worker / main-thread asset reclamation.
+pub fn reaper_cap_non_rt() -> ReaperCap {
+    ReaperCap { _seal: 1u8 }
+}
+
+// ============================================================================
+// 1. SpscU64Ring: Pure-atomic, zero-Unsafe, wait-free SPSC ring (128B padded)
+// ============================================================================
+
+pub struct SpscU64State {
+    priv head: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv tail: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv slots: Vec<std.sync.Atomic<u64>>
+    priv mask: u64
+    priv cap: u64
+}
+
+pub linear struct SpscU64Producer {
+    priv state: std.sync.Shared<SpscU64State>
+}
+
+pub linear struct SpscU64Consumer {
+    priv state: std.sync.Shared<SpscU64State>
+}
+
+pub fn spsc_u64_pair(cap_pow2: u64) -> (SpscU64Producer, SpscU64Consumer)
+    requires cap_pow2 >= 2u64 && (cap_pow2 & (cap_pow2 - 1u64)) == 0u64
+{
+    let st = std.sync.Shared.new(SpscU64State {
+        head: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        tail: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        slots: std.Vec.zeroed_atomic_u64(cap_pow2)
+        mask: cap_pow2 - 1u64
+        cap: cap_pow2
+    })
+    let prod = SpscU64Producer { state: std.sync.Shared.share(st) }
+    let cons = SpscU64Consumer { state: move st }
+    (move prod, move cons)
+}
+
+@overflow(wrap)
+pub fn SpscU64Producer.has_space(p: SpscU64Producer) -> bool {
+    std.sync.Shared.with(p.state, { s =>
+        let t = s.tail.value.load(std.sync.Ordering.Relaxed)
+        let h = s.head.value.load(std.sync.Ordering.Acquire)
+        (t - h) < s.cap
+    })
+}
+
+@overflow(wrap)
+pub fn SpscU64Producer.try_push(p: SpscU64Producer, word: u64) -> bool {
+    std.sync.Shared.with(p.state, { s =>
+        let t = s.tail.value.load(std.sync.Ordering.Relaxed)
+        let h = s.head.value.load(std.sync.Ordering.Acquire)
+        if t - h >= s.cap { return false }
+        s.slots[t & s.mask].store(word, std.sync.Ordering.Relaxed)
+        s.tail.value.store(t + 1u64, std.sync.Ordering.Release)
+        true
+    })
+}
+
+@overflow(wrap)
+pub fn SpscU64Consumer.try_pop(c: SpscU64Consumer) -> Option<u64> {
+    std.sync.Shared.with(c.state, { s =>
+        let h = s.head.value.load(std.sync.Ordering.Relaxed)
+        let t = s.tail.value.load(std.sync.Ordering.Acquire)
+        if h == t { return .None }
+        let word = s.slots[h & s.mask].load(std.sync.Ordering.Relaxed)
+        s.head.value.store(h + 1u64, std.sync.Ordering.Release)
+        .Some(word)
+    })
+}
+
+pub fn SpscU64Producer.close(move p: SpscU64Producer) {
+    let SpscU64Producer { state } = move p
+    state.release()
+}
+
+pub fn SpscU64Consumer.close(move c: SpscU64Consumer) {
+    let SpscU64Consumer { state } = move c
+    state.release()
+}
+
+// ============================================================================
+// 2. RtDiagEvent: Packed 8-byte RT diagnostic event pushed over SpscU64Ring
+// ============================================================================
+
+pub const DIAG_TRAP_CAUGHT: u16 = 1u16
+pub const DIAG_SR_OUT_OF_RANGE: u16 = 2u16
+pub const DIAG_NAN_CLAMPED: u16 = 3u16
+pub const DIAG_EVENT_OVERFLOW: u16 = 4u16
+pub const DIAG_SYSEX_OVERSIZE: u16 = 5u16
+pub const DIAG_OUT_EVENT_BACKPRESSURE: u16 = 6u16
+
+@derive(Copy, Eq)
+pub struct RtDiagEvent {
+    pub event_code: u16
+    pub flags: u16
+    pub payload: u32
+}
+
+pub fn RtDiagEvent.pack(e: RtDiagEvent) -> u64 {
+    e.event_code.to_u64() | (e.flags.to_u64() << 16u64) | (e.payload.to_u64() << 32u64)
+}
+
+pub fn RtDiagEvent.unpack(word: u64) -> RtDiagEvent {
+    RtDiagEvent {
+        event_code: (word & 0xFFFFu64).to_u16()
+        flags: ((word >> 16u64) & 0xFFFFu64).to_u16()
+        payload: ((word >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    }
+}
+
+// ============================================================================
+// 3. LinearAssetPipe<T>: Reusable std.hot slot pool (0 allocs & 0 _free on RT!)
+//    Uses exact Blood 0.0.26 try_box_ticket -> box_open -> box_restore API,
+//    stalled-reaper backpressure, and ReaperCap-gated off-RT reclamation.
+// ============================================================================
+
+pub const ASSET_PIPE_SLOTS: u64 = 4u64
+
+pub linear struct AssetPipeWorker<T> {
+    pub pool_handles: [u64; 4]
+    pub free_slots: [u64; 4]
+    pub free_count: u64
+    pub incoming_tx: SpscU64Producer
+    pub reaper_rx: SpscU64Consumer
+}
+
+pub linear struct AssetPipeAudio<T> {
+    pub pool_handles: [u64; 4]
+    pub incoming_rx: SpscU64Consumer
+    pub reaper_tx: SpscU64Producer
+}
+
+/// Allocates a fixed 4-slot reusable std.hot pool + incoming/reaper SPSC rings off-RT.
+/// `make_placeholder` produces initial empty linear values to park in the pool cells.
+pub fn asset_pipe_pair<T: std.Portable + std.Storable + ?Discard>(
+    key: std.hot.BoxKey<T>,
+    make_placeholder: () -> T,
+    destroy_fn: (ReaperCap, move T) -> (),
+) -> (AssetPipeWorker<T>, AssetPipeAudio<T>) {
+    let handles: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let i: u64 = 0u64
+    while i < ASSET_PIPE_SLOTS {
+        let placeholder = make_placeholder()
+        handles[i] = match std.hot.try_box_new_shared_with_key(move placeholder, key) {
+            .Ok(h) => h
+            .Err(v) => {
+                destroy_fn(ReaperCap { _seal: 1u8 }, move v)
+                0u64
+            }
+        }
+        i = i + 1u64
+    }
+    let (in_tx, in_rx) = spsc_u64_pair(8u64)
+    let (rp_tx, rp_rx) = spsc_u64_pair(8u64)
+    let worker = AssetPipeWorker<T> {
+        pool_handles: handles
+        free_slots: [0u64, 1u64, 2u64, 3u64]
+        free_count: ASSET_PIPE_SLOTS
+        incoming_tx: move in_tx
+        reaper_rx: move rp_rx
+    }
+    let audio = AssetPipeAudio<T> {
+        pool_handles: handles
+        incoming_rx: move in_rx
+        reaper_tx: move rp_tx
+    }
+    (move worker, move audio)
+}
+
+/// Non-RT reaper drain: destroys displaced linear assets returned by the audio thread
+/// and recycles their std.hot slot indices without reallocating handle cells.
+pub fn AssetPipeWorker.drain_reaper<T: std.Portable + std.Storable + ?Discard>(
+    mut w: AssetPipeWorker<T>,
+    key: std.hot.BoxKey<T>,
+    cap: ReaperCap,
+    make_placeholder: () -> T,
+    destroy_fn: (ReaperCap, move T) -> (),
+) -> u64 {
+    let reclaimed: u64 = 0u64
+    while true {
+        match w.reaper_rx.try_pop() {
+            .Some(slot_idx) => {
+                let h = w.pool_handles[slot_idx]
+                match std.hot.try_box_ticket(h, key) {
+                    .Claimed(ticket) => {
+                        let (lease, displaced) = std.hot.box_open(move ticket)
+                        std.hot.box_restore(move lease, make_placeholder())
+                        destroy_fn(cap, move displaced)
+                    }
+                    .Invalid => {}
+                    .Busy => {}
+                }
+                if w.free_count < ASSET_PIPE_SLOTS {
+                    w.free_slots[w.free_count] = slot_idx
+                    w.free_count = w.free_count + 1u64
+                }
+                reclaimed = reclaimed + 1u64
+            }
+            .None => { break }
+        }
+    }
+    reclaimed
+}
+
+/// Non-RT producer: publishes a new linear asset into a free pre-allocated slot.
+/// Returns false (and reclaims `next_asset` off-RT) if all slots are in flight.
+pub fn AssetPipeWorker.publish<T: std.Portable + std.Storable + ?Discard>(
+    mut w: AssetPipeWorker<T>,
+    key: std.hot.BoxKey<T>,
+    cap: ReaperCap,
+    move next_asset: T,
+    destroy_fn: (ReaperCap, move T) -> (),
+) -> bool {
+    if w.free_count == 0u64 || !w.incoming_tx.has_space() {
+        destroy_fn(cap, move next_asset)
+        return false
+    }
+    let slot_idx = w.free_slots[w.free_count - 1u64]
+    let h = w.pool_handles[slot_idx]
+    match std.hot.try_box_ticket(h, key) {
+        .Claimed(ticket) => {
+            let (lease, old_placeholder) = std.hot.box_open(move ticket)
+            std.hot.box_restore(move lease, move next_asset)
+            destroy_fn(cap, move old_placeholder)
+            w.free_count = w.free_count - 1u64
+            let _ = w.incoming_tx.try_push(slot_idx)
+            true
+        }
+        .Invalid => {
+            destroy_fn(cap, move next_asset)
+            false
+        }
+        .Busy => {
+            destroy_fn(cap, move next_asset)
+            false
+        }
+    }
+}
+
+/// RT audio-thread swap: ZERO allocations AND ZERO `_free` calls!
+/// Checks `reaper_tx.has_space()` first so a stalled reaper never strands a linear asset.
+/// Uses exact Blood 0.0.26 `try_box_ticket -> box_open -> box_restore` (never `box_retire`!).
+pub fn AssetPipeAudio.try_swap_rt<T: std.Portable + std.Storable + ?Discard>(
+    a: AssetPipeAudio<T>,
+    key: std.hot.BoxKey<T>,
+    mut active: T,
+) -> bool {
+    if !a.reaper_tx.has_space() { return false }
+    match a.incoming_rx.try_pop() {
+        .Some(slot_idx) => {
+            let h = a.pool_handles[slot_idx]
+            match std.hot.try_box_ticket(h, key) {
+                .Claimed(ticket) => {
+                    let (lease, next_asset) = std.hot.box_open(move ticket)
+                    let displaced = std.mem.replace(mut active, move next_asset)
+                    std.hot.box_restore(move lease, move displaced)
+                    let _ = a.reaper_tx.try_push(slot_idx)
+                    true
+                }
+                .Invalid => false
+                .Busy => false
+            }
+        }
+        .None => false
+    }
+}
+
+/// Non-RT teardown of audio endpoint (called only after audio stops, during plugin destroy).
+pub fn AssetPipeAudio.close_off_rt<T: ?Discard>(move a: AssetPipeAudio<T>) {
+    let AssetPipeAudio { pool_handles: _, incoming_rx, reaper_tx } = move a
+    incoming_rx.close()
+    reaper_tx.close()
+}
+
+/// Non-RT teardown of worker endpoint: frees all 4 std.hot handle cells & any parked assets
+/// even if both incoming and reaper queues were full at shutdown!
+pub fn AssetPipeWorker.destroy_off_rt<T: std.Portable + std.Storable + ?Discard>(
+    move w: AssetPipeWorker<T>,
+    cap: ReaperCap,
+    destroy_fn: (ReaperCap, move T) -> (),
+) {
+    let AssetPipeWorker { pool_handles, free_slots: _, free_count: _, incoming_tx, reaper_rx } = move w
+    incoming_tx.close()
+    reaper_rx.close()
+    let i: u64 = 0u64
+    while i < ASSET_PIPE_SLOTS {
+        let h = pool_handles[i]
+        if h != 0u64 {
+            match std.hot.try_box_into_inner<T>(h) {
+                .Some(asset) => destroy_fn(cap, move asset)
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+}
