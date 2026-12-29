@@ -63,44 +63,7 @@ build: build-core
         -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
     done
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodgain -I build/deps/miniaudio -I shims/include \
-      shims/standalone/standalone_main.c build/core/libgain_core.a \
-      -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
-      -lpthread -lm -o output/blood_dsp_gain_standalone
-    codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
-    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodawkt \
-      -DBLOOD_UI_CANVAS=1 \
-      -DBLOOD_STANDALONE_AUDIO=1 \
-      -DBLOOD_STANDALONE_TITLE="\"Awakth\"" \
-      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libawakth_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
-      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
-      -lpthread -lm -o output/blood_dsp_awakth_standalone
-    codesign --force --sign - --timestamp=none output/blood_dsp_awakth_standalone
-    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodvirs \
-      -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Access Virus Editor\"" \
-      -I shims/include shims/standalone/blood_standalone_gui_macos.m build/core/libvirus_editor_core.a \
-      -framework Cocoa -framework CoreGraphics -lpthread -lm \
-      -o output/blood_dsp_virus_editor_standalone
-    codesign --force --sign - --timestamp=none output/blood_dsp_virus_editor_standalone
-    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodjt4k \
-      -DBLOOD_UI_CANVAS=1 \
-      -DBLOOD_UI_KEY_INPUT=1 \
-      -DBLOOD_STANDALONE_AUDIO=1 \
-      -DBLOOD_STANDALONE_HW_MIDI=1 \
-      -DBLOOD_STANDALONE_TITLE="\"JT-4000 MICRO — Editor & Patch Librarian\"" \
-      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native -I shims/midi_hw \
-      shims/ui_native/blood_ui_macos.m shims/midi_hw/blood_midi_hw_macos.m \
-      shims/standalone/blood_standalone_gui_macos.m build/core/libjt4000_editor_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
-      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation -framework UniformTypeIdentifiers \
-      -lpthread -lm -o output/blood_dsp_jt4000_editor_standalone
-    codesign --force --sign - --timestamp=none output/blood_dsp_jt4000_editor_standalone
+    just _standalone-gain _standalone-awakth _standalone-virus _standalone-jt4000
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
@@ -168,24 +131,24 @@ clean:
 
 # ── run ───────────────────────────────────────────────────────────────
 
-# Build and run the standalone binary
+# Build and run the Gain standalone binary
 [group('run')]
-standalone *args: build
+standalone *args: _standalone-gain
     output/blood_dsp_gain_standalone "$@"
 
 # Build and launch the playable Awakth Supersaw Synth standalone app (CoreAudio + CoreMIDI + QWERTY)
 [group('run')]
-awakth *args: build
+awakth *args: _standalone-awakth
     output/blood_dsp_awakth_standalone "$@"
 
 # Build and launch the interactive Access Virus Editor standalone GUI
 [group('run')]
-virus-editor *args: build
+virus-editor *args: _standalone-virus
     output/blood_dsp_virus_editor_standalone "$@"
 
 # Build and launch the JT-4000 / JT-4000M Micro Editor & Patch Librarian (CoreMIDI + CoreAudio + Retina UI)
 [group('run')]
-jt4000 *args: build
+jt4000 *args: _standalone-jt4000
     output/blood_dsp_jt4000_editor_standalone "$@"
 
 # ── check ─────────────────────────────────────────────────────────────
@@ -288,6 +251,69 @@ validate-lv2: build
     done
 
 # ── helpers ───────────────────────────────────────────────────────────
+
+[private]
+_standalone-gain: _preflight
+    mkdir -p build/core output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols --emit staticlib --rt-prefix bloodgain -o build/core/libgain_core.a
+    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodgain -I build/deps/miniaudio -I shims/include \
+      shims/standalone/standalone_main.c build/core/libgain_core.a \
+      -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
+      -lpthread -lm -o output/blood_dsp_gain_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
+
+[private]
+_standalone-awakth: _preflight
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    BLOOD_CC="{{blood_cc}}" blood build awakth_entry --release --symbols --emit staticlib --rt-prefix bloodawkt -o build/core/libawakth_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodawkt \
+      -DBLOOD_UI_CANVAS=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_STANDALONE_TITLE="\"Awakth\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libawakth_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_awakth_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_awakth_standalone
+
+[private]
+_standalone-virus: _preflight
+    mkdir -p build/core output
+    BLOOD_CC="{{blood_cc}}" blood build virus_editor_entry --release --symbols --emit staticlib --rt-prefix bloodvirs -o build/core/libvirus_editor_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodvirs \
+      -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Access Virus Editor\"" \
+      -I shims/include shims/standalone/blood_standalone_gui_macos.m build/core/libvirus_editor_core.a \
+      -framework Cocoa -framework CoreGraphics -lpthread -lm \
+      -o output/blood_dsp_virus_editor_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_virus_editor_standalone
+
+[private]
+_standalone-jt4000: _preflight
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    BLOOD_CC="{{blood_cc}}" blood build jt4000_editor_entry --release --symbols --emit staticlib --rt-prefix bloodjt4k -o build/core/libjt4000_editor_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodjt4k \
+      -DBLOOD_UI_CANVAS=1 \
+      -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_STANDALONE_HW_MIDI=1 \
+      -DBLOOD_STANDALONE_TITLE="\"JT-4000 MICRO — Editor & Patch Librarian\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native -I shims/midi_hw \
+      shims/ui_native/blood_ui_macos.m shims/midi_hw/blood_midi_hw_macos.m \
+      shims/standalone/blood_standalone_gui_macos.m build/core/libjt4000_editor_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation -framework UniformTypeIdentifiers \
+      -lpthread -lm -o output/blood_dsp_jt4000_editor_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_jt4000_editor_standalone
 
 [private]
 _preflight:
