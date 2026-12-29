@@ -1,0 +1,44 @@
+#ifndef BLOOD_CLAP_GUI_LINUX_H
+#define BLOOD_CLAP_GUI_LINUX_H
+
+/*
+ * Blood DSP — Linux X11 + Cairo/Pango Embedded Child-Window GUI for CLAP / VST3
+ *
+ * Uses per-instance `Display*` (zero shared global X11 state), `_XEMBED_INFO`,
+ * double-buffered Cairo rendering, and per-instance `pthread_mutex_t` locking.
+ */
+
+#if defined(__linux__)
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct BloodClapGuiLinux BloodClapGuiLinux;
+
+typedef void (*BloodClapGuiMidiFn)(void *user_data, uint8_t status, uint8_t d1, uint8_t d2);
+
+BloodClapGuiLinux *blood_clap_gui_linux_create(
+    uint64_t            shared_handle,
+    pthread_mutex_t    *shared_mutex,
+    const char         *plugin_name,
+    BloodClapGuiMidiFn  midi_cb,
+    void               *midi_user_data
+);
+
+void blood_clap_gui_linux_destroy(BloodClapGuiLinux *gui);
+bool blood_clap_gui_linux_get_size(BloodClapGuiLinux *gui, uint32_t *out_w, uint32_t *out_h);
+bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *gui, unsigned long parent_x11_win);
+bool blood_clap_gui_linux_show(BloodClapGuiLinux *gui);
+bool blood_clap_gui_linux_hide(BloodClapGuiLinux *gui);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __linux__ */
+#endif /* BLOOD_CLAP_GUI_LINUX_H */

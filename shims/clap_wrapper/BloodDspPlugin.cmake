@@ -19,14 +19,30 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
 
     set(IMPL_TARGET "${TARGET_NAME}_clap_impl")
     set(IMPL_SOURCES "${BLOOD_REPO_ROOT}/shims/clap_entry/clap_entry_shim.c")
-    if (APPLE AND (GUI_MODE STREQUAL "CANVAS" OR GUI_MODE STREQUAL "CANVAS_HW_MIDI"))
-        list(APPEND IMPL_SOURCES
-            "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_macos.m"
-            "${BLOOD_REPO_ROOT}/shims/clap_entry/blood_clap_gui_macos.m"
-        )
-        if (GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+    set(HAS_CANVAS OFF)
+    if (GUI_MODE STREQUAL "CANVAS" OR GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+        set(HAS_CANVAS ON)
+    endif()
+    if (HAS_CANVAS)
+        if (APPLE)
             list(APPEND IMPL_SOURCES
-                "${BLOOD_REPO_ROOT}/shims/midi_hw/blood_midi_hw_macos.m"
+                "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_macos.m"
+                "${BLOOD_REPO_ROOT}/shims/clap_entry/blood_clap_gui_macos.m"
+            )
+            if (GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+                list(APPEND IMPL_SOURCES
+                    "${BLOOD_REPO_ROOT}/shims/midi_hw/blood_midi_hw_macos.m"
+                )
+            endif()
+        elseif (WIN32)
+            list(APPEND IMPL_SOURCES
+                "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_win32.cpp"
+                "${BLOOD_REPO_ROOT}/shims/clap_entry/blood_clap_gui_win32.cpp"
+            )
+        elseif (UNIX)
+            list(APPEND IMPL_SOURCES
+                "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_linux.c"
+                "${BLOOD_REPO_ROOT}/shims/clap_entry/blood_clap_gui_linux.c"
             )
         endif()
     endif()
@@ -47,7 +63,7 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
     )
     if (APPLE)
         target_link_libraries(${IMPL_TARGET} PUBLIC pthread m)
-        if (GUI_MODE STREQUAL "CANVAS" OR GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+        if (HAS_CANVAS)
             target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
             target_include_directories(${IMPL_TARGET} PRIVATE
                 "${BLOOD_GEN_DIR}"
@@ -82,6 +98,29 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
                 )
             endif()
         endif()
+    elseif (WIN32)
+        if (HAS_CANVAS)
+            target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
+            target_include_directories(${IMPL_TARGET} PRIVATE "${BLOOD_REPO_ROOT}/shims/ui_native")
+            target_link_libraries(${IMPL_TARGET} PUBLIC d2d1 dwrite user32 gdi32)
+        endif()
+    elseif (UNIX)
+        target_link_libraries(${IMPL_TARGET} PUBLIC pthread m dl)
+        if (HAS_CANVAS)
+            find_package(PkgConfig REQUIRED)
+            pkg_check_modules(BLOOD_LINUX_GUI REQUIRED x11 cairo pangocairo)
+            target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
+            target_include_directories(${IMPL_TARGET} PRIVATE
+                "${BLOOD_REPO_ROOT}/shims/ui_native"
+                ${BLOOD_LINUX_GUI_INCLUDE_DIRS}
+            )
+            target_link_libraries(${IMPL_TARGET} PUBLIC ${BLOOD_LINUX_GUI_LIBRARIES})
+        endif()
+    endif()
+
+    set(BLOOD_FORMATS CLAP VST3)
+    if (APPLE)
+        list(APPEND BLOOD_FORMATS AUV2)
     endif()
 
     make_clapfirst_plugins(
@@ -92,7 +131,7 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
         BUNDLE_IDENTIFIER "${BUNDLE_ID}"
         BUNDLE_VERSION "${PROJECT_VERSION}"
         COPY_AFTER_BUILD FALSE
-        PLUGIN_FORMATS CLAP VST3 AUV2
+        PLUGIN_FORMATS ${BLOOD_FORMATS}
         ASSET_OUTPUT_DIRECTORY "${BLOOD_OUTPUT_DIR}"
     )
 

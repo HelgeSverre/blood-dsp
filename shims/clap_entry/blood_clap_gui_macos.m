@@ -29,8 +29,8 @@
 #include "blood_midi_hw_macos.h"
 #endif
 
-#define CLAP_GUI_MAX_CMDS 4096u
-#define CLAP_GUI_MAX_SEGS 16384u
+#define CLAP_GUI_MAX_CMDS 16384u
+#define CLAP_GUI_MAX_SEGS 65536u
 #define CLAP_GUI_MAX_TEXT 65536u
 
 struct BloodClapGuiMac {

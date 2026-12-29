@@ -116,6 +116,7 @@ static void standalone_save_persisted_state(uint64_t shared_handle, const char *
 #endif
 
 #include <mach/mach_time.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -133,6 +134,15 @@ static double mach_ms_since(uint64_t t0) {
 
 #ifndef BLOOD_STANDALONE_TITLE
 #define BLOOD_STANDALONE_TITLE "Blood DSP Standalone"
+#endif
+#ifndef BLOOD_STANDALONE_PLUGIN_INDEX
+#define BLOOD_STANDALONE_PLUGIN_INDEX 0u
+#endif
+#ifndef BLOOD_STANDALONE_AUDIO_IN
+#define BLOOD_STANDALONE_AUDIO_IN 0u
+#endif
+#ifndef BLOOD_STANDALONE_AUDIO_OUT
+#define BLOOD_STANDALONE_AUDIO_OUT 2u
 #endif
 
 #define CANVAS_MAX_CMDS 16384u
@@ -166,8 +176,18 @@ typedef struct StandaloneAudioEngine {
     atomic_uint            ring_tail;
     MidiMsg3               ring[MIDI_RING_CAP];
 
+    float                  in_l[AUDIO_MAX_CHUNK];
+    float                  in_r[AUDIO_MAX_CHUNK];
+    float                  sc_l[AUDIO_MAX_CHUNK];
+    float                  sc_r[AUDIO_MAX_CHUNK];
     float                  out_l[AUDIO_MAX_CHUNK];
     float                  out_r[AUDIO_MAX_CHUNK];
+    double                 song_beats;
+    double                 preview_phase;
+    float                  preview_env;
+    double                 preview_freq;
+    uint32_t               preview_step;
+    uint32_t               preview_cnt;
 
     ma_device              device;
     bool                   audio_started;
@@ -265,21 +285,65 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
         ma_uint32 chunk = frameCount - done;
         if (chunk > AUDIO_MAX_CHUNK) chunk = AUDIO_MAX_CHUNK;
 
+        /* Optional stereo test pluck generator when hosting an audio effect (BLOOD_STANDALONE_AUDIO_IN > 0) */
+        if (BLOOD_STANDALONE_AUDIO_IN > 0u) {
+            static const double kNotes[8] = { 220.0, 261.6256, 329.6276, 391.9954, 440.0, 329.6276, 293.6648, 246.9417 };
+            for (ma_uint32 i = 0u; i < chunk; ++i) {
+                if ((eng->preview_cnt % 18000u) == 0u) {
+                    eng->preview_freq = kNotes[eng->preview_step & 7u];
+                    eng->preview_step++;
+                    eng->preview_env = 0.42f;
+                }
+                eng->preview_cnt++;
+                eng->preview_phase += eng->preview_freq / eng->sample_rate;
+                if (eng->preview_phase >= 1.0) eng->preview_phase -= 1.0;
+                float saw = (float)(2.0 * eng->preview_phase - 1.0);
+                float sub = (eng->preview_phase < 0.5) ? 0.5f : -0.5f;
+                float s = (0.65f * saw + 0.35f * sub) * eng->preview_env;
+                eng->in_l[i] = s;
+                eng->in_r[i] = s * 0.92f;
+                eng->sc_l[i] = s;
+                eng->sc_r[i] = s;
+                eng->preview_env *= 0.99972f;
+            }
+        }
+
+        BloodInF32ChanV1 in_chs0[2] = { { eng->in_l }, { eng->in_r } };
+        BloodInF32ChanV1 in_chs1[2] = { { eng->sc_l }, { eng->sc_r } };
+        BloodAudioBusPtrsV1 in_buses[2] = {
+            { in_chs0, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+            { in_chs1, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+        };
         BloodOutF32ChanV1 out_chs[2] = { { eng->out_l }, { eng->out_r } };
         BloodAudioBusPtrsV1 out_bus = { NULL, out_chs, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
+        BloodEventV1 out_evs[64];
         uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
+        uint32_t in_bus_cnt = (BLOOD_STANDALONE_AUDIO_IN >= 4u) ? 2u : ((BLOOD_STANDALONE_AUDIO_IN > 0u) ? 1u : 0u);
+        uint32_t out_bus_cnt = (BLOOD_STANDALONE_AUDIO_OUT > 0u) ? 1u : 0u;
+
+        BloodTransportV1 tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.flags = (1u << 0) | (1u << 1) | (1u << 4);
+        tr.tempo_bpm = 120.0;
+        tr.song_pos_beats = eng->song_beats;
+        tr.tsig_num = 4u;
+        tr.tsig_denom = 4u;
 
         BloodProcessV1 bp;
         memset(&bp, 0, sizeof(bp));
         bp.steady_time = -1;
         bp.frames_count = chunk;
-        bp.audio_input_count = 0u;
-        bp.audio_output_count = 1u;
-        bp.audio_outputs = &out_bus;
+        bp.transport = &tr;
+        bp.audio_input_count = in_bus_cnt;
+        bp.audio_output_count = out_bus_cnt;
+        bp.audio_inputs = (in_bus_cnt > 0u) ? in_buses : NULL;
+        bp.audio_outputs = (out_bus_cnt > 0u) ? &out_bus : NULL;
         if (done == 0u && ev_cnt > 0u) {
             bp.in_events = in_evs;
             bp.in_event_count = ev_cnt;
         }
+        bp.out_event_cap = 64u;
+        bp.out_events = out_evs;
         bp.out_event_count = &out_ev;
         bp.out_sysex_used = &out_sx;
         bp.out_dropped_events = &out_drop;
@@ -292,10 +356,31 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
             break;
         }
 
+        if (out_bus_cnt == 0u) {
+            /* Lightweight preview tone for 0->0 MIDI-only plugins (e.g. PathogenArp) */
+            for (uint32_t e = 0u; e < out_ev && e < 64u; ++e) {
+                if (out_evs[e].kind == BLOOD_EVT_NOTE_ON ||
+                    (out_evs[e].kind == BLOOD_EVT_MIDI1 && (out_evs[e].midi_bytes[0] & 0xF0u) == 0x90u && out_evs[e].midi_bytes[2] > 0u)) {
+                    int key = (out_evs[e].kind == BLOOD_EVT_NOTE_ON) ? (int)out_evs[e].key : (int)out_evs[e].midi_bytes[1];
+                    eng->preview_freq = 440.0 * pow(2.0, ((double)key - 69.0) / 12.0);
+                    eng->preview_env = 0.28f;
+                }
+            }
+            for (ma_uint32 i = 0u; i < chunk; ++i) {
+                eng->preview_phase += eng->preview_freq / eng->sample_rate;
+                if (eng->preview_phase >= 1.0) eng->preview_phase -= 1.0;
+                float s = (float)sin(eng->preview_phase * 6.283185307179586) * eng->preview_env;
+                eng->out_l[i] = s;
+                eng->out_r[i] = s;
+                eng->preview_env *= 0.9994f;
+            }
+        }
+
         for (ma_uint32 i = 0u; i < chunk; ++i) {
             out[(done + i) * 2u + 0u] = eng->out_l[i];
             out[(done + i) * 2u + 1u] = eng->out_r[i];
         }
+        eng->song_beats += ((double)chunk / eng->sample_rate) * (120.0 / 60.0);
         done += chunk;
     }
     blood_ftz_leave(ftz);
@@ -1249,11 +1334,11 @@ int main(int argc, const char **argv) {
             return 1;
         }
         BloodInstanceHandlesV1 handles = { 0, 0 };
-        if (blood_dsp_v1_create(0u, &handles) != BLOOD_OK) {
-            fprintf(stderr, "ERROR: blood_dsp_v1_create(0) failed\n");
+        if (blood_dsp_v1_create(BLOOD_STANDALONE_PLUGIN_INDEX, &handles) != BLOOD_OK) {
+            fprintf(stderr, "ERROR: blood_dsp_v1_create(%u) failed\n", (unsigned)BLOOD_STANDALONE_PLUGIN_INDEX);
             return 1;
         }
-        BloodChannelPairConfigV1 layout = { 0u, 2u };
+        BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_AUDIO_OUT };
         blood_dsp_v1_activate(&handles, 48000.0, 1u, 2048u, &layout);
 
         uint32_t w = 1200u, h = 744u;

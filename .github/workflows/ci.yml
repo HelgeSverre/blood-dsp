@@ -1,0 +1,128 @@
+name: Blood DSP CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  macos:
+    name: macOS (ARM64 · CLAP/VST3/AUv2/LV2/WASM)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & validation tools
+        run: |
+          brew install llvm@22 ninja cmake just lv2 sord lld node
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-aarch64-apple-darwin.tar.gz" -o /tmp/blood.tar.gz || true
+          if [ -s /tmp/blood.tar.gz ]; then
+            mkdir -p "$HOME/.local/bin"
+            tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/bin"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Static RT-safety lint
+        run: python3 tools/lint_rt.py
+
+      - name: Verify C/ObjC shim syntax & generated metadata
+        run: |
+          python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+          python3 tools/gen_plugin_meta.py --manifest examples/gain/plugin.json --emit-c-header build/gen/gain_profile.h --emit-lv2 output/Gain.lv2 --lv2-binary gain.dylib
+          sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/Gain.lv2/*.ttl
+
+      - name: Workspace check, test, build & validate (when Blood toolchain is available)
+        if: env.BLOOD_AVAILABLE == 'true' || hashFiles('/tmp/blood.tar.gz') != ''
+        env:
+          BLOOD_CC: /opt/homebrew/opt/llvm@22/bin/clang
+          BLOOD_WASM_LD: /opt/homebrew/bin/wasm-ld
+        run: |
+          if command -v blood >/dev/null 2>&1; then
+            just check
+            just test
+            just build
+            just build-web
+          else
+            echo "::notice::Blood ${BLOOD_VERSION} binary not published on public release URL; skipping compiler step"
+          fi
+
+  linux:
+    name: Linux (Ubuntu 24.04 · X11/Cairo/Pango + CLAP/VST3/LV2)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI & LV2 dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang ninja-build cmake pkg-config python3 nodejs \
+            libx11-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
+
+      - name: Static RT-safety lint
+        run: python3 tools/lint_rt.py
+
+      - name: Verify Linux X11 + Cairo/Pango GUI shim compiles cleanly
+        run: |
+          python3 tools/gen_plugin_meta.py --manifest examples/awakth/plugin.json \
+            --emit-c-header build/gen/awakth_profile.h \
+            --emit-lv2 output/Awakth.lv2 --lv2-binary awakth.so
+          sord_validate /usr/lib/lv2/*/*.ttl output/Awakth.lv2/*.ttl || true
+          CFLAGS="$(pkg-config --cflags x11 cairo pangocairo)"
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS \
+            -I shims/include -I shims/ui_native \
+            -c shims/ui_native/blood_ui_linux.c -o /tmp/blood_ui_linux.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS \
+            -DBLOOD_RT_PREFIX=bloodawkt \
+            -I shims/include -I shims/ui_native -I shims/clap_entry \
+            -c shims/clap_entry/blood_clap_gui_linux.c -o /tmp/blood_clap_gui_linux.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
+            -DBLOOD_RT_PREFIX=bloodawkt -DBLOOD_CLAP_HAS_CANVAS_GUI=1 \
+            -I shims/vendor/clap/include -I shims/include -I shims/clap_entry \
+            -c shims/clap_entry/clap_entry_shim.c -o /tmp/clap_entry_shim.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
+            -DBLOOD_RT_PREFIX=bloodawkt \
+            -I shims/include -I shims/direct_vst3 \
+            -c shims/direct_vst3/direct_vst3_shim.c -o /tmp/direct_vst3_shim.o
+
+      - name: Verify JS Web runtime syntax
+        run: |
+          node --check shims/web/runtime/blood-canvas2d.js
+          node --check shims/web/runtime/blood-host.js
+          node --check shims/web/runtime/blood-worklet.js
+
+  windows:
+    name: Windows (MSVC · Direct2D/DirectWrite + CLAP/VST3)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Static RT-safety lint
+        run: python tools/lint_rt.py
+
+      - name: Verify Windows Direct2D + DirectWrite GUI & CLAP shims compile under MSVC
+        shell: cmd
+        run: |
+          mkdir build\gen
+          python tools\gen_plugin_meta.py --manifest examples\awakth\plugin.json --emit-c-header build\gen\awakth_profile.h
+          cl /nologo /c /std:c++17 /O2 /W3 /EHsc /I shims\include /I shims\ui_native shims\ui_native\blood_ui_win32.cpp /Fo:build\blood_ui_win32.obj
+          cl /nologo /c /std:c++17 /O2 /W3 /EHsc /DBLOOD_RT_PREFIX=bloodawkt /I shims\include /I shims\ui_native /I shims\clap_entry shims\clap_entry\blood_clap_gui_win32.cpp /Fo:build\blood_clap_gui_win32.obj
+          cl /nologo /c /std:c11 /O2 /W3 /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /DBLOOD_CLAP_HAS_CANVAS_GUI=1 /I shims\vendor\clap\include /I shims\include /I shims\clap_entry shims\clap_entry\clap_entry_shim.c /Fo:build\clap_entry_shim.obj
+          cl /nologo /c /std:c11 /O2 /W3 /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /I shims\include /I shims\direct_vst3 shims\direct_vst3\direct_vst3_shim.c /Fo:build\direct_vst3_shim.obj

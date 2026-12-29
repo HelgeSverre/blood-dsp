@@ -369,8 +369,8 @@ export class BloodCanvas2DHost {
     this.onParamChange = opts.onParamChange || opts.onParamSync || null;
     this.onTxSysEx = opts.onTxSysEx || null;
     this.onFileAction = opts.onFileAction || null;
-    this.maxCmds = opts.maxCmds || 4096;
-    this.maxSegs = opts.maxSegs || 16384;
+    this.maxCmds = opts.maxCmds || 16384;
+    this.maxSegs = opts.maxSegs || 65536;
     this.maxText = opts.maxText || 65536;
     this._syxCap = opts.syxCap || 65536;
     this._namesCap = 4096;
