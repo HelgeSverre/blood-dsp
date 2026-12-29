@@ -67,13 +67,15 @@ build: build-core
       -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
       -lpthread -lm -o output/blood_dsp_gain_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodawkt \
+      -DBLOOD_UI_CANVAS=1 \
       -DBLOOD_STANDALONE_AUDIO=1 \
-      -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Awakth Supersaw Synth\"" \
-      -I build/deps/miniaudio -I shims/include \
-      shims/standalone/blood_standalone_gui_macos.m build/m5/libawakth_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreAudio \
+      -DBLOOD_STANDALONE_TITLE="\"Awakth\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/m5/libawakth_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_awakth_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_awakth_standalone

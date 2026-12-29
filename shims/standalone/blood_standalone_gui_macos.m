@@ -1,17 +1,16 @@
 /*
- * Blood DSP — Plugin-Agnostic macOS Cocoa Standalone Host (Tier-1 CPU GUI + Live Audio/MIDI)
+ * Blood DSP — Plugin-Agnostic macOS Cocoa Standalone Host
  *
- * Links against ANY Blood DSP plugin `staticlib` exporting `blood_dsp_v1_*` +
- * `blood_dsp_v1_gui_{size,render_bgra,pointer,pop_midi}`.
+ * Supports TWO rendering tiers via compile flag:
+ *   1. Tier-2 Native Retina 2D Vector Canvas (`-DBLOOD_UI_CANVAS=1`):
+ *      Blood emits a compact `BloodDrawCmdV1` + `BloodPathSegV1` vector stream,
+ *      executed at native 2x Retina sharpness via CoreGraphics + CoreText
+ *      (`shims/ui_native/blood_ui_macos.m`) with embedded SIL OFL TrueType fonts,
+ *      hover tracking (`NSTrackingArea`), right-click, double-click & dynamic cursors.
+ *   2. Tier-1 CPU Dirty-Tile Software Rasterizer (default):
+ *      Blits Blood's incremental 32x32 dirty-tile BGRA8888 framebuffer.
  *
- * Performance architecture:
- *   - Coalesced 60 Hz redraw timer (`NSRunLoopCommonModes`) — pointer drags NEVER
- *     block the main thread with synchronous full-frame renders.
- *   - Incremental dirty-tile transfer: `blood_dsp_v1_gui_render_bgra` returns
- *     `0` when 0 tiles changed (host skips CoreGraphics blit completely!) or `> 0`
- *     after updating only dirty 32x32 tiles in the persistent BGRA framebuffer.
- *
- * Audio & MIDI (`-DBLOOD_STANDALONE_AUDIO`):
+ * Audio & MIDI (`-DBLOOD_STANDALONE_AUDIO=1`):
  *   - Real-time CoreAudio stereo output via `miniaudio` (48 kHz / 256 frames)
  *     joined to `kAudioDevicePropertyIOThreadOSWorkgroup` + `BloodFtzGuard`.
  *   - Wait-free RT MIDI ring fed by:
@@ -19,13 +18,29 @@
  *       2. macOS QWERTY musical keyboard (`A-K` / `W-P`, `Z`/`X` octave, `Space` panic)
  *       3. All connected CoreMIDI hardware/virtual controllers (`MIDIInputPortCreateWithProtocol`)
  *
- * Pass `--snapshot <path.png>` to render a headless PNG and exit cleanly.
- * Pass `--bench` to measure full-frame and incremental drag-frame CPU render latency.
+ * CLI flags:
+ *   --snapshot <path.png>      Render headless PNG (1x or 2x with --scale 2) and exit
+ *   --scale <f>                Snapshot scale factor (default 1.0; use 2.0 for Retina)
+ *   --click <x> <y>            Simulate a left-click before snapshot (e.g. switch tabs!)
+ *   --bench                    Measure UI build & Retina render frame latency
  */
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include "blood_dsp_v1.h"
+
+#ifdef BLOOD_UI_CANVAS
+#import "blood_ui_macos.h"
+#else
+#include "blood_dsp_ui_v1.h"
+extern int32_t blood_dsp_v1_gui_render_bgra(
+    uint64_t shared_handle,
+    uint32_t *dst_bgra,
+    uint32_t phys_w,
+    uint32_t phys_h,
+    float scale
+);
+#endif
 
 #ifdef BLOOD_STANDALONE_AUDIO
 #define MINIAUDIO_IMPLEMENTATION
@@ -54,43 +69,12 @@
 #define BLOOD_STANDALONE_TITLE "Blood DSP Standalone"
 #endif
 
-#ifndef BLOOD_STANDALONE_IS_SYNTH
-#define BLOOD_STANDALONE_IS_SYNTH 1
-#endif
-
-extern int32_t blood_dsp_v1_gui_size(uint64_t shared_handle, uint32_t *out_w, uint32_t *out_h);
-extern int32_t blood_dsp_v1_gui_render_bgra(
-    uint64_t shared_handle,
-    uint32_t *dst_bgra,
-    uint32_t phys_w,
-    uint32_t phys_h,
-    float scale
-);
-extern int32_t blood_dsp_v1_gui_pointer(
-    uint64_t shared_handle,
-    uint32_t kind,
-    float x,
-    float y,
-    float delta,
-    uint32_t modifiers
-);
-extern int32_t blood_dsp_v1_gui_pop_midi(
-    uint64_t shared_handle,
-    uint8_t *out_status,
-    uint8_t *out_d1,
-    uint8_t *out_d2
-);
-
-enum {
-    BLOOD_PTR_DOWN   = 0u,
-    BLOOD_PTR_DRAG   = 1u,
-    BLOOD_PTR_UP     = 2u,
-    BLOOD_PTR_MOVE   = 3u,
-    BLOOD_PTR_SCROLL = 4u,
-};
+#define CANVAS_MAX_CMDS 16384u
+#define CANVAS_MAX_SEGS 65536u
+#define CANVAS_MAX_TEXT 65536u
 
 /* ========================================================================= */
-/* Live CoreAudio + CoreMIDI Wait-Free Ring (compiled when audio enabled)    */
+/* Live CoreAudio + CoreMIDI Wait-Free Ring                                  */
 /* ========================================================================= */
 
 #ifdef BLOOD_STANDALONE_AUDIO
@@ -111,7 +95,6 @@ typedef struct StandaloneAudioEngine {
     double                 sample_rate;
     atomic_int             fault_latched;
 
-    /* MPSC -> RT wait-free MIDI ring (producers lock `prod_lock`; RT consumer is wait-free) */
     os_unfair_lock         prod_lock;
     atomic_uint            ring_head;
     atomic_uint            ring_tail;
@@ -278,7 +261,6 @@ static bool audio_engine_start(StandaloneAudioEngine *eng, BloodInstanceHandlesV
     }
     eng->audio_started = true;
 
-    /* Connect all CoreMIDI 1.0 input sources automatically */
     if (MIDIClientCreate(CFSTR("BloodDSPStandalone"), NULL, NULL, &eng->midi_client) == noErr) {
         StandaloneAudioEngine *eng_ptr = eng;
         OSStatus st = MIDIInputPortCreateWithProtocol(
@@ -294,7 +276,7 @@ static bool audio_engine_start(StandaloneAudioEngine *eng, BloodInstanceHandlesV
                     for (UInt32 w = 0; w < pkt->wordCount; ++w) {
                         uint32_t word = pkt->words[w];
                         uint32_t mt = (word >> 28u) & 0x0Fu;
-                        if (mt == 0x2u) { /* MIDI 1.0 Channel Voice */
+                        if (mt == 0x2u) {
                             uint8_t status = (uint8_t)((word >> 16u) & 0xFFu);
                             uint8_t d1     = (uint8_t)((word >> 8u)  & 0x7Fu);
                             uint8_t d2     = (uint8_t)(word & 0x7Fu);
@@ -343,20 +325,33 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 #endif /* BLOOD_STANDALONE_AUDIO */
 
 /* ========================================================================= */
-/* Zero-Lag 60 fps Cocoa View (Dirty-Tile Incremental + QWERTY Piano)        */
+/* Native Retina NSView (Canvas2D CoreGraphics/CoreText OR Tier-1 CPU)       */
 /* ========================================================================= */
 
 @interface BloodGuiView : NSView {
     uint64_t       _sharedHandle;
     uint32_t       _logicalW;
     uint32_t       _logicalH;
+    BOOL           _hasRenderedOnce;
+    NSTrackingArea *_trackingArea;
+    uint32_t       _lastCursor;
+#ifdef BLOOD_UI_CANVAS
+    BloodMacCanvasCtx     *_canvasCtx;
+    BloodMacRetinaSurface *_surface;
+    BloodDrawCmdV1        *_cmds;
+    BloodPathSegV1        *_segs;
+    uint8_t               *_text;
+    uint32_t               _cmdsLen;
+    uint32_t               _segsLen;
+    uint32_t               _textLen;
+#else
     uint32_t       _physW;
     uint32_t       _physH;
     float          _scale;
     uint32_t      *_pixels;
     size_t         _pixelsCap;
     CGColorSpaceRef _colorSpace;
-    BOOL           _hasRenderedOnce;
+#endif
 #ifdef BLOOD_STANDALONE_AUDIO
     StandaloneAudioEngine *_audio;
     int            _octaveBase;
@@ -390,28 +385,74 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         _sharedHandle = sharedHandle;
         _logicalW = w;
         _logicalH = h;
+        _hasRenderedOnce = NO;
+        _lastCursor = BLOOD_CURSOR_ARROW;
+#ifdef BLOOD_UI_CANVAS
+        _canvasCtx = blood_mac_canvas_create();
+        _surface = blood_mac_surface_create(w, h, 2.0f);
+        _cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
+        _segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
+        _text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
+        _cmdsLen = 0u;
+        _segsLen = 0u;
+        _textLen = 0u;
+#else
         _scale = 1.0f;
         _pixels = NULL;
         _pixelsCap = 0;
         _colorSpace = CGColorSpaceCreateDeviceRGB();
-        _hasRenderedOnce = NO;
+#endif
 #ifdef BLOOD_STANDALONE_AUDIO
         _audio = audio;
-        _octaveBase = 60; /* C4 */
+        _octaveBase = 48; /* C3 matches real Awakth 3-octave keybed C3..B5 */
         memset(_heldNoteForKey, 0xFF, sizeof(_heldNoteForKey));
 #endif
+        NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+        _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+        [self addTrackingArea:_trackingArea];
     }
     return self;
 }
 
 - (void)dealloc {
+#ifdef BLOOD_UI_CANVAS
+    if (_surface) blood_mac_surface_destroy(_surface);
+    if (_canvasCtx) blood_mac_canvas_destroy(_canvasCtx);
+    if (_cmds) free(_cmds);
+    if (_segs) free(_segs);
+    if (_text) free(_text);
+#else
     if (_pixels) free(_pixels);
     if (_colorSpace) CGColorSpaceRelease(_colorSpace);
+#endif
 }
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 
+- (void)drainGuiMidi {
+#ifdef BLOOD_STANDALONE_AUDIO
+    if (!_audio) return;
+    uint8_t st = 0, d1 = 0, d2 = 0;
+    while (blood_dsp_v1_gui_pop_midi(_sharedHandle, &st, &d1, &d2) > 0) {
+        midi_ring_push(_audio, st, d1, d2);
+    }
+#endif
+}
+
+- (void)applyCursor:(uint32_t)cur {
+    if (cur == _lastCursor) return;
+    _lastCursor = cur;
+    switch (cur) {
+        case BLOOD_CURSOR_HAND:       [[NSCursor pointingHandCursor] set]; break;
+        case BLOOD_CURSOR_UP_DOWN:    [[NSCursor resizeUpDownCursor] set]; break;
+        case BLOOD_CURSOR_LEFT_RIGHT: [[NSCursor resizeLeftRightCursor] set]; break;
+        case BLOOD_CURSOR_CROSSHAIR:  [[NSCursor crosshairCursor] set]; break;
+        default:                      [[NSCursor arrowCursor] set]; break;
+    }
+}
+
+#ifndef BLOOD_UI_CANVAS
 - (void)ensureBufferForScale:(float)scale {
     if (scale < 1.0f) scale = 1.0f;
     if (scale > 2.0f) scale = 2.0f;
@@ -428,19 +469,34 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     _physH = ph;
     _scale = scale;
 }
-
-- (void)drainGuiMidi {
-#ifdef BLOOD_STANDALONE_AUDIO
-    if (!_audio) return;
-    uint8_t st = 0, d1 = 0, d2 = 0;
-    while (blood_dsp_v1_gui_pop_midi(_sharedHandle, &st, &d1, &d2) > 0) {
-        midi_ring_push(_audio, st, d1, d2);
-    }
 #endif
-}
 
 - (void)tickFrame {
-    /* Render at 1.0x logical pixels for rock-solid <1 ms Tier-1 CPU interactivity */
+#ifdef BLOOD_UI_CANVAS
+    uint32_t clen = 0u, slen = 0u, tlen = 0u, cur = BLOOD_CURSOR_ARROW;
+    int32_t changed = blood_dsp_v1_gui_build_canvas(
+        _sharedHandle,
+        _cmds, CANVAS_MAX_CMDS, &clen,
+        _segs, CANVAS_MAX_SEGS, &slen,
+        _text, CANVAS_MAX_TEXT, &tlen,
+        &cur
+    );
+    [self applyCursor:cur];
+    if (changed > 0 || !_hasRenderedOnce) {
+        if (changed > 0) {
+            _cmdsLen = clen;
+            _segsLen = slen;
+            _textLen = tlen;
+        }
+        _hasRenderedOnce = YES;
+        if (_surface && _canvasCtx && _cmds && _cmdsLen > 0u) {
+            float area = blood_mac_surface_update(_surface, _canvasCtx, _cmds, _cmdsLen, _segs, _segsLen, _text, _textLen);
+            if (area > 0.0f) {
+                [self setNeedsDisplay:YES];
+            }
+        }
+    }
+#else
     [self ensureBufferForScale:1.0f];
     if (!_pixels || _physW == 0 || _physH == 0) return;
     int32_t dirty = blood_dsp_v1_gui_render_bgra(_sharedHandle, _pixels, _physW, _physH, _scale);
@@ -448,17 +504,29 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         _hasRenderedOnce = YES;
         [self setNeedsDisplay:YES];
     }
+#endif
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    if (!_hasRenderedOnce || !_pixels || _physW == 0 || _physH == 0) {
-        [self tickFrame];
-        if (!_pixels) return;
-    }
+    if (!_hasRenderedOnce) [self tickFrame];
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     if (!ctx) return;
 
+#ifdef BLOOD_UI_CANVAS
+    if (!_surface) return;
+    CGImageRef img = blood_mac_surface_create_image(_surface);
+    if (img) {
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, 0.0, self.bounds.size.height);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+        CGContextDrawImage(ctx, self.bounds, img);
+        CGContextRestoreGState(ctx);
+        CGImageRelease(img);
+    }
+    return;
+#else
+    if (!_pixels || _physW == 0 || _physH == 0) return;
     CGDataProviderRef prov = CGDataProviderCreateWithData(
         NULL, _pixels, (size_t)_physW * (size_t)_physH * 4u, NULL
     );
@@ -477,6 +545,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         CGImageRelease(img);
     }
     CGDataProviderRelease(prov);
+#endif
 }
 
 - (uint32_t)modsFromEvent:(NSEvent *)ev {
@@ -491,12 +560,24 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     return [self convertPoint:ev.locationInWindow fromView:nil];
 }
 
-/* Pointer events update state & push MIDI immediately; 60 Hz timer coalesces rendering! */
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
     NSPoint p = [self logicalPoint:event];
-    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_DOWN, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    uint32_t kind = (event.clickCount >= 2) ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
+    blood_dsp_v1_gui_pointer(_sharedHandle, kind, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
     [self drainGuiMidi];
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    NSPoint p = [self logicalPoint:event];
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    [self drainGuiMidi];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint p = [self logicalPoint:event];
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_MOVE, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -520,7 +601,6 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 
 #ifdef BLOOD_STANDALONE_AUDIO
 
-/* macOS hardware keyCode -> semitone offset from `_octaveBase` (Ableton/DAW layout) */
 static int semitone_for_keycode(unsigned short kc) {
     switch (kc) {
         case 0:  return 0;  /* A -> C  */
@@ -562,17 +642,17 @@ static int semitone_for_keycode(unsigned short kc) {
     }
     if (event.isARepeat) return;
     unsigned short kc = event.keyCode;
-    if (kc == 6) { /* Z: octave down */
+    if (kc == 6) {
         [self releaseAllQwertyNotes];
         if (_octaveBase >= 36) _octaveBase -= 12;
         return;
     }
-    if (kc == 7) { /* X: octave up */
+    if (kc == 7) {
         [self releaseAllQwertyNotes];
         if (_octaveBase <= 72) _octaveBase += 12;
         return;
     }
-    if (kc == 49) { /* Space: panic / all notes off */
+    if (kc == 49) {
         [self releaseAllQwertyNotes];
         for (uint8_t n = 0; n < 128u; ++n) midi_ring_push(_audio, 0x80u, n, 0u);
         return;
@@ -713,35 +793,85 @@ static double mach_ms_since(uint64_t t0) {
 }
 
 static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
+#ifdef BLOOD_UI_CANVAS
+    BloodMacCanvasCtx *r = blood_mac_canvas_create();
+    BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
+    BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
+    uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
+    uint32_t clen = 0, slen = 0, tlen = 0, cur = 0;
+    uint32_t ic = 0, is_ = 0, it = 0;
+
+    uint64_t t0 = mach_absolute_time();
+    blood_dsp_v1_gui_build_canvas(shared_handle, cmds, CANVAS_MAX_CMDS, &clen, segs, CANVAS_MAX_SEGS, &slen, text, CANVAS_MAX_TEXT, &tlen, &cur);
+    double ms_build = mach_ms_since(t0);
+
+    uint64_t t_idle = mach_absolute_time();
+    int32_t changed_idle = blood_dsp_v1_gui_build_canvas(shared_handle, cmds, CANVAS_MAX_CMDS, &ic, segs, CANVAS_MAX_SEGS, &is_, text, CANVAS_MAX_TEXT, &it, &cur);
+    double ms_idle = mach_ms_since(t_idle);
+
+    /* Measure full 2x Retina draw + incremental 2x Retina knob-drag dirty-rect update! */
+    BloodMacRetinaSurface *surf = blood_mac_surface_create(w, h, 2.0f);
+    uint64_t t_full = mach_absolute_time();
+    blood_mac_surface_update(surf, r, cmds, clen, segs, slen, text, tlen);
+    double ms_full2x = mach_ms_since(t_full);
+
+    /* Simulate dragging A1 DETUNE knob (303, 113) across 10 frames! */
+    blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, 303.0f, 113.0f, 0.0f, 0u);
+    double drag_ms = 0.0;
+    float dirty_area = 0.0f;
+    for (int i = 0; i < 10; ++i) {
+        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DRAG, 303.0f, 113.0f - (float)(i * 4 + 4), 0.0f, 0u);
+        uint64_t td = mach_absolute_time();
+        uint32_t dc = 0, ds = 0, dt = 0, dcur = 0;
+        if (blood_dsp_v1_gui_build_canvas(shared_handle, cmds, CANVAS_MAX_CMDS, &dc, segs, CANVAS_MAX_SEGS, &ds, text, CANVAS_MAX_TEXT, &dt, &dcur) > 0) {
+            dirty_area = blood_mac_surface_update(surf, r, cmds, dc, segs, ds, text, dt);
+        }
+        drag_ms += mach_ms_since(td);
+    }
+    blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP, 303.0f, 70.0f, 0.0f, 0u);
+
+    blood_mac_surface_destroy(surf);
+    blood_mac_canvas_destroy(r);
+    free(cmds); free(segs); free(text);
+    fprintf(stderr,
+            "[BENCH Canvas2D 2x Retina] %ux%u | build=%.2f ms (%u cmds, %u segs) | idle=%.3f ms (changed=%d) | full2x=%.2f ms | avg_drag2x=%.2f ms (dirty=%.0f px^2)\n",
+            w * 2u, h * 2u, ms_build, clen, slen, ms_idle, changed_idle, ms_full2x, drag_ms / 10.0, dirty_area);
+    return 0;
+#else
     uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
     if (!px) return 1;
     uint64_t t0 = mach_absolute_time();
     int32_t d0 = blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f);
     double ms_full = mach_ms_since(t0);
-
     uint64_t t1 = mach_absolute_time();
     int32_t d1 = blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f);
     double ms_idle = mach_ms_since(t1);
-
-    /* Simulate a knob press + 10 drag frames near the top-left knob area */
-    blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, 60.0f, 180.0f, 0.0f, 0u);
-    double drag_sum = 0.0;
-    int32_t drag_tiles = 0;
-    for (int i = 0; i < 10; ++i) {
-        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DRAG, 60.0f, 180.0f - (float)(i * 4), 0.0f, 0u);
-        uint64_t td = mach_absolute_time();
-        drag_tiles = blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f);
-        drag_sum += mach_ms_since(td);
-    }
-    blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP, 60.0f, 140.0f, 0.0f, 0u);
     free(px);
-    fprintf(stderr,
-            "[BENCH] %ux%u | full=%.2f ms (%d tiles) | idle=%.2f ms (%d tiles) | avg_drag=%.2f ms (%d tiles)\n",
-            w, h, ms_full, d0, ms_idle, d1, drag_sum / 10.0, drag_tiles);
+    fprintf(stderr, "[BENCH CPU] %ux%u | full=%.2f ms (%d tiles) | idle=%.2f ms (%d tiles)\n",
+            w, h, ms_full, d0, ms_idle, d1);
     return 0;
+#endif
 }
 
-static int write_png_snapshot(const char *path, uint64_t shared_handle, uint32_t w, uint32_t h) {
+static int write_png_snapshot(const char *path, uint64_t shared_handle, uint32_t w, uint32_t h, float scale) {
+#ifdef BLOOD_UI_CANVAS
+    BloodMacCanvasCtx *r = blood_mac_canvas_create();
+    BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
+    BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
+    uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
+    uint32_t clen = 0, slen = 0, tlen = 0, cur = 0;
+    int32_t rc = blood_dsp_v1_gui_build_canvas(
+        shared_handle, cmds, CANVAS_MAX_CMDS, &clen, segs, CANVAS_MAX_SEGS, &slen, text, CANVAS_MAX_TEXT, &tlen, &cur
+    );
+    int out = 1;
+    if (rc >= 0) {
+        out = blood_mac_canvas_write_png(r, path, w, h, scale, cmds, clen, segs, slen, text, tlen);
+    }
+    blood_mac_canvas_destroy(r);
+    free(cmds); free(segs); free(text);
+    return out;
+#else
+    (void)scale;
     uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
     if (!px) return 1;
     if (blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f) < 0) {
@@ -762,6 +892,7 @@ static int write_png_snapshot(const char *path, uint64_t shared_handle, uint32_t
     if (!ok) return 1;
     fprintf(stderr, "[OK] Wrote standalone GUI snapshot -> %s (%ux%u)\n", path, w, h);
     return 0;
+#endif
 }
 
 int main(int argc, const char **argv) {
@@ -782,21 +913,38 @@ int main(int argc, const char **argv) {
         uint32_t w = 1200u, h = 744u;
         blood_dsp_v1_gui_size(handles.shared_handle, &w, &h);
 
+        float snap_scale = 2.0f;
+        const char *snap_path = NULL;
+        bool do_bench = false;
+
         for (int i = 1; i < argc; ++i) {
-            if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
-                int rc = write_png_snapshot(argv[i + 1], handles.shared_handle, w, h);
-                blood_dsp_v1_deactivate(&handles);
-                blood_dsp_v1_destroy(&handles);
-                blood_dsp_v1_module_deinit();
-                return rc;
+            if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+                snap_scale = strtof(argv[++i], NULL);
+            } else if (strcmp(argv[i], "--click") == 0 && i + 2 < argc) {
+                float cx = strtof(argv[++i], NULL);
+                float cy = strtof(argv[++i], NULL);
+                blood_dsp_v1_gui_pointer(handles.shared_handle, BLOOD_PTR_DOWN, cx, cy, 0.0f, 0u);
+                blood_dsp_v1_gui_pointer(handles.shared_handle, BLOOD_PTR_UP, cx, cy, 0.0f, 0u);
+            } else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
+                snap_path = argv[++i];
+            } else if (strcmp(argv[i], "--bench") == 0) {
+                do_bench = true;
             }
-            if (strcmp(argv[i], "--bench") == 0) {
-                int rc = run_gui_bench(handles.shared_handle, w, h);
-                blood_dsp_v1_deactivate(&handles);
-                blood_dsp_v1_destroy(&handles);
-                blood_dsp_v1_module_deinit();
-                return rc;
-            }
+        }
+
+        if (do_bench) {
+            int rc = run_gui_bench(handles.shared_handle, w, h);
+            blood_dsp_v1_deactivate(&handles);
+            blood_dsp_v1_destroy(&handles);
+            blood_dsp_v1_module_deinit();
+            return rc;
+        }
+        if (snap_path) {
+            int rc = write_png_snapshot(snap_path, handles.shared_handle, w, h, snap_scale);
+            blood_dsp_v1_deactivate(&handles);
+            blood_dsp_v1_destroy(&handles);
+            blood_dsp_v1_module_deinit();
+            return rc;
         }
 
         [NSApplication sharedApplication];
