@@ -170,24 +170,31 @@ priv fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     std.f32.sqrt(dx * dx + dy * dy)
 }
 
-/// Fast atan2 approximation via std.f64.atan2 for exact circular-arc SDF coverage.
-priv fn sd_arc(px: f32, py: f32, cx: f32, cy: f32, radius: f32, start_ang: f32, end_ang: f32) -> f32 {
+/// Fast radial-rejected circular-arc SDF coverage with precomputed endpoints.
+priv fn sd_arc_precomp(
+    px: f32, py: f32,
+    cx: f32, cy: f32, radius: f32,
+    start_ang: f32, span: f32,
+    sx: f32, sy: f32, ex: f32, ey: f32,
+    max_band: f32,
+) -> f32 {
     let dx = px - cx
     let dy = py - cy
-    let dist_c = std.f32.sqrt(dx * dx + dy * dy)
+    let d2 = dx * dx + dy * dy
+    let r_lo = radius - max_band
+    let r_hi = radius + max_band
+    if d2 > r_hi * r_hi || (r_lo > 0.0f32 && d2 < r_lo * r_lo) {
+        return max_band + 4.0f32
+    }
+    let dist_c = std.f32.sqrt(d2)
     let ang = std.f64.atan2(dy.to_f64(), dx.to_f64()).to_f32()
     // Normalize ang into [start_ang, start_ang + 2*pi)
     let rel = ang - start_ang
     while rel < 0.0f32 { rel = rel + TAU_F32 }
     while rel >= TAU_F32 { rel = rel - TAU_F32 }
-    let span = end_ang - start_ang
     if rel <= span {
         return std.f32.abs(dist_c - radius)
     }
-    let sx = cx + std.f32.cos(start_ang) * radius
-    let sy = cy + std.f32.sin(start_ang) * radius
-    let ex = cx + std.f32.cos(end_ang) * radius
-    let ey = cy + std.f32.sin(end_ang) * radius
     let d0 = std.f32.sqrt((px - sx) * (px - sx) + (py - sy) * (py - sy))
     let d1 = std.f32.sqrt((px - ex) * (px - ex) + (py - ey) * (py - ey))
     if d0 < d1 { d0 } else { d1 }
@@ -375,8 +382,24 @@ priv fn rasterize_tile(
             let bdb = q.border_color.b.to_f32() / 255.0f32
             let bda = q.border_color.a.to_f32() / 255.0f32
 
-            let py_i = y0
-            while py_i < y1 {
+            let by0_f = std.f32.floor(qy - 1.5f32)
+            let by1_f = std.f32.ceil(qy + qh + 1.5f32)
+            let bx0_f = std.f32.floor(qx - 1.5f32)
+            let bx1_f = std.f32.ceil(qx + qw + 1.5f32)
+            let py_start = if by0_f > y0.to_f32() { by0_f.to_u32() } else { y0 }
+            let py_end   = if by1_f < y1.to_f32() { (if by1_f > 0.0f32 { by1_f.to_u32() } else { 0u32 }) } else { y1 }
+            let px_start = if bx0_f > x0.to_f32() { bx0_f.to_u32() } else { x0 }
+            let px_end   = if bx1_f < x1.to_f32() { (if bx1_f > 0.0f32 { bx1_f.to_u32() } else { 0u32 }) } else { x1 }
+
+            let inset = (if rad > bw { rad } else { bw }) + 1.5f32
+            let in_x0 = qx + inset
+            let in_x1 = qx + qw - inset
+            let in_y0 = qy + inset
+            let in_y1 = qy + qh - inset
+            let has_fast_inner = (in_x1 > in_x0) && (in_y1 > in_y0)
+
+            let py_i = py_start
+            while py_i < py_end {
                 let py = py_i.to_f32() + 0.5f32
                 let t = blood_dsp_core.math.clamp_f32((py - qy) * inv_h, 0.0f32, 1.0f32)
                 let fr = tr + (br - tr) * t
@@ -384,9 +407,21 @@ priv fn rasterize_tile(
                 let fb_c = tb + (bb - tb) * t
                 let fa = ta + (ba - ta) * t
                 let row = py_i.to_u64() * pw
-                let px_i = x0
-                while px_i < x1 {
+                let fast_row_y = has_fast_inner && py >= in_y0 && py <= in_y1 && fa >= 0.998f32
+                let fast_px = if fast_row_y {
+                    let ir = blood_dsp_core.math.clamp_f32(fr * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u32()
+                    let ig = blood_dsp_core.math.clamp_f32(fg * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u32()
+                    let ib = blood_dsp_core.math.clamp_f32(fb_c * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u32()
+                    ib | (ig << 8u32) | (ir << 16u32) | (255u32 << 24u32)
+                } else { 0u32 }
+                let px_i = px_start
+                while px_i < px_end {
                     let px = px_i.to_f32() + 0.5f32
+                    if fast_row_y && px >= in_x0 && px <= in_x1 {
+                        r.color_buf[row + px_i.to_u64()] = fast_px
+                        px_i = px_i + 1u32
+                        continue
+                    }
                     let d = sd_rounded_box(px, py, cx, cy, hx, hy, rad)
                     if d < 0.75f32 {
                         let cov = blood_dsp_core.math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
@@ -496,7 +531,7 @@ priv fn rasterize_tile(
         ti = ti + 1u64
     }
 
-    // 4. Strokes (anti-aliased lines and 270-degree circular arcs)
+    // 4. Strokes (anti-aliased lines and 270-degree circular arcs with fast precomp + radial reject)
     let si = 0u64
     while si < fb.strokes.len() {
         let s = fb.strokes[si]
@@ -506,26 +541,66 @@ priv fn rasterize_tile(
             let cg = s.color.g.to_f32() / 255.0f32
             let cb = s.color.b.to_f32() / 255.0f32
             let ca = s.color.a.to_f32() / 255.0f32
-            let py_i = y0
-            while py_i < y1 {
-                let py = py_i.to_f32() + 0.5f32
-                let row = py_i.to_u64() * pw
-                let px_i = x0
-                while px_i < x1 {
-                    let px = px_i.to_f32() + 0.5f32
-                    let dist = match s.kind {
-                        .Line => sd_segment(px, py, s.x0 * sc, s.y0 * sc, s.x1 * sc, s.y1 * sc)
-                        .Arc => sd_arc(px, py, s.x0 * sc, s.y0 * sc, s.x1 * sc, s.y1, s.end_rad)
+            match s.kind {
+                .Line => {
+                    let ax = s.x0 * sc; let ay = s.y0 * sc
+                    let bx = s.x1 * sc; let by = s.y1 * sc
+                    let pad = half_w + 1.5f32
+                    let lx0 = std.f32.floor((if ax < bx { ax } else { bx }) - pad)
+                    let lx1 = std.f32.ceil((if ax > bx { ax } else { bx }) + pad)
+                    let ly0 = std.f32.floor((if ay < by { ay } else { by }) - pad)
+                    let ly1 = std.f32.ceil((if ay > by { ay } else { by }) + pad)
+                    let py_s = if ly0 > y0.to_f32() { ly0.to_u32() } else { y0 }
+                    let py_e = if ly1 < y1.to_f32() { (if ly1 > 0.0f32 { ly1.to_u32() } else { 0u32 }) } else { y1 }
+                    let px_s = if lx0 > x0.to_f32() { lx0.to_u32() } else { x0 }
+                    let px_e = if lx1 < x1.to_f32() { (if lx1 > 0.0f32 { lx1.to_u32() } else { 0u32 }) } else { x1 }
+                    let py_i = py_s
+                    while py_i < py_e {
+                        let py = py_i.to_f32() + 0.5f32
+                        let row = py_i.to_u64() * pw
+                        let px_i = px_s
+                        while px_i < px_e {
+                            let px = px_i.to_f32() + 0.5f32
+                            let d = sd_segment(px, py, ax, ay, bx, by) - half_w
+                            if d < 0.75f32 {
+                                let cov = blood_dsp_core.math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
+                                let idx = row + px_i.to_u64()
+                                r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], cr, cg, cb, ca * cov)
+                            }
+                            px_i = px_i + 1u32
+                        }
+                        py_i = py_i + 1u32
                     }
-                    let d = dist - half_w
-                    if d < 0.75f32 {
-                        let cov = blood_dsp_core.math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
-                        let idx = row + px_i.to_u64()
-                        r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], cr, cg, cb, ca * cov)
-                    }
-                    px_i = px_i + 1u32
                 }
-                py_i = py_i + 1u32
+                .Arc => {
+                    let cx = s.x0 * sc; let cy = s.y0 * sc
+                    let rad = s.x1 * sc
+                    let start_ang = s.y1
+                    let end_ang = s.end_rad
+                    let span = end_ang - start_ang
+                    let sx = cx + std.f32.cos(start_ang) * rad
+                    let sy = cy + std.f32.sin(start_ang) * rad
+                    let ex = cx + std.f32.cos(end_ang) * rad
+                    let ey = cy + std.f32.sin(end_ang) * rad
+                    let max_band = half_w + 1.5f32
+                    let py_i = y0
+                    while py_i < y1 {
+                        let py = py_i.to_f32() + 0.5f32
+                        let row = py_i.to_u64() * pw
+                        let px_i = x0
+                        while px_i < x1 {
+                            let px = px_i.to_f32() + 0.5f32
+                            let d = sd_arc_precomp(px, py, cx, cy, rad, start_ang, span, sx, sy, ex, ey, max_band) - half_w
+                            if d < 0.75f32 {
+                                let cov = blood_dsp_core.math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
+                                let idx = row + px_i.to_u64()
+                                r.color_buf[idx] = blend_premul_bgra(r.color_buf[idx], cr, cg, cb, ca * cov)
+                            }
+                            px_i = px_i + 1u32
+                        }
+                        py_i = py_i + 1u32
+                    }
+                }
             }
         }
         si = si + 1u64

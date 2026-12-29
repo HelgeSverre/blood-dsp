@@ -68,6 +68,16 @@ build: build-core
       -lpthread -lm -o output/blood_dsp_gain_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodawkt \
+      -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Awakth Supersaw Synth\"" \
+      -I build/deps/miniaudio -I shims/include \
+      shims/standalone/blood_standalone_gui_macos.m build/m5/libawakth_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_awakth_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_awakth_standalone
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodvirs \
       -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Access Virus Editor\"" \
       -I shims/include shims/standalone/blood_standalone_gui_macos.m build/m5/libvirus_editor_core.a \
@@ -143,6 +153,11 @@ clean:
 [group('run')]
 standalone *args: build
     output/blood_dsp_gain_standalone "$@"
+
+# Build and launch the playable Awakth Supersaw Synth standalone app (CoreAudio + CoreMIDI + QWERTY)
+[group('run')]
+awakth *args: build
+    output/blood_dsp_awakth_standalone "$@"
 
 # Build and launch the interactive Access Virus Editor standalone GUI
 [group('run')]

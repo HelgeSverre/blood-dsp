@@ -1,0 +1,620 @@
+namespace example.awakth.ui
+
+// Interactive 1200x744 Tier-1 CPU Playable Synth Front Panel for Awakth.
+// 100% pure Blood (`caps: []`), incremental 32x32 dirty-tile rasterization (<1 ms/drag).
+
+pub const GUI_W: u32 = 1200u32
+pub const GUI_H: u32 = 744u32
+
+pub const PTR_DOWN: u32   = 0u32
+pub const PTR_DRAG: u32   = 1u32
+pub const PTR_UP: u32     = 2u32
+pub const PTR_MOVE: u32   = 3u32
+pub const PTR_SCROLL: u32 = 4u32
+
+@derive(Copy)
+pub struct GuiMidiEvent {
+    pub status: u8
+    pub d1: u8
+    pub d2: u8
+}
+
+pub struct KnobSlot {
+    pub param_id: u32
+    pub rect: blood_dsp_ui.scene.Rect
+    pub label: str
+    pub bipolar: bool
+}
+
+pub fn awakth_theme() -> blood_dsp_ui.scene.ThemePalette {
+    let t = blood_dsp_ui.scene.ThemePalette.for_kind(.DefaultDark)
+    t.bg               = blood_dsp_ui.scene.Color.rgb(12u8, 14u8, 21u8)
+    t.panel            = blood_dsp_ui.scene.Color.rgb(20u8, 24u8, 35u8)
+    t.panel_border     = blood_dsp_ui.scene.Color.rgb(48u8, 56u8, 78u8)
+    t.surface          = blood_dsp_ui.scene.Color.rgb(31u8, 36u8, 52u8)
+    t.text             = blood_dsp_ui.scene.Color.rgb(236u8, 240u8, 248u8)
+    t.text_muted       = blood_dsp_ui.scene.Color.rgb(138u8, 148u8, 174u8)
+    t.accent           = blood_dsp_ui.scene.Color.rgb(244u8, 63u8, 94u8)   // Neon supersaw crimson
+    t.accent_secondary = blood_dsp_ui.scene.Color.rgb(56u8, 189u8, 248u8)  // Electric cyan
+    t.focus_ring       = blood_dsp_ui.scene.Color.rgb(253u8, 164u8, 175u8)
+    t.meter_ok         = blood_dsp_ui.scene.Color.rgb(52u8, 211u8, 153u8)
+    t.meter_hot        = blood_dsp_ui.scene.Color.rgb(244u8, 63u8, 94u8)
+    t
+}
+
+priv fn int_to_str(val: i32) -> str {
+    let bs = Vec.with_capacity<u8>(12u64)
+    let n = val
+    if n < 0i32 {
+        bs.push(45u8)
+        n = -n
+    }
+    let digits = Vec.with_capacity<u8>(10u64)
+    if n == 0i32 {
+        digits.push(48u8)
+    } else {
+        while n > 0i32 {
+            digits.push((48i32 + (n % 10i32)).to_u8())
+            n = n / 10i32
+        }
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        bs.push(digits[i])
+    }
+    std.text.from_utf8(bs) ?? "0"
+}
+
+priv fn two_digit_str(v: u32) -> str {
+    let bs = Vec.with_capacity<u8>(4u64)
+    bs.push((48u32 + ((v / 10u32) % 10u32)).to_u8())
+    bs.push((48u32 + (v % 10u32)).to_u8())
+    std.text.from_utf8(bs) ?? "00"
+}
+
+priv fn format_knob_value(id: u32, plain: f64) -> str {
+    // Oscillator waveforms
+    if id == 1u32 || id == 12u32 || id == 23u32 {
+        let w = std.f64.round(plain).to_i32()
+        if w == 0i32 { return "SIN" }
+        if w == 1i32 { return "TRI" }
+        if w == 2i32 { return "SQR" }
+        if w == 3i32 { return "NSE" }
+        if w == 5i32 { return "PNK" }
+        return "SAW"
+    }
+    // On/Off toggles
+    if id == 11u32 || id == 22u32 {
+        return if plain >= 0.5 { "ON" } else { "OFF" }
+    }
+    // Filter routing
+    if id == example.awakth.PARAM_FILT_ROUTE {
+        let r = std.f64.round(plain).to_i32()
+        if r == 0i32 { return "PAR" }
+        if r == 1i32 { return "SPL" }
+        return "SER"
+    }
+    // Filter cutoffs in Hz / kHz
+    if id == example.awakth.PARAM_A_CUTOFF || id == example.awakth.PARAM_B_CUTOFF {
+        let hz = example.awakth.cutoff_norm_to_hz(plain)
+        if hz >= 1000.0 {
+            let khz10 = std.f64.round(hz / 100.0).to_i32()
+            let whole = int_to_str(khz10 / 10i32)
+            let frac = int_to_str(khz10 % 10i32)
+            return "${whole}.${frac}K"
+        }
+        let hzi = int_to_str(std.f64.round(hz).to_i32())
+        return "${hzi}HZ"
+    }
+    // Master dB
+    if id == example.awakth.PARAM_MASTER {
+        let db = int_to_str(std.f64.round(plain).to_i32())
+        return "${db}DB"
+    }
+    // Tempo BPM
+    if id == example.awakth.PARAM_TEMPO {
+        return int_to_str(std.f64.round(plain).to_i32())
+    }
+    // Semitones / Unison count
+    if id == 2u32 || id == 3u32 || id == 14u32 || id == 25u32 {
+        let iv = std.f64.round(plain).to_i32()
+        let s = int_to_str(iv)
+        if (id == 3u32 || id == 14u32 || id == 25u32) && iv > 0i32 { return "+${s}" }
+        return s
+    }
+    // Envelopes (ms / s)
+    if id >= 50u32 && id <= 57u32 && id != 52u32 && id != 56u32 {
+        let sec = example.awakth.env_norm_to_sec(plain)
+        if sec >= 1.0 {
+            let t10 = std.f64.round(sec * 10.0).to_i32()
+            let w = int_to_str(t10 / 10i32)
+            let f = int_to_str(t10 % 10i32)
+            return "${w}.${f}S"
+        }
+        let ms = int_to_str(std.f64.round(sec * 1000.0).to_i32())
+        return "${ms}MS"
+    }
+    // Default percentage (0..100%)
+    let pct = int_to_str(std.f64.round(plain * 100.0).to_i32())
+    "${pct}%"
+}
+
+pub fn build_knob_layout() -> Vec<KnobSlot> {
+    let ks = Vec.with_capacity<KnobSlot>(48u64)
+
+    // Panel 1: OSC A1 SUPERSAW (x=12, y=66, w=322, h=268) -> 2x4 knobs
+    let p1_ids: [u32; 8]  = [1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 9u32, example.awakth.PARAM_FM_A]
+    let p1_lbl: [str; 8]  = ["WAVE", "UNISON", "SEMI", "DETUNE", "BLEND", "WIDTH", "GAIN", "FM A"]
+    let p1_bip: [bool; 8] = [false, false, true, false, false, false, false, false]
+    let i = 0u64
+    while i < 8u64 {
+        let r = blood_dsp_ui.scene.Rect.new(22.0f32 + (i % 4u64).to_f32() * 76.0f32, 106.0f32 + (i / 4u64).to_f32() * 108.0f32, 72.0f32, 88.0f32)
+        ks.push(KnobSlot { param_id: p1_ids[i], rect: r, label: p1_lbl[i].clone(), bipolar: p1_bip[i] })
+        i = i + 1u64
+    }
+
+    // Panel 2: OSC A2 + LAYER B (x=344, y=66, w=322, h=268) -> 2x4 knobs
+    let p2_ids: [u32; 8]  = [11u32, 14u32, 16u32, 20u32, 22u32, 25u32, 31u32, example.awakth.PARAM_MASTER]
+    let p2_lbl: [str; 8]  = ["A2 ON", "A2 SEM", "A2 DET", "A2 LVL", "B1 ON", "B1 SEM", "B1 LVL", "MASTER"]
+    let p2_bip: [bool; 8] = [false, true, false, false, false, true, false, false]
+    i = 0u64
+    while i < 8u64 {
+        let r = blood_dsp_ui.scene.Rect.new(354.0f32 + (i % 4u64).to_f32() * 76.0f32, 106.0f32 + (i / 4u64).to_f32() * 108.0f32, 72.0f32, 88.0f32)
+        ks.push(KnobSlot { param_id: p2_ids[i], rect: r, label: p2_lbl[i].clone(), bipolar: p2_bip[i] })
+        i = i + 1u64
+    }
+
+    // Panel 3: DUAL FILTER + RESPONSE (x=676, y=66, w=512, h=268) -> curve left, 2x3 knobs right
+    let p3_ids: [u32; 6]  = [example.awakth.PARAM_A_CUTOFF, example.awakth.PARAM_A_RES, 48u32,
+                             example.awakth.PARAM_B_CUTOFF, example.awakth.PARAM_B_RES, example.awakth.PARAM_FILT_ROUTE]
+    let p3_lbl: [str; 6]  = ["CUT A", "RES A", "ENV A", "CUT B", "RES B", "ROUTE"]
+    let p3_bip: [bool; 6] = [false, false, false, false, false, false]
+    i = 0u64
+    while i < 6u64 {
+        let r = blood_dsp_ui.scene.Rect.new(934.0f32 + (i % 3u64).to_f32() * 82.0f32, 106.0f32 + (i / 3u64).to_f32() * 108.0f32, 76.0f32, 88.0f32)
+        ks.push(KnobSlot { param_id: p3_ids[i], rect: r, label: p3_lbl[i].clone(), bipolar: p3_bip[i] })
+        i = i + 1u64
+    }
+
+    // Panel 4: AMP + FILTER ENVELOPES (x=12, y=344, w=384, h=264) -> 2x4 knobs
+    let p4_ids: [u32; 8] = [50u32, 51u32, 52u32, 53u32, 54u32, 55u32, 56u32, 57u32]
+    let p4_lbl: [str; 8] = ["AMP A", "AMP D", "AMP S", "AMP R", "FLT A", "FLT D", "FLT S", "FLT R"]
+    i = 0u64
+    while i < 8u64 {
+        let r = blood_dsp_ui.scene.Rect.new(28.0f32 + (i % 4u64).to_f32() * 90.0f32, 384.0f32 + (i / 4u64).to_f32() * 104.0f32, 78.0f32, 88.0f32)
+        ks.push(KnobSlot { param_id: p4_ids[i], rect: r, label: p4_lbl[i].clone(), bipolar: false })
+        i = i + 1u64
+    }
+
+    // Panel 5: LFO + MACROS + TRANCE GATE (x=406, y=344, w=384, h=264) -> 2x4 knobs
+    let p5_ids: [u32; 8] = [73u32, 74u32, 77u32, 78u32,
+                            example.awakth.PARAM_MACRO_BASE, example.awakth.PARAM_MACRO_BASE + 1u32,
+                            example.awakth.PARAM_TRANCE, example.awakth.PARAM_TEMPO]
+    let p5_lbl: [str; 8] = ["LFO1 R", "LFO1 D", "LFO2 R", "LFO2 D", "MACRO1", "MACRO2", "TRANCE", "BPM"]
+    i = 0u64
+    while i < 8u64 {
+        let r = blood_dsp_ui.scene.Rect.new(422.0f32 + (i % 4u64).to_f32() * 90.0f32, 384.0f32 + (i / 4u64).to_f32() * 104.0f32, 78.0f32, 88.0f32)
+        ks.push(KnobSlot { param_id: p5_ids[i], rect: r, label: p5_lbl[i].clone(), bipolar: false })
+        i = i + 1u64
+    }
+
+    // Panel 6: STEREO FX RACK (x=800, y=344, w=388, h=264) -> 2x4 knobs
+    let p6_ids: [u32; 8] = [example.awakth.PARAM_DISTORTION, example.awakth.PARAM_CHORUS, example.awakth.PARAM_CHORUS_RATE, example.awakth.PARAM_VELOCITY,
+                            example.awakth.PARAM_ECHO, example.awakth.PARAM_FEEDBACK, example.awakth.PARAM_REVERB, example.awakth.PARAM_TAIL]
+    let p6_lbl: [str; 8] = ["DRIVE", "CHORUS", "CH RT", "VELO", "ECHO", "FDBK", "REVERB", "TAIL"]
+    i = 0u64
+    while i < 8u64 {
+        let r = blood_dsp_ui.scene.Rect.new(818.0f32 + (i % 4u64).to_f32() * 90.0f32, 384.0f32 + (i / 4u64).to_f32() * 104.0f32, 78.0f32, 88.0f32)
+        ks.push(KnobSlot { param_id: p6_ids[i], rect: r, label: p6_lbl[i].clone(), bipolar: false })
+        i = i + 1u64
+    }
+
+    move ks
+}
+
+pub struct AwakthUiState {
+    pub knobs: Vec<KnobSlot>
+    pub dragging_param: i32
+    pub drag_start_y: f32
+    pub drag_start_norm: f64
+    pub focused_param: i32
+    pub active_keys_lo: u64
+    pub active_keys_hi: u64
+    pub held_key: i32
+    pub status_text: str
+    pub disp_peak_l: f32
+    pub disp_peak_r: f32
+    pub midi_queue: Vec<GuiMidiEvent>
+    pub renderer: blood_dsp_ui_cpu.raster.CpuRenderer
+}
+
+pub fn AwakthUiState.new() -> AwakthUiState {
+    AwakthUiState {
+        knobs: build_knob_layout()
+        dragging_param: -1i32
+        drag_start_y: 0.0f32
+        drag_start_norm: 0.0
+        focused_param: example.awakth.PARAM_A_CUTOFF.to_i32()
+        active_keys_lo: 0u64
+        active_keys_hi: 0u64
+        held_key: -1i32
+        status_text: "PLAY: A-K KEYS / Z-X OCT / MIDI"
+        disp_peak_l: 0.0f32
+        disp_peak_r: 0.0f32
+        midi_queue: Vec.with_capacity<GuiMidiEvent>(32u64)
+        renderer: blood_dsp_ui_cpu.raster.CpuRenderer.new(GUI_W, GUI_H, 1.0f32)
+    }
+}
+
+priv fn push_gui_midi(mut ui: AwakthUiState, status: u8, d1: u8, d2: u8) {
+    if ui.midi_queue.len() < 64u64 {
+        ui.midi_queue.push(GuiMidiEvent { status, d1, d2 })
+    }
+}
+
+pub fn AwakthUiState.pop_midi(mut ui: AwakthUiState) -> Option<GuiMidiEvent> {
+    if ui.midi_queue.len() == 0u64 { return .None }
+    let ev = ui.midi_queue[0]
+    let i = 1u64
+    while i < ui.midi_queue.len() {
+        ui.midi_queue[i - 1u64] = ui.midi_queue[i]
+        i = i + 1u64
+    }
+    let _ = ui.midi_queue.pop() ?? ev
+    .Some(ev)
+}
+
+priv fn set_key_bit(mut ui: AwakthUiState, note: i32, on: bool) {
+    if note < 0i32 || note >= 128i32 { return }
+    let n = note.to_u64()
+    if n < 64u64 {
+        let bit = 1u64 << n
+        ui.active_keys_lo = if on { ui.active_keys_lo | bit } else { ui.active_keys_lo & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+    } else {
+        let bit = 1u64 << (n - 64u64)
+        ui.active_keys_hi = if on { ui.active_keys_hi | bit } else { ui.active_keys_hi & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+    }
+}
+
+priv fn keybed_hit_note(px: f32, py: f32) -> i32 {
+    let rect = blood_dsp_ui.scene.Rect.new(12.0f32, 618.0f32, 1176.0f32, 114.0f32)
+    if !rect.contains(px, py) { return -1i32 }
+    let base_note = 36i32 // C2
+    let octs = 4u32
+    let kw = rect.w / (octs * 7u32).to_f32()
+    let bw = kw * 0.62f32
+    let bh = rect.h * 0.60f32
+
+    if py <= rect.y + bh {
+        let black_slots: [u32; 5] = [0u32, 1u32, 3u32, 4u32, 5u32]
+        let black_offs: [i32; 5] = [1i32, 3i32, 6i32, 8i32, 10i32]
+        let o = 0u32
+        while o < octs {
+            let bi = 0u64
+            while bi < 5u64 {
+                let bx = rect.x + (o * 7u32 + black_slots[bi]).to_f32() * kw + kw - bw * 0.5f32
+                if px >= bx && px <= bx + bw {
+                    return base_note + o.to_i32() * 12i32 + black_offs[bi]
+                }
+                bi = bi + 1u64
+            }
+            o = o + 1u32
+        }
+    }
+    let white_offs: [i32; 7] = [0i32, 2i32, 4i32, 5i32, 7i32, 9i32, 11i32]
+    let wi = ((px - rect.x) / kw).to_i32()
+    if wi < 0i32 || wi >= (octs * 7u32).to_i32() { return -1i32 }
+    let oct = wi / 7i32
+    let deg = (wi % 7i32).to_u64()
+    base_note + oct * 12i32 + white_offs[deg]
+}
+
+priv fn find_knob_label(knobs: [KnobSlot], pid: u32) -> str {
+    let i = 0u64
+    while i < knobs.len() {
+        if knobs[i].param_id == pid { return knobs[i].label.clone() }
+        i = i + 1u64
+    }
+    "PARAM"
+}
+
+pub fn AwakthUiState.handle_pointer(
+    mut ui: AwakthUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut current_preset: u32,
+    kind: u32,
+    px: f32,
+    py: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    let shift_fine = (modifiers & 1u32) != 0u32
+
+    if kind == PTR_UP {
+        ui.dragging_param = -1i32
+        if ui.held_key >= 0i32 {
+            let old = ui.held_key
+            set_key_bit(mut ui, old, false)
+            push_gui_midi(mut ui, 0x80u8, old.to_u8(), 0u8)
+            ui.held_key = -1i32
+        }
+        return
+    }
+
+    if kind == PTR_DRAG {
+        if ui.dragging_param >= 0i32 {
+            let pid = ui.dragging_param.to_u32()
+            let sens = if shift_fine { 0.0018 } else { 0.0055 }
+            let next_norm = blood_dsp_core.math.clamp_f64(ui.drag_start_norm + (ui.drag_start_y - py).to_f64() * sens, 0.0, 1.0)
+            let spec = example.awakth.param_spec_of(pid)
+            let plain = blood_dsp_params.spec.denormalize_norm(spec, next_norm)
+            let snapped_norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+            std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), snapped_norm, .PluginUi) })
+            let lbl = find_knob_label(ui.knobs.view_of(), pid)
+            let val = format_knob_value(pid, plain)
+            ui.status_text = "${lbl}: ${val}"
+            return
+        }
+        if ui.held_key >= 0i32 {
+            let kn = keybed_hit_note(px, py)
+            if kn >= 0i32 && kn != ui.held_key {
+                let old = ui.held_key
+                set_key_bit(mut ui, old, false)
+                push_gui_midi(mut ui, 0x80u8, old.to_u8(), 0u8)
+                set_key_bit(mut ui, kn, true)
+                push_gui_midi(mut ui, 0x90u8, kn.to_u8(), 110u8)
+                ui.held_key = kn
+                let ktxt = int_to_str(kn)
+                ui.status_text = "NOTE ON: MIDI ${ktxt}"
+            }
+            return
+        }
+        return
+    }
+
+    if kind == PTR_SCROLL {
+        let i = 0u64
+        while i < ui.knobs.len() {
+            if ui.knobs[i].rect.contains(px, py) {
+                let pid = ui.knobs[i].param_id
+                let spec = example.awakth.param_spec_of(pid)
+                let cur_n = std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) }).to_f64()
+                let (lo, hi, _, stepped) = example.awakth.param_bounds_default(pid)
+                let step = if stepped {
+                    let span = hi - lo
+                    if span > 0.0 { 1.0 / span } else { 0.05 }
+                } else if shift_fine { 0.005 } else { 0.02 }
+                let dir = if delta > 0.0f32 { 1.0 } else if delta < 0.0f32 { -1.0 } else { 0.0 }
+                let next_n = blood_dsp_core.math.clamp_f64(cur_n + dir * step, 0.0, 1.0)
+                let plain = blood_dsp_params.spec.denormalize_norm(spec, next_n)
+                let sn = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+                std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), sn, .PluginUi) })
+                ui.focused_param = pid.to_i32()
+                let lbl = ui.knobs[i].label.clone()
+                let val = format_knob_value(pid, plain)
+                ui.status_text = "${lbl}: ${val}"
+                return
+            }
+            i = i + 1u64
+        }
+        return
+    }
+
+    if kind != PTR_DOWN { return }
+
+    // 1. Top bar buttons: Prev / Next Preset, Init, Mode, Trance Gate
+    let btn_prev = blood_dsp_ui.scene.Rect.new(206.0f32, 18.0f32, 34.0f32, 30.0f32)
+    let btn_next = blood_dsp_ui.scene.Rect.new(578.0f32, 18.0f32, 34.0f32, 30.0f32)
+    let btn_init = blood_dsp_ui.scene.Rect.new(620.0f32, 18.0f32, 56.0f32, 30.0f32)
+    let btn_mode = blood_dsp_ui.scene.Rect.new(684.0f32, 18.0f32, 72.0f32, 30.0f32)
+    let btn_gate = blood_dsp_ui.scene.Rect.new(764.0f32, 18.0f32, 64.0f32, 30.0f32)
+
+    if btn_prev.contains(px, py) || btn_next.contains(px, py) {
+        let next_idx = if btn_prev.contains(px, py) {
+            if current_preset == 0u32 { example.awakth.PRESET_COUNT - 1u32 } else { current_preset - 1u32 }
+        } else {
+            (current_preset + 1u32) % example.awakth.PRESET_COUNT
+        }
+        current_preset = next_idx
+        let patch = example.awakth.factory_preset_patch(next_idx)
+        let j = 0u32
+        while j < example.awakth.PARAM_COUNT {
+            let sp = example.awakth.param_spec_of(j)
+            let nm = blood_dsp_params.spec.normalize_plain(sp, patch[j.to_u64()]).to_f32()
+            std.sync.Shared.with(store, { st => st.set_normalized_from(j.to_u64(), nm, .StateRestore) })
+            j = j + 1u32
+        }
+        let (pname, pcat) = example.awakth.factory_preset_name(next_idx)
+        ui.status_text = "PRESET: ${pname} (${pcat})"
+        return
+    }
+    if btn_init.contains(px, py) {
+        current_preset = 46u32
+        let patch = example.awakth.default_patch()
+        let j = 0u32
+        while j < example.awakth.PARAM_COUNT {
+            let sp = example.awakth.param_spec_of(j)
+            let nm = blood_dsp_params.spec.normalize_plain(sp, patch[j.to_u64()]).to_f32()
+            std.sync.Shared.with(store, { st => st.set_normalized_from(j.to_u64(), nm, .StateRestore) })
+            j = j + 1u32
+        }
+        ui.status_text = "INIT SUPERSAW LOADED"
+        return
+    }
+    if btn_mode.contains(px, py) {
+        let sp = example.awakth.param_spec_of(example.awakth.PARAM_MODE)
+        let cur_n = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_MODE.to_u64()) }).to_f64()
+        let cur_m = std.f64.round(blood_dsp_params.spec.denormalize_norm(sp, cur_n)).to_i32()
+        let nxt_m = (cur_m + 1i32) % 3i32
+        let nm = blood_dsp_params.spec.normalize_plain(sp, nxt_m.to_f64()).to_f32()
+        std.sync.Shared.with(store, { st => st.set_normalized_from(example.awakth.PARAM_MODE.to_u64(), nm, .PluginUi) })
+        ui.status_text = if nxt_m == 0i32 { "VOICE MODE: POLY (16)" } else if nxt_m == 1i32 { "VOICE MODE: MONO" } else { "VOICE MODE: LEGATO" }
+        return
+    }
+    if btn_gate.contains(px, py) {
+        let cur = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_TRANCE.to_u64()) })
+        let nxt = if cur > 0.1f32 { 0.0f32 } else { 0.75f32 }
+        std.sync.Shared.with(store, { st => st.set_normalized_from(example.awakth.PARAM_TRANCE.to_u64(), nxt, .PluginUi) })
+        ui.status_text = if nxt > 0.1f32 { "TRANCE GATE: ON (75%)" } else { "TRANCE GATE: OFF" }
+        return
+    }
+
+    // 2. Rotary Knobs
+    let i = 0u64
+    while i < ui.knobs.len() {
+        if ui.knobs[i].rect.contains(px, py) {
+            let pid = ui.knobs[i].param_id
+            // Clicking ON/OFF toggles flips immediately!
+            if pid == 11u32 || pid == 22u32 {
+                let cur = std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) })
+                let nxt = if cur >= 0.5f32 { 0.0f32 } else { 1.0f32 }
+                std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), nxt, .PluginUi) })
+                ui.focused_param = pid.to_i32()
+                let lbl = ui.knobs[i].label.clone()
+                ui.status_text = if nxt >= 0.5f32 { "${lbl}: ON" } else { "${lbl}: OFF" }
+                return
+            }
+            ui.dragging_param = pid.to_i32()
+            ui.focused_param = pid.to_i32()
+            ui.drag_start_y = py
+            ui.drag_start_norm = std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) }).to_f64()
+            return
+        }
+        i = i + 1u64
+    }
+
+    // 3. Clickable 4-Octave Piano Keybed
+    let kn = keybed_hit_note(px, py)
+    if kn >= 0i32 {
+        set_key_bit(mut ui, kn, true)
+        push_gui_midi(mut ui, 0x90u8, kn.to_u8(), 110u8)
+        ui.held_key = kn
+        let ktxt = int_to_str(kn)
+        ui.status_text = "NOTE ON: MIDI ${ktxt}"
+    }
+}
+
+/// Renders one incremental dirty-tile frame; returns number of dirty 32x32 tiles painted.
+pub fn AwakthUiState.render_frame(
+    mut ui: AwakthUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    current_preset: u32,
+    raw_peak_l: f32,
+    raw_peak_r: f32,
+    rt_keys_lo: u64,
+    rt_keys_hi: u64,
+    phys_w: u32,
+    phys_h: u32,
+    scale: f32,
+) -> u64 {
+    // Smooth + quantize peak meters to 24 steps so silent/tiny jitter does not churn dirty tiles
+    let pl = if raw_peak_l > ui.disp_peak_l { raw_peak_l } else { ui.disp_peak_l * 0.86f32 }
+    let pr = if raw_peak_r > ui.disp_peak_r { raw_peak_r } else { ui.disp_peak_r * 0.86f32 }
+    ui.disp_peak_l = if pl < 0.015f32 { 0.0f32 } else { pl }
+    ui.disp_peak_r = if pr < 0.015f32 { 0.0f32 } else { pr }
+    let q_peak_l = std.f32.floor(blood_dsp_core.math.clamp_f32(ui.disp_peak_l, 0.0f32, 1.0f32) * 24.0f32) / 24.0f32
+    let q_peak_r = std.f32.floor(blood_dsp_core.math.clamp_f32(ui.disp_peak_r, 0.0f32, 1.0f32) * 24.0f32) / 24.0f32
+
+    let theme = awakth_theme()
+    let fb = blood_dsp_ui.scene.FrameBuffers.new(GUI_W, GUI_H, theme.bg)
+
+    // 1. Top Synth Control Bar
+    blood_dsp_ui.widgets.draw_panel(mut fb, blood_dsp_ui.scene.Rect.new(12.0f32, 10.0f32, 1176.0f32, 46.0f32), 6.0f32, theme)
+    fb.push_text(24.0f32, 22.0f32, 2.0f32, theme.accent, "AWAKTH")
+    fb.push_text(106.0f32, 28.0f32, 1.0f32, theme.text_muted, "SUPERSAW")
+
+    // Preset browser (< | LCD | > | INIT | MODE | GATE)
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(206.0f32, 18.0f32, 34.0f32, 30.0f32), false, false, "<", theme)
+    fb.push_quad(blood_dsp_ui.scene.QuadInst {
+        rect: blood_dsp_ui.scene.Rect.new(246.0f32, 18.0f32, 326.0f32, 30.0f32)
+        radius: 4.0f32
+        border_width: 1.0f32
+        top_color: blood_dsp_ui.scene.Color.rgb(9u8, 12u8, 18u8)
+        bottom_color: blood_dsp_ui.scene.Color.rgb(14u8, 18u8, 28u8)
+        border_color: theme.accent_secondary
+        clip_idx: -1i32
+    })
+    let (pname, pcat) = example.awakth.factory_preset_name(current_preset)
+    let pnum = two_digit_str((current_preset % example.awakth.PRESET_COUNT) + 1u32)
+    fb.push_text(256.0f32, 29.0f32, 1.0f32, theme.accent_secondary, "${pnum}/47 ${pname} [${pcat}]")
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(578.0f32, 18.0f32, 34.0f32, 30.0f32), false, false, ">", theme)
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(620.0f32, 18.0f32, 56.0f32, 30.0f32), false, false, "INIT", theme)
+
+    let mode_n = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_MODE.to_u64()) }).to_f64()
+    let mode_v = std.f64.round(blood_dsp_params.spec.denormalize_norm(example.awakth.param_spec_of(example.awakth.PARAM_MODE), mode_n)).to_i32()
+    let mode_lbl = if mode_v == 0i32 { "POLY" } else if mode_v == 1i32 { "MONO" } else { "LGTO" }
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(684.0f32, 18.0f32, 72.0f32, 30.0f32), mode_v != 0i32, false, mode_lbl, theme)
+
+    let gate_n = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_TRANCE.to_u64()) })
+    blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(764.0f32, 18.0f32, 64.0f32, 30.0f32), gate_n > 0.1f32, false, "GATE", theme)
+
+    // Status LCD + Stereo Peak Meters
+    fb.push_quad(blood_dsp_ui.scene.QuadInst {
+        rect: blood_dsp_ui.scene.Rect.new(840.0f32, 18.0f32, 284.0f32, 30.0f32)
+        radius: 4.0f32
+        border_width: 1.0f32
+        top_color: blood_dsp_ui.scene.Color.rgb(9u8, 12u8, 18u8)
+        bottom_color: blood_dsp_ui.scene.Color.rgb(14u8, 18u8, 28u8)
+        border_color: theme.panel_border
+        clip_idx: -1i32
+    })
+    fb.push_text(850.0f32, 29.0f32, 1.0f32, theme.meter_ok, ui.status_text.clone())
+    blood_dsp_ui.widgets.draw_peak_meter(mut fb, blood_dsp_ui.scene.Rect.new(1136.0f32, 15.0f32, 16.0f32, 36.0f32), q_peak_l, theme)
+    blood_dsp_ui.widgets.draw_peak_meter(mut fb, blood_dsp_ui.scene.Rect.new(1158.0f32, 15.0f32, 16.0f32, 36.0f32), q_peak_r, theme)
+
+    // 2. Six Synth Module Panels
+    let panels: [(f32, f32, f32, f32, str); 6] = [
+        (12.0f32,  66.0f32,  322.0f32, 268.0f32, "OSC A1 SUPERSAW (9-UNISON)"),
+        (344.0f32, 66.0f32,  322.0f32, 268.0f32, "OSC A2 + LAYER B + MASTER"),
+        (676.0f32, 66.0f32,  512.0f32, 268.0f32, "DUAL SVF FILTER + RESPONSE"),
+        (12.0f32,  344.0f32, 384.0f32, 264.0f32, "AMP + FILTER ENVELOPES"),
+        (406.0f32, 344.0f32, 384.0f32, 264.0f32, "LFO 1/2 + MACROS + GATE"),
+        (800.0f32, 344.0f32, 388.0f32, 264.0f32, "STEREO FX RACK"),
+    ]
+    let pi = 0u64
+    while pi < 6u64 {
+        let (x, y, w, h, title) = panels[pi]
+        blood_dsp_ui.widgets.draw_panel(mut fb, blood_dsp_ui.scene.Rect.new(x, y, w, h), 8.0f32, theme)
+        fb.push_text(x + 14.0f32, y + 12.0f32, 1.3f32, theme.accent, title)
+        pi = pi + 1u64
+    }
+
+    // 3. Live Dual Filter Response Curve (Filter A crimson + Filter B cyan!)
+    let cut_a = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_A_CUTOFF.to_u64()) })
+    let res_a = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_A_RES.to_u64()) })
+    let cut_b = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_B_CUTOFF.to_u64()) })
+    let res_b = std.sync.Shared.with(store, { st => st.get_normalized(example.awakth.PARAM_B_RES.to_u64()) })
+    blood_dsp_ui.widgets.draw_filter_curve(
+        mut fb, blood_dsp_ui.scene.Rect.new(690.0f32, 106.0f32, 232.0f32, 212.0f32),
+        cut_a, res_a, cut_b, res_b, theme,
+    )
+    fb.push_text(700.0f32, 116.0f32, 1.0f32, theme.accent, "F-A")
+    fb.push_text(730.0f32, 116.0f32, 1.0f32, theme.accent_secondary, "F-B")
+
+    // 4. All 46 Interactive Knobs
+    let ki = 0u64
+    while ki < ui.knobs.len() {
+        let k = ui.knobs[ki]
+        let norm = std.sync.Shared.with(store, { st => st.get_normalized(k.param_id.to_u64()) })
+        let spec = example.awakth.param_spec_of(k.param_id)
+        let plain = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())
+        let focused = ui.focused_param == k.param_id.to_i32()
+        blood_dsp_ui.widgets.draw_rotary_knob(
+            mut fb, k.rect, norm, k.bipolar, focused, k.label.clone(), format_knob_value(k.param_id, plain), theme,
+        )
+        ki = ki + 1u64
+    }
+
+    // 5. Interactive 4-Octave Piano Keybed (illuminated by BOTH RT audio MIDI/QWERTY & mouse clicks!)
+    blood_dsp_ui.widgets.draw_piano_keybed(
+        mut fb, blood_dsp_ui.scene.Rect.new(12.0f32, 618.0f32, 1176.0f32, 114.0f32),
+        36u8, 4u32, ui.active_keys_lo | rt_keys_lo, ui.active_keys_hi | rt_keys_hi, theme,
+    )
+
+    // 6. Incremental 32x32 dirty-tile rasterization!
+    if ui.renderer.phys_w != phys_w || ui.renderer.phys_h != phys_h {
+        ui.renderer.resize(GUI_W, GUI_H, scale)
+    }
+    ui.renderer.render(fb, false)
+}
