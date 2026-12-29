@@ -128,13 +128,17 @@ flowchart LR
 - **Critical `ReaperCap` Gating (Verified on `0.0.26`):** Because a plain `pub fn reclaim_wavetable(move asset)` can still be called legally from a `needs {}` function (the compiler checks linear consumption, not thread identity), every `reclaim_*` destructor **MUST** take a module-private **`ReaperCap`** token (`pub struct ReaperCap { priv _seal: u8 }`) constructible **only** inside the non-RT worker/reaper namespace! Calling `reclaim_wavetable` from `AudioProcessor.process()` is then **statically rejected with `privacy_violation`**, while omitting handoff to the reaper pipe fails compilation with **`linear_not_consumed`**.
 
 ```blood
-namespace blood_dsp_core.assets
+namespace blood_dsp_core.rt_sync
 
-/// Module-private capability token constructible ONLY inside the non-RT reaper worker.
+/// Canonical module-private capability token constructible ONLY inside the non-RT reaper worker.
 /// AudioProcessor never holds a `ReaperCap`, statically blocking RT asset destruction!
 pub struct ReaperCap {
     priv _seal: u8
 }
+```
+
+```blood
+namespace blood_dsp_core.assets
 
 /// Heap-owned wavetable bank that CANNOT be implicitly dropped or freed on the audio thread.
 /// Stored directly in `std.hot` reusable slots (NOT wrapped in `Box.new`, which requires `Discard`).
@@ -153,8 +157,9 @@ pub fn WavetableAsset.new(
     WavetableAsset { tables, mip_offsets, table_len }
 }
 
-/// Non-RT destructor — requires `ReaperCap` (statically uncallable from `AudioProcessor.process()`).
-pub fn reclaim_wavetable(_cap: ReaperCap, move asset: WavetableAsset) {
+/// Non-RT destructor — requires `blood_dsp_core.rt_sync.ReaperCap`
+/// (statically uncallable from `AudioProcessor.process()`).
+pub fn reclaim_wavetable(_cap: blood_dsp_core.rt_sync.ReaperCap, move asset: WavetableAsset) {
     let WavetableAsset { tables, mip_offsets: _, table_len: _ } = move asset
     let _ = move tables
 }
@@ -503,16 +508,27 @@ pub fn RtDiagEvent.unpack(word: u64) -> RtDiagEvent {
   - **Reusable Pre-Allocated Slot Pool Design:** At `prepare()`, the MainThread pre-allocates a small fixed ring of reusable `std.hot` slot handles (`pool_handles: [u64; POOL_CAP]`, accessed with `const key: std.hot.BoxKey<T>`), paired with `incoming: SpscU64Ring` (worker → audio: slot indices holding new assets), `reaper: SpscU64Ring` (audio → worker: slot indices holding displaced old assets), and an internal free-slot list on the worker.
   - **Non-RT producer (MainThread / Worker):** Builds the new `linear` asset off-RT, parks it into a free pre-allocated `std.hot` slot via `try_box_put` (reusing the slot without reallocating handle cells), and pushes `slot_idx` onto `incoming`.
   - **Audio thread (`process()`):** First checks `reaper.has_space()` (backpressure: if the reaper queue is full, defers the swap so the displaced asset is never stranded!). When space is reserved and `incoming.try_pop()` yields `next_slot_idx`:
-    1. Claims the slot via `try_box_ticket(pool_handles[next_slot_idx], key)` + `box_open` using the **zero-alloc explicit move pattern** (`.Claimed(pair) => { let (ticket, next_asset) = move pair; ... }` — NEVER nested `.Claimed((ticket, next_asset))`!).
-    2. Swaps `next_asset` with the engine's active asset via `std.mem.replace`, yielding `old_asset: T`.
-    3. Immediately stores `old_asset` back into that **exact same reusable `std.hot` slot** via `std.hot.box_restore(move ticket, move old_asset)` (**0 allocs, 0 `_free` in `otool -tv`**!), and pushes `next_slot_idx` onto `reaper` (required by Blood's `linear` type checker!).
-  - **Non-RT reaper (UI timer / Worker holding `ReaperCap`):** Drains `reaper`, extracts `old_asset` from `pool_handles[slot_idx]`, calls `reclaim_asset(reaper_cap, move old_asset)` to free its inner `Vec`s off the audio thread, and returns `slot_idx` to the worker's free-slot list (reclaiming the pool's `std.hot` cells only at plugin `destroy()`).
+    1. Claims the slot via the actual Blood `0.0.26` `try_box_ticket` → `box_open` → `box_restore` sequence (`try_box_ticket` yields `.Claimed(ticket: BoxTicket<T>)`, then `box_open(move ticket)` returns `(BoxLease<T>, T)`, and `box_restore` takes `move lease` + the displaced `old_asset` — `0` allocs, `0` `_free` in `otool -tv`!):
+       ```blood
+       match std.hot.try_box_ticket(pool_handles[next_slot_idx], key) {
+           .Claimed(ticket) => {
+               let (lease, next_asset) = std.hot.box_open(move ticket)
+               let old_asset = std.mem.replace(mut active_asset, move next_asset)
+               std.hot.box_restore(move lease, move old_asset)
+               let _ = reaper.try_push(next_slot_idx)
+           }
+           .Invalid => {}
+           .Busy => {}
+       }
+       ```
+       *(Note: if `std.hot.try_box_lease` is ever used directly off-RT, its `.Claimed` payload IS a tuple — flatten via `.Claimed(pair) => { let (lease, val) = move pair; ... }`, never nested `.Claimed((lease, val))`!)*
+  - **Non-RT reaper (UI timer / Worker holding `blood_dsp_core.rt_sync.ReaperCap`):** Drains `reaper`, extracts `old_asset` from `pool_handles[slot_idx]`, calls `reclaim_asset(reaper_cap, move old_asset)` to free its inner `Vec`s off the audio thread, and returns `slot_idx` to the worker's free-slot list (reclaiming the pool's `std.hot` cells only at plugin `destroy()`).
   - **M1 Acceptance Gate:** Assert **`allocs == 0` AND `frees == 0`** on the audio thread across steady-state swapping, stalled-reaper backpressure, and full-queue shutdown!
 
 #### 3. `TripleBuffer<T>` — Zero-`Unsafe`, Zero-`_free` Wait-Free Latest-Snapshot Swap
 - Ideal for frequently mutated live structures (`NineOhNine`'s 48-pattern `PatternStore`, `Awakth`'s compiled 16-route `ModMatrix`, `Spectral Afterimage`'s 160-band `SpectrumMonitor`).
 - **Implementation in Pure `caps: []` Blood `0.0.26`:**
-  - At `prepare()`, pre-allocates 3 compact movable records (`slot_0`, `slot_1`, `slot_2`), parks the shared middle slot in a pre-allocated reusable `std.hot` slot table (`[u64; 3]`, accessed with `const BoxKey<T>` via `.Claimed(pair) => { let (ticket, val) = move pair; ... }` + `box_restore` — **0 allocs, 0 `_free`**, never calling `box_retire` on RT!), coordinated by one `Shared<CachePadded<Atomic<u64>>>` holding `(mid_slot_idx << 1) | dirty_bit`.
+  - At `prepare()`, pre-allocates 3 compact movable records (`slot_0`, `slot_1`, `slot_2`), parks the shared middle slot in a pre-allocated reusable `std.hot` slot table (`[u64; 3]`, accessed with `const BoxKey<T>` via `try_box_ticket` → `box_open(move ticket)` → `box_restore(move lease, move old_val)` — **0 allocs, 0 `_free`**, never calling `box_retire` on RT!), coordinated by one `Shared<CachePadded<Atomic<u64>>>` holding `(mid_slot_idx << 1) | dirty_bit`.
   - **Steady-state audio read (99% of blocks):** Checks `dirty_bit == 0` (1 `Relaxed` atomic load) and reads its locally owned record with **zero atomic CAS and zero copying**.
   - **On publish:** Writer updates its private slot, restores it to its pre-allocated `std.hot` slot, atomically swaps `(writer_idx << 1) | 1` with `AcqRel`, and takes back the previous middle slot. Reader sees `dirty_bit == 1`, atomically swaps `(reader_idx << 1) | 0` with `AcqRel`, and swaps handles in O(1) wait-free time!
   - **M1 Acceptance Gate (Unproven Until Fixtures Land):** Treat TSan (`blood test --tsan`) and `pkg/verify` linearizability verification + zero-`malloc`/zero-`free` assertions as required M1 acceptance criteria once `blood_dsp_core.rt_sync` fixtures are implemented.
@@ -1143,8 +1159,9 @@ pub fn TuningTable.equal_12tet(ref_a4_hz: f64) -> TuningTable {
     TuningTable { note_pitch_st: pitches, ref_a4_hz, scale_id: 0u32 }
 }
 
-/// Non-RT destructor — requires `ReaperCap` (statically uncallable from `AudioProcessor.process()`).
-pub fn reclaim_tuning_table(_cap: blood_dsp_core.assets.ReaperCap, move t: TuningTable) {
+/// Non-RT destructor — requires `blood_dsp_core.rt_sync.ReaperCap`
+/// (statically uncallable from `AudioProcessor.process()`).
+pub fn reclaim_tuning_table(_cap: blood_dsp_core.rt_sync.ReaperCap, move t: TuningTable) {
     let TuningTable { note_pitch_st: _, ref_a4_hz: _, scale_id: _ } = move t
 }
 ```

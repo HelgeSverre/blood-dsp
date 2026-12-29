@@ -69,7 +69,7 @@ flowchart TD
 2. **CLAP-Superset Internal Model (`blood_dsp_v1`, Provisional through M0)**: `blood_dsp_v1` models plain `f64` parameters with explicit scaling curves, 31-bit immutable IDs (`< 0x8000_0000`) plus LV2 ASCII symbols, arbitrary bus topologies (`0->2`, `0->12`, `4->2`, `1->1`, `2->2`, `0->0`, plus hybrid hardware `aumu`/`aumf`), `f32`-primary + optional `f64` negotiated audio buffers, sample-accurate events across **MIDI 1.0, MPE v1.0, MIDI 2.0 UMP, CLAP Note Expressions, mid-block transport, AU ramps, and 32-bit-length SysEx**, non-destructive polyphonic modulation, versioned binary state (bit-compatible between native DAWs and WASM!), and out-of-process-safe telemetry.
 3. **Dual Denormal Protection — External Native FTZ/DAZ + Mandatory Algorithmic `DENORM_BIAS`**: On native CPUs, LLVM sinks pure `fmul` instructions past inline C `fpcr`/`mxcsr` calls inside Blood functions (`02-blood-language-capabilities.md` §5.4), so **every** native format shim brackets Blood `process()` externally with `blood_ftz_enter()` / `blood_ftz_leave()` (`MXCSR |= 0x8040` on x86_64; `FPCR |= (1ULL << 24)` on ARM64). On **WebAssembly**, there is **no hardware FTZ/DAZ register at all** (`06-web-audio-and-wasm.md` §1.4), so algorithmic `DENORM_BIAS` / feedback flushing inside `blood_dsp_core` is simultaneously mandatory.
 4. **Target-Width Raw Pointers & Full Pairwise Alias Detection (Native & WASM)**: Because Blood `@export` slice pairs `(in: [f32], mut out: [f32])` trap (`assertion_failed` natively; `WebAssembly.RuntimeError: unreachable` on `wasm32`) when pointers overlap, both `blood_dsp_v1` and `blood_dsp_wasm_v1` pass target-width `@repr(C)` pointer wrappers (`BloodInF32ChanV1` / `BloodOutF32ChanV1` — **never `u64` for C pointers**, which diverges on `wasm32`!). Furthermore, because LV2 hosts legally connect **cross-channel** aliases (`out[0] == in[1]`, `out[1] == in[0]`, or sidechain sharing an output), the adapter checks **every live input/output channel pair** across all buses and stages endangered inputs into pre-allocated scratch buffers (or advertises `lv2:inPlaceBroken`).
-5. **Two-Handle `std.hot` Instance Split with Scoped `std.hot.try_with_box_mut` & Zero-`_free` RT Discipline**: Store `Shared` (atomic params, telemetry rings, read-only metadata) and compact **`linear struct AudioState`** directly in **separate** `std.hot` handles (do **NOT** wrap `linear` states in `Box.new`, which requires `Discard`!). Real-time `process()` uses **scoped `std.hot.try_with_box_mut`** (verified on `Blood 0.0.26`: `0` allocs, `0` `_free`, `101.6 ns/call`, LLVM constant-folds `hot_box_tag<T>()`, and links a 40-byte stack `HotLeaseUnwindNode` so a caught `@export` trap transitions `BUSY -> TAKEN` instead of stranding `BUSY` forever!). **Never** call `std.hot.box_retire` on the audio thread (calls `_free`!); swap displaced `linear` assets into pre-allocated reusable return slots and seal `reclaim_*` behind a module-private `ReaperCap`. (If manual `try_box_lease`/`try_box_ticket` is ever used off the trap-unwound path, destructure `.Claimed(pair) => { let (lease, val) = move pair; ... }` — **never** nested `.Claimed((lease, val))`, which allocates `2×/call` in `0.0.26`!)
+5. **Two-Handle `std.hot` Instance Split with Scoped `std.hot.try_with_box_mut` & Zero-`_free` RT Discipline**: Store `Shared` (atomic params, telemetry rings, read-only metadata) and compact **`linear struct AudioState`** directly in **separate** `std.hot` handles (do **NOT** wrap `linear` states in `Box.new`, which requires `Discard`!). Real-time `process()` uses **scoped `std.hot.try_with_box_mut`** (verified on `Blood 0.0.26`: `0` allocs, `0` `_free`, `101.6 ns/call`, LLVM constant-folds `hot_box_tag<T>()`, and links a 40-byte stack `HotLeaseUnwindNode` so a caught `@export` trap transitions `BUSY -> TAKEN` instead of stranding `BUSY` forever!). **Never** call `std.hot.box_retire` on the audio thread (calls `_free`!); swap displaced `linear` assets into pre-allocated reusable return slots via `try_box_ticket` → `box_open` → `box_restore` and seal `reclaim_*` behind module-private `blood_dsp_core.rt_sync.ReaperCap`. (If manual `try_box_lease` is ever used off the trap-unwound path, destructure `.Claimed(pair) => { let (lease, val) = move pair; ... }` — **never** nested `.Claimed((lease, val))`, which allocates `2×/call` in `0.0.26`; `try_box_ticket` yields `.Claimed(ticket)` first, then `let (lease, val) = std.hot.box_open(move ticket)` and `std.hot.box_restore(move lease, move val)`!)
 6. **Per-Plugin `--rt-prefix <slug>` & Non-Zero Success Status**: Every native plugin compiles with a unique `--rt-prefix` (e.g., `--rt-prefix blood_awakth`) so multiple Blood DSP plugins loaded simultaneously into one DAW process never collide on Blood's 5 exported runtime hooks. Because a caught Blood `@export` trap ALWAYS returns `0`, **`0` MUST NEVER indicate success** on any fallible `blood_dsp_v1_*` export (`BLOOD_OK = 1`, `BLOOD_TRAP_OR_FAULT = 0`, `< 0` explicit error); every C shim checks `<prefix>_last_trap_code() != 0` immediately on the calling thread!
 7. **Direct OS MIDI Quarantine (`service MidiHardware` Strictly Off RT Thread)**: Because real DAWs strip or filter host-routed SysEx (Ableton Live strips SysEx on tracks, Logic ignores `MIDIOutputCallback` on `aumu`, Cubase filters SysEx by default, LV2's `rsz:minimumSize` is a lower bound on the entire sequence+headers port buffer), hardware synth editors route bulk dumps and paced edits via `shims/midi_hw/` on a dedicated worker thread — never from `AudioProcessor` (`needs {}` statically rejects `MidiHardware`).
 
@@ -548,31 +548,72 @@ extern service HostVtable {
 }
 
 /// Full pairwise cross-channel aliasing check across ALL live input & output channels!
-/// Catches legal LV2 cross-channel aliasing (`out[0] == in[1]`, `out[1] == in[0]`, or
-/// sidechain sharing an output). Any aliased input is staged into pre-allocated scratch
-/// before mutable output views are written.
+/// Catches legal LV2 cross-channel aliasing (`out[0] == in[1]`, `out[1] == in[0]`,
+/// partial overlaps such as `in[0] == out[0]` WITH `out[1]` overlapping `in[0]`, or
+/// sidechain sharing an output) for BOTH `f32` (`sample_bytes = 4`) and `f64` (`sample_bytes = 8`).
+/// Scans EVERY output before accepting `.InPlace`; any other overlap forces `.StagedScratch`.
 priv fn check_any_cross_alias(
     in_ch_addr: u64,
     in_idx: u32,
     all_out_addrs: [u64],
     frames: u64,
+    sample_bytes: u64,
 ) -> blood_dsp_core.buffers.ChannelAccess {
-    let byte_span: u64 = frames * 4u64
+    let byte_span: u64 = frames * sample_bytes
+    if in_ch_addr == 0u64 || byte_span == 0u64 {
+        return .Disjoint { in_idx, out_idx: in_idx }
+    }
+    let matched_same_idx: bool = false
     let j: u64 = 0u64
     while j < all_out_addrs.len() {
         let out_addr = all_out_addrs[j]
-        if out_addr != 0u64 && in_ch_addr != 0u64 {
+        if out_addr != 0u64 {
             let overlaps = (in_ch_addr < out_addr + byte_span) && (out_addr < in_ch_addr + byte_span)
             if overlaps {
                 if j == in_idx.to_u64() && in_ch_addr == out_addr {
-                    return .InPlace { ch_idx: in_idx }
+                    matched_same_idx = true
+                } else {
+                    return .StagedScratch { in_idx }
                 }
-                return .StagedScratch { in_idx }
             }
         }
         j = j + 1u64
     }
+    if matched_same_idx {
+        return .InPlace { ch_idx: in_idx }
+    }
     return .Disjoint { in_idx, out_idx: in_idx }
+}
+
+/// Pairwise output-to-output overlap check (LV2 `connect_port` allows shared output buffers!).
+/// Must run BEFORE lending independent mutable output views: if any two live outputs overlap
+/// (`a < b`), the adapter stages outputs into pre-allocated scratch (copying back in channel order
+/// after `process()`) or rejects unsupported overlapping-output connections cleanly.
+priv fn has_overlapping_outputs(
+    all_out_addrs: [u64],
+    frames: u64,
+    sample_bytes: u64,
+) -> bool {
+    let byte_span: u64 = frames * sample_bytes
+    if byte_span == 0u64 { return false }
+    let a: u64 = 0u64
+    while a < all_out_addrs.len() {
+        let addr_a = all_out_addrs[a]
+        if addr_a != 0u64 {
+            let b: u64 = a + 1u64
+            while b < all_out_addrs.len() {
+                let addr_b = all_out_addrs[b]
+                if addr_b != 0u64 {
+                    if (addr_a < addr_b + byte_span) && (addr_b < addr_a + byte_span) {
+                        return true
+                    }
+                }
+                b = b + 1u64
+            }
+        }
+        a = a + 1u64
+    }
+    return false
 }
 
 /// Compact `linear struct AudioState` stored DIRECTLY in `std.hot` (never `Box.new(linear)`!).
@@ -585,7 +626,7 @@ pub fn cabi_process(
     audio_handle: u64,
     proc_ptr: std.ffi.MutPtr<BloodProcessV1>,
 ) -> i32 {
-    match std.hot.try_with_box_mut<AudioState, i32>(audio_handle, |mut st| {
+    match std.hot.try_with_box_mut<AudioState, i32>(audio_handle, { mut st =>
         provide { std.Unsafe } {
             // Zero-alloc / zero-_free process call into pure DSP core (needs {} inside!)
             run_audio_block(mut st, proc_ptr)
@@ -600,6 +641,8 @@ pub fn cabi_process(
 /// detecting `<prefix>_last_trap_code() != 0` on the trapping audio thread!
 /// Transitions the unwound slot `TAKEN (owner=audio_tid) -> IDLE` so main-thread `destroy()`
 /// cleanly frees the slot cell without stranding any `std.hot` table entry.
+/// Note: Any `Shared<Atomic<...>>` fields on `AudioState` MUST be `Option<...>` so
+/// `empty_sentinel()` sets `.None` and never calls `Shared.new()` on the audio thread!
 @export("blood_dsp_v1_unstrand_after_trap")
 pub fn cabi_unstrand_after_trap(audio_handle: u64) -> i32 {
     match std.hot.try_box_put(audio_handle, AudioState.empty_sentinel()) {
@@ -613,7 +656,9 @@ pub fn cabi_unstrand_after_trap(audio_handle: u64) -> i32 {
 ```
 
 > [!NOTE]
-> **Manual `try_box_lease` / `try_box_ticket` Tuple Pattern Rule (`0.0.26` Verified):** Whenever `try_box_lease` or `try_box_ticket` is used off the trap-unwound path (e.g., `LinearAssetPipe` reusable return-slot handoff), you **MUST** match `.Claimed(pair) => { let (lease, val) = move pair; ... }` — **NEVER** nested `.Claimed((lease, val))`, which empirically allocates **2× per call** on Blood `0.0.26`!
+> **Manual `try_box_lease` vs. `try_box_ticket` API Rules (`0.0.26` Verified):**
+> - For **`try_box_ticket`** (used by `LinearAssetPipe` / `TripleBuffer` reusable slots): match `.Claimed(ticket) => { let (lease, val) = std.hot.box_open(move ticket); ...; std.hot.box_restore(move lease, move displaced) }` (`0` OS `malloc`s, `0` OS `free`s!).
+> - For **`try_box_lease`** (if ever used off the trap-unwound path): its `.Claimed` payload is a tuple — you **MUST** match `.Claimed(pair) => { let (lease, val) = move pair; ... }`, **NEVER** nested `.Claimed((lease, val))`, which allocates **2× per call** on Blood `0.0.26`!
 
 ### 3.3 External C-Shim FTZ/DAZ Guard, Zero-`_free` Discipline & Trap Unstrand Pipeline
 
@@ -724,7 +769,7 @@ CLAP_EXPORT const clap_plugin_entry_t clap_entry = {
 - **`clap.note-ports` & All 4 Dialects + SysEx (`events.h`)**: Advertises **all 4 CLAP note dialects** (`CLAP_NOTE_DIALECT_CLAP | MIDI | MIDI_MPE | MIDI2`) simultaneously whenever `midi_protocols` enables them! Instruments (`Awakth`, `ThreeOhThree`, `NineOhNine`) set `preferred_dialect = CLAP_NOTE_DIALECT_CLAP` so Bitwig/REAPER deliver native `CLAP_EVENT_NOTE_ON` + `CLAP_EVENT_NOTE_EXPRESSION` + per-`note_id` `CLAP_EVENT_PARAM_MOD`, while seamlessly translating incoming `CLAP_EVENT_MIDI` (plain + MPE), `CLAP_EVENT_MIDI2` (`clap_event_midi2_t { uint32_t data[4] }` -> `BLOOD_EVT_MIDI2_UMP`), and `CLAP_EVENT_MIDI_SYSEX` (`BLOOD_EVT_MIDI_SYSEX` — **strictly copying payload bytes out during `process()` / `try_push()`**, never stashing the host pointer!) into `blood_dsp_midi.MidiNormalizer`. Outgoing events map cleanly back to `CLAP_EVENT_NOTE_END`, `CLAP_EVENT_MIDI`, `CLAP_EVENT_MIDI2`, or `CLAP_EVENT_MIDI_SYSEX`.
 - **`clap.webview/3` (WCLAP GUI Hook, M6)**: Optional draft extension (`CLAP_EXT_WEBVIEW = "clap.webview/3"`) wired for `--formats wclap` builds so `get_uri()` / `get_resource()` serve the bundled `ui/index.html` + `ui/ui.wasm` canvas shell and `receive()`/`send()` exchange binary `TelemetryBus` packets.
 - **`clap.params`**: Plain `f64` values, `cookie = (void*)(uintptr_t)(index + 1)` O(1) lookup, full polyphonic flags (`CLAP_PARAM_IS_MODULATABLE_PER_NOTE_ID`, `PER_KEY`, `PER_CHANNEL`), `value_to_text` / `text_to_value` wired directly to `blood_dsp_v1_param_format`/`parse`, `flush()` enforcing `[active ? audio-thread : main-thread]`, and `BloodHostCallbacksV1.rescan_params(flags)` -> `host_params->rescan(flags)` so dynamic macro-slot rebinding (e.g., `"Part 3: Cutoff"` in `examples/virus_editor/`) updates DAW parameter titles live via `CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT`!
-- **`clap.state` & `clap.state-context/2`**: Strictly loops on `stream->read()` / `stream->write()` until full payload + explicit `"BDSP"` magic header + CRC32 + EOF terminator are read/verified — **guaranteed to pass `clap-validator`'s `state-buffered-streams` (1-byte chunked reads) and reject truncated/corrupt streams**.
+- **`clap.state` & `clap.state-context/2`**: Strictly loops on `stream->read()` / `stream->write()` until full payload + explicit `"BDSP"` magic header + CRC32 + EOF terminator are read/verified, and calls `host_params->rescan(host, CLAP_PARAM_RESCAN_VALUES)` after successful `load()` — **verified against `clap-validator`'s `state-reproducibility-*` (incl. prime-sized buffered reads) and `state-invalid-*` suites**.
 - **`clap.latency`**: Strictly enforces CLAP's `[main-thread & being-activated]` rule: if latency changes while active (e.g., FFT size changed in `Spectral Afterimage` or RT `2×` -> Offline `8×` oversampling switch), Blood stores the pending latency and calls `host->request_restart()`; `host_latency->changed()` is called **exclusively inside `activate()`** while `state == BEING_ACTIVATED`!
 - **`clap.tail`**: Calls `blood_dsp_v1_tail_samples()`, returning `UINT32_MAX` (`>= INT32_MAX`) for infinite tails (`Spectral Afterimage` freeze), and calls `host_tail->changed()` only from `[audio-thread]`.
 - **`clap.gui` + `clap.timer-support` + `clap.posix-fd-support`**: Connects directly to `shims/platform_view/` (`cocoa`, `uikit`, `win32`, `x11`) with logical coordinates on Cocoa/UIKit and physical coordinates + `set_scale` on Win32/X11.
