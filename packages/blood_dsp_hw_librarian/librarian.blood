@@ -1,0 +1,341 @@
+namespace blood_dsp_hw_librarian
+
+// Desktop Hardware Synth Patch Librarian (`caps: [.Clock, .Fs, .Stdio]`)
+// Uses Blood 0.0.26's first-party `bsqlite` (SQLite 3 WAL) + `fuzzy` picker scoring.
+// Kept strictly separate from `packages/blood_dsp_hw` (`caps: []`) so core hardware
+// SysEx protocols remain 100% WASM-clean and sandbox-safe!
+
+pub struct PatchRecord {
+    pub id: i64
+    pub device_id: str
+    pub bank: i64
+    pub slot: i64
+    pub name: str
+    pub category: str
+    pub author: str
+    pub crc32: i64
+    pub sysex: Vec<u8>
+}
+
+pub struct SearchHit {
+    pub record: PatchRecord
+    pub score: i64
+}
+
+pub linear struct PatchLibrary {
+    priv db: bsqlite.Database
+}
+
+priv fn str_to_owned_text(s: str) -> bsqlite.OwnedVal {
+    let b: [u8] = s
+    let v = Vec.with_capacity<u8>(b.len())
+    let i = 0u64
+    while i < b.len() { v.push(b[i]); i = i + 1u64 }
+    .Text(move v)
+}
+
+priv fn bytes_to_owned_blob(b: [u8]) -> bsqlite.OwnedVal {
+    let v = Vec.with_capacity<u8>(b.len())
+    let i = 0u64
+    while i < b.len() { v.push(b[i]); i = i + 1u64 }
+    .Blob(move v)
+}
+
+priv fn owned_val_as_str(val: bsqlite.OwnedVal) -> str {
+    match val {
+        .Text(v) => try { std.text.from_utf8(v)? } catch { _ => "" }
+        _ => ""
+    }
+}
+
+priv fn owned_val_as_i64(val: bsqlite.OwnedVal) -> i64 {
+    match val {
+        .Int(n) => n
+        _ => 0i64
+    }
+}
+
+priv fn owned_val_as_bytes(val: bsqlite.OwnedVal) -> Vec<u8> {
+    match val {
+        .Blob(v) => {
+            let out = Vec.with_capacity<u8>(v.len())
+            let i = 0u64
+            while i < v.len() { out.push(v[i]); i = i + 1u64 }
+            move out
+        }
+        _ => Vec.new<u8>()
+    }
+}
+
+/// Opens (or creates) a SQLite 3 WAL patch librarian database on disk.
+pub fn PatchLibrary.open(path: str) -> PatchLibrary
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer { db.close() }
+    let _ = db.exec("PRAGMA journal_mode=WAL;")?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS patches (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, bank INTEGER NOT NULL, slot INTEGER NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, author TEXT NOT NULL, crc32 INTEGER NOT NULL UNIQUE, sysex BLOB NOT NULL);"
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS local_endpoint_auth (endpoint_id INTEGER PRIMARY KEY, identity_crc32 INTEGER NOT NULL, allow_auto_volatile INTEGER NOT NULL);"
+    )?
+    PatchLibrary { db: move db }
+}
+
+pub fn PatchLibrary.close(move lib: PatchLibrary)
+    needs { std.sys.Fs }
+{
+    let PatchLibrary { db } = move lib
+    db.close()
+}
+
+/// Inserts a single SysEx patch if its CRC32 is not already present (deduplicating bulk imports).
+/// Returns `true` if newly inserted, `false` if duplicate CRC32 already exists.
+pub fn PatchLibrary.import_patch(
+    mut lib: PatchLibrary,
+    device_id: str,
+    bank: i64,
+    slot: i64,
+    name: str,
+    category: str,
+    author: str,
+    sysex: [u8],
+) -> bool
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if sysex.len() < 3u64 || sysex[0] != 0xF0u8 || sysex[sysex.len() - 1u64] != 0xF7u8 {
+        return false
+    }
+    let crc = blood_dsp_core.math.crc32_ieee(sysex).to_i64()
+    let check_params = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    check_params.push(.Int(crc))
+    let existing = lib.db.query_params("SELECT id FROM patches WHERE crc32 = ?1;", check_params.view_of())?
+    if existing.rows.len() > 0u64 {
+        return false
+    }
+    let ins = Vec.with_capacity<bsqlite.OwnedVal>(8u64)
+    ins.push(str_to_owned_text(device_id))
+    ins.push(.Int(bank))
+    ins.push(.Int(slot))
+    ins.push(str_to_owned_text(name))
+    ins.push(str_to_owned_text(category))
+    ins.push(str_to_owned_text(author))
+    ins.push(.Int(crc))
+    ins.push(bytes_to_owned_blob(sysex))
+    let _ = lib.db.exec_params(
+        "INSERT INTO patches (device_id, bank, slot, name, category, author, crc32, sysex) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        ins.view_of(),
+    )?
+    true
+}
+
+/// Splits a multi-message `.syx` bank stream (`F0..F7 F0..F7 ...`) and imports all unique patches.
+/// Returns the number of newly inserted unique patches.
+pub fn PatchLibrary.import_syx_bank(
+    mut lib: PatchLibrary,
+    device_id: str,
+    bank: i64,
+    category: str,
+    author: str,
+    raw_stream: [u8],
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let inserted = 0u64
+    let slot = 0i64
+    let i = 0u64
+    while i < raw_stream.len() {
+        if raw_stream[i] == 0xF0u8 {
+            let j = i + 1u64
+            while j < raw_stream.len() && raw_stream[j] != 0xF7u8 {
+                j = j + 1u64
+            }
+            if j < raw_stream.len() && raw_stream[j] == 0xF7u8 {
+                let msg = raw_stream[i..j + 1u64]
+                let name = extract_ascii_patch_name(msg, slot)
+                if lib.import_patch(device_id, bank, slot, name, category, author, msg)? {
+                    inserted = inserted + 1u64
+                }
+                slot = slot + 1i64
+                i = j + 1u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    inserted
+}
+
+/// Extracts printable 10-byte Virus patch name if present at payload offset 240, else `"Bank Patch"`.
+priv fn extract_ascii_patch_name(msg: [u8], _slot: i64) -> str {
+    // Virus single dump (`F0 00 20 33 01 dev 10 bank slot ...`): 10-char name at offset 9+240 = 249
+    if msg.len() >= 260u64 && msg[1] == 0x00u8 && msg[2] == 0x20u8 && msg[3] == 0x33u8 && msg[6] == 0x10u8 {
+        let out = Vec.with_capacity<u8>(10u64)
+        let k = 0u64
+        while k < 10u64 {
+            let c = msg[249u64 + k]
+            if c >= 32u8 && c <= 126u8 { out.push(c) }
+            k = k + 1u64
+        }
+        if out.len() > 0u64 {
+            return try { std.text.from_utf8(out)? } catch { _ => "Imported Patch" }
+        }
+    }
+    "Imported Patch"
+}
+
+pub fn PatchLibrary.count(mut lib: PatchLibrary) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rs = lib.db.query("SELECT id FROM patches;")?
+    rs.rows.len()
+}
+
+/// Fuzzy-searches stored patches by name/category/author using `pkg/fuzzy` Smith-Waterman scoring,
+/// returning results sorted descending by score.
+pub fn PatchLibrary.search_fuzzy(mut lib: PatchLibrary, query: str) -> Vec<SearchHit>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rs = lib.db.query(
+        "SELECT id, device_id, bank, slot, name, category, author, crc32, sysex FROM patches ORDER BY bank, slot;"
+    )?
+    let hits = Vec.with_capacity<SearchHit>(rs.rows.len())
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let needle: [u8] = query
+
+    let r = 0u64
+    while r < rs.rows.len() {
+        let vals = rs.rows[r].vals.view_of()
+        if vals.len() >= 9u64 {
+            let rec = PatchRecord {
+                id: owned_val_as_i64(vals[0])
+                device_id: owned_val_as_str(vals[1])
+                bank: owned_val_as_i64(vals[2])
+                slot: owned_val_as_i64(vals[3])
+                name: owned_val_as_str(vals[4])
+                category: owned_val_as_str(vals[5])
+                author: owned_val_as_str(vals[6])
+                crc32: owned_val_as_i64(vals[7])
+                sysex: owned_val_as_bytes(vals[8])
+            }
+            if needle.len() == 0u64 {
+                hits.push(SearchHit { record: move rec, score: 1i64 })
+            } else {
+                let hay_name: [u8] = rec.name
+                let hay_cat: [u8] = rec.category
+                let s1 = matcher.score_only(needle, hay_name)
+                let s2 = matcher.score_only(needle, hay_cat)
+                let best: Option<i64> = match s1 {
+                    .Some(a) => match s2 {
+                        .Some(b) => .Some(if a >= b { a } else { b })
+                        .None => .Some(a)
+                    }
+                    .None => s2
+                }
+                match best {
+                    .Some(sc) => hits.push(SearchHit { record: move rec, score: sc })
+                    .None => {}
+                }
+            }
+        }
+        r = r + 1u64
+    }
+
+    // Insertion-sort descending by score (stable, zero extra allocs)
+    let i = 1u64
+    while i < hits.len() {
+        let j = i
+        while j > 0u64 && hits[j].score > hits[j - 1u64].score {
+            hits.swap(j, j - 1u64)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    move hits
+}
+
+/// Persists local-installation hardware write authorization (NEVER stored in untrusted DAW projects!).
+pub fn PatchLibrary.save_local_auth(
+    mut lib: PatchLibrary,
+    auth: blood_dsp_hw.recall.LocalEndpointAuth,
+) -> ()
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let del_p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    del_p.push(.Int(auth.endpoint_id.to_i64()))
+    let _ = lib.db.exec_params("DELETE FROM local_endpoint_auth WHERE endpoint_id = ?1;", del_p.view_of())?
+    let ins = Vec.with_capacity<bsqlite.OwnedVal>(3u64)
+    ins.push(.Int(auth.endpoint_id.to_i64()))
+    ins.push(.Int(auth.verified_identity_crc32.to_i64()))
+    ins.push(.Int(if auth.allow_auto_volatile_recall { 1i64 } else { 0i64 }))
+    let _ = lib.db.exec_params(
+        "INSERT INTO local_endpoint_auth (endpoint_id, identity_crc32, allow_auto_volatile) VALUES (?1, ?2, ?3);",
+        ins.view_of(),
+    )?
+}
+
+pub fn PatchLibrary.load_local_auth(
+    mut lib: PatchLibrary,
+    endpoint_id: u64,
+) -> Option<blood_dsp_hw.recall.LocalEndpointAuth>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let qp = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    qp.push(.Int(endpoint_id.to_i64()))
+    let rs = lib.db.query_params(
+        "SELECT identity_crc32, allow_auto_volatile FROM local_endpoint_auth WHERE endpoint_id = ?1;",
+        qp.view_of(),
+    )?
+    if rs.rows.len() == 0u64 || rs.rows[0].vals.len() < 2u64 { return .None }
+    .Some(blood_dsp_hw.recall.LocalEndpointAuth {
+        endpoint_id
+        verified_identity_crc32: owned_val_as_i64(rs.rows[0].vals[0]).to_u32()
+        allow_auto_volatile_recall: owned_val_as_i64(rs.rows[0].vals[1]) != 0i64
+    })
+}
+
+// --- Tiered Host Parameter Exposure (`< 128` host params for `< 5 ms` AUv2 open!) ---
+
+pub struct MacroSlot {
+    pub assigned_part: u8
+    pub assigned_param: u32
+    pub title: str
+}
+
+pub struct TieredParamExposure {
+    pub active_part: u8
+    pub macros: Vec<MacroSlot>
+    pub rescan_gen: u64
+}
+
+pub fn TieredParamExposure.new() -> TieredParamExposure {
+    let ms = Vec.with_capacity<MacroSlot>(16u64)
+    let i = 0u64
+    while i < 16u64 {
+        ms.push(MacroSlot { assigned_part: 0u8, assigned_param: i.to_u32(), title: "Macro" })
+        i = i + 1u64
+    }
+    TieredParamExposure { active_part: 0u8, macros: move ms, rescan_gen: 0u64 }
+}
+
+pub fn TieredParamExposure.assign_macro(
+    mut t: TieredParamExposure,
+    slot: u64,
+    part: u8,
+    param_id: u32,
+    title: str,
+) -> u64 {
+    if slot < t.macros.len() {
+        t.macros[slot] = MacroSlot { assigned_part: part & 15u8, assigned_param: param_id, title: title.clone() }
+        t.rescan_gen = t.rescan_gen + 1u64
+    }
+    t.rescan_gen
+}

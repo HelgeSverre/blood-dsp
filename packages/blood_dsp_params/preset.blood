@@ -1,0 +1,345 @@
+namespace blood_dsp_params.preset
+
+// Cross-Format Preset Exchange (`00-blood-dsp-master-plan.md` M5):
+//   - `.bdsp-preset` canonical BDSP container + clipboard text codec (`BDSP-PRESET-V1:`)
+//   - `.vstpreset` Steinberg binary container encoder/decoder (`VST3` magic + `Comp` + `List`)
+//   - `.aupreset` Apple XML plist encoder/decoder (base64 data payload)
+//   - LV2 `pset:Preset` Turtle `.ttl` emitter
+//   - `PresetCatalog` backing CLAP `clap.preset-discovery-factory/2`
+//   - Opt-in `service LicenseVerifier` (zero network/FS deps in pure DSP packages!)
+
+pub struct PresetMeta {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub author: str
+    pub plugin_id: str
+}
+
+pub struct PresetEntry {
+    pub meta: PresetMeta
+    pub bdsp_bytes: Vec<u8>
+}
+
+pub struct PresetCatalog {
+    pub entries: Vec<PresetEntry>
+}
+
+pub fn PresetCatalog.new() -> PresetCatalog {
+    PresetCatalog { entries: Vec.new<PresetEntry>() }
+}
+
+pub fn PresetCatalog.add(mut c: PresetCatalog, move meta: PresetMeta, move bdsp_bytes: Vec<u8>) {
+    c.entries.push(PresetEntry { meta: move meta, bdsp_bytes: move bdsp_bytes })
+}
+
+pub fn PresetCatalog.count(c: PresetCatalog) -> u64 { c.entries.len() }
+
+// --- Pure Base64 (RFC 4648) for `.aupreset` XML & Clipboard Exchange ---
+
+priv fn b64_char(v: u8) -> u8 {
+    if v < 26u8 { return 65u8 + v }
+    if v < 52u8 { return 97u8 + (v - 26u8) }
+    if v < 62u8 { return 48u8 + (v - 52u8) }
+    if v == 62u8 { return 43u8 } // '+'
+    47u8 // '/'
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
+    if c == 43u8 { return 62i32 }
+    if c == 47u8 { return 63i32 }
+    -1i32
+}
+
+pub fn base64_encode(src: [u8], mut out: Vec<u8>) {
+    let i = 0u64
+    let n = src.len()
+    while i < n {
+        let b0 = src[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { src[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { src[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(b64_char(((triple >> 18u32) & 63u32).to_u8()))
+        out.push(b64_char(((triple >> 12u32) & 63u32).to_u8()))
+        out.push(if has1 { b64_char(((triple >> 6u32) & 63u32).to_u8()) } else { 61u8 })
+        out.push(if has2 { b64_char((triple & 63u32).to_u8()) } else { 61u8 })
+        i = i + 3u64
+    }
+}
+
+pub fn base64_decode(src: [u8]) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>((src.len() * 3u64) / 4u64 + 4u64)
+    let buf = 0u32
+    let bits = 0u32
+    let i = 0u64
+    while i < src.len() {
+        let c = src[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { i = i + 1u64; continue }
+        if c == 61u8 { break }
+        let v = b64_val(c)
+        if v < 0i32 { return .None }
+        buf = (buf << 6u32) | v.to_u32()
+        bits = bits + 6u32
+        if bits >= 8u32 {
+            bits = bits - 8u32
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len() { out.push(b[i]); i = i + 1u64 }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn read_u32_le(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32()
+        | (buf[at + 1u64].to_u32() << 8u32)
+        | (buf[at + 2u64].to_u32() << 16u32)
+        | (buf[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(buf: [u8], at: u64) -> u64 {
+    read_u32_le(buf, at).to_u64() | (read_u32_le(buf, at + 4u64).to_u64() << 32u64)
+}
+
+// --- 1. Clipboard Preset Exchange (`BDSP-PRESET-V1:<base64>`) ---
+
+pub fn encode_clipboard_preset(bdsp_frame: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bdsp_frame.len() * 2u64 + 32u64)
+    push_str_bytes(mut out, "BDSP-PRESET-V1:")
+    base64_encode(bdsp_frame, mut out)
+    move out
+}
+
+pub fn decode_clipboard_preset(text: [u8]) -> Option<Vec<u8>> {
+    let prefix: [u8] = "BDSP-PRESET-V1:"
+    if text.len() <= prefix.len() { return .None }
+    let i = 0u64
+    while i < prefix.len() {
+        if text[i] != prefix[i] { return .None }
+        i = i + 1u64
+    }
+    let decoded = match base64_decode(text[prefix.len()..text.len()]) {
+        .Some(d) => move d
+        .None => return .None
+    }
+    if !blood_dsp_params.state.is_bdsp_frame(decoded.view_of()) { return .None }
+    .Some(move decoded)
+}
+
+// --- 2. Steinberg `.vstpreset` Binary Container Encoder & Decoder ---
+// Layout: "VST3" (4) + version=1 (4) + class_id_hex (32) + list_offset (8) = 48-byte header
+//         + Comp payload (N bytes)
+//         + "List" (4) + entry_count=1 (4) + { "Comp" (4) + offset=48 (8) + size=N (8) } (20)
+
+pub fn encode_vstpreset(class_id_hex32: str, comp_state: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(48u64 + comp_state.len() + 28u64)
+    push_str_bytes(mut out, "VST3")
+    push_u32_le(mut out, 1u32)
+    let cid: [u8] = class_id_hex32
+    let i = 0u64
+    while i < 32u64 {
+        out.push(if i < cid.len() { cid[i] } else { 48u8 })
+        i = i + 1u64
+    }
+    let list_off = 48u64 + comp_state.len()
+    push_i64_le(mut out, list_off)
+    let j = 0u64
+    while j < comp_state.len() { out.push(comp_state[j]); j = j + 1u64 }
+    push_str_bytes(mut out, "List")
+    push_u32_le(mut out, 1u32)
+    push_str_bytes(mut out, "Comp")
+    push_i64_le(mut out, 48u64)
+    push_i64_le(mut out, comp_state.len())
+    move out
+}
+
+pub fn decode_vstpreset_comp(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 76u64 { return .None }
+    if raw[0] != 86u8 || raw[1] != 83u8 || raw[2] != 84u8 || raw[3] != 51u8 { return .None }
+    let list_off = read_u64_le(raw, 40u64)
+    if list_off + 8u64 > raw.len() { return .None }
+    if raw[list_off] != 76u8 || raw[list_off + 1u64] != 105u8
+        || raw[list_off + 2u64] != 115u8 || raw[list_off + 3u64] != 116u8
+    {
+        return .None
+    }
+    let cnt = read_u32_le(raw, list_off + 4u64).to_u64()
+    let pos = list_off + 8u64
+    let e = 0u64
+    while e < cnt && pos + 20u64 <= raw.len() {
+        let is_comp = raw[pos] == 67u8 && raw[pos + 1u64] == 111u8
+            && raw[pos + 2u64] == 109u8 && raw[pos + 3u64] == 112u8
+        let off = read_u64_le(raw, pos + 4u64)
+        let sz = read_u64_le(raw, pos + 12u64)
+        if is_comp && off + sz <= raw.len() {
+            let res = Vec.with_capacity<u8>(sz)
+            let k = 0u64
+            while k < sz { res.push(raw[off + k]); k = k + 1u64 }
+            return .Some(move res)
+        }
+        pos = pos + 20u64
+        e = e + 1u64
+    }
+    .None
+}
+
+// --- 3. Apple `.aupreset` XML Plist Encoder & Decoder ---
+
+priv fn push_i64_dec(mut out: Vec<u8>, v: i64) {
+    let n = v
+    if n < 0i64 { out.push(45u8); n = -n }
+    if n == 0i64 { out.push(48u8); return }
+    let rev = Vec.with_capacity<u8>(24u64)
+    while n > 0i64 {
+        rev.push((48i64 + (n % 10i64)).to_u8())
+        n = n / 10i64
+    }
+    let i = rev.len()
+    while i > 0u64 { i = i - 1u64; out.push(rev[i]) }
+}
+
+pub fn fourcc_to_i64(s: str) -> i64 {
+    let b: [u8] = s
+    if b.len() < 4u64 { return 0i64 }
+    ((b[0].to_u64() << 24u64) | (b[1].to_u64() << 16u64) | (b[2].to_u64() << 8u64) | b[3].to_u64()).to_i64()
+}
+
+pub fn encode_aupreset_xml(
+    preset_name: str,
+    au_type: str,
+    au_subt: str,
+    au_manu: str,
+    state_blob: [u8],
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(state_blob.len() * 2u64 + 512u64)
+    push_str_bytes(mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    push_str_bytes(mut out, "<plist version=\"1.0\">\n<dict>\n")
+    push_str_bytes(mut out, "  <key>data</key>\n  <data>")
+    base64_encode(state_blob, mut out)
+    push_str_bytes(mut out, "</data>\n  <key>manufacturer</key>\n  <integer>")
+    push_i64_dec(mut out, fourcc_to_i64(au_manu))
+    push_str_bytes(mut out, "</integer>\n  <key>name</key>\n  <string>")
+    push_str_bytes(mut out, preset_name)
+    push_str_bytes(mut out, "</string>\n  <key>subtype</key>\n  <integer>")
+    push_i64_dec(mut out, fourcc_to_i64(au_subt))
+    push_str_bytes(mut out, "</integer>\n  <key>type</key>\n  <integer>")
+    push_i64_dec(mut out, fourcc_to_i64(au_type))
+    push_str_bytes(mut out, "</integer>\n  <key>version</key>\n  <integer>0</integer>\n</dict>\n</plist>\n")
+    move out
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len() == 0u64 || start + needle.len() > hay.len() { return .None }
+    let i = start
+    let limit = hay.len() - needle.len()
+    while i <= limit {
+        let j = 0u64
+        let ok = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn decode_aupreset_data(xml: [u8]) -> Option<Vec<u8>> {
+    let open_tag: [u8] = "<data>"
+    let close_tag: [u8] = "</data>"
+    let s = match find_subslice(xml, open_tag, 0u64) {
+        .Some(pos) => pos + open_tag.len()
+        .None => return .None
+    }
+    let e = match find_subslice(xml, close_tag, s) {
+        .Some(pos) => pos
+        .None => return .None
+    }
+    base64_decode(xml[s..e])
+}
+
+// --- 4. LV2 `pset:Preset` Turtle Emitter ---
+
+pub fn encode_lv2_preset_ttl(
+    preset_uri: str,
+    plugin_uri: str,
+    preset_name: str,
+    state_key_uri: str,
+    state_blob: [u8],
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(state_blob.len() * 2u64 + 420u64)
+    push_str_bytes(mut out, "@prefix atom:  <http://lv2plug.in/ns/ext/atom#> .\n")
+    push_str_bytes(mut out, "@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n")
+    push_str_bytes(mut out, "@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n")
+    push_str_bytes(mut out, "@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n")
+    push_str_bytes(mut out, "@prefix state: <http://lv2plug.in/ns/ext/state#> .\n\n<")
+    push_str_bytes(mut out, preset_uri)
+    push_str_bytes(mut out, ">\n    a pset:Preset ;\n    lv2:appliesTo <")
+    push_str_bytes(mut out, plugin_uri)
+    push_str_bytes(mut out, "> ;\n    rdfs:label \"")
+    push_str_bytes(mut out, preset_name)
+    push_str_bytes(mut out, "\" ;\n    state:state [\n        <")
+    push_str_bytes(mut out, state_key_uri)
+    push_str_bytes(mut out, "> \"\"\"")
+    base64_encode(state_blob, mut out)
+    push_str_bytes(mut out, "\"\"\"^^atom:Chunk ;\n    ] .\n")
+    move out
+}
+
+// --- 5. Opt-In `service LicenseVerifier` (Zero Network/FS Leakage into DSP) ---
+
+@derive(Copy, Eq)
+pub enum LicenseStatus {
+    Licensed
+    Trial { days_remaining: u16 }
+    Unlicensed
+}
+
+pub service LicenseVerifier {
+    fn verify_license(product_id: str, key_token: str) -> LicenseStatus
+}
+
+pub layer LicenseVerifier.AlwaysLicensed(): LicenseVerifier {
+    fn verify_license(_product_id: str, _key_token: str) -> LicenseStatus {
+        .Licensed
+    }
+}
+
+pub layer LicenseVerifier.CrcTokenVerifier(expected_prefix_crc32: u32): LicenseVerifier {
+    fn verify_license(product_id: str, key_token: str) -> LicenseStatus {
+        let kb: [u8] = key_token
+        if kb.len() == 0u64 { return .Trial { days_remaining: 14u16 } }
+        let pb: [u8] = product_id
+        let combined = Vec.with_capacity<u8>(pb.len() + kb.len())
+        let i = 0u64; while i < pb.len() { combined.push(pb[i]); i = i + 1u64 }
+        let j = 0u64; while j < kb.len() { combined.push(kb[j]); j = j + 1u64 }
+        if blood_dsp_core.math.crc32_ieee(combined.view_of()) == expected_prefix_crc32 {
+            .Licensed
+        } else {
+            .Unlicensed
+        }
+    }
+}
