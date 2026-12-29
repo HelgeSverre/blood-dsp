@@ -63,7 +63,7 @@ blood_add_plugin(
 )
 blood_add_plugin(
     blood_awakth "Awakth" "com.helgesverre.blood-dsp.awakth"
-    "${BLOOD_GEN_DIR}/awakth_profile.h" "bloodawkt" "${BLOOD_REPO_ROOT}/build/core/libawakth_core.a" 1
+    "${BLOOD_GEN_DIR}/awakth_profile.h" "bloodawkt" "${BLOOD_REPO_ROOT}/build/core/libawakth_core.a" 1 "CANVAS"
 )
 blood_add_plugin(
     blood_virus_editor "VirusEditor" "com.helgesverre.blood-dsp.virus-editor"
@@ -71,7 +71,7 @@ blood_add_plugin(
 )
 blood_add_plugin(
     blood_jt4000_editor "JT4000Editor" "com.helgesverre.blood-dsp.jt4000-editor"
-    "${BLOOD_GEN_DIR}/jt4000_editor_profile.h" "bloodjt4k" "${BLOOD_REPO_ROOT}/build/core/libjt4000_editor_core.a" 1
+    "${BLOOD_GEN_DIR}/jt4000_editor_profile.h" "bloodjt4k" "${BLOOD_REPO_ROOT}/build/core/libjt4000_editor_core.a" 1 "CANVAS_HW_MIDI"
 )
 
 add_custom_target(blood_all_plugins

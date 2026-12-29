@@ -42,6 +42,7 @@ build: build-core
     done
     bash scripts/fetch_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     cmake -S shims/clap_wrapper -B build/wrappers/clap-wrapper -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build/wrappers/clap-wrapper --target blood_all_plugins
     for spec in "${plugin_specs[@]}"; do
@@ -68,7 +69,6 @@ build: build-core
       -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
       -lpthread -lm -o output/blood_dsp_gain_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodawkt \
       -DBLOOD_UI_CANVAS=1 \

@@ -45,6 +45,59 @@ extern int32_t blood_dsp_v1_gui_render_bgra(
 
 #ifdef BLOOD_STANDALONE_HW_MIDI
 #import "blood_midi_hw_macos.h"
+
+typedef struct MemStreamBuf {
+    uint8_t *data;
+    uint32_t len;
+    uint32_t cap;
+    uint32_t pos;
+} MemStreamBuf;
+
+static int64_t mem_stream_read(void *ctx, uint8_t *buf, uint64_t cap) {
+    MemStreamBuf *m = (MemStreamBuf *)ctx;
+    if (!m || !buf || m->pos >= m->len) return 0;
+    uint32_t avail = m->len - m->pos;
+    uint32_t n = (cap < (uint64_t)avail) ? (uint32_t)cap : avail;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    return (int64_t)n;
+}
+
+static int64_t mem_stream_write(void *ctx, const uint8_t *buf, uint64_t len) {
+    MemStreamBuf *m = (MemStreamBuf *)ctx;
+    if (!m || !buf) return -1;
+    if (m->len + len > (uint64_t)m->cap) return -1;
+    memcpy(m->data + m->len, buf, (size_t)len);
+    m->len += (uint32_t)len;
+    return (int64_t)len;
+}
+
+static void standalone_load_persisted_state(BloodInstanceHandlesV1 *handles, const char *slug) {
+    const uint32_t cap = 512u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return;
+    uint32_t n = 0u;
+    if (blood_macos_load_app_state(slug, buf, cap, &n) > 0 && n > 0u) {
+        MemStreamBuf ms = { .data = buf, .len = n, .cap = cap, .pos = 0u };
+        BloodStreamV1 st = { .ctx = &ms, .read_fn = mem_stream_read, .write_fn = NULL };
+        if (blood_dsp_v1_state_load(handles, &st, 0u) == BLOOD_OK) {
+            fprintf(stderr, "[OK] Restored persisted library state (%u B)\n", n);
+        }
+    }
+    free(buf);
+}
+
+static void standalone_save_persisted_state(uint64_t shared_handle, const char *slug) {
+    const uint32_t cap = 512u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return;
+    MemStreamBuf ms = { .data = buf, .len = 0u, .cap = cap, .pos = 0u };
+    BloodStreamV1 st = { .ctx = &ms, .read_fn = NULL, .write_fn = mem_stream_write };
+    if (blood_dsp_v1_state_save(shared_handle, &st, 0u) == BLOOD_OK && ms.len > 0u) {
+        blood_macos_save_app_state(slug, ms.data, ms.len);
+    }
+    free(buf);
+}
 #endif
 
 #ifdef BLOOD_STANDALONE_AUDIO
@@ -543,7 +596,9 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
                 uint8_t syx_buf[65536];
                 uint32_t syx_len = 0u;
                 if (blood_macos_open_syx_file(syx_buf, sizeof(syx_buf), &syx_len) > 0 && syx_len > 0u) {
-                    blood_dsp_v1_hw_apply_imported_syx(_sharedHandle, syx_buf, syx_len);
+                    if (blood_dsp_v1_hw_apply_imported_syx(_sharedHandle, syx_buf, syx_len) > 0) {
+                        standalone_save_persisted_state(_sharedHandle, "jt4000_library");
+                    }
                 }
             } else if (action_kind == BLOOD_FILE_ACTION_EXPORT_SYX
                        || action_kind == BLOOD_FILE_ACTION_BACKUP_BANK) {
@@ -925,6 +980,7 @@ static int semitone_for_keycode(unsigned short kc) {
     if (_audio) audio_engine_start(_audio, _handles);
 #endif
 #ifdef BLOOD_STANDALONE_HW_MIDI
+    standalone_load_persisted_state(&_handles, "jt4000_library");
     _hwMidi = blood_midi_hw_mac_create(BLOOD_STANDALONE_TITLE);
 #endif
     NSRect rect = NSMakeRect(0, 0, _w, _h);
@@ -977,6 +1033,7 @@ static int semitone_for_keycode(unsigned short kc) {
     (void)note;
     if (_timer) { [_timer invalidate]; _timer = nil; }
 #ifdef BLOOD_STANDALONE_HW_MIDI
+    standalone_save_persisted_state(_handles.shared_handle, "jt4000_library");
     if (_hwMidi) {
         blood_midi_hw_mac_destroy(_hwMidi);
         _hwMidi = NULL;

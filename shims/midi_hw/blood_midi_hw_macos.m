@@ -529,3 +529,49 @@ int32_t blood_macos_save_syx_file(const char *default_name, const uint8_t *data,
         return ok ? 1 : -1;
     }
 }
+
+static NSURL *app_state_url(const char *app_slug, BOOL create_dir) {
+    if (!app_slug || !app_slug[0]) return nil;
+    NSArray<NSURL *> *urls = [[NSFileManager defaultManager]
+        URLsForDirectory:NSApplicationSupportDirectory
+               inDomains:NSUserDomainMask];
+    if (!urls || urls.count == 0) return nil;
+    NSURL *dir = [urls[0] URLByAppendingPathComponent:@"Blood DSP" isDirectory:YES];
+    if (create_dir) {
+        [[NSFileManager defaultManager] createDirectoryAtURL:dir
+                                 withIntermediateDirectories:YES
+                                                  attributes:nil
+                                                       error:nil];
+    }
+    NSString *fname = [NSString stringWithFormat:@"%s.bdsp", app_slug];
+    return [dir URLByAppendingPathComponent:fname isDirectory:NO];
+}
+
+int32_t blood_macos_load_app_state(const char *app_slug, uint8_t *dst, uint32_t cap, uint32_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!dst || cap == 0u) return -1;
+    @autoreleasepool {
+        NSURL *url = app_state_url(app_slug, NO);
+        if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+            return 0;
+        }
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        if (!data || data.length == 0 || data.length > (NSUInteger)cap) {
+            return -1;
+        }
+        memcpy(dst, data.bytes, (size_t)data.length);
+        if (out_len) *out_len = (uint32_t)data.length;
+        return 1;
+    }
+}
+
+int32_t blood_macos_save_app_state(const char *app_slug, const uint8_t *data, uint32_t len) {
+    if (!data || len == 0u) return -1;
+    @autoreleasepool {
+        NSURL *url = app_state_url(app_slug, YES);
+        if (!url) return -1;
+        NSData *nsData = [NSData dataWithBytes:data length:(NSUInteger)len];
+        BOOL ok = [nsData writeToURL:url atomically:YES];
+        return ok ? 1 : -1;
+    }
+}

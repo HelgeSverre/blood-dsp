@@ -1213,26 +1213,54 @@ priv fn reset_commit_progress(mut s: JT4000Shared) {
 // 6. Host Parameter Accessors (`get_param_plain` / `set_param_plain`)
 // ============================================================================
 
+priv fn param_bounds_fast(id: u32) -> (f64, f64) {
+    if id == example.jt4000_editor.contract.PARAM_CC_PACING_MS {
+        return (25.0, 100.0)
+    }
+    (0.0, example.jt4000_editor.contract.param_max(id).to_f64())
+}
+
 pub fn JT4000Shared.get_param_plain(s: JT4000Shared, id: u32) -> Option<f64> {
     if id >= example.jt4000_editor.contract.TOTAL_PARAM_COUNT { return .None }
-    let spec = param_spec_of(id)
-    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
-    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+    let (lo, hi) = param_bounds_fast(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) }).to_f64()
+    .Some(lo + (hi - lo) * blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0))
 }
 
 pub fn JT4000Shared.set_param_plain(mut s: JT4000Shared, id: u32, plain: f64) -> bool {
     if id >= example.jt4000_editor.contract.TOTAL_PARAM_COUNT { return false }
-    let spec = param_spec_of(id)
-    let clamped = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    let (lo, hi) = param_bounds_fast(id)
+    let clamped = blood_dsp_core.math.clamp_f64(plain, lo, hi)
     let raw = std.f64.round(clamped).to_u8()
-    if id == example.jt4000_editor.contract.PARAM_ACTIVE_SLOT {
-        // Host automation on Active Slot updates target slot without clobbering sibling params.
-        let sl = raw & 31u8
-        s.active_slot = sl
-        sync_param_to_store(s, id, sl.to_f64(), .DawAutomation)
-        return true
+    let span = hi - lo
+    let norm = if span > 0.0 { blood_dsp_core.math.clamp_f64((raw.to_f64() - lo) / span, 0.0, 1.0).to_f32() } else { 0.0f32 }
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
+
+    if id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+        let base = s.effective_patch()
+        if base.values[id.to_u64()] != raw || s.morph_active {
+            base.values[id.to_u64()] = raw
+            set_active_buf(mut s, base)
+            s.morph_active = false
+            s.edited = true
+            if s.cc_pacer.enqueue_param(id, raw, fw_ge_1_1_5_of(s)) {
+                s.last_sent_patch.values[id.to_u64()] = raw
+            }
+        }
+    } else if id == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+        s.mod_wheel = raw & 127u8
+        s.cc_pacer.enqueue(1u8, s.mod_wheel)
+    } else if id == example.jt4000_editor.contract.PARAM_HOLD {
+        s.hold = raw != 0u8
+    } else if id == example.jt4000_editor.contract.PARAM_ACTIVE_SLOT {
+        s.active_slot = raw & 31u8
+    } else if id == example.jt4000_editor.contract.PARAM_MIDI_CHANNEL {
+        let ch = (raw & 15u8) + 1u8
+        s.midi_channel = ch
+        s.fake_hw.midi_channel = ch - 1u8
+    } else if id == example.jt4000_editor.contract.PARAM_CC_PACING_MS {
+        s.cc_pacer.set_spacing_ms(raw.to_u32())
     }
-    s.apply_ui_action(.SetPatchParam { param: id, raw_val: raw })
     true
 }
 

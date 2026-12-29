@@ -11,13 +11,13 @@
 **Write an audio plugin once in Blood. Ship CLAP, VST3, AUv2/AUv3, LV2, Standalone, WAM 2.0, and WCLAP32 — with zero C++, zero OpenGL, and compile-checked real-time safety.**
 
 <p>
-  <a href="docs/plans/00-blood-dsp-master-plan.md"><img src="https://img.shields.io/badge/status-planning%20(M0%20next)-f59e0b?style=flat" alt="Status: Planning (M0 Next)"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26%2B-dc1f3a?style=flat" alt="Blood 0.0.26+"></a>
+  <a href="docs/plans/00-blood-dsp-master-plan.md"><img src="https://img.shields.io/badge/status-active%20development-16a34a?style=flat" alt="Status: Active Development"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a?style=flat" alt="Blood 0.0.26"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat" alt="License: MIT"></a>
   <br>
   <img src="https://img.shields.io/badge/CLAP-1.2-1f2937?style=flat" alt="CLAP 1.2">
   <img src="https://img.shields.io/badge/VST3-3.8.1%2B-1f2937?style=flat" alt="VST3 3.8.1+">
-  <img src="https://img.shields.io/badge/Audio%20Unit-AUv2%20%2F%20AUv3-1f2937?style=flat" alt="AUv2 / AUv3">
+  <img src="https://img.shields.io/badge/Audio%20Unit-AUv2%20%7C%20AUv3%20planned-1f2937?style=flat" alt="AUv2 / AUv3 planned">
   <img src="https://img.shields.io/badge/LV2-1.18%20(auto%20.ttl)-1f2937?style=flat" alt="LV2 1.18">
   <img src="https://img.shields.io/badge/Web-AudioWorklet%20%7C%20WAM%202.0%20%7C%20WCLAP32-1f2937?style=flat" alt="Web AudioWorklet / WAM 2.0 / WCLAP32">
   <img src="https://img.shields.io/badge/MIDI-1.0%20%7C%20MPE%20%7C%202.0%20UMP%20%7C%20SysEx-dc1f3a?style=flat" alt="MIDI 1.0, MPE, MIDI 2.0 UMP, SysEx">
@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Documentation Preview:** This README describes the target **Blood DSP** developer experience and API surface designed from our empirical research against Anomaly Blood `0.0.26`. The repository is currently in the **research & architecture planning phase** (`M0` next) — see the [Master Architecture & Implementation Plan](docs/plans/00-blood-dsp-master-plan.md) and the [8-Report Primary-Source Research Archive](docs/research/README.md).
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference plugins** (including the 2× Retina **Awakth** supersaw synth and the **Behringer JT-4000 / JT-4000M Micro** hardware editor & patch librarian with real macOS CoreMIDI USB SysEx/CC I/O), compiling to **CLAP, VST3, AUv2, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32** with **63 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`). AUv3, Windows/Linux native GUI backends, and Phase-2 direct VST3/AUv2 shims remain on the roadmap.
 
 ---
 
@@ -69,18 +69,24 @@ Every bus topology — stereo effects (`2→2`), flexible mono/stereo (`1→1`/`
 
 ## Quick Start
 
-### 1. Install Blood & Blood DSP CLI
+### 1. Build, Test & Launch Locally
 
 ```sh
-# Install Anomaly Blood (0.0.26+)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+# List all recipes (requires Blood 0.0.26 + Clang 22 via BLOOD_CC)
+just
 
-# Build & install the Blood DSP CLI from source (requires Clang 22 or 23.1.8+ for BLOOD_CC)
-blood build tools/cli --release -o ~/.local/bin/blood-dsp
+# Static RT-safety lint, workspace typecheck, and release + @budget(0) tests
+just lint && just check && just test
 
-# Scaffold a new plugin (archetypes: fx, synth, drum, midi-fx, spectral, hw-editor)
-blood-dsp new blood-plate --archetype fx
-cd blood-plate
+# Build all 9 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
+just build && just build-web
+
+# Launch interactive 2× Retina standalone apps
+just jt4000     # Behringer JT-4000 / JT-4000M Micro Editor & Patch Librarian
+just awakth     # Awakth 189-param Dual-Layer Supersaw Poly-Synth
+
+# Scaffold a new pure-Blood plugin (`caps: []` + C-ABI entry + plugin.json)
+python3 tools/blood_dsp_cli.py new blood-plate --archetype fx --dir examples
 ```
 
 ### 2. Write Your Plugin Once in Blood
@@ -391,7 +397,8 @@ Every plugin separates pure-logic layout and hit-testing (`UiModel`, unit-tested
   - **Linux (`X11` / XWayland):** Per-instance `Display*`, 32-bit safe `colormap`/`border_pixel`, `_XEMBED_INFO`, `MIT-SHM` `XShmPutImage`, `posix-fd` / `IRunLoop` + 16 ms host timer (ready for Wayland `xdg-foreign-v2` behind `PlatformSurface`).
   - **Web (`<canvas>`):** Lazy `ui.wasm` dirty-rect `putImageData` inside Shadow DOM.
 - **Audio, Accessibility & Hardware-Editor UX (`blood_dsp_ui`):** Embedded OFL fonts + UTF-8/CJK glyph fallback, `RotaryKnob` (vertical/horizontal drag, Shift fine, double-click reset, `ScrollAccumulator`), unit-parsing `NumericTextEntry`, `DropdownMenu` / `ContextMenu` (+ native host right-click via `clap.context-menu/1` / VST3 `IComponentHandler3`), `StepGrid`, `ResponsePlot`, `SpectrumWaterfall` / `Oscilloscope`, `PeakMeter`, `PianoKeybed`, `SpriteLayer`, Hardware Editor widgets (`MidiPortPicker`, `MidiActivityLeds`, `BulkTransferBar`, `PatchBrowser`, `HwControlToolbar`, `ActivePartStrip`), **Undo/Redo** transaction arbitration, **non-modal DSP fault banner & bug-bundle export** (surfacing caught `blood_last_trap_code()`/`msg()` without crashing the DAW), and **Native + Web Accessibility** (`UiModel` `A11yNode` tree -> `NSAccessibilityElement` / Windows UIA / hidden semantic ARIA DOM + full `Tab` keyboard navigation & WCAG AA / color-blind palettes).
-- **Opt-In Tiers (`M6`):** Tier-2 native GPU (`blood_dsp_ui_gpu`: thin Metal/D3D11/Vulkan instanced backend over the exact same `FrameBuffers` — zero UI code changes!) and Tier-3 optional WebView (`blood_dsp_ui_webview`).
+- **Tier-2 Native Retina Vector Canvas (`blood_dsp_ui.canvas` + `shims/ui_native/` + `shims/web/runtime/blood-canvas2d.js`):** Pure-Blood (`caps: []`) `BloodDrawCmdV1` vector command stream with embedded SIL OFL TrueType fonts (`Inter`, `Audiowide`, `Chakra Petch`, `JetBrains Mono`, `VT323`), shadows/glows, dashed strokes, and prefix/suffix dirty-region diffing (**0.08 ms** Blood build, **<1 ms** 2× Retina drag on macOS CoreGraphics + CoreText), embedded into both standalone apps and DAW bundles (`CLAP_EXT_GUI` dynamic `NSView`) and decoded identically on HTML5 Canvas2D in the browser (`shims/web/runtime/canvas-demo.html`).
+- **Opt-In Tiers (Planned):** GPU instanced backend (`blood_dsp_ui_gpu`: Metal/D3D11/Vulkan) and optional WebView (`blood_dsp_ui_webview`).
 
 ---
 
@@ -475,6 +482,7 @@ Every architectural decision in Blood DSP is grounded in primary-source specific
 - **[06 — Web Audio, WebAssembly (WASM), WAM 2.0 & WCLAP Packaging](docs/research/06-web-audio-and-wasm.md)** (live Blood `0.0.26` `wasm32-unknown` Node v22 probes, 0-import WCLAP32, WAM 2.0, `pkg/ui/web`)
 - **[07 — MIDI 1.0, MPE v1.0 & MIDI 2.0 (UMP / MIDI-CI) Specification](docs/research/07-midi-mpe-and-midi2.md)** (wire specs, MPE MCM & latching, UMP `MT=0x0..0xF`, `M2-115-U` scaling, VST3 `3.8.1+` `IMidiMapping2`, compile-verified `blood_dsp_midi`)
 - **[08 — SysEx & Hardware Synth Editor Plugin Architecture](docs/research/08-sysex-and-hardware-editors.md)** (read-only static analysis of AURA Plugins & peers, DAW SysEx bottlenecks, DIN 6-byte alignment, `blood_dsp_hw_librarian` WAL librarian, compile-verified `service MidiHardware`)
+- **[09 — Behringer JT-4000 / JT-4000M Micro Protocol & Editor Architecture](docs/research/09-jt4000-hardware-editor.md)** (primary-source firmware `1.1.5`/`1.1.6` disassembly, 32 verified CCs, 64-byte preset layout, `00 01 38` SysEx framing, Roland 7-bit checksum, and Guided `SETTINGS → SYSEX RECEIVE` commit architecture)
 
 ---
 

@@ -81,6 +81,11 @@ int32_t blood_macos_open_syx_file(uint8_t *dst, uint32_t cap, uint32_t *out_len)
 /* Native macOS NSSavePanel restricted to `.syx`. Returns 1=saved, 0=cancelled, -1=error. */
 int32_t blood_macos_save_syx_file(const char *default_name, const uint8_t *data, uint32_t len);
 
+/* Atomic state persistence under ~/Library/Application Support/Blood DSP/<app_slug>.bdsp.
+ * Returns 1 on success, 0 if no file exists yet (load), -1 on error. */
+int32_t blood_macos_load_app_state(const char *app_slug, uint8_t *dst, uint32_t cap, uint32_t *out_len);
+int32_t blood_macos_save_app_state(const char *app_slug, const uint8_t *data, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

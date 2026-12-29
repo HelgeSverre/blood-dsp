@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
 """Blood DSP — Unified Developer CLI (`blood-dsp`).
 
-Plugin-agnostic scaffolding, RT linting, manifest codegen, web/WCLAP bundling,
-and release packaging for ANY Blood DSP plugin:
+Plugin-agnostic scaffolding, RT linting, metadata/format codegen, building,
+testing, validation, and release packaging for ANY Blood DSP plugin:
   blood-dsp new <name> --archetype <fx|synth|midi-fx|hw-editor> --dir <path>
-  blood-dsp gen-meta --manifest <plugin.json> [--emit-c-header ...] [--emit-lv2 ...] [--emit-wam2 ...]
   blood-dsp lint-rt
+  blood-dsp check
+  blood-dsp test [--filter <expr>]
+  blood-dsp build [--web]
+  blood-dsp validate
+  blood-dsp gen-meta --manifest <plugin.json> [--emit-c-header ...] [--emit-lv2 ...] [--emit-wam2 ...]
   blood-dsp package --installer <tarball|pkg|dmg> [--out-dir ...]
 """
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BLOOD_CC = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm@22/bin/clang")
 
 
 def cmd_new(args: argparse.Namespace) -> int:
     slug = args.name.lower().replace("-", "_").replace(" ", "_")
     title = "".join(w.capitalize() for w in slug.split("_"))
     out = Path(args.dir) / slug
+    entry_out = Path(args.dir) / f"{slug}_entry"
     out.mkdir(parents=True, exist_ok=True)
+    entry_out.mkdir(parents=True, exist_ok=True)
 
     is_inst = args.archetype in ("synth", "hw-editor")
     is_midi_only = args.archetype == "midi-fx"
@@ -56,31 +64,91 @@ def cmd_new(args: argparse.Namespace) -> int:
         ],
     }
     (out / "plugin.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # Authentic Blood 0.0.26 Package manifest (`caps: []` enforces compile-time RT safety)
     (out / "package.blood").write_text(
-        f'package {slug}\nversion: "0.1.0"\ntoolchain: "0.0.26"\ncaps: []\n\n'
-        f'deps: {{\n    blood_dsp_core:   {{ path: "../../packages/blood_dsp_core" }}\n'
-        f'    blood_dsp_params: {{ path: "../../packages/blood_dsp_params" }}\n}}\n',
+        f'Package {{\n'
+        f'    name: "{slug}"\n'
+        f'    version: "0.1.0"\n'
+        f'    caps: []\n'
+        f'    deps: [\n'
+        f'        Dep {{ name: "blood_dsp_core" }}\n'
+        f'        Dep {{ name: "blood_dsp_params" }}\n'
+        f'        Dep {{ name: "blood_dsp_midi" }}\n'
+        f'    ]\n'
+        f'}}\n',
         encoding="utf-8",
     )
     (out / f"{slug}.blood").write_text(
         f"namespace {slug}\n\n"
         f"pub const PARAM_COUNT: u32 = 1u32\n\n"
-        f"pub struct {title}Dsp {{\n    pub sample_rate: f64\n    pub amount: f32\n}}\n\n"
+        f"pub struct {title}Dsp {{\n"
+        f"    pub sample_rate: f64\n"
+        f"    pub amount: f32\n"
+        f"}}\n\n"
         f"pub fn {title}Dsp.new() -> {title}Dsp {{\n"
-        f"    {title}Dsp {{ sample_rate: 48000.0, amount: 0.5f32 }}\n}}\n\n"
+        f"    {title}Dsp {{ sample_rate: 48000.0, amount: 0.5f32 }}\n"
+        f"}}\n\n"
+        f"@budget(max_heap_allocs: 0, max_buffer_copies: 0)\n"
         f"pub fn {title}Dsp.process_sample(d: {title}Dsp, x: f32) -> f32 {{\n"
-        f"    blood_dsp_core.math.safe_output_f32(x * d.amount, 4.0f32)\n}}\n",
+        f"    blood_dsp_core.math.safe_output_f32(x * d.amount, 4.0f32)\n"
+        f"}}\n",
         encoding="utf-8",
     )
-    print(f"[OK] Scaffolded {args.archetype} plugin '{title}' at {out} (caps: [] + plugin.json)")
+    (entry_out / "package.blood").write_text(
+        f'Package {{\n'
+        f'    name: "{slug}_entry"\n'
+        f'    version: "0.1.0"\n'
+        f'    caps: []\n'
+        f'    deps: [\n'
+        f'        Dep {{ name: "blood_dsp_core" }}\n'
+        f'        Dep {{ name: "blood_dsp_params" }}\n'
+        f'        Dep {{ name: "blood_dsp_cabi" }}\n'
+        f'        Dep {{ name: "{slug}" }}\n'
+        f'    ]\n'
+        f'    ffi: Ffi {{\n'
+        f'        symbols: [\n'
+        f'            "blood_dsp_v1_module_init",\n'
+        f'            "blood_dsp_v1_module_deinit",\n'
+        f'            "blood_dsp_v1_plugin_count",\n'
+        f'            "blood_dsp_v1_param_count",\n'
+        f'        ]\n'
+        f'    }}\n'
+        f'}}\n',
+        encoding="utf-8",
+    )
+    (entry_out / "entry.blood").write_text(
+        f"namespace {slug}_entry\n\n"
+        f'@export("blood_dsp_v1_module_init")\n'
+        f"pub fn cabi_module_init() -> i32 {{ blood_dsp_cabi.abi.BLOOD_OK }}\n\n"
+        f'@export("blood_dsp_v1_module_deinit")\n'
+        f"pub fn cabi_module_deinit() {{}}\n\n"
+        f'@export("blood_dsp_v1_plugin_count")\n'
+        f"pub fn cabi_plugin_count() -> u32 {{ 1u32 }}\n\n"
+        f'@export("blood_dsp_v1_param_count")\n'
+        f"pub fn cabi_param_count() -> u32 {{ {slug}.PARAM_COUNT }}\n",
+        encoding="utf-8",
+    )
+    print(f"[OK] Scaffolded {args.archetype} plugin '{title}' at {out} and C-ABI entry at {entry_out}")
+    print(f"     Add both paths to workspace.blood and see examples/gain_entry/entry.blood for full process/state hooks.")
     return 0
+
+
+def run_blood(subargs: list[str]) -> int:
+    env = os.environ.copy()
+    env.setdefault("BLOOD_CC", DEFAULT_BLOOD_CC)
+    return subprocess.call(["blood", *subargs], cwd=REPO_ROOT, env=env)
+
+
+def run_just(recipe: str) -> int:
+    return subprocess.call(["just", recipe], cwd=REPO_ROOT)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="blood-dsp", description="Blood DSP developer CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_new = sub.add_parser("new", help="Scaffold a new pure Blood DSP plugin + plugin.json")
+    p_new = sub.add_parser("new", help="Scaffold a pure Blood DSP plugin + C-ABI entry package + plugin.json")
     p_new.add_argument("name")
     p_new.add_argument("--archetype", choices=["fx", "synth", "midi-fx", "hw-editor"], default="fx")
     p_new.add_argument("--dir", default=".")
@@ -88,19 +156,42 @@ def main() -> int:
     p_new.add_argument("--url", default="https://example.com")
     p_new.set_defaults(func=cmd_new)
 
-    p_meta = sub.add_parser("gen-meta", add_help=False, help="Generate C profile header, LV2 TTLs, or WAM 2.0 bundle")
-    p_lint = sub.add_parser("lint-rt", help="Run static RT-safety linter")
-    p_pkg = sub.add_parser("package", add_help=False, help="Package staged plugins into tarball/pkg/dmg")
+    sub.add_parser("lint-rt", help="Run static RT-safety linter on pure DSP packages")
+    sub.add_parser("check", help="Type-check the Blood workspace")
+
+    p_test = sub.add_parser("test", help="Run release unit + @budget(0) tests")
+    p_test.add_argument("-k", "--filter", default="", help="Optional test name filter")
+
+    p_build = sub.add_parser("build", help="Build native plugin bundles (and optional Web WAM2/WCLAP32)")
+    p_build.add_argument("--web", action="store_true", help="Also build WAM 2.0 and zero-import WCLAP32 bundles")
+
+    sub.add_parser("validate", help="Run clap-validator, pluginval, auval, sord_validate, and lv2lint")
+    sub.add_parser("gen-meta", add_help=False, help="Generate C profile header, LV2 TTLs, or WAM 2.0 bundle")
+    sub.add_parser("package", add_help=False, help="Package staged plugins into tarball/pkg/dmg")
 
     args, rest = ap.parse_known_args()
     if args.cmd == "new":
         if rest:
             ap.error(f"unrecognized arguments: {' '.join(rest)}")
         return args.func(args)
-    if args.cmd == "gen-meta":
-        return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "gen_plugin_meta.py"), *rest])
     if args.cmd == "lint-rt":
         return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "lint_rt.py")])
+    if args.cmd == "check":
+        return run_blood(["check"])
+    if args.cmd == "test":
+        cmd = ["test", "--release"]
+        if args.filter:
+            cmd.extend(["-k", args.filter])
+        return run_blood(cmd)
+    if args.cmd == "build":
+        rc = run_just("build")
+        if rc == 0 and args.web:
+            rc = run_just("build-web")
+        return rc
+    if args.cmd == "validate":
+        return run_just("validate")
+    if args.cmd == "gen-meta":
+        return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "gen_plugin_meta.py"), *rest])
     if args.cmd == "package":
         return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "package_release.py"), *rest])
     return 1
