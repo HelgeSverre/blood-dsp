@@ -1,5 +1,5 @@
 /*
- * Blood DSP — Windows MSVC-Native Child-View Shim (M2)
+ * Blood DSP — Windows MSVC-Native Child-View Shim
  *
  * Zero OpenGL, zero MinGW-w64 hacks, zero class collisions:
  *   - Unique UUID `WNDCLASSW` registered per instance and cleanly unregistered on teardown.

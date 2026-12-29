@@ -7,7 +7,7 @@ PATCH_DIR="$ROOT/shims/clap_wrapper/patches"
 STAMP="$CW_DIR/.blood_patches_sha256"
 
 if [ ! -d "$CW_DIR/.git" ]; then
-    echo "ERROR: $CW_DIR not found. Run scripts/fetch_m1_deps.sh first." >&2
+    echo "ERROR: $CW_DIR not found. Run scripts/fetch_deps.sh first." >&2
     exit 1
 fi
 

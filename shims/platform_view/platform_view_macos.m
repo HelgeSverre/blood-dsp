@@ -1,5 +1,5 @@
 /*
- * Blood DSP — macOS Native Child-View Shim (M2)
+ * Blood DSP — macOS Native Child-View Shim
  *
  * Zero static Objective-C `@implementation` classes (eliminates all DAW multi-plugin
  * Obj-C class collisions permanently!):

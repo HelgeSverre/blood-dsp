@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible M1 third-party permissive SDK fetcher (stages into git-ignored build/deps/)
+# Reproducible third-party permissive SDK fetcher (stages into git-ignored build/deps/)
 # Licenses:
 #   - free-audio/clap-wrapper v0.14.0  (MIT)
 #   - steinbergmedia/vst3sdk  v3.8.1+  (MIT since 3.8.0; pinned >= 3.8.1 for IMidiMapping2 ABI fix)
@@ -34,4 +34,4 @@ if [ ! -f "$DEPS/miniaudio/miniaudio.h" ]; then
   curl -fsSL https://raw.githubusercontent.com/mackron/miniaudio/0.11.21/miniaudio.h -o "$DEPS/miniaudio/miniaudio.h"
 fi
 
-echo "All M1 dependencies ready in $DEPS"
+echo "All third-party dependencies ready in $DEPS"

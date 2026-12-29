@@ -22,17 +22,17 @@ default:
 build: build-core
     #!/usr/bin/env bash
     set -euo pipefail
-    mkdir -p build/m1 build/gen
+    mkdir -p build/wrappers build/gen
     plugin_specs=(
-      "Gain:gain:examples/gain/plugin.json:gain.dylib:bloodgain:build/m0/libgain_core.a"
-      "Reverberb:reverberb:examples/reverberb/plugin.json:reverberb.dylib:bloodrvrb:build/m2/libreverberb_core.a"
-      "ThreeOhThree:threeohthree:examples/threeohthree/plugin.json:threeohthree.dylib:blood303:build/m2/libthreeohthree_core.a"
-      "PathogenSuite:pathogen_suite:examples/pathogen_suite_entry/plugin.json:pathogen_suite.dylib:bloodptgn:build/m3/libpathogen_suite_core.a"
-      "NineOhNine:nineohnine:examples/nineohnine/plugin.json:nineohnine.dylib:blood909:build/m4/libnineohnine_core.a"
-      "SpectralAfterimage:spectral_afterimage:examples/spectral_afterimage/plugin.json:spectral_afterimage.dylib:bloodspaf:build/m4/libspectral_afterimage_core.a"
-      "Awakth:awakth:examples/awakth/plugin.json:awakth.dylib:bloodawkt:build/m5/libawakth_core.a"
-      "VirusEditor:virus_editor:examples/virus_editor/plugin.json:virus_editor.dylib:bloodvirs:build/m5/libvirus_editor_core.a"
-      "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/m5/libjt4000_editor_core.a"
+      "Gain:gain:examples/gain/plugin.json:gain.dylib:bloodgain:build/core/libgain_core.a"
+      "Reverberb:reverberb:examples/reverberb/plugin.json:reverberb.dylib:bloodrvrb:build/core/libreverberb_core.a"
+      "ThreeOhThree:threeohthree:examples/threeohthree/plugin.json:threeohthree.dylib:blood303:build/core/libthreeohthree_core.a"
+      "PathogenSuite:pathogen_suite:examples/pathogen_suite_entry/plugin.json:pathogen_suite.dylib:bloodptgn:build/core/libpathogen_suite_core.a"
+      "NineOhNine:nineohnine:examples/nineohnine/plugin.json:nineohnine.dylib:blood909:build/core/libnineohnine_core.a"
+      "SpectralAfterimage:spectral_afterimage:examples/spectral_afterimage/plugin.json:spectral_afterimage.dylib:bloodspaf:build/core/libspectral_afterimage_core.a"
+      "Awakth:awakth:examples/awakth/plugin.json:awakth.dylib:bloodawkt:build/core/libawakth_core.a"
+      "VirusEditor:virus_editor:examples/virus_editor/plugin.json:virus_editor.dylib:bloodvirs:build/core/libvirus_editor_core.a"
+      "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/core/libjt4000_editor_core.a"
     )
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
@@ -40,10 +40,10 @@ build: build-core
         --emit-c-header "build/gen/${slug}_profile.h" \
         --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib"
     done
-    bash scripts/fetch_m1_deps.sh
+    bash scripts/fetch_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
-    cmake -S shims/clap_wrapper -B build/m1/clap-wrapper-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-    cmake --build build/m1/clap-wrapper-build --target blood_all_plugins
+    cmake -S shims/clap_wrapper -B build/wrappers/clap-wrapper -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build/wrappers/clap-wrapper --target blood_all_plugins
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
       python3 tools/gen_plugin_meta.py --manifest "$manifest" \
@@ -64,7 +64,7 @@ build: build-core
     done
     "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodgain -I build/deps/miniaudio -I shims/include \
-      shims/standalone/standalone_main.c build/m0/libgain_core.a \
+      shims/standalone/standalone_main.c build/core/libgain_core.a \
       -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
       -lpthread -lm -o output/blood_dsp_gain_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
@@ -75,7 +75,7 @@ build: build-core
       -DBLOOD_STANDALONE_AUDIO=1 \
       -DBLOOD_STANDALONE_TITLE="\"Awakth\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/m5/libawakth_core.a \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libawakth_core.a \
       -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_awakth_standalone
@@ -83,7 +83,7 @@ build: build-core
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodvirs \
       -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Access Virus Editor\"" \
-      -I shims/include shims/standalone/blood_standalone_gui_macos.m build/m5/libvirus_editor_core.a \
+      -I shims/include shims/standalone/blood_standalone_gui_macos.m build/core/libvirus_editor_core.a \
       -framework Cocoa -framework CoreGraphics -lpthread -lm \
       -o output/blood_dsp_virus_editor_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_virus_editor_standalone
@@ -96,7 +96,7 @@ build: build-core
       -DBLOOD_STANDALONE_TITLE="\"JT-4000 MICRO — Editor & Patch Librarian\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native -I shims/midi_hw \
       shims/ui_native/blood_ui_macos.m shims/midi_hw/blood_midi_hw_macos.m \
-      shims/standalone/blood_standalone_gui_macos.m build/m5/libjt4000_editor_core.a \
+      shims/standalone/blood_standalone_gui_macos.m build/core/libjt4000_editor_core.a \
       -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation -framework UniformTypeIdentifiers \
       -lpthread -lm -o output/blood_dsp_jt4000_editor_standalone
@@ -107,28 +107,28 @@ build: build-core
 build-core: _preflight
     #!/usr/bin/env bash
     set -euo pipefail
-    mkdir -p build/m0 build/m2 build/m3 build/m4 build/m5
+    mkdir -p build/core
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols \
-      --emit cdylib --rt-prefix bloodgain --emit-header build/m0/gain_native.h -o build/m0/libgain_core.dylib
+      --emit cdylib --rt-prefix bloodgain --emit-header build/core/gain_native.h -o build/core/libgain_core.dylib
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols \
-      --emit staticlib --rt-prefix bloodgain -o build/m0/libgain_core.a
+      --emit staticlib --rt-prefix bloodgain -o build/core/libgain_core.a
     BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build gain_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix bloodgain --emit-header build/m0/gain_wasm32.h -o build/m0/gain_core.wasm
+      --target wasm32-unknown --emit cdylib --rt-prefix bloodgain --emit-header build/core/gain_wasm32.h -o build/core/gain_core.wasm
     core_specs=(
-      "reverberb_entry:m2:reverberb:bloodrvrb"
-      "threeohthree_entry:m2:threeohthree:blood303"
-      "pathogen_suite_entry:m3:pathogen_suite:bloodptgn"
-      "nineohnine_entry:m4:nineohnine:blood909"
-      "spectral_afterimage_entry:m4:spectral_afterimage:bloodspaf"
-      "awakth_entry:m5:awakth:bloodawkt"
-      "virus_editor_entry:m5:virus_editor:bloodvirs"
-      "jt4000_editor_entry:m5:jt4000_editor:bloodjt4k"
+      "reverberb_entry:reverberb:bloodrvrb"
+      "threeohthree_entry:threeohthree:blood303"
+      "pathogen_suite_entry:pathogen_suite:bloodptgn"
+      "nineohnine_entry:nineohnine:blood909"
+      "spectral_afterimage_entry:spectral_afterimage:bloodspaf"
+      "awakth_entry:awakth:bloodawkt"
+      "virus_editor_entry:virus_editor:bloodvirs"
+      "jt4000_editor_entry:jt4000_editor:bloodjt4k"
     )
     for spec in "${core_specs[@]}"; do
-      IFS=: read -r pkg dir name pfx <<< "$spec"
-      BLOOD_CC="{{blood_cc}}" blood build "$pkg" --release --symbols --emit cdylib --rt-prefix "$pfx" -o "build/${dir}/lib${name}_core.dylib"
-      BLOOD_CC="{{blood_cc}}" blood build "$pkg" --release --symbols --emit staticlib --rt-prefix "$pfx" -o "build/${dir}/lib${name}_core.a"
-      BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$pkg" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "build/${dir}/${name}_core.wasm"
+      IFS=: read -r pkg name pfx <<< "$spec"
+      BLOOD_CC="{{blood_cc}}" blood build "$pkg" --release --symbols --emit cdylib --rt-prefix "$pfx" -o "build/core/lib${name}_core.dylib"
+      BLOOD_CC="{{blood_cc}}" blood build "$pkg" --release --symbols --emit staticlib --rt-prefix "$pfx" -o "build/core/lib${name}_core.a"
+      BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$pkg" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "build/core/${name}_core.wasm"
     done
 
 # Build Web bundles (WAM 2.0 + zero-import WCLAP32)
@@ -138,15 +138,15 @@ build-web: build-core
     set -euo pipefail
     mkdir -p build/gen output/wam2 output/wclap
     web_specs=(
-      "gain:examples/gain/plugin.json:build/m0/gain_core.wasm:gain_entry:bloodgain"
-      "reverberb:examples/reverberb/plugin.json:build/m2/reverberb_core.wasm:reverberb_entry:bloodrvrb"
-      "threeohthree:examples/threeohthree/plugin.json:build/m2/threeohthree_core.wasm:threeohthree_entry:blood303"
-      "pathogen_suite:examples/pathogen_suite_entry/plugin.json:build/m3/pathogen_suite_core.wasm:pathogen_suite_entry:bloodptgn"
-      "nineohnine:examples/nineohnine/plugin.json:build/m4/nineohnine_core.wasm:nineohnine_entry:blood909"
-      "spectral_afterimage:examples/spectral_afterimage/plugin.json:build/m4/spectral_afterimage_core.wasm:spectral_afterimage_entry:bloodspaf"
-      "awakth:examples/awakth/plugin.json:build/m5/awakth_core.wasm:awakth_entry:bloodawkt"
-      "virus_editor:examples/virus_editor/plugin.json:build/m5/virus_editor_core.wasm:virus_editor_entry:bloodvirs"
-      "jt4000_editor:examples/jt4000_editor/plugin.json:build/m5/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
+      "gain:examples/gain/plugin.json:build/core/gain_core.wasm:gain_entry:bloodgain"
+      "reverberb:examples/reverberb/plugin.json:build/core/reverberb_core.wasm:reverberb_entry:bloodrvrb"
+      "threeohthree:examples/threeohthree/plugin.json:build/core/threeohthree_core.wasm:threeohthree_entry:blood303"
+      "pathogen_suite:examples/pathogen_suite_entry/plugin.json:build/core/pathogen_suite_core.wasm:pathogen_suite_entry:bloodptgn"
+      "nineohnine:examples/nineohnine/plugin.json:build/core/nineohnine_core.wasm:nineohnine_entry:blood909"
+      "spectral_afterimage:examples/spectral_afterimage/plugin.json:build/core/spectral_afterimage_core.wasm:spectral_afterimage_entry:bloodspaf"
+      "awakth:examples/awakth/plugin.json:build/core/awakth_core.wasm:awakth_entry:bloodawkt"
+      "virus_editor:examples/virus_editor/plugin.json:build/core/virus_editor_core.wasm:virus_editor_entry:bloodvirs"
+      "jt4000_editor:examples/jt4000_editor/plugin.json:build/core/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
     )
     for spec in "${web_specs[@]}"; do
       IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
@@ -164,7 +164,7 @@ package installer="tarball" out="output/dist": build
 # Remove build and output artifacts (keeps build/deps)
 [group('build')]
 clean:
-    rm -rf build/gen build/m0 build/m1 build/m2 build/m3 build/m4 build/m5 output
+    rm -rf build/core build/gen build/wclap build/wrappers output
 
 # ── run ───────────────────────────────────────────────────────────────
 

@@ -1,5 +1,5 @@
 /**
- * Blood DSP — Self-Contained AudioWorkletProcessor (M3 Standalone Web ESM)
+ * Blood DSP — Self-Contained AudioWorkletProcessor (Standalone Web ESM)
  *
  * Intentionally contains ZERO relative `import` statements so Safari never throws
  * `AbortError` when loading via `audioWorklet.addModule(...)`.

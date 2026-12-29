@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Blood DSP — Layer-4 Real-Time Safety Static Linter (M0)
+Blood DSP — Layer-4 Real-Time Safety Static Linter
 
 Audits pure DSP/plugin packages (`packages/blood_dsp_core`, `examples/gain`, etc.)
 for patterns that Blood 0.0.26's `needs {}` does not yet reject statically:

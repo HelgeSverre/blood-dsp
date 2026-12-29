@@ -2,7 +2,7 @@
 #define BLOOD_DSP_V1_H
 
 /*
- * Blood DSP C-ABI v1 (PROVISIONAL through M0 acceptance gates).
+ * Blood DSP C-ABI v1.
  * Every shared struct is verified against `blood build --emit-header` on BOTH
  * 64-bit native (arm64/x86_64) AND 32-bit wasm32 via `_Static_assert`.
  */

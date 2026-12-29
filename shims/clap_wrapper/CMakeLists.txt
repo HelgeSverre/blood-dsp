@@ -39,39 +39,39 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/BloodDspPlugin.cmake")
 # Workspace reference examples (each driven purely by its own `plugin.json` manifest)
 blood_add_plugin(
     blood_gain "Gain" "com.helgesverre.blood-dsp.gain"
-    "${BLOOD_GEN_DIR}/gain_profile.h" "bloodgain" "${BLOOD_REPO_ROOT}/build/m0/libgain_core.a" 1
+    "${BLOOD_GEN_DIR}/gain_profile.h" "bloodgain" "${BLOOD_REPO_ROOT}/build/core/libgain_core.a" 1
 )
 blood_add_plugin(
     blood_reverberb "Reverberb" "com.helgesverre.blood-dsp.reverberb"
-    "${BLOOD_GEN_DIR}/reverberb_profile.h" "bloodrvrb" "${BLOOD_REPO_ROOT}/build/m2/libreverberb_core.a" 1
+    "${BLOOD_GEN_DIR}/reverberb_profile.h" "bloodrvrb" "${BLOOD_REPO_ROOT}/build/core/libreverberb_core.a" 1
 )
 blood_add_plugin(
     blood_threeohthree "ThreeOhThree" "com.helgesverre.blood-dsp.threeohthree"
-    "${BLOOD_GEN_DIR}/threeohthree_profile.h" "blood303" "${BLOOD_REPO_ROOT}/build/m2/libthreeohthree_core.a" 1
+    "${BLOOD_GEN_DIR}/threeohthree_profile.h" "blood303" "${BLOOD_REPO_ROOT}/build/core/libthreeohthree_core.a" 1
 )
 blood_add_plugin(
     blood_pathogen_suite "PathogenSuite" "com.helgesverre.blood-dsp.pathogen-suite"
-    "${BLOOD_GEN_DIR}/pathogen_suite_profile.h" "bloodptgn" "${BLOOD_REPO_ROOT}/build/m3/libpathogen_suite_core.a" 2
+    "${BLOOD_GEN_DIR}/pathogen_suite_profile.h" "bloodptgn" "${BLOOD_REPO_ROOT}/build/core/libpathogen_suite_core.a" 2
 )
 blood_add_plugin(
     blood_nineohnine "NineOhNine" "com.helgesverre.blood-dsp.nineohnine"
-    "${BLOOD_GEN_DIR}/nineohnine_profile.h" "blood909" "${BLOOD_REPO_ROOT}/build/m4/libnineohnine_core.a" 1
+    "${BLOOD_GEN_DIR}/nineohnine_profile.h" "blood909" "${BLOOD_REPO_ROOT}/build/core/libnineohnine_core.a" 1
 )
 blood_add_plugin(
     blood_spectral_afterimage "SpectralAfterimage" "com.helgesverre.blood-dsp.spectral-afterimage"
-    "${BLOOD_GEN_DIR}/spectral_afterimage_profile.h" "bloodspaf" "${BLOOD_REPO_ROOT}/build/m4/libspectral_afterimage_core.a" 1
+    "${BLOOD_GEN_DIR}/spectral_afterimage_profile.h" "bloodspaf" "${BLOOD_REPO_ROOT}/build/core/libspectral_afterimage_core.a" 1
 )
 blood_add_plugin(
     blood_awakth "Awakth" "com.helgesverre.blood-dsp.awakth"
-    "${BLOOD_GEN_DIR}/awakth_profile.h" "bloodawkt" "${BLOOD_REPO_ROOT}/build/m5/libawakth_core.a" 1
+    "${BLOOD_GEN_DIR}/awakth_profile.h" "bloodawkt" "${BLOOD_REPO_ROOT}/build/core/libawakth_core.a" 1
 )
 blood_add_plugin(
     blood_virus_editor "VirusEditor" "com.helgesverre.blood-dsp.virus-editor"
-    "${BLOOD_GEN_DIR}/virus_editor_profile.h" "bloodvirs" "${BLOOD_REPO_ROOT}/build/m5/libvirus_editor_core.a" 2
+    "${BLOOD_GEN_DIR}/virus_editor_profile.h" "bloodvirs" "${BLOOD_REPO_ROOT}/build/core/libvirus_editor_core.a" 2
 )
 blood_add_plugin(
     blood_jt4000_editor "JT4000Editor" "com.helgesverre.blood-dsp.jt4000-editor"
-    "${BLOOD_GEN_DIR}/jt4000_editor_profile.h" "bloodjt4k" "${BLOOD_REPO_ROOT}/build/m5/libjt4000_editor_core.a" 1
+    "${BLOOD_GEN_DIR}/jt4000_editor_profile.h" "bloodjt4k" "${BLOOD_REPO_ROOT}/build/core/libjt4000_editor_core.a" 1
 )
 
 add_custom_target(blood_all_plugins

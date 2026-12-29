@@ -1,5 +1,5 @@
 /**
- * Blood DSP — Standalone Web ESM Host & Accessible Shadow DOM View (M3)
+ * Blood DSP — Standalone Web ESM Host & Accessible Shadow DOM View
  *
  * - Compiles bare `wasm32-unknown` (0-import) Blood modules via compileStreaming w/ arrayBuffer fallback
  * - Auto-selects SharedArrayBuffer SPSC ring when crossOriginIsolated, transparently

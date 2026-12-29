@@ -1,5 +1,5 @@
 /*
- * Blood DSP — Linux X11 / XWayland Child-View Shim (M2)
+ * Blood DSP — Linux X11 / XWayland Child-View Shim
  *
  * Per-instance X11 connection, `_XEMBED_INFO`, `MIT-SHM` zero-copy blit with `XPutImage`
  * fallback, and level-triggered `blood_view_pump_x11_events` for CLAP `posix-fd-support`

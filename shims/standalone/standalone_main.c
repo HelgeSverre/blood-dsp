@@ -1,5 +1,5 @@
 /*
- * Blood DSP — Direct C99 Standalone Runner (M1)
+ * Blood DSP — Direct C99 Standalone Runner
  *
  * Uses `miniaudio` (MIT-0) over Blood's `blood_dsp_v1_*` C-ABI:
  *   - Offline deterministic WAV renderer (`--render-wav out.wav --frames N --block-size B --gain G --bypass 0|1`)
