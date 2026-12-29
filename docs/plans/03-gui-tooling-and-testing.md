@@ -734,7 +734,6 @@ A single reusable GitHub Actions workflow template generated/maintained by `bloo
 
 ## Cross-References
 
-- Independent Architecture Review (Empirical Findings #1–#16 & Focused Verification Corrections): [`codex-astra-review.md`](../codex-astra-review.md)
 - Master Architecture & Roadmap: [`00-blood-dsp-master-plan.md`](./00-blood-dsp-master-plan.md)
 - C-ABI (`blood_dsp_v1`), Format Adapters & Packaging Matrix: [`01-abi-and-format-adapters.md`](./01-abi-and-format-adapters.md)
 - DSP Stdlib (`blood_dsp_core`, `blood_dsp_params`, `blood_dsp_midi`, `blood_dsp_synth`, `blood_dsp_hw`, `blood_dsp_hw_librarian`) & 4-Layer RT-Safety: [`02-dsp-stdlib-and-rt-safety.md`](./02-dsp-stdlib-and-rt-safety.md)

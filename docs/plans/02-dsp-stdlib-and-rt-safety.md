@@ -3,7 +3,7 @@
 **Document:** `docs/plans/02-dsp-stdlib-and-rt-safety.md`  
 **Scope:** Complete engineering specification for Blood DSP's 4-layer real-time safety contract (including the `wasm32-unknown` RT-safety addendum), direct `caps: []` integration plan with Blood `0.0.26`'s first-party `pkg/audio`, and module-by-module design of **`blood_dsp_core`**, **`blood_dsp_params`**, **`blood_dsp_synth`**, **`blood_dsp_midi`** (incl. `blood_dsp_midi.sysex`), **`blood_dsp_hw`** (`caps: []`), and **`blood_dsp_hw_librarian`** (`caps: [.Clock, .Env, .Fs, .Stdio]`).  
 **Companion Plans:** [`00-blood-dsp-master-plan.md`](00-blood-dsp-master-plan.md), [`01-abi-and-format-adapters.md`](01-abi-and-format-adapters.md), [`03-gui-tooling-and-testing.md`](03-gui-tooling-and-testing.md).  
-**Primary-Source Foundations:** [`01-local-plugins-audit.md`](../research/01-local-plugins-audit.md) (§3–5, §8–9), [`02-blood-language-capabilities.md`](../research/02-blood-language-capabilities.md) (§2–5, §7–8 & `0.0.26` delta), [`03-plugin-frameworks-and-dsp-libs.md`](../research/03-plugin-frameworks-and-dsp-libs.md) (§3, §5), [`05-gui-embedding-and-rt-dsp.md`](../research/05-gui-embedding-and-rt-dsp.md) (Part 2), [`06-web-audio-and-wasm.md`](../research/06-web-audio-and-wasm.md) (§2, §4), [`07-midi-mpe-and-midi2.md`](../research/07-midi-mpe-and-midi2.md) (§5), [`08-sysex-and-hardware-editors.md`](../research/08-sysex-and-hardware-editors.md) (§5–7), [`codex-astra-review.md`](../codex-astra-review.md) (empirical Findings #1–#16 re-verified on `0.0.26`), and Blood `0.0.26` (`#26b18274`) toolchain specs (`std.sig`, `pkg.sig`, `references/language.md`, `references/traps.md`).
+**Primary-Source Foundations:** [`01-local-plugins-audit.md`](../research/01-local-plugins-audit.md) (§3–5, §8–9), [`02-blood-language-capabilities.md`](../research/02-blood-language-capabilities.md) (§2–5, §7–8 & `0.0.26` delta), [`03-plugin-frameworks-and-dsp-libs.md`](../research/03-plugin-frameworks-and-dsp-libs.md) (§3, §5), [`05-gui-embedding-and-rt-dsp.md`](../research/05-gui-embedding-and-rt-dsp.md) (Part 2), [`06-web-audio-and-wasm.md`](../research/06-web-audio-and-wasm.md) (§2, §4), [`07-midi-mpe-and-midi2.md`](../research/07-midi-mpe-and-midi2.md) (§5), [`08-sysex-and-hardware-editors.md`](../research/08-sysex-and-hardware-editors.md) (§5–7), and Blood `0.0.26` (`#26b18274`) toolchain specs (`std.sig`, `pkg.sig`, `references/language.md`, `references/traps.md`).
 
 ---
 
@@ -125,7 +125,7 @@ flowchart LR
 #### Layer 2 — Compile-Time Linear Reclamation + `ReaperCap` Token (`linear struct`, Blood's Unique Advantage)
 - Neither C++ `std::shared_ptr` nor Rust `Arc` prevents accidentally freeing the last reference to a wavetable, convolution IR, or preset snapshot on the audio thread.
 - In Blood `0.0.26`, hot-swappable heap-owned DSP assets (`WavetableAsset`, `IrAsset`, `TuningTable`, `PresetSnapshot`) are declared as **`linear struct`** (sealed to their declaring namespace so arbitrary code cannot destructure/drop them).
-- **Critical `ReaperCap` Gating (Verified on `0.0.26`, `codex-astra-review.md` Finding #3):** Because a plain `pub fn reclaim_wavetable(move asset)` can still be called legally from a `needs {}` function (the compiler checks linear consumption, not thread identity), every `reclaim_*` destructor **MUST** take a module-private **`ReaperCap`** token (`pub struct ReaperCap { priv _seal: u8 }`) constructible **only** inside the non-RT worker/reaper namespace! Calling `reclaim_wavetable` from `AudioProcessor.process()` is then **statically rejected with `privacy_violation`**, while omitting handoff to the reaper pipe fails compilation with **`linear_not_consumed`**.
+- **Critical `ReaperCap` Gating (Verified on `0.0.26`):** Because a plain `pub fn reclaim_wavetable(move asset)` can still be called legally from a `needs {}` function (the compiler checks linear consumption, not thread identity), every `reclaim_*` destructor **MUST** take a module-private **`ReaperCap`** token (`pub struct ReaperCap { priv _seal: u8 }`) constructible **only** inside the non-RT worker/reaper namespace! Calling `reclaim_wavetable` from `AudioProcessor.process()` is then **statically rejected with `privacy_violation`**, while omitting handoff to the reaper pipe fails compilation with **`linear_not_consumed`**.
 
 ```blood
 namespace blood_dsp_core.assets
@@ -161,7 +161,7 @@ pub fn reclaim_wavetable(_cap: ReaperCap, move asset: WavetableAsset) {
 ```
 
 #### Layer 3 — Full-Path Allocation Budgets, Zero-Free Audits, Separate Sanitizers & Overflow Hygiene
-- **Full-Path `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` Test Wrappers (Finding #1):** Placed strictly as a **function attribute on `priv fn` test wrappers** (NEVER on hot production DSP leaves, because cross-unit `@budget` emits a TLS deadline save/restore frame and suppresses automatic inlining — `references/traps.md:99-119`). Crucially, the budget wrapper MUST cover the **entire exported FFI audio path** — including `std.hot` lease, event conversion, DSP processing, and lease restore — using **heap-backed state** (e.g., a pre-allocated 16,384-element `Vec<f32>`), NOT merely a trivial scalar kernel! Verified in CI across 44.1/48/96/192 kHz, variable block sizes `{0, 1, 17, 53, 64, 127, 256, 1000, 4096}`, heavy automation, and queue churn.
+- **Full-Path `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` Test Wrappers:** Placed strictly as a **function attribute on `priv fn` test wrappers** (NEVER on hot production DSP leaves, because cross-unit `@budget` emits a TLS deadline save/restore frame and suppresses automatic inlining — `references/traps.md:99-119`). Crucially, the budget wrapper MUST cover the **entire exported FFI audio path** — including `std.hot` lease, event conversion, DSP processing, and lease restore — using **heap-backed state** (e.g., a pre-allocated 16,384-element `Vec<f32>`), NOT merely a trivial scalar kernel! Verified in CI across 44.1/48/96/192 kHz, variable block sizes `{0, 1, 17, 53, 64, 127, 256, 1000, 4096}`, heavy automation, and queue churn.
 - **Monotonic Counter, Profile & Separate Sanitizer Gates:** `std.perf.Span.begin()` -> `.end()` checks `delta.allocs == 0 && delta.buffer_copies == 0` in microbenchmarks; CI runs `blood profile <entry> --alloc --compare <baseline>` (exits 2 if allocations or buffer copies rise), runs each sanitizer **separately** (`blood test --asan`, `blood test --tsan`, `blood test --ubsan` — Blood `0.0.26` rejects combining `--asan --tsan`), and supplies an explicit fuzz budget (`blood test --fuzz 5s` / `30s`, never bare `--fuzz`).
 - **`@overflow(wrap)` on Hot Integer Math:** Applied to phase accumulators, LFSR noise generators, and power-of-two ring indices so release builds emit zero overflow-check traps.
 - **Silent-Clone Ban:** All DSP code forbids cloning collection defaults (`Vec.get`, `Vec.slice`, `Vec.filter`, `Map.get`, `str` slicing without `: view str`, `str.clear()`). Always use `v[i]`, `v.get_view(i)`, `v.view_of()[a..b]`, `v.slice_mut(a, b)`, `std.bytes.Bytes.clear()`, and `std.mem.replace`.
@@ -187,7 +187,7 @@ priv fn run_rt_block_checked<P: blood_dsp_core.process.AudioKernel>(
 - **Static Lock Lint (CI Gate):** `blood-dsp lint-rt` inspects `blood map --deps` and AST/source trees under `blood_dsp_{core,params,synth}/` and plugin `dsp/` directories, failing CI if any symbol in the call graph of `process()` references `std.sync.Mutex`, `std.sync.Channel`, `std.sync.Barrier`, `std.sync.WaitFlag`, or `std.sync.Semaphore` — OR invokes `std.hot.box_retire` (which calls `_free`!).
 - **Binary-Level `RTSan` & `malloc`/`free` Interposition (Zero Frees Mandatory!):** CI loads the compiled `.clap`/`.vst3` plugin in a C/Rust harness (`vst-host` / `clap-validator`) under LLVM `-fsanitize=realtime` (`RTSan`) and `DYLD_INSERT_LIBRARIES`/`LD_PRELOAD` `malloc`/**`free`**/`pthread_mutex_lock` interposition, asserting **both `allocs == 0` AND `frees == 0`** under steady-state rendering, live linear-asset swaps, stalled reapers, and full-queue shutdown.
 - **External C-Shim Hardware Denormal Guard (`MXCSR` `0x8040` / `FPCR.FZ` `1 << 24`):** Placed **outside** the Blood `process()` FFI boundary in `shims/` so LLVM cannot sink pure `fmul` ops past `ftz_leave()` (`02-blood-language-capabilities.md` §5.4). Saves and restores host `MXCSR` (setting BOTH FTZ bit 15 and DAZ bit 6) on x86-64 and `FPCR` (setting FZ bit 24) on ARM64 on every callback.
-- **External C-Shim Pairwise Aliasing Dispatch & Scoped `std.hot.try_with_box_mut` + Trap Unstranding (Findings #1, #2, #3, #10):**
+- **External C-Shim Pairwise Aliasing Dispatch & Scoped `std.hot.try_with_box_mut` + Trap Unstranding:**
   - C shim passes target-width `Ptr<f32>` / `MutPtr<f32>` into `blood_dsp_cabi`, which runs a **full pairwise cross-channel aliasing check** across all live input and output ranges (§4.1) before building aliasing-safe `ChannelPair`s or staging endangered inputs into pre-allocated scratch buffers.
   - Compact **`linear struct` plugin audio state** lives directly in `std.hot` (NOT wrapped in `Box.new`, which rejects `linear` types!) and is borrowed in `process()` via **scoped `std.hot.try_with_box_mut`** (emp. verified on `Blood 0.0.26`: links a 40-byte stack `HotLeaseUnwindNode`, **`0` heap allocs/call**, LLVM constant-folds BLAKE3 at `-O3` → **`101.6 ns/call`**, `0` `malloc`/`_free`/`blake3` in `otool -tv`). *(Note: whenever manual `try_box_lease` / `try_box_ticket` is used for reusable asset-pool slots, code MUST bind `.Claimed(pair) => { let (lease, val) = move pair; ... }` — NEVER nested `.Claimed((lease, val))`, which allocates 2×/call on `0.0.26`!)*
   - **Same-Thread Trap Unstranding:** Because manual `try_box_lease` strands handles `BUSY` forever on a caught trap, `try_with_box_mut` unwinds `BUSY -> TAKEN (owner_tid = audio_tid)`. The C shim checks `<prefix>_last_trap_code() != 0` immediately on the **same trapping audio thread**, latches `fault_latched = 1`, outputs silence, and calls `blood_dsp_v1_unstrand_after_trap(handle)` (`std.hot.try_box_put(handle, empty_zero_alloc_sentinel)` — `0` allocs, `0` `_free`, transitioning `TAKEN -> IDLE` so MainThread `destroy()` cleanly frees the slot while sibling instances keep rendering — verified 20/20 cycles on `0.0.26`!).
@@ -284,7 +284,7 @@ pub enum SampleFormat {
 }
 
 /// Aliasing-safe per-channel view constructed by `blood_dsp_cabi` after a FULL PAIRWISE
-/// overlap check across all live input and output channel pointer ranges (Finding #10).
+/// overlap check across all live input and output channel pointer ranges.
 pub enum ChannelAccess {
     InPlace { ch_idx: u32 }
     Disjoint { in_idx: u32, out_idx: u32 }
@@ -313,7 +313,7 @@ pub struct StereoSlice {
 }
 ```
 
-> **Full Pairwise Cross-Channel Aliasing Rule & Explicit Sample-Format Negotiation (Findings #6 & #10):**
+> **Full Pairwise Cross-Channel Aliasing Rule & Explicit Sample-Format Negotiation:**
 > - **Pairwise Overlap Check (Not Just Same-Index `in[c] == out[c]`!):** Checking only `in_ptr[c] == out_ptr[c]` misses legal LV2 connections where `out[0] == in[1]` and `out[1] == in[0]`, or where a `Sidechain` input aliases an output buffer — writing channel 0 would corrupt unread channel 1! At the FFI boundary (`blood_dsp_cabi`), compare **every** live input range `[in_ptr[i], in_ptr[i] + frames)` against **every** live output range `[out_ptr[j], out_ptr[j] + frames)` across all active buses:
 >   - If `in_ptr[c]` overlaps ONLY `out_ptr[c]` (exact same-index in-place): bind `mut out_ch` (`ChannelAccess.InPlace`).
 >   - If `in_ptr[i]` overlaps ANY `out_ptr[j]` with `i != j` (swapped channels or aliased sidechain): copy the endangered input channel into a pre-allocated per-instance scratch buffer (`ChannelAccess.StagedScratch`, zero heap alloc!) before mutating any output slice (or advertise `lv2:inPlaceBroken` for spectral/multi-bus plugins).
@@ -325,7 +325,7 @@ pub struct StereoSlice {
 
 ### 4.2 Unified Event Stream, Block Slicing & `SoftBypass`
 
-Combines **CPLUG's sample-accurate interleaved event loop** (`03-plugin-frameworks-and-dsp-libs.md` §1.4) with **`awakth`'s multi-lane VST3 automation splitter** (`01-local-plugins-audit.md` §4.2) and **CLAP's full event superset** (including mid-block transport updates, AU parameter ramps, and 32-bit SysEx buffers — Finding #6):
+Combines **CPLUG's sample-accurate interleaved event loop** (`03-plugin-frameworks-and-dsp-libs.md` §1.4) with **`awakth`'s multi-lane VST3 automation splitter** (`01-local-plugins-audit.md` §4.2) and **CLAP's full event superset** (including mid-block transport updates, AU parameter ramps, and 32-bit SysEx buffers):
 
 ```blood
 namespace blood_dsp_core.events
@@ -374,7 +374,7 @@ pub struct EventBuffer {
 }
 ```
 
-#### Event-Sliced `process()` Sub-Block Algorithm & Overflow Policy (Findings #6 & #9)
+#### Event-Sliced `process()` Sub-Block Algorithm & Overflow Policy
 1. **0-Frame Flush Handling:** When `num_frames == 0` (VST3 parameter flush / CLAP `params.flush`), drain all `AudioEvent`s (updating parameter targets and snapping/stepping smoothers) and return immediately without touching audio pointers!
 2. **1-Frame & Prime-Frame Safety:** Zero minimum-block-size assertions (eliminating DPF's `bufferSize >= 2` bug from `Reverberb`).
 3. **Sub-Block Splitting (Mid-Block Transport & AU Ramps):** Advance `cursor` from `0` to `num_frames`. At each iteration:
@@ -383,7 +383,7 @@ pub struct EventBuffer {
    - Compute `sub_end = min(next_event_frame, cursor + max_sub_block)` (where `max_sub_block` is typically `32` or `64`).
    - Invoke DSP sub-block over `[cursor .. sub_end)` with stack-allocated scratch `[f32; 64]`.
    - Set `cursor = sub_end`.
-4. **Bounded Queue Overflow, SysEx Arena & Host Backpressure Policy (Finding #9):**
+4. **Bounded Queue Overflow, SysEx Arena & Host Backpressure Policy:**
    - **Batched Ordered Input:** When a host delivers `> MAX_EVENTS_PER_BLOCK` (`2048`) events in one block, the C-ABI bridge splits the block into ordered time-ordered batches (preserving equal-time ordering) — and if a single sample frame alone exceeds `MAX_EVENTS_PER_BLOCK - TERMINATION_RESERVE` (`1792`), the remaining `TERMINATION_RESERVE` (`256`) slots accept **only termination/state-closing events** (`NoteOff`, `NoteChoke`, `NoteEnd`, `ParamGestureEnd`) while coalescing/shedding redundant intermediate automation points and emitting `RtDiagEvent(DIAG_EVT_OVERFLOW)`. **A `NoteOff`, `NoteEnd`, or gesture-end is NEVER silently dropped!**
    - **Instance-Owned SysEx Arena & Oversize Status:** Outgoing `SysExRef` bytes (`len: u32`) live inside the instance-owned `EventBuffer.sysex_bytes` arena (NEVER callback-local stack scratch!), remaining valid until the C shim finishes copying outgoing events into the host after `process()` returns. Messages exceeding `sysex_bytes.capacity()` return an explicit `DIAG_SYSEX_OVERSIZE` diagnostic without corrupting adjacent events (tested at `65,535` and `65,536` bytes!).
    - **Host `try_push` Refusal Recovery:** If a host's output event queue refuses `try_push` (`clap/events.h:320-338`), `EventBuffer` retains pending termination events (`NoteEnd`/`NoteOff`) in an instance-local overflow ring to flush on the next `process()` call and logs `RtDiagEvent(DIAG_OUT_EVENT_BACKPRESSURE)`.
@@ -497,7 +497,7 @@ pub fn RtDiagEvent.unpack(word: u64) -> RtDiagEvent {
 }
 ```
 
-#### 2. `LinearAssetPipe<T>` — Zero-`Unsafe`, Zero-`_free`, `ReaperCap`-Enforced Transfer of `linear` Heap Assets (Finding #3)
+#### 2. `LinearAssetPipe<T>` — Zero-`Unsafe`, Zero-`_free`, `ReaperCap`-Enforced Transfer of `linear` Heap Assets
 - Solves hot-swapping `WavetableAsset`, `IrAsset`, `TuningTable`, and `PresetSnapshot` **with zero `std.Unsafe`, zero mutexes, zero RT allocations, and zero RT `_free` calls** (empirically verified via `otool -tv` on Blood `0.0.26`!):
   - **Two Verified `0.0.26` Rules Honored:** (a) Never wrap a `linear struct` in `Box.new(...)` (Blood's `Box.new` requires `Discard`); instead store compact movable `linear` asset records **directly in `std.hot`**. (b) **NEVER call `std.hot.box_retire` on the audio thread** — disassembly on `0.0.26` proves `box_retire` invokes `_free` on the handle cell!
   - **Reusable Pre-Allocated Slot Pool Design:** At `prepare()`, the MainThread pre-allocates a small fixed ring of reusable `std.hot` slot handles (`pool_handles: [u64; POOL_CAP]`, accessed with `const key: std.hot.BoxKey<T>`), paired with `incoming: SpscU64Ring` (worker → audio: slot indices holding new assets), `reaper: SpscU64Ring` (audio → worker: slot indices holding displaced old assets), and an internal free-slot list on the worker.
@@ -687,7 +687,7 @@ packages/blood_dsp_params/
 
 ### 5.1 Declarative Parameter Schema & Scaling Curves (Unified Across `00`, `02`, `README.md`)
 
-Designed to express all **373 parameters across Helge's 7 plugins** (`01-local-plugins-audit.md` §4.1) cleanly in one static/declarative table — zero raw `new[]`, zero duplicated `normalise`/`denormalise` helpers, and **100% field-unified with `00-blood-dsp-master-plan.md` §4.2 and `README.md`** (Finding #4):
+Designed to express all **373 parameters across Helge's 7 plugins** (`01-local-plugins-audit.md` §4.1) cleanly in one static/declarative table — zero raw `new[]`, zero duplicated `normalise`/`denormalise` helpers, and **100% field-unified with `00-blood-dsp-master-plan.md` §4.2 and `README.md`**:
 
 ```blood
 namespace blood_dsp_params.spec
@@ -766,8 +766,8 @@ pub struct ParamSpec {
 }
 ```
 
-> **Host Ergonomics, Stable ID↔Slot Indirection, Module Grouping & Hardware Remote Controls (Findings #4 & #12):**
-> - **Stable `id` → Dense `slot` Indirection (Finding #12):** `ParamSpec.id` is an **immutable host/automation ID** (`< 0x8000_0000` for FL Studio VST3); `ParamTable` builds an O(1) immutable `id_to_slot` lookup table at initialization so removing, deprecating, or reordering parameters in v1.1/v2.0 **never shifts existing host automation IDs or corrupts dense `ParamStore` slots**!
+> **Host Ergonomics, Stable ID↔Slot Indirection, Module Grouping & Hardware Remote Controls:**
+> - **Stable `id` → Dense `slot` Indirection:** `ParamSpec.id` is an **immutable host/automation ID** (`< 0x8000_0000` for FL Studio VST3); `ParamTable` builds an O(1) immutable `id_to_slot` lookup table at initialization so removing, deprecating, or reordering parameters in v1.1/v2.0 **never shifts existing host automation IDs or corrupts dense `ParamStore` slots**!
 > - **`group: str` ↔ `BloodParamDescV1.module_path`:** Maps 1:1 to `module_path` in `01-abi-and-format-adapters.md` §2.2 so CLAP modules and VST3 `IUnitInfo` trees preserve clean nested sections (preventing 189-param `Awakth` from flattening into one ungrouped list).
 > - **Ableton Live 128-Parameter Auto-Expose Rule:** Order the 128 most musically important parameters first (slots `0..127`) so Ableton Live's auto-configured device view exposes primary controls immediately without requiring manual Configure mode.
 > - **`version_added: u16`:** Directly powers `clapwrapper/auv2.h`'s `clap_plugin_auv2_param_ordering` extension so appending new parameters in v1.1/v2.0 **never breaks Logic Pro / GarageBand automation lanes**!
@@ -801,7 +801,7 @@ Directly resolves DPF's lack of `valueToString`/`stringToValue` (which broke `Aw
 
 ### 5.3 Coherent Dirty-Bitmask Lock-Free `ParamStore` (189+ Params & Packed Source Tagging)
 
-Eliminates `Awakth`'s O(189) per-block atomic snapshot copy (`01-local-plugins-audit.md` §4.2) AND fixes concurrent-writer `(value, source)` tearing (`codex-astra-review.md` Finding #11) by packing **`(norm_f32_bits: u32, source_tag: u32)` into a SINGLE `Atomic<u64>`** per parameter — so a concurrent UI drag and inbound hardware panel edit can **never** tear into `(UI value, HardwarePanel source)`!
+Eliminates `Awakth`'s O(189) per-block atomic snapshot copy (`01-local-plugins-audit.md` §4.2) AND prevents concurrent-writer `(value, source)` tearing by packing **`(norm_f32_bits: u32, source_tag: u32)` into a SINGLE `Atomic<u64>`** per parameter — so a concurrent UI drag and inbound hardware panel edit can **never** tear into `(UI value, HardwarePanel source)`!
 
 ```blood
 namespace blood_dsp_params.store
@@ -879,8 +879,8 @@ pub fn ParamStore.drain_dirty(
 ```
 
 - **Steady-state cost for 189 parameters:** **1 atomic `u64` load (~1 ns)** when idle; bit-scan (`trailing_zeros` + `pending & (pending - 1)`) touches ONLY the 1–3 parameters actually moving during automation!
-- **Coherent Preset Staging & Snapshot Saves (Finding #11):** Multi-parameter preset loads are validated and staged off-RT into a complete snapshot (`TripleBuffer<ParamSnapshot>`) tagged with one monotonic `preset_gen` and published atomically at a single block boundary; `StateCodec.save()` reads a single consistent generation (serializing conflicting MainThread writers) so an overlapping save **never captures half of Preset A and half of Preset B** (and LV2 `state:threadSafeRestore` is deferred until concurrent restore/audio rendering is proven!).
-- **Plain-Unit Modulation Separation (Finding #13):** `packed_values` (base normalized) and `mono_mods` (CLAP monophonic **plain-unit** offset) stay strictly separated so host modulation never overwrites user base parameters, adds accurately in plain physical units before nonlinear curves, and lets GUIs render modulated-value rings accurately!
+- **Coherent Preset Staging & Snapshot Saves:** Multi-parameter preset loads are validated and staged off-RT into a complete snapshot (`TripleBuffer<ParamSnapshot>`) tagged with one monotonic `preset_gen` and published atomically at a single block boundary; `StateCodec.save()` reads a single consistent generation (serializing conflicting MainThread writers) so an overlapping save **never captures half of Preset A and half of Preset B** (and LV2 `state:threadSafeRestore` is deferred until concurrent restore/audio rendering is proven!).
+- **Plain-Unit Modulation Separation:** `packed_values` (base normalized) and `mono_mods` (CLAP monophonic **plain-unit** offset) stay strictly separated so host modulation never overwrites user base parameters, adds accurately in plain physical units before nonlinear curves, and lets GUIs render modulated-value rings accurately!
 - **Multitimbral Host Parameter Scaling Guardrail:** Empirical `auval -v` profiling (`08-sysex-and-hardware-editors.md` §1.2) showed exposing **11,606** flat AU parameters (*AURA Access Virus Editor*) inflated open time to **1,399.8 ms cold / 595.8 ms warm** vs. **10.7 ms warm** for 488 parameters (*JP-80x0*). `blood_dsp_params` keeps host-exposed parameter counts lean (`<= ~500` by default) via **Active-Part Window + Assignable Macro Slots** (Section 8.5), while storing full multitimbral patch state inside `StateCodec` / `TotalRecallChunk`.
 
 ---
@@ -906,7 +906,7 @@ Fixes NIH-plug's architectural compromise (`03-plugin-frameworks-and-dsp-libs.md
 
 Replaces DPF's fragile ad-hoc string keys (like `NineOhNine`'s 48 separate `pattern_00..47` keys) with a structured, deterministic binary/JSON codec (`state.blood`) and cross-format preset ecosystem:
 - **Wire Format:** Fixed magic header (`BDSP`), `schema_version: u32`, explicit payload length & CRC32/terminator checksum (explicitly defeating `clap-validator`'s `state-buffered-streams` and truncated/corrupt stream tests!), keyed parameter map (`symbol -> f64`) + typed custom extension blobs (e.g., sequencer patterns, UI size). Uses `std.bytes.Bytes.with_vec` and `bind.unpack_u8_span` (new in Blood `0.0.26`) for clean zero-overhead binary framing.
-- **Resilient Deserialization & Explicit Legacy DPF Migration Decision (Finding #12):** Unknown keys are skipped gracefully (forward compatibility); missing keys keep their `default_plain`; corrupt/truncated streams return `.Err(StateError.Corrupt)` instead of silently loading partial garbage! For existing portfolio products (`Reverberb`, `NineOhNine`, `ThreeOhThree`, `PathogenFx`, `Awakth`, `Spectral Afterimage`), each product explicitly chooses either **side-by-side new plugin identities** OR **drop-in legacy replacement**:
+- **Resilient Deserialization & Explicit Legacy DPF Migration Decision:** Unknown keys are skipped gracefully (forward compatibility); missing keys keep their `default_plain`; corrupt/truncated streams return `.Err(StateError.Corrupt)` instead of silently loading partial garbage! For existing portfolio products (`Reverberb`, `NineOhNine`, `ThreeOhThree`, `PathogenFx`, `Awakth`, `Spectral Afterimage`), each product explicitly chooses either **side-by-side new plugin identities** OR **drop-in legacy replacement**:
   - When replacing a legacy DPF/JUCE plugin in place, the plugin freezes original host IDs, normalized curves, and LV2 port symbols, AND implements `Plugin.decode_legacy_state(raw_bytes) -> Result<StateDoc, StateError>` which runs **before** `BDSP` header checking whenever the `BDSP` magic is absent (so pre-`BDSP` DPF state blobs recover intact!). If legacy conversion fails, `restore()` returns an error and leaves the original host session untouched! After `BDSP` decoding, `Plugin.migrate_state(mut state: StateDoc, from_version: u32)` handles intra-`BDSP` schema upgrades.
 - **First-Class Partial Presets (`ParamScope`) & A/B Compare:** `StateDoc.apply_scoped(store, scope_mask)` overwrites ONLY parameters whose `spec.scope` matches `scope_mask` — natively supporting **`NineOhNine` Kits** (Sound + FX without wiping Sequencer/Routing), **`Spectral Afterimage` Presets** (Timbre + Tail without wiping Capture/Output), and built-in **A/B Compare**.
 - **Canonical Portable `.bdsp-preset` Format & Standardized User Preset Directories:**
@@ -1011,7 +1011,7 @@ pub struct VoiceSlot {
 ```
 
 #### Core Capabilities & Behavioral Contract
-1. **CLAP 4-Tuple + UMP Group Addressing & Exact `NOTE_END` Lifetime Rules (Finding #13):**
+1. **CLAP 4-Tuple + UMP Group Addressing & Exact `NOTE_END` Lifetime Rules:**
    - Every `NoteOff`, `NoteChoke`, `PerNoteExpr`, `PerNoteManage`, and `ParamMod` matches active voices by **`(host_port, ump_group, host_channel, host_key, host_note_id)`** with `-1` wildcard semantics (`clap/events.h:126-169`), allowing identical keys on two UMP groups of one port and on a second port to bend and release completely independently!
    - **Strict `NOTE_END` Emission Rules (`clap/events.h:56-84`):**
      - Preserve the original incoming `(host_port, host_channel, host_key, host_note_id)` **verbatim** (separate from `internal_note_id` and `unison_group_id`) — **never synthesize/fabricate a non-`-1` `note_id` on output** when the host sent `-1`!
@@ -1027,7 +1027,7 @@ pub struct VoiceSlot {
      ```
    - **MPE Note-Off Latching & MIDI 2.0 Per-Note Management (`D`/`S`):** Setting `detached = true` (on MPE Note-Off or MIDI 2.0 `MT=0x4` status `0xF` Detach bit) freezes `expr_tuning`, `expr_brightness`, `expr_pressure`, and per-note RPNC/APNC values so releasing voices **never jump in pitch when a controller recycles the member channel**, while keeping `master_pb_st` live! Status `0xF` Reset bit (`S`) resets per-note controllers to defaults cleanly.
    - **Microtonal Pitches (`Pitch 7.9` & `Pitch 7.25`):** MIDI 2.0 Note-On attribute `0x03` (`Pitch 7.9`, `raw / 512.0` semitones, `abs_pitch_level = 1`) and Registered Per-Note Controller `#3` (`Pitch 7.25`, `raw / 33_554_432.0` semitones, `abs_pitch_level = 2`, superseding `Pitch 7.9`) populate `expr_abs_pitch_st` directly — enabling microtonal/MPE-beyond-12TET performance out of the box!
-3. **CLAP Per-Voice Polyphonic Parameter Modulation — Independent Presence Bit & Plain-Unit Addition (Finding #13):**
+3. **CLAP Per-Voice Polyphonic Parameter Modulation — Independent Presence Bit & Plain-Unit Addition:**
    - Stores a flat pre-allocated matrix `poly_mod_offsets_plain: Vec<f32>` sized `TOTAL_VOICE_SLOTS * max_poly_mod_params` (e.g., `72 × 16 = 4.6 KiB`, zero allocation during play!) **paired with an independent presence bitmask `poly_mod_present: Vec<u64>`** (1 bit per `(voice, slot)`, cleared on Note-On).
    - **Exact CLAP Precedence (`clap/events.h:92-101`):** Checking `poly_mod_present` instead of `offset != 0.0` ensures an explicit per-note modulation of **`0.0`** still cleanly supersedes a global monophonic offset of **`+2.0`**!
    - **Plain-Unit Addition Before Nonlinear Curves:** `effective_plain(voice_idx, spec, base_plain, mono_mod_plain)` computes `clamp(base_plain + active_offset_plain, spec.min, spec.max)` in **plain physical units** (Hz / dB / semitones) *before* applying logarithmic/power normalization or filter coefficient mapping — never adding modulation offsets in warped `[0..1]` space and never mutating `ParamStore`!
@@ -1185,7 +1185,7 @@ packages/blood_dsp_midi/
 
 - **`Midi1ByteParser` (`midi1_parser.blood`):** Full wire-accurate state machine handling **Running Status** (`0x80..0xEF` sets, `0xF0..0xF7` clears), **System Real-Time (`0xF8..0xFF`) interleaving** transparently even mid-message and mid-SysEx, velocity-0 Note-On → Note-Off normalization, and SysEx7 framing.
 - **`MpeZoneConfig` (`mpe.blood`):** Exact `M2-102-UM` Lower (Master Ch 1, Members 2..N+1) & Upper (Master Ch 16, Members 15..16-M) zone arbitration on **RPN `00 06` MCM** (latest MCM wins; `mm = 15` disables opposing zone; `1..14` shrinks opposing zone to `14 - mm`), additive Master (±2 st) + Member (±48 st default, configurable via RPN `00 00`) pitch bend, CC 74 Y-axis, Channel Pressure Z-axis, Master Sustain CC 64, and Note-Off expression latching.
-- **`MidiNormalizer` (`normalizer.blood`):** Stateful per-channel tracker (`1.28 KiB` single-group L1-resident default; `20 KiB` full 16-group UMP mode allocated once in `prepare()` inside the compact `linear` `AudioState` stored directly in `std.hot`) tracking 14-bit CC pairs (`0..31`/`32..63`), 4-message RPN/NRPN + Null RPN (`7F 7F`), Bank Select `0/32`, `RP-015` Channel Mode CC `120..127`, MPE zones, and UMP `MT=0x4` — emitting ONE unified `NormalizedEvent` stream carrying **both `port_index: i16` and `ump_group: u8`** (Finding #13) consumed identically by `VoiceManager`, `ModMatrix`, and `ArpEngine`.
+- **`MidiNormalizer` (`normalizer.blood`):** Stateful per-channel tracker (`1.28 KiB` single-group L1-resident default; `20 KiB` full 16-group UMP mode allocated once in `prepare()` inside the compact `linear` `AudioState` stored directly in `std.hot`) tracking 14-bit CC pairs (`0..31`/`32..63`), 4-message RPN/NRPN + Null RPN (`7F 7F`), Bank Select `0/32`, `RP-015` Channel Mode CC `120..127`, MPE zones, and UMP `MT=0x4` — emitting ONE unified `NormalizedEvent` stream carrying **both `port_index: i16` and `ump_group: u8`** consumed identically by `VoiceManager`, `ModMatrix`, and `ArpEngine`.
 
 ### 7.3 `MidiOutputEncoder` & `SmfWriter` (`RP-001`)
 
@@ -1227,7 +1227,7 @@ packages/blood_dsp_hw_librarian/   // Optional off-RT desktop storage package: c
 
 ### 8.1 Effect-Isolated `service MidiHardware` & Deterministic Virtual-Synth Testing
 
-Direct OS MIDI port I/O (`CoreMIDI` incl. macOS 14+ `MIDISendUMPSysex`/`SysEx8`, `Windows MIDI Services` + `WinMM`, `ALSA Seq/UMP` + `PipeWire`, `WebMIDI` in `shims/midi_hw/`) is strictly abstracted behind Blood's typed capability service **`service MidiHardware`** (with explicit **`deadline_ns: u64` + OS monotonic timebase** on `send_bytes(port, bytes, deadline_ns)` so scheduled hardware MIDI Clock / note delivery reports **measured OS transmit jitter separately from DSP sample-offset computation**, Finding #15):
+Direct OS MIDI port I/O (`CoreMIDI` incl. macOS 14+ `MIDISendUMPSysex`/`SysEx8`, `Windows MIDI Services` + `WinMM`, `ALSA Seq/UMP` + `PipeWire`, `WebMIDI` in `shims/midi_hw/`) is strictly abstracted behind Blood's typed capability service **`service MidiHardware`** (with explicit **`deadline_ns: u64` + OS monotonic timebase** on `send_bytes(port, bytes, deadline_ns)` so scheduled hardware MIDI Clock / note delivery reports **measured OS transmit jitter separately from DSP sample-offset computation**):
 - **Compile-Time RT Isolation:** Because `AudioProcessor.process()` declares `needs {}`, the compiler **statically rejects** any accidental attempt to call `MidiHardware` from the real-time audio thread! All hardware MIDI runs on a dedicated non-RT Hardware Worker thread (`needs { MidiHardware, std.sys.Clock }`) fed via lock-free `SpscU64Ring` and `ParamStore`.
 - **100% Mockable in `blood test` (Empirically Verified 3/3 Passing on Blood `0.0.26`):** Provide `layer MidiHardware.FakeSynth(...)` (e.g., an in-memory Access Virus C edit-buffer simulator) in CI tests to deterministically verify Identity Probing, Bulk Dumps, TX Pacing, Drag Coalescing, Echo-Loop Suppression, and Safe Recall Authorization without physical hardware attached!
 
@@ -1235,11 +1235,11 @@ Direct OS MIDI port I/O (`CoreMIDI` incl. macOS 14+ `MIDISendUMPSysex`/`SysEx8`,
 
 - **`SysExParamBinding`:** Maps each `param_id: u32 (< 0x8000_0000)` bidirectionally to `{ page, address, dump_offset, encoding: FieldEncoding, min_raw, max_raw, preferred_cc: Option<u8>, is_destructive: bool }`.
 - **OS Firmware Version Migrations & Round-Trip Fidelity:** Learned directly from real-world Virus TI/C SysEx archives (`08-sysex-and-hardware-editors.md` §1.3) — every loaded patch preserves its exact `base_raw_dump: Vec<u8>` alongside edited parameters so undocumented or newer-firmware bytes round-trip verbatim without corruption.
-- **Byte-Level Command Classifier & SafeMode Guard (Finding #16):** Because parameter-binding flags alone cannot classify arbitrary imported raw SysEx dumps (and some hardware synths such as the JT-4000 persist single dumps directly to flash!), `DeviceProfile.classify_raw_command(bytes) -> WriteSafetyClass` (`VolatileEditBuffer | PersistentSlotWrite | FirmwareOrReset | Unknown`) validates the **actual raw SysEx bytes** before any TX! Anything other than a verified `VolatileEditBuffer` write requires explicit user confirmation before transmission.
+- **Byte-Level Command Classifier & SafeMode Guard:** Because parameter-binding flags alone cannot classify arbitrary imported raw SysEx dumps (and some hardware synths such as the JT-4000 persist single dumps directly to flash!), `DeviceProfile.classify_raw_command(bytes) -> WriteSafetyClass` (`VolatileEditBuffer | PersistentSlotWrite | FirmwareOrReset | Unknown`) validates the **actual raw SysEx bytes** before any TX! Anything other than a verified `VolatileEditBuffer` write requires explicit user confirmation before transmission.
 
 ### 8.3 Endpoint-Atomic TX Pacer, 30–60 Hz Drag Coalescer, Echo Suppressor & Anti-Loop Defaults
 
-1. **Endpoint-Atomic Token-Bucket TX Pacer (`TxPacingProfile`, Finding #15):**
+1. **Endpoint-Atomic Token-Bucket TX Pacer (`TxPacingProfile`):**
    - **Strict MIDI 1.0 Wire Atomicity Rule:** Schedules **complete messages per endpoint**! On a MIDI 1.0 wire, a Note On, CC, or Pitch Bend emitted between `0xF0` and `0xF7` **aborts the active SysEx dump** — **ONLY System Real-Time bytes (`0xF8..0xFF`, e.g., MIDI Clock `0xF8`)** may legally interleave inside an open DIN SysEx message!
    - **4-Tier Scheduling:** *Real-Time (`0xF8..0xFF`)* (may interleave mid-SysEx on DIN streams); *High* (Notes, Pitch Bend — dispatched strictly at complete message boundaries between SysEx packets!); *Medium* (Coalesced live parameter edits); *Low* (Paced multi-KB bank dumps).
    - **Backend-Specific Framing & Pacing:** Enforces `bytes_per_sec` (`3125` B/s for classic 31.25 kbps DIN-MIDI; `0` = unthrottled USB-MIDI 2.0) and `min_inter_msg_ms` (`20–500 ms`). 6-byte-aligned chunk pacing (`max_chunk_bytes` rounded down to a multiple of 6, e.g., `240` or `252` B — never `256` B!) is applied **strictly inside DIN / legacy CoreMIDI backends**; `WebMIDI` always transmits complete `F0..F7` messages (`MIDIOutput.send`), and UMP SysEx7 strips `F0`/`F7` into 64-bit packets!
@@ -1278,7 +1278,7 @@ pub fn SysExRoutingDefaults.hardware_editor() -> SysExRoutingDefaults {
   - Tracks `banks` (`blake3` hash, `mtime`, synth model), `patches` (slot, name, category1/2, tags, os_version, `raw_patch_blob`), and content-hash + path-keyed `favorites`.
   - Virtual category/search banks behave identically to hardware RAM/ROM banks for arrow-key Edit Buffer auditioning.
   - Built-in **A/B Compare**, **Init & `ParamScope` Section Presets**, **Safe Smart Randomizer** (Lock mask + auto-excludes Master Vol/Pan/MIDI Ch/Routing), and **30 Hz Coalesced Patch Morph**.
-- **Local-Authorized `TotalRecallChunk` (`recall.blood`, Finding #16):**
+- **Local-Authorized `TotalRecallChunk` (`recall.blood`):**
   - Project state stores a versioned `@derive(bind.Pack)` + CRC32 blob holding Edit/Multi dumps (preserving undocumented base bytes), normalized DAW params, and a 3-tier OS port hint — **NOT** unilateral permission to write to hardware!
   - **Local Installation & Endpoint Write Authorization:** Automatic hardware recall permission (`LocalEndpointAuth { endpoint_id, verified_identity_reply, allow_auto_volatile_recall }`) lives strictly in **local user config**, NEVER trusted from an imported DAW project file! Even when `ProjectLoadSyncPolicy.AutoSendToHardware` is requested, recall proceeds automatically **only** if: (1) the local installation has explicitly authorized that verified endpoint + `0x7E 06 02` Identity Reply, AND (2) `DeviceProfile.classify_raw_command(bytes)` confirms every outgoing message is a **`VolatileEditBuffer`** write (respecting `disable_master_volume`). Otherwise (imported project, similarly named device, hot-plug mismatch, headless restore, or persistent slot write), it emits **zero unexpected transmissions** and falls back safely to `.AskUser` non-modal confirmation!
 

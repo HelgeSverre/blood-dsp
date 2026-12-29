@@ -2,7 +2,7 @@
 
 > **Purpose:** Consolidated primary-source research baseline informing the architecture and implementation plan of **Blood DSP** — a single-codebase native & WebAssembly audio plugin framework, unified MIDI 1.0/MPE/MIDI 2.0 & SysEx hardware-editor platform, and standard DSP library written in Anomaly's **Blood** language (`0.0.26`, `#26b18274`; empirically verified across `0.0.25` and `0.0.26`) targeting **CLAP, VST3, AU (AUv2/AUv3), LV2, Standalone, and Web (`AudioWorklet` ESM, WAM 2.0, WCLAP32)**.
 >
-> **Research Date:** December 2026 | **Master Architecture Plan:** [00 — Blood DSP Master Architecture & Implementation Plan](../plans/00-blood-dsp-master-plan.md) | **Independent Architecture Review:** [Codex Astra Review](../codex-astra-review.md)
+> **Research Date:** December 2026 | **Master Architecture Plan:** [00 — Blood DSP Master Architecture & Implementation Plan](../plans/00-blood-dsp-master-plan.md)
 
 ---
 
@@ -123,9 +123,8 @@ Combines primary MIDI 1.0 / UMP SysEx specifications (`SysEx7`, `SysEx8`, `MDS`)
 
 ## Architecture & Implementation Plans
 
-All empirical facts above directly govern the companion architecture plans in [`docs/plans/`](../plans/) and the independent audit in [`docs/codex-astra-review.md`](../codex-astra-review.md):
+All empirical facts above directly govern the companion architecture plans in [`docs/plans/`](../plans/):
 - **[00 — Blood DSP Master Architecture & Implementation Plan](../plans/00-blood-dsp-master-plan.md)**
 - **[01 — C-ABI, Format Adapters & Packaging Plan](../plans/01-abi-and-format-adapters.md)**
 - **[02 — DSP Standard Library & Real-Time Safety Plan](../plans/02-dsp-stdlib-and-rt-safety.md)**
 - **[03 — GUI Embedding, Tooling & Verification Plan](../plans/03-gui-tooling-and-testing.md)**
-- **[Independent Architecture Review (`docs/codex-astra-review.md`)](../codex-astra-review.md)**
