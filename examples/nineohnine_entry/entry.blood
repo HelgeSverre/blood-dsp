@@ -307,7 +307,7 @@ pub fn cabi_flush(
     }
 }
 
-priv fn handle_event_rt(mut a: example.nineohnine.NineOhNineAudio, ev: blood_dsp_cabi.abi.BloodEventV1) {
+priv fn handle_event_rt(mut a: example.nineohnine.NineOhNineAudio, ev: blood_dsp_cabi.abi.BloodEventV1, mut block_hits: u32) {
     if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE && ev.target_id < example.nineohnine.PARAM_COUNT {
         let id = ev.target_id
         a.dsp.params[id.to_u64()] = ev.value
@@ -328,6 +328,7 @@ priv fn handle_event_rt(mut a: example.nineohnine.NineOhNineAudio, ev: blood_dsp
             let v = example.nineohnine.voice_for_midi_note(note)
             if v >= 0i32 && example.nineohnine.voice_audible(a.mutes, v.to_u64()) {
                 a.dsp.trigger_voice(v.to_u64(), 0.3 + ev.value * 0.9)
+                block_hits = block_hits | (1u32 << v.to_u32())
             }
         }
     } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 {
@@ -342,6 +343,7 @@ priv fn handle_event_rt(mut a: example.nineohnine.NineOhNineAudio, ev: blood_dsp
                 let v = example.nineohnine.voice_for_midi_note(note)
                 if v >= 0i32 && example.nineohnine.voice_audible(a.mutes, v.to_u64()) {
                     a.dsp.trigger_voice(v.to_u64(), 0.3 + (vel.to_f64() / 127.0) * 0.9)
+                    block_hits = block_hits | (1u32 << v.to_u32())
                 }
             }
         }
@@ -353,6 +355,8 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
     match std.hot.try_with_box_mut<example.nineohnine.NineOhNineAudio, i32>(audio_handle, { mut a =>
         provide { std.Unsafe } {
             sync_store_to_audio(mut a)
+            a.drain_ui_cmds_rt()
+            let block_hits = 0u32
             let host_playing = false
             let bpm = a.dsp.params[example.nineohnine.PARAM_TEMPO.to_u64()]
             if !std.ffi.Ptr.is_null(proc.transport) {
@@ -371,7 +375,7 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
             if n == 0u64 {
                 if !std.ffi.Ptr.is_null(proc.in_events) {
                     let e = 0u64
-                    while e < ev_n { handle_event_rt(mut a, std.ffi.Ptr.read_at(proc.in_events, e)); e = e + 1u64 }
+                    while e < ev_n { handle_event_rt(mut a, std.ffi.Ptr.read_at(proc.in_events, e), mut block_hits); e = e + 1u64 }
                 }
                 return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
             }
@@ -410,7 +414,9 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
             if a.dsp.params[example.nineohnine.PARAM_PLAY_MODE.to_u64()] == 0.0 {
                 a.playing_pattern = req_pat
             }
-            let steps_per_sec = (bpm / 60.0) * 4.0
+            let pat_scale = if a.playing_pattern < a.patterns.len() { a.patterns[a.playing_pattern].scale } else { 0u8 }
+            let steps_per_beat = if pat_scale == 1u8 { 8.0 } else if pat_scale == 2u8 { 3.0 } else if pat_scale == 3u8 { 6.0 } else { 4.0 }
+            let steps_per_sec = (bpm / 60.0) * steps_per_beat
             let step_inc = steps_per_sec / a.dsp.sample_rate
 
             let pk_l = 0.0f32
@@ -422,7 +428,7 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
                     while ev_idx < ev_n {
                         let ev = std.ffi.Ptr.read_at(proc.in_events, ev_idx)
                         if ev.sample_offset.to_u64() > i { break }
-                        handle_event_rt(mut a, ev)
+                        handle_event_rt(mut a, ev, mut block_hits)
                         ev_idx = ev_idx + 1u64
                     }
                 }
@@ -446,6 +452,7 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
                             if cell != 0u8 && example.nineohnine.voice_audible(a.mutes, v) {
                                 let vel = if cell >= 2u8 || accent { 0.85 + 0.55 * acc_amt } else { 0.72 }
                                 a.dsp.trigger_voice(v, vel)
+                                block_hits = block_hits | (1u32 << v.to_u32())
                             }
                             v = v + 1u64
                         }
@@ -468,10 +475,118 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
             }
             match a.peak_l { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(pk_l) }), .None => {} }
             match a.peak_r { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(pk_r) }), .None => {} }
+            a.publish_rt_telemetry(want_run, bpm, block_hits)
             blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
         }
     }) {
         .Some(rc) => rc
         .None => blood_dsp_cabi.abi.BLOOD_PROC_SLEEP
+    }
+}
+
+@export("blood_dsp_v1_gui_size")
+pub fn cabi_gui_size(
+    shared_handle: u64,
+    out_w: std.ffi.MutPtr<u32>,
+    out_h: std.ffi.MutPtr<u32>,
+) -> i32 {
+    let _ = shared_handle
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.write(out_w, example.nineohnine.ui.GUI_W)
+        std.ffi.MutPtr.write(out_h, example.nineohnine.ui.GUI_H)
+    }
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_gui_build_canvas")
+pub fn cabi_gui_build_canvas(
+    shared_handle: u64,
+    dst_cmds: std.ffi.MutPtr<blood_dsp_ui.canvas.DrawCmd>,
+    cmds_cap: u32,
+    out_cmds_len: std.ffi.MutPtr<u32>,
+    dst_segs: std.ffi.MutPtr<blood_dsp_ui.canvas.PathSeg>,
+    segs_cap: u32,
+    out_segs_len: std.ffi.MutPtr<u32>,
+    dst_text: std.ffi.MutPtr<u8>,
+    text_cap: u32,
+    out_text_len: std.ffi.MutPtr<u32>,
+    out_cursor: std.ffi.MutPtr<u32>,
+) -> i32 {
+    match std.hot.try_with_box_mut<example.nineohnine.NineOhNineShared, i32>(shared_handle, { mut s =>
+        let changed = s.gui_build_canvas()
+        if s.ui.len() == 0u64 { return 0i32 }
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(out_cursor, s.ui[0].canvas.cursor)
+            if !changed {
+                std.ffi.MutPtr.write(out_cmds_len, 0u32)
+                std.ffi.MutPtr.write(out_segs_len, 0u32)
+                std.ffi.MutPtr.write(out_text_len, 0u32)
+                return 0i32
+            }
+            let cmds = s.ui[0].canvas.cmds.view_of()
+            let nc = if cmds.len() < cmds_cap.to_u64() { cmds.len() } else { cmds_cap.to_u64() }
+            let i = 0u64
+            while i < nc { std.ffi.MutPtr.write_at(dst_cmds, i, cmds[i]); i = i + 1u64 }
+            std.ffi.MutPtr.write(out_cmds_len, nc.to_u32())
+
+            let segs = s.ui[0].canvas.segs.view_of()
+            let ns = if segs.len() < segs_cap.to_u64() { segs.len() } else { segs_cap.to_u64() }
+            let si = 0u64
+            while si < ns { std.ffi.MutPtr.write_at(dst_segs, si, segs[si]); si = si + 1u64 }
+            std.ffi.MutPtr.write(out_segs_len, ns.to_u32())
+
+            let tx = s.ui[0].canvas.text_bytes.view_of()
+            let nt = if tx.len() < text_cap.to_u64() { tx.len() } else { text_cap.to_u64() }
+            let ti = 0u64
+            while ti < nt { std.ffi.MutPtr.write_at(dst_text, ti, tx[ti]); ti = ti + 1u64 }
+            std.ffi.MutPtr.write(out_text_len, nt.to_u32())
+        }
+        1i32
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_pointer")
+pub fn cabi_gui_pointer(
+    shared_handle: u64,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) -> i32 {
+    match std.hot.try_with_box_mut<example.nineohnine.NineOhNineShared, i32>(shared_handle, { mut s =>
+        s.gui_pointer(kind, x, y, delta, modifiers)
+        blood_dsp_cabi.abi.BLOOD_OK
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_pop_midi")
+pub fn cabi_gui_pop_midi(
+    shared_handle: u64,
+    out_status: std.ffi.MutPtr<u8>,
+    out_d1: std.ffi.MutPtr<u8>,
+    out_d2: std.ffi.MutPtr<u8>,
+) -> i32 {
+    match std.hot.try_with_box_mut<example.nineohnine.NineOhNineShared, i32>(shared_handle, { mut s =>
+        match s.gui_pop_midi() {
+            .Some(ev) => {
+                provide { std.Unsafe } {
+                    std.ffi.MutPtr.write(out_status, ev.status)
+                    std.ffi.MutPtr.write(out_d1, ev.d1)
+                    std.ffi.MutPtr.write(out_d2, ev.d2)
+                }
+                1i32
+            }
+            .None => 0i32
+        }
+    }) {
+        .Some(rc) => rc
+        .None => 0i32
     }
 }

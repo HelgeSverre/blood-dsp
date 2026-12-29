@@ -232,11 +232,17 @@ pub fn factory_pattern(idx: u64) -> DrumPattern {
     let p = DrumPattern.empty()
     let style = idx % 8u64
     if style == 0u64 {
-        // Classic 4-on-the-floor House
-        p.steps[16u64 + 0u64] = 2u8; p.steps[16u64 + 4u64] = 2u8; p.steps[16u64 + 8u64] = 2u8; p.steps[16u64 + 12u64] = 2u8
-        p.steps[7u64 * 16u64 + 4u64] = 1u8; p.steps[7u64 * 16u64 + 12u64] = 2u8 // Clap
-        p.steps[9u64 * 16u64 + 2u64] = 1u8; p.steps[9u64 * 16u64 + 6u64] = 1u8; p.steps[9u64 * 16u64 + 10u64] = 1u8; p.steps[9u64 * 16u64 + 14u64] = 1u8 // OH
-        p.steps[8u64 * 16u64 + 0u64] = 1u8; p.steps[8u64 * 16u64 + 4u64] = 1u8; p.steps[8u64 * 16u64 + 8u64] = 1u8; p.steps[8u64 * 16u64 + 12u64] = 1u8 // CH
+        // Classic A-01 Detroit Techno 1 (exact match to real TR-909 NineOhNine!)
+        p.steps[0u64] = 2u8; p.steps[4u64] = 2u8; p.steps[8u64] = 2u8; p.steps[12u64] = 2u8 // Accent
+        p.steps[16u64 + 0u64] = 2u8; p.steps[16u64 + 4u64] = 2u8; p.steps[16u64 + 8u64] = 2u8; p.steps[16u64 + 12u64] = 2u8 // BD
+        p.steps[7u64 * 16u64 + 4u64] = 1u8; p.steps[7u64 * 16u64 + 12u64] = 1u8 // Clap
+        p.steps[8u64 * 16u64 + 1u64] = 1u8; p.steps[8u64 * 16u64 + 3u64] = 2u8
+        p.steps[8u64 * 16u64 + 5u64] = 1u8; p.steps[8u64 * 16u64 + 7u64] = 2u8
+        p.steps[8u64 * 16u64 + 9u64] = 1u8; p.steps[8u64 * 16u64 + 11u64] = 2u8
+        p.steps[8u64 * 16u64 + 13u64] = 1u8; p.steps[8u64 * 16u64 + 15u64] = 2u8 // CH
+        p.steps[9u64 * 16u64 + 2u64] = 1u8; p.steps[9u64 * 16u64 + 6u64] = 1u8
+        p.steps[9u64 * 16u64 + 10u64] = 1u8; p.steps[9u64 * 16u64 + 14u64] = 1u8 // OH
+        p.shuffle = 3u8
     } else if style == 1u64 {
         // Driving 909 Techno
         let s = 0u64
@@ -787,8 +793,64 @@ pub fn NineOhNineDsp.tick(mut d: NineOhNineDsp) -> Frame12 {
 }
 
 // ============================================================================
-// Shared / Audio Pair, State Codec (+ Legacy DPF Migration!) & Tier-1 CPU GUI
+// Wait-Free UI <-> RT Atomic Command Ring + Shared / Audio Pair
 // ============================================================================
+
+const UI_RING_CAP: u64       = 1024u64
+const UI_RING_MASK: u64      = 1023u64
+const CMD_SET_PAT_META: u64  = 2u64
+const CMD_SET_MUTE: u64      = 3u64
+const CMD_SET_LANE: u64      = 4u64
+const CMD_RESTORE_PAT: u64   = 5u64
+
+pub struct UiCmdRingState {
+    pub head: std.sync.CachePadded<std.sync.Atomic<u64>>
+    pub tail: std.sync.CachePadded<std.sync.Atomic<u64>>
+    pub slots: Vec<std.sync.Atomic<u64>>
+}
+
+priv fn new_ui_cmd_ring() -> std.sync.Shared<UiCmdRingState> {
+    std.sync.Shared.new(UiCmdRingState {
+        head: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        tail: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        slots: std.Vec.zeroed_atomic_u64(UI_RING_CAP)
+    })
+}
+
+@overflow(wrap)
+priv fn ui_ring_push(ring: std.sync.Shared<UiCmdRingState>, word: u64) -> bool {
+    std.sync.Shared.with(ring, { s =>
+        let t = s.tail.value.load(std.sync.Ordering.Relaxed)
+        let h = s.head.value.load(std.sync.Ordering.Acquire)
+        if t - h >= UI_RING_CAP { return false }
+        s.slots[t & UI_RING_MASK].store(word, std.sync.Ordering.Relaxed)
+        s.tail.value.store(t + 1u64, std.sync.Ordering.Release)
+        true
+    })
+}
+
+@overflow(wrap)
+priv fn ui_ring_pop(ring: std.sync.Shared<UiCmdRingState>) -> Option<u64> {
+    std.sync.Shared.with(ring, { s =>
+        let h = s.head.value.load(std.sync.Ordering.Relaxed)
+        let t = s.tail.value.load(std.sync.Ordering.Acquire)
+        if h == t { return .None }
+        let word = s.slots[h & UI_RING_MASK].load(std.sync.Ordering.Relaxed)
+        s.head.value.store(h + 1u64, std.sync.Ordering.Release)
+        .Some(word)
+    })
+}
+
+priv fn pack_lane_steps(pat: DrumPattern, lane: u64) -> u64 {
+    let packed = 0u64
+    let s = 0u64
+    while s < 16u64 {
+        let v = (pat.steps[lane * 16u64 + s] & 3u8).to_u64()
+        packed = packed | (v << (s * 2u64))
+        s = s + 1u64
+    }
+    packed
+}
 
 pub struct NineOhNineShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
@@ -797,6 +859,10 @@ pub struct NineOhNineShared {
     pub ui_scale: u32
     pub peak_l: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
     pub peak_r: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub ui_ring: std.sync.Shared<UiCmdRingState>
+    pub rt_status: std.sync.Shared<std.sync.Atomic<u64>>
+    pub rt_hit_mask: std.sync.Shared<std.sync.Atomic<u32>>
+    pub ui: Vec<example.nineohnine.ui.NineOhNineUiState>
 }
 
 pub linear struct NineOhNineAudio {
@@ -810,6 +876,9 @@ pub linear struct NineOhNineAudio {
     pub playing_pattern: u64
     pub peak_l: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
     pub peak_r: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
+    pub ui_ring: Option<std.sync.Shared<UiCmdRingState>>
+    pub rt_status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub rt_hit_mask: Option<std.sync.Shared<std.sync.Atomic<u32>>>
 }
 
 pub fn create_pair() -> (NineOhNineShared, NineOhNineAudio) {
@@ -832,6 +901,9 @@ pub fn create_pair() -> (NineOhNineShared, NineOhNineAudio) {
     }
     let pk_l = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
     let pk_r = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
+    let ring = new_ui_cmd_ring()
+    let rstat = std.sync.Shared.new(std.sync.Atomic.new(255u64))
+    let rhits = std.sync.Shared.new(std.sync.Atomic.new(0u32))
     let shared = NineOhNineShared {
         store: std.sync.Shared.share(store)
         patterns: move pats_s
@@ -839,6 +911,10 @@ pub fn create_pair() -> (NineOhNineShared, NineOhNineAudio) {
         ui_scale: 100u32
         peak_l: std.sync.Shared.share(pk_l)
         peak_r: std.sync.Shared.share(pk_r)
+        ui_ring: std.sync.Shared.share(ring)
+        rt_status: std.sync.Shared.share(rstat)
+        rt_hit_mask: std.sync.Shared.share(rhits)
+        ui: Vec.new<example.nineohnine.ui.NineOhNineUiState>()
     }
     let audio_st = NineOhNineAudio {
         store: .Some(move store)
@@ -851,6 +927,9 @@ pub fn create_pair() -> (NineOhNineShared, NineOhNineAudio) {
         playing_pattern: 0u64
         peak_l: .Some(move pk_l)
         peak_r: .Some(move pk_r)
+        ui_ring: .Some(move ring)
+        rt_status: .Some(move rstat)
+        rt_hit_mask: .Some(move rhits)
     }
     (move shared, move audio_st)
 }
@@ -867,24 +946,230 @@ pub fn NineOhNineAudio.empty_sentinel() -> NineOhNineAudio {
         playing_pattern: 0u64
         peak_l: .None
         peak_r: .None
+        ui_ring: .None
+        rt_status: .None
+        rt_hit_mask: .None
     }
 }
 
 pub fn NineOhNineShared.destroy(move s: NineOhNineShared) {
-    let NineOhNineShared { store, patterns, mutes: _, ui_scale: _, peak_l, peak_r } = move s
+    let NineOhNineShared { store, patterns, mutes: _, ui_scale: _, peak_l, peak_r, ui_ring, rt_status, rt_hit_mask, ui } = move s
     let _ = move patterns
+    let _ = move ui
     store.release()
     peak_l.release()
     peak_r.release()
+    ui_ring.release()
+    rt_status.release()
+    rt_hit_mask.release()
 }
 
 pub fn NineOhNineAudio.destroy(move a: NineOhNineAudio) {
-    let NineOhNineAudio { store, last_gen: _, dsp, patterns, mutes: _, step_phase: _, cur_step: _, playing_pattern: _, peak_l, peak_r } = move a
+    let NineOhNineAudio { store, last_gen: _, dsp, patterns, mutes: _, step_phase: _, cur_step: _, playing_pattern: _, peak_l, peak_r, ui_ring, rt_status, rt_hit_mask } = move a
     let _ = move dsp
     let _ = move patterns
     match move store { .Some(s) => s.release(), .None => {} }
     match move peak_l { .Some(p) => p.release(), .None => {} }
     match move peak_r { .Some(p) => p.release(), .None => {} }
+    match move ui_ring { .Some(r) => r.release(), .None => {} }
+    match move rt_status { .Some(x) => x.release(), .None => {} }
+    match move rt_hit_mask { .Some(x) => x.release(), .None => {} }
+}
+
+pub fn NineOhNineShared.push_lane_to_rt(s: NineOhNineShared, pat_idx: u64, lane: u64) {
+    if pat_idx >= s.patterns.len() || lane >= LANE_COUNT { return }
+    let packed = pack_lane_steps(s.patterns[pat_idx], lane)
+    let word = CMD_SET_LANE | ((pat_idx & 0xFFu64) << 8u64) | ((lane & 0xFFu64) << 16u64) | (packed << 32u64)
+    let _ = ui_ring_push(s.ui_ring, word)
+}
+
+pub fn NineOhNineShared.push_pattern_to_rt(s: NineOhNineShared, pat_idx: u64) {
+    if pat_idx >= s.patterns.len() { return }
+    let pat = s.patterns[pat_idx]
+    let meta = CMD_SET_PAT_META
+        | ((pat_idx & 0xFFu64) << 8u64)
+        | (pat.scale.to_u64() << 16u64)
+        | (pat.last_step.to_u64() << 24u64)
+        | (pat.shuffle.to_u64() << 32u64)
+        | (pat.flam.to_u64() << 40u64)
+    let _ = ui_ring_push(s.ui_ring, meta)
+    let l = 0u64
+    while l < LANE_COUNT {
+        s.push_lane_to_rt(pat_idx, l)
+        l = l + 1u64
+    }
+}
+
+pub fn NineOhNineShared.push_mute_to_rt(s: NineOhNineShared, voice: u64) {
+    if voice >= VOICE_COUNT { return }
+    let word = CMD_SET_MUTE | ((voice & 0xFFu64) << 8u64) | ((s.mutes[voice].to_u64() & 0xFFu64) << 16u64)
+    let _ = ui_ring_push(s.ui_ring, word)
+}
+
+pub fn NineOhNineShared.sync_all_to_rt(s: NineOhNineShared) {
+    let v = 0u64
+    while v < VOICE_COUNT { s.push_mute_to_rt(v); v = v + 1u64 }
+    let p = 0u64
+    while p < PATTERN_COUNT && p < s.patterns.len() {
+        s.push_pattern_to_rt(p)
+        p = p + 1u64
+    }
+}
+
+/// Wait-free, zero-allocation RT drain of UI pattern/mute edits.
+pub fn NineOhNineAudio.drain_ui_cmds_rt(mut a: NineOhNineAudio) {
+    match a.ui_ring {
+        .Some(ring) => {
+            let iter = 0u32
+            while iter < 1024u32 {
+                match ui_ring_pop(ring) {
+                    .Some(w) => {
+                        let tag = w & 0xFFu64
+                        if tag == CMD_SET_LANE {
+                            let pat_i = (w >> 8u64) & 0xFFu64
+                            let lane = (w >> 16u64) & 0xFFu64
+                            let packed = w >> 32u64
+                            if pat_i < a.patterns.len() && lane < LANE_COUNT {
+                                let pat = a.patterns[pat_i]
+                                let s = 0u64
+                                while s < 16u64 {
+                                    pat.steps[lane * 16u64 + s] = ((packed >> (s * 2u64)) & 3u64).to_u8()
+                                    s = s + 1u64
+                                }
+                                a.patterns[pat_i] = pat
+                            }
+                        } else if tag == CMD_SET_PAT_META {
+                            let pat_i = (w >> 8u64) & 0xFFu64
+                            if pat_i < a.patterns.len() {
+                                let pat = a.patterns[pat_i]
+                                pat.scale = ((w >> 16u64) & 0xFFu64).to_u8()
+                                pat.last_step = ((w >> 24u64) & 0xFFu64).to_u8()
+                                pat.shuffle = ((w >> 32u64) & 0xFFu64).to_u8()
+                                pat.flam = ((w >> 40u64) & 0xFFu64).to_u8()
+                                a.patterns[pat_i] = pat
+                            }
+                        } else if tag == CMD_SET_MUTE {
+                            let v = (w >> 8u64) & 0xFFu64
+                            let mv = ((w >> 16u64) & 0xFFu64).to_u8()
+                            if v < VOICE_COUNT && mv <= MUTE_SOLO { a.mutes[v] = mv }
+                        } else if tag == CMD_RESTORE_PAT {
+                            let pat_i = (w >> 8u64) & 0xFFu64
+                            if pat_i < a.patterns.len() {
+                                a.patterns[pat_i] = factory_pattern(pat_i)
+                            }
+                        }
+                    }
+                    .None => break
+                }
+                iter = iter + 1u32
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Lock-free publish of live sequencer playhead, BPM, and triggered voice hit mask to UI.
+pub fn NineOhNineAudio.publish_rt_telemetry(a: NineOhNineAudio, running: bool, bpm: f64, block_hits: u32) {
+    let st_byte: u64 = if running { a.cur_step & 15u64 } else { 255u64 }
+    let run_bit: u64 = if running { 1u64 } else { 0u64 }
+    let p_pat: u64 = a.playing_pattern & 0x7Fu64
+    let bpm_x10: u64 = std.f64.round(blood_dsp_core.math.clamp_f64(bpm * 10.0, 0.0, 65000.0)).to_u64()
+    let packed = st_byte | (run_bit << 8u64) | (p_pat << 9u64) | (bpm_x10 << 16u64)
+    match a.rt_status {
+        .Some(rs) => std.sync.Shared.with(rs, { x => x.store(packed, std.sync.Ordering.Relaxed) })
+        .None => {}
+    }
+    if block_hits != 0u32 {
+        match a.rt_hit_mask {
+            .Some(hm) => {
+                std.sync.Shared.with(hm, { x =>
+                    let cur = x.load(std.sync.Ordering.Relaxed)
+                    let tries = 0u32
+                    while tries < 8u32 {
+                        let cand = cur | block_hits
+                        if cand == cur { break }
+                        let (actual, ok) = x.compare_exchange(cur, cand, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+                        if ok { break }
+                        cur = actual
+                        tries = tries + 1u32
+                    }
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn NineOhNineShared.gui_build_canvas(mut s: NineOhNineShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.nineohnine.ui.NineOhNineUiState.new()) }
+    let pat_f = match s.get_param_plain(PARAM_PATTERN) { .Some(v) => v, .None => 0.0 }
+    let cur_idx = std.f64.round(blood_dsp_core.math.clamp_f64(pat_f, 0.0, 47.0)).to_i32()
+    let cur_u = cur_idx.to_u64()
+    let cur_pat = if cur_u < s.patterns.len() { s.patterns[cur_u] } else { DrumPattern.empty() }
+    let cur_mod = cur_pat != factory_pattern(cur_u)
+    let mod_mask = 0u64
+    if s.ui[0].menu == example.nineohnine.ui.MENU_PATTERN {
+        let p = 0u64
+        while p < PATTERN_COUNT && p < s.patterns.len() {
+            if s.patterns[p] != factory_pattern(p) {
+                mod_mask = mod_mask | (1u64 << p)
+            }
+            p = p + 1u64
+        }
+    }
+    let rstat = std.sync.Shared.with(s.rt_status, { x => x.load(std.sync.Ordering.Relaxed) })
+    let rhits = std.sync.Shared.with(s.rt_hit_mask, { x => x.swap(0u32, std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, cur_idx, cur_pat, cur_mod, mod_mask, s.mutes, s.ui_scale, rstat, rhits)
+}
+
+pub fn NineOhNineShared.gui_pointer(
+    mut s: NineOhNineShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.nineohnine.ui.NineOhNineUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 {
+        let _ = s.gui_build_canvas()
+    }
+    let pat_f = match s.get_param_plain(PARAM_PATTERN) { .Some(v) => v, .None => 0.0 }
+    let cur_idx = std.f64.round(blood_dsp_core.math.clamp_f64(pat_f, 0.0, 47.0)).to_i32()
+    let cur_u = cur_idx.to_u64()
+    let pat = if cur_u < s.patterns.len() { s.patterns[cur_u] } else { DrumPattern.empty() }
+    let mutes = s.mutes
+    let sc = s.ui_scale
+    let act = s.ui[0].handle_pointer(s.store, cur_idx, mut pat, mut mutes, mut sc, kind, x, y, delta, modifiers)
+    s.mutes = mutes
+    s.ui_scale = sc
+    if act.pat_dirty && cur_u < s.patterns.len() {
+        pat.sanitise()
+        s.patterns[cur_u] = pat
+        if act.lane_dirty >= 0i32 && act.lane_dirty < 12i32 {
+            s.push_lane_to_rt(cur_u, act.lane_dirty.to_u64())
+        } else {
+            s.push_pattern_to_rt(cur_u)
+        }
+    }
+    if act.mute_dirty >= 0i32 && act.mute_dirty < 11i32 {
+        s.push_mute_to_rt(act.mute_dirty.to_u64())
+    }
+    if act.apply_kit >= 0i32 && act.apply_kit < 6i32 {
+        s.apply_kit(act.apply_kit.to_u32())
+    }
+    if act.restore_pat >= 0i32 && act.restore_pat < 48i32 {
+        let ri = act.restore_pat.to_u64()
+        if ri < s.patterns.len() {
+            s.patterns[ri] = factory_pattern(ri)
+            let _ = ui_ring_push(s.ui_ring, CMD_RESTORE_PAT | ((ri & 0xFFu64) << 8u64))
+        }
+    }
+}
+
+pub fn NineOhNineShared.gui_pop_midi(mut s: NineOhNineShared) -> Option<example.nineohnine.ui.GuiMidiEvent> {
+    if s.ui.len() == 0u64 { return .None }
+    s.ui[0].pop_midi()
 }
 
 pub fn NineOhNineShared.get_param_plain(s: NineOhNineShared, id: u32) -> Option<f64> {
@@ -995,6 +1280,7 @@ pub fn decode_state_payload(mut s: NineOhNineShared, payload: [u8]) -> bool {
         }
         p = p + 1u64
     }
+    s.sync_all_to_rt()
     true
 }
 
@@ -1069,6 +1355,7 @@ pub fn migrate_legacy_dpf_state(mut s: NineOhNineShared, raw: [u8]) -> bool {
         if idx < s.patterns.len() { s.patterns[idx] = staged_pat[k] }
         k = k + 1u64
     }
+    s.sync_all_to_rt()
     true
 }
 

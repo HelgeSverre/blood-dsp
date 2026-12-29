@@ -1,0 +1,1588 @@
+namespace example.threeohthree.ui
+
+// 2x Retina Tier-2 `Canvas2D` GUI for **ThreeOhThree** (`caps: []`, 1040 x 500).
+// Matches the brushed silver-aluminum Roland TB-303 Bass Line faceplate (`threeohthree.png`):
+//   - 3-band silver-aluminum faceplate (`#cbcbc5` top, `#c3c3bc` mid, `#d2d2cc` bottom, `#aeaea9` rim)
+//   - Top row: WAVEFORM slide switch (Saw/Square), `roland` & `Bass Line` branding, 6 fluted tone knobs
+//   - Middle row: SYNC (HOST/INT) switch, large TEMPO, interactive TRACK / PATT.GROUP & MODE pointer-bar
+//     rotary switches, `TB-303` / `Computer Controlled` markings, large VOLUME knob
+//   - Lower panel: tactile aluminum & charcoal keybed with 21 glowing crimson LEDs (`OP_SET_SHADOW`),
+//     PATTERN CLEAR, RUN/STOP, FUNCTION (triplet), PITCH/TIME MODE, DOWN, UP, ACCENT, SLIDE, BACK, TAP
+//   - Bottom 16-step dark charcoal pattern strip with live playhead, note names, accent pips, slide marks
+
+pub const GUI_W: u32 = 1040u32
+pub const GUI_H: u32 = 500u32
+
+const PI: f32 = 3.14159265f32
+const KNOB_START: f32 = 2.09439510f32   // 120 deg (7 o'clock)
+const KNOB_RANGE: f32 = 5.23598776f32   // 300 deg sweep
+
+// Hit target kinds
+pub const HIT_NONE: u32     = 0u32
+pub const HIT_KNOB: u32     = 1u32
+pub const HIT_GROUP: u32    = 2u32
+pub const HIT_MODE: u32     = 3u32
+pub const HIT_WAVEFORM: u32 = 4u32
+pub const HIT_SYNC: u32     = 5u32
+pub const HIT_KEY: u32      = 6u32
+pub const HIT_STEP: u32     = 7u32
+
+// Edit sub-modes (PITCH MODE vs TIME MODE)
+pub const EDIT_PITCH: i32 = 0i32
+pub const EDIT_TIME: i32  = 1i32
+
+// MODE rotary knob positions
+pub const ROTARY_PLAY: i32  = 0i32
+pub const ROTARY_WRITE: i32 = 1i32
+pub const ROTARY_LIVE: i32  = 2i32
+
+// Panel key roles (indices 0..23)
+const KEY_ROLE_NOTE: i32          = 0i32
+const KEY_ROLE_PATTERN_CLEAR: i32 = 1i32
+const KEY_ROLE_PITCH_MODE: i32    = 2i32
+const KEY_ROLE_TIME_MODE: i32     = 3i32
+const KEY_ROLE_BACK: i32          = 4i32
+const KEY_ROLE_RUN_STOP: i32      = 5i32
+const KEY_ROLE_FUNCTION: i32      = 6i32
+const KEY_ROLE_DOWN: i32          = 7i32
+const KEY_ROLE_UP: i32            = 8i32
+const KEY_ROLE_ACCENT: i32        = 9i32
+const KEY_ROLE_SLIDE: i32         = 10i32
+const KEY_ROLE_TAP: i32           = 11i32
+
+@derive(Copy)
+pub struct GuiMidiEvent {
+    pub status: u8
+    pub d1: u8
+    pub d2: u8
+}
+
+@derive(Copy)
+pub struct HitTarget {
+    pub box: blood_dsp_ui.scene.Rect
+    pub kind: u32
+    pub id: i32
+}
+
+@derive(Copy)
+priv struct KeyGeom {
+    pub rect: blood_dsp_ui.scene.Rect
+    pub role: i32
+    pub note: i32
+    pub black: bool
+    pub led_idx: i32
+}
+
+pub struct ThreeOhThreeUiState {
+    pub pattern: blood_dsp_synth.sequencer.StepPattern
+    pub edit_step: i32
+    pub edit_mode: i32
+    pub rotary_mode: i32
+    pub group_idx: i32
+    pub mx: f32
+    pub my: f32
+    pub drag_kind: u32
+    pub drag_id: i32
+    pub drag_last_x: f32
+    pub drag_last_y: f32
+    pub drag_norm: f64
+    pub drag_moved: bool
+    pub pressed_key: i32
+    pub held_live_note: i32
+    pub playhead_step: i32
+    pub live_tempo_x10: u32
+    pub pattern_rev: u32
+    pub hits: Vec<HitTarget>
+    pub midi_queue: Vec<GuiMidiEvent>
+    pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub has_built: bool
+    pub last_state_sig: u64
+    pub last_hash: u64
+}
+
+pub fn ThreeOhThreeUiState.new() -> ThreeOhThreeUiState {
+    ThreeOhThreeUiState {
+        pattern: example.threeohthree.default_acid_pattern()
+        edit_step: 0i32
+        edit_mode: EDIT_PITCH
+        rotary_mode: ROTARY_WRITE
+        group_idx: 0i32
+        mx: -1.0f32
+        my: -1.0f32
+        drag_kind: HIT_NONE
+        drag_id: -1i32
+        drag_last_x: 0.0f32
+        drag_last_y: 0.0f32
+        drag_norm: 0.0
+        drag_moved: false
+        pressed_key: -1i32
+        held_live_note: -1i32
+        playhead_step: -1i32
+        live_tempo_x10: 0u32
+        pattern_rev: 0u32
+        hits: Vec.with_capacity<HitTarget>(64u64)
+        midi_queue: Vec.with_capacity<GuiMidiEvent>(32u64)
+        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        has_built: false
+        last_state_sig: 0u64
+        last_hash: 0u64
+    }
+}
+
+priv fn push_gui_midi(mut ui: ThreeOhThreeUiState, status: u8, d1: u8, d2: u8) {
+    if ui.midi_queue.len() < 64u64 {
+        ui.midi_queue.push(GuiMidiEvent { status, d1, d2 })
+    }
+}
+
+pub fn ThreeOhThreeUiState.pop_midi(mut ui: ThreeOhThreeUiState) -> Option<GuiMidiEvent> {
+    if ui.midi_queue.len() == 0u64 { return .None }
+    let ev = ui.midi_queue[0]
+    let i = 1u64
+    while i < ui.midi_queue.len() {
+        ui.midi_queue[i - 1u64] = ui.midi_queue[i]
+        i = i + 1u64
+    }
+    let _ = ui.midi_queue.pop() ?? ev
+    .Some(ev)
+}
+
+// ============================================================================
+// Exact TB-303 Color Palette & Geometry Mapping (`1040 x 500` logical pt)
+// ============================================================================
+
+priv fn rgb(r: u8, g: u8, b: u8) -> blood_dsp_ui.scene.Color {
+    blood_dsp_ui.scene.Color.rgb(r, g, b)
+}
+
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> blood_dsp_ui.scene.Color {
+    blood_dsp_ui.scene.Color.rgba(r, g, b, a)
+}
+
+priv fn fade(c: blood_dsp_ui.scene.Color, a: f32) -> blood_dsp_ui.scene.Color {
+    blood_dsp_ui.canvas.fade(c, a)
+}
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect {
+    blood_dsp_ui.scene.Rect.new(x, y, w, h)
+}
+
+priv fn col_top_band_a() -> blood_dsp_ui.scene.Color  { rgb(206u8, 206u8, 200u8) } // ~#cbcbc5 top sheen
+priv fn col_top_band_b() -> blood_dsp_ui.scene.Color  { rgb(199u8, 199u8, 193u8) }
+priv fn col_mid_band_a() -> blood_dsp_ui.scene.Color  { rgb(197u8, 197u8, 190u8) } // ~#c3c3bc mid sheen
+priv fn col_mid_band_b() -> blood_dsp_ui.scene.Color  { rgb(191u8, 191u8, 184u8) }
+priv fn col_bot_band_a() -> blood_dsp_ui.scene.Color  { rgb(212u8, 212u8, 206u8) } // ~#d2d2cc lower sheen
+priv fn col_bot_band_b() -> blood_dsp_ui.scene.Color  { rgb(206u8, 206u8, 200u8) }
+priv fn col_front_rim() -> blood_dsp_ui.scene.Color   { rgb(174u8, 174u8, 169u8) }
+priv fn col_seam() -> blood_dsp_ui.scene.Color        { rgb(146u8, 146u8, 142u8) }
+priv fn col_ink() -> blood_dsp_ui.scene.Color         { rgb(30u8, 30u8, 32u8) }
+priv fn col_val_ink() -> blood_dsp_ui.scene.Color     { rgb(70u8, 68u8, 64u8) }
+priv fn col_orange() -> blood_dsp_ui.scene.Color      { rgb(196u8, 80u8, 42u8) }
+priv fn col_led_lit() -> blood_dsp_ui.scene.Color     { rgb(255u8, 30u8, 50u8) }
+priv fn col_led_off() -> blood_dsp_ui.scene.Color     { rgb(90u8, 12u8, 18u8) }
+priv fn col_key_face() -> blood_dsp_ui.scene.Color    { rgb(186u8, 186u8, 182u8) }
+priv fn col_key_active() -> blood_dsp_ui.scene.Color  { rgb(216u8, 216u8, 212u8) }
+priv fn col_key_black() -> blood_dsp_ui.scene.Color   { rgb(40u8, 40u8, 42u8) }
+priv fn col_key_border() -> blood_dsp_ui.scene.Color  { rgb(110u8, 110u8, 106u8) }
+priv fn col_knob_top_a() -> blood_dsp_ui.scene.Color  { rgb(210u8, 210u8, 206u8) }
+priv fn col_knob_top_b() -> blood_dsp_ui.scene.Color  { rgb(192u8, 192u8, 188u8) }
+priv fn col_knob_skirt() -> blood_dsp_ui.scene.Color  { rgb(89u8, 82u8, 70u8) }
+priv fn col_chrome() -> blood_dsp_ui.scene.Color      { rgb(217u8, 217u8, 215u8) }
+priv fn col_well() -> blood_dsp_ui.scene.Color        { rgb(21u8, 21u8, 21u8) }
+priv fn col_white_print() -> blood_dsp_ui.scene.Color { rgb(236u8, 236u8, 234u8) }
+priv fn col_step_bg() -> blood_dsp_ui.scene.Color     { rgb(52u8, 52u8, 50u8) }
+priv fn col_step_play() -> blood_dsp_ui.scene.Color   { rgb(104u8, 100u8, 92u8) }
+
+// Millimetre -> 1040 x 500 logical coordinate mapping (300 x 142 mm authentic hardware proportions)
+priv fn mx(mm_val: f32) -> f32 { mm_val * (1040.0f32 / 300.0f32) }
+priv fn my(mm_val: f32) -> f32 { mm_val * (500.0f32 / 142.0f32) }
+
+priv fn waveform_rect() -> blood_dsp_ui.scene.Rect {
+    rect(96.0f32, 17.5f32, 50.0f32, 21.5f32)
+}
+
+priv fn sync_rect() -> blood_dsp_ui.scene.Rect {
+    rect(31.0f32, 170.5f32, 56.0f32, 21.5f32)
+}
+
+priv fn step_cell_rect(step: i32) -> blood_dsp_ui.scene.Rect {
+    rect(104.0f32 + step.to_f32() * 52.0f32, 478.0f32, 50.0f32, 18.5f32)
+}
+
+priv fn tone_knob_cx(idx: i32) -> f32 {
+    let mms: [f32; 6] = [89.23f32, 111.69f32, 134.16f32, 156.63f32, 179.10f32, 201.57f32]
+    mx(mms[idx.to_u64()])
+}
+
+priv fn tone_knob_param(idx: i32) -> u32 {
+    let pids: [u32; 6] = [
+        example.threeohthree.PARAM_TUNING,
+        example.threeohthree.PARAM_CUTOFF,
+        example.threeohthree.PARAM_RESONANCE,
+        example.threeohthree.PARAM_ENV_MOD,
+        example.threeohthree.PARAM_DECAY,
+        example.threeohthree.PARAM_ACCENT,
+    ]
+    pids[idx.to_u64()]
+}
+
+priv fn tone_knob_caption(idx: i32) -> str {
+    let caps: [str; 6] = ["TUNING", "CUT OFF FREQ", "RESONANCE", "ENV MOD", "DECAY", "ACCENT"]
+    caps[idx.to_u64()].clone()
+}
+
+priv fn clock_angle(degrees: f32) -> f32 {
+    (degrees - 90.0f32) * PI / 180.0f32
+}
+
+priv fn key_geom(idx: i32) -> KeyGeom {
+    let kh = 43.5f32
+    let ww = 55.8f32
+    let bw = 32.0f32
+    let sw = 22.0f32
+    let wide_w = 64.5f32
+    let side_w = 43.0f32
+    let side_h = 22.5f32
+    let lo_y = 390.25f32
+    let hi_y = 319.5f32
+
+    // 8 white piano keys (0..7)
+    if idx == 0i32 { return KeyGeom { rect: rect(257.6f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 0i32, black: false, led_idx: 0i32 } }
+    if idx == 1i32 { return KeyGeom { rect: rect(314.4f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 2i32, black: false, led_idx: 2i32 } }
+    if idx == 2i32 { return KeyGeom { rect: rect(371.2f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 4i32, black: false, led_idx: 4i32 } }
+    if idx == 3i32 { return KeyGeom { rect: rect(428.0f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 5i32, black: false, led_idx: 5i32 } }
+    if idx == 4i32 { return KeyGeom { rect: rect(484.8f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 7i32, black: false, led_idx: 7i32 } }
+    if idx == 5i32 { return KeyGeom { rect: rect(541.6f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 9i32, black: false, led_idx: 9i32 } }
+    if idx == 6i32 { return KeyGeom { rect: rect(598.4f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 11i32, black: false, led_idx: 11i32 } }
+    if idx == 7i32 { return KeyGeom { rect: rect(655.2f32 - ww * 0.5f32, lo_y - kh * 0.5f32, ww, kh), role: KEY_ROLE_NOTE, note: 12i32, black: false, led_idx: 12i32 } }
+
+    // 5 black piano keys (8..12)
+    if idx == 8i32  { return KeyGeom { rect: rect(286.0f32 - bw * 0.5f32, hi_y - kh * 0.5f32, bw, kh), role: KEY_ROLE_NOTE, note: 1i32, black: true, led_idx: 1i32 } }
+    if idx == 9i32  { return KeyGeom { rect: rect(342.8f32 - bw * 0.5f32, hi_y - kh * 0.5f32, bw, kh), role: KEY_ROLE_NOTE, note: 3i32, black: true, led_idx: 3i32 } }
+    if idx == 10i32 { return KeyGeom { rect: rect(456.4f32 - bw * 0.5f32, hi_y - kh * 0.5f32, bw, kh), role: KEY_ROLE_NOTE, note: 6i32, black: true, led_idx: 6i32 } }
+    if idx == 11i32 { return KeyGeom { rect: rect(513.2f32 - bw * 0.5f32, hi_y - kh * 0.5f32, bw, kh), role: KEY_ROLE_NOTE, note: 8i32, black: true, led_idx: 8i32 } }
+    if idx == 12i32 { return KeyGeom { rect: rect(570.0f32 - bw * 0.5f32, hi_y - kh * 0.5f32, bw, kh), role: KEY_ROLE_NOTE, note: 10i32, black: true, led_idx: 10i32 } }
+
+    // Upper-row sideways function keys (13..16)
+    if idx == 13i32 { return KeyGeom { rect: rect(73.1f32 - side_w * 0.5f32, 319.5f32 - side_h * 0.5f32, side_w, side_h), role: KEY_ROLE_PATTERN_CLEAR, note: 0i32, black: false, led_idx: -1i32 } }
+    if idx == 14i32 { return KeyGeom { rect: rect(175.4f32 - side_w * 0.5f32, 319.5f32 - side_h * 0.5f32, side_w, side_h), role: KEY_ROLE_PITCH_MODE, note: 0i32, black: false, led_idx: 17i32 } }
+    if idx == 15i32 { return KeyGeom { rect: rect(882.6f32 - side_w * 0.5f32, 306.0f32 - side_h * 0.5f32, side_w, side_h), role: KEY_ROLE_TIME_MODE, note: 0i32, black: false, led_idx: 18i32 } }
+    if idx == 16i32 { return KeyGeom { rect: rect(967.5f32 - side_w * 0.5f32, 319.5f32 - side_h * 0.5f32, side_w, side_h), role: KEY_ROLE_BACK, note: 0i32, black: false, led_idx: -1i32 } }
+
+    // Lower-row function keys (17..23)
+    if idx == 17i32 { return KeyGeom { rect: rect(73.0f32 - wide_w * 0.5f32, lo_y - kh * 0.5f32, wide_w, kh), role: KEY_ROLE_RUN_STOP, note: 0i32, black: false, led_idx: 20i32 } }
+    if idx == 18i32 { return KeyGeom { rect: rect(154.7f32 - sw * 0.5f32, lo_y - kh * 0.5f32, sw, kh), role: KEY_ROLE_FUNCTION, note: 0i32, black: false, led_idx: 19i32 } }
+    if idx == 19i32 { return KeyGeom { rect: rect(715.7f32 - sw * 0.5f32, lo_y - kh * 0.5f32, sw, kh), role: KEY_ROLE_DOWN, note: 0i32, black: false, led_idx: 13i32 } }
+    if idx == 20i32 { return KeyGeom { rect: rect(772.2f32 - sw * 0.5f32, lo_y - kh * 0.5f32, sw, kh), role: KEY_ROLE_UP, note: 0i32, black: false, led_idx: 14i32 } }
+    if idx == 21i32 { return KeyGeom { rect: rect(829.0f32 - sw * 0.5f32, lo_y - kh * 0.5f32, sw, kh), role: KEY_ROLE_ACCENT, note: 0i32, black: false, led_idx: 15i32 } }
+    if idx == 22i32 { return KeyGeom { rect: rect(885.8f32 - sw * 0.5f32, lo_y - kh * 0.5f32, sw, kh), role: KEY_ROLE_SLIDE, note: 0i32, black: false, led_idx: 16i32 } }
+    KeyGeom { rect: rect(967.9f32 - wide_w * 0.5f32, lo_y - kh * 0.5f32, wide_w, kh), role: KEY_ROLE_TAP, note: 0i32, black: false, led_idx: -1i32 }
+}
+
+priv fn key_label(idx: i32, edit_mode: i32) -> str {
+    if edit_mode == EDIT_TIME {
+        if idx == 19i32 { return "NOTE" }
+        if idx == 20i32 { return "TIE" }
+        if idx == 21i32 { return "REST" }
+    }
+    let labels: [str; 24] = [
+        "C", "D", "E", "F", "G", "A", "B", "C'",
+        "C#", "D#", "F#", "G#", "A#",
+        "PATTERN CLEAR", "PITCH MODE", "TIME MODE", "BACK",
+        "RUN/STOP", "FUNCTION", "DOWN", "UP", "ACCENT", "SLIDE", "TAP",
+    ]
+    if idx < 0i32 || idx >= 24i32 { return "" }
+    labels[idx.to_u64()].clone()
+}
+
+priv fn led_pos(idx: i32) -> (f32, f32) {
+    // 13 chromatic note LEDs (C..C') across top of keybed
+    let xs: [f32; 21] = [
+        257.6f32, 286.0f32, 314.4f32, 342.8f32, 371.2f32,
+        428.0f32, 456.4f32, 484.8f32, 513.2f32, 541.6f32,
+        570.0f32, 598.4f32, 655.2f32,
+        715.7f32, 772.2f32, 829.0f32, 885.8f32,
+        175.4f32, 882.6f32, 154.7f32, 73.0f32,
+    ]
+    let ys: [f32; 21] = [
+        287.5f32, 287.5f32, 287.5f32, 287.5f32, 287.5f32,
+        287.5f32, 287.5f32, 287.5f32, 287.5f32, 287.5f32,
+        287.5f32, 287.5f32, 287.5f32,
+        355.5f32, 355.5f32, 355.5f32, 355.5f32,
+        290.5f32, 287.5f32, 355.5f32, 355.5f32,
+    ]
+    (xs[idx.to_u64()], ys[idx.to_u64()])
+}
+
+// ============================================================================
+// Factory Presets & Patterns for TRACK / PATT.GROUP Selector (7 Groups)
+// ============================================================================
+
+priv fn make_pattern_from_spec(
+    triplet: bool,
+    steps: i32,
+    t_codes: [i32; 16],
+    keys: [i32; 16],
+    octs: [i32; 16],
+    accs: [bool; 16],
+    slds: [bool; 16],
+) -> blood_dsp_synth.sequencer.StepPattern {
+    let pat = blood_dsp_synth.sequencer.StepPattern.default()
+    pat.triplet = triplet
+    pat.steps = steps
+    let note_i = 0u64
+    let i = 0u64
+    while i < 16u64 {
+        let tc = t_codes[i]
+        pat.time[i] = if tc == 0i32 { blood_dsp_synth.sequencer.StepTime.Note }
+            else if tc == 1i32 { blood_dsp_synth.sequencer.StepTime.Tie }
+            else { blood_dsp_synth.sequencer.StepTime.Rest }
+        if tc == 0i32 && note_i < 16u64 {
+            pat.pitch[note_i] = blood_dsp_synth.sequencer.PitchEntry {
+                key: keys[i], octave: octs[i], accent: accs[i], slide: slds[i]
+            }
+            note_i = note_i + 1u64
+        }
+        i = i + 1u64
+    }
+    pat
+}
+
+priv fn preset_acid_line_pattern() -> blood_dsp_synth.sequencer.StepPattern {
+    // Exact classic Acid Line from `Presets.hpp` & `threeohthree.png`
+    make_pattern_from_spec(
+        false, 16i32,
+        [0, 0, 0, 1,  0, 0, 0, 1,  0, 0, 0, 1,  0, 0, 0, 1],
+        [0, 0, 3, 0,  0, 5, 3, 0,  0, 0, 3, 0,  7, 5, 3, 0],
+        [0, 0, 0, 0,  0, 0, 0, 0,  1, 1, 0, 0,  1, 1, 1, 0],
+        [true, false, false, false, true, false, false, false, true, false, false, false, true, false, false, false],
+        [false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false],
+    )
+}
+
+priv fn preset_rolling_pattern() -> blood_dsp_synth.sequencer.StepPattern {
+    make_pattern_from_spec(
+        false, 16i32,
+        [0, 0, 2, 0,  0, 0, 2, 0,  0, 0, 2, 0,  0, 0, 2, 0],
+        [0, 3, 0, 7,  5, 3, 0, 3,  5, 7, 0, 3,  0, 3, 0, 5],
+        [0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0],
+        [true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false],
+        [false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false],
+    )
+}
+
+priv fn preset_deep_bass_pattern() -> blood_dsp_synth.sequencer.StepPattern {
+    make_pattern_from_spec(
+        false, 16i32,
+        [0, 1, 0, 1,  0, 1, 0, 1,  0, 1, 0, 1,  0, 1, 0, 1],
+        [0, 0, 7, 0,  0, 0, 7, 0,  0, 0, 7, 0,  0, 0, 7, 0],
+        [-1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0],
+        [true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false],
+        [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false],
+    )
+}
+
+priv fn preset_phuture_pattern() -> blood_dsp_synth.sequencer.StepPattern {
+    make_pattern_from_spec(
+        false, 16i32,
+        [0, 0, 0, 0,  2, 0, 0, 1,  0, 0, 0, 0,  0, 2, 0, 0],
+        [0, 12, 0, 3, 0, 7, 10, 0, 0, 12, 7, 5, 3, 0, 10, 7],
+        [-1, -1, -1, -1, 0, -1, -1, 0, -1, 0, -1, -1, -1, 0, -1, -1],
+        [true, false, false, true, false, false, true, false, true, false, false, true, false, false, true, false],
+        [false, true, false, false, false, true, false, false, false, true, false, false, true, false, false, true],
+    )
+}
+
+priv fn preset_triplet_pattern() -> blood_dsp_synth.sequencer.StepPattern {
+    make_pattern_from_spec(
+        true, 12i32,
+        [0, 0, 0,  0, 1, 0,  0, 0, 2,  0, 0, 0,  2, 2, 2, 2],
+        [0, 3, 7,  12, 0, 10, 7, 3, 0,  0, 5, 7,  0, 0, 0, 0],
+        [-1, -1, -1, -1, 0, -1, -1, -1, 0, 0, -1, -1, 0, 0, 0, 0],
+        [true, false, false, true, false, false, true, false, false, true, false, false, false, false, false, false],
+        [false, false, true, false, false, true, false, false, false, false, true, false, false, false, false, false],
+    )
+}
+
+priv fn group_label(idx: i32) -> str {
+    let names: [str; 7] = ["GROUP I", "GROUP II", "GROUP III", "GROUP IV", "GROUP V", "GROUP VI", "GROUP VII"]
+    let k = blood_dsp_synth.sequencer.clamp_i32(idx, 0i32, 6i32).to_u64()
+    names[k].clone()
+}
+
+priv fn rotary_mode_label(mode: i32) -> str {
+    if mode == ROTARY_PLAY { return "PATTERN PLAY" }
+    if mode == ROTARY_LIVE { return "LIVE" }
+    "PATTERN WRITE"
+}
+
+priv fn apply_factory_group(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    pat_sync: std.sync.Shared<example.threeohthree.PatternSync>,
+    idx: i32,
+) {
+    let g = ((idx % 7i32) + 7i32) % 7i32
+    ui.group_idx = g
+    if g == 0i32 {
+        ui.pattern = example.threeohthree.default_acid_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 0.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 800.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 62.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 65.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 420.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 65.0)
+    } else if g == 1i32 {
+        ui.pattern = preset_acid_line_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 0.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 650.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 72.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 62.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 420.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 65.0)
+    } else if g == 2i32 {
+        ui.pattern = preset_acid_line_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 1.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 380.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 88.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 78.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 260.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 80.0)
+    } else if g == 3i32 {
+        ui.pattern = preset_rolling_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 0.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 900.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 55.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 48.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 520.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 45.0)
+    } else if g == 4i32 {
+        ui.pattern = preset_deep_bass_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 0.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 300.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 35.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 35.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 900.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 30.0)
+    } else if g == 5i32 {
+        ui.pattern = preset_phuture_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 1.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 480.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 82.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 74.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 340.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 75.0)
+    } else {
+        ui.pattern = preset_triplet_pattern()
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, 0.0)
+        set_plain(store, example.threeohthree.PARAM_CUTOFF, 720.0)
+        set_plain(store, example.threeohthree.PARAM_RESONANCE, 68.0)
+        set_plain(store, example.threeohthree.PARAM_ENV_MOD, 66.0)
+        set_plain(store, example.threeohthree.PARAM_DECAY, 380.0)
+        set_plain(store, example.threeohthree.PARAM_ACCENT, 70.0)
+    }
+    let lim = ui.pattern.step_count()
+    if ui.edit_step >= lim { ui.edit_step = lim - 1i32 }
+    publish_pattern(mut ui, pat_sync)
+}
+
+priv fn publish_pattern(
+    mut ui: ThreeOhThreeUiState,
+    pat_sync: std.sync.Shared<example.threeohthree.PatternSync>,
+) {
+    std.sync.Shared.with(pat_sync, { ps => ps.publish(ui.pattern) })
+    ui.pattern_rev = ui.pattern_rev + 1u32
+}
+
+// ============================================================================
+// Parameter Store Helpers & Live Value Formatting
+// ============================================================================
+
+priv fn get_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> f32 {
+    std.sync.Shared.with(store, { st => st.get_normalized(id.to_u64()) })
+}
+
+priv fn get_plain(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> f64 {
+    let sp = example.threeohthree.param_spec_of(id)
+    blood_dsp_params.spec.denormalize_norm(sp, get_norm(store, id).to_f64())
+}
+
+priv fn set_plain(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, plain: f64) {
+    let sp = example.threeohthree.param_spec_of(id)
+    let nm = blood_dsp_params.spec.normalize_plain(sp, plain).to_f32()
+    std.sync.Shared.with(store, { st => st.set_normalized_from(id.to_u64(), nm, .PluginUi) })
+}
+
+priv fn set_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, norm: f64) {
+    let cl = blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0).to_f32()
+    std.sync.Shared.with(store, { st => st.set_normalized_from(id.to_u64(), cl, .PluginUi) })
+}
+
+priv fn int_str(v: i32) -> str {
+    let bs = Vec.with_capacity<u8>(12u64)
+    let n = v
+    if n < 0i32 { bs.push(45u8); n = -n }
+    let d = Vec.with_capacity<u8>(10u64)
+    if n == 0i32 { d.push(48u8) } else {
+        while n > 0i32 { d.push((48i32 + (n % 10i32)).to_u8()); n = n / 10i32 }
+    }
+    let i = d.len()
+    while i > 0u64 { i = i - 1u64; bs.push(d[i]) }
+    std.text.from_utf8(bs) ?? "0"
+}
+
+priv fn fixed_1_str(val: f64, show_plus: bool) -> str {
+    let scaled = std.f64.round(val * 10.0).to_i32()
+    let neg = scaled < 0i32
+    let mag = if neg { -scaled } else { scaled }
+    let pfx = if neg { "-" } else if show_plus { "+" } else { "" }
+    let w = int_str(mag / 10i32)
+    let f = int_str(mag % 10i32)
+    "${pfx}${w}.${f}"
+}
+
+priv fn format_param_value(id: u32, val: f64) -> str {
+    if id == example.threeohthree.PARAM_TUNING {
+        if std.f64.abs(val) < 0.05 { return "0 st" }
+        let s = fixed_1_str(val, true)
+        return "${s} st"
+    }
+    if id == example.threeohthree.PARAM_CUTOFF {
+        let s = int_str(std.f64.round(val).to_i32())
+        return "${s} Hz"
+    }
+    if id == example.threeohthree.PARAM_DECAY || id == example.threeohthree.PARAM_SLIDE_TIME {
+        let s = int_str(std.f64.round(val).to_i32())
+        return "${s} ms"
+    }
+    if id == example.threeohthree.PARAM_VOLUME {
+        if val <= -59.95 { return "-inf dB" }
+        let s = fixed_1_str(val, true)
+        return "${s} dB"
+    }
+    if id == example.threeohthree.PARAM_TEMPO {
+        let s = fixed_1_str(val, false)
+        return "${s} BPM"
+    }
+    let s = int_str(std.f64.round(val).to_i32())
+    "${s}%"
+}
+
+priv fn format_midi_note(midi: i32) -> str {
+    if midi < 0i32 || midi > 127i32 { return "--" }
+    let names: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let nm = names[(midi % 12i32).to_u64()].clone()
+    let oct = int_str(midi / 12i32 - 1i32)
+    "${nm}${oct}"
+}
+
+priv fn format_step_label(step: i32) -> str {
+    let n = step + 1i32
+    let s = int_str(n)
+    if n < 10i32 { "STEP 0${s}" } else { "STEP ${s}" }
+}
+
+// ============================================================================
+// Hit Registry & Lookup
+// ============================================================================
+
+priv fn add_hit(mut ui: ThreeOhThreeUiState, box: blood_dsp_ui.scene.Rect, kind: u32, id: i32) {
+    ui.hits.push(HitTarget { box, kind, id })
+}
+
+priv fn find_hit(ui: ThreeOhThreeUiState, px: f32, py: f32) -> HitTarget {
+    let i = ui.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ui.hits[i].box.contains(px, py) { return ui.hits[i] }
+    }
+    HitTarget { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), kind: HIT_NONE, id: -1i32 }
+}
+
+priv fn is_over(ui: ThreeOhThreeUiState, r: blood_dsp_ui.scene.Rect) -> bool {
+    ui.drag_kind == HIT_NONE && r.contains(ui.mx, ui.my)
+}
+
+priv fn cursor_for_hit(h: HitTarget) -> u32 {
+    if h.kind == HIT_NONE { return blood_dsp_ui.canvas.CURSOR_ARROW }
+    if h.kind == HIT_KNOB || h.kind == HIT_GROUP || h.kind == HIT_MODE {
+        return blood_dsp_ui.canvas.CURSOR_UP_DOWN
+    }
+    blood_dsp_ui.canvas.CURSOR_HAND
+}
+
+// ============================================================================
+// Pattern Editing & Key Handling
+// ============================================================================
+
+priv fn advance_edit_step(mut ui: ThreeOhThreeUiState) {
+    let lim = ui.pattern.step_count()
+    ui.edit_step = (ui.edit_step + 1i32) % lim
+}
+
+priv fn write_step_time(
+    mut ui: ThreeOhThreeUiState,
+    pat_sync: std.sync.Shared<example.threeohthree.PatternSync>,
+    tm: blood_dsp_synth.sequencer.StepTime,
+) {
+    let s = blood_dsp_synth.sequencer.clamp_i32(ui.edit_step, 0i32, 15i32).to_u64()
+    ui.pattern.time[s] = tm
+    publish_pattern(mut ui, pat_sync)
+    advance_edit_step(mut ui)
+}
+
+priv fn write_step_note(
+    mut ui: ThreeOhThreeUiState,
+    pat_sync: std.sync.Shared<example.threeohthree.PatternSync>,
+    note_key: i32,
+) {
+    let s = blood_dsp_synth.sequencer.clamp_i32(ui.edit_step, 0i32, 15i32)
+    let was_note = ui.pattern.time[s.to_u64()] == blood_dsp_synth.sequencer.StepTime.Note
+    ui.pattern.time[s.to_u64()] = blood_dsp_synth.sequencer.StepTime.Note
+    let pidx = blood_dsp_synth.sequencer.clamp_i32(ui.pattern.notes_before(s), 0i32, 15i32).to_u64()
+    if !was_note {
+        ui.pattern.pitch[pidx] = blood_dsp_synth.sequencer.PitchEntry.default()
+    }
+    ui.pattern.pitch[pidx].key = note_key
+    publish_pattern(mut ui, pat_sync)
+    advance_edit_step(mut ui)
+}
+
+priv fn press_panel_key(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    pat_sync: std.sync.Shared<example.threeohthree.PatternSync>,
+    key_idx: i32,
+) {
+    let kg = key_geom(key_idx)
+    if kg.role == KEY_ROLE_NOTE {
+        if ui.rotary_mode == ROTARY_LIVE || ui.rotary_mode == ROTARY_PLAY {
+            let midi = 60i32 + kg.note
+            if ui.held_live_note >= 0i32 && ui.held_live_note != midi {
+                push_gui_midi(mut ui, 0x80u8, ui.held_live_note.to_u8(), 0u8)
+            }
+            ui.held_live_note = midi
+            push_gui_midi(mut ui, 0x90u8, midi.to_u8(), 110u8)
+            return
+        }
+        if ui.edit_mode == EDIT_TIME {
+            write_step_time(mut ui, pat_sync, blood_dsp_synth.sequencer.StepTime.Note)
+        } else {
+            write_step_note(mut ui, pat_sync, kg.note)
+        }
+        return
+    }
+    if kg.role == KEY_ROLE_PATTERN_CLEAR {
+        let i = 0u64
+        while i < 16u64 {
+            ui.pattern.time[i] = blood_dsp_synth.sequencer.StepTime.Rest
+            ui.pattern.pitch[i] = blood_dsp_synth.sequencer.PitchEntry.default()
+            i = i + 1u64
+        }
+        ui.edit_step = 0i32
+        publish_pattern(mut ui, pat_sync)
+        return
+    }
+    if kg.role == KEY_ROLE_PITCH_MODE {
+        ui.edit_mode = EDIT_PITCH
+        return
+    }
+    if kg.role == KEY_ROLE_TIME_MODE {
+        ui.edit_mode = EDIT_TIME
+        return
+    }
+    if kg.role == KEY_ROLE_BACK {
+        let lim = ui.pattern.step_count()
+        ui.edit_step = (ui.edit_step + lim - 1i32) % lim
+        return
+    }
+    if kg.role == KEY_ROLE_RUN_STOP {
+        let cur = get_plain(store, example.threeohthree.PARAM_RUN)
+        set_plain(store, example.threeohthree.PARAM_RUN, if cur >= 0.5 { 0.0 } else { 1.0 })
+        return
+    }
+    if kg.role == KEY_ROLE_FUNCTION {
+        ui.pattern.triplet = !ui.pattern.triplet
+        ui.pattern.steps = if ui.pattern.triplet { 12i32 } else { 16i32 }
+        let lim = ui.pattern.step_count()
+        if ui.edit_step >= lim { ui.edit_step = lim - 1i32 }
+        publish_pattern(mut ui, pat_sync)
+        return
+    }
+    if kg.role == KEY_ROLE_DOWN {
+        if ui.edit_mode == EDIT_TIME {
+            write_step_time(mut ui, pat_sync, blood_dsp_synth.sequencer.StepTime.Note)
+        } else {
+            let pidx = ui.pattern.pitch_index_at(ui.edit_step)
+            if pidx >= 0i32 {
+                let cur = ui.pattern.pitch[pidx.to_u64()].octave
+                ui.pattern.pitch[pidx.to_u64()].octave = if cur == -1i32 { 0i32 } else { -1i32 }
+                publish_pattern(mut ui, pat_sync)
+            }
+        }
+        return
+    }
+    if kg.role == KEY_ROLE_UP {
+        if ui.edit_mode == EDIT_TIME {
+            write_step_time(mut ui, pat_sync, blood_dsp_synth.sequencer.StepTime.Tie)
+        } else {
+            let pidx = ui.pattern.pitch_index_at(ui.edit_step)
+            if pidx >= 0i32 {
+                let cur = ui.pattern.pitch[pidx.to_u64()].octave
+                ui.pattern.pitch[pidx.to_u64()].octave = if cur == 1i32 { 0i32 } else { 1i32 }
+                publish_pattern(mut ui, pat_sync)
+            }
+        }
+        return
+    }
+    if kg.role == KEY_ROLE_ACCENT {
+        if ui.edit_mode == EDIT_TIME {
+            write_step_time(mut ui, pat_sync, blood_dsp_synth.sequencer.StepTime.Rest)
+        } else {
+            let pidx = ui.pattern.pitch_index_at(ui.edit_step)
+            if pidx >= 0i32 {
+                ui.pattern.pitch[pidx.to_u64()].accent = !ui.pattern.pitch[pidx.to_u64()].accent
+                publish_pattern(mut ui, pat_sync)
+            }
+        }
+        return
+    }
+    if kg.role == KEY_ROLE_SLIDE {
+        if ui.edit_mode != EDIT_TIME {
+            let pidx = ui.pattern.pitch_index_at(ui.edit_step)
+            if pidx >= 0i32 {
+                ui.pattern.pitch[pidx.to_u64()].slide = !ui.pattern.pitch[pidx.to_u64()].slide
+                publish_pattern(mut ui, pat_sync)
+            }
+        }
+        return
+    }
+    if kg.role == KEY_ROLE_TAP {
+        advance_edit_step(mut ui)
+    }
+}
+
+// ============================================================================
+// Pointer Interaction (Rapid-Click Safe Buttons/Keys/Steps + Knob Drag/Reset)
+// ============================================================================
+
+pub fn ThreeOhThreeUiState.handle_pointer(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    pat_sync: std.sync.Shared<example.threeohthree.PatternSync>,
+    kind: u32,
+    px: f32,
+    py: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    let fine = (modifiers & 1u32) != 0u32
+    ui.mx = px
+    ui.my = py
+
+    if kind == blood_dsp_ui.canvas.PTR_MOVE { return }
+
+    if kind == blood_dsp_ui.canvas.PTR_UP {
+        // Click without drag on discrete rotary switches cycles to next position!
+        if ui.drag_kind == HIT_GROUP && !ui.drag_moved {
+            apply_factory_group(mut ui, store, pat_sync, (ui.group_idx + 1i32) % 7i32)
+        } else if ui.drag_kind == HIT_MODE && !ui.drag_moved {
+            ui.rotary_mode = (ui.rotary_mode + 1i32) % 3i32
+        }
+        ui.drag_kind = HIT_NONE
+        ui.drag_id = -1i32
+        ui.drag_moved = false
+        ui.pressed_key = -1i32
+        if ui.held_live_note >= 0i32 {
+            push_gui_midi(mut ui, 0x80u8, ui.held_live_note.to_u8(), 0u8)
+            ui.held_live_note = -1i32
+        }
+        return
+    }
+
+    if kind == blood_dsp_ui.canvas.PTR_DRAG {
+        if ui.drag_kind == HIT_KNOB && ui.drag_id >= 0i32 {
+            let denom = if fine { 720.0 } else { 180.0 }
+            let d = (ui.drag_last_y - py).to_f64() / denom
+            ui.drag_norm = blood_dsp_core.math.clamp_f64(ui.drag_norm + d, 0.0, 1.0)
+            set_norm(store, ui.drag_id.to_u32(), ui.drag_norm)
+            ui.drag_last_x = px
+            ui.drag_last_y = py
+            ui.drag_moved = true
+            return
+        }
+        if ui.drag_kind == HIT_GROUP {
+            let dy = ui.drag_last_y - py
+            if std.f32.abs(dy) >= 16.0f32 {
+                let step = if dy > 0.0f32 { 1i32 } else { -1i32 }
+                let next = blood_dsp_synth.sequencer.clamp_i32(ui.group_idx + step, 0i32, 6i32)
+                if next != ui.group_idx {
+                    apply_factory_group(mut ui, store, pat_sync, next)
+                }
+                ui.drag_last_y = py
+                ui.drag_moved = true
+            }
+            return
+        }
+        if ui.drag_kind == HIT_MODE {
+            let dy = ui.drag_last_y - py
+            if std.f32.abs(dy) >= 18.0f32 {
+                let step = if dy > 0.0f32 { 1i32 } else { -1i32 }
+                ui.rotary_mode = blood_dsp_synth.sequencer.clamp_i32(ui.rotary_mode + step, 0i32, 2i32)
+                ui.drag_last_y = py
+                ui.drag_moved = true
+            }
+            return
+        }
+        // Glissando on keybed in LIVE / PLAY mode
+        if ui.held_live_note >= 0i32 {
+            let h = find_hit(ui, px, py)
+            if h.kind == HIT_KEY && h.id >= 0i32 {
+                let kg = key_geom(h.id)
+                if kg.role == KEY_ROLE_NOTE {
+                    let midi = 60i32 + kg.note
+                    if midi != ui.held_live_note {
+                        push_gui_midi(mut ui, 0x80u8, ui.held_live_note.to_u8(), 0u8)
+                        ui.held_live_note = midi
+                        ui.pressed_key = h.id
+                        push_gui_midi(mut ui, 0x90u8, midi.to_u8(), 110u8)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if kind == blood_dsp_ui.canvas.PTR_SCROLL {
+        let h = find_hit(ui, px, py)
+        let dir: f64 = if delta > 0.0f32 { 1.0 } else if delta < 0.0f32 { -1.0 } else { 0.0 }
+        if dir == 0.0 { return }
+        if h.kind == HIT_KNOB && h.id >= 0i32 {
+            let pid = h.id.to_u32()
+            let step = if fine { 0.005 } else { 0.02 }
+            set_norm(store, pid, get_norm(store, pid).to_f64() + dir * step)
+        } else if h.kind == HIT_GROUP {
+            let step_i = if dir > 0.0 { 1i32 } else { -1i32 }
+            let next = blood_dsp_synth.sequencer.clamp_i32(ui.group_idx + step_i, 0i32, 6i32)
+            if next != ui.group_idx {
+                apply_factory_group(mut ui, store, pat_sync, next)
+            }
+        } else if h.kind == HIT_MODE {
+            let step_i = if dir > 0.0 { 1i32 } else { -1i32 }
+            ui.rotary_mode = blood_dsp_synth.sequencer.clamp_i32(ui.rotary_mode + step_i, 0i32, 2i32)
+        }
+        return
+    }
+
+    // ONLY intercept PTR_DOUBLE_CLICK on continuous parameter knobs; fall through to PTR_DOWN for
+    // buttons, toggles, selector switches, keys, and step cells so rapid clicks always register!
+    if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {
+        let dh = find_hit(ui, px, py)
+        if dh.kind == HIT_KNOB && dh.id >= 0i32 {
+            let pid = dh.id.to_u32()
+            let spec = example.threeohthree.param_spec_of(pid)
+            set_plain(store, pid, spec.default_plain)
+            return
+        }
+        // Fall through to PTR_DOWN so rapid clicks on keys, switches, selectors, and step cells register!
+    } else if kind != blood_dsp_ui.canvas.PTR_DOWN {
+        return
+    }
+
+    let h = find_hit(ui, px, py)
+    if h.kind == HIT_NONE { return }
+
+    if h.kind == HIT_WAVEFORM {
+        let cur = get_plain(store, example.threeohthree.PARAM_WAVEFORM)
+        set_plain(store, example.threeohthree.PARAM_WAVEFORM, if cur >= 0.5 { 0.0 } else { 1.0 })
+        return
+    }
+    if h.kind == HIT_SYNC {
+        let cur = get_plain(store, example.threeohthree.PARAM_TEMPO_SYNC)
+        set_plain(store, example.threeohthree.PARAM_TEMPO_SYNC, if cur >= 0.5 { 0.0 } else { 1.0 })
+        return
+    }
+    if h.kind == HIT_STEP {
+        if h.id >= 0i32 && h.id < ui.pattern.step_count() {
+            ui.edit_step = h.id
+        }
+        return
+    }
+    if h.kind == HIT_KEY && h.id >= 0i32 {
+        ui.pressed_key = h.id
+        press_panel_key(mut ui, store, pat_sync, h.id)
+        return
+    }
+    if h.kind == HIT_KNOB && h.id >= 0i32 {
+        ui.drag_kind = HIT_KNOB
+        ui.drag_id = h.id
+        ui.drag_last_x = px
+        ui.drag_last_y = py
+        ui.drag_norm = get_norm(store, h.id.to_u32()).to_f64()
+        ui.drag_moved = false
+        return
+    }
+    if h.kind == HIT_GROUP {
+        ui.drag_kind = HIT_GROUP
+        ui.drag_id = 0i32
+        ui.drag_last_x = px
+        ui.drag_last_y = py
+        ui.drag_moved = false
+        return
+    }
+    if h.kind == HIT_MODE {
+        ui.drag_kind = HIT_MODE
+        ui.drag_id = 0i32
+        ui.drag_last_x = px
+        ui.drag_last_y = py
+        ui.drag_moved = false
+    }
+}
+
+// ============================================================================
+// Drawing Primitives (3-Band Faceplate, Switches, Fluted Knobs, Keybed, LEDs)
+// ============================================================================
+
+priv fn draw_label(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    x: f32, y: f32,
+    txt: str,
+    size: f32,
+    color: blood_dsp_ui.scene.Color,
+    align_h: u32,
+    bold: bool,
+) {
+    let slot = if bold { blood_dsp_ui.canvas.FONT_BOLD } else { blood_dsp_ui.canvas.FONT_REGULAR }
+    c.text(x, y, txt, size, color, slot, align_h, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.1f32)
+}
+
+priv fn draw_mono(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    x: f32, y: f32,
+    txt: str,
+    size: f32,
+    color: blood_dsp_ui.scene.Color,
+    align_h: u32,
+) {
+    c.text(x, y, txt, size, color, blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, align_h, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.0f32)
+}
+
+priv fn draw_faceplate(mut c: blood_dsp_ui.canvas.Canvas2D) {
+    // Band 1: Top brushed silver-aluminum (`#cbcbc5`)
+    c.fill_rrect_vgrad(rect(0.0f32, 0.0f32, 1040.0f32, 95.5f32), col_top_band_a(), col_top_band_b(), 0.0f32)
+    // Band 2: Middle brushed silver-aluminum (`#c3c3bc`)
+    c.fill_rrect_vgrad(rect(0.0f32, 95.5f32, 1040.0f32, 151.0f32), col_mid_band_a(), col_mid_band_b(), 0.0f32)
+    // Band 3: Recessed lower keyboard sub-panel (`#d2d2cc`)
+    c.fill_rrect_vgrad(rect(0.0f32, 246.5f32, 1040.0f32, 229.0f32), col_bot_band_a(), col_bot_band_b(), 0.0f32)
+    // Front rim (`#aeaea9`)
+    c.fill_rrect(rect(0.0f32, 475.5f32, 1040.0f32, 24.5f32), col_front_rim(), 0.0f32)
+
+    // Hairline dividers with subtle brushed-aluminum specular edge
+    c.fill_rrect(rect(0.0f32, 95.0f32, 1040.0f32, 1.3f32), col_seam(), 0.0f32)
+    c.fill_rrect(rect(0.0f32, 96.3f32, 1040.0f32, 0.8f32), rgba(244u8, 244u8, 240u8, 90u8), 0.0f32)
+
+    c.fill_rrect(rect(0.0f32, 246.0f32, 1040.0f32, 1.0f32), rgb(164u8, 164u8, 159u8), 0.0f32)
+    c.fill_rrect(rect(0.0f32, 247.0f32, 1040.0f32, 1.0f32), rgba(248u8, 248u8, 245u8, 115u8), 0.0f32)
+
+    c.fill_rrect(rect(0.0f32, 475.0f32, 1040.0f32, 1.0f32), col_seam(), 0.0f32)
+}
+
+priv fn draw_branding(mut c: blood_dsp_ui.canvas.Canvas2D) {
+    draw_label(mut c, 69.0f32, 63.0f32, "roland", 14.5f32, col_ink(), blood_dsp_ui.canvas.ALIGN_LEFT, true)
+    draw_label(mut c, 974.0f32, 63.0f32, "Bass Line", 15.2f32, col_ink(), blood_dsp_ui.canvas.ALIGN_RIGHT, true)
+    draw_label(mut c, 719.0f32, 166.5f32, "TB-303", 13.5f32, col_ink(), blood_dsp_ui.canvas.ALIGN_LEFT, true)
+    draw_label(mut c, 719.0f32, 195.0f32, "Computer Controlled", 9.0f32, col_ink(), blood_dsp_ui.canvas.ALIGN_LEFT, false)
+}
+
+priv fn draw_switch_well(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    r: blood_dsp_ui.scene.Rect,
+    right: bool,
+    hovered: bool,
+) {
+    c.fill_rrect(r, if hovered { rgb(38u8, 38u8, 38u8) } else { col_well() }, 2.2f32)
+    c.stroke_rrect(r, rgba(0u8, 0u8, 0u8, 90u8), 2.2f32, 0.8f32)
+    let half = r.w * 0.5f32
+    let cx = r.x + (if right { 1.5f32 } else { 0.5f32 }) * half
+    c.fill_rrect(rect(cx - 4.0f32, r.bottom() - 4.4f32, 8.0f32, 2.4f32), col_orange(), 1.0f32)
+}
+
+priv fn draw_waveform_switch(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+) {
+    let r = waveform_rect()
+    let square = get_plain(store, example.threeohthree.PARAM_WAVEFORM) >= 0.5
+    let hov = is_over(ui, r)
+    draw_switch_well(mut ui.canvas, r, square, hov)
+
+    let half = r.w * 0.5f32
+    let cy = r.cy() - 1.5f32
+    let off = fade(col_chrome(), 0.45f32)
+
+    // Saw glyph (left half)
+    ui.canvas.begin_path()
+    ui.canvas.move_to(r.x + 6.0f32, cy + 3.2f32)
+    ui.canvas.line_to(r.x + half - 5.5f32, cy - 3.2f32)
+    ui.canvas.line_to(r.x + half - 5.5f32, cy + 3.2f32)
+    ui.canvas.close_path()
+    ui.canvas.fill_path_solid(if square { off } else { col_chrome() })
+
+    // Square glyph (right half)
+    ui.canvas.begin_path()
+    ui.canvas.move_to(r.x + half + 5.5f32, cy + 3.2f32)
+    ui.canvas.line_to(r.x + half + 5.5f32, cy - 3.2f32)
+    ui.canvas.line_to(r.right() - 6.0f32, cy - 3.2f32)
+    ui.canvas.line_to(r.right() - 6.0f32, cy + 3.2f32)
+    ui.canvas.stroke_path(if square { col_chrome() } else { off }, 1.4f32, false)
+
+    draw_label(mut ui.canvas, r.cx(), r.y - 6.5f32, "WAVEFORM", 7.8f32, col_ink(), blood_dsp_ui.canvas.ALIGN_CENTER, false)
+    add_hit(mut ui, r, HIT_WAVEFORM, 0i32)
+}
+
+priv fn draw_sync_switch(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+) {
+    let r = sync_rect()
+    let host = get_plain(store, example.threeohthree.PARAM_TEMPO_SYNC) >= 0.5
+    let hov = is_over(ui, r)
+    draw_switch_well(mut ui.canvas, r, !host, hov)
+
+    let half = r.w * 0.5f32
+    let cy = r.cy() - 1.5f32
+    let off = fade(col_white_print(), 0.45f32)
+    draw_label(mut ui.canvas, r.x + half * 0.5f32, cy, "HOST", 7.0f32, if host { col_white_print() } else { off }, blood_dsp_ui.canvas.ALIGN_CENTER, false)
+    draw_label(mut ui.canvas, r.x + half * 1.5f32, cy, "INT", 7.0f32, if host { off } else { col_white_print() }, blood_dsp_ui.canvas.ALIGN_CENTER, false)
+    draw_label(mut ui.canvas, r.cx(), r.y - 7.0f32, "SYNC", 7.8f32, col_ink(), blood_dsp_ui.canvas.ALIGN_CENTER, false)
+    add_hit(mut ui, r, HIT_SYNC, 0i32)
+}
+
+priv fn draw_fluted_knob(
+    mut ui: ThreeOhThreeUiState,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    param_id: u32,
+    caption: str,
+    val_text: str,
+    norm: f32,
+    large: bool,
+    pale_pointer: bool,
+) {
+    let pid_i = param_id.to_i32()
+    let hr = rad + 12.0f32
+    let hit_r = rect(cx - hr, cy - hr, hr * 2.0f32, hr * 2.0f32)
+    let dragged = ui.drag_kind == HIT_KNOB && ui.drag_id == pid_i
+    let hovered = dragged || is_over(ui, hit_r)
+
+    // Soft drop shadow + dark well + chrome rim + silver cap
+    ui.canvas.set_shadow(0.0f32, 2.2f32, 4.5f32, rgba(0u8, 0u8, 0u8, 60u8))
+    ui.canvas.fill_circle(cx, cy, rad + 7.2f32, col_well())
+    ui.canvas.clear_shadow()
+
+    ui.canvas.stroke_circle(cx, cy, rad + 4.5f32, col_chrome(), 3.0f32)
+    ui.canvas.stroke_circle(cx, cy, rad + 2.4f32, rgb(32u8, 31u8, 29u8), 1.0f32)
+    ui.canvas.fill_circle_vgrad(
+        cx, cy, rad,
+        if hovered { rgb(222u8, 222u8, 218u8) } else { col_knob_top_a() },
+        if hovered { rgb(202u8, 202u8, 198u8) } else { col_knob_top_b() },
+    )
+
+    // 48-flute knurled skirt packed into a single stroke_path command
+    let inner = rad * 0.80f32
+    let outer = rad * 0.99f32
+    ui.canvas.begin_path()
+    let k = 0i32
+    while k < 48i32 {
+        let a = k.to_f32() * 2.0f32 * PI / 48.0f32
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        ui.canvas.move_to(cx + ca * inner, cy + sa * inner)
+        ui.canvas.line_to(cx + ca * outer, cy + sa * outer)
+        k = k + 1i32
+    }
+    ui.canvas.stroke_path(col_knob_skirt(), 0.75f32, false)
+
+    // Radial tick ring (11 marks on small knobs, 21 marks on large knobs)
+    let tick_r = rad + 9.6f32
+    let marks = if large { 20i32 } else { 10i32 }
+    let strong = if large { 10i32 } else { 5i32 }
+    // Minor ticks in one path
+    ui.canvas.begin_path()
+    let ti = 0i32
+    while ti <= marks {
+        if (ti % strong) != 0i32 {
+            let a = KNOB_START + KNOB_RANGE * ti.to_f32() / marks.to_f32()
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            ui.canvas.move_to(cx + ca * tick_r, cy + sa * tick_r)
+            ui.canvas.line_to(cx + ca * (tick_r + 2.4f32), cy + sa * (tick_r + 2.4f32))
+        }
+        ti = ti + 1i32
+    }
+    ui.canvas.stroke_path(col_ink(), 0.95f32, false)
+    // Major ticks in one path
+    ui.canvas.begin_path()
+    let tj = 0i32
+    while tj <= marks {
+        if (tj % strong) == 0i32 {
+            let a = KNOB_START + KNOB_RANGE * tj.to_f32() / marks.to_f32()
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            ui.canvas.move_to(cx + ca * tick_r, cy + sa * tick_r)
+            ui.canvas.line_to(cx + ca * (tick_r + 4.1f32), cy + sa * (tick_r + 4.1f32))
+        }
+        tj = tj + 1i32
+    }
+    ui.canvas.stroke_path(col_ink(), 1.45f32, false)
+
+    // Pointer line
+    let pa = KNOB_START + KNOB_RANGE * blood_dsp_core.math.clamp_f32(norm, 0.0f32, 1.0f32)
+    let pca = std.f32.cos(pa)
+    let psa = std.f32.sin(pa)
+    let pcol = if dragged { col_orange() } else if pale_pointer { rgb(148u8, 146u8, 142u8) } else { rgb(56u8, 54u8, 50u8) }
+    ui.canvas.line_round(
+        cx + pca * rad * 0.28f32, cy + psa * rad * 0.28f32,
+        cx + pca * rad * 0.86f32, cy + psa * rad * 0.86f32,
+        pcol, if dragged { 2.8f32 } else { 2.3f32 },
+    )
+
+    // Caption above, formatted live value below
+    let cap_y = if large { cy - rad - 26.5f32 } else { cy - rad - 23.0f32 }
+    let val_y = if large { cy + rad + 23.5f32 } else { cy + rad + 17.5f32 }
+    draw_label(mut ui.canvas, cx, cap_y, caption, 8.3f32, col_ink(), blood_dsp_ui.canvas.ALIGN_CENTER, false)
+    draw_mono(mut ui.canvas, cx, val_y, val_text, 8.8f32, if dragged { col_ink() } else { col_val_ink() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+
+    add_hit(mut ui, hit_r, HIT_KNOB, pid_i)
+}
+
+priv fn draw_pointer_bar_switch(
+    mut ui: ThreeOhThreeUiState,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    hit_kind: u32,
+    caption: str,
+    val_text: str,
+    positions: i32,
+    first_deg: f32,
+    step_deg: f32,
+    selected: i32,
+) {
+    let hr = rad + 12.0f32
+    let hit_r = rect(cx - hr, cy - hr, hr * 2.0f32, hr * 2.0f32)
+    let dragged = ui.drag_kind == hit_kind
+    let hovered = dragged || is_over(ui, hit_r)
+
+    ui.canvas.set_shadow(0.0f32, 2.2f32, 4.5f32, rgba(0u8, 0u8, 0u8, 60u8))
+    ui.canvas.fill_circle(cx, cy, rad + 7.2f32, col_well())
+    ui.canvas.clear_shadow()
+
+    ui.canvas.stroke_circle(cx, cy, rad + 4.5f32, col_chrome(), 3.0f32)
+    ui.canvas.fill_circle_vgrad(
+        cx, cy, rad,
+        if hovered { rgb(222u8, 222u8, 218u8) } else { col_knob_top_a() },
+        if hovered { rgb(202u8, 202u8, 198u8) } else { col_knob_top_b() },
+    )
+
+    // Position dots around collar
+    let dot_r = rad + 11.5f32
+    let i = 0i32
+    while i < positions {
+        let a = clock_angle(first_deg + step_deg * i.to_f32())
+        let dx = cx + std.f32.cos(a) * dot_r
+        let dy = cy + std.f32.sin(a) * dot_r
+        ui.canvas.fill_circle(dx, dy, if i == selected { 2.3f32 } else { 1.45f32 }, col_ink())
+        i = i + 1i32
+    }
+
+    // Rotated chamfered-rounded tactile pointer bar across cap diameter
+    let sel_a = clock_angle(first_deg + step_deg * selected.to_f32())
+    let ca = std.f32.cos(sel_a)
+    let sa = std.f32.sin(sel_a)
+    let nx = -sa
+    let ny = ca
+    let len = rad * 0.94f32
+    let hw = rad * 0.23f32
+    let ch = 2.0f32
+
+    ui.canvas.begin_path()
+    ui.canvas.move_to(cx - ca * (len - ch) + nx * hw, cy - sa * (len - ch) + ny * hw)
+    ui.canvas.line_to(cx + ca * (len - ch) + nx * hw, cy + sa * (len - ch) + ny * hw)
+    ui.canvas.line_to(cx + ca * len + nx * (hw - ch), cy + sa * len + ny * (hw - ch))
+    ui.canvas.line_to(cx + ca * len - nx * (hw - ch), cy + sa * len - ny * (hw - ch))
+    ui.canvas.line_to(cx + ca * (len - ch) - nx * hw, cy + sa * (len - ch) - ny * hw)
+    ui.canvas.line_to(cx - ca * (len - ch) - nx * hw, cy - sa * (len - ch) - ny * hw)
+    ui.canvas.line_to(cx - ca * len - nx * (hw - ch), cy - sa * len - ny * (hw - ch))
+    ui.canvas.line_to(cx - ca * len + nx * (hw - ch), cy - sa * len + ny * (hw - ch))
+    ui.canvas.close_path()
+    ui.canvas.fill_path_solid(if hovered { rgb(232u8, 232u8, 228u8) } else { rgb(222u8, 222u8, 219u8) })
+    ui.canvas.stroke_path(col_knob_skirt(), 1.0f32, true)
+
+    // Pointing tip notch
+    ui.canvas.line_round(
+        cx + ca * len * 0.44f32, cy + sa * len * 0.44f32,
+        cx + ca * len * 0.86f32, cy + sa * len * 0.86f32,
+        if dragged { col_orange() } else { rgb(56u8, 54u8, 50u8) },
+        2.1f32,
+    )
+
+    draw_label(mut ui.canvas, cx, cy - rad - 26.5f32, caption, 8.3f32, col_ink(), blood_dsp_ui.canvas.ALIGN_CENTER, false)
+    draw_mono(mut ui.canvas, cx, cy + rad + 23.5f32, val_text, 8.5f32, if dragged { col_ink() } else { col_val_ink() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+
+    add_hit(mut ui, hit_r, hit_kind, 0i32)
+}
+
+priv fn draw_led(mut c: blood_dsp_ui.canvas.Canvas2D, cx: f32, cy: f32, lit: bool) {
+    // Bezel ring
+    c.fill_circle(cx, cy, 4.5f32, rgba(50u8, 48u8, 46u8, 70u8))
+    if lit {
+        // Soft translucent outer halo
+        c.fill_circle_radial(cx, cy, 9.2f32, 1.5f32, 9.2f32, fade(col_led_lit(), 0.36f32), fade(col_led_lit(), 0.0f32))
+        // Core crimson LED glow via OP_SET_SHADOW!
+        c.set_shadow(0.0f32, 0.0f32, 7.5f32, rgba(255u8, 30u8, 50u8, 225u8))
+        c.fill_circle(cx, cy, 3.85f32, col_led_lit())
+        c.clear_shadow()
+        c.fill_circle(cx - 1.15f32, cy - 1.15f32, 1.15f32, rgba(255u8, 238u8, 240u8, 215u8))
+    } else {
+        c.fill_circle(cx, cy, 3.75f32, col_led_off())
+        c.fill_circle(cx - 1.15f32, cy - 1.15f32, 1.0f32, fade(col_white_print(), 0.28f32))
+    }
+}
+
+priv fn draw_keys_and_leds(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+) {
+    // Determine which step drives the panel note/attribute LEDs:
+    // - In PATTERN PLAY while playing: live playhead marches LEDs!
+    // - In LIVE mode with held key: held live note lights up!
+    // - Otherwise: selected edit_step drives LEDs!
+    let running = get_plain(store, example.threeohthree.PARAM_RUN) >= 0.5
+    let display_step = if ui.rotary_mode == ROTARY_PLAY && running && ui.playhead_step >= 0i32 && ui.playhead_step < ui.pattern.step_count() {
+        ui.playhead_step
+    } else {
+        ui.edit_step
+    }
+    let disp_s = blood_dsp_synth.sequencer.clamp_i32(display_step, 0i32, 15i32)
+    let disp_time = ui.pattern.time[disp_s.to_u64()]
+    let disp_pidx = ui.pattern.pitch_index_at(disp_s)
+    let has_entry = disp_pidx >= 0i32
+    let entry = if has_entry { ui.pattern.pitch[disp_pidx.to_u64()] } else { blood_dsp_synth.sequencer.PitchEntry.default() }
+    let active_note_key = if ui.rotary_mode == ROTARY_LIVE && ui.held_live_note >= 60i32 && ui.held_live_note <= 72i32 {
+        ui.held_live_note - 60i32
+    } else if has_entry {
+        entry.key
+    } else {
+        -1i32
+    }
+
+    // Draw all 24 keys (white/aluminum pass first, then dark charcoal raised black keys)
+    let pass = 0i32
+    while pass < 2i32 {
+        let want_black = pass == 1i32
+        let i = 0i32
+        while i < 24i32 {
+            let kg = key_geom(i)
+            if kg.black == want_black {
+                let hovered = is_over(ui, kg.rect)
+                let pressed = ui.pressed_key == i
+                let is_cur_note = kg.role == KEY_ROLE_NOTE && kg.note == active_note_key
+
+                let face = if kg.black {
+                    if pressed { rgb(24u8, 24u8, 26u8) }
+                    else if is_cur_note { rgb(70u8, 70u8, 74u8) }
+                    else if hovered { rgb(56u8, 56u8, 58u8) }
+                    else { col_key_black() }
+                } else {
+                    if pressed { rgb(160u8, 160u8, 156u8) }
+                    else if is_cur_note { col_key_active() }
+                    else if hovered { rgb(200u8, 200u8, 196u8) }
+                    else { col_key_face() }
+                }
+
+                if kg.black && !pressed {
+                    ui.canvas.set_shadow(0.0f32, 2.0f32, 3.5f32, rgba(0u8, 0u8, 0u8, 55u8))
+                }
+                ui.canvas.fill_rrect(kg.rect, face, 2.8f32)
+                if kg.black && !pressed {
+                    ui.canvas.clear_shadow()
+                }
+                ui.canvas.stroke_rrect(kg.rect, col_key_border(), 2.8f32, 0.85f32)
+
+                // Top specular bevel edge
+                if !pressed {
+                    ui.canvas.fill_rrect(
+                        rect(kg.rect.x + 2.8f32, kg.rect.y + 1.0f32, kg.rect.w - 5.6f32, 1.0f32),
+                        fade(col_white_print(), if kg.black { 0.18f32 } else { 0.55f32 }),
+                        0.0f32,
+                    )
+                }
+
+                let lbl = key_label(i, ui.edit_mode)
+                if kg.role == KEY_ROLE_NOTE {
+                    draw_label(
+                        mut ui.canvas, kg.rect.cx(), kg.rect.bottom() - 8.5f32,
+                        lbl, 8.6f32, if kg.black { col_white_print() } else { col_ink() },
+                        blood_dsp_ui.canvas.ALIGN_CENTER, false,
+                    )
+                } else {
+                    // Function key legends sit cleanly above their LED (or key cap if no LED)
+                    let ly = if kg.rect.y > 350.0f32 {
+                        344.0f32
+                    } else if kg.led_idx >= 0i32 {
+                        let (_, led_y) = led_pos(kg.led_idx)
+                        led_y - 11.5f32
+                    } else {
+                        kg.rect.y - 9.0f32
+                    }
+                    draw_label(mut ui.canvas, kg.rect.cx(), ly, lbl, 7.6f32, col_ink(), blood_dsp_ui.canvas.ALIGN_CENTER, false)
+                }
+
+                add_hit(mut ui, kg.rect, HIT_KEY, i)
+            }
+            i = i + 1i32
+        }
+        pass = pass + 1i32
+    }
+
+    // Draw all 21 LEDs with glowing crimson OP_SET_SHADOW halo
+    let time_mode = ui.edit_mode == EDIT_TIME
+    let li = 0i32
+    while li < 21i32 {
+        let lit = if li < 13i32 {
+            active_note_key == li
+        } else if li == 13i32 {
+            if time_mode { disp_time == blood_dsp_synth.sequencer.StepTime.Note } else { has_entry && entry.octave < 0i32 }
+        } else if li == 14i32 {
+            if time_mode { disp_time == blood_dsp_synth.sequencer.StepTime.Tie } else { has_entry && entry.octave > 0i32 }
+        } else if li == 15i32 {
+            if time_mode { disp_time == blood_dsp_synth.sequencer.StepTime.Rest } else { has_entry && entry.accent }
+        } else if li == 16i32 {
+            !time_mode && has_entry && entry.slide
+        } else if li == 17i32 {
+            !time_mode
+        } else if li == 18i32 {
+            time_mode
+        } else if li == 19i32 {
+            ui.pattern.triplet
+        } else {
+            running
+        }
+        let (lx, ly) = led_pos(li)
+        draw_led(mut ui.canvas, lx, ly, lit)
+        li = li + 1i32
+    }
+}
+
+priv fn draw_step_strip(mut ui: ThreeOhThreeUiState) {
+    let count = ui.pattern.step_count()
+    let playing = ui.playhead_step
+    let beat_div = if ui.pattern.triplet { 3i32 } else { 4i32 }
+
+    let step = 0i32
+    while step < 16i32 {
+        let r = step_cell_rect(step)
+        let beat = (step % beat_div) == 0i32
+        let active = step < count
+        let num_col = fade(col_ink(), if !active { 0.30f32 } else if beat { 0.90f32 } else { 0.50f32 })
+        draw_label(mut ui.canvas, r.cx(), 469.5f32, int_str(step + 1i32), 7.2f32, num_col, blood_dsp_ui.canvas.ALIGN_CENTER, beat)
+
+        if !active {
+            ui.canvas.stroke_rrect(r, rgb(140u8, 140u8, 136u8), 2.0f32, 1.0f32)
+            step = step + 1i32
+            continue
+        }
+
+        let is_play = step == playing
+        let hov = is_over(ui, r)
+        let bg = if is_play { col_step_play() } else if hov { rgb(66u8, 66u8, 64u8) } else { col_step_bg() }
+        ui.canvas.fill_rrect(r, bg, 2.0f32)
+
+        // Subtle crimson playhead LED glow dot on currently sounding step
+        if is_play {
+            ui.canvas.set_shadow(0.0f32, 0.0f32, 5.0f32, rgba(255u8, 30u8, 50u8, 220u8))
+            ui.canvas.fill_circle(r.cx(), r.y + 2.2f32, 2.1f32, col_led_lit())
+            ui.canvas.clear_shadow()
+        }
+
+        let tm = ui.pattern.time[step.to_u64()]
+        let pidx = ui.pattern.pitch_index_at(step)
+        if tm == blood_dsp_synth.sequencer.StepTime.Note && pidx >= 0i32 {
+            let pe = ui.pattern.pitch[pidx.to_u64()]
+            draw_mono(mut ui.canvas, r.x + 4.5f32, r.cy() + 0.5f32, format_midi_note(pe.midi_note()), 8.5f32, col_white_print(), blood_dsp_ui.canvas.ALIGN_LEFT)
+            if pe.accent {
+                ui.canvas.fill_rrect(rect(r.right() - 8.5f32, r.y + 2.8f32, 5.2f32, 5.2f32), col_orange(), 1.0f32)
+            }
+            if pe.slide {
+                ui.canvas.line_round(r.right() - 9.0f32, r.bottom() - 3.2f32, r.right() - 3.2f32, r.bottom() - 7.8f32, col_white_print(), 1.55f32)
+            }
+        } else if tm == blood_dsp_synth.sequencer.StepTime.Tie && pidx >= 0i32 {
+            ui.canvas.fill_rrect(rect(r.x - 1.5f32, r.cy() - 1.0f32, r.w * 0.56f32 + 1.5f32, 2.0f32), fade(col_white_print(), 0.78f32), 0.5f32)
+        } else {
+            ui.canvas.fill_circle(r.cx(), r.cy(), 1.6f32, fade(col_white_print(), 0.42f32))
+        }
+
+        if step == ui.edit_step {
+            ui.canvas.stroke_rrect(r, col_orange(), 2.0f32, 1.8f32)
+        }
+        add_hit(mut ui, r, HIT_STEP, step)
+        step = step + 1i32
+    }
+
+    // Left & right edit-step status readouts on the front rim
+    let mid_y = 487.5f32
+    draw_mono(mut ui.canvas, 98.0f32, mid_y, format_step_label(ui.edit_step), 8.5f32, col_ink(), blood_dsp_ui.canvas.ALIGN_RIGHT)
+
+    let es = blood_dsp_synth.sequencer.clamp_i32(ui.edit_step, 0i32, 15i32)
+    let etm = ui.pattern.time[es.to_u64()]
+    let epidx = ui.pattern.pitch_index_at(es)
+    let status = if etm == blood_dsp_synth.sequencer.StepTime.Note && epidx >= 0i32 {
+        let nm = format_midi_note(ui.pattern.pitch[epidx.to_u64()].midi_note())
+        "${nm} NOTE"
+    } else if etm == blood_dsp_synth.sequencer.StepTime.Tie && epidx >= 0i32 {
+        "TIE"
+    } else {
+        "REST"
+    }
+    draw_mono(mut ui.canvas, 942.0f32, mid_y, status, 8.5f32, col_ink(), blood_dsp_ui.canvas.ALIGN_LEFT)
+}
+
+// ============================================================================
+// Dirty-State Signature & Full Retina Canvas2D Frame Builder
+// ============================================================================
+
+@overflow(wrap)
+priv fn sig_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x1000_0000_01B3u64
+}
+
+priv fn compute_state_signature(
+    ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    playhead_step: i32,
+    live_tempo_x10: u32,
+) -> u64 {
+    let h = 0xCBF2_9CE4_8422_2325u64
+    let i = 0u32
+    while i < example.threeohthree.PARAM_COUNT {
+        let nm = get_norm(store, i)
+        h = sig_mix(h, nm.to_bits().to_u64())
+        i = i + 1u32
+    }
+    h = sig_mix(h, playhead_step.to_u64())
+    h = sig_mix(h, live_tempo_x10.to_u64())
+    h = sig_mix(h, ui.pattern_rev.to_u64())
+    h = sig_mix(h, ui.edit_step.to_u64() | (ui.edit_mode.to_u64() << 8u64) | (ui.rotary_mode.to_u64() << 16u64) | (ui.group_idx.to_u64() << 24u64))
+    h = sig_mix(h, ui.drag_kind.to_u64() | (ui.drag_id.to_u64() << 16u64))
+    h = sig_mix(h, ui.pressed_key.to_u64() | (ui.held_live_note.to_u64() << 16u64))
+    let hov = if ui.drag_kind != HIT_NONE {
+        HitTarget { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), kind: ui.drag_kind, id: ui.drag_id }
+    } else if ui.hits.len() > 0u64 {
+        find_hit(ui, ui.mx, ui.my)
+    } else {
+        HitTarget { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), kind: HIT_NONE, id: -1i32 }
+    }
+    h = sig_mix(h, hov.kind.to_u64() | (hov.id.to_u64() << 16u64))
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Builds the full Tier-2 Retina `Canvas2D` command list.
+/// Returns `false` immediately when idle / visually unchanged, `true` on any visual update!
+pub fn ThreeOhThreeUiState.build_canvas(
+    mut ui: ThreeOhThreeUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    playhead_step: i32,
+    live_tempo_x10: u32,
+) -> bool {
+    let sig = compute_state_signature(ui, store, playhead_step, live_tempo_x10)
+    if ui.has_built && sig == ui.last_state_sig {
+        return false
+    }
+
+    ui.playhead_step = playhead_step
+    ui.live_tempo_x10 = live_tempo_x10
+    ui.hits.clear()
+    ui.canvas.clear(GUI_W, GUI_H)
+
+    // 1. 3-band brushed silver-aluminum faceplate & Roland / TB-303 typography
+    draw_faceplate(mut ui.canvas)
+    draw_branding(mut ui.canvas)
+
+    // 2. Top row: WAVEFORM switch + 6 fluted tone knobs
+    draw_waveform_switch(mut ui, store)
+    let k = 0i32
+    while k < 6i32 {
+        let pid = tone_knob_param(k)
+        let norm = get_norm(store, pid)
+        let plain = get_plain(store, pid)
+        draw_fluted_knob(
+            mut ui, tone_knob_cx(k), 52.5f32, 15.2f32,
+            pid, tone_knob_caption(k), format_param_value(pid, plain),
+            norm, false, false,
+        )
+        k = k + 1i32
+    }
+
+    // 3. Middle row: SYNC switch + TEMPO + TRACK/PATT.GROUP + MODE + VOLUME
+    draw_sync_switch(mut ui, store)
+    let synced = get_plain(store, example.threeohthree.PARAM_TEMPO_SYNC) >= 0.5
+    let tempo_txt = if synced {
+        if live_tempo_x10 > 10u32 {
+            let bpm = fixed_1_str(live_tempo_x10.to_f64() * 0.1, false)
+            "HOST ${bpm}"
+        } else {
+            "HOST"
+        }
+    } else {
+        format_param_value(example.threeohthree.PARAM_TEMPO, get_plain(store, example.threeohthree.PARAM_TEMPO))
+    }
+    draw_fluted_knob(
+        mut ui, mx(44.01f32), 181.0f32, 25.5f32,
+        example.threeohthree.PARAM_TEMPO, "TEMPO", tempo_txt,
+        get_norm(store, example.threeohthree.PARAM_TEMPO), true, synced,
+    )
+
+    draw_pointer_bar_switch(
+        mut ui, mx(89.23f32), 181.0f32, 25.5f32,
+        HIT_GROUP, "TRACK / PATT.GROUP", group_label(ui.group_idx),
+        7i32, -105.0f32, 30.0f32, ui.group_idx,
+    )
+
+    // MODE switch: PLAY (45 deg), LIVE (90 deg), WRITE (135 deg — default matching threeohthree.png!)
+    let mode_dot = if ui.rotary_mode == ROTARY_PLAY { 0i32 } else if ui.rotary_mode == ROTARY_LIVE { 1i32 } else { 2i32 }
+    draw_pointer_bar_switch(
+        mut ui, mx(134.16f32), 181.0f32, 25.5f32,
+        HIT_MODE, "MODE", rotary_mode_label(ui.rotary_mode),
+        3i32, 45.0f32, 45.0f32, mode_dot,
+    )
+
+    draw_fluted_knob(
+        mut ui, mx(262.30f32), 181.0f32, 25.5f32,
+        example.threeohthree.PARAM_VOLUME, "VOLUME",
+        format_param_value(example.threeohthree.PARAM_VOLUME, get_plain(store, example.threeohthree.PARAM_VOLUME)),
+        get_norm(store, example.threeohthree.PARAM_VOLUME), true, false,
+    )
+
+    // 4. Lower keybed + function keys + 21 glowing crimson LEDs
+    draw_keys_and_leds(mut ui, store)
+
+    // 5. Bottom 16-step dark charcoal pattern strip
+    draw_step_strip(mut ui)
+
+    // Cursor hint
+    let cur_hit = if ui.drag_kind != HIT_NONE {
+        HitTarget { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), kind: ui.drag_kind, id: ui.drag_id }
+    } else {
+        find_hit(ui, ui.mx, ui.my)
+    }
+    ui.canvas.cursor = cursor_for_hit(cur_hit)
+
+    ui.has_built = true
+    ui.last_state_sig = compute_state_signature(ui, store, playhead_step, live_tempo_x10)
+    let h = ui.canvas.content_hash()
+    if h == ui.last_hash { return false }
+    ui.last_hash = h
+    true
+}

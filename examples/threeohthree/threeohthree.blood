@@ -294,19 +294,97 @@ pub fn ThreeOhThreeDsp.tick(mut d: ThreeOhThreeDsp) -> (f32, f32) {
     (out, out)
 }
 
+// --- Lock-Free Atomic Pattern Sync (UI -> RT Audio, zero-alloc on RT thread) ---
+pub struct PatternSync {
+    pub slots: Vec<std.sync.Atomic<u32>> // 0..15 packed steps, 16 meta, 17 generation
+}
+
+priv fn pack_step_u32(pat: blood_dsp_synth.sequencer.StepPattern, idx: u64) -> u32 {
+    let tm = match pat.time[idx] {
+        .Note => 0u32
+        .Tie => 1u32
+        .Rest => 2u32
+    }
+    let e = pat.pitch[idx].clamped()
+    let key = e.key.to_u32() & 15u32
+    let oct = (e.octave + 1i32).to_u32() & 3u32
+    let acc = if e.accent { 1u32 } else { 0u32 }
+    let sld = if e.slide { 1u32 } else { 0u32 }
+    tm | (key << 2u32) | (oct << 6u32) | (acc << 8u32) | (sld << 9u32)
+}
+
+pub fn PatternSync.new(pat: blood_dsp_synth.sequencer.StepPattern) -> PatternSync {
+    let slots = std.Vec.zeroed_atomic_u32(18u64)
+    let i = 0u64
+    while i < 16u64 {
+        slots[i].store(pack_step_u32(pat, i), std.sync.Ordering.Relaxed)
+        i = i + 1u64
+    }
+    let meta = (if pat.triplet { 1u32 } else { 0u32 }) | ((pat.step_count().to_u32() & 31u32) << 1u32)
+    slots[16].store(meta, std.sync.Ordering.Relaxed)
+    slots[17].store(0u32, std.sync.Ordering.Release)
+    PatternSync { slots }
+}
+
+pub fn PatternSync.publish(ps: PatternSync, pat: blood_dsp_synth.sequencer.StepPattern) {
+    let i = 0u64
+    while i < 16u64 {
+        ps.slots[i].store(pack_step_u32(pat, i), std.sync.Ordering.Relaxed)
+        i = i + 1u64
+    }
+    let meta = (if pat.triplet { 1u32 } else { 0u32 }) | ((pat.step_count().to_u32() & 31u32) << 1u32)
+    ps.slots[16].store(meta, std.sync.Ordering.Relaxed)
+    let _ = ps.slots[17].fetch_add(1u32, std.sync.Ordering.Release)
+}
+
+pub fn PatternSync.generation(ps: PatternSync) -> u32 {
+    ps.slots[17].load(std.sync.Ordering.Acquire)
+}
+
+pub fn PatternSync.unpack(ps: PatternSync) -> blood_dsp_synth.sequencer.StepPattern {
+    let pat = blood_dsp_synth.sequencer.StepPattern.default()
+    let meta = ps.slots[16].load(std.sync.Ordering.Relaxed)
+    pat.triplet = (meta & 1u32) != 0u32
+    let sc = ((meta >> 1u32) & 31u32).to_i32()
+    pat.steps = blood_dsp_synth.sequencer.clamp_i32(sc, 1i32, if pat.triplet { 12i32 } else { 16i32 })
+    let i = 0u64
+    while i < 16u64 {
+        let w = ps.slots[i].load(std.sync.Ordering.Relaxed)
+        let td = w & 3u32
+        pat.time[i] = if td == 0u32 { blood_dsp_synth.sequencer.StepTime.Note }
+            else if td == 1u32 { blood_dsp_synth.sequencer.StepTime.Tie }
+            else { blood_dsp_synth.sequencer.StepTime.Rest }
+        let raw_entry = blood_dsp_synth.sequencer.PitchEntry {
+            key: ((w >> 2u32) & 15u32).to_i32()
+            octave: ((w >> 6u32) & 3u32).to_i32() - 1i32
+            accent: ((w >> 8u32) & 1u32) != 0u32
+            slide: ((w >> 9u32) & 1u32) != 0u32
+        }
+        pat.pitch[i] = raw_entry.clamped()
+        i = i + 1u64
+    }
+    pat
+}
+
 // --- Shared + Audio Pair for C-ABI Plugin ---
 pub struct ThreeOhThreeShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub active_step: std.sync.Shared<std.sync.Atomic<u32>>
+    pub live_tempo_x10: std.sync.Shared<std.sync.Atomic<u32>>
     pub peak: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub pattern_sync: std.sync.Shared<PatternSync>
+    pub ui: Vec<example.threeohthree.ui.ThreeOhThreeUiState>
 }
 
 pub linear struct ThreeOhThreeAudio {
     pub is_sentinel: bool
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
     pub active_step: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub live_tempo_x10: Option<std.sync.Shared<std.sync.Atomic<u32>>>
     pub peak: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
+    pub pattern_sync: Option<std.sync.Shared<PatternSync>>
     pub last_gen: u64
+    pub last_pattern_gen: u32
     pub dsp: ThreeOhThreeDsp
 }
 
@@ -320,20 +398,28 @@ pub fn create_pair() -> (ThreeOhThreeShared, ThreeOhThreeAudio) {
         i = i + 1u32
     }
     let sh_st = std.sync.Shared.new(move st)
-    let sh_step = std.sync.Shared.new(std.sync.Atomic.new(0u32))
+    let sh_step = std.sync.Shared.new(std.sync.Atomic.new(0xFFFF_FFFFu32))
+    let sh_tempo = std.sync.Shared.new(std.sync.Atomic.new(0u32))
     let sh_pk = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
+    let sh_pat = std.sync.Shared.new(PatternSync.new(default_acid_pattern()))
     (
         ThreeOhThreeShared {
             store: std.sync.Shared.share(sh_st)
             active_step: std.sync.Shared.share(sh_step)
+            live_tempo_x10: std.sync.Shared.share(sh_tempo)
             peak: std.sync.Shared.share(sh_pk)
+            pattern_sync: std.sync.Shared.share(sh_pat)
+            ui: Vec.with_capacity<example.threeohthree.ui.ThreeOhThreeUiState>(1u64)
         },
         ThreeOhThreeAudio {
             is_sentinel: false
             store: .Some(move sh_st)
             active_step: .Some(move sh_step)
+            live_tempo_x10: .Some(move sh_tempo)
             peak: .Some(move sh_pk)
+            pattern_sync: .Some(move sh_pat)
             last_gen: 0u64
+            last_pattern_gen: 0u32
             dsp: ThreeOhThreeDsp.new(48000.0)
         }
     )
@@ -344,24 +430,60 @@ pub fn ThreeOhThreeAudio.empty_sentinel() -> ThreeOhThreeAudio {
         is_sentinel: true
         store: .None
         active_step: .None
+        live_tempo_x10: .None
         peak: .None
+        pattern_sync: .None
         last_gen: 0u64
+        last_pattern_gen: 0u32
         dsp: ThreeOhThreeDsp.new(48000.0)
     }
 }
 
 pub fn ThreeOhThreeShared.destroy(move s: ThreeOhThreeShared) {
-    let ThreeOhThreeShared { store, active_step, peak } = move s
+    let ThreeOhThreeShared { store, active_step, live_tempo_x10, peak, pattern_sync, ui } = move s
+    let _ = move ui
     store.release()
     active_step.release()
+    live_tempo_x10.release()
     peak.release()
+    pattern_sync.release()
 }
 
 pub fn ThreeOhThreeAudio.destroy(move a: ThreeOhThreeAudio) {
-    let ThreeOhThreeAudio { is_sentinel: _, store, active_step, peak, last_gen: _, dsp: _ } = move a
+    let ThreeOhThreeAudio { is_sentinel: _, store, active_step, live_tempo_x10, peak, pattern_sync, last_gen: _, last_pattern_gen: _, dsp: _ } = move a
     match move store { .Some(s) => s.release(), .None => {} }
     match move active_step { .Some(st) => st.release(), .None => {} }
+    match move live_tempo_x10 { .Some(tp) => tp.release(), .None => {} }
     match move peak { .Some(p) => p.release(), .None => {} }
+    match move pattern_sync { .Some(ps) => ps.release(), .None => {} }
+}
+
+pub fn ThreeOhThreeShared.gui_build_canvas(mut s: ThreeOhThreeShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.threeohthree.ui.ThreeOhThreeUiState.new()) }
+    let step_u = std.sync.Shared.with(s.active_step, { st => st.load(std.sync.Ordering.Acquire) })
+    let playhead = if step_u >= 16u32 { -1i32 } else { step_u.to_i32() }
+    let tempo_x10 = std.sync.Shared.with(s.live_tempo_x10, { tp => tp.load(std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, playhead, tempo_x10)
+}
+
+pub fn ThreeOhThreeShared.gui_pointer(
+    mut s: ThreeOhThreeShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.threeohthree.ui.ThreeOhThreeUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 {
+        let _ = s.gui_build_canvas()
+    }
+    s.ui[0].handle_pointer(s.store, s.pattern_sync, kind, x, y, delta, modifiers)
+}
+
+pub fn ThreeOhThreeShared.gui_pop_midi(mut s: ThreeOhThreeShared) -> Option<example.threeohthree.ui.GuiMidiEvent> {
+    if s.ui.len() == 0u64 { return .None }
+    s.ui[0].pop_midi()
 }
 
 pub fn ThreeOhThreeShared.get_param_plain(s: ThreeOhThreeShared, id: u32) -> Option<f64> {

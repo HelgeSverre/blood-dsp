@@ -62,7 +62,7 @@ build: build-core
         -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
     done
-    just _standalone-gain _standalone-awakth _standalone-jt4000
+    just _standalone-gain _standalone-reverberb _standalone-threeohthree _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
@@ -142,6 +142,36 @@ awakth *args: _standalone-awakth
 [group('run')]
 jt4000 *args: _standalone-jt4000
     output/blood_dsp_jt4000_editor_standalone "$@"
+
+# Build and launch the ThreeOhThree TB-303 Acid Bass Synth standalone app
+[group('run')]
+threeohthree *args: _standalone-threeohthree
+    output/blood_dsp_threeohthree_standalone "$@"
+
+# Build and launch the Reverberb pop-art Morphing Plate Reverb standalone app (with live preview signal)
+[group('run')]
+reverberb *args: _standalone-reverberb
+    output/blood_dsp_reverberb_standalone "$@"
+
+# Build and launch the NineOhNine TR-909 Rhythm Composer standalone app
+[group('run')]
+nineohnine *args: _standalone-nineohnine
+    output/blood_dsp_nineohnine_standalone "$@"
+
+# Build and launch the PathogenFx 7-unit Multi-FX standalone app (with live preview signal)
+[group('run')]
+pathogen-fx *args: _standalone-pathogen-fx
+    output/blood_dsp_pathogen_fx_standalone "$@"
+
+# Build and launch the PathogenArp 64-pattern Arpeggiator standalone app (with preview chime)
+[group('run')]
+pathogen-arp *args: _standalone-pathogen-arp
+    output/blood_dsp_pathogen_arp_standalone "$@"
+
+# Build and launch the Spectral Afterimage STFT Freeze/Warp standalone app (with live preview signal)
+[group('run')]
+spectral *args: _standalone-spectral
+    output/blood_dsp_spectral_afterimage_standalone "$@"
 
 # Serve the interactive WebAssembly Canvas2D + WebAudio + WebMIDI playground in your browser
 [group('run')]
@@ -261,22 +291,79 @@ _standalone-gain: _preflight
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
 
 [private]
-_standalone-awakth: _preflight
+_standalone-canvas pkg slug pfx title plugin_idx="0" audio_in="0" audio_out="2": _preflight
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
     python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    BLOOD_CC="{{blood_cc}}" blood build awakth_entry --release --symbols --emit staticlib --rt-prefix bloodawkt -o build/core/libawakth_core.a
+    BLOOD_CC="{{blood_cc}}" blood build "{{pkg}}" --release --symbols --emit staticlib --rt-prefix "{{pfx}}" -o "build/core/lib{{slug}}_core.a"
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodawkt \
+      -DBLOOD_RT_PREFIX={{pfx}} \
       -DBLOOD_UI_CANVAS=1 \
       -DBLOOD_STANDALONE_AUDIO=1 \
-      -DBLOOD_STANDALONE_TITLE="\"Awakth\"" \
+      -DBLOOD_STANDALONE_PLUGIN_INDEX={{plugin_idx}}u \
+      -DBLOOD_STANDALONE_AUDIO_IN={{audio_in}}u \
+      -DBLOOD_STANDALONE_AUDIO_OUT={{audio_out}}u \
+      -DBLOOD_STANDALONE_TITLE="\"{{title}}\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libawakth_core.a \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m "build/core/lib{{slug}}_core.a" \
       -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
-      -lpthread -lm -o output/blood_dsp_awakth_standalone
-    codesign --force --sign - --timestamp=none output/blood_dsp_awakth_standalone
+      -lpthread -lm -o "output/blood_dsp_{{slug}}_standalone"
+    codesign --force --sign - --timestamp=none "output/blood_dsp_{{slug}}_standalone"
+
+[private]
+_standalone-awakth:
+    just _standalone-canvas awakth_entry awakth bloodawkt "Awakth" 0 0 2
+
+[private]
+_standalone-threeohthree:
+    just _standalone-canvas threeohthree_entry threeohthree blood303 "ThreeOhThree — TB-303 Bass Line" 0 0 2
+
+[private]
+_standalone-reverberb:
+    just _standalone-canvas reverberb_entry reverberb bloodrvrb "Reverberb — KA-DOOOOM Plate" 0 2 2
+
+[private]
+_standalone-nineohnine:
+    just _standalone-canvas nineohnine_entry nineohnine blood909 "NineOhNine — Rhythm Composer" 0 0 2
+
+[private]
+_standalone-spectral:
+    just _standalone-canvas spectral_afterimage_entry spectral_afterimage bloodspaf "Spectral Afterimage" 0 2 2
+
+[private]
+_standalone-pathogen-fx: _preflight
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols --emit staticlib --rt-prefix bloodptgn -o build/core/libpathogen_suite_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_STANDALONE_PLUGIN_INDEX=0u -DBLOOD_STANDALONE_AUDIO_IN=4u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"Pathogen | FX\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libpathogen_suite_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_pathogen_fx_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_fx_standalone
+
+[private]
+_standalone-pathogen-arp: _preflight
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols --emit staticlib --rt-prefix bloodptgn -o build/core/libpathogen_suite_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_STANDALONE_PLUGIN_INDEX=1u -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=0u \
+      -DBLOOD_STANDALONE_TITLE="\"Pathogen | ARP\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libpathogen_suite_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_pathogen_arp_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_arp_standalone
 
 [private]
 _standalone-jt4000: _preflight

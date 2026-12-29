@@ -50,6 +50,23 @@ pub fn param_bounds_default(id: u32) -> (f64, f64, f64, bool, bool) {
     (30.0, 300.0, 120.0, false, true) // PARAM_FALLBACK_TEMPO
 }
 
+/// Fast zero-allocation plain -> `[0.0, 1.0]` normalization matching `param_spec_of(id)`.
+pub fn normalize_plain_fast(id: u32, plain: f64) -> f64 {
+    let (lo, hi, _, stepped, _) = param_bounds_default(id)
+    let c = blood_dsp_core.math.clamp_f64(plain, lo, hi)
+    let v = if stepped { std.f64.round(c) } else { c }
+    let span = hi - lo
+    if !(span > 0.0) { 0.0 } else { blood_dsp_core.math.clamp_f64((v - lo) / span, 0.0, 1.0) }
+}
+
+/// Fast zero-allocation `[0.0, 1.0]` -> plain denormalization matching `param_spec_of(id)`.
+pub fn denormalize_norm_fast(id: u32, norm: f64) -> f64 {
+    let (lo, hi, _, stepped, _) = param_bounds_default(id)
+    let n = blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
+    let raw = lo + (hi - lo) * n
+    if stepped { blood_dsp_core.math.clamp_f64(std.f64.round(raw), lo, hi) } else { raw }
+}
+
 pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
     let (lo, hi, def, stepped, automatable) = param_bounds_default(id)
     let flags = if automatable { blood_dsp_params.spec.FLAG_AUTOMATABLE } else { 0u32 }
@@ -120,6 +137,7 @@ pub fn pattern_length(pattern_idx: u32) -> u32 {
     16u32
 }
 
+@overflow(wrap)
 pub fn pattern_step(pattern_idx: u32, step_idx: u32) -> ArpStep {
     let p = pattern_idx & 63u32
     let s = step_idx % pattern_length(p)
@@ -577,6 +595,7 @@ pub struct PathogenArpShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub active_step: std.sync.Shared<std.sync.Atomic<u32>>
     pub held_count: std.sync.Shared<std.sync.Atomic<u32>>
+    pub ui: Vec<example.pathogen_arp.ui.PathogenArpUiState>
 }
 
 pub linear struct PathogenArpAudio {
@@ -594,8 +613,8 @@ pub fn create_pair() -> (PathogenArpShared, PathogenArpAudio) {
     let st = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
     let i = 0u32
     while i < PARAM_COUNT {
-        let spec = param_spec_of(i)
-        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        let (_, _, def, _, _) = param_bounds_default(i)
+        let norm = normalize_plain_fast(i, def).to_f32()
         st.set_normalized_from(i.to_u64(), norm, .StateRestore)
         i = i + 1u32
     }
@@ -607,6 +626,7 @@ pub fn create_pair() -> (PathogenArpShared, PathogenArpAudio) {
             store: std.sync.Shared.share(sh_st)
             active_step: std.sync.Shared.share(sh_step)
             held_count: std.sync.Shared.share(sh_hc)
+            ui: Vec.new<example.pathogen_arp.ui.PathogenArpUiState>()
         },
         PathogenArpAudio {
             is_sentinel: false
@@ -635,7 +655,8 @@ pub fn PathogenArpAudio.empty_sentinel() -> PathogenArpAudio {
 }
 
 pub fn PathogenArpShared.destroy(move s: PathogenArpShared) {
-    let PathogenArpShared { store, active_step, held_count } = move s
+    let PathogenArpShared { store, active_step, held_count, ui } = move s
+    let _ = move ui
     store.release()
     active_step.release()
     held_count.release()
@@ -650,17 +671,61 @@ pub fn PathogenArpAudio.destroy(move a: PathogenArpAudio) {
 
 pub fn PathogenArpShared.get_param_plain(s: PathogenArpShared, id: u32) -> Option<f64> {
     if id >= PARAM_COUNT { return .None }
-    let spec = param_spec_of(id)
     let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
-    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+    .Some(denormalize_norm_fast(id, norm.to_f64()))
 }
 
 pub fn PathogenArpShared.set_param_plain(s: PathogenArpShared, id: u32, plain: f64) -> bool {
     if id >= PARAM_COUNT { return false }
-    let spec = param_spec_of(id)
-    let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+    let norm = normalize_plain_fast(id, plain).to_f32()
     std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
     true
+}
+
+pub fn PathogenArpShared.gui_build_canvas_into(
+    s: PathogenArpShared,
+    mut ui: example.pathogen_arp.ui.PathogenArpUiState,
+) -> bool {
+    let step = std.sync.Shared.with(s.active_step, { st => st.load(std.sync.Ordering.Acquire) })
+    let held = std.sync.Shared.with(s.held_count, { h => h.load(std.sync.Ordering.Acquire) })
+    ui.build_canvas(s.store, step, held)
+}
+
+pub fn PathogenArpShared.gui_pointer_into(
+    s: PathogenArpShared,
+    mut ui: example.pathogen_arp.ui.PathogenArpUiState,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if ui.hits.len() == 0u64 {
+        let _ = s.gui_build_canvas_into(mut ui)
+    }
+    ui.handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn PathogenArpShared.gui_build_canvas(mut s: PathogenArpShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.pathogen_arp.ui.PathogenArpUiState.new()) }
+    let step = std.sync.Shared.with(s.active_step, { st => st.load(std.sync.Ordering.Acquire) })
+    let held = std.sync.Shared.with(s.held_count, { h => h.load(std.sync.Ordering.Acquire) })
+    s.ui[0].build_canvas(s.store, step, held)
+}
+
+pub fn PathogenArpShared.gui_pointer(
+    mut s: PathogenArpShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.pathogen_arp.ui.PathogenArpUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 {
+        let _ = s.gui_build_canvas()
+    }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
 }
 
 pub fn encode_state_payload(s: PathogenArpShared) -> Vec<u8> {

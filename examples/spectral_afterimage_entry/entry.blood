@@ -116,6 +116,11 @@ pub fn cabi_activate(
             .Some(la) => std.sync.Shared.with(la, { l => l.store(lat, std.sync.Ordering.Release) })
             .None => {}
         }
+        let sr_u = std.f64.round(sample_rate).to_u32()
+        match a.sample_rate_hz {
+            .Some(sr) => std.sync.Shared.with(sr, { r => r.store(sr_u, std.sync.Ordering.Relaxed) })
+            .None => {}
+        }
         blood_dsp_cabi.abi.BLOOD_OK
     }) {
         .Some(rc) => rc
@@ -393,6 +398,8 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
             }
 
             let ev_idx = 0u64
+            let pk_in = 0.0f32
+            let pk_out = 0.0f32
             let i = 0u64
             while i < n {
                 if !std.ffi.Ptr.is_null(proc.in_events) {
@@ -415,12 +422,18 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
                 }
                 let xl = if st0 && i < a.scratch_l.len() { a.scratch_l[i] } else { std.ffi.Ptr.read_at(in_ch0, i) }
                 let xr = if mono { xl } else if st1 && i < a.scratch_r.len() { a.scratch_r[i] } else { std.ffi.Ptr.read_at(in_ch1, i) }
+                let ail = std.f32.abs(xl); if ail > pk_in { pk_in = ail }
+                let air = std.f32.abs(xr); if air > pk_in { pk_in = air }
                 let (ol, or_) = a.dsp.tick(xl, xr, mut a.pending_capture)
+                let aol = std.f32.abs(ol); if aol > pk_out { pk_out = aol }
+                let aor = std.f32.abs(or_); if aor > pk_out { pk_out = aor }
                 std.ffi.MutPtr.write_at(out_ch0, i, ol)
                 if !mono { std.ffi.MutPtr.write_at(out_ch1, i, or_) }
                 i = i + 1u64
             }
 
+            match a.in_peak { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(pk_in) }), .None => {} }
+            match a.out_peak { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(pk_out) }), .None => {} }
             if a.dsp.spectrum_dirty {
                 a.dsp.spectrum_dirty = false
                 let _ = a.spec_tx.publish(a.spec_key, a.dsp.latest_spectrum)
@@ -431,4 +444,97 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
         .Some(rc) => rc
         .None => blood_dsp_cabi.abi.BLOOD_PROC_SLEEP
     }
+}
+
+@export("blood_dsp_v1_gui_size")
+pub fn cabi_gui_size(
+    shared_handle: u64,
+    out_w: std.ffi.MutPtr<u32>,
+    out_h: std.ffi.MutPtr<u32>,
+) -> i32 {
+    let _ = shared_handle
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.write(out_w, example.spectral_afterimage.ui.GUI_W)
+        std.ffi.MutPtr.write(out_h, example.spectral_afterimage.ui.GUI_H)
+    }
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_gui_build_canvas")
+pub fn cabi_gui_build_canvas(
+    shared_handle: u64,
+    dst_cmds: std.ffi.MutPtr<blood_dsp_ui.canvas.DrawCmd>,
+    cmds_cap: u32,
+    out_cmds_len: std.ffi.MutPtr<u32>,
+    dst_segs: std.ffi.MutPtr<blood_dsp_ui.canvas.PathSeg>,
+    segs_cap: u32,
+    out_segs_len: std.ffi.MutPtr<u32>,
+    dst_text: std.ffi.MutPtr<u8>,
+    text_cap: u32,
+    out_text_len: std.ffi.MutPtr<u32>,
+    out_cursor: std.ffi.MutPtr<u32>,
+) -> i32 {
+    match std.hot.try_with_box_mut<example.spectral_afterimage.AfterimageShared, i32>(shared_handle, { mut s =>
+        let changed = s.gui_build_canvas()
+        if s.ui.len() == 0u64 { return 0i32 }
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(out_cursor, s.ui[0].canvas.cursor)
+            if !changed {
+                std.ffi.MutPtr.write(out_cmds_len, 0u32)
+                std.ffi.MutPtr.write(out_segs_len, 0u32)
+                std.ffi.MutPtr.write(out_text_len, 0u32)
+                return 0i32
+            }
+            let cmds = s.ui[0].canvas.cmds.view_of()
+            let nc = if cmds.len() < cmds_cap.to_u64() { cmds.len() } else { cmds_cap.to_u64() }
+            let i = 0u64
+            while i < nc { std.ffi.MutPtr.write_at(dst_cmds, i, cmds[i]); i = i + 1u64 }
+            std.ffi.MutPtr.write(out_cmds_len, nc.to_u32())
+
+            let segs = s.ui[0].canvas.segs.view_of()
+            let ns = if segs.len() < segs_cap.to_u64() { segs.len() } else { segs_cap.to_u64() }
+            let si = 0u64
+            while si < ns { std.ffi.MutPtr.write_at(dst_segs, si, segs[si]); si = si + 1u64 }
+            std.ffi.MutPtr.write(out_segs_len, ns.to_u32())
+
+            let tx = s.ui[0].canvas.text_bytes.view_of()
+            let nt = if tx.len() < text_cap.to_u64() { tx.len() } else { text_cap.to_u64() }
+            let ti = 0u64
+            while ti < nt { std.ffi.MutPtr.write_at(dst_text, ti, tx[ti]); ti = ti + 1u64 }
+            std.ffi.MutPtr.write(out_text_len, nt.to_u32())
+        }
+        1i32
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_pointer")
+pub fn cabi_gui_pointer(
+    shared_handle: u64,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) -> i32 {
+    match std.hot.try_with_box_mut<example.spectral_afterimage.AfterimageShared, i32>(shared_handle, { mut s =>
+        s.gui_pointer(kind, x, y, delta, modifiers)
+        blood_dsp_cabi.abi.BLOOD_OK
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_pop_midi")
+pub fn cabi_gui_pop_midi(
+    shared_handle: u64,
+    out_status: std.ffi.MutPtr<u8>,
+    out_d1: std.ffi.MutPtr<u8>,
+    out_d2: std.ffi.MutPtr<u8>,
+) -> i32 {
+    let _ = shared_handle; let _ = out_status; let _ = out_d1; let _ = out_d2
+    0i32
 }

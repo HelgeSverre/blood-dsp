@@ -81,10 +81,11 @@ pub struct Spectrum160 {
     pub active_voices: u32
     pub capture_count: u32
     pub hold_active: bool
+    pub last_capture_onset: bool
 }
 
 pub fn Spectrum160.empty() -> Spectrum160 {
-    Spectrum160 { bands: [0.0f32; 160], active_voices: 0u32, capture_count: 0u32, hold_active: false }
+    Spectrum160 { bands: [0.0f32; 160], active_voices: 0u32, capture_count: 0u32, hold_active: false, last_capture_onset: false }
 }
 
 /// Pre-allocated spectral snapshot voice (zero RT allocations during capture/evolution).
@@ -166,6 +167,7 @@ pub struct AfterimageDsp {
     pub voices: Vec<SnapshotVoice>
     pub next_voice_slot: u64
     pub capture_count: u32
+    pub last_capture_onset: bool
     pub low_lp_l: f32
     pub low_lp_r: f32
     pub bypass_gain: f32
@@ -202,6 +204,7 @@ pub fn AfterimageDsp.new(sample_rate: f64, channels: u32) -> AfterimageDsp {
         voices: Vec.new<SnapshotVoice>()
         next_voice_slot: 0u64
         capture_count: 0u32
+        last_capture_onset: false
         low_lp_l: 0.0f32
         low_lp_r: 0.0f32
         bypass_gain: 1.0f32
@@ -272,6 +275,7 @@ pub fn AfterimageDsp.reset(mut d: AfterimageDsp) {
     d.flux_avg = 0.0f32
     d.refractory_hops = 0u32
     d.next_voice_slot = 0u64
+    d.last_capture_onset = false
     d.low_lp_l = 0.0f32
     d.low_lp_r = 0.0f32
     d.bypass_gain = if d.params[PARAM_BYPASS.to_u64()] >= 0.5 { 0.0f32 } else { 1.0f32 }
@@ -364,7 +368,11 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
     d.flux_avg = d.flux_avg * 0.85f32 + flux * 0.15f32
 
     if manual_capture || want_onset_cap {
+        let prev_cnt = d.capture_count
         capture_current_frame(mut d, stereo)
+        if d.capture_count != prev_cnt {
+            d.last_capture_onset = want_onset_cap && !manual_capture
+        }
     }
 
     // Store current frame phase for next hop's phase delta
@@ -477,6 +485,7 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
     d.latest_spectrum.active_voices = active_cnt
     d.latest_spectrum.capture_count = d.capture_count
     d.latest_spectrum.hold_active = hold
+    d.latest_spectrum.last_capture_onset = d.last_capture_onset
     d.spectrum_dirty = true
 
     d.stft_l.commit_hop()
@@ -540,15 +549,22 @@ pub fn AfterimageDsp.tick(mut d: AfterimageDsp, in_l: f32, in_r: f32, mut pendin
 pub linear struct AfterimageShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub latency: std.sync.Shared<std.sync.Atomic<u32>>
+    pub sample_rate_hz: std.sync.Shared<std.sync.Atomic<u32>>
+    pub in_peak: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub out_peak: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
     pub cmd_tx: blood_dsp_core.rt_sync.SpscU64Producer
     pub spec_key: std.hot.BoxKey<Spectrum160>
     pub spec_rx: blood_dsp_core.rt_sync.TripleReader<Spectrum160>
     pub last_spectrum: Spectrum160
+    pub ui: Vec<example.spectral_afterimage.ui.AfterimageUiState>
 }
 
 pub linear struct AfterimageAudio {
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
     pub latency: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub sample_rate_hz: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub in_peak: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
+    pub out_peak: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
     pub last_gen: u64
     pub dsp: AfterimageDsp
     pub cmd_rx: Option<blood_dsp_core.rt_sync.SpscU64Consumer>
@@ -569,6 +585,9 @@ pub fn create_pair() -> (AfterimageShared, AfterimageAudio) {
         i = i + 1u32
     }
     let lat = std.sync.Shared.new(std.sync.Atomic.new(2048u32))
+    let sr_hz = std.sync.Shared.new(std.sync.Atomic.new(48000u32))
+    let pk_in = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
+    let pk_out = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
     let (cmd_tx, cmd_rx) = blood_dsp_core.rt_sync.spsc_u64_pair(32u64)
     let key = std.hot.box_key<Spectrum160>()
     let (spec_tx, spec_rx) = blood_dsp_core.rt_sync.triple_buffer_pair<Spectrum160>(key, { => Spectrum160.empty() })
@@ -576,14 +595,21 @@ pub fn create_pair() -> (AfterimageShared, AfterimageAudio) {
     let shared = AfterimageShared {
         store: std.sync.Shared.share(store)
         latency: std.sync.Shared.share(lat)
+        sample_rate_hz: std.sync.Shared.share(sr_hz)
+        in_peak: std.sync.Shared.share(pk_in)
+        out_peak: std.sync.Shared.share(pk_out)
         cmd_tx: move cmd_tx
         spec_key: key
         spec_rx: move spec_rx
         last_spectrum: Spectrum160.empty()
+        ui: Vec.new<example.spectral_afterimage.ui.AfterimageUiState>()
     }
     let audio_st = AfterimageAudio {
         store: .Some(move store)
         latency: .Some(move lat)
+        sample_rate_hz: .Some(move sr_hz)
+        in_peak: .Some(move pk_in)
+        out_peak: .Some(move pk_out)
         last_gen: 0u64
         dsp: AfterimageDsp.new(48000.0, 2u32)
         cmd_rx: .Some(move cmd_rx)
@@ -600,6 +626,9 @@ pub fn AfterimageAudio.empty_sentinel() -> AfterimageAudio {
     AfterimageAudio {
         store: .None
         latency: .None
+        sample_rate_hz: .None
+        in_peak: .None
+        out_peak: .None
         last_gen: 0u64
         dsp: AfterimageDsp.new(48000.0, 1u32)
         cmd_rx: .None
@@ -612,21 +641,28 @@ pub fn AfterimageAudio.empty_sentinel() -> AfterimageAudio {
 }
 
 pub fn AfterimageShared.destroy(move s: AfterimageShared) {
-    let AfterimageShared { store, latency, cmd_tx, spec_key, spec_rx, last_spectrum: _ } = move s
+    let AfterimageShared { store, latency, sample_rate_hz, in_peak, out_peak, cmd_tx, spec_key, spec_rx, last_spectrum: _, ui } = move s
     let _ = spec_key
+    let _ = move ui
     cmd_tx.close()
     spec_rx.close_off_rt()
     store.release()
     latency.release()
+    sample_rate_hz.release()
+    in_peak.release()
+    out_peak.release()
 }
 
 pub fn AfterimageAudio.destroy(move a: AfterimageAudio) {
-    let AfterimageAudio { store, latency, last_gen: _, dsp, cmd_rx, spec_key, spec_tx, scratch_l, scratch_r, pending_capture: _ } = move a
+    let AfterimageAudio { store, latency, sample_rate_hz, in_peak, out_peak, last_gen: _, dsp, cmd_rx, spec_key, spec_tx, scratch_l, scratch_r, pending_capture: _ } = move a
     let _ = move dsp; let _ = move scratch_l; let _ = move scratch_r; let _ = spec_key
     match move cmd_rx { .Some(c) => c.close(), .None => {} }
     spec_tx.destroy_off_rt()
     match move store { .Some(s) => s.release(), .None => {} }
     match move latency { .Some(l) => l.release(), .None => {} }
+    match move sample_rate_hz { .Some(sr) => sr.release(), .None => {} }
+    match move in_peak { .Some(p) => p.release(), .None => {} }
+    match move out_peak { .Some(p) => p.release(), .None => {} }
 }
 
 pub fn AfterimageShared.send_command(s: AfterimageShared, cmd: u64) -> bool {
@@ -685,6 +721,34 @@ pub fn decode_state_payload(s: AfterimageShared, payload: [u8]) -> bool {
         i = i + 1u32
     }
     true
+}
+
+pub fn AfterimageShared.gui_build_canvas(mut s: AfterimageShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.spectral_afterimage.ui.AfterimageUiState.new()) }
+    let got_spec = s.poll_spectrum()
+    let in_pk = std.sync.Shared.with(s.in_peak, { p => p.take_peak() })
+    let out_pk = std.sync.Shared.with(s.out_peak, { p => p.take_peak() })
+    let sr = std.sync.Shared.with(s.sample_rate_hz, { r => r.load(std.sync.Ordering.Relaxed) })
+    let lat = std.sync.Shared.with(s.latency, { l => l.load(std.sync.Ordering.Acquire) })
+    s.ui[0].build_canvas(s.store, s.last_spectrum, got_spec, in_pk, out_pk, sr, lat)
+}
+
+pub fn AfterimageShared.gui_pointer(
+    mut s: AfterimageShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.spectral_afterimage.ui.AfterimageUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 {
+        let _ = s.gui_build_canvas()
+    }
+    let cmd = s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+    if cmd != 0u64 {
+        let _ = s.send_command(cmd)
+    }
 }
 
 /// Renders the Tier-1 CPU GUI (`760x620` @ `scale`) with live 160-band waterfall & Capture/Clear controls.

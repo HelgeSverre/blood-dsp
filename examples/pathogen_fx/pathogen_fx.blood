@@ -99,6 +99,23 @@ pub fn param_bounds_default(id: u32) -> (f64, f64, f64, bool, bool) {
     (0.0, 6.0, 3.0, true, false) // PARAM_PHASER_STAGES
 }
 
+/// Fast zero-allocation plain -> `[0.0, 1.0]` normalization matching `param_spec_of(id)`.
+pub fn normalize_plain_fast(id: u32, plain: f64) -> f64 {
+    let (lo, hi, _, stepped, _) = param_bounds_default(id)
+    let c = blood_dsp_core.math.clamp_f64(plain, lo, hi)
+    let v = if stepped { std.f64.round(c) } else { c }
+    let span = hi - lo
+    if !(span > 0.0) { 0.0 } else { blood_dsp_core.math.clamp_f64((v - lo) / span, 0.0, 1.0) }
+}
+
+/// Fast zero-allocation `[0.0, 1.0]` -> plain denormalization matching `param_spec_of(id)`.
+pub fn denormalize_norm_fast(id: u32, norm: f64) -> f64 {
+    let (lo, hi, _, stepped, _) = param_bounds_default(id)
+    let n = blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
+    let raw = lo + (hi - lo) * n
+    if stepped { blood_dsp_core.math.clamp_f64(std.f64.round(raw), lo, hi) } else { raw }
+}
+
 pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
     let (lo, hi, def, stepped, automatable) = param_bounds_default(id)
     let flags = if automatable { blood_dsp_params.spec.FLAG_AUTOMATABLE } else { 0u32 }
@@ -586,14 +603,17 @@ pub fn PathogenFxDsp.tick_host(
 pub struct PathogenFxShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub latency: std.sync.Shared<std.sync.Atomic<u32>>
+    pub host_sr: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
     pub peak_l: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
     pub peak_r: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub ui: Vec<example.pathogen_fx.ui.PathogenFxUiState>
 }
 
 pub linear struct PathogenFxAudio {
     pub is_sentinel: bool
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
     pub latency: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub host_sr: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
     pub peak_l: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
     pub peak_r: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
     pub last_gen: u64
@@ -608,13 +628,14 @@ pub fn create_pair(max_frames: u32) -> (PathogenFxShared, PathogenFxAudio) {
     let st = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
     let i = 0u32
     while i < PARAM_COUNT {
-        let spec = param_spec_of(i)
-        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        let (_, _, def, _, _) = param_bounds_default(i)
+        let norm = normalize_plain_fast(i, def).to_f32()
         st.set_normalized_from(i.to_u64(), norm, .StateRestore)
         i = i + 1u32
     }
     let sh_st = std.sync.Shared.new(move st)
     let sh_lat = std.sync.Shared.new(std.sync.Atomic.new(96u32))
+    let sh_sr = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(48000.0f32))
     let sh_pl = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
     let sh_pr = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
     let cap = if max_frames < 4096u32 { 4096u64 } else { max_frames.to_u64() }
@@ -623,13 +644,16 @@ pub fn create_pair(max_frames: u32) -> (PathogenFxShared, PathogenFxAudio) {
         PathogenFxShared {
             store: std.sync.Shared.share(sh_st)
             latency: std.sync.Shared.share(sh_lat)
+            host_sr: std.sync.Shared.share(sh_sr)
             peak_l: std.sync.Shared.share(sh_pl)
             peak_r: std.sync.Shared.share(sh_pr)
+            ui: Vec.new<example.pathogen_fx.ui.PathogenFxUiState>()
         },
         PathogenFxAudio {
             is_sentinel: false
             store: .Some(move sh_st)
             latency: .Some(move sh_lat)
+            host_sr: .Some(move sh_sr)
             peak_l: .Some(move sh_pl)
             peak_r: .Some(move sh_pr)
             last_gen: 0u64
@@ -647,6 +671,7 @@ pub fn PathogenFxAudio.empty_sentinel() -> PathogenFxAudio {
         is_sentinel: true
         store: .None
         latency: .None
+        host_sr: .None
         peak_l: .None
         peak_r: .None
         last_gen: 0u64
@@ -659,17 +684,20 @@ pub fn PathogenFxAudio.empty_sentinel() -> PathogenFxAudio {
 }
 
 pub fn PathogenFxShared.destroy(move s: PathogenFxShared) {
-    let PathogenFxShared { store, latency, peak_l, peak_r } = move s
+    let PathogenFxShared { store, latency, host_sr, peak_l, peak_r, ui } = move s
+    let _ = move ui
     store.release()
     latency.release()
+    host_sr.release()
     peak_l.release()
     peak_r.release()
 }
 
 pub fn PathogenFxAudio.destroy(move a: PathogenFxAudio) {
-    let PathogenFxAudio { is_sentinel: _, store, latency, peak_l, peak_r, last_gen: _, dsp: _, scratch_l, scratch_r, scratch_sc_l, scratch_sc_r } = move a
+    let PathogenFxAudio { is_sentinel: _, store, latency, host_sr, peak_l, peak_r, last_gen: _, dsp: _, scratch_l, scratch_r, scratch_sc_l, scratch_sc_r } = move a
     match move store { .Some(s) => s.release(), .None => {} }
     match move latency { .Some(l) => l.release(), .None => {} }
+    match move host_sr { .Some(h) => h.release(), .None => {} }
     match move peak_l { .Some(p) => p.release(), .None => {} }
     match move peak_r { .Some(p) => p.release(), .None => {} }
     let _ = move scratch_l
@@ -680,17 +708,61 @@ pub fn PathogenFxAudio.destroy(move a: PathogenFxAudio) {
 
 pub fn PathogenFxShared.get_param_plain(s: PathogenFxShared, id: u32) -> Option<f64> {
     if id >= PARAM_COUNT { return .None }
-    let spec = param_spec_of(id)
     let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
-    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+    .Some(denormalize_norm_fast(id, norm.to_f64()))
 }
 
 pub fn PathogenFxShared.set_param_plain(s: PathogenFxShared, id: u32, plain: f64) -> bool {
     if id >= PARAM_COUNT { return false }
-    let spec = param_spec_of(id)
-    let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+    let norm = normalize_plain_fast(id, plain).to_f32()
     std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
     true
+}
+
+pub fn PathogenFxShared.gui_build_canvas_into(
+    s: PathogenFxShared,
+    mut ui: example.pathogen_fx.ui.PathogenFxUiState,
+) -> bool {
+    let sr = std.sync.Shared.with(s.host_sr, { h => h.load_relaxed() }).to_f64()
+    let lat = std.sync.Shared.with(s.latency, { l => l.load(std.sync.Ordering.Acquire) })
+    ui.build_canvas(s.store, sr, lat)
+}
+
+pub fn PathogenFxShared.gui_pointer_into(
+    s: PathogenFxShared,
+    mut ui: example.pathogen_fx.ui.PathogenFxUiState,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if ui.hits.len() == 0u64 {
+        let _ = s.gui_build_canvas_into(mut ui)
+    }
+    ui.handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn PathogenFxShared.gui_build_canvas(mut s: PathogenFxShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.pathogen_fx.ui.PathogenFxUiState.new()) }
+    let sr = std.sync.Shared.with(s.host_sr, { h => h.load_relaxed() }).to_f64()
+    let lat = std.sync.Shared.with(s.latency, { l => l.load(std.sync.Ordering.Acquire) })
+    s.ui[0].build_canvas(s.store, sr, lat)
+}
+
+pub fn PathogenFxShared.gui_pointer(
+    mut s: PathogenFxShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.pathogen_fx.ui.PathogenFxUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 {
+        let _ = s.gui_build_canvas()
+    }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
 }
 
 pub fn encode_state_payload(s: PathogenFxShared) -> Vec<u8> {

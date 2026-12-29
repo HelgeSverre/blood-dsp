@@ -10,6 +10,8 @@ pub struct SuiteShared {
     pub plugin_idx: u32
     pub fx: Option<example.pathogen_fx.PathogenFxShared>
     pub arp: Option<example.pathogen_arp.PathogenArpShared>
+    pub fx_ui: Vec<example.pathogen_fx.ui.PathogenFxUiState>
+    pub arp_ui: Vec<example.pathogen_arp.ui.PathogenArpUiState>
 }
 
 pub linear struct SuiteAudio {
@@ -19,7 +21,9 @@ pub linear struct SuiteAudio {
 }
 
 priv fn destroy_suite_shared(move s: SuiteShared) {
-    let SuiteShared { plugin_idx: _, fx, arp } = move s
+    let SuiteShared { plugin_idx: _, fx, arp, fx_ui, arp_ui } = move s
+    let _ = move fx_ui
+    let _ = move arp_ui
     match move fx { .Some(v) => v.destroy(), .None => {} }
     match move arp { .Some(v) => v.destroy(), .None => {} }
 }
@@ -66,13 +70,25 @@ pub fn cabi_create(
     let (shared, audio_st) = if index == 0u32 {
         let (fs, fa) = example.pathogen_fx.create_pair(4096u32)
         (
-            SuiteShared { plugin_idx: 0u32, fx: .Some(move fs), arp: .None },
+            SuiteShared {
+                plugin_idx: 0u32
+                fx: .Some(move fs)
+                arp: .None
+                fx_ui: Vec.new<example.pathogen_fx.ui.PathogenFxUiState>()
+                arp_ui: Vec.new<example.pathogen_arp.ui.PathogenArpUiState>()
+            },
             SuiteAudio  { plugin_idx: 0u32, fx: move fa, arp: example.pathogen_arp.PathogenArpAudio.empty_sentinel() },
         )
     } else {
         let (as_, aa) = example.pathogen_arp.create_pair()
         (
-            SuiteShared { plugin_idx: 1u32, fx: .None, arp: .Some(move as_) },
+            SuiteShared {
+                plugin_idx: 1u32
+                fx: .None
+                arp: .Some(move as_)
+                fx_ui: Vec.new<example.pathogen_fx.ui.PathogenFxUiState>()
+                arp_ui: Vec.new<example.pathogen_arp.ui.PathogenArpUiState>()
+            },
             SuiteAudio  { plugin_idx: 1u32, fx: example.pathogen_fx.PathogenFxAudio.empty_sentinel(), arp: move aa },
         )
     }
@@ -133,9 +149,8 @@ priv fn sync_fx_store(mut a: example.pathogen_fx.PathogenFxAudio) {
                 st.drain_dirty(mut lg, { slot, norm, _mmod, _src =>
                     if count < 44u64 {
                         let id = slot.to_u32()
-                        let spec = example.pathogen_fx.param_spec_of(id)
                         ids[count] = id
-                        vals[count] = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())
+                        vals[count] = example.pathogen_fx.denormalize_norm_fast(id, norm.to_f64())
                         count = count + 1u64
                     }
                 })
@@ -162,9 +177,8 @@ priv fn sync_arp_store(mut a: example.pathogen_arp.PathogenArpAudio) {
                 st.drain_dirty(mut lg, { slot, norm, _mmod, _src =>
                     if count < 8u64 {
                         let id = slot.to_u32()
-                        let spec = example.pathogen_arp.param_spec_of(id)
                         ids[count] = id
-                        vals[count] = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())
+                        vals[count] = example.pathogen_arp.denormalize_norm_fast(id, norm.to_f64())
                         count = count + 1u64
                     }
                 })
@@ -205,6 +219,10 @@ pub fn cabi_activate(
             let lat = a.fx.dsp.latency_samples()
             match a.fx.latency {
                 .Some(la) => std.sync.Shared.with(la, { l => l.store(lat, std.sync.Ordering.Release) })
+                .None => {}
+            }
+            match a.fx.host_sr {
+                .Some(hs) => std.sync.Shared.with(hs, { h => h.store_relaxed(sample_rate.to_f32()) })
                 .None => {}
             }
         } else {
@@ -501,8 +519,7 @@ priv fn apply_fx_param_rt(mut fx: example.pathogen_fx.PathogenFxAudio, ev: blood
         fx.dsp.set_param(id, ev.value)
         match fx.store {
             .Some(sh) => {
-                let spec = example.pathogen_fx.param_spec_of(id)
-                let norm = blood_dsp_params.spec.normalize_plain(spec, ev.value).to_f32()
+                let norm = example.pathogen_fx.normalize_plain_fast(id, ev.value).to_f32()
                 std.sync.Shared.with(sh, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
             }
             .None => {}
@@ -673,8 +690,7 @@ priv fn process_arp_rt(
                 arp.params[id.to_u64()] = ev.value.to_f32()
                 match arp.store {
                     .Some(sh) => {
-                        let spec = example.pathogen_arp.param_spec_of(id)
-                        let norm = blood_dsp_params.spec.normalize_plain(spec, ev.value).to_f32()
+                        let norm = example.pathogen_arp.normalize_plain_fast(id, ev.value).to_f32()
                         std.sync.Shared.with(sh, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
                     }
                     .None => {}
@@ -852,4 +868,173 @@ pub fn cabi_process(
             .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
         }
     }
+}
+
+priv fn copy_canvas_to_cabi(
+    canvas: blood_dsp_ui.canvas.Canvas2D,
+    changed: bool,
+    dst_cmds: std.ffi.MutPtr<blood_dsp_ui.canvas.DrawCmd>,
+    cmds_cap: u32,
+    out_cmds_len: std.ffi.MutPtr<u32>,
+    dst_segs: std.ffi.MutPtr<blood_dsp_ui.canvas.PathSeg>,
+    segs_cap: u32,
+    out_segs_len: std.ffi.MutPtr<u32>,
+    dst_text: std.ffi.MutPtr<u8>,
+    text_cap: u32,
+    out_text_len: std.ffi.MutPtr<u32>,
+    out_cursor: std.ffi.MutPtr<u32>,
+) -> i32 needs { std.Unsafe } {
+    std.ffi.MutPtr.write(out_cursor, canvas.cursor)
+    if !changed {
+        std.ffi.MutPtr.write(out_cmds_len, 0u32)
+        std.ffi.MutPtr.write(out_segs_len, 0u32)
+        std.ffi.MutPtr.write(out_text_len, 0u32)
+        return 0i32
+    }
+    let cmds = canvas.cmds.view_of()
+    let nc = if cmds.len() < cmds_cap.to_u64() { cmds.len() } else { cmds_cap.to_u64() }
+    let i = 0u64
+    while i < nc { std.ffi.MutPtr.write_at(dst_cmds, i, cmds[i]); i = i + 1u64 }
+    std.ffi.MutPtr.write(out_cmds_len, nc.to_u32())
+
+    let segs = canvas.segs.view_of()
+    let ns = if segs.len() < segs_cap.to_u64() { segs.len() } else { segs_cap.to_u64() }
+    let si = 0u64
+    while si < ns { std.ffi.MutPtr.write_at(dst_segs, si, segs[si]); si = si + 1u64 }
+    std.ffi.MutPtr.write(out_segs_len, ns.to_u32())
+
+    let tx = canvas.text_bytes.view_of()
+    let nt = if tx.len() < text_cap.to_u64() { tx.len() } else { text_cap.to_u64() }
+    let ti = 0u64
+    while ti < nt { std.ffi.MutPtr.write_at(dst_text, ti, tx[ti]); ti = ti + 1u64 }
+    std.ffi.MutPtr.write(out_text_len, nt.to_u32())
+    1i32
+}
+
+@export("blood_dsp_v1_gui_size")
+pub fn cabi_gui_size(
+    shared_handle: u64,
+    out_w: std.ffi.MutPtr<u32>,
+    out_h: std.ffi.MutPtr<u32>,
+) -> i32 {
+    match std.hot.try_with_box_mut<SuiteShared, i32>(shared_handle, { mut s =>
+        let (w, h) = if s.plugin_idx == 0u32 {
+            (example.pathogen_fx.ui.GUI_W, example.pathogen_fx.ui.GUI_H)
+        } else {
+            (example.pathogen_arp.ui.GUI_W, example.pathogen_arp.ui.GUI_H)
+        }
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(out_w, w)
+            std.ffi.MutPtr.write(out_h, h)
+        }
+        blood_dsp_cabi.abi.BLOOD_OK
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_build_canvas")
+pub fn cabi_gui_build_canvas(
+    shared_handle: u64,
+    dst_cmds: std.ffi.MutPtr<blood_dsp_ui.canvas.DrawCmd>,
+    cmds_cap: u32,
+    out_cmds_len: std.ffi.MutPtr<u32>,
+    dst_segs: std.ffi.MutPtr<blood_dsp_ui.canvas.PathSeg>,
+    segs_cap: u32,
+    out_segs_len: std.ffi.MutPtr<u32>,
+    dst_text: std.ffi.MutPtr<u8>,
+    text_cap: u32,
+    out_text_len: std.ffi.MutPtr<u32>,
+    out_cursor: std.ffi.MutPtr<u32>,
+) -> i32 {
+    match std.hot.try_with_box_mut<SuiteShared, i32>(shared_handle, { mut s =>
+        if s.plugin_idx == 0u32 {
+            match s.fx {
+                .Some(fx) => {
+                    if s.fx_ui.len() == 0u64 { s.fx_ui.push(example.pathogen_fx.ui.PathogenFxUiState.new()) }
+                    let changed = fx.gui_build_canvas_into(mut s.fx_ui[0])
+                    provide { std.Unsafe } {
+                        copy_canvas_to_cabi(
+                            s.fx_ui[0].canvas, changed,
+                            dst_cmds, cmds_cap, out_cmds_len,
+                            dst_segs, segs_cap, out_segs_len,
+                            dst_text, text_cap, out_text_len,
+                            out_cursor,
+                        )
+                    }
+                }
+                .None => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+            }
+        } else {
+            match s.arp {
+                .Some(arp) => {
+                    if s.arp_ui.len() == 0u64 { s.arp_ui.push(example.pathogen_arp.ui.PathogenArpUiState.new()) }
+                    let changed = arp.gui_build_canvas_into(mut s.arp_ui[0])
+                    provide { std.Unsafe } {
+                        copy_canvas_to_cabi(
+                            s.arp_ui[0].canvas, changed,
+                            dst_cmds, cmds_cap, out_cmds_len,
+                            dst_segs, segs_cap, out_segs_len,
+                            dst_text, text_cap, out_text_len,
+                            out_cursor,
+                        )
+                    }
+                }
+                .None => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+            }
+        }
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_pointer")
+pub fn cabi_gui_pointer(
+    shared_handle: u64,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) -> i32 {
+    match std.hot.try_with_box_mut<SuiteShared, i32>(shared_handle, { mut s =>
+        if s.plugin_idx == 0u32 {
+            match s.fx {
+                .Some(fx) => {
+                    if s.fx_ui.len() == 0u64 { s.fx_ui.push(example.pathogen_fx.ui.PathogenFxUiState.new()) }
+                    fx.gui_pointer_into(mut s.fx_ui[0], kind, x, y, delta, modifiers)
+                    blood_dsp_cabi.abi.BLOOD_OK
+                }
+                .None => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+            }
+        } else {
+            match s.arp {
+                .Some(arp) => {
+                    if s.arp_ui.len() == 0u64 { s.arp_ui.push(example.pathogen_arp.ui.PathogenArpUiState.new()) }
+                    arp.gui_pointer_into(mut s.arp_ui[0], kind, x, y, delta, modifiers)
+                    blood_dsp_cabi.abi.BLOOD_OK
+                }
+                .None => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+            }
+        }
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_pop_midi")
+pub fn cabi_gui_pop_midi(
+    shared_handle: u64,
+    out_status: std.ffi.MutPtr<u8>,
+    out_d1: std.ffi.MutPtr<u8>,
+    out_d2: std.ffi.MutPtr<u8>,
+) -> i32 {
+    let _ = shared_handle
+    let _ = out_status
+    let _ = out_d1
+    let _ = out_d2
+    0i32
 }
