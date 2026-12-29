@@ -46,7 +46,7 @@ Every layer of Blood DSP is strictly permissive (**MIT / Apache-2.0 / ISC / BSD-
 
 | Layer / Component | License | Primary-Source Verification |
 |---|---|---|
-| **Blood DSP Framework, DSP/MIDI/HW Stdlib, UI & Shims** | **MIT OR Apache-2.0** (dual-licensed) | First-party Blood & C/Obj-C/JS code in this repository |
+| **Blood DSP Framework, DSP/MIDI/HW Stdlib, UI & Shims** | **MIT** | First-party Blood & C/Obj-C/JS code in this repository |
 | **CLAP `1.2.11` Headers (`free-audio/clap`)** | **MIT** | `free-audio/clap/LICENSE` |
 | **`free-audio/clap-wrapper` `v0.14.0`** | **MIT** | `free-audio/clap-wrapper/LICENSE` |
 | **Steinberg VST 3 SDK `3.8.1+`** *(pinned for `IMidiMapping2` ABI fix!)* | **MIT** *(re-licensed Oct 20, 2025)* | `steinbergmedia/vst3sdk/LICENSE.txt` & `README.md` §700 (VST logo optional) |

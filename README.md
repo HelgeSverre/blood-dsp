@@ -13,7 +13,7 @@
 <p>
   <a href="docs/plans/00-blood-dsp-master-plan.md"><img src="https://img.shields.io/badge/status-planning%20(M0%20next)-f59e0b?style=flat" alt="Status: Planning (M0 Next)"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26%2B-dc1f3a?style=flat" alt="Blood 0.0.26+"></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6?style=flat" alt="License: MIT / Apache-2.0"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat" alt="License: MIT"></a>
   <br>
   <img src="https://img.shields.io/badge/CLAP-1.2-1f2937?style=flat" alt="CLAP 1.2">
   <img src="https://img.shields.io/badge/VST3-3.8.1%2B-1f2937?style=flat" alt="VST3 3.8.1+">
@@ -45,7 +45,7 @@ Building cross-format audio plugins usually forces a painful trade-off: **C++ fr
 - **Built for Hardware Synth Editors & Librarians too:** Direct OS MIDI port transport (`service MidiHardware` over CoreMIDI UMP, Windows MIDI Services/WinMM, ALSA/PipeWire UMP, WebMIDI) bypasses DAW SysEx stripping, pairs with 6-byte-aligned DIN pacing, 30–60 Hz drag coalescing, 2-layer echo suppression, a first-party **`pkg/bsqlite` WAL + `pkg/fuzzy` Patch Librarian** (zero external `libsqlite.dylib`), and **100% cable-free CI testing** via `provide { MidiHardware.FakeSynth(...) }`.
 - **Zero OpenGL, zero mandatory WebView bloat:** A pluggable `Editor<S>` trait defaults to a **Pure-Blood SIMD 2D software rasterizer** over decoupled `pkg/ui` `FrameBuffers` — opening in **<5 ms**, compiling natively with **MSVC** on Windows, isolating every multi-instance view with dynamic Objective-C/Win32 classes, rendering **bit-exact headless PNG screenshots** in CI, and compiling to a lazy-loaded browser **`ui.wasm`** for 100% pixel-identical desktop and web UIs.
 - **Out-of-process-safe by design:** Lock-free `@align(128)` Apple-Silicon-safe SPSC rings, wait-free `TripleBuffer<T>` snapshots, and `AtomicF32` peak-hold meters work identically in-process, in Bitwig/AUv3 sandboxes, and across browser `AudioWorklet` boundaries (`SharedArrayBuffer` with automatic `MessagePort` fallback).
-- **100% permissive licensing:** Dual-licensed **MIT OR Apache-2.0**, built exclusively on MIT CLAP, MIT Steinberg VST3 SDK `3.8.1+`, Apache-2.0 Apple `AudioUnitSDK`, ISC LV2, MIT `clap-wrapper`, MIT WAM 2.0 / WCLAP, and clean-room/MIT DSP algorithms.
+- **100% permissive licensing:** Licensed under the **MIT License**, built exclusively on MIT CLAP, MIT Steinberg VST3 SDK `3.8.1+`, Apache-2.0 Apple `AudioUnitSDK`, ISC LV2, MIT `clap-wrapper`, MIT WAM 2.0 / WCLAP, and clean-room/MIT DSP algorithms.
 
 ---
 
@@ -402,7 +402,7 @@ Every plugin separates pure-logic layout and hit-testing (`UiModel`, unit-tested
 | Feature / Dimension | **Blood DSP** | **JUCE 9** | **DPF** | **iPlug2** | **CPLUG** | **NIH-plug** | **Clack** | **Cmajor** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Language** | **Blood** | C++17 | C++11/17 | C++17 | C99 | Rust | Rust | Cmajor DSL |
-| **License** | **MIT / Apache-2.0** | AGPLv3 or Paid ($800–$3.5k+) | ISC | zlib-like | MIT / PD | ISC *(upstream VST3 GPLv3)* | MIT / Apache-2.0 | GPLv3 or Paid |
+| **License** | **MIT** | AGPLv3 or Paid ($800–$3.5k+) | ISC | zlib-like | MIT / PD | ISC *(upstream VST3 GPLv3)* | MIT / Apache-2.0 | GPLv3 or Paid |
 | **CLAP / VST3 / AUv2 / AUv3 / LV2** | **All 5** (incl. auto LV2 `.ttl`) | VST3, AUv2, AUv3, LV2 *(no official CLAP)* | CLAP, VST3, AUv2 *(limited)*, LV2 | CLAP, VST3, AUv2, AUv3 *(no LV2)* | CLAP, VST3, AUv2 *(no LV2/AUv3)* | CLAP, VST3 *(AUv2 via external crate; no LV2)* | CLAP only *(needs wrapper)* | CLAP, VST3, AU *(no LV2)* |
 | **Web Targets (AudioWorklet / WAM 2.0 / WCLAP32)** | **All 3** (0-import bare WASM, 6.4 KB gz) | Experimental / heavy Emscripten | Experimental Emscripten | WAM v1 (Emscripten) | No | No | No | AudioWorklet (WebView UI) |
 | **RT Safety Enforcement** | **4-Layer:** `needs {}` + `linear` zero-drop + `@budget(0)` + RTSan/FTZ | Manual C++ discipline (APVTS thread traps) | Manual C++ discipline | Manual C++ discipline | Manual C99 discipline | Runtime `assert_no_alloc` + FTZ | 3-way type split (`Shared`/`Main`/`Audio`) | Structural compiler RT safety |
@@ -480,9 +480,6 @@ Every architectural decision in Blood DSP is grounded in primary-source specific
 
 ## License
 
-Blood DSP is dual-licensed under either of:
+Blood DSP is licensed under the **[MIT License](LICENSE)**.
 
-- **[MIT License](LICENSE-MIT)**
-- **[Apache License, Version 2.0](LICENSE-APACHE)**
-
-at your option. All upstream format headers and companion SDKs used by Blood DSP carry compatible permissive licenses (MIT, Apache-2.0, ISC, BSD-3-Clause).
+All upstream format headers and companion SDKs used by Blood DSP carry compatible permissive licenses (MIT, Apache-2.0, ISC, BSD-3-Clause).
