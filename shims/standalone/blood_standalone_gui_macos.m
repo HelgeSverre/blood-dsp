@@ -594,10 +594,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 }
 #endif
 
-- (void)tickFrame {
-#ifdef BLOOD_STANDALONE_HW_MIDI
-    [self tickHwMidi];
-#endif
+- (void)renderFrame {
 #ifdef BLOOD_UI_CANVAS
     uint32_t clen = 0u, slen = 0u, tlen = 0u, cur = BLOOD_CURSOR_ARROW;
     int32_t changed = blood_dsp_v1_gui_build_canvas(
@@ -631,6 +628,13 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         [self setNeedsDisplay:YES];
     }
 #endif
+}
+
+- (void)tickFrame {
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    [self tickHwMidi];
+#endif
+    [self renderFrame];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -689,9 +693,11 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
     NSPoint p = [self logicalPoint:event];
-    uint32_t kind = (event.clickCount >= 2) ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
+    /* Only clickCount == 2 is a double-click (for knob/fader reset); 3+ rapid taps are normal presses. */
+    uint32_t kind = (event.clickCount == 2) ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
     blood_dsp_v1_gui_pointer(_sharedHandle, kind, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
     [self drainGuiMidi];
+    [self renderFrame];
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
@@ -699,6 +705,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     NSPoint p = [self logicalPoint:event];
     blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
     [self drainGuiMidi];
+    [self renderFrame];
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -710,12 +717,14 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     NSPoint p = [self logicalPoint:event];
     blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_DRAG, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
     [self drainGuiMidi];
+    [self renderFrame];
 }
 
 - (void)mouseUp:(NSEvent *)event {
     NSPoint p = [self logicalPoint:event];
     blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_UP, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
     [self drainGuiMidi];
+    [self renderFrame];
 }
 
 - (void)scrollWheel:(NSEvent *)event {
@@ -723,6 +732,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     float dy = (float)event.scrollingDeltaY;
     blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_SCROLL, (float)p.x, (float)p.y, dy, [self modsFromEvent:event]);
     [self drainGuiMidi];
+    [self renderFrame];
 }
 
 #ifdef BLOOD_STANDALONE_AUDIO
@@ -815,6 +825,7 @@ static int semitone_for_keycode(unsigned short kc) {
             int32_t consumed = blood_dsp_v1_gui_key(_sharedHandle, kind, cp, [self modsFromEvent:event]);
             if (consumed > 0) {
                 [self drainGuiMidi];
+                [self renderFrame];
                 return;
             }
         }
