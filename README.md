@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference plugins** (including the 2× Retina **Awakth** supersaw synth and the **Behringer JT-4000 / JT-4000M Micro** hardware editor & patch librarian with real macOS CoreMIDI USB SysEx/CC I/O), compiling to **CLAP, VST3, AUv2, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32** with **63 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`). AUv3, Windows/Linux native GUI backends, and Phase-2 direct VST3/AUv2 shims remain on the roadmap.
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **8 multi-format reference plugins** (including the 2× Retina **Awakth** supersaw synth and the **Behringer JT-4000 / JT-4000M Micro** hardware editor & patch librarian with real macOS CoreMIDI USB SysEx/CC I/O), compiling to **CLAP, VST3, AUv2, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32** with **62 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`). AUv3, Windows/Linux native GUI backends, and Phase-2 direct VST3/AUv2 shims remain on the roadmap.
 
 ---
 
@@ -78,7 +78,7 @@ just
 # Static RT-safety lint, workspace typecheck, and release + @budget(0) tests
 just lint && just check && just test
 
-# Build all 9 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
+# Build all 8 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
 just build && just build-web
 
 # Launch interactive 2× Retina standalone apps
@@ -448,7 +448,7 @@ The `blood-dsp` CLI and `blood_dsp_test` package automate a **6-tier verificatio
 
 ## Roadmap (`M0` → `M6`)
 
-Milestones are validated progressively against real-world ports of **7 production plugins** plus a flagship **Access Virus Hardware Synth Editor & Librarian**:
+Milestones are validated progressively against real-world ports of **7 production plugins** plus a flagship **Behringer JT-4000 / JT-4000M Micro Hardware Synth Editor & Librarian**:
 
 | Milestone | Scope | Acceptance Benchmarks |
 | :--- | :--- | :--- |
@@ -457,7 +457,7 @@ Milestones are validated progressively against real-world ports of **7 productio
 | **M2** | `blood_dsp_core` DSP stdlib + Tier-1 `blood_dsp_ui` / `blood_dsp_ui_cpu` + `shims/platform_view/` (`NSView`/`HWND`/`X11`) + `screenshots` | **`Reverberb`** (2→2 plate, `-ffp-contract=off`) & **`ThreeOhThree`** (0→2 4× diode ladder + seq) |
 | **M3** | `4→2` sidechain, 95-tap `SincResampler`, `0→0` MIDI-only + preview synth, multi-plugin suites, `blood_dsp_midi.sysex`, **`--formats wasm`** + `preview --web` | **`PathogenFx`** (4→2), **`PathogenArp`** (0→0 MIDI/UMP/SysEx) & interactive browser demos |
 | **M4** | `0→12` multi-out (incl. AUv2!), `1→1`/`2→2`, infinite tail, SIMD STFT, `TripleBuffer`, `SmfWriter`, full MPE/UMP `VoiceSlot`, Undo/Redo, `blood_dsp_hw` + `shims/midi_hw/` | **`NineOhNine`** (0→12 + `.mid` drag-out) & **`Spectral Afterimage`** (STFT + 160-band waterfall) |
-| **M5** | `@derive(std.SoA)` 4-lane SIMD `VoiceManager` + CLAP poly-mod/MPE/UMP/microtuning + 2-pass `ModMatrix`, preset discovery, `blood_dsp_hw_librarian` (`pkg/bsqlite` WAL), **`--formats wam2`**, **`--formats wclap`** | **`Awakth`** (189-param poly-synth) & **`examples/virus_editor/`** (<15 ms CI `auval` open) + WAM 2.0 & WCLAP32 |
+| **M5** | `@derive(std.SoA)` 4-lane SIMD `VoiceManager` + CLAP poly-mod/MPE/UMP/microtuning + 2-pass `ModMatrix`, preset discovery, `blood_dsp_hw_librarian` (`pkg/bsqlite` WAL), **`--formats wam2`**, **`--formats wclap`** | **`Awakth`** (189-param poly-synth) & **`examples/jt4000_editor/`** (<15 ms CI `auval` open) + WAM 2.0 & WCLAP32 |
 | **M6** | AUv3 (macOS + iOS `ios-arm64`), Tier-2 Metal/D3D11/Vulkan GPU, opt-in WebView + `clap.webview/3`, installers (`.pkg`/`.dmg`/Inno/`.msi`/`.deb`), opt-in AAX & `LicenseVerifier`, Phase-2 zero-C++ direct VST3 (mapped MIDI 2.0 `IMidiMapping2`) & AUv2 UMP shims | Full portfolio packaged, signed, notarized & shipping across Desktop, Web & iOS AUv3 |
 
 ---

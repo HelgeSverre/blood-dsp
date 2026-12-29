@@ -65,7 +65,6 @@ if [[ $# -eq 0 ]]; then
   build_one "NineOhNine"         "nineohnine"          "$REPO_ROOT/examples/nineohnine/plugin.json"          "nineohnine_entry"          "blood909"  "$OUT_DIR" "$MAX_MEM"
   build_one "SpectralAfterimage" "spectral_afterimage" "$REPO_ROOT/examples/spectral_afterimage/plugin.json" "spectral_afterimage_entry" "bloodspaf" "$OUT_DIR" "$MAX_MEM"
   build_one "Awakth"             "awakth"              "$REPO_ROOT/examples/awakth/plugin.json"              "awakth_entry"              "bloodawkt" "$OUT_DIR" "$MAX_MEM"
-  build_one "VirusEditor"        "virus_editor"        "$REPO_ROOT/examples/virus_editor/plugin.json"        "virus_editor_entry"        "bloodvirs" "$OUT_DIR" "$MAX_MEM"
   build_one "JT4000Editor"       "jt4000_editor"       "$REPO_ROOT/examples/jt4000_editor/plugin.json"       "jt4000_editor_entry"       "bloodjt4k" "$OUT_DIR" "$MAX_MEM"
   exit 0
 fi

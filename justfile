@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld"
 lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
 pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
 
-bundles := "Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage Awakth VirusEditor JT4000Editor"
+bundles := "Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor"
 
 [private]
 default:
@@ -17,7 +17,7 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build all 9 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
+# Build all 8 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
 [group('build')]
 build: build-core
     #!/usr/bin/env bash
@@ -31,7 +31,6 @@ build: build-core
       "NineOhNine:nineohnine:examples/nineohnine/plugin.json:nineohnine.dylib:blood909:build/core/libnineohnine_core.a"
       "SpectralAfterimage:spectral_afterimage:examples/spectral_afterimage/plugin.json:spectral_afterimage.dylib:bloodspaf:build/core/libspectral_afterimage_core.a"
       "Awakth:awakth:examples/awakth/plugin.json:awakth.dylib:bloodawkt:build/core/libawakth_core.a"
-      "VirusEditor:virus_editor:examples/virus_editor/plugin.json:virus_editor.dylib:bloodvirs:build/core/libvirus_editor_core.a"
       "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/core/libjt4000_editor_core.a"
     )
     for spec in "${plugin_specs[@]}"; do
@@ -63,7 +62,7 @@ build: build-core
         -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
     done
-    just _standalone-gain _standalone-awakth _standalone-virus _standalone-jt4000
+    just _standalone-gain _standalone-awakth _standalone-jt4000
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
@@ -84,7 +83,6 @@ build-core: _preflight
       "nineohnine_entry:nineohnine:blood909"
       "spectral_afterimage_entry:spectral_afterimage:bloodspaf"
       "awakth_entry:awakth:bloodawkt"
-      "virus_editor_entry:virus_editor:bloodvirs"
       "jt4000_editor_entry:jt4000_editor:bloodjt4k"
     )
     for spec in "${core_specs[@]}"; do
@@ -108,7 +106,6 @@ build-web: build-core
       "nineohnine:examples/nineohnine/plugin.json:build/core/nineohnine_core.wasm:nineohnine_entry:blood909"
       "spectral_afterimage:examples/spectral_afterimage/plugin.json:build/core/spectral_afterimage_core.wasm:spectral_afterimage_entry:bloodspaf"
       "awakth:examples/awakth/plugin.json:build/core/awakth_core.wasm:awakth_entry:bloodawkt"
-      "virus_editor:examples/virus_editor/plugin.json:build/core/virus_editor_core.wasm:virus_editor_entry:bloodvirs"
       "jt4000_editor:examples/jt4000_editor/plugin.json:build/core/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
     )
     for spec in "${web_specs[@]}"; do
@@ -140,11 +137,6 @@ standalone *args: _standalone-gain
 [group('run')]
 awakth *args: _standalone-awakth
     output/blood_dsp_awakth_standalone "$@"
-
-# Build and launch the interactive Access Virus Editor standalone GUI
-[group('run')]
-virus-editor *args: _standalone-virus
-    output/blood_dsp_virus_editor_standalone "$@"
 
 # Build and launch the JT-4000 / JT-4000M Micro Editor & Patch Librarian (CoreMIDI + CoreAudio + Retina UI)
 [group('run')]
@@ -215,7 +207,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aumu:303B" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:VirE" "aumf:VirB" "aumu:Jt4k"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aumu:303B" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -237,7 +229,6 @@ validate-lv2: build
       "NineOhNine:nineohnine.dylib:blood-dsp-nineohnine"
       "SpectralAfterimage:spectral_afterimage.dylib:blood-dsp-spectral-afterimage"
       "Awakth:awakth.dylib:blood-dsp-awakth"
-      "VirusEditor:virus_editor.dylib:blood-dsp-virus-editor,blood-dsp-virus-bridge"
       "JT4000Editor:jt4000_editor.dylib:blood-dsp-jt4000-editor"
     )
     for spec in "${lv2_bins[@]}"; do
@@ -281,18 +272,6 @@ _standalone-awakth: _preflight
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_awakth_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_awakth_standalone
-
-[private]
-_standalone-virus: _preflight
-    mkdir -p build/core output
-    BLOOD_CC="{{blood_cc}}" blood build virus_editor_entry --release --symbols --emit staticlib --rt-prefix bloodvirs -o build/core/libvirus_editor_core.a
-    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodvirs \
-      -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Access Virus Editor\"" \
-      -I shims/include shims/standalone/blood_standalone_gui_macos.m build/core/libvirus_editor_core.a \
-      -framework Cocoa -framework CoreGraphics -lpthread -lm \
-      -o output/blood_dsp_virus_editor_standalone
-    codesign --force --sign - --timestamp=none output/blood_dsp_virus_editor_standalone
 
 [private]
 _standalone-jt4000: _preflight

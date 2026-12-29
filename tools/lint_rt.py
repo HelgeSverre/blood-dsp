@@ -32,7 +32,7 @@ PURE_PACKAGES = [
     ROOT / "examples" / "nineohnine",
     ROOT / "examples" / "spectral_afterimage",
     ROOT / "examples" / "awakth",
-    ROOT / "examples" / "virus_editor",
+    ROOT / "examples" / "jt4000_editor",
 ]
 
 ALL_SOURCE_DIRS = [
@@ -53,9 +53,30 @@ FORBIDDEN_EVERYWHERE = [
 ]
 
 
-def strip_line_comment(line: str) -> str:
-    idx = line.find("//")
-    return line if idx == -1 else line[:idx]
+def strip_comments_and_strings(line: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def main() -> int:
@@ -77,7 +98,7 @@ def main() -> int:
             if bf.name == "package.blood" or bf.name.endswith("_tests.blood"):
                 continue
             for lineno, raw in enumerate(bf.read_text().splitlines(), 1):
-                code = strip_line_comment(raw)
+                code = strip_comments_and_strings(raw)
                 for pat, msg in FORBIDDEN_IN_PURE_DSP:
                     if pat.search(code):
                         errors.append(f"{bf.relative_to(ROOT)}:{lineno}: {msg}")
@@ -90,7 +111,7 @@ def main() -> int:
             if bf.name == "package.blood":
                 continue
             for lineno, raw in enumerate(bf.read_text().splitlines(), 1):
-                code = strip_line_comment(raw)
+                code = strip_comments_and_strings(raw)
                 for pat, msg in FORBIDDEN_EVERYWHERE:
                     if pat.search(code):
                         errors.append(f"{bf.relative_to(ROOT)}:{lineno}: {msg}")
