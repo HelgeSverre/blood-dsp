@@ -1,22 +1,9 @@
 /*
- * Blood DSP — Direct C99 LV2 1.18.10 Adapter (M1/M2 Unified)
+ * Blood DSP — Direct C99 LV2 1.18.10 Adapter (M1/M2/M3 Multi-Plugin Suite)
  *
- * Bridges LV2's C99 descriptor ABI onto Blood's `blood_dsp_v1_*` exports for any
- * plugin profile in `blood_plugin_profile.h` (Gain, Reverberb, ThreeOhThree):
- *   - Deterministic port layout matching `tools/gen_lv2_ttl.py`:
- *       Effect (BLOOD_AUDIO_IN_PORTS == 1):
- *         0: in_l, 1: in_r, 2: out_l, 3: out_r, 4: events_in, 5: events_out,
- *         6: latency, 7..(7+N-1): N params, (7+N): freewheel
- *       Instrument (BLOOD_AUDIO_IN_PORTS == 0):
- *         0: out_l, 1: out_r, 2: events_in, 3: events_out, 4: latency,
- *         5..(5+N-1): N params, (5+N): freewheel
- *   - Required feature: LV2_URID__map
- *   - Optional features: LV2_OPTIONS__options (`buf-size:maxBlockLength`)
- *   - Extension data: LV2_STATE__interface (`atom:Chunk` with "BDSP" framing;
- *     explicitly NOT advertising `state:threadSafeRestore`)
- *   - Handles run(0), run(1), arbitrary oversized n_samples (chunked <= max_frames),
- *     in-place & cross-channel swapped buffers (R1 pairwise staging inside Blood),
- *     external FTZ/DAZ guard, and trap -> zero-alloc unstrand -> fault-latched silence.
+ * Bridges LV2's C99 descriptor ABI onto Blood's `blood_dsp_v1_*` exports for both
+ * single plugins (`Gain`, `Reverberb`, `ThreeOhThree`) and multi-plugin suites
+ * (`PathogenSuite`: index 0 `PathogenFx` 4->2 sidechain + index 1 `PathogenArp` 0->0 MIDI out).
  */
 
 #include <lv2/atom/atom.h>
@@ -44,25 +31,6 @@
 #define BLOOD_LV2_SYSEX_CAP    65536u
 #define BLOOD_LV2_DEFAULT_MAXF 4096u
 
-#if BLOOD_AUDIO_IN_PORTS > 0u
-#define PORT_IN_L        0u
-#define PORT_IN_R        1u
-#define PORT_OUT_L       2u
-#define PORT_OUT_R       3u
-#define PORT_EVENTS_IN   4u
-#define PORT_EVENTS_OUT  5u
-#define PORT_LATENCY     6u
-#define PORT_PARAM_BASE  7u
-#else
-#define PORT_OUT_L       0u
-#define PORT_OUT_R       1u
-#define PORT_EVENTS_IN   2u
-#define PORT_EVENTS_OUT  3u
-#define PORT_LATENCY     4u
-#define PORT_PARAM_BASE  5u
-#endif
-#define PORT_FREEWHEEL   (PORT_PARAM_BASE + BLOOD_PARAM_META_COUNT)
-
 static pthread_mutex_t g_lv2_mod_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int32_t g_lv2_instances = 0;
 
@@ -73,11 +41,49 @@ typedef struct BloodLv2StateBuf {
     size_t   pos;
 } BloodLv2StateBuf;
 
+typedef struct BloodLv2PortMap {
+    int32_t  in_l, in_r;
+    int32_t  sc_l, sc_r;
+    int32_t  out_l, out_r;
+    uint32_t events_in;
+    uint32_t events_out;
+    uint32_t latency;
+    uint32_t param_base;
+    uint32_t freewheel;
+} BloodLv2PortMap;
+
+static BloodLv2PortMap compute_port_map(const BloodPluginProfile *pr) {
+    BloodLv2PortMap pm = { -1, -1, -1, -1, -1, -1, 0u, 0u, 0u, 0u, 0u };
+    uint32_t idx = 0u;
+    if (pr->audio_in_buses >= 1u) {
+        pm.in_l = (int32_t)idx++;
+        pm.in_r = (int32_t)idx++;
+    }
+    if (pr->audio_in_buses >= 2u) {
+        pm.sc_l = (int32_t)idx++;
+        pm.sc_r = (int32_t)idx++;
+    }
+    if (pr->audio_out_buses >= 1u) {
+        pm.out_l = (int32_t)idx++;
+        pm.out_r = (int32_t)idx++;
+    }
+    pm.events_in  = idx++;
+    pm.events_out = idx++;
+    pm.latency    = idx++;
+    pm.param_base = idx;
+    idx += pr->param_count;
+    pm.freewheel  = idx;
+    return pm;
+}
+
 typedef struct BloodLv2Plugin {
-    BloodInstanceHandlesV1 handles;
-    double                 sample_rate;
-    uint32_t               max_frames;
-    atomic_int             fault_latched;
+    uint32_t                  plugin_index;
+    const BloodPluginProfile *profile;
+    BloodLv2PortMap           pmap;
+    BloodInstanceHandlesV1    handles;
+    double                    sample_rate;
+    uint32_t                  max_frames;
+    atomic_int                fault_latched;
 
     /* URIDs */
     LV2_URID urid_atom_sequence;
@@ -90,18 +96,20 @@ typedef struct BloodLv2Plugin {
     /* Connected port pointers */
     const float             *in_l;
     const float             *in_r;
+    const float             *sc_l;
+    const float             *sc_r;
     float                   *out_l;
     float                   *out_r;
     const LV2_Atom_Sequence *events_in;
     LV2_Atom_Sequence       *events_out;
     float                   *latency_out;
-    const float             *param_ports[BLOOD_PARAM_META_COUNT];
+    const float             *param_ports[BLOOD_MAX_PARAMS_PER_PLUGIN];
     const float             *freewheel_in;
 
     /* Control change tracking */
     bool  have_port_baseline;
     bool  state_restored_pending;
-    float last_param_port[BLOOD_PARAM_META_COUNT];
+    float last_param_port[BLOOD_MAX_PARAMS_PER_PLUGIN];
 
     /* Instance-owned RT scratch (zero RT heap allocation!) */
     BloodEventV1 in_events[BLOOD_LV2_MAX_EVENTS];
@@ -141,9 +149,18 @@ static LV2_Handle lv2_instantiate(
     const char *bundle_path,
     const LV2_Feature *const *features
 ) {
-    (void)descriptor;
     (void)bundle_path;
-    if (!(sample_rate > 0.0) || !features) return NULL;
+    if (!descriptor || !descriptor->URI || !(sample_rate > 0.0) || !features) return NULL;
+
+    uint32_t pidx = BLOOD_PLUGIN_PROFILE_COUNT;
+    for (uint32_t i = 0u; i < BLOOD_PLUGIN_PROFILE_COUNT; ++i) {
+        if (strcmp(descriptor->URI, kBloodPlugins[i].lv2_uri) == 0) {
+            pidx = i;
+            break;
+        }
+    }
+    if (pidx >= BLOOD_PLUGIN_PROFILE_COUNT) return NULL;
+    const BloodPluginProfile *pr = &kBloodPlugins[pidx];
 
     LV2_URID_Map *map = NULL;
     const LV2_Options_Option *options = NULL;
@@ -169,6 +186,9 @@ static LV2_Handle lv2_instantiate(
     BloodLv2Plugin *p = (BloodLv2Plugin *)calloc(1, sizeof(BloodLv2Plugin));
     if (!p) goto fail_dec;
 
+    p->plugin_index = pidx;
+    p->profile = pr;
+    p->pmap = compute_port_map(pr);
     p->sample_rate = sample_rate;
     p->max_frames = BLOOD_LV2_DEFAULT_MAXF;
     p->urid_atom_sequence    = map->map(map->handle, LV2_ATOM__Sequence);
@@ -176,26 +196,24 @@ static LV2_Handle lv2_instantiate(
     p->urid_atom_int         = map->map(map->handle, LV2_ATOM__Int);
     p->urid_midi_event       = map->map(map->handle, LV2_MIDI__MidiEvent);
     p->urid_max_block_length = map->map(map->handle, LV2_BUF_SIZE__maxBlockLength);
-    p->urid_state_blob       = map->map(map->handle, BLOOD_LV2_STATE_KEY);
+    p->urid_state_blob       = map->map(map->handle, pr->lv2_state_key);
 
     if (options) {
         for (const LV2_Options_Option *opt = options; opt->key && opt->value; ++opt) {
             if (opt->key == p->urid_max_block_length && opt->type == p->urid_atom_int && opt->size == sizeof(int32_t)) {
                 int32_t v = *(const int32_t *)opt->value;
-                if (v > 0 && (uint32_t)v <= 65536u) {
-                    p->max_frames = (uint32_t)v;
-                }
+                if (v > 0 && (uint32_t)v <= 65536u) p->max_frames = (uint32_t)v;
             }
         }
     }
 
     BLOOD_RT_THREAD_ENTER();
-    if (blood_dsp_v1_create(0u, &p->handles) != BLOOD_OK || BLOOD_RT_LAST_TRAP_CODE() != 0) {
+    if (blood_dsp_v1_create(pidx, &p->handles) != BLOOD_OK || BLOOD_RT_LAST_TRAP_CODE() != 0) {
         free(p);
         goto fail_dec;
     }
 
-    BloodChannelPairConfigV1 layout = { BLOOD_AUDIO_IN_PORTS ? 2u : 0u, 2u };
+    BloodChannelPairConfigV1 layout = { pr->audio_in_buses * 2u, pr->audio_out_buses * 2u };
     if (blood_dsp_v1_activate(&p->handles, p->sample_rate, 1u, p->max_frames, &layout) != BLOOD_OK
         || BLOOD_RT_LAST_TRAP_CODE() != 0) {
         blood_dsp_v1_destroy(&p->handles);
@@ -206,9 +224,7 @@ static LV2_Handle lv2_instantiate(
 
 fail_dec:
     pthread_mutex_lock(&g_lv2_mod_mutex);
-    if (g_lv2_instances > 0 && --g_lv2_instances == 0) {
-        blood_dsp_v1_module_deinit();
-    }
+    if (g_lv2_instances > 0 && --g_lv2_instances == 0) blood_dsp_v1_module_deinit();
     pthread_mutex_unlock(&g_lv2_mod_mutex);
     return NULL;
 }
@@ -216,18 +232,19 @@ fail_dec:
 static void lv2_connect_port(LV2_Handle instance, uint32_t port, void *data_location) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
-#if BLOOD_AUDIO_IN_PORTS > 0u
-    if (port == PORT_IN_L) { p->in_l = (const float *)data_location; return; }
-    if (port == PORT_IN_R) { p->in_r = (const float *)data_location; return; }
-#endif
-    if (port == PORT_OUT_L)      { p->out_l        = (float *)data_location; return; }
-    if (port == PORT_OUT_R)      { p->out_r        = (float *)data_location; return; }
-    if (port == PORT_EVENTS_IN)  { p->events_in    = (const LV2_Atom_Sequence *)data_location; return; }
-    if (port == PORT_EVENTS_OUT) { p->events_out   = (LV2_Atom_Sequence *)data_location; return; }
-    if (port == PORT_LATENCY)    { p->latency_out  = (float *)data_location; return; }
-    if (port == PORT_FREEWHEEL)  { p->freewheel_in = (const float *)data_location; return; }
-    if (port >= PORT_PARAM_BASE && port < PORT_PARAM_BASE + BLOOD_PARAM_META_COUNT) {
-        p->param_ports[port - PORT_PARAM_BASE] = (const float *)data_location;
+    int32_t ip = (int32_t)port;
+    if (ip == p->pmap.in_l)        { p->in_l         = (const float *)data_location; return; }
+    if (ip == p->pmap.in_r)        { p->in_r         = (const float *)data_location; return; }
+    if (ip == p->pmap.sc_l)        { p->sc_l         = (const float *)data_location; return; }
+    if (ip == p->pmap.sc_r)        { p->sc_r         = (const float *)data_location; return; }
+    if (ip == p->pmap.out_l)       { p->out_l        = (float *)data_location; return; }
+    if (ip == p->pmap.out_r)       { p->out_r        = (float *)data_location; return; }
+    if (port == p->pmap.events_in)  { p->events_in   = (const LV2_Atom_Sequence *)data_location; return; }
+    if (port == p->pmap.events_out) { p->events_out  = (LV2_Atom_Sequence *)data_location; return; }
+    if (port == p->pmap.latency)    { p->latency_out = (float *)data_location; return; }
+    if (port == p->pmap.freewheel)  { p->freewheel_in = (const float *)data_location; return; }
+    if (port >= p->pmap.param_base && port < p->pmap.param_base + p->profile->param_count) {
+        p->param_ports[port - p->pmap.param_base] = (const float *)data_location;
     }
 }
 
@@ -238,9 +255,7 @@ static void lv2_activate(LV2_Handle instance) {
     p->have_port_baseline = false;
 }
 
-static void lv2_deactivate(LV2_Handle instance) {
-    (void)instance;
-}
+static void lv2_deactivate(LV2_Handle instance) { (void)instance; }
 
 static void lv2_cleanup(LV2_Handle instance) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
@@ -248,9 +263,7 @@ static void lv2_cleanup(LV2_Handle instance) {
     blood_dsp_v1_destroy(&p->handles);
     free(p);
     pthread_mutex_lock(&g_lv2_mod_mutex);
-    if (g_lv2_instances > 0 && --g_lv2_instances == 0) {
-        blood_dsp_v1_module_deinit();
-    }
+    if (g_lv2_instances > 0 && --g_lv2_instances == 0) blood_dsp_v1_module_deinit();
     pthread_mutex_unlock(&g_lv2_mod_mutex);
 }
 
@@ -259,20 +272,16 @@ static void zero_lv2_outputs(BloodLv2Plugin *p, uint32_t n_samples) {
     if (p->out_r && n_samples > 0u) memset(p->out_r, 0, (size_t)n_samples * sizeof(float));
 }
 
-static uint32_t pad8(uint32_t sz) {
-    return (sz + 7u) & ~7u;
-}
+static uint32_t pad8(uint32_t sz) { return (sz + 7u) & ~7u; }
 
 static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
 
-    /* LV2 latency port MUST be updated even on run(0)! */
     if (p->latency_out) {
         *p->latency_out = (float)blood_dsp_v1_latency_samples(p->handles.shared_handle);
     }
 
-    /* Capture host-supplied capacity of events_out BEFORE resetting sequence header */
     uint32_t out_seq_cap = 0u;
     if (p->events_out) {
         out_seq_cap = p->events_out->atom.size;
@@ -287,11 +296,11 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         return;
     }
 
-    /* Sync LV2 control ports */
     uint32_t ev_count = 0u;
+    uint32_t pcnt = p->profile->param_count;
     if (!p->have_port_baseline) {
-        for (uint32_t i = 0u; i < BLOOD_PARAM_META_COUNT; ++i) {
-            const BloodParamMeta *m = &kBloodParamMeta[i];
+        for (uint32_t i = 0u; i < pcnt; ++i) {
+            const BloodParamMeta *m = &p->profile->params[i];
             float def_lv2 = m->lv2_invert_enabled ? 1.0f : (float)m->def_val;
             float cur = p->param_ports[i] ? *p->param_ports[i] : def_lv2;
             if (isnan(cur) || isinf(cur)) cur = def_lv2;
@@ -307,8 +316,8 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         p->have_port_baseline = true;
         p->state_restored_pending = false;
     } else {
-        for (uint32_t i = 0u; i < BLOOD_PARAM_META_COUNT; ++i) {
-            const BloodParamMeta *m = &kBloodParamMeta[i];
+        for (uint32_t i = 0u; i < pcnt; ++i) {
+            const BloodParamMeta *m = &p->profile->params[i];
             float def_lv2 = m->lv2_invert_enabled ? 1.0f : (float)m->def_val;
             float cur = p->param_ports[i] ? *p->param_ports[i] : def_lv2;
             if (isnan(cur) || isinf(cur)) cur = def_lv2;
@@ -323,7 +332,6 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         }
     }
 
-    /* Decode incoming LV2 Atom MIDI / SysEx sequence */
     if (p->events_in && p->events_in->atom.type == p->urid_atom_sequence) {
         LV2_ATOM_SEQUENCE_FOREACH(p->events_in, ev) {
             if (ev_count >= BLOOD_LV2_MAX_EVENTS) break;
@@ -352,9 +360,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
     }
 
     uint32_t proc_flags = 0u;
-    if (p->freewheel_in && *p->freewheel_in >= 0.5f) {
-        proc_flags |= BLOOD_PROCESS_OFFLINE;
-    }
+    if (p->freewheel_in && *p->freewheel_in >= 0.5f) proc_flags |= BLOOD_PROCESS_OFFLINE;
 
     BloodFtzGuard ftz = blood_ftz_enter();
 
@@ -385,16 +391,23 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
             uint32_t chunk = sample_count - done;
             if (chunk > p->max_frames) chunk = p->max_frames;
 
-            BloodInF32ChanV1 in_chs[2] = {
+            BloodInF32ChanV1 main_in[2] = {
                 { p->in_l ? (p->in_l + done) : NULL },
                 { p->in_r ? (p->in_r + done) : NULL },
             };
-            BloodOutF32ChanV1 out_chs[2] = {
+            BloodInF32ChanV1 sc_in[2] = {
+                { p->sc_l ? (p->sc_l + done) : NULL },
+                { p->sc_r ? (p->sc_r + done) : NULL },
+            };
+            BloodOutF32ChanV1 main_out[2] = {
                 { p->out_l ? (p->out_l + done) : NULL },
                 { p->out_r ? (p->out_r + done) : NULL },
             };
-            BloodAudioBusPtrsV1 in_bus = { in_chs, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
-            BloodAudioBusPtrsV1 out_bus = { NULL, out_chs, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
+            BloodAudioBusPtrsV1 in_buses[2] = {
+                { main_in, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+                { sc_in,   NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+            };
+            BloodAudioBusPtrsV1 out_bus = { NULL, main_out, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
 
             uint32_t chunk_ev_out = 0u;
             uint32_t chunk_sx_used = 0u;
@@ -403,10 +416,10 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
             bp.steady_time = -1;
             bp.frames_count = chunk;
             bp.process_flags = proc_flags;
-            bp.audio_input_count = BLOOD_AUDIO_IN_PORTS;
-            bp.audio_output_count = 1u;
-            bp.audio_inputs = (BLOOD_AUDIO_IN_PORTS > 0u) ? &in_bus : NULL;
-            bp.audio_outputs = &out_bus;
+            bp.audio_input_count = p->profile->audio_in_buses;
+            bp.audio_output_count = p->profile->audio_out_buses;
+            bp.audio_inputs = (p->profile->audio_in_buses > 0u) ? in_buses : NULL;
+            bp.audio_outputs = (p->profile->audio_out_buses > 0u) ? &out_bus : NULL;
             bp.in_events = (done == 0u && ev_count > 0u) ? p->in_events : NULL;
             bp.in_event_count = (done == 0u) ? ev_count : 0u;
             bp.out_event_cap = BLOOD_LV2_MAX_EVENTS - total_out_events;
@@ -418,6 +431,9 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
             bp.out_dropped_events = &out_dropped;
 
             rc = blood_dsp_v1_process(p->handles.audio_handle, &bp);
+            for (uint32_t k = 0u; k < chunk_ev_out; ++k) {
+                p->out_events[total_out_events + k].sample_offset += done;
+            }
             total_out_events += chunk_ev_out;
             total_sysex_used += chunk_sx_used;
             done += chunk;
@@ -444,6 +460,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         uint32_t used_body = sizeof(LV2_Atom_Sequence_Body);
         for (uint32_t i = 0u; i < total_out_events; ++i) {
             const BloodEventV1 *oe = &p->out_events[i];
+            uint8_t tmp3[3];
             const uint8_t *payload = NULL;
             uint32_t payload_sz = 0u;
             if (oe->kind == BLOOD_EVT_MIDI_SYSEX && oe->sysex_ptr && oe->sysex_size > 0u) {
@@ -451,6 +468,18 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
                 payload_sz = oe->sysex_size;
             } else if (oe->kind == BLOOD_EVT_MIDI1) {
                 payload = oe->midi_bytes;
+                payload_sz = 3u;
+            } else if (oe->kind == BLOOD_EVT_NOTE_ON || oe->kind == BLOOD_EVT_NOTE_OFF) {
+                uint8_t st = (oe->kind == BLOOD_EVT_NOTE_ON) ? 0x90u : 0x80u;
+                uint8_t ch = (oe->channel >= 0) ? (uint8_t)(oe->channel & 0x0F) : 0u;
+                uint8_t key = (oe->key >= 0) ? (uint8_t)(oe->key & 0x7F) : 60u;
+                int v = (int)lround(oe->value * 127.0);
+                if (v < 0) v = 0;
+                if (v > 127) v = 127;
+                tmp3[0] = (uint8_t)(st | ch);
+                tmp3[1] = key;
+                tmp3[2] = (uint8_t)v;
+                payload = tmp3;
                 payload_sz = 3u;
             } else {
                 continue;
@@ -470,7 +499,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
     }
 }
 
-/* --- LV2 State Extension (explicitly NOT threadSafeRestore!) --- */
+/* --- LV2 State Extension --- */
 static LV2_State_Status lv2_state_save(
     LV2_Handle instance,
     LV2_State_Store_Function store,
@@ -478,8 +507,7 @@ static LV2_State_Status lv2_state_save(
     uint32_t flags,
     const LV2_Feature *const *features
 ) {
-    (void)flags;
-    (void)features;
+    (void)flags; (void)features;
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p || !store) return LV2_STATE_ERR_UNKNOWN;
 
@@ -491,11 +519,7 @@ static LV2_State_Status lv2_state_save(
         return LV2_STATE_ERR_UNKNOWN;
     }
     LV2_State_Status st = store(
-        handle,
-        p->urid_state_blob,
-        sb.data,
-        sb.len,
-        p->urid_atom_chunk,
+        handle, p->urid_state_blob, sb.data, sb.len, p->urid_atom_chunk,
         LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE
     );
     free(sb.data);
@@ -509,8 +533,7 @@ static LV2_State_Status lv2_state_restore(
     uint32_t flags,
     const LV2_Feature *const *features
 ) {
-    (void)flags;
-    (void)features;
+    (void)flags; (void)features;
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p || !retrieve) return LV2_STATE_ERR_UNKNOWN;
 
@@ -518,16 +541,12 @@ static LV2_State_Status lv2_state_restore(
     uint32_t type = 0u;
     uint32_t valflags = 0u;
     const void *data = retrieve(handle, p->urid_state_blob, &size, &type, &valflags);
-    if (!data || size == 0u || type != p->urid_atom_chunk) {
-        return LV2_STATE_ERR_NO_PROPERTY;
-    }
+    if (!data || size == 0u || type != p->urid_atom_chunk) return LV2_STATE_ERR_NO_PROPERTY;
 
     BloodLv2StateBuf sb = { (uint8_t *)data, size, size, 0u };
     BloodStreamV1 bs = { &sb, lv2_buf_read_cb, NULL };
     int32_t rc = blood_dsp_v1_state_load(&p->handles, &bs, 0u);
-    if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) {
-        return LV2_STATE_ERR_BAD_TYPE;
-    }
+    if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) return LV2_STATE_ERR_BAD_TYPE;
     p->state_restored_pending = true;
     p->have_port_baseline = false;
     return LV2_STATE_SUCCESS;
@@ -544,17 +563,22 @@ static const void *lv2_extension_data(const char *uri) {
     return NULL;
 }
 
-static const LV2_Descriptor kLv2Descriptor = {
-    .URI            = BLOOD_LV2_URI,
-    .instantiate    = lv2_instantiate,
-    .connect_port   = lv2_connect_port,
-    .activate       = lv2_activate,
-    .run            = lv2_run,
-    .deactivate     = lv2_deactivate,
-    .cleanup        = lv2_cleanup,
-    .extension_data = lv2_extension_data,
-};
+static LV2_Descriptor g_lv2_descs[4];
+static bool g_lv2_descs_ready = false;
 
 LV2_SYMBOL_EXPORT const LV2_Descriptor *lv2_descriptor(uint32_t index) {
-    return (index == 0u) ? &kLv2Descriptor : NULL;
+    if (!g_lv2_descs_ready) {
+        for (uint32_t i = 0u; i < BLOOD_PLUGIN_PROFILE_COUNT && i < 4u; ++i) {
+            g_lv2_descs[i].URI            = kBloodPlugins[i].lv2_uri;
+            g_lv2_descs[i].instantiate    = lv2_instantiate;
+            g_lv2_descs[i].connect_port   = lv2_connect_port;
+            g_lv2_descs[i].activate       = lv2_activate;
+            g_lv2_descs[i].run            = lv2_run;
+            g_lv2_descs[i].deactivate     = lv2_deactivate;
+            g_lv2_descs[i].cleanup        = lv2_cleanup;
+            g_lv2_descs[i].extension_data = lv2_extension_data;
+        }
+        g_lv2_descs_ready = true;
+    }
+    return (index < BLOOD_PLUGIN_PROFILE_COUNT) ? &g_lv2_descs[index] : NULL;
 }

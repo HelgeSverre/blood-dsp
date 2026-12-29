@@ -99,3 +99,72 @@ test "ump_midi2_zero_alloc_and_port_group_preservation" {
         .None => assert false
     }
 }
+
+test "sysex_midi1_ump_sysex7_sysex8_mds_checksums_7to8_and_archives" {
+    // 1. Hardware checksums
+    let sample: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0x45u8]
+    assert blood_dsp_midi.sysex.compute_checksum(.Sum7Bit, sample) == ((0x10u16 + 0x20u16 + 0x30u16 + 0x45u16) & 0x7Fu16)
+    let rol = blood_dsp_midi.sysex.compute_checksum(.Roland7Bit, sample)
+    assert ((rol + (0x10u16 + 0x20u16 + 0x30u16 + 0x45u16)) & 0x7Fu16) == 0u16
+    assert blood_dsp_midi.sysex.compute_checksum(.Xor7Bit, sample) == (0x10u16 ^ 0x20u16 ^ 0x30u16 ^ 0x45u16)
+    assert blood_dsp_midi.sysex.compute_checksum(.Sum14Be, sample) == (0x10u16 + 0x20u16 + 0x30u16 + 0x45u16)
+
+    // 2. 7<->8-bit block packing in BOTH Sequential/Korg and Elektron bit orders
+    let raw8: [u8; 10] = [0x80u8, 0xFFu8, 0x00u8, 0x7Fu8, 0xABu8, 0xCDu8, 0xEFu8, 0x12u8, 0x99u8, 0xFEu8]
+    let packed = Vec.with_capacity<u8>(16u64)
+    let unpacked = Vec.with_capacity<u8>(16u64)
+    blood_dsp_midi.sysex.pack_7to8_block(raw8, true, mut packed)
+    assert blood_dsp_midi.sysex.unpack_7to8_block(packed.view_of(), true, mut unpacked)
+    assert unpacked.len() == 10u64 && unpacked[0] == 0x80u8 && unpacked[9] == 0xFEu8
+    blood_dsp_midi.sysex.pack_7to8_block(raw8, false, mut packed)
+    assert blood_dsp_midi.sysex.unpack_7to8_block(packed.view_of(), false, mut unpacked)
+    assert unpacked.len() == 10u64 && unpacked[1] == 0xFFu8 && unpacked[8] == 0x99u8
+
+    // 3. MIDI 1.0 SysEx Framer with interleaved 0xF8 clock and clean abort on 0x90
+    let fr = blood_dsp_midi.sysex.Midi1SysExFramer.new(64u64)
+    assert fr.feed(0xF0u8) == .Incomplete
+    assert fr.feed(0x00u8) == .Incomplete
+    assert fr.feed(0xF8u8) == .Realtime { byte: 0xF8u8 }
+    assert fr.feed(0x20u8) == .Incomplete
+    assert fr.feed(0x33u8) == .Incomplete
+    assert fr.feed(0xF7u8) == .Complete { len: 5u64 }
+    assert fr.buf[0] == 0xF0u8 && fr.buf[3] == 0x33u8 && fr.buf[4] == 0xF7u8
+    assert fr.feed(0xF0u8) == .Incomplete
+    assert fr.feed(0x90u8) == .Aborted
+
+    // 4. UMP SysEx7 multi-packet round-trip (11-byte payload -> 2 packets)
+    let sx7_in: [u8; 13] = [0xF0u8, 0x00u8, 0x20u8, 0x33u8, 0x01u8, 0x10u8, 0x70u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0xF7u8]
+    let sx7_w = Vec.with_capacity<u32>(8u64)
+    let sx7_out = Vec.with_capacity<u8>(16u64)
+    blood_dsp_midi.sysex.encode_ump_sysex7(2u8, sx7_in, mut sx7_w)
+    assert sx7_w.len() == 4u64 // 2 x 64-bit UMPs
+    assert blood_dsp_midi.sysex.decode_ump_sysex7(sx7_w.view_of(), mut sx7_out)
+    assert sx7_out.len() == 13u64 && sx7_out[0] == 0xF0u8 && sx7_out[12] == 0xF7u8 && sx7_out[6] == 0x70u8
+
+    // 5. UMP SysEx8 multi-packet round-trip (20 raw 8-bit binary bytes -> 2 x 128-bit UMPs)
+    let sx8_in: [u8; 20] = [0xFFu8, 0x00u8, 0xAAu8, 0x55u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8, 0x8Au8, 0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8, 0x8Fu8, 0xFEu8]
+    let sx8_w = Vec.with_capacity<u32>(16u64)
+    let sx8_out = Vec.with_capacity<u8>(32u64)
+    blood_dsp_midi.sysex.encode_ump_sysex8(1u8, 7u8, sx8_in, mut sx8_w)
+    assert sx8_w.len() == 8u64
+    assert blood_dsp_midi.sysex.decode_ump_sysex8(sx8_w.view_of(), mut sx8_out) == .Some(7u8)
+    assert sx8_out.len() == 20u64 && sx8_out[0] == 0xFFu8 && sx8_out[19] == 0xFEu8
+
+    // 6. UMP Mixed Data Set (MDS Header 0x8 + Payload 0x9) round-trip
+    let mds_w = Vec.with_capacity<u32>(16u64)
+    let mds_out = Vec.with_capacity<u8>(32u64)
+    blood_dsp_midi.sysex.encode_ump_mds_chunk(0u8, 3u8, 1u16, 1u16, 0x0020u16, 0x0033u16, 0x0102u16, 0x0304u16, sx8_in, mut mds_w)
+    assert blood_dsp_midi.sysex.decode_ump_mds_chunk(mds_w.view_of(), mut mds_out) == .Some((3u8, 1u16, 1u16))
+    assert mds_out.len() == 20u64 && mds_out[0] == 0xFFu8 && mds_out[19] == 0xFEu8
+
+    // 7. Identity Reply parsing + .syx archive scanner
+    let id_rep: [u8; 17] = [0xF0u8, 0x7Eu8, 0x10u8, 0x06u8, 0x02u8, 0x00u8, 0x20u8, 0x33u8, 0x01u8, 0x00u8, 0x06u8, 0x00u8, 0x06u8, 0x06u8, 0x00u8, 0x00u8, 0xF7u8]
+    match blood_dsp_midi.sysex.parse_identity_reply(id_rep) {
+        .Some(rep) => assert rep.is_extended_mfr && rep.mfr_id1 == 0x20u8 && rep.mfr_id2 == 0x33u8 && rep.family == 1u16
+        .None => assert false
+    }
+    let syx_blob: [u8; 12] = [0x00u8, 0xF0u8, 0x7Eu8, 0x7Fu8, 0x06u8, 0x01u8, 0xF7u8, 0xFFu8, 0xF0u8, 0x41u8, 0x10u8, 0xF7u8]
+    let found = 0u64
+    let cnt = blood_dsp_midi.sysex.scan_syx_archive(syx_blob, { _st, _ln => found = found + 1u64 })
+    assert cnt == 2u64 && found == 2u64
+}

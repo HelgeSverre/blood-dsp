@@ -34,7 +34,7 @@ target_include_directories(clap INTERFACE "${BLOOD_REPO_ROOT}/shims/vendor/clap/
 
 add_subdirectory("${BLOOD_REPO_ROOT}/build/deps/clap-wrapper" "${CMAKE_BINARY_DIR}/clap-wrapper" EXCLUDE_FROM_ALL)
 
-function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID PROFILE_ID RT_PREFIX CORE_LIB)
+function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID PROFILE_ID RT_PREFIX CORE_LIB PLUGIN_COUNT)
     if (NOT EXISTS "${CORE_LIB}")
         message(FATAL_ERROR "Missing ${CORE_LIB}. Build Blood core libraries first (just build-core).")
     endif()
@@ -80,26 +80,32 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID PROFILE_ID RT_PREFIX
             "-Wl,-exported_symbol,_bundleExit"
             "-Wl,-exported_symbol,_clap_entry"
         )
-        target_link_options(${TARGET_NAME}_auv2 PRIVATE
-            "-Wl,-exported_symbol,_wrapAsAUV2_inst0Factory"
-            "-Wl,-exported_symbol,_clap_entry"
-        )
+        set(AUV2_EXPORTS "-Wl,-exported_symbol,_clap_entry")
+        math(EXPR LAST_IDX "${PLUGIN_COUNT} - 1")
+        foreach(IDX RANGE 0 ${LAST_IDX})
+            list(APPEND AUV2_EXPORTS "-Wl,-exported_symbol,_wrapAsAUV2_inst${IDX}Factory")
+        endforeach()
+        target_link_options(${TARGET_NAME}_auv2 PRIVATE ${AUV2_EXPORTS})
     endif()
 endfunction()
 
 blood_add_plugin(
     blood_gain "Gain" "com.helgesverre.blood-dsp.gain"
-    1 "bloodgain" "${BLOOD_REPO_ROOT}/build/m0/libgain_core.a"
+    1 "bloodgain" "${BLOOD_REPO_ROOT}/build/m0/libgain_core.a" 1
 )
 blood_add_plugin(
     blood_reverberb "Reverberb" "com.helgesverre.blood-dsp.reverberb"
-    2 "bloodrvrb" "${BLOOD_REPO_ROOT}/build/m2/libreverberb_core.a"
+    2 "bloodrvrb" "${BLOOD_REPO_ROOT}/build/m2/libreverberb_core.a" 1
 )
 blood_add_plugin(
     blood_threeohthree "ThreeOhThree" "com.helgesverre.blood-dsp.threeohthree"
-    3 "blood303" "${BLOOD_REPO_ROOT}/build/m2/libthreeohthree_core.a"
+    3 "blood303" "${BLOOD_REPO_ROOT}/build/m2/libthreeohthree_core.a" 1
+)
+blood_add_plugin(
+    blood_pathogen_suite "PathogenSuite" "com.helgesverre.blood-dsp.pathogen-suite"
+    4 "bloodptgn" "${BLOOD_REPO_ROOT}/build/m3/libpathogen_suite_core.a" 2
 )
 
 add_custom_target(blood_all_plugins
-    DEPENDS blood_gain_all blood_reverberb_all blood_threeohthree_all
+    DEPENDS blood_gain_all blood_reverberb_all blood_threeohthree_all blood_pathogen_suite_all
 )

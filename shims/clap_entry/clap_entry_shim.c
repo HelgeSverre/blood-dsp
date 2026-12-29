@@ -1,22 +1,9 @@
 /*
- * Blood DSP — Native CLAP 1.2.11 C Entry Shim (M1)
+ * Blood DSP — Unified Native CLAP 1.2.11 Entry Shim (M1/M2/M3)
  *
- * Bridges CLAP's C99 `clap_entry` data symbol (and static clap-first entry functions
- * for `clap-wrapper` VST3 / AUv2 builds) onto Blood's `blood_dsp_v1_*` exports:
- *   - Post-success mutex-guarded ref-counted init/deinit (CLAP 1.2.0+ compliant)
- *   - Explicit lifecycle state machine (guards clap.latency::changed to BEING_ACTIVATED)
- *   - External ARM64 FPCR.FZ / x86_64 MXCSR denormal guard outside Blood process()
- *   - Immediate same-thread trap check + zero-alloc unstrand_after_trap + fault latch
- *   - Ordered multi-batch event delivery (zero RT heap allocation, zero dropped events
- *     even when > 2048 events arrive in a single block)
- *   - Parameters: 0 = Gain (0..2, linear), 1 = Bypass (0..1, stepped) delegating
- *     value_to_text / text_to_value to Blood `blood_dsp_v1_param_format`/`param_parse`
- *   - `clap.note-ports` (CLAP + MIDI1 dialects), `clap.state` ("BDSP" framing +
- *     `CLAP_PARAM_RESCAN_VALUES`), `clap.latency`, `clap.tail`, `clap.render`
- *   - `clap-wrapper` extensions:
- *       * `clap.plugin-factory-info-as-vst3/0` (fixed 16-byte VST3 CID, "Fx|Tools")
- *       * `clap.plugin-factory-info-as-auv2.draft0` (BlDs / aufx / Gain)
- *       * `clap.plugin-auv2-param-ordering/0` ([0, 1])
+ * Supports single plugins (`Gain`, `Reverberb`, `ThreeOhThree`) AND multi-plugin
+ * suites (`PathogenSuite`: `PathogenFx` 4->2 sidechain + `PathogenArp` 0->0 MIDI out)
+ * in one shared binary across CLAP, VST3, and AUv2 (`clap-wrapper`).
  */
 
 #include <clap/clap.h>
@@ -37,6 +24,7 @@
 #define BLOOD_SHIM_MAX_EVENTS 2048u
 #define BLOOD_SHIM_MAX_TRANSPORTS 64u
 #define BLOOD_SHIM_SYSEX_CAP 65536u
+#define BLOOD_SHIM_MAX_SUITE 4u
 
 /* --- C11-compatible ABI mirrors of clapwrapper/vst3.h and clapwrapper/auv2.h --- */
 static const char kClapFactoryInfoVst3Id[] = "clap.plugin-factory-info-as-vst3/0";
@@ -78,18 +66,42 @@ typedef struct blood_clap_plugin_auv2_param_ordering {
     bool (CLAP_ABI *get_param_order)(const clap_plugin_t *plugin, size_t *order, size_t param_count);
 } blood_clap_plugin_auv2_param_ordering_t;
 
-static const blood_clap_plugin_info_as_vst3_t kPluginVst3Info = {
-    .vendor      = "Helge Sverre",
-    .componentId = &kBloodVst3Cid,
-    .features    = BLOOD_VST3_FEATURES,
-};
+/* Runtime-initialized descriptors for 1..BLOOD_PLUGIN_PROFILE_COUNT plugins */
+static clap_plugin_descriptor_t g_descs[BLOOD_SHIM_MAX_SUITE];
+static blood_clap_plugin_info_as_vst3_t g_vst3_infos[BLOOD_SHIM_MAX_SUITE];
+static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int32_t g_init_count = 0;
+static bool g_descs_ready = false;
+
+static void ensure_descriptors(void) {
+    if (g_descs_ready) return;
+    for (uint32_t i = 0u; i < BLOOD_PLUGIN_PROFILE_COUNT && i < BLOOD_SHIM_MAX_SUITE; ++i) {
+        const BloodPluginProfile *pr = &kBloodPlugins[i];
+        g_descs[i].clap_version = (clap_version_t)CLAP_VERSION_INIT;
+        g_descs[i].id           = pr->id;
+        g_descs[i].name         = pr->name;
+        g_descs[i].vendor       = "Helge Sverre";
+        g_descs[i].url          = "https://github.com/HelgeSverre/blood-dsp";
+        g_descs[i].manual_url   = "https://github.com/HelgeSverre/blood-dsp";
+        g_descs[i].support_url  = "https://github.com/HelgeSverre/blood-dsp";
+        g_descs[i].version      = "0.1.0";
+        g_descs[i].description  = pr->desc;
+        g_descs[i].features     = pr->clap_features;
+
+        g_vst3_infos[i].vendor      = "Helge Sverre";
+        g_vst3_infos[i].componentId = &pr->vst3_cid;
+        g_vst3_infos[i].features    = pr->vst3_features;
+    }
+    g_descs_ready = true;
+}
 
 static const blood_clap_plugin_info_as_vst3_t *CLAP_ABI vst3_factory_get_info(
     const blood_clap_plugin_factory_as_vst3_t *factory,
     uint32_t index
 ) {
     (void)factory;
-    return (index == 0u) ? &kPluginVst3Info : NULL;
+    ensure_descriptors();
+    return (index < BLOOD_PLUGIN_PROFILE_COUNT) ? &g_vst3_infos[index] : NULL;
 }
 
 static const blood_clap_plugin_factory_as_vst3_t kVst3FactoryInfo = {
@@ -105,9 +117,9 @@ static bool CLAP_ABI auv2_factory_get_info(
     blood_clap_plugin_info_as_auv2_t *info
 ) {
     (void)factory;
-    if (index != 0u || !info) return false;
-    memcpy(info->au_type, BLOOD_AUV2_TYPE, 5);
-    memcpy(info->au_subt, BLOOD_AUV2_SUBT, 5);
+    if (index >= BLOOD_PLUGIN_PROFILE_COUNT || !info) return false;
+    memcpy(info->au_type, kBloodPlugins[index].auv2_type, 5);
+    memcpy(info->au_subt, kBloodPlugins[index].auv2_subt, 5);
     return true;
 }
 
@@ -115,55 +127,6 @@ static const blood_clap_plugin_factory_as_auv2_t kAuv2FactoryInfo = {
     .manufacturer_code = "BlDs",
     .manufacturer_name = "Helge Sverre",
     .get_auv2_info     = auv2_factory_get_info,
-};
-
-static bool CLAP_ABI ext_auv2_get_param_order(
-    const clap_plugin_t *plugin,
-    size_t *order,
-    size_t param_count
-) {
-    (void)plugin;
-    if (!order || param_count != BLOOD_PARAM_META_COUNT) return false;
-    for (size_t i = 0; i < param_count; ++i) {
-        order[i] = i;
-    }
-    return true;
-}
-
-static const blood_clap_plugin_auv2_param_ordering_t kExtAuv2ParamOrdering = {
-    .get_param_order = ext_auv2_get_param_order,
-};
-
-/* --- Ref-counted module lifecycle --- */
-static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int32_t g_init_count = 0;
-
-static const char *const kPluginFeatures[] = {
-#if BLOOD_IS_INSTRUMENT
-    CLAP_PLUGIN_FEATURE_INSTRUMENT,
-    CLAP_PLUGIN_FEATURE_SYNTHESIZER,
-#elif BLOOD_PLUGIN_PROFILE == BLOOD_PROFILE_REVERBERB
-    CLAP_PLUGIN_FEATURE_AUDIO_EFFECT,
-    CLAP_PLUGIN_FEATURE_REVERB,
-#else
-    CLAP_PLUGIN_FEATURE_AUDIO_EFFECT,
-    CLAP_PLUGIN_FEATURE_UTILITY,
-#endif
-    CLAP_PLUGIN_FEATURE_STEREO,
-    NULL
-};
-
-static const clap_plugin_descriptor_t kPluginDesc = {
-    .clap_version = CLAP_VERSION_INIT,
-    .id           = BLOOD_PLUGIN_ID,
-    .name         = BLOOD_PLUGIN_NAME,
-    .vendor       = "Helge Sverre",
-    .url          = "https://github.com/HelgeSverre/blood-dsp",
-    .manual_url   = "https://github.com/HelgeSverre/blood-dsp",
-    .support_url  = "https://github.com/HelgeSverre/blood-dsp",
-    .version      = "0.1.0",
-    .description  = BLOOD_PLUGIN_DESC,
-    .features     = kPluginFeatures,
 };
 
 typedef enum ShimState {
@@ -175,20 +138,39 @@ typedef enum ShimState {
 } ShimState;
 
 typedef struct BloodClapPlugin {
-    clap_plugin_t          plugin;
-    const clap_host_t     *host;
-    BloodInstanceHandlesV1 handles;
-    ShimState              state;
-    uint32_t               render_mode;
-    uint32_t               cached_latency;
-    atomic_int             fault_latched;
-    int32_t                last_trap_code;
-    char                   last_trap_msg[256];
-    BloodEventV1           in_events_buf[BLOOD_SHIM_MAX_EVENTS];
-    BloodTransportV1       event_transports[BLOOD_SHIM_MAX_TRANSPORTS];
+    clap_plugin_t              plugin;
+    const clap_host_t         *host;
+    uint32_t                   plugin_index;
+    const BloodPluginProfile  *profile;
+    BloodInstanceHandlesV1     handles;
+    ShimState                  state;
+    uint32_t                   render_mode;
+    uint32_t                   cached_latency;
+    atomic_int                 fault_latched;
+    int32_t                    last_trap_code;
+    char                       last_trap_msg[256];
+    BloodEventV1               in_events_buf[BLOOD_SHIM_MAX_EVENTS];
+    BloodEventV1               out_events_buf[BLOOD_SHIM_MAX_EVENTS];
+    uint8_t                    out_sysex_arena[BLOOD_SHIM_SYSEX_CAP];
+    BloodTransportV1           event_transports[BLOOD_SHIM_MAX_TRANSPORTS];
 } BloodClapPlugin;
 
-/* --- CLAP stream trampolines for Blood @indirect HostStreamVtable --- */
+static bool CLAP_ABI ext_auv2_get_param_order(
+    const clap_plugin_t *pl,
+    size_t *order,
+    size_t param_count
+) {
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!p || !order || param_count != p->profile->param_count) return false;
+    for (size_t i = 0; i < param_count; ++i) order[i] = i;
+    return true;
+}
+
+static const blood_clap_plugin_auv2_param_ordering_t kExtAuv2ParamOrdering = {
+    .get_param_order = ext_auv2_get_param_order,
+};
+
+/* --- CLAP stream trampolines --- */
 static int64_t clap_istream_read_cb(void *ctx, uint8_t *buf, uint64_t cap) {
     const clap_istream_t *s = (const clap_istream_t *)ctx;
     return s->read(s, buf, cap);
@@ -234,14 +216,14 @@ static bool convert_one_clap_event(
 
     switch (hdr->type) {
         case CLAP_EVENT_PARAM_VALUE: {
-            const clap_event_param_value_t *p = (const clap_event_param_value_t *)hdr;
+            const clap_event_param_value_t *pv = (const clap_event_param_value_t *)hdr;
             ev->kind = BLOOD_EVT_PARAM_VALUE;
-            ev->target_id = p->param_id;
-            ev->note_id = p->note_id;
-            ev->port_index = p->port_index;
-            ev->channel = p->channel;
-            ev->key = p->key;
-            ev->value = p->value;
+            ev->target_id = pv->param_id;
+            ev->note_id = pv->note_id;
+            ev->port_index = pv->port_index;
+            ev->channel = pv->channel;
+            ev->key = pv->key;
+            ev->value = pv->value;
             return true;
         }
         case CLAP_EVENT_PARAM_MOD: {
@@ -329,6 +311,59 @@ static bool convert_one_clap_event(
     }
 }
 
+static void emit_clap_out_events(
+    const clap_output_events_t *out,
+    const BloodEventV1 *events,
+    uint32_t count,
+    uint32_t slice_start
+) {
+    if (!out || !out->try_push || !events || count == 0u) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const BloodEventV1 *e = &events[i];
+        uint32_t t = slice_start + e->sample_offset;
+        if (e->kind == BLOOD_EVT_NOTE_ON || e->kind == BLOOD_EVT_NOTE_OFF) {
+            clap_event_note_t ne;
+            memset(&ne, 0, sizeof(ne));
+            ne.header.size     = sizeof(ne);
+            ne.header.time     = t;
+            ne.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            ne.header.type     = (e->kind == BLOOD_EVT_NOTE_ON) ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+            ne.header.flags    = e->flags;
+            ne.note_id         = e->note_id;
+            ne.port_index      = (e->port_index >= 0) ? e->port_index : 0;
+            ne.channel         = (e->channel >= 0) ? e->channel : 0;
+            ne.key             = (e->key >= 0) ? e->key : 60;
+            ne.velocity        = e->value;
+            out->try_push(out, &ne.header);
+        } else if (e->kind == BLOOD_EVT_MIDI1) {
+            clap_event_midi_t me;
+            memset(&me, 0, sizeof(me));
+            me.header.size     = sizeof(me);
+            me.header.time     = t;
+            me.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            me.header.type     = CLAP_EVENT_MIDI;
+            me.header.flags    = e->flags;
+            me.port_index      = (e->port_index >= 0) ? (uint16_t)e->port_index : 0u;
+            me.data[0]         = e->midi_bytes[0];
+            me.data[1]         = e->midi_bytes[1];
+            me.data[2]         = e->midi_bytes[2];
+            out->try_push(out, &me.header);
+        } else if (e->kind == BLOOD_EVT_MIDI_SYSEX && e->sysex_ptr && e->sysex_size > 0u) {
+            clap_event_midi_sysex_t sx;
+            memset(&sx, 0, sizeof(sx));
+            sx.header.size     = sizeof(sx);
+            sx.header.time     = t;
+            sx.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            sx.header.type     = CLAP_EVENT_MIDI_SYSEX;
+            sx.header.flags    = e->flags;
+            sx.port_index      = (e->port_index >= 0) ? (uint16_t)e->port_index : 0u;
+            sx.buffer          = e->sysex_ptr;
+            sx.size            = e->sysex_size;
+            out->try_push(out, &sx.header);
+        }
+    }
+}
+
 static void zero_clap_outputs(const clap_process_t *proc) {
     for (uint32_t b = 0; b < proc->audio_outputs_count; ++b) {
         const clap_audio_buffer_t *bus = &proc->audio_outputs[b];
@@ -341,10 +376,10 @@ static void zero_clap_outputs(const clap_process_t *proc) {
     }
 }
 
-/* --- clap.audio-ports --- */
+/* --- clap.audio-ports (0->0, 0->2, 2->2, 4->2 sidechain) --- */
 static uint32_t CLAP_ABI ext_audio_ports_count(const clap_plugin_t *pl, bool is_input) {
-    (void)pl;
-    return is_input ? BLOOD_AUDIO_IN_PORTS : 1u;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    return is_input ? p->profile->audio_in_buses : p->profile->audio_out_buses;
 }
 
 static bool CLAP_ABI ext_audio_ports_get(
@@ -353,17 +388,35 @@ static bool CLAP_ABI ext_audio_ports_get(
     bool is_input,
     clap_audio_port_info_t *info
 ) {
-    (void)pl;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     if (!info) return false;
-    if (is_input && BLOOD_AUDIO_IN_PORTS == 0u) return false;
-    if (index != 0u) return false;
+    uint32_t cnt = is_input ? p->profile->audio_in_buses : p->profile->audio_out_buses;
+    if (index >= cnt) return false;
     memset(info, 0, sizeof(*info));
-    info->id = is_input ? 0u : 1u;
-    snprintf(info->name, sizeof(info->name), "%s", is_input ? "Main Input" : "Main Output");
-    info->flags = CLAP_AUDIO_PORT_IS_MAIN;
-    info->channel_count = 2u;
-    info->port_type = CLAP_PORT_STEREO;
-    info->in_place_pair = (BLOOD_AUDIO_IN_PORTS > 0u) ? (is_input ? 1u : 0u) : CLAP_INVALID_ID;
+    if (is_input) {
+        if (index == 0u) {
+            info->id = 0u;
+            snprintf(info->name, sizeof(info->name), "Main Input");
+            info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+            info->channel_count = 2u;
+            info->port_type = CLAP_PORT_STEREO;
+            info->in_place_pair = (p->profile->audio_out_buses > 0u) ? 1u : CLAP_INVALID_ID;
+        } else {
+            info->id = 2u;
+            snprintf(info->name, sizeof(info->name), "Sidechain Input");
+            info->flags = 0u; /* Aux sidechain bus (!CLAP_AUDIO_PORT_IS_MAIN) */
+            info->channel_count = 2u;
+            info->port_type = CLAP_PORT_STEREO;
+            info->in_place_pair = CLAP_INVALID_ID;
+        }
+    } else {
+        info->id = 1u;
+        snprintf(info->name, sizeof(info->name), "Main Output");
+        info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+        info->channel_count = 2u;
+        info->port_type = CLAP_PORT_STEREO;
+        info->in_place_pair = (p->profile->audio_in_buses > 0u) ? 0u : CLAP_INVALID_ID;
+    }
     return true;
 }
 
@@ -374,8 +427,8 @@ static const clap_plugin_audio_ports_t kExtAudioPorts = {
 
 /* --- clap.note-ports --- */
 static uint32_t CLAP_ABI ext_note_ports_count(const clap_plugin_t *pl, bool is_input) {
-    (void)pl;
-    return is_input ? 1u : 0u;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    return is_input ? (p->profile->has_note_in ? 1u : 0u) : (p->profile->has_note_out ? 1u : 0u);
 }
 
 static bool CLAP_ABI ext_note_ports_get(
@@ -384,13 +437,14 @@ static bool CLAP_ABI ext_note_ports_get(
     bool is_input,
     clap_note_port_info_t *info
 ) {
-    (void)pl;
-    if (!is_input || index != 0u || !info) return false;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    bool has = is_input ? p->profile->has_note_in : p->profile->has_note_out;
+    if (!has || index != 0u || !info) return false;
     memset(info, 0, sizeof(*info));
     info->id = 0u;
     info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI2;
     info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
-    snprintf(info->name, sizeof(info->name), "MIDI / Note Input");
+    snprintf(info->name, sizeof(info->name), "%s", is_input ? "MIDI / Note Input" : "MIDI / Note Output");
     return true;
 }
 
@@ -399,10 +453,10 @@ static const clap_plugin_note_ports_t kExtNotePorts = {
     .get   = ext_note_ports_get,
 };
 
-/* --- clap.params (driven by blood_plugin_profile.h) --- */
+/* --- clap.params --- */
 static uint32_t CLAP_ABI ext_params_count(const clap_plugin_t *pl) {
-    (void)pl;
-    return blood_dsp_v1_param_count();
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    return p->profile->param_count;
 }
 
 static bool CLAP_ABI ext_params_get_info(
@@ -410,12 +464,13 @@ static bool CLAP_ABI ext_params_get_info(
     uint32_t param_index,
     clap_param_info_t *info
 ) {
-    (void)pl;
-    if (!info || param_index >= BLOOD_PARAM_META_COUNT) return false;
-    const BloodParamMeta *m = &kBloodParamMeta[param_index];
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!info || param_index >= p->profile->param_count) return false;
+    const BloodParamMeta *m = &p->profile->params[param_index];
     memset(info, 0, sizeof(*info));
     info->id = m->id;
-    info->flags = CLAP_PARAM_IS_AUTOMATABLE | (m->is_stepped ? CLAP_PARAM_IS_STEPPED : 0u);
+    info->flags = (m->is_automatable ? CLAP_PARAM_IS_AUTOMATABLE : 0u)
+                | (m->is_stepped ? CLAP_PARAM_IS_STEPPED : 0u);
     info->cookie = (void *)(uintptr_t)(param_index + 1u);
     snprintf(info->name, sizeof(info->name), "%s", m->name);
     snprintf(info->module, sizeof(info->module), "%s", m->module);
@@ -427,7 +482,7 @@ static bool CLAP_ABI ext_params_get_info(
 
 static bool CLAP_ABI ext_params_get_value(const clap_plugin_t *pl, clap_id param_id, double *out_value) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
-    if (!out_value || param_id >= BLOOD_PARAM_META_COUNT) return false;
+    if (!out_value || param_id >= p->profile->param_count) return false;
     double val = 0.0;
     int32_t rc = blood_dsp_v1_param_get(p->handles.shared_handle, param_id, &val);
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) return false;
@@ -443,13 +498,9 @@ static bool CLAP_ABI ext_params_value_to_text(
     uint32_t out_buffer_capacity
 ) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
-    if (param_id >= BLOOD_PARAM_META_COUNT || !out_buffer || out_buffer_capacity == 0u) return false;
+    if (param_id >= p->profile->param_count || !out_buffer || out_buffer_capacity == 0u) return false;
     int32_t rc = blood_dsp_v1_param_format(
-        p->handles.shared_handle,
-        param_id,
-        value,
-        (uint8_t *)out_buffer,
-        out_buffer_capacity
+        p->handles.shared_handle, param_id, value, (uint8_t *)out_buffer, out_buffer_capacity
     );
     return (BLOOD_RT_LAST_TRAP_CODE() == 0 && rc == BLOOD_OK);
 }
@@ -461,14 +512,9 @@ static bool CLAP_ABI ext_params_text_to_value(
     double *out_value
 ) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
-    if (param_id >= BLOOD_PARAM_META_COUNT || !param_value_text || !out_value) return false;
+    if (param_id >= p->profile->param_count || !param_value_text || !out_value) return false;
     double v = 0.0;
-    int32_t rc = blood_dsp_v1_param_parse(
-        p->handles.shared_handle,
-        param_id,
-        param_value_text,
-        &v
-    );
+    int32_t rc = blood_dsp_v1_param_parse(p->handles.shared_handle, param_id, param_value_text, &v);
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) return false;
     *out_value = v;
     return true;
@@ -522,10 +568,7 @@ static uint32_t CLAP_ABI ext_tail_get(const clap_plugin_t *pl) {
 }
 static const clap_plugin_tail_t kExtTail = { .get = ext_tail_get };
 
-static bool CLAP_ABI ext_render_has_hard_rt(const clap_plugin_t *pl) {
-    (void)pl;
-    return false;
-}
+static bool CLAP_ABI ext_render_has_hard_rt(const clap_plugin_t *pl) { (void)pl; return false; }
 static bool CLAP_ABI ext_render_set(const clap_plugin_t *pl, clap_plugin_render_mode mode) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     uint32_t blood_mode = (mode == CLAP_RENDER_OFFLINE) ? BLOOD_RENDER_OFFLINE : BLOOD_RENDER_REALTIME;
@@ -543,11 +586,7 @@ static const clap_plugin_render_t kExtRender = {
 static bool CLAP_ABI ext_state_save(const clap_plugin_t *pl, const clap_ostream_t *stream) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     if (!stream || !stream->write) return false;
-    BloodStreamV1 bs = {
-        .ctx      = (void *)stream,
-        .read_fn  = NULL,
-        .write_fn = clap_ostream_write_cb,
-    };
+    BloodStreamV1 bs = { (void *)stream, NULL, clap_ostream_write_cb };
     int32_t rc = blood_dsp_v1_state_save(p->handles.shared_handle, &bs, 0u);
     return (BLOOD_RT_LAST_TRAP_CODE() == 0 && rc == BLOOD_OK);
 }
@@ -555,36 +594,25 @@ static bool CLAP_ABI ext_state_save(const clap_plugin_t *pl, const clap_ostream_
 static bool CLAP_ABI ext_state_load(const clap_plugin_t *pl, const clap_istream_t *stream) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     if (!stream || !stream->read) return false;
-    BloodStreamV1 bs = {
-        .ctx      = (void *)stream,
-        .read_fn  = clap_istream_read_cb,
-        .write_fn = NULL,
-    };
+    BloodStreamV1 bs = { (void *)stream, clap_istream_read_cb, NULL };
     int32_t rc = blood_dsp_v1_state_load(&p->handles, &bs, 0u);
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) return false;
     if (p->host && p->host->get_extension) {
         const clap_host_params_t *hp =
             (const clap_host_params_t *)p->host->get_extension(p->host, CLAP_EXT_PARAMS);
-        if (hp && hp->rescan) {
-            hp->rescan(p->host, CLAP_PARAM_RESCAN_VALUES);
-        }
+        if (hp && hp->rescan) hp->rescan(p->host, CLAP_PARAM_RESCAN_VALUES);
     }
     return true;
 }
-static const clap_plugin_state_t kExtState = {
-    .save = ext_state_save,
-    .load = ext_state_load,
-};
+static const clap_plugin_state_t kExtState = { .save = ext_state_save, .load = ext_state_load };
 
 /* --- Core clap_plugin_t lifecycle --- */
 static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     BLOOD_RT_THREAD_ENTER();
     BloodInstanceHandlesV1 handles = { 0, 0 };
-    int32_t rc = blood_dsp_v1_create(0u, &handles);
-    if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) {
-        return false;
-    }
+    int32_t rc = blood_dsp_v1_create(p->plugin_index, &handles);
+    if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) return false;
     p->handles = handles;
     p->state = SHIM_DEACTIVATED;
     return true;
@@ -608,7 +636,7 @@ static bool CLAP_ABI plugin_activate(
 ) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     p->state = SHIM_BEING_ACTIVATED;
-    BloodChannelPairConfigV1 layout = { BLOOD_AUDIO_IN_PORTS ? 2u : 0u, 2u };
+    BloodChannelPairConfigV1 layout = { p->profile->audio_in_buses * 2u, p->profile->audio_out_buses * 2u };
     int32_t rc = blood_dsp_v1_activate(&p->handles, sample_rate, min_frames_count, max_frames_count, &layout);
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) {
         p->state = SHIM_DEACTIVATED;
@@ -659,33 +687,44 @@ static int32_t invoke_blood_slice(
     uint32_t ev_count,
     uint32_t tr_count
 ) {
-    BloodInF32ChanV1 in_chs[2] = { { NULL }, { NULL } };
+    BloodInF32ChanV1 in_chs[2][2] = { { { NULL }, { NULL } }, { { NULL }, { NULL } } };
     BloodOutF32ChanV1 out_chs[2] = { { NULL }, { NULL } };
-    BloodAudioBusPtrsV1 in_bus = { 0 };
-    BloodAudioBusPtrsV1 out_bus = { 0 };
+    BloodAudioBusPtrsV1 in_buses[2];
+    BloodAudioBusPtrsV1 out_bus;
+    memset(in_buses, 0, sizeof(in_buses));
+    memset(&out_bus, 0, sizeof(out_bus));
 
-    if (proc->audio_inputs_count > 0 && proc->audio_inputs && proc->audio_inputs[0].data32) {
-        uint32_t ic = proc->audio_inputs[0].channel_count;
-        if (ic > 0 && proc->audio_inputs[0].data32[0]) in_chs[0].ptr = proc->audio_inputs[0].data32[0] + slice_start;
-        if (ic > 1 && proc->audio_inputs[0].data32[1]) in_chs[1].ptr = proc->audio_inputs[0].data32[1] + slice_start;
-        in_bus.in_f32 = in_chs;
-        in_bus.channel_count = ic;
-        in_bus.sample_bits = 32;
-        in_bus.constant_mask = proc->audio_inputs[0].constant_mask;
+    uint32_t in_bus_n = 0u;
+    if (proc->audio_inputs_count > 0u && proc->audio_inputs) {
+        in_bus_n = (proc->audio_inputs_count > 2u) ? 2u : proc->audio_inputs_count;
+        for (uint32_t b = 0u; b < in_bus_n; ++b) {
+            if (proc->audio_inputs[b].data32) {
+                uint32_t ic = proc->audio_inputs[b].channel_count;
+                if (ic > 0u && proc->audio_inputs[b].data32[0]) in_chs[b][0].ptr = proc->audio_inputs[b].data32[0] + slice_start;
+                if (ic > 1u && proc->audio_inputs[b].data32[1]) in_chs[b][1].ptr = proc->audio_inputs[b].data32[1] + slice_start;
+                in_buses[b].in_f32 = in_chs[b];
+                in_buses[b].channel_count = ic;
+                in_buses[b].sample_bits = 32u;
+                in_buses[b].constant_mask = proc->audio_inputs[b].constant_mask;
+            }
+        }
     }
-    if (proc->audio_outputs_count > 0 && proc->audio_outputs && proc->audio_outputs[0].data32) {
+
+    uint32_t out_bus_n = 0u;
+    if (proc->audio_outputs_count > 0u && proc->audio_outputs && proc->audio_outputs[0].data32) {
+        out_bus_n = 1u;
         uint32_t oc = proc->audio_outputs[0].channel_count;
-        if (oc > 0 && proc->audio_outputs[0].data32[0]) out_chs[0].ptr = proc->audio_outputs[0].data32[0] + slice_start;
-        if (oc > 1 && proc->audio_outputs[0].data32[1]) out_chs[1].ptr = proc->audio_outputs[0].data32[1] + slice_start;
+        if (oc > 0u && proc->audio_outputs[0].data32[0]) out_chs[0].ptr = proc->audio_outputs[0].data32[0] + slice_start;
+        if (oc > 1u && proc->audio_outputs[0].data32[1]) out_chs[1].ptr = proc->audio_outputs[0].data32[1] + slice_start;
         out_bus.out_f32 = out_chs;
         out_bus.channel_count = oc;
-        out_bus.sample_bits = 32;
+        out_bus.sample_bits = 32u;
         out_bus.constant_mask = proc->audio_outputs[0].constant_mask;
     }
 
-    uint32_t out_ev_count = 0;
-    uint32_t out_sysex_used = 0;
-    uint32_t out_dropped = 0;
+    uint32_t out_ev_count = 0u;
+    uint32_t out_sysex_used = 0u;
+    uint32_t out_dropped = 0u;
 
     BloodProcessV1 bp = {
         .steady_time           = proc->steady_time >= 0 ? (proc->steady_time + (int64_t)slice_start) : -1,
@@ -694,22 +733,26 @@ static int32_t invoke_blood_slice(
         .transport             = (slice_start == 0u) ? block_tr : NULL,
         .event_transports      = tr_count > 0u ? p->event_transports : NULL,
         .event_transport_count = tr_count,
-        .audio_input_count     = proc->audio_inputs_count > 0 ? 1u : 0u,
-        .audio_output_count    = proc->audio_outputs_count > 0 ? 1u : 0u,
-        .audio_inputs          = proc->audio_inputs_count > 0 ? &in_bus : NULL,
-        .audio_outputs         = proc->audio_outputs_count > 0 ? &out_bus : NULL,
+        .audio_input_count     = in_bus_n,
+        .audio_output_count    = out_bus_n,
+        .audio_inputs          = in_bus_n > 0u ? in_buses : NULL,
+        .audio_outputs         = out_bus_n > 0u ? &out_bus : NULL,
         .in_events             = ev_count > 0u ? p->in_events_buf : NULL,
         .in_event_count        = ev_count,
-        .out_event_cap         = 0u,
-        .out_events            = NULL,
+        .out_event_cap         = BLOOD_SHIM_MAX_EVENTS,
+        .out_events            = p->out_events_buf,
         .out_event_count       = &out_ev_count,
-        .out_sysex_arena       = NULL,
-        .out_sysex_cap         = 0u,
+        .out_sysex_arena       = p->out_sysex_arena,
+        .out_sysex_cap         = BLOOD_SHIM_SYSEX_CAP,
         .out_sysex_used        = &out_sysex_used,
         .out_dropped_events    = &out_dropped,
     };
 
-    return blood_dsp_v1_process(p->handles.audio_handle, &bp);
+    int32_t rc = blood_dsp_v1_process(p->handles.audio_handle, &bp);
+    if (BLOOD_RT_LAST_TRAP_CODE() == 0 && rc >= 0 && out_ev_count > 0u) {
+        emit_clap_out_events(proc->out_events, p->out_events_buf, out_ev_count, slice_start);
+    }
+    return rc;
 }
 
 static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, const clap_process_t *proc) {
@@ -732,7 +775,6 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
     BloodFtzGuard ftz = blood_ftz_enter();
 
     if (total_in <= BLOOD_SHIM_MAX_EVENTS) {
-        /* Fast path: single process() call with zero overhead */
         uint32_t ev_count = 0u;
         uint32_t tr_count = 0u;
         for (uint32_t i = 0u; i < total_in; ++i) {
@@ -743,7 +785,6 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
         }
         rc = invoke_blood_slice(p, proc, 0u, proc->frames_count, block_tr_ptr, ev_count, tr_count);
     } else {
-        /* Ordered multi-batch path: preserves ALL events (>2048) with zero RT alloc and zero drops! */
         uint32_t ev_idx = 0u;
         uint32_t slice_start = 0u;
         while (ev_idx < total_in) {
@@ -758,15 +799,10 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
             uint32_t slice_end = proc->frames_count;
             if (ev_idx < total_in) {
                 const clap_event_header_t *next_hdr = proc->in_events->get(proc->in_events, ev_idx);
-                if (next_hdr && next_hdr->time < slice_end) {
-                    slice_end = next_hdr->time;
-                }
+                if (next_hdr && next_hdr->time < slice_end) slice_end = next_hdr->time;
                 if (slice_end < slice_start) slice_end = slice_start;
             }
-            rc = invoke_blood_slice(
-                p, proc, slice_start, slice_end - slice_start,
-                block_tr_ptr, ev_count, tr_count
-            );
+            rc = invoke_blood_slice(p, proc, slice_start, slice_end - slice_start, block_tr_ptr, ev_count, tr_count);
             slice_start = slice_end;
             if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc < 0) break;
         }
@@ -777,20 +813,15 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
 
     blood_ftz_leave(ftz);
 
-    /* Immediate same-thread trap check + zero-alloc unstrand + fault-latch silence! */
     int32_t trap_code = BLOOD_RT_LAST_TRAP_CODE();
     if (trap_code != 0 || rc == BLOOD_TRAP_OR_FAULT) {
         p->last_trap_code = trap_code;
         const char *msg = BLOOD_RT_LAST_TRAP_MSG();
-        if (msg) {
-            snprintf(p->last_trap_msg, sizeof(p->last_trap_msg), "%s", msg);
-        }
+        if (msg) snprintf(p->last_trap_msg, sizeof(p->last_trap_msg), "%s", msg);
         atomic_store_explicit(&p->fault_latched, 1, memory_order_release);
         blood_dsp_v1_unstrand_after_trap(p->handles.audio_handle);
         zero_clap_outputs(proc);
-        if (p->host && p->host->request_callback) {
-            p->host->request_callback(p->host);
-        }
+        if (p->host && p->host->request_callback) p->host->request_callback(p->host);
         return CLAP_PROCESS_SLEEP;
     }
 
@@ -805,10 +836,12 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
 }
 
 static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const char *id) {
-    (void)pl;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     if (!id) return NULL;
     if (strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0)         return &kExtAudioPorts;
-    if (strcmp(id, CLAP_EXT_NOTE_PORTS) == 0)          return &kExtNotePorts;
+    if (strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) {
+        return (p->profile->has_note_in || p->profile->has_note_out) ? &kExtNotePorts : NULL;
+    }
     if (strcmp(id, CLAP_EXT_PARAMS) == 0)              return &kExtParams;
     if (strcmp(id, CLAP_EXT_LATENCY) == 0)             return &kExtLatency;
     if (strcmp(id, CLAP_EXT_TAIL) == 0)                return &kExtTail;
@@ -818,14 +851,12 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
     return NULL;
 }
 
-static void CLAP_ABI plugin_on_main_thread(const clap_plugin_t *pl) {
-    (void)pl;
-}
+static void CLAP_ABI plugin_on_main_thread(const clap_plugin_t *pl) { (void)pl; }
 
 /* --- Factory --- */
 static uint32_t CLAP_ABI factory_get_plugin_count(const clap_plugin_factory_t *f) {
     (void)f;
-    return blood_dsp_v1_plugin_count();
+    return BLOOD_PLUGIN_PROFILE_COUNT;
 }
 
 static const clap_plugin_descriptor_t *CLAP_ABI factory_get_plugin_descriptor(
@@ -833,7 +864,8 @@ static const clap_plugin_descriptor_t *CLAP_ABI factory_get_plugin_descriptor(
     uint32_t index
 ) {
     (void)f;
-    return (index == 0u) ? &kPluginDesc : NULL;
+    ensure_descriptors();
+    return (index < BLOOD_PLUGIN_PROFILE_COUNT) ? &g_descs[index] : NULL;
 }
 
 static const clap_plugin_t *CLAP_ABI factory_create_plugin(
@@ -843,13 +875,23 @@ static const clap_plugin_t *CLAP_ABI factory_create_plugin(
 ) {
     (void)f;
     if (!host || !plugin_id || !clap_version_is_compatible(host->clap_version)) return NULL;
-    if (strcmp(plugin_id, kPluginDesc.id) != 0) return NULL;
+    ensure_descriptors();
+    uint32_t found = BLOOD_PLUGIN_PROFILE_COUNT;
+    for (uint32_t i = 0u; i < BLOOD_PLUGIN_PROFILE_COUNT; ++i) {
+        if (strcmp(plugin_id, kBloodPlugins[i].id) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= BLOOD_PLUGIN_PROFILE_COUNT) return NULL;
 
     BloodClapPlugin *p = (BloodClapPlugin *)calloc(1, sizeof(BloodClapPlugin));
     if (!p) return NULL;
     p->host = host;
+    p->plugin_index = found;
+    p->profile = &kBloodPlugins[found];
     p->state = SHIM_CREATED;
-    p->plugin.desc             = &kPluginDesc;
+    p->plugin.desc             = &g_descs[found];
     p->plugin.plugin_data      = p;
     p->plugin.init             = plugin_init;
     p->plugin.destroy          = plugin_destroy;
@@ -870,10 +912,10 @@ static const clap_plugin_factory_t kFactory = {
     .create_plugin         = factory_create_plugin,
 };
 
-/* --- Entry Point (CLAP 1.2.0+ ref-counted, post-success increment only!) --- */
 bool CLAP_ABI blood_clap_entry_init(const char *plugin_path) {
     (void)plugin_path;
     pthread_mutex_lock(&g_init_mutex);
+    ensure_descriptors();
     if (g_init_count == 0) {
         int32_t rc = blood_dsp_v1_module_init();
         if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc != BLOOD_OK) {
@@ -896,6 +938,7 @@ void CLAP_ABI blood_clap_entry_deinit(void) {
 
 const void *CLAP_ABI blood_clap_entry_get_factory(const char *factory_id) {
     if (!factory_id) return NULL;
+    ensure_descriptors();
     if (strcmp(factory_id, CLAP_PLUGIN_FACTORY_ID) == 0) return &kFactory;
     if (strcmp(factory_id, kClapFactoryInfoVst3Id) == 0) return &kVst3FactoryInfo;
     if (strcmp(factory_id, kClapFactoryInfoAuv2Id) == 0) return &kAuv2FactoryInfo;

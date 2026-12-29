@@ -27,6 +27,8 @@ PURE_PACKAGES = [
     ROOT / "examples" / "gain",
     ROOT / "examples" / "reverberb",
     ROOT / "examples" / "threeohthree",
+    ROOT / "examples" / "pathogen_fx",
+    ROOT / "examples" / "pathogen_arp",
 ]
 
 ALL_SOURCE_DIRS = [

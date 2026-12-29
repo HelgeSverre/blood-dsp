@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Blood DSP — Deterministic LV2 .ttl Manifest & Plugin Descriptor Generator (M1/M2).
+"""Blood DSP — Deterministic LV2 .ttl Manifest & Plugin Descriptor Generator (M1/M2/M3).
 
-Generates `manifest.ttl` and `<slug>.ttl` directly from declarative plugin metadata
-matching `shims/include/blood_plugin_profile.h` and `shims/lv2/lv2_adapter.c`.
+Generates `manifest.ttl` and 1..N `<slug>.ttl` files directly from declarative plugin
+metadata matching `shims/include/blood_plugin_profile.h` and `shims/lv2/lv2_adapter.c`.
 """
 
 import argparse
@@ -35,34 +35,113 @@ def _reverberb_params():
     return params
 
 
-PLUGINS = {
-    "gain": {
+PATHOGEN_FX_META = {
+    "uri": "https://helge.audio/plugins/blood-dsp-pathogen-fx",
+    "lv2_class": "lv2:MultiEQPlugin",
+    "name": "Blood DSP Pathogen FX",
+    "comment": "4->2 46.875 kHz 7-unit multi-FX with stereo sidechain written in Blood 0.0.26",
+    "audio_in_buses": 2,
+    "audio_out_buses": 1,
+    "ttl": "pathogen_fx.ttl",
+    "params": [
+        ("unit", "Unit", 0.0, 0.0, 6.0, ["lv2:integer"]),
+        ("mix", "Mix", 0.5, 0.0, 1.0, []),
+        ("chorus_delay", "Chorus Delay", 32.0, 0.0, 127.0, ["lv2:integer"]),
+        ("chorus_depth", "Chorus Depth", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("chorus_rate", "Chorus Rate", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("chorus_feedback", "Chorus Feedback", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("chorus_shape", "Chorus Shape", 1.0, 0.0, 67.0, ["lv2:integer"]),
+        ("reverb_room", "Reverb Room", 0.0, 0.0, 3.0, ["lv2:integer"]),
+        ("reverb_mode", "Reverb Mode", 2.0, 2.0, 4.0, ["lv2:integer"]),
+        ("reverb_decay", "Reverb Decay", 102.0, 0.0, 127.0, ["lv2:integer"]),
+        ("reverb_damping", "Reverb Damping", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("reverb_send", "Reverb Send", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("reverb_delay_time", "Reverb Delay Time", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("reverb_feedback", "Reverb Feedback", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("reverb_colour", "Reverb Colour", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("delay_mode", "Delay Mode", 1.0, 0.0, 25.0, ["lv2:integer"]),
+        ("delay_time", "Delay Time", 32.0, 0.0, 127.0, ["lv2:integer"]),
+        ("delay_sync", "Delay Sync", 0.0, 0.0, 16.0, ["lv2:integer"]),
+        ("delay_feedback", "Delay Feedback", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("delay_mod_rate", "Delay Mod Rate", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("delay_mod_depth", "Delay Mod Depth", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("delay_tone", "Delay Tone", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("fallback_tempo", "Fallback Tempo", 120.0, 30.0, 300.0, []),
+        ("phaser_mix", "Phaser Mix", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("phaser_rate", "Phaser Rate", 36.0, 0.0, 127.0, ["lv2:integer"]),
+        ("phaser_depth", "Phaser Depth", 48.0, 0.0, 127.0, ["lv2:integer"]),
+        ("phaser_centre", "Phaser Centre", 112.0, 0.0, 127.0, ["lv2:integer"]),
+        ("phaser_feedback", "Phaser Feedback", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("phaser_spread", "Phaser Spread", 127.0, 0.0, 127.0, ["lv2:integer"]),
+        ("distortion_curve", "Distortion Type", 0.0, 0.0, 11.0, ["lv2:integer"]),
+        ("distortion_amount", "Distortion Intensity", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("ring_mod_amount", "Ring Mod Amount", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("ring_mod_source", "Ring Mod Source", 4.0, 0.0, 5.0, ["lv2:integer"]),
+        ("analog_boost_intensity", "Analog Boost Intensity", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("analog_boost_tune", "Analog Boost Tune", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("low_eq_gain", "Low EQ Gain", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("low_eq_frequency", "Low EQ Frequency", 43.0, 0.0, 127.0, ["lv2:integer"]),
+        ("mid_eq_gain", "Mid EQ Gain", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("mid_eq_frequency", "Mid EQ Frequency", 71.0, 0.0, 127.0, ["lv2:integer"]),
+        ("mid_eq_q", "Mid EQ Q", 51.0, 0.0, 127.0, ["lv2:integer"]),
+        ("high_eq_gain", "High EQ Gain", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("high_eq_frequency", "High EQ Frequency", 85.0, 0.0, 127.0, ["lv2:integer"]),
+        ("delay_mod_shape", "Delay LFO Shape", 0.0, 0.0, 5.0, ["lv2:integer"]),
+        ("phaser_stages", "Phaser Stages", 3.0, 0.0, 6.0, ["lv2:integer"]),
+    ],
+}
+
+PATHOGEN_ARP_META = {
+    "uri": "https://helge.audio/plugins/blood-dsp-pathogen-arp",
+    "lv2_class": "lv2:UtilityPlugin",
+    "name": "Blood DSP Pathogen ARP",
+    "comment": "0->0 64-pattern MIDI arpeggiator note effect written in Blood 0.0.26",
+    "audio_in_buses": 0,
+    "audio_out_buses": 0,
+    "ttl": "pathogen_arp.ttl",
+    "params": [
+        ("mode", "Mode", 1.0, 0.0, 6.0, ["lv2:integer"]),
+        ("pattern", "Pattern", 0.0, 0.0, 63.0, ["lv2:integer"]),
+        ("octaves", "Octaves", 0.0, 0.0, 3.0, ["lv2:integer"]),
+        ("hold", "Hold", 0.0, 0.0, 1.0, ["lv2:toggled"]),
+        ("note_length", "Note Length", 64.0, 0.0, 127.0, ["lv2:integer"]),
+        ("swing", "Swing", 0.0, 0.0, 127.0, ["lv2:integer"]),
+        ("clock", "Clock", 4.0, 0.0, 17.0, ["lv2:integer"]),
+        ("fallback_tempo", "Fallback Tempo", 120.0, 30.0, 300.0, []),
+    ],
+}
+
+BUNDLES = {
+    "gain": [{
         "uri": "https://helge.audio/plugins/blood-dsp-gain",
         "lv2_class": "lv2:AmplifierPlugin",
         "name": "Blood DSP Gain",
         "comment": "Blood DSP stereo gain reference plugin compiled with Blood 0.0.26",
-        "has_audio_in": True,
+        "audio_in_buses": 1,
+        "audio_out_buses": 1,
         "ttl": "gain.ttl",
         "params": [
             ("gain", "Gain", 1.0, 0.0, 2.0, []),
             ("enabled", "Enabled", 1.0, 0.0, 1.0, ["lv2:toggled", "DESIGNATION:lv2:enabled"]),
         ],
-    },
-    "reverberb": {
+    }],
+    "reverberb": [{
         "uri": "https://helge.audio/plugins/blood-dsp-reverberb",
         "lv2_class": "lv2:ReverbPlugin",
         "name": "Blood DSP Reverberb",
         "comment": "Morphing 3-bank Dattorro plate reverb written in Blood 0.0.26",
-        "has_audio_in": True,
+        "audio_in_buses": 1,
+        "audio_out_buses": 1,
         "ttl": "reverberb.ttl",
         "params": _reverberb_params(),
-    },
-    "threeohthree": {
+    }],
+    "threeohthree": [{
         "uri": "https://helge.audio/plugins/blood-dsp-threeohthree",
         "lv2_class": "lv2:InstrumentPlugin",
         "name": "Blood DSP ThreeOhThree",
         "comment": "TB-303 acid bassline synthesizer and 16-step sequencer written in Blood 0.0.26",
-        "has_audio_in": False,
+        "audio_in_buses": 0,
+        "audio_out_buses": 1,
         "ttl": "threeohthree.ttl",
         "params": [
             ("waveform", "Waveform", 0.0, 0.0, 1.0, ["lv2:toggled"]),
@@ -78,20 +157,20 @@ PLUGINS = {
             ("run", "Run", 1.0, 0.0, 1.0, ["lv2:toggled"]),
             ("slide_time", "Slide Time", 22.0, 5.0, 100.0, []),
         ],
-    },
+    }],
+    "pathogen-suite": [PATHOGEN_FX_META, PATHOGEN_ARP_META],
 }
 
 
-def generate_manifest_ttl(meta: dict, binary_name: str) -> str:
-    return f"""@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
-@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-
-<{meta['uri']}>
+def generate_manifest_ttl(metas: list, binary_name: str) -> str:
+    entries = []
+    for meta in metas:
+        entries.append(f"""<{meta['uri']}>
     a lv2:Plugin ,
       {meta['lv2_class']} ;
     lv2:binary <{binary_name}> ;
-    rdfs:seeAlso <{meta['ttl']}> .
-"""
+    rdfs:seeAlso <{meta['ttl']}> .""")
+    return "@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\n" + "\n\n".join(entries) + "\n"
 
 
 def generate_plugin_ttl(meta: dict) -> str:
@@ -99,7 +178,7 @@ def generate_plugin_ttl(meta: dict) -> str:
     ports = []
     idx = 0
 
-    if meta["has_audio_in"]:
+    if meta["audio_in_buses"] >= 1:
         ports.append(f"""    [
         a lv2:AudioPort ,
           lv2:InputPort ;
@@ -121,7 +200,34 @@ def generate_plugin_ttl(meta: dict) -> str:
     ]""")
         idx += 1
 
-    ports.append(f"""    [
+    if meta["audio_in_buses"] >= 2:
+        ports.append(f"""    [
+        a lv2:AudioPort ,
+          lv2:InputPort ;
+        lv2:index {idx} ;
+        lv2:symbol "sc_l" ;
+        lv2:name "Sidechain Left" ;
+        lv2:portProperty lv2:isSideChain ,
+                         lv2:connectionOptional ;
+        pg:group <{uri}#sidechain> ;
+        lv2:designation pg:left ;
+    ]""")
+        idx += 1
+        ports.append(f"""    [
+        a lv2:AudioPort ,
+          lv2:InputPort ;
+        lv2:index {idx} ;
+        lv2:symbol "sc_r" ;
+        lv2:name "Sidechain Right" ;
+        lv2:portProperty lv2:isSideChain ,
+                         lv2:connectionOptional ;
+        pg:group <{uri}#sidechain> ;
+        lv2:designation pg:right ;
+    ]""")
+        idx += 1
+
+    if meta["audio_out_buses"] >= 1:
+        ports.append(f"""    [
         a lv2:AudioPort ,
           lv2:OutputPort ;
         lv2:index {idx} ;
@@ -130,8 +236,8 @@ def generate_plugin_ttl(meta: dict) -> str:
         pg:group <{uri}#out> ;
         lv2:designation pg:left ;
     ]""")
-    idx += 1
-    ports.append(f"""    [
+        idx += 1
+        ports.append(f"""    [
         a lv2:AudioPort ,
           lv2:OutputPort ;
         lv2:index {idx} ;
@@ -140,7 +246,7 @@ def generate_plugin_ttl(meta: dict) -> str:
         pg:group <{uri}#out> ;
         lv2:designation pg:right ;
     ]""")
-    idx += 1
+        idx += 1
 
     ports.append(f"""    [
         a atom:AtomPort ,
@@ -219,21 +325,35 @@ def generate_plugin_ttl(meta: dict) -> str:
         lv2:maximum 1.0 ;
     ]""")
 
-    groups = ""
-    main_in_prop = ""
-    out_source = ""
-    if meta["has_audio_in"]:
-        groups = f"""<{uri}#in>
+    groups = []
+    bus_props = []
+    if meta["audio_in_buses"] >= 1:
+        groups.append(f"""<{uri}#in>
     a pg:StereoGroup ,
       pg:InputGroup ;
     lv2:name "Stereo Input" ;
-    lv2:symbol "in" .
+    lv2:symbol "in" .""")
+        bus_props.append(f"    pg:mainInput <{uri}#in> ;")
+    if meta["audio_in_buses"] >= 2:
+        groups.append(f"""<{uri}#sidechain>
+    a pg:StereoGroup ,
+      pg:InputGroup ;
+    lv2:name "Stereo Sidechain" ;
+    lv2:symbol "sidechain" ;
+    pg:sideChainOf <{uri}#in> .""")
+    if meta["audio_out_buses"] >= 1:
+        src = f" ;\n    pg:source <{uri}#in>" if meta["audio_in_buses"] >= 1 else ""
+        groups.append(f"""<{uri}#out>
+    a pg:StereoGroup ,
+      pg:OutputGroup ;
+    lv2:name "Stereo Output" ;
+    lv2:symbol "out"{src} .""")
+        bus_props.append(f"    pg:mainOutput <{uri}#out> ;")
 
-"""
-        main_in_prop = f"    pg:mainInput <{uri}#in> ;\n"
-        out_source = f" ;\n    pg:source <{uri}#in>"
-
+    groups_block = ("\n\n".join(groups) + "\n\n") if groups else ""
+    bus_props_block = ("\n".join(bus_props) + "\n") if bus_props else ""
     ports_block = " ,\n".join(ports)
+
     return f"""@prefix atom:  <http://lv2plug.in/ns/ext/atom#> .
 @prefix bufsz: <http://lv2plug.in/ns/ext/buf-size#> .
 @prefix doap:  <http://usefulinc.com/ns/doap#> .
@@ -247,13 +367,7 @@ def generate_plugin_ttl(meta: dict) -> str:
 @prefix state: <http://lv2plug.in/ns/ext/state#> .
 @prefix urid:  <http://lv2plug.in/ns/ext/urid#> .
 
-{groups}<{uri}#out>
-    a pg:StereoGroup ,
-      pg:OutputGroup ;
-    lv2:name "Stereo Output" ;
-    lv2:symbol "out"{out_source} .
-
-<https://helge.audio/projects/blood-dsp>
+{groups_block}<https://helge.audio/projects/blood-dsp>
     a doap:Project ;
     doap:name "Blood DSP" ;
     doap:license <https://spdx.org/licenses/MIT> ;
@@ -278,26 +392,26 @@ def generate_plugin_ttl(meta: dict) -> str:
                         opts:options ;
     opts:supportedOption bufsz:maxBlockLength ;
     lv2:extensionData state:interface ;
-{main_in_prop}    pg:mainOutput <{uri}#out> ;
-    lv2:port
+{bus_props_block}    lv2:port
 {ports_block} .
 """
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate LV2 manifest.ttl and plugin TTL")
-    ap.add_argument("--plugin", choices=sorted(PLUGINS.keys()), default="gain", help="Plugin profile")
+    ap = argparse.ArgumentParser(description="Generate LV2 manifest.ttl and plugin TTLs")
+    ap.add_argument("--plugin", choices=sorted(BUNDLES.keys()), default="gain", help="Plugin or suite profile")
     ap.add_argument("--out-dir", required=True, help="Output .lv2 bundle directory")
     ap.add_argument("--binary", required=True, help="LV2 binary filename inside bundle")
     args = ap.parse_args()
 
-    meta = PLUGINS[args.plugin]
+    metas = BUNDLES[args.plugin]
     os.makedirs(args.out_dir, exist_ok=True)
     with open(os.path.join(args.out_dir, "manifest.ttl"), "w", encoding="utf-8") as f:
-        f.write(generate_manifest_ttl(meta, args.binary))
-    with open(os.path.join(args.out_dir, meta["ttl"]), "w", encoding="utf-8") as f:
-        f.write(generate_plugin_ttl(meta))
-    print(f"[OK] Generated LV2 TTL manifests for {args.plugin} in {args.out_dir}")
+        f.write(generate_manifest_ttl(metas, args.binary))
+    for meta in metas:
+        with open(os.path.join(args.out_dir, meta["ttl"]), "w", encoding="utf-8") as f:
+            f.write(generate_plugin_ttl(meta))
+    print(f"[OK] Generated LV2 TTL manifests for {args.plugin} ({len(metas)} plugin(s)) in {args.out_dir}")
     return 0
 
 

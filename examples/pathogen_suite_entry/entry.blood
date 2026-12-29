@@ -1,0 +1,855 @@
+namespace example.pathogen_suite_entry
+
+// M3 Multi-Plugin Suite C-ABI entry (`blood_dsp_v1_plugin_count() == 2`):
+//   index 0 -> PathogenFx  (4->2 stereo + stereo sidechain, 46,875 Hz 95-tap SincResampler, 44 params)
+//   index 1 -> PathogenArp (0->0 MIDI-only 64-pattern arpeggiator, sample-accurate MIDI/SysEx out, 8 params)
+
+const CLAP_TR_HAS_TEMPO: u32 = 1u32 << 0u32
+
+pub struct SuiteShared {
+    pub plugin_idx: u32
+    pub fx: Option<example.pathogen_fx.PathogenFxShared>
+    pub arp: Option<example.pathogen_arp.PathogenArpShared>
+}
+
+pub linear struct SuiteAudio {
+    pub plugin_idx: u32
+    pub fx: example.pathogen_fx.PathogenFxAudio
+    pub arp: example.pathogen_arp.PathogenArpAudio
+}
+
+priv fn destroy_suite_shared(move s: SuiteShared) {
+    let SuiteShared { plugin_idx: _, fx, arp } = move s
+    match move fx { .Some(v) => v.destroy(), .None => {} }
+    match move arp { .Some(v) => v.destroy(), .None => {} }
+}
+
+priv fn destroy_suite_audio(move a: SuiteAudio) {
+    let SuiteAudio { plugin_idx: _, fx, arp } = move a
+    fx.destroy()
+    arp.destroy()
+}
+
+priv fn suite_audio_sentinel() -> SuiteAudio {
+    SuiteAudio {
+        plugin_idx: 0u32
+        fx: example.pathogen_fx.PathogenFxAudio.empty_sentinel()
+        arp: example.pathogen_arp.PathogenArpAudio.empty_sentinel()
+    }
+}
+
+@export("blood_dsp_v1_module_init")
+pub fn cabi_module_init() -> i32 {
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_module_deinit")
+pub fn cabi_module_deinit() {}
+
+@export("blood_dsp_v1_plugin_count")
+pub fn cabi_plugin_count() -> u32 {
+    2u32
+}
+
+@export("blood_dsp_v1_param_count")
+pub fn cabi_param_count() -> u32 {
+    // Fallback for single-plugin callers (multi-plugin shims query per-index profile metadata)
+    example.pathogen_fx.PARAM_COUNT
+}
+
+@export("blood_dsp_v1_create")
+pub fn cabi_create(
+    index: u32,
+    out_handles: std.ffi.MutPtr<blood_dsp_cabi.abi.BloodInstanceHandlesV1>,
+) -> i32 {
+    if index >= 2u32 { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+    let (shared, audio_st) = if index == 0u32 {
+        let (fs, fa) = example.pathogen_fx.create_pair(4096u32)
+        (
+            SuiteShared { plugin_idx: 0u32, fx: .Some(move fs), arp: .None },
+            SuiteAudio  { plugin_idx: 0u32, fx: move fa, arp: example.pathogen_arp.PathogenArpAudio.empty_sentinel() },
+        )
+    } else {
+        let (as_, aa) = example.pathogen_arp.create_pair()
+        (
+            SuiteShared { plugin_idx: 1u32, fx: .None, arp: .Some(move as_) },
+            SuiteAudio  { plugin_idx: 1u32, fx: example.pathogen_fx.PathogenFxAudio.empty_sentinel(), arp: move aa },
+        )
+    }
+
+    let sh = match std.hot.try_box_new_shared(move shared) {
+        .Ok(h) => h
+        .Err(dropped) => {
+            destroy_suite_shared(move dropped)
+            destroy_suite_audio(move audio_st)
+            return blood_dsp_cabi.abi.BLOOD_ERR_FAILED
+        }
+    }
+    let ah = match std.hot.try_box_new_shared(move audio_st) {
+        .Ok(h) => h
+        .Err(dropped) => {
+            destroy_suite_audio(move dropped)
+            match std.hot.try_box_into_inner<SuiteShared>(sh) {
+                .Some(s) => destroy_suite_shared(move s)
+                .None => {}
+            }
+            return blood_dsp_cabi.abi.BLOOD_ERR_FAILED
+        }
+    }
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.write(out_handles, blood_dsp_cabi.abi.BloodInstanceHandlesV1 {
+            shared_handle: sh
+            audio_handle: ah
+        })
+    }
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_destroy")
+pub fn cabi_destroy(handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1) -> i32 {
+    let ok_a = if handles.audio_handle != 0u64 {
+        match std.hot.try_box_into_inner<SuiteAudio>(handles.audio_handle) {
+            .Some(a) => { destroy_suite_audio(move a); true }
+            .None => false
+        }
+    } else { true }
+    let ok_s = if handles.shared_handle != 0u64 {
+        match std.hot.try_box_into_inner<SuiteShared>(handles.shared_handle) {
+            .Some(s) => { destroy_suite_shared(move s); true }
+            .None => false
+        }
+    } else { true }
+    if ok_a && ok_s { blood_dsp_cabi.abi.BLOOD_OK } else { blood_dsp_cabi.abi.BLOOD_ERR_BUSY }
+}
+
+priv fn sync_fx_store(mut a: example.pathogen_fx.PathogenFxAudio) {
+    let lg = a.last_gen
+    let ids: [u32; 44] = [0u32; 44]
+    let vals: [f64; 44] = [0.0; 44]
+    let count = 0u64
+    match a.store {
+        .Some(sh) => {
+            std.sync.Shared.with(sh, { st =>
+                st.drain_dirty(mut lg, { slot, norm, _mmod, _src =>
+                    if count < 44u64 {
+                        let id = slot.to_u32()
+                        let spec = example.pathogen_fx.param_spec_of(id)
+                        ids[count] = id
+                        vals[count] = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())
+                        count = count + 1u64
+                    }
+                })
+            })
+        }
+        .None => {}
+    }
+    a.last_gen = lg
+    let i = 0u64
+    while i < count {
+        a.dsp.set_param(ids[i], vals[i])
+        i = i + 1u64
+    }
+}
+
+priv fn sync_arp_store(mut a: example.pathogen_arp.PathogenArpAudio) {
+    let lg = a.last_gen
+    let ids: [u32; 8] = [0u32; 8]
+    let vals: [f64; 8] = [0.0; 8]
+    let count = 0u64
+    match a.store {
+        .Some(sh) => {
+            std.sync.Shared.with(sh, { st =>
+                st.drain_dirty(mut lg, { slot, norm, _mmod, _src =>
+                    if count < 8u64 {
+                        let id = slot.to_u32()
+                        let spec = example.pathogen_arp.param_spec_of(id)
+                        ids[count] = id
+                        vals[count] = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())
+                        count = count + 1u64
+                    }
+                })
+            })
+        }
+        .None => {}
+    }
+    a.last_gen = lg
+    let i = 0u64
+    while i < count {
+        a.params[ids[i].to_u64()] = vals[i].to_f32()
+        i = i + 1u64
+    }
+}
+
+@export("blood_dsp_v1_activate")
+pub fn cabi_activate(
+    handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1,
+    sample_rate: f64,
+    min_frames: u32,
+    max_frames: u32,
+    layout: blood_dsp_cabi.abi.BloodChannelPairConfigV1,
+) -> i32 {
+    let _ = min_frames
+    let _ = layout
+    if !(sample_rate > 0.0) { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+    match std.hot.try_with_box_mut<SuiteAudio, i32>(handles.audio_handle, { mut a =>
+        if a.plugin_idx == 0u32 {
+            let cap = if max_frames < 4096u32 { 4096u64 } else { max_frames.to_u64() }
+            if a.fx.scratch_l.len() < cap {
+                a.fx.scratch_l = Vec.filled<f32>(cap, 0.0f32)
+                a.fx.scratch_r = Vec.filled<f32>(cap, 0.0f32)
+                a.fx.scratch_sc_l = Vec.filled<f32>(cap, 0.0f32)
+                a.fx.scratch_sc_r = Vec.filled<f32>(cap, 0.0f32)
+            }
+            a.fx.dsp.prepare(sample_rate)
+            sync_fx_store(mut a.fx)
+            let lat = a.fx.dsp.latency_samples()
+            match a.fx.latency {
+                .Some(la) => std.sync.Shared.with(la, { l => l.store(lat, std.sync.Ordering.Release) })
+                .None => {}
+            }
+        } else {
+            a.arp.sample_rate = sample_rate
+            sync_arp_store(mut a.arp)
+            a.arp.engine.reset()
+        }
+        blood_dsp_cabi.abi.BLOOD_OK
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_deactivate")
+pub fn cabi_deactivate(handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1) {
+    let _ = handles
+}
+
+@export("blood_dsp_v1_set_render_mode")
+pub fn cabi_set_render_mode(handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1, mode: u32) -> i32 {
+    let _ = handles
+    let _ = mode
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_reset")
+pub fn cabi_reset(audio_handle: u64) -> i32 {
+    match std.hot.try_with_box_mut<SuiteAudio, i32>(audio_handle, { mut a =>
+        if a.plugin_idx == 0u32 {
+            sync_fx_store(mut a.fx)
+            a.fx.dsp.reset()
+        } else {
+            sync_arp_store(mut a.arp)
+            a.arp.engine.reset()
+        }
+        blood_dsp_cabi.abi.BLOOD_OK
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_unstrand_after_trap")
+pub fn cabi_unstrand_after_trap(audio_handle: u64) -> i32 {
+    match std.hot.try_box_put(audio_handle, suite_audio_sentinel()) {
+        .None => blood_dsp_cabi.abi.BLOOD_OK
+        .Some(unused) => {
+            destroy_suite_audio(move unused)
+            blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+        }
+    }
+}
+
+@export("blood_dsp_v1_param_get")
+pub fn cabi_param_get(shared_handle: u64, param_id: u32, out_val: std.ffi.MutPtr<f64>) -> i32 {
+    match std.hot.try_with_box_mut<SuiteShared, i32>(shared_handle, { mut s =>
+        let opt: Option<f64> = match s.fx {
+            .Some(fx) => fx.get_param_plain(param_id)
+            .None => match s.arp {
+                .Some(arp) => arp.get_param_plain(param_id)
+                .None => Option.None
+            }
+        }
+        match opt {
+            .Some(v) => {
+                provide { std.Unsafe } { std.ffi.MutPtr.write(out_val, v) }
+                blood_dsp_cabi.abi.BLOOD_OK
+            }
+            .None => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+        }
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_param_set")
+pub fn cabi_param_set(shared_handle: u64, param_id: u32, plain: f64) -> i32 {
+    match std.hot.try_with_box_mut<SuiteShared, i32>(shared_handle, { mut s =>
+        let ok = match s.fx {
+            .Some(fx) => fx.set_param_plain(param_id, plain)
+            .None => match s.arp {
+                .Some(arp) => arp.set_param_plain(param_id, plain)
+                .None => false
+            }
+        }
+        if ok { blood_dsp_cabi.abi.BLOOD_OK } else { blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_param_format")
+pub fn cabi_param_format(
+    shared_handle: u64,
+    param_id: u32,
+    value: f64,
+    buf: std.ffi.MutPtr<u8>,
+    cap: u32,
+) -> i32 {
+    if cap == 0u32 { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+    let pidx = match std.hot.try_with_box_mut<SuiteShared, u32>(shared_handle, { mut s => s.plugin_idx }) {
+        .Some(v) => v
+        .None => return blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+    let tmp = Vec.with_capacity<u8>(64u64)
+    let ok = if pidx == 0u32 {
+        example.pathogen_fx.format_param_bytes(param_id, value, mut tmp)
+    } else {
+        example.pathogen_arp.format_param_bytes(param_id, value, mut tmp)
+    }
+    if !ok { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+    let max_write = (cap - 1u32).to_u64()
+    let n = if tmp.len() < max_write { tmp.len() } else { max_write }
+    provide { std.Unsafe } {
+        let i = 0u64
+        while i < n {
+            std.ffi.MutPtr.write_at(buf, i, tmp[i])
+            i = i + 1u64
+        }
+        std.ffi.MutPtr.write_at(buf, n, 0u8)
+    }
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_param_parse")
+pub fn cabi_param_parse(
+    shared_handle: u64,
+    param_id: u32,
+    text: std.ffi.CStr,
+    out_val: std.ffi.MutPtr<f64>,
+) -> i32 {
+    let pidx = match std.hot.try_with_box_mut<SuiteShared, u32>(shared_handle, { mut s => s.plugin_idx }) {
+        .Some(v) => v
+        .None => return blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+    let n = std.ffi.CStr.len(text)
+    if n == 0u64 || n > 256u64 { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+    let raw = Vec.filled<u8>(n, 0u8)
+    provide { std.Unsafe } {
+        let ptr = std.ffi.Ptr.from_raw<u8>(std.ffi.CStr.as_ptr(text))
+        let i = 0u64
+        while i < n {
+            raw[i] = std.ffi.Ptr.read_at(ptr, i)
+            i = i + 1u64
+        }
+    }
+    let parsed = if pidx == 0u32 {
+        example.pathogen_fx.parse_param_bytes(param_id, raw.view_of())
+    } else {
+        example.pathogen_arp.parse_param_bytes(param_id, raw.view_of())
+    }
+    match parsed {
+        .Some(v) => {
+            provide { std.Unsafe } { std.ffi.MutPtr.write(out_val, v) }
+            blood_dsp_cabi.abi.BLOOD_OK
+        }
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+    }
+}
+
+@export("blood_dsp_v1_latency_samples")
+pub fn cabi_latency_samples(shared_handle: u64) -> u32 {
+    match std.hot.try_with_box_mut<SuiteShared, u32>(shared_handle, { mut s =>
+        match s.fx {
+            .Some(fx) => std.sync.Shared.with(fx.latency, { l => l.load(std.sync.Ordering.Acquire) })
+            .None => 0u32
+        }
+    }) {
+        .Some(v) => v
+        .None => 0u32
+    }
+}
+
+@export("blood_dsp_v1_tail_samples")
+pub fn cabi_tail_samples(shared_handle: u64) -> u32 {
+    match std.hot.try_with_box_mut<SuiteShared, u32>(shared_handle, { mut s =>
+        if s.plugin_idx == 0u32 { 192000u32 } else { 0u32 }
+    }) {
+        .Some(v) => v
+        .None => 0u32
+    }
+}
+
+@export("blood_dsp_v1_state_save")
+pub fn cabi_state_save(
+    shared_handle: u64,
+    stream: blood_dsp_cabi.abi.BloodStreamV1,
+    context: u32,
+) -> i32 {
+    let _ = context
+    let pair_opt = std.hot.try_with_box_mut<SuiteShared, (u32, Vec<u8>)>(shared_handle, { mut s =>
+        match s.fx {
+            .Some(fx) => (example.pathogen_fx.STATE_SCHEMA_VER, example.pathogen_fx.encode_state_payload(fx))
+            .None => match s.arp {
+                .Some(arp) => (example.pathogen_arp.STATE_SCHEMA_VER, example.pathogen_arp.encode_state_payload(arp))
+                .None => (0u32, Vec.new<u8>())
+            }
+        }
+    })
+    let (ver, payload) = match move pair_opt {
+        .Some(p) => move p
+        .None => return blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+    if ver == 0u32 { return blood_dsp_cabi.abi.BLOOD_ERR_FAILED }
+    let framed = blood_dsp_cabi.bridge.encode_bdsp_frame(ver, payload.view_of())
+    let ok = provide { std.Unsafe } {
+        provide { blood_dsp_cabi.bridge.HostStreamVtable } {
+            blood_dsp_cabi.bridge.stream_write_all(stream, framed.view_of())
+        }
+    }
+    if ok { blood_dsp_cabi.abi.BLOOD_OK } else { blood_dsp_cabi.abi.BLOOD_ERR_FAILED }
+}
+
+@export("blood_dsp_v1_state_load")
+pub fn cabi_state_load(
+    handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1,
+    stream: blood_dsp_cabi.abi.BloodStreamV1,
+    context: u32,
+) -> i32 {
+    let _ = context
+    let decoded = provide { std.Unsafe } {
+        provide { blood_dsp_cabi.bridge.HostStreamVtable } {
+            blood_dsp_cabi.bridge.stream_read_bdsp_frame(stream)
+        }
+    }
+    let (schema_ver, payload) = match move decoded {
+        .Some(pair) => move pair
+        .None => return blood_dsp_cabi.abi.BLOOD_ERR_CORRUPT
+    }
+    match std.hot.try_with_box_mut<SuiteShared, i32>(handles.shared_handle, { mut s =>
+        match s.fx {
+            .Some(fx) => {
+                if schema_ver == example.pathogen_fx.STATE_SCHEMA_VER
+                    && example.pathogen_fx.decode_state_payload(fx, payload.view_of())
+                {
+                    blood_dsp_cabi.abi.BLOOD_OK
+                } else {
+                    blood_dsp_cabi.abi.BLOOD_ERR_CORRUPT
+                }
+            }
+            .None => match s.arp {
+                .Some(arp) => {
+                    if schema_ver == example.pathogen_arp.STATE_SCHEMA_VER
+                        && example.pathogen_arp.decode_state_payload(arp, payload.view_of())
+                    {
+                        blood_dsp_cabi.abi.BLOOD_OK
+                    } else {
+                        blood_dsp_cabi.abi.BLOOD_ERR_CORRUPT
+                    }
+                }
+                .None => blood_dsp_cabi.abi.BLOOD_ERR_FAILED
+            }
+        }
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_flush")
+pub fn cabi_flush(
+    handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1,
+    is_active: u8,
+    in_events: Option<std.ffi.Ptr<blood_dsp_cabi.abi.BloodEventV1>>,
+    in_count: u32,
+) -> i32 {
+    let _ = is_active
+    if in_count == 0u32 { return blood_dsp_cabi.abi.BLOOD_OK }
+    match in_events {
+        .Some(ev_ptr) => {
+            provide { std.Unsafe } {
+                let i = 0u64
+                let n = in_count.to_u64()
+                while i < n {
+                    let ev = std.ffi.Ptr.read_at(ev_ptr, i)
+                    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE {
+                        let _ = cabi_param_set(handles.shared_handle, ev.target_id, ev.value)
+                    }
+                    i = i + 1u64
+                }
+            }
+            blood_dsp_cabi.abi.BLOOD_OK
+        }
+        .None => blood_dsp_cabi.abi.BLOOD_OK
+    }
+}
+
+priv fn apply_fx_param_rt(mut fx: example.pathogen_fx.PathogenFxAudio, ev: blood_dsp_cabi.abi.BloodEventV1) {
+    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE && ev.target_id < example.pathogen_fx.PARAM_COUNT {
+        let id = ev.target_id
+        fx.dsp.set_param(id, ev.value)
+        match fx.store {
+            .Some(sh) => {
+                let spec = example.pathogen_fx.param_spec_of(id)
+                let norm = blood_dsp_params.spec.normalize_plain(spec, ev.value).to_f32()
+                std.sync.Shared.with(sh, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn process_fx_rt(
+    mut fx: example.pathogen_fx.PathogenFxAudio,
+    proc: blood_dsp_cabi.abi.BloodProcessV1,
+) -> i32 needs { std.Unsafe } {
+    sync_fx_store(mut fx)
+    if !std.ffi.Ptr.is_null(proc.transport) {
+        let tr = std.ffi.Ptr.read(proc.transport)
+        if (tr.flags & CLAP_TR_HAS_TEMPO) != 0u32 && tr.tempo_bpm > 1.0 {
+            fx.dsp.tempo_bpm = tr.tempo_bpm
+        }
+    }
+
+    let n = proc.frames_count.to_u64()
+    let ev_n = proc.in_event_count.to_u64()
+    if n == 0u64 {
+        if !std.ffi.Ptr.is_null(proc.in_events) {
+            let e = 0u64
+            while e < ev_n {
+                apply_fx_param_rt(mut fx, std.ffi.Ptr.read_at(proc.in_events, e))
+                e = e + 1u64
+            }
+        }
+        return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+    }
+
+    if proc.audio_input_count == 0u32
+        || proc.audio_output_count == 0u32
+        || std.ffi.Ptr.is_null(proc.audio_inputs)
+        || std.ffi.MutPtr.is_null(proc.audio_outputs)
+    {
+        return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+    }
+
+    let in_bus = std.ffi.Ptr.read_at(proc.audio_inputs, 0u64)
+    let out_bus = std.ffi.MutPtr.read_at(proc.audio_outputs, 0u64)
+    if out_bus.channel_count == 0u32 || std.ffi.Ptr.is_null(in_bus.in_f32) || std.ffi.Ptr.is_null(out_bus.out_f32) {
+        return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+    }
+
+    let in_ch0 = std.ffi.Ptr.read_at(in_bus.in_f32, 0u64).ptr
+    let in_ch1 = if in_bus.channel_count > 1u32 { std.ffi.Ptr.read_at(in_bus.in_f32, 1u64).ptr } else { std.ffi.Ptr.null<f32>() }
+    let out_ch0 = std.ffi.Ptr.read_at(out_bus.out_f32, 0u64).ptr
+    let out_ch1 = if out_bus.channel_count > 1u32 { std.ffi.Ptr.read_at(out_bus.out_f32, 1u64).ptr } else { std.ffi.MutPtr.null<f32>() }
+
+    // Optional Bus 1 stereo sidechain (gracefully silent 0.0 when unconnected, e.g. GarageBand!)
+    let sc_ch0 = std.ffi.Ptr.null<f32>()
+    let sc_ch1 = std.ffi.Ptr.null<f32>()
+    if proc.audio_input_count >= 2u32 {
+        let sc_bus = std.ffi.Ptr.read_at(proc.audio_inputs, 1u64)
+        if !std.ffi.Ptr.is_null(sc_bus.in_f32) && sc_bus.channel_count > 0u32 {
+            sc_ch0 = std.ffi.Ptr.read_at(sc_bus.in_f32, 0u64).ptr
+            if sc_bus.channel_count > 1u32 {
+                sc_ch1 = std.ffi.Ptr.read_at(sc_bus.in_f32, 1u64).ptr
+            }
+        }
+    }
+
+    // Full pairwise cross-channel & sidechain aliasing guard!
+    let out_addrs = [std.ffi.MutPtr.raw(out_ch0), std.ffi.MutPtr.raw(out_ch1)]
+    if blood_dsp_core.buffers.has_overlapping_outputs(out_addrs, n, 4u64) {
+        return blood_dsp_cabi.abi.BLOOD_ERR_OVERLAP_OUT
+    }
+    let st0 = blood_dsp_core.buffers.check_any_cross_alias(std.ffi.Ptr.raw(in_ch0), 0u32, out_addrs, n, 4u64) == blood_dsp_core.buffers.ChannelAccess.StagedScratch { in_idx: 0u32 }
+    let st1 = blood_dsp_core.buffers.check_any_cross_alias(std.ffi.Ptr.raw(in_ch1), 1u32, out_addrs, n, 4u64) == blood_dsp_core.buffers.ChannelAccess.StagedScratch { in_idx: 1u32 }
+    let st2 = blood_dsp_core.buffers.check_any_cross_alias(std.ffi.Ptr.raw(sc_ch0), 2u32, out_addrs, n, 4u64) == blood_dsp_core.buffers.ChannelAccess.StagedScratch { in_idx: 2u32 }
+    let st3 = blood_dsp_core.buffers.check_any_cross_alias(std.ffi.Ptr.raw(sc_ch1), 3u32, out_addrs, n, 4u64) == blood_dsp_core.buffers.ChannelAccess.StagedScratch { in_idx: 3u32 }
+
+    if st0 && !std.ffi.Ptr.is_null(in_ch0) && n <= fx.scratch_l.len() {
+        let i = 0u64; while i < n { fx.scratch_l[i] = std.ffi.Ptr.read_at(in_ch0, i); i = i + 1u64 }
+    }
+    if st1 && !std.ffi.Ptr.is_null(in_ch1) && n <= fx.scratch_r.len() {
+        let i = 0u64; while i < n { fx.scratch_r[i] = std.ffi.Ptr.read_at(in_ch1, i); i = i + 1u64 }
+    }
+    if st2 && !std.ffi.Ptr.is_null(sc_ch0) && n <= fx.scratch_sc_l.len() {
+        let i = 0u64; while i < n { fx.scratch_sc_l[i] = std.ffi.Ptr.read_at(sc_ch0, i); i = i + 1u64 }
+    }
+    if st3 && !std.ffi.Ptr.is_null(sc_ch1) && n <= fx.scratch_sc_r.len() {
+        let i = 0u64; while i < n { fx.scratch_sc_r[i] = std.ffi.Ptr.read_at(sc_ch1, i); i = i + 1u64 }
+    }
+
+    let pk_l = 0.0f32
+    let pk_r = 0.0f32
+    let ev_idx = 0u64
+    let i = 0u64
+    while i < n {
+        if !std.ffi.Ptr.is_null(proc.in_events) {
+            while ev_idx < ev_n {
+                let ev = std.ffi.Ptr.read_at(proc.in_events, ev_idx)
+                if ev.sample_offset.to_u64() > i { break }
+                apply_fx_param_rt(mut fx, ev)
+                ev_idx = ev_idx + 1u64
+            }
+        }
+        let x0 = if st0 && i < fx.scratch_l.len() { fx.scratch_l[i] }
+            else if !std.ffi.Ptr.is_null(in_ch0) { std.ffi.Ptr.read_at(in_ch0, i) } else { 0.0f32 }
+        let x1 = if st1 && i < fx.scratch_r.len() { fx.scratch_r[i] }
+            else if !std.ffi.Ptr.is_null(in_ch1) { std.ffi.Ptr.read_at(in_ch1, i) } else { x0 }
+        let s0 = if st2 && i < fx.scratch_sc_l.len() { fx.scratch_sc_l[i] }
+            else if !std.ffi.Ptr.is_null(sc_ch0) { std.ffi.Ptr.read_at(sc_ch0, i) } else { 0.0f32 }
+        let s1 = if st3 && i < fx.scratch_sc_r.len() { fx.scratch_sc_r[i] }
+            else if !std.ffi.Ptr.is_null(sc_ch1) { std.ffi.Ptr.read_at(sc_ch1, i) } else { s0 }
+
+        let (y0, y1) = fx.dsp.tick_host(x0, x1, s0, s1)
+        if std.f32.abs(y0) > pk_l { pk_l = std.f32.abs(y0) }
+        if std.f32.abs(y1) > pk_r { pk_r = std.f32.abs(y1) }
+        if !std.ffi.MutPtr.is_null(out_ch0) { std.ffi.MutPtr.write_at(out_ch0, i, y0) }
+        if !std.ffi.MutPtr.is_null(out_ch1) { std.ffi.MutPtr.write_at(out_ch1, i, y1) }
+        i = i + 1u64
+    }
+    if !std.ffi.Ptr.is_null(proc.in_events) {
+        while ev_idx < ev_n {
+            apply_fx_param_rt(mut fx, std.ffi.Ptr.read_at(proc.in_events, ev_idx))
+            ev_idx = ev_idx + 1u64
+        }
+    }
+    match fx.peak_l { .Some(pl) => std.sync.Shared.with(pl, { p => p.update_peak(pk_l) }), .None => {} }
+    match fx.peak_r { .Some(pr) => std.sync.Shared.with(pr, { p => p.update_peak(pk_r) }), .None => {} }
+    blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+}
+
+priv fn push_out_event(proc: blood_dsp_cabi.abi.BloodProcessV1, ev: blood_dsp_cabi.abi.BloodEventV1) -> bool needs { std.Unsafe } {
+    if std.ffi.MutPtr.is_null(proc.out_events) || std.ffi.MutPtr.is_null(proc.out_event_count) { return false }
+    let cur = std.ffi.MutPtr.read(proc.out_event_count)
+    if cur >= proc.out_event_cap {
+        if !std.ffi.MutPtr.is_null(proc.out_dropped_events) {
+            std.ffi.MutPtr.write(proc.out_dropped_events, std.ffi.MutPtr.read(proc.out_dropped_events) + 1u32)
+        }
+        return false
+    }
+    std.ffi.MutPtr.write_at(proc.out_events, cur.to_u64(), ev)
+    std.ffi.MutPtr.write(proc.out_event_count, cur + 1u32)
+    true
+}
+
+priv fn process_arp_rt(
+    mut arp: example.pathogen_arp.PathogenArpAudio,
+    proc: blood_dsp_cabi.abi.BloodProcessV1,
+) -> i32 needs { std.Unsafe } {
+    sync_arp_store(mut arp)
+    let bpm = arp.params[example.pathogen_arp.PARAM_FALLBACK_TEMPO.to_u64()].to_f64()
+    if !std.ffi.Ptr.is_null(proc.transport) {
+        let tr = std.ffi.Ptr.read(proc.transport)
+        if (tr.flags & CLAP_TR_HAS_TEMPO) != 0u32 && tr.tempo_bpm > 1.0 {
+            bpm = tr.tempo_bpm
+        }
+    }
+
+    // Collect incoming note/MIDI events into fixed stack buffer (0 heap allocs!)
+    // and pass through incoming SysEx cleanly via instance-owned output arena!
+    let empty_m = example.pathogen_arp.ArpMidiMsg { frame: 0u32, status: 0u8, data1: 0u8, data2: 0u8 }
+    let in_msgs: [example.pathogen_arp.ArpMidiMsg; 256] = [empty_m; 256]
+    let in_cnt = 0u64
+
+    if !std.ffi.Ptr.is_null(proc.in_events) {
+        let e = 0u64
+        let ev_n = proc.in_event_count.to_u64()
+        while e < ev_n {
+            let ev = std.ffi.Ptr.read_at(proc.in_events, e)
+            if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE && ev.target_id < example.pathogen_arp.PARAM_COUNT {
+                let id = ev.target_id
+                arp.params[id.to_u64()] = ev.value.to_f32()
+                match arp.store {
+                    .Some(sh) => {
+                        let spec = example.pathogen_arp.param_spec_of(id)
+                        let norm = blood_dsp_params.spec.normalize_plain(spec, ev.value).to_f32()
+                        std.sync.Shared.with(sh, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
+                    }
+                    .None => {}
+                }
+            } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON && in_cnt < 256u64 {
+                let ch = if ev.channel >= 0i16 { (ev.channel & 0x0Fi16).to_u8() } else { 0u8 }
+                let key = if ev.key >= 0i16 { (ev.key & 0x7Fi16).to_u8() } else { 60u8 }
+                let vel = blood_dsp_core.math.clamp_f64(std.f64.round(ev.value * 127.0), 1.0, 127.0).to_u8()
+                in_msgs[in_cnt] = example.pathogen_arp.ArpMidiMsg { frame: ev.sample_offset, status: 0x90u8 | ch, data1: key, data2: vel }
+                in_cnt = in_cnt + 1u64
+            } else if (ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_CHOKE) && in_cnt < 256u64 {
+                let ch = if ev.channel >= 0i16 { (ev.channel & 0x0Fi16).to_u8() } else { 0u8 }
+                let key = if ev.key >= 0i16 { (ev.key & 0x7Fi16).to_u8() } else { 60u8 }
+                in_msgs[in_cnt] = example.pathogen_arp.ArpMidiMsg { frame: ev.sample_offset, status: 0x80u8 | ch, data1: key, data2: 0u8 }
+                in_cnt = in_cnt + 1u64
+            } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 && in_cnt < 256u64 {
+                in_msgs[in_cnt] = example.pathogen_arp.ArpMidiMsg {
+                    frame: ev.sample_offset, status: ev.midi_bytes[0], data1: ev.midi_bytes[1], data2: ev.midi_bytes[2]
+                }
+                in_cnt = in_cnt + 1u64
+            } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI_SYSEX {
+                // Transparently forward SysEx at exact sample_offset into instance-owned output arena!
+                if !std.ffi.MutPtr.is_null(proc.out_sysex_arena)
+                    && !std.ffi.MutPtr.is_null(proc.out_sysex_used)
+                    && !std.ffi.Ptr.is_null(ev.sysex_ptr)
+                {
+                    let used = std.ffi.MutPtr.read(proc.out_sysex_used)
+                    let sz = ev.sysex_size
+                    if sz <= proc.out_sysex_cap && used <= proc.out_sysex_cap - sz {
+                        let b = 0u64
+                        let sz64 = sz.to_u64()
+                        let base_off = used.to_u64()
+                        while b < sz64 {
+                            std.ffi.MutPtr.write_at(proc.out_sysex_arena, base_off + b, std.ffi.Ptr.read_at(ev.sysex_ptr, b))
+                            b = b + 1u64
+                        }
+                        let out_ptr = std.ffi.Ptr.as_const(std.ffi.MutPtr.add(proc.out_sysex_arena, base_off))
+                        let sx_ev = blood_dsp_cabi.abi.BloodEventV1 {
+                            kind: blood_dsp_cabi.abi.BLOOD_EVT_MIDI_SYSEX
+                            sample_offset: ev.sample_offset
+                            flags: ev.flags
+                            target_id: 0u32
+                            note_id: -1i32
+                            port_index: 0i16
+                            channel: -1i16
+                            key: -1i16
+                            ump_word_count: 0u16
+                            sysex_size: sz
+                            ramp_frames: 0u32
+                            value: 0.0
+                            value2: 0.0
+                            midi_bytes: [0u8; 4]
+                            ump_words: [0u32; 4]
+                            sysex_ptr: out_ptr
+                        }
+                        if push_out_event(proc, sx_ev) {
+                            std.ffi.MutPtr.write(proc.out_sysex_used, used + sz)
+                        }
+                    }
+                }
+            }
+            e = e + 1u64
+        }
+    }
+
+    arp.engine.process_block(proc.frames_count, arp.sample_rate, bpm, arp.params, in_msgs[0..in_cnt], { msg =>
+        let st_hi = msg.status & 0xF0u8
+        let ch = (msg.status & 0x0Fu8).to_i16()
+        if st_hi == 0x90u8 && msg.data2 > 0u8 {
+            let out_ev = blood_dsp_cabi.abi.BloodEventV1 {
+                kind: blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON
+                sample_offset: msg.frame
+                flags: 0u32
+                target_id: 0u32
+                note_id: -1i32
+                port_index: 0i16
+                channel: ch
+                key: msg.data1.to_i16()
+                ump_word_count: 0u16
+                sysex_size: 0u32
+                ramp_frames: 0u32
+                value: msg.data2.to_f64() / 127.0
+                value2: 0.0
+                midi_bytes: [msg.status, msg.data1, msg.data2, 0u8]
+                ump_words: [0u32; 4]
+                sysex_ptr: std.ffi.Ptr.null<u8>()
+            }
+            push_out_event(proc, out_ev)
+        } else if st_hi == 0x80u8 || (st_hi == 0x90u8 && msg.data2 == 0u8) {
+            let out_ev = blood_dsp_cabi.abi.BloodEventV1 {
+                kind: blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF
+                sample_offset: msg.frame
+                flags: 0u32
+                target_id: 0u32
+                note_id: -1i32
+                port_index: 0i16
+                channel: ch
+                key: msg.data1.to_i16()
+                ump_word_count: 0u16
+                sysex_size: 0u32
+                ramp_frames: 0u32
+                value: msg.data2.to_f64() / 127.0
+                value2: 0.0
+                midi_bytes: [0x80u8 | (msg.status & 0x0Fu8), msg.data1, msg.data2, 0u8]
+                ump_words: [0u32; 4]
+                sysex_ptr: std.ffi.Ptr.null<u8>()
+            }
+            push_out_event(proc, out_ev)
+        } else {
+            let out_ev = blood_dsp_cabi.abi.BloodEventV1 {
+                kind: blood_dsp_cabi.abi.BLOOD_EVT_MIDI1
+                sample_offset: msg.frame
+                flags: 0u32
+                target_id: 0u32
+                note_id: -1i32
+                port_index: 0i16
+                channel: ch
+                key: -1i16
+                ump_word_count: 0u16
+                sysex_size: 0u32
+                ramp_frames: 0u32
+                value: 0.0
+                value2: 0.0
+                midi_bytes: [msg.status, msg.data1, msg.data2, 0u8]
+                ump_words: [0u32; 4]
+                sysex_ptr: std.ffi.Ptr.null<u8>()
+            }
+            push_out_event(proc, out_ev)
+        }
+    })
+
+    // Zero any dummy output audio bus if a host (e.g. Web Audio 0->0 silent dummy) connected one
+    if proc.audio_output_count > 0u32 && !std.ffi.MutPtr.is_null(proc.audio_outputs) && proc.frames_count > 0u32 {
+        let out_bus = std.ffi.MutPtr.read_at(proc.audio_outputs, 0u64)
+        if !std.ffi.Ptr.is_null(out_bus.out_f32) {
+            let c = 0u64
+            let cn = out_bus.channel_count.to_u64()
+            let fn_ = proc.frames_count.to_u64()
+            while c < cn {
+                let ch_ptr = std.ffi.Ptr.read_at(out_bus.out_f32, c).ptr
+                if !std.ffi.MutPtr.is_null(ch_ptr) {
+                    let i = 0u64
+                    while i < fn_ { std.ffi.MutPtr.write_at(ch_ptr, i, 0.0f32); i = i + 1u64 }
+                }
+                c = c + 1u64
+            }
+        }
+    }
+
+    match arp.active_step {
+        .Some(st) => std.sync.Shared.with(st, { s => s.store(arp.engine.pattern_step_idx, std.sync.Ordering.Release) })
+        .None => {}
+    }
+    match arp.held_count {
+        .Some(hc) => std.sync.Shared.with(hc, { h => h.store(arp.engine.held_count.to_u32(), std.sync.Ordering.Release) })
+        .None => {}
+    }
+    blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+}
+
+@export("blood_dsp_v1_process")
+pub fn cabi_process(
+    audio_handle: u64,
+    proc: blood_dsp_cabi.abi.BloodProcessV1,
+) -> i32 {
+    provide { std.Unsafe } {
+        match std.hot.try_with_box_mut<SuiteAudio, i32>(audio_handle, { mut a =>
+            if a.plugin_idx == 0u32 {
+                process_fx_rt(mut a.fx, proc)
+            } else {
+                process_arp_rt(mut a.arp, proc)
+            }
+        }) {
+            .Some(rc) => rc
+            .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+        }
+    }
+}

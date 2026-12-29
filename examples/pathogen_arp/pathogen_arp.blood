@@ -1,0 +1,764 @@
+namespace example.pathogen_arp
+
+// Pure Blood `caps: []` port of `PathogenArp` (0->0 MIDI-only note-effect arpeggiator,
+// 8 params, 64 original rhythmic patterns, 7 modes, Hold latch, Octaves 0..3, Swing,
+// 18 Clock divisions, sample-accurate MIDI Note/CC/SysEx output).
+
+pub const PARAM_MODE: u32           = 0u32
+pub const PARAM_PATTERN: u32        = 1u32
+pub const PARAM_OCTAVES: u32        = 2u32
+pub const PARAM_HOLD: u32           = 3u32
+pub const PARAM_NOTE_LENGTH: u32    = 4u32
+pub const PARAM_SWING: u32          = 5u32
+pub const PARAM_CLOCK: u32          = 6u32
+pub const PARAM_FALLBACK_TEMPO: u32 = 7u32
+pub const PARAM_COUNT: u32          = 8u32
+pub const STATE_SCHEMA_VER: u32     = 1u32
+
+pub const MAX_HELD_NOTES: u64       = 128u64
+pub const MAX_ACTIVE_NOTES: u64     = 256u64
+pub const MAX_CANDIDATES: u64       = 256u64
+
+pub fn clock_quarters(clock_idx: u32) -> f64 {
+    if clock_idx == 0u32 || clock_idx == 1u32 { return 1.0 / 16.0 }
+    if clock_idx == 2u32  { return 1.0 / 8.0 }
+    if clock_idx == 3u32  { return 1.0 / 4.0 }
+    if clock_idx == 4u32  { return 1.0 / 2.0 }
+    if clock_idx == 5u32  { return 1.0 }
+    if clock_idx == 6u32  { return 2.0 }
+    if clock_idx == 7u32  { return 3.0 / 16.0 }
+    if clock_idx == 8u32  { return 3.0 / 8.0 }
+    if clock_idx == 9u32  { return 3.0 / 4.0 }
+    if clock_idx == 10u32 { return 3.0 / 2.0 }
+    if clock_idx == 11u32 { return 1.0 / 6.0 }
+    if clock_idx == 12u32 { return 1.0 / 3.0 }
+    if clock_idx == 13u32 { return 2.0 / 3.0 }
+    if clock_idx == 14u32 { return 4.0 / 3.0 }
+    if clock_idx == 15u32 { return 8.0 / 3.0 }
+    if clock_idx == 16u32 { return 3.0 }
+    4.0
+}
+
+pub fn param_bounds_default(id: u32) -> (f64, f64, f64, bool, bool) {
+    if id == PARAM_MODE        { return (0.0, 6.0, 1.0, true, false) }
+    if id == PARAM_PATTERN     { return (0.0, 63.0, 0.0, true, false) }
+    if id == PARAM_OCTAVES     { return (0.0, 3.0, 0.0, true, false) }
+    if id == PARAM_HOLD        { return (0.0, 1.0, 0.0, true, false) }
+    if id == PARAM_NOTE_LENGTH { return (0.0, 127.0, 64.0, true, true) }
+    if id == PARAM_SWING       { return (0.0, 127.0, 0.0, true, true) }
+    if id == PARAM_CLOCK       { return (0.0, 17.0, 4.0, true, false) }
+    (30.0, 300.0, 120.0, false, true) // PARAM_FALLBACK_TEMPO
+}
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let (lo, hi, def, stepped, automatable) = param_bounds_default(id)
+    let flags = if automatable { blood_dsp_params.spec.FLAG_AUTOMATABLE } else { 0u32 }
+    if id == PARAM_MODE {
+        let labels = Vec.with_capacity<str>(7u64)
+        labels.push("Off"); labels.push("Up"); labels.push("Down")
+        labels.push("Up & Down"); labels.push("As Played"); labels.push("Random"); labels.push("Chord")
+        return blood_dsp_params.spec.ParamSpec {
+            id, symbol: "mode", name: "Mode", group: "Arp",
+            min: lo, max: hi, default_plain: def, scale: .Enum { count: 7u32 },
+            unit: .None, custom_unit: "", scope: .Sound, modulatable: false, is_bypass: false,
+            display_scale: 1.0, decimals: 0u8, flags, poly_mod_slot: -1i16, version_added: 1u16,
+            enum_labels: move labels
+        }
+    }
+    if id == PARAM_HOLD {
+        let s = blood_dsp_params.spec.ParamSpec.bypass(id, "hold", "Hold")
+        s.is_bypass = false
+        s.flags = flags
+        return s
+    }
+    let unit = if id == PARAM_FALLBACK_TEMPO { blood_dsp_params.spec.UnitKind.Bpm } else { blood_dsp_params.spec.UnitKind.None }
+    let s = blood_dsp_params.spec.ParamSpec.linear(id, "param", "Param", "Arp", lo, hi, def, unit)
+    s.flags = flags
+    if stepped {
+        s.scale = .Stepped
+        s.decimals = 0u8
+    }
+    s
+}
+
+pub fn default_params() -> [f32; 8] {
+    let p: [f32; 8] = [0.0f32; 8]
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let (_, _, def, _, _) = param_bounds_default(i)
+        p[i.to_u64()] = def.to_f32()
+        i = i + 1u32
+    }
+    p
+}
+
+pub fn format_param_bytes(id: u32, value: f64, mut out: Vec<u8>) -> bool {
+    if id >= PARAM_COUNT { return false }
+    blood_dsp_params.format.format_plain_bytes(param_spec_of(id), value, mut out)
+    true
+}
+
+pub fn parse_param_bytes(id: u32, raw: [u8]) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    blood_dsp_params.format.parse_plain_bytes(param_spec_of(id), raw)
+}
+
+/// Original MIT-licensed 64-pattern rhythmic generator (step length, gate ratio, velocity accent).
+@derive(Copy, Eq)
+pub struct ArpStep {
+    pub length_units: f64
+    pub gate_units: f64
+    pub velocity: u8
+}
+
+pub fn pattern_length(pattern_idx: u32) -> u32 {
+    let p = pattern_idx & 63u32
+    if p == 0u32 { return 2u32 }
+    if p < 8u32  { return 4u32 }
+    if p < 24u32 { return 8u32 }
+    if p < 48u32 { return 12u32 }
+    16u32
+}
+
+pub fn pattern_step(pattern_idx: u32, step_idx: u32) -> ArpStep {
+    let p = pattern_idx & 63u32
+    let s = step_idx % pattern_length(p)
+    if p == 0u32 {
+        // Straight 1.0 clock division, 50% gate, neutral vel 100
+        return ArpStep { length_units: 1.0, gate_units: 0.5, velocity: 100u8 }
+    }
+    // Deterministic syncopated rhythm & velocity curves per pattern 1..63
+    let hash = ((p * 2654435761u32) ^ (s * 2246822519u32)) >> 16u32
+    let len_u = if (p & 3u32) == 1u32 && (s & 1u32) == 1u32 { 1.5 }
+        else if (p & 3u32) == 2u32 && (s % 3u32) == 0u32 { 2.0 }
+        else { 1.0 }
+    let gate_u = len_u * (0.35 + ((hash & 7u32).to_f64() / 14.0))
+    let vel = (75u32 + (hash % 52u32)).to_u8()
+    ArpStep { length_units: len_u, gate_units: gate_u, velocity: vel }
+}
+
+@derive(Copy, Eq)
+pub struct HeldNote {
+    pub channel: u8
+    pub note: u8
+    pub velocity: u8
+    pub physical: bool
+    pub order: u32
+}
+
+@derive(Copy, Eq)
+pub struct ActiveNote {
+    pub channel: u8
+    pub note: u8
+}
+
+@derive(Copy, Eq)
+pub struct ArpMidiMsg {
+    pub frame: u32
+    pub status: u8
+    pub data1: u8
+    pub data2: u8
+}
+
+/// Zero-alloc sample-accurate arpeggiator engine (`PathogenArp`, 0->0 MIDI note-effect).
+pub struct ArpeggiatorEngine {
+    pub held: [HeldNote; 128]
+    pub active: [ActiveNote; 256]
+    pub held_count: u64
+    pub active_count: u64
+    pub insertion_order: u32
+    pub random_state: u32
+    pub pattern_step_idx: u32
+    pub seq_index: u64
+    pub chord_octave: u32
+    pub swing_step: u64
+    pub has_next_step: bool
+    pub quarters_until_step: f64
+    pub has_next_off: bool
+    pub quarters_until_off: f64
+    pub mode: u32
+    pub pattern: u32
+    pub octaves: u32
+    pub note_length: u32
+    pub swing: u32
+    pub clock: u32
+    pub hold: bool
+    pub configured: bool
+}
+
+pub fn ArpeggiatorEngine.new() -> ArpeggiatorEngine {
+    let empty_h = HeldNote { channel: 0u8, note: 0u8, velocity: 0u8, physical: false, order: 0u32 }
+    let empty_a = ActiveNote { channel: 0u8, note: 0u8 }
+    ArpeggiatorEngine {
+        held: [empty_h; 128]
+        active: [empty_a; 256]
+        held_count: 0u64
+        active_count: 0u64
+        insertion_order: 0u32
+        random_state: 0x4D595DF4u32
+        pattern_step_idx: 0u32
+        seq_index: 0u64
+        chord_octave: 0u32
+        swing_step: 0u64
+        has_next_step: false
+        quarters_until_step: 0.0
+        has_next_off: false
+        quarters_until_off: 0.0
+        mode: 1u32
+        pattern: 0u32
+        octaves: 0u32
+        note_length: 64u32
+        swing: 0u32
+        clock: 4u32
+        hold: false
+        configured: false
+    }
+}
+
+pub fn ArpeggiatorEngine.reset(mut e: ArpeggiatorEngine) {
+    e.held_count = 0u64
+    e.active_count = 0u64
+    e.insertion_order = 0u32
+    e.pattern_step_idx = 0u32
+    e.seq_index = 0u64
+    e.chord_octave = 0u32
+    e.swing_step = 0u64
+    e.has_next_step = false
+    e.has_next_off = false
+    e.configured = false
+    e.random_state = 0x4D595DF4u32
+}
+
+priv fn due_frame(has_due: bool, quarters: f64, spq: f64, frames: u32) -> u32 {
+    if !has_due { return frames }
+    if quarters <= 0.0 { return 0u32 }
+    let s = std.f64.ceil(quarters * spq - 1.0e-9)
+    if s >= frames.to_f64() { return frames }
+    s.to_u32()
+}
+
+priv fn flush_active(mut e: ArpeggiatorEngine, frame: u32, emit: (ArpMidiMsg) -> bool) {
+    let i = 0u64
+    while i < e.active_count {
+        let a = e.active[i]
+        let _ = emit(ArpMidiMsg { frame, status: 0x80u8 | (a.channel & 0x0Fu8), data1: a.note, data2: 0u8 })
+        i = i + 1u64
+    }
+    e.active_count = 0u64
+    e.has_next_off = false
+}
+
+priv fn stop_sequence(mut e: ArpeggiatorEngine) {
+    e.has_next_step = false
+    e.has_next_off = false
+}
+
+priv fn reset_sequence(mut e: ArpeggiatorEngine) {
+    e.pattern_step_idx = 0u32
+    e.seq_index = 0u64
+    e.chord_octave = 0u32
+    e.swing_step = 0u64
+    e.has_next_step = e.held_count > 0u64 && e.mode != 0u32
+    e.quarters_until_step = 0.0
+    e.has_next_off = false
+}
+
+priv fn any_physical(e: ArpeggiatorEngine) -> bool {
+    let i = 0u64
+    while i < e.held_count {
+        if e.held[i].physical { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn release_latched(mut e: ArpeggiatorEngine) {
+    let w = 0u64
+    let i = 0u64
+    while i < e.held_count {
+        if e.held[i].physical {
+            e.held[w] = e.held[i]
+            w = w + 1u64
+        }
+        i = i + 1u64
+    }
+    e.held_count = w
+    if e.held_count == 0u64 { stop_sequence(mut e) }
+}
+
+priv fn apply_params(mut e: ArpeggiatorEngine, p: [f32; 8], emit: (ArpMidiMsg) -> bool) {
+    let nm = blood_dsp_core.math.clamp_f64(std.f64.round(p[PARAM_MODE.to_u64()].to_f64()), 0.0, 6.0).to_u32()
+    let np = blood_dsp_core.math.clamp_f64(std.f64.round(p[PARAM_PATTERN.to_u64()].to_f64()), 0.0, 63.0).to_u32()
+    let no = blood_dsp_core.math.clamp_f64(std.f64.round(p[PARAM_OCTAVES.to_u64()].to_f64()), 0.0, 3.0).to_u32()
+    let nh = p[PARAM_HOLD.to_u64()] >= 0.5f32
+    let nc = blood_dsp_core.math.clamp_f64(std.f64.round(p[PARAM_CLOCK.to_u64()].to_f64()), 0.0, 17.0).to_u32()
+
+    if e.configured && (nm != e.mode || np != e.pattern || no != e.octaves || nc != e.clock) {
+        flush_active(mut e, 0u32, emit)
+        reset_sequence(mut e)
+    }
+    e.mode = nm
+    e.pattern = np
+    e.octaves = no
+    e.note_length = blood_dsp_core.math.clamp_f64(std.f64.round(p[PARAM_NOTE_LENGTH.to_u64()].to_f64()), 0.0, 127.0).to_u32()
+    e.swing = blood_dsp_core.math.clamp_f64(std.f64.round(p[PARAM_SWING.to_u64()].to_f64()), 0.0, 127.0).to_u32()
+    e.clock = nc
+    if e.configured && e.hold && !nh {
+        release_latched(mut e)
+    }
+    e.hold = nh
+    e.configured = true
+
+    if e.mode == 0u32 {
+        flush_active(mut e, 0u32, emit)
+        e.held_count = 0u64
+        stop_sequence(mut e)
+    } else if e.held_count == 0u64 {
+        flush_active(mut e, 0u32, emit)
+        stop_sequence(mut e)
+    } else if !e.has_next_step {
+        e.has_next_step = true
+        e.quarters_until_step = 0.0
+    }
+}
+
+priv fn find_held(e: ArpeggiatorEngine, ch: u8, note: u8) -> u64 {
+    let i = 0u64
+    while i < e.held_count {
+        if e.held[i].channel == ch && e.held[i].note == note { return i }
+        i = i + 1u64
+    }
+    e.held_count
+}
+
+priv fn held_key(e: ArpeggiatorEngine, idx: u64, as_played: bool) -> u32 {
+    if as_played { e.held[idx].order }
+    else { (e.held[idx].note.to_u32() << 8u32) | e.held[idx].channel.to_u32() }
+}
+
+priv fn build_held_order(e: ArpeggiatorEngine, as_played: bool) -> [u64; 128] {
+    let order: [u64; 128] = [0u64; 128]
+    let i = 0u64
+    while i < e.held_count {
+        let pos = i
+        let key_i = held_key(e, i, as_played)
+        while pos > 0u64 && held_key(e, order[pos - 1u64], as_played) > key_i {
+            order[pos] = order[pos - 1u64]
+            pos = pos - 1u64
+        }
+        order[pos] = i
+        i = i + 1u64
+    }
+    order
+}
+
+priv fn handle_input(mut e: ArpeggiatorEngine, msg: ArpMidiMsg, frame: u32, spq: f64, emit: (ArpMidiMsg) -> bool) {
+    if e.mode == 0u32 {
+        let _ = emit(ArpMidiMsg { frame, status: msg.status, data1: msg.data1, data2: msg.data2 })
+        return
+    }
+    let st = msg.status & 0xF0u8
+    let ch = msg.status & 0x0Fu8
+    let note_on = st == 0x90u8 && msg.data2 > 0u8
+    let note_off = st == 0x80u8 || (st == 0x90u8 && msg.data2 == 0u8)
+
+    if note_on {
+        if e.hold && !any_physical(e) && e.held_count > 0u64 {
+            flush_active(mut e, frame, emit)
+            e.held_count = 0u64
+            e.insertion_order = 0u32
+            reset_sequence(mut e)
+        }
+        let was_empty = e.held_count == 0u64
+        let n = msg.data1 & 0x7Fu8
+        let v = msg.data2 & 0x7Fu8
+        let existing = find_held(e, ch, n)
+        if existing < e.held_count {
+            e.held[existing].velocity = v
+            e.held[existing].physical = true
+        } else if e.held_count < MAX_HELD_NOTES {
+            e.held[e.held_count] = HeldNote { channel: ch, note: n, velocity: v, physical: true, order: e.insertion_order }
+            e.held_count = e.held_count + 1u64
+            e.insertion_order = e.insertion_order + 1u32
+        }
+        if was_empty || !e.has_next_step {
+            e.has_next_step = true
+            e.quarters_until_step = frame.to_f64() / spq
+        }
+        return
+    }
+
+    if note_off {
+        let n = msg.data1 & 0x7Fu8
+        let idx = find_held(e, ch, n)
+        if idx < e.held_count {
+            if e.hold {
+                e.held[idx].physical = false
+            } else {
+                let k = idx + 1u64
+                while k < e.held_count {
+                    e.held[k - 1u64] = e.held[k]
+                    k = k + 1u64
+                }
+                e.held_count = e.held_count - 1u64
+            }
+        }
+        if e.held_count == 0u64 {
+            flush_active(mut e, frame, emit)
+            stop_sequence(mut e)
+        }
+        return
+    }
+
+    if st == 0xB0u8 && (msg.data1 == 120u8 || msg.data1 == 123u8) {
+        flush_active(mut e, frame, emit)
+        e.held_count = 0u64
+        stop_sequence(mut e)
+    }
+    let _ = emit(ArpMidiMsg { frame, status: msg.status, data1: msg.data1, data2: msg.data2 })
+}
+
+priv fn out_vel(step_vel: u8, in_vel: u8) -> u8 {
+    let v = step_vel.to_i32() + in_vel.to_i32() - 100i32
+    if v < 1i32 { 1u8 } else if v > 127i32 { 127u8 } else { v.to_u8() }
+}
+
+priv fn emit_note_on(mut e: ArpeggiatorEngine, ch: u8, note: u8, vel: u8, frame: u32, emit: (ArpMidiMsg) -> bool) {
+    if emit(ArpMidiMsg { frame, status: 0x90u8 | (ch & 0x0Fu8), data1: note & 0x7Fu8, data2: vel & 0x7Fu8 }) {
+        if e.active_count < MAX_ACTIVE_NOTES {
+            e.active[e.active_count] = ActiveNote { channel: ch, note: note & 0x7Fu8 }
+            e.active_count = e.active_count + 1u64
+        }
+    }
+}
+
+priv fn emit_step(mut e: ArpeggiatorEngine, frame: u32, emit: (ArpMidiMsg) -> bool) {
+    if e.held_count == 0u64 || e.mode == 0u32 {
+        stop_sequence(mut e)
+        return
+    }
+    flush_active(mut e, frame, emit)
+    let plen = pattern_length(e.pattern)
+    if e.pattern_step_idx >= plen { e.pattern_step_idx = 0u32 }
+    let step = pattern_step(e.pattern, e.pattern_step_idx)
+
+    if e.mode == 6u32 {
+        // Chord mode
+        let order = build_held_order(e, true)
+        let r = 0u64
+        while r < e.held_count {
+            let h = e.held[order[r]]
+            let note = h.note.to_u32() + 12u32 * e.chord_octave
+            if note <= 127u32 {
+                emit_note_on(mut e, h.channel, note.to_u8(), out_vel(step.velocity, h.velocity), frame, emit)
+            }
+            r = r + 1u64
+        }
+        e.chord_octave = (e.chord_octave + 1u32) % (e.octaves + 1u32)
+    } else {
+        let as_played = e.mode == 4u32
+        let order = build_held_order(e, as_played)
+        let cand_ch: [u8; 256] = [0u8; 256]
+        let cand_n: [u8; 256]  = [0u8; 256]
+        let cand_v: [u8; 256]  = [0u8; 256]
+        let count = 0u64
+        let oct = 0u32
+        while oct <= e.octaves {
+            let r = 0u64
+            while r < e.held_count {
+                let h = e.held[order[r]]
+                let n = h.note.to_u32() + 12u32 * oct
+                if n <= 127u32 && count < MAX_CANDIDATES {
+                    cand_ch[count] = h.channel
+                    cand_n[count] = n.to_u8()
+                    cand_v[count] = h.velocity
+                    count = count + 1u64
+                }
+                r = r + 1u64
+            }
+            oct = oct + 1u32
+        }
+        if count > 0u64 {
+            let pick = 0u64
+            if e.mode == 2u32 {
+                pick = count - 1u64 - (e.seq_index % count)
+                e.seq_index = e.seq_index + 1u64
+            } else if e.mode == 3u32 {
+                let period = if count <= 1u64 { 1u64 } else { 2u64 * count - 2u64 }
+                let phase = e.seq_index % period
+                e.seq_index = e.seq_index + 1u64
+                pick = if phase < count { phase } else { period - phase }
+            } else if e.mode == 5u32 {
+                let x = e.random_state
+                x = x ^ (x << 13u32)
+                x = x ^ (x >> 17u32)
+                x = x ^ (x << 5u32)
+                e.random_state = x
+                pick = x.to_u64() % count
+            } else {
+                pick = e.seq_index % count
+                e.seq_index = e.seq_index + 1u64
+            }
+            emit_note_on(mut e, cand_ch[pick], cand_n[pick], out_vel(step.velocity, cand_v[pick]), frame, emit)
+        }
+    }
+
+    let uq = clock_quarters(e.clock)
+    let sw_off = e.swing.to_f64() / 256.0
+    let sw_fac = if (e.swing_step & 1u64) == 0u64 { 1.0 + sw_off } else { 1.0 - sw_off }
+    let interval = step.length_units * uq * sw_fac
+    let raw_gate = step.gate_units * uq * (e.note_length.to_f64() / 64.0)
+    let gate = if raw_gate < interval { raw_gate } else { interval }
+    let safe_gate = if gate > 0.0 { gate } else { 0.0 }
+    let safe_int = if interval > 1.0e-12 { interval } else { 1.0e-12 }
+
+    e.has_next_off = true
+    e.quarters_until_off = e.quarters_until_step + safe_gate
+    e.quarters_until_step = e.quarters_until_step + safe_int
+    e.pattern_step_idx = (e.pattern_step_idx + 1u32) % plen
+    e.swing_step = e.swing_step + 1u64
+}
+
+/// Processes one block of sample-accurate MIDI input -> sample-accurate MIDI output (zero alloc!).
+pub fn ArpeggiatorEngine.process_block(
+    mut e: ArpeggiatorEngine,
+    frames: u32,
+    sample_rate: f64,
+    bpm: f64,
+    params: [f32; 8],
+    inputs: [ArpMidiMsg],
+    emit: (ArpMidiMsg) -> bool,
+) {
+    if frames == 0u32 { return }
+    let sr = if sample_rate > 1.0 { sample_rate } else { 48000.0 }
+    let tempo = if bpm > 1.0 { bpm } else { 120.0 }
+    let spq = sr * 60.0 / tempo
+    let block_q = frames.to_f64() / spq
+
+    apply_params(mut e, params, emit)
+
+    let in_idx = 0u64
+    let in_n = inputs.len()
+    let guard = 0u32
+    while guard < 4096u32 {
+        guard = guard + 1u32
+        let off_f = due_frame(e.has_next_off, e.quarters_until_off, spq, frames)
+        let step_f = due_frame(e.has_next_step, e.quarters_until_step, spq, frames)
+        let in_f = if in_idx < in_n {
+            let f = inputs[in_idx].frame
+            if f < frames { f } else { frames - 1u32 }
+        } else {
+            frames
+        }
+        let frame = if off_f < step_f { off_f } else { step_f }
+        if in_f < frame { frame = in_f }
+        if frame >= frames { break }
+
+        if off_f == frame {
+            flush_active(mut e, frame, emit)
+        }
+        while in_idx < in_n {
+            let cf = if inputs[in_idx].frame < frames { inputs[in_idx].frame } else { frames - 1u32 }
+            if cf != frame { break }
+            handle_input(mut e, inputs[in_idx], frame, spq, emit)
+            in_idx = in_idx + 1u64
+        }
+        if due_frame(e.has_next_step, e.quarters_until_step, spq, frames) == frame {
+            emit_step(mut e, frame, emit)
+        }
+    }
+
+    if e.has_next_step { e.quarters_until_step = e.quarters_until_step - block_q }
+    if e.has_next_off  { e.quarters_until_off = e.quarters_until_off - block_q }
+}
+
+// --- Shared + Audio Pair for C-ABI ---
+pub struct PathogenArpShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub active_step: std.sync.Shared<std.sync.Atomic<u32>>
+    pub held_count: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+pub linear struct PathogenArpAudio {
+    pub is_sentinel: bool
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub active_step: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub held_count: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub last_gen: u64
+    pub sample_rate: f64
+    pub params: [f32; 8]
+    pub engine: ArpeggiatorEngine
+}
+
+pub fn create_pair() -> (PathogenArpShared, PathogenArpAudio) {
+    let st = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        st.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let sh_st = std.sync.Shared.new(move st)
+    let sh_step = std.sync.Shared.new(std.sync.Atomic.new(0u32))
+    let sh_hc = std.sync.Shared.new(std.sync.Atomic.new(0u32))
+    (
+        PathogenArpShared {
+            store: std.sync.Shared.share(sh_st)
+            active_step: std.sync.Shared.share(sh_step)
+            held_count: std.sync.Shared.share(sh_hc)
+        },
+        PathogenArpAudio {
+            is_sentinel: false
+            store: .Some(move sh_st)
+            active_step: .Some(move sh_step)
+            held_count: .Some(move sh_hc)
+            last_gen: 0u64
+            sample_rate: 48000.0
+            params: default_params()
+            engine: ArpeggiatorEngine.new()
+        }
+    )
+}
+
+pub fn PathogenArpAudio.empty_sentinel() -> PathogenArpAudio {
+    PathogenArpAudio {
+        is_sentinel: true
+        store: .None
+        active_step: .None
+        held_count: .None
+        last_gen: 0u64
+        sample_rate: 48000.0
+        params: default_params()
+        engine: ArpeggiatorEngine.new()
+    }
+}
+
+pub fn PathogenArpShared.destroy(move s: PathogenArpShared) {
+    let PathogenArpShared { store, active_step, held_count } = move s
+    store.release()
+    active_step.release()
+    held_count.release()
+}
+
+pub fn PathogenArpAudio.destroy(move a: PathogenArpAudio) {
+    let PathogenArpAudio { is_sentinel: _, store, active_step, held_count, last_gen: _, sample_rate: _, params: _, engine: _ } = move a
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move active_step { .Some(st) => st.release(), .None => {} }
+    match move held_count { .Some(h) => h.release(), .None => {} }
+}
+
+pub fn PathogenArpShared.get_param_plain(s: PathogenArpShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn PathogenArpShared.set_param_plain(s: PathogenArpShared, id: u32, plain: f64) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let spec = param_spec_of(id)
+    let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .DawAutomation) })
+    true
+}
+
+pub fn encode_state_payload(s: PathogenArpShared) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 * 4u64)
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let v = match s.get_param_plain(i) { .Some(x) => x.to_f32(), .None => 0.0f32 }
+        let b = v.to_bits()
+        out.push((b & 0xFFu32).to_u8())
+        out.push(((b >> 8u32) & 0xFFu32).to_u8())
+        out.push(((b >> 16u32) & 0xFFu32).to_u8())
+        out.push(((b >> 24u32) & 0xFFu32).to_u8())
+        i = i + 1u32
+    }
+    out
+}
+
+pub fn decode_state_payload(s: PathogenArpShared, bytes: [u8]) -> bool {
+    if bytes.len() != 8u64 * 4u64 { return false }
+    let vals: [f64; 8] = [0.0; 8]
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let o = i.to_u64() * 4u64
+        let bits = bytes[o].to_u32()
+            | (bytes[o + 1u64].to_u32() << 8u32)
+            | (bytes[o + 2u64].to_u32() << 16u32)
+            | (bytes[o + 3u64].to_u32() << 24u32)
+        let v = std.f32.from_bits(bits).to_f64()
+        let (lo, hi, _, _, _) = param_bounds_default(i)
+        if !(v >= lo && v <= hi) { return false }
+        vals[i.to_u64()] = v
+        i = i + 1u32
+    }
+    let j = 0u32
+    while j < PARAM_COUNT {
+        let _ = s.set_param_plain(j, vals[j.to_u64()])
+        j = j + 1u32
+    }
+    true
+}
+
+// --- Pure-Blood Headless UiModel & Tier-1 CPU View for PathogenArp (780 x 360) ---
+pub fn build_ui_model() -> blood_dsp_ui.model.UiModel {
+    let m = blood_dsp_ui.model.UiModel.new(780u32, 360u32)
+    let k_labels: [str; 7] = ["Mode", "Pattern", "Octaves", "Length", "Swing", "Clock", "Tempo"]
+    let k_pids: [u32; 7]   = [PARAM_MODE, PARAM_PATTERN, PARAM_OCTAVES, PARAM_NOTE_LENGTH, PARAM_SWING, PARAM_CLOCK, PARAM_FALLBACK_TEMPO]
+    let i = 0u64
+    while i < 7u64 {
+        m.add_control(1u64 + i, k_pids[i], .Knob, blood_dsp_ui.scene.Rect.new(24.0f32 + i.to_f32() * 94.0f32, 58.0f32, 82.0f32, 92.0f32), k_labels[i], 0.5f32)
+        i = i + 1u64
+    }
+    m.add_control(10u64, PARAM_HOLD, .Toggle, blood_dsp_ui.scene.Rect.new(690.0f32, 74.0f32, 64.0f32, 36.0f32), "HOLD", 0.0f32)
+    m
+}
+
+pub fn render_ui_png(params: [f32; 8], active_step: i32, scale: f32) -> Vec<u8> {
+    let theme = blood_dsp_ui.scene.ThemePalette.for_kind(.DefaultDark)
+    let m = build_ui_model()
+    let fb = blood_dsp_ui.scene.FrameBuffers.new(780u32, 360u32, theme.bg)
+    blood_dsp_ui.widgets.draw_panel(mut fb, blood_dsp_ui.scene.Rect.new(10.0f32, 10.0f32, 760.0f32, 340.0f32), 10.0f32, theme)
+    fb.push_text(24.0f32, 22.0f32, 2.0f32, theme.text, "PATHOGEN ARP")
+    fb.push_text(230.0f32, 26.0f32, 1.0f32, theme.text_muted, "64-PATTERN MIDI ARPEGGIATOR (0->0 NOTE FX)")
+
+    let i = 0u64
+    while i < m.controls.len() {
+        let c = m.controls[i]
+        match c.kind {
+            .Knob => {
+                let spec = param_spec_of(c.param_id)
+                let norm = blood_dsp_params.spec.normalize_plain(spec, params[c.param_id.to_u64()].to_f64()).to_f32()
+                blood_dsp_ui.widgets.draw_rotary_knob(mut fb, c.rect, norm, false, false, c.label, "", theme)
+            }
+            .Toggle => {
+                let on = params[c.param_id.to_u64()] >= 0.5f32
+                blood_dsp_ui.widgets.draw_toggle_button(mut fb, c.rect, on, false, c.label, theme)
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+
+    // 16-step rhythm visualizer bar
+    let pat = params[PARAM_PATTERN.to_u64()].to_u32()
+    let plen = pattern_length(pat)
+    let s = 0u32
+    while s < 16u32 {
+        let st = pattern_step(pat, s)
+        let active = s < plen
+        let sx = 24.0f32 + s.to_f32() * 46.0f32
+        blood_dsp_ui.widgets.draw_step_cell(
+            mut fb, blood_dsp_ui.scene.Rect.new(sx, 220.0f32, 40.0f32, 92.0f32),
+            active, false, st.velocity > 110u8, st.gate_units > 0.7,
+            active_step == s.to_i32(), false, "", theme
+        )
+        s = s + 1u32
+    }
+
+    let r = blood_dsp_ui_cpu.raster.CpuRenderer.new(780u32, 360u32, scale)
+    let _ = r.render(fb, true)
+    blood_dsp_ui_cpu.png.encode_bgra_png(r.color_buf.view_of(), r.phys_w, r.phys_h)
+}

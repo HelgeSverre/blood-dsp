@@ -192,3 +192,276 @@ pub fn VariableOversampling.process(
         .X4 => v.hiir.process_4x(x, kernel)
     }
 }
+
+// ============================================================================
+// 95-Tap 64-Phase Blackman-Harris Streaming SincResampler & CoreRateAdapter
+// Exact match to `pathogen-fx/plugin/CoreRateAdapter.hpp` (46,875 Hz core,
+// 4-channel Main+Sidechain, 8-way unrolled dot product, mirrored kRing=128).
+// ============================================================================
+
+pub const SINC_TAPS: u64 = 95u64
+pub const SINC_FUTURE: i64 = 47i64
+pub const SINC_PHASES: u64 = 64u64
+pub const SINC_RING: u64 = 128u64
+pub const SINC_RING_MASK: u64 = 127u64
+pub const CORE_RATE_46875: f64 = 46875.0
+
+@derive(Copy, Eq)
+pub struct QuadSample {
+    pub left: f64
+    pub right: f64
+    pub side_left: f64
+    pub side_right: f64
+}
+
+pub fn QuadSample.zero() -> QuadSample {
+    QuadSample { left: 0.0, right: 0.0, side_left: 0.0, side_right: 0.0 }
+}
+
+pub struct SincResampler {
+    pub input_per_output: f64
+    pub history: Vec<f64>       // 4 channels * (2 * SINC_RING) = 1024 doubles
+    pub coefficients: Vec<f64>  // (SINC_PHASES + 1) * SINC_TAPS = 65 * 95 = 6175 doubles
+    pub latest_input: i64
+    pub next_output: u64
+    pub write_pos: u64
+}
+
+pub fn SincResampler.new(input_rate: f64, output_rate: f64) -> SincResampler {
+    let r = SincResampler {
+        input_per_output: 1.0
+        history: Vec.filled<f64>(4u64 * 2u64 * SINC_RING, 0.0)
+        coefficients: Vec.filled<f64>((SINC_PHASES + 1u64) * SINC_TAPS, 0.0)
+        latest_input: -1i64
+        next_output: 0u64
+        write_pos: SINC_RING - 1u64
+    }
+    r.configure(input_rate, output_rate)
+    r
+}
+
+pub fn SincResampler.reset(mut r: SincResampler) {
+    let i = 0u64
+    let n = r.history.len()
+    while i < n {
+        r.history[i] = 0.0
+        i = i + 1u64
+    }
+    r.latest_input = -1i64
+    r.next_output = 0u64
+    r.write_pos = SINC_RING - 1u64
+}
+
+pub fn SincResampler.configure(mut r: SincResampler, input_rate: f64, output_rate: f64) {
+    let in_sr = if input_rate > 1.0 { input_rate } else { CORE_RATE_46875 }
+    let out_sr = if output_rate > 1.0 { output_rate } else { CORE_RATE_46875 }
+    r.input_per_output = in_sr / out_sr
+    let ratio = out_sr / in_sr
+    let min_ratio = if ratio < 1.0 { ratio } else { 1.0 }
+    let cutoff = 0.5 * min_ratio * 0.9
+    let pi = 3.1415926535897932384626433832795
+
+    let phase = 0u64
+    while phase <= SINC_PHASES {
+        let fraction = (phase.to_f64() / SINC_PHASES.to_f64()) - 0.5
+        let base = phase * SINC_TAPS
+        let sum = 0.0
+        let tap = 0u64
+        while tap < SINC_TAPS {
+            let offset = (tap.to_i64() - SINC_FUTURE).to_f64()
+            let x = offset - fraction
+            let sinc = if x == 0.0 {
+                2.0 * cutoff
+            } else {
+                std.f64.sin(2.0 * pi * cutoff * x) / (pi * x)
+            }
+            let pos = tap.to_f64() / (SINC_TAPS - 1u64).to_f64()
+            let win = 0.35875
+                - 0.48829 * std.f64.cos(2.0 * pi * pos)
+                + 0.14128 * std.f64.cos(4.0 * pi * pos)
+                - 0.01168 * std.f64.cos(6.0 * pi * pos)
+            let c = sinc * win
+            r.coefficients[base + tap] = c
+            sum = sum + c
+            tap = tap + 1u64
+        }
+        let norm = if sum != 0.0 { 1.0 / sum } else { 1.0 }
+        let t2 = 0u64
+        while t2 < SINC_TAPS {
+            r.coefficients[base + t2] = r.coefficients[base + t2] * norm
+            t2 = t2 + 1u64
+        }
+        phase = phase + 1u64
+    }
+    r.reset()
+}
+
+priv fn sinc_output_center(r: SincResampler, output: u64) -> i64 {
+    let t = output.to_f64() * r.input_per_output - SINC_FUTURE.to_f64()
+    std.f64.round(t).to_i64()
+}
+
+pub fn SincResampler.push(mut r: SincResampler, s: QuadSample) {
+    r.write_pos = (r.write_pos + 1u64) & SINC_RING_MASK
+    let wp = r.write_pos
+    let stride = 2u64 * SINC_RING
+    r.history[0u64 * stride + wp] = s.left
+    r.history[0u64 * stride + wp + SINC_RING] = s.left
+    r.history[1u64 * stride + wp] = s.right
+    r.history[1u64 * stride + wp + SINC_RING] = s.right
+    r.history[2u64 * stride + wp] = s.side_left
+    r.history[2u64 * stride + wp + SINC_RING] = s.side_left
+    r.history[3u64 * stride + wp] = s.side_right
+    r.history[3u64 * stride + wp + SINC_RING] = s.side_right
+    r.latest_input = r.latest_input + 1i64
+}
+
+pub fn SincResampler.can_produce(r: SincResampler) -> bool {
+    r.latest_input >= sinc_output_center(r, r.next_output) + SINC_FUTURE
+}
+
+/// 8-way unrolled partial-sum FIR dot product over contiguous mirrored ring window.
+priv fn sinc_dot_8way(coeffs: [f64; 95], hist: [f64], start: u64) -> f64 {
+    let s0 = 0.0
+    let s1 = 0.0
+    let s2 = 0.0
+    let s3 = 0.0
+    let s4 = 0.0
+    let s5 = 0.0
+    let s6 = 0.0
+    let s7 = 0.0
+    let tap = 0u64
+    while tap + 8u64 <= SINC_TAPS {
+        let p = start + tap
+        s0 = s0 + coeffs[tap] * hist[p]
+        s1 = s1 + coeffs[tap + 1u64] * hist[p + 1u64]
+        s2 = s2 + coeffs[tap + 2u64] * hist[p + 2u64]
+        s3 = s3 + coeffs[tap + 3u64] * hist[p + 3u64]
+        s4 = s4 + coeffs[tap + 4u64] * hist[p + 4u64]
+        s5 = s5 + coeffs[tap + 5u64] * hist[p + 5u64]
+        s6 = s6 + coeffs[tap + 6u64] * hist[p + 6u64]
+        s7 = s7 + coeffs[tap + 7u64] * hist[p + 7u64]
+        tap = tap + 8u64
+    }
+    // Remaining 7 taps (88..94)
+    s0 = s0 + coeffs[88] * hist[start + 88u64]
+    s1 = s1 + coeffs[89] * hist[start + 89u64]
+    s2 = s2 + coeffs[90] * hist[start + 90u64]
+    s3 = s3 + coeffs[91] * hist[start + 91u64]
+    s4 = s4 + coeffs[92] * hist[start + 92u64]
+    s5 = s5 + coeffs[93] * hist[start + 93u64]
+    s6 = s6 + coeffs[94] * hist[start + 94u64]
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+pub fn SincResampler.produce(mut r: SincResampler, with_sidechain: bool) -> QuadSample {
+    let time = r.next_output.to_f64() * r.input_per_output - SINC_FUTURE.to_f64()
+    let center = std.f64.round(time).to_i64()
+    let fraction = time - center.to_f64()
+    let phase_pos = blood_dsp_core.math.clamp_f64((fraction + 0.5) * SINC_PHASES.to_f64(), 0.0, SINC_PHASES.to_f64())
+    let phase0 = phase_pos.to_u64()
+    let phase1 = if phase0 + 1u64 <= SINC_PHASES { phase0 + 1u64 } else { SINC_PHASES }
+    let blend = phase_pos - phase0.to_f64()
+
+    let coeff: [f64; 95] = [0.0; 95]
+    let base0 = phase0 * SINC_TAPS
+    let base1 = phase1 * SINC_TAPS
+    let tap = 0u64
+    while tap < SINC_TAPS {
+        let lo = r.coefficients[base0 + tap]
+        let hi = r.coefficients[base1 + tap]
+        coeff[tap] = lo + blend * (hi - lo)
+        tap = tap + 1u64
+    }
+
+    let first = center - SINC_FUTURE
+    let delta = r.latest_input - first
+    let start = ((r.write_pos.to_i64() - delta) & SINC_RING_MASK.to_i64()).to_u64()
+    let stride = 2u64 * SINC_RING
+    let hv = r.history.view_of()
+
+    let out = QuadSample.zero()
+    out.left = sinc_dot_8way(coeff, hv, 0u64 * stride + start)
+    out.right = sinc_dot_8way(coeff, hv, 1u64 * stride + start)
+    if with_sidechain {
+        out.side_left = sinc_dot_8way(coeff, hv, 2u64 * stride + start)
+        out.side_right = sinc_dot_8way(coeff, hv, 3u64 * stride + start)
+    }
+    r.next_output = r.next_output + 1u64
+    out
+}
+
+/// Bidirectional fixed-rate streaming adapter (host SR <-> fixed 46,875 Hz DSP core).
+pub struct CoreRateAdapter {
+    pub host_sample_rate: f64
+    pub core_sample_rate: f64
+    pub bypass: bool
+    pub sidechain_enabled: bool
+    pub input_resampler: SincResampler
+    pub output_resampler: SincResampler
+    pub core_frames_processed: u64
+}
+
+pub fn CoreRateAdapter.latency_frames_for(host_sample_rate: f64, core_sample_rate: f64) -> u32 {
+    let core_sr = if core_sample_rate > 1.0 { core_sample_rate } else { CORE_RATE_46875 }
+    let host_sr = if host_sample_rate > 1.0 { host_sample_rate } else { core_sr }
+    if std.f64.abs(host_sr - core_sr) < 1.0e-9 { return 0u32 }
+    let out_delay = std.f64.round(SINC_FUTURE.to_f64() * host_sr / core_sr)
+    let extra = if host_sr > core_sr { 1.0 } else { 0.0 }
+    (SINC_FUTURE.to_f64() + out_delay + extra).to_u32()
+}
+
+pub fn CoreRateAdapter.new(host_sample_rate: f64, core_sample_rate: f64) -> CoreRateAdapter {
+    let core_sr = if core_sample_rate > 1.0 { core_sample_rate } else { CORE_RATE_46875 }
+    let host_sr = if host_sample_rate > 1.0 { host_sample_rate } else { core_sr }
+    let a = CoreRateAdapter {
+        host_sample_rate: host_sr
+        core_sample_rate: core_sr
+        bypass: std.f64.abs(host_sr - core_sr) < 1.0e-9
+        sidechain_enabled: true
+        input_resampler: SincResampler.new(host_sr, core_sr)
+        output_resampler: SincResampler.new(core_sr, host_sr)
+        core_frames_processed: 0u64
+    }
+    a
+}
+
+pub fn CoreRateAdapter.configure(mut a: CoreRateAdapter, host_sample_rate: f64) {
+    let host_sr = if host_sample_rate > 1.0 { host_sample_rate } else { a.core_sample_rate }
+    a.host_sample_rate = host_sr
+    a.bypass = std.f64.abs(host_sr - a.core_sample_rate) < 1.0e-9
+    a.input_resampler.configure(host_sr, a.core_sample_rate)
+    a.output_resampler.configure(a.core_sample_rate, host_sr)
+    a.core_frames_processed = 0u64
+}
+
+pub fn CoreRateAdapter.reset(mut a: CoreRateAdapter) {
+    a.input_resampler.reset()
+    a.output_resampler.reset()
+    a.core_frames_processed = 0u64
+}
+
+pub fn CoreRateAdapter.latency_frames(a: CoreRateAdapter) -> u32 {
+    CoreRateAdapter.latency_frames_for(a.host_sample_rate, a.core_sample_rate)
+}
+
+pub fn CoreRateAdapter.process_host_sample(
+    mut a: CoreRateAdapter,
+    s: QuadSample,
+    process_core: (QuadSample) -> QuadSample,
+) -> QuadSample {
+    if a.bypass {
+        a.core_frames_processed = a.core_frames_processed + 1u64
+        return process_core(s)
+    }
+    a.input_resampler.push(s)
+    while a.input_resampler.can_produce() {
+        let core_in = a.input_resampler.produce(a.sidechain_enabled)
+        a.output_resampler.push(process_core(core_in))
+        a.core_frames_processed = a.core_frames_processed + 1u64
+    }
+    if !a.output_resampler.can_produce() {
+        return QuadSample.zero()
+    }
+    a.output_resampler.produce(false)
+}
