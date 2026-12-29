@@ -87,6 +87,11 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     this._outSxUsedPtr = ex.blood_alloc(4, 4);
     this._outDropPtr = ex.blood_alloc(4, 4);
     this._inSxArena = ex.blood_alloc(SYSEX_CAP, 8);
+    this._rtStatPtr = ex.blood_alloc(8, 8);
+    this._rtHitsPtr = ex.blood_alloc(4, 4);
+    this._stateBufCap = 65536;
+    this._stateBufPtr = ex.blood_alloc(this._stateBufCap, 1);
+    this._rtTickDiv = 0;
 
     if (ex.blood_dsp_v1_create(this._pluginIndex, this._handlesPtr) !== 1) {
       this._faulted = true;
@@ -118,6 +123,12 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
         if (typeof msg.songPosBeats === "number") this._songPosBeats = msg.songPosBeats;
       } else if (msg.type === "reset") {
         if (!this._faulted) this._ex.blood_dsp_v1_reset(this._audioHandle);
+      } else if (msg.type === "loadState" && msg.bytes && typeof this._ex.blood_dsp_v1_state_load_bytes === "function") {
+        const src = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+        if (src.length > 0 && src.length <= this._stateBufCap) {
+          new Uint8Array(this._ex.memory.buffer, this._stateBufPtr, src.length).set(src);
+          this._ex.blood_dsp_v1_state_load_bytes(this._sharedHandle, this._stateBufPtr, src.length);
+        }
       } else {
         this._portQueue.push(msg);
       }
@@ -361,6 +372,19 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
 
     if (this._playing) {
       this._songPosBeats += (n / sampleRate) * (this._tempoBpm / 60.0);
+    }
+
+    // Publish lightweight RT telemetry (playhead step / voice lamps / peak meters) to UI thread (~48 Hz)
+    if (typeof ex.blood_dsp_v1_gui_get_rt_status === "function") {
+      this._rtTickDiv = (this._rtTickDiv + 1) & 7;
+      if (this._rtTickDiv === 0) {
+        if (ex.blood_dsp_v1_gui_get_rt_status(this._sharedHandle, this._rtStatPtr, this._rtHitsPtr) > 0) {
+          const tdv = new DataView(ex.memory.buffer);
+          const status = tdv.getBigUint64(this._rtStatPtr, true);
+          const hits = tdv.getUint32(this._rtHitsPtr, true);
+          this.port.postMessage({ type: "rtStatus", status, hits });
+        }
+      }
     }
     return true;
   }

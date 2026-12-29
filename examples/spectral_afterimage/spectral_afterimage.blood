@@ -358,8 +358,8 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
         d.refractory_hops = d.refractory_hops - 1u32
     } else if onset_mode {
         let sens = d.params[PARAM_ONSET_SENS.to_u64()].to_f32()
-        let thresh = (3.5f32 - sens * 2.5f32) * (d.flux_avg + 0.5f32)
-        if flux > thresh {
+        let thresh = (2.2f32 - sens * 1.6f32) * (d.flux_avg + 0.06f32)
+        if flux > thresh && flux > 0.08f32 {
             want_onset_cap = true
             let ref_h = std.f64.round(0.060 * d.sample_rate / d.hop_size.to_f64()).to_u32()
             d.refractory_hops = if ref_h < 2u32 { 2u32 } else { ref_h }
@@ -426,7 +426,7 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
             } else { 1.0f32 }
             let cur_bend = bend * evo
             let cur_body = body_amt * evo
-            let vgain = d.voices[vi].gain * 0.5f32
+            let vgain = d.voices[vi].gain * 2.2f32
 
             let b = 1u64
             while b < bins - 1u64 {
@@ -503,8 +503,8 @@ pub fn AfterimageDsp.tick(mut d: AfterimageDsp, in_l: f32, in_r: f32, mut pendin
     d.dry_l.push(in_l)
     if stereo { d.dry_r.push(in_r) }
 
-    let wet_l = d.stft_l.tick_io(in_l)
-    let wet_r = if stereo { d.stft_r.tick_io(in_r) } else { wet_l }
+    let wet_l = std.f32.tanh(d.stft_l.tick_io(in_l) * 1.15f32)
+    let wet_r = if stereo { std.f32.tanh(d.stft_r.tick_io(in_r) * 1.15f32) } else { wet_l }
 
     while d.stft_l.can_process_hop() {
         process_spectral_hop(mut d, pending_capture)
@@ -557,6 +557,7 @@ pub linear struct AfterimageShared {
     pub spec_rx: blood_dsp_core.rt_sync.TripleReader<Spectrum160>
     pub last_spectrum: Spectrum160
     pub ui: Vec<example.spectral_afterimage.ui.AfterimageUiState>
+    pub midi_cmds: Vec<u32>
 }
 
 pub linear struct AfterimageAudio {
@@ -603,6 +604,7 @@ pub fn create_pair() -> (AfterimageShared, AfterimageAudio) {
         spec_rx: move spec_rx
         last_spectrum: Spectrum160.empty()
         ui: Vec.new<example.spectral_afterimage.ui.AfterimageUiState>()
+        midi_cmds: Vec.new<u32>()
     }
     let audio_st = AfterimageAudio {
         store: .Some(move store)
@@ -641,9 +643,10 @@ pub fn AfterimageAudio.empty_sentinel() -> AfterimageAudio {
 }
 
 pub fn AfterimageShared.destroy(move s: AfterimageShared) {
-    let AfterimageShared { store, latency, sample_rate_hz, in_peak, out_peak, cmd_tx, spec_key, spec_rx, last_spectrum: _, ui } = move s
+    let AfterimageShared { store, latency, sample_rate_hz, in_peak, out_peak, cmd_tx, spec_key, spec_rx, last_spectrum: _, ui, midi_cmds } = move s
     let _ = spec_key
     let _ = move ui
+    let _ = move midi_cmds
     cmd_tx.close()
     spec_rx.close_off_rt()
     store.release()
@@ -748,7 +751,44 @@ pub fn AfterimageShared.gui_pointer(
     let cmd = s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
     if cmd != 0u64 {
         let _ = s.send_command(cmd)
+        s.midi_cmds.push(cmd.to_u32())
     }
+}
+
+pub fn AfterimageShared.pop_midi_cmd(mut s: AfterimageShared) -> u32 {
+    if s.midi_cmds.len() == 0u64 { return 0u32 }
+    let c = s.midi_cmds[0]
+    let next = Vec.with_capacity<u32>(s.midi_cmds.len())
+    let i = 1u64
+    while i < s.midi_cmds.len() { next.push(s.midi_cmds[i]); i = i + 1u64 }
+    s.midi_cmds = move next
+    c
+}
+
+pub fn AfterimageShared.pack_rt_status(mut s: AfterimageShared) -> (u64, u32) {
+    let _ = s.poll_spectrum()
+    let in_pk = std.sync.Shared.with(s.in_peak, { p => p.take_peak() })
+    let out_pk = std.sync.Shared.with(s.out_peak, { p => p.take_peak() })
+    let v = (s.last_spectrum.active_voices & 0xFFu32).to_u64()
+    let c = (s.last_spectrum.capture_count & 0xFFFFu32).to_u64()
+    let fl = (if s.last_spectrum.hold_active { 1u64 } else { 0u64 })
+        | (if s.last_spectrum.last_capture_onset { 2u64 } else { 0u64 })
+    let ip = blood_dsp_core.math.clamp_f32(in_pk * 65535.0f32, 0.0f32, 65535.0f32).to_u32()
+    let op = blood_dsp_core.math.clamp_f32(out_pk * 65535.0f32, 0.0f32, 65535.0f32).to_u32()
+    let status = v | (c << 8u64) | (fl << 24u64) | (ip.to_u64() << 32u64) | (op.to_u64() << 48u64)
+    (status, s.last_spectrum.active_voices)
+}
+
+pub fn AfterimageShared.apply_rt_status(mut s: AfterimageShared, status: u64) {
+    s.last_spectrum.active_voices = (status & 0xFFu64).to_u32()
+    s.last_spectrum.capture_count = ((status >> 8u64) & 0xFFFFu64).to_u32()
+    let fl = (status >> 24u64) & 0xFFu64
+    s.last_spectrum.hold_active = (fl & 1u64) != 0u64
+    s.last_spectrum.last_capture_onset = (fl & 2u64) != 0u64
+    let in_pk = ((status >> 32u64) & 0xFFFFu64).to_f32() / 65535.0f32
+    let out_pk = ((status >> 48u64) & 0xFFFFu64).to_f32() / 65535.0f32
+    std.sync.Shared.with(s.in_peak, { p => p.update_peak(in_pk) })
+    std.sync.Shared.with(s.out_peak, { p => p.update_peak(out_pk) })
 }
 
 /// Renders the Tier-1 CPU GUI (`760x620` @ `scale`) with live 160-band waterfall & Capture/Clear controls.

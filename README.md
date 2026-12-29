@@ -17,7 +17,7 @@
   <br>
   <img src="https://img.shields.io/badge/CLAP-1.2-1f2937?style=flat" alt="CLAP 1.2">
   <img src="https://img.shields.io/badge/VST3-3.8.1%2B-1f2937?style=flat" alt="VST3 3.8.1+">
-  <img src="https://img.shields.io/badge/Audio%20Unit-AUv2%20%7C%20AUv3%20planned-1f2937?style=flat" alt="AUv2 / AUv3 planned">
+  <img src="https://img.shields.io/badge/Audio%20Unit-AUv2%20%7C%20AUv3-1f2937?style=flat" alt="AUv2 / AUv3">
   <img src="https://img.shields.io/badge/LV2-1.18%20(auto%20.ttl)-1f2937?style=flat" alt="LV2 1.18">
   <img src="https://img.shields.io/badge/Web-AudioWorklet%20%7C%20WAM%202.0%20%7C%20WCLAP32-1f2937?style=flat" alt="Web AudioWorklet / WAM 2.0 / WCLAP32">
   <img src="https://img.shields.io/badge/MIDI-1.0%20%7C%20MPE%20%7C%202.0%20UMP%20%7C%20SysEx-dc1f3a?style=flat" alt="MIDI 1.0, MPE, MIDI 2.0 UMP, SysEx">
@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **8 multi-format reference plugins** (including the 2× Retina **Awakth** supersaw synth and the **Behringer JT-4000 / JT-4000M Micro** hardware editor & patch librarian with real macOS CoreMIDI USB SysEx/CC I/O), compiling to **CLAP, VST3, AUv2, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32** with **62 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`). AUv3, Windows/Linux native GUI backends, and Phase-2 direct VST3/AUv2 shims remain on the roadmap.
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **8 multi-format reference bundles (9 plugins total)** with **8 full 2× Retina `Canvas2D` GUIs** (`Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, AUv3, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32**, plus **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **Phase-2 zero-C++ Direct AUv2/VST3 shims**, and 3-OS GitHub Actions CI — backed by **68 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`).
 
 ---
 
@@ -81,9 +81,18 @@ just lint && just check && just test
 # Build all 8 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
 just build && just build-web
 
-# Launch interactive 2× Retina standalone apps
-just jt4000     # Behringer JT-4000 / JT-4000M Micro Editor & Patch Librarian
-just awakth     # Awakth 189-param Dual-Layer Supersaw Poly-Synth
+# Launch any of the 8 interactive 2× Retina standalone apps
+just jt4000        # Behringer JT-4000 / JT-4000M Micro Editor & Patch Librarian
+just awakth        # Awakth 189-param Dual-Layer Supersaw Poly-Synth
+just threeohthree  # ThreeOhThree TB-303 Acid Bass Synth + 16-step Sequencer
+just reverberb     # Reverberb Pop-Art KA-DOOOOM Morphing Plate Reverb
+just nineohnine    # NineOhNine TR-909 Rhythm Composer + 48-pattern Sequencer
+just pathogen-fx   # Pathogen | FX 7-unit 46.875 kHz Multi-FX
+just pathogen-arp  # Pathogen | ARP 64-pattern MIDI Arpeggiator
+just spectral      # Spectral Afterimage STFT Freeze/Warp Waterfall
+
+# Or launch all 8 zero-import WASM GUIs live in your browser (WebAudio + WebMIDI + .syx)
+just web-demo
 
 # Scaffold a new pure-Blood plugin (`caps: []` + C-ABI entry + plugin.json)
 python3 tools/blood_dsp_cli.py new blood-plate --archetype fx --dir examples
@@ -397,7 +406,7 @@ Every plugin separates pure-logic layout and hit-testing (`UiModel`, unit-tested
   - **Linux (`X11` / XWayland):** Per-instance `Display*`, 32-bit safe `colormap`/`border_pixel`, `_XEMBED_INFO`, `MIT-SHM` `XShmPutImage`, `posix-fd` / `IRunLoop` + 16 ms host timer (ready for Wayland `xdg-foreign-v2` behind `PlatformSurface`).
   - **Web (`<canvas>`):** Lazy `ui.wasm` dirty-rect `putImageData` inside Shadow DOM.
 - **Audio, Accessibility & Hardware-Editor UX (`blood_dsp_ui`):** Embedded OFL fonts + UTF-8/CJK glyph fallback, `RotaryKnob` (vertical/horizontal drag, Shift fine, double-click reset, `ScrollAccumulator`), unit-parsing `NumericTextEntry`, `DropdownMenu` / `ContextMenu` (+ native host right-click via `clap.context-menu/1` / VST3 `IComponentHandler3`), `StepGrid`, `ResponsePlot`, `SpectrumWaterfall` / `Oscilloscope`, `PeakMeter`, `PianoKeybed`, `SpriteLayer`, Hardware Editor widgets (`MidiPortPicker`, `MidiActivityLeds`, `BulkTransferBar`, `PatchBrowser`, `HwControlToolbar`, `ActivePartStrip`), **Undo/Redo** transaction arbitration, **non-modal DSP fault banner & bug-bundle export** (surfacing caught `blood_last_trap_code()`/`msg()` without crashing the DAW), and **Native + Web Accessibility** (`UiModel` `A11yNode` tree -> `NSAccessibilityElement` / Windows UIA / hidden semantic ARIA DOM + full `Tab` keyboard navigation & WCAG AA / color-blind palettes).
-- **Tier-2 Native Retina Vector Canvas (`blood_dsp_ui.canvas` + `shims/ui_native/` + `shims/web/runtime/blood-canvas2d.js`):** Pure-Blood (`caps: []`) `BloodDrawCmdV1` vector command stream with embedded SIL OFL TrueType fonts (`Inter`, `Audiowide`, `Chakra Petch`, `JetBrains Mono`, `VT323`), shadows/glows, dashed strokes, and prefix/suffix dirty-region diffing (**0.08 ms** Blood build, **<1 ms** 2× Retina drag on macOS CoreGraphics + CoreText), embedded into both standalone apps and DAW bundles (`CLAP_EXT_GUI` dynamic `NSView`) and decoded identically on HTML5 Canvas2D in the browser (`shims/web/runtime/canvas-demo.html`).
+- **Tier-2 Native Retina Vector Canvas (`blood_dsp_ui.canvas` + `shims/ui_native/` + `shims/web/runtime/blood-canvas2d.js`):** Pure-Blood (`caps: []`) `BloodDrawCmdV1` vector command stream with embedded SIL OFL TrueType fonts (`Inter`, `Audiowide`, `Chakra Petch`, `JetBrains Mono`, `VT323`), shadows/glows, dashed strokes, and prefix/suffix dirty-region diffing (**0.05–0.15 ms** Blood build, **<1 ms** 2× Retina drag), rendered natively via **macOS CoreGraphics + CoreText**, **Windows Direct2D + DirectWrite**, **Linux X11 + Cairo/Pango**, and **HTML5 Canvas2D** in the browser (`just web-demo`) — embedded into standalone apps, DAW bundles (`CLAP_EXT_GUI` across CLAP/VST3/AUv2), and AUv3 view controllers (`shims/auv3/`).
 - **Opt-In Tiers (Planned):** GPU instanced backend (`blood_dsp_ui_gpu`: Metal/D3D11/Vulkan) and optional WebView (`blood_dsp_ui_webview`).
 
 ---

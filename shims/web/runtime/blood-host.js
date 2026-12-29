@@ -102,6 +102,7 @@ export async function createBloodPluginNode(audioCtx, config) {
 
   const midiListeners = new Set();
   const faultListeners = new Set();
+  const rtStatusListeners = new Set();
 
   const readyPromise = new Promise((resolve) => {
     node.port.onmessage = (e) => {
@@ -110,6 +111,8 @@ export async function createBloodPluginNode(audioCtx, config) {
       if (msg.type === "ready") resolve(msg);
       else if (msg.type === "midiOut") {
         for (const fn of midiListeners) fn(msg.events);
+      } else if (msg.type === "rtStatus") {
+        for (const fn of rtStatusListeners) fn(msg.status, msg.hits);
       } else if (msg.type === "fault") {
         for (const fn of faultListeners) fn(msg);
       }
@@ -149,6 +152,13 @@ export async function createBloodPluginNode(audioCtx, config) {
     },
     reset() {
       node.port.postMessage({ type: "reset" });
+    },
+    loadState(bytes) {
+      node.port.postMessage({ type: "loadState", bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) });
+    },
+    onRtStatus(fn) {
+      rtStatusListeners.add(fn);
+      return () => rtStatusListeners.delete(fn);
     },
     onMidiOut(fn) {
       midiListeners.add(fn);

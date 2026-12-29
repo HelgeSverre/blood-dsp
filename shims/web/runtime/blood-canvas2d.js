@@ -367,6 +367,7 @@ export class BloodCanvas2DHost {
     this.ex = wasmInstance.exports;
     this.onMidi = opts.onMidi || null;
     this.onParamChange = opts.onParamChange || opts.onParamSync || null;
+    this.onStateChange = opts.onStateChange || null;
     this.onTxSysEx = opts.onTxSysEx || null;
     this.onFileAction = opts.onFileAction || null;
     this.maxCmds = opts.maxCmds || 16384;
@@ -405,6 +406,13 @@ export class BloodCanvas2DHost {
     this._cursorPtr  = this.ex.blood_alloc(4, 4);
     this._midiPtr    = this.ex.blood_alloc(4, 1);
     this._paramValPtr = this.ex.blood_alloc(8, 8);
+    this.hasStateBytes = typeof this.ex.blood_dsp_v1_state_save_bytes === "function";
+    if (this.hasStateBytes) {
+      this._stateCap = 65536;
+      this._statePtr = this.ex.blood_alloc(this._stateCap, 1);
+      this._stateLenPtr = this.ex.blood_alloc(4, 4);
+      this._lastStateHash = 0;
+    }
 
     const detectedParams = typeof this.ex.blood_dsp_v1_param_count === "function"
       ? this.ex.blood_dsp_v1_param_count()
@@ -632,10 +640,44 @@ export class BloodCanvas2DHost {
     return new Uint8Array(this.ex.memory.buffer, this._syxBufPtr, len).slice();
   }
 
+  /**
+   * Injects live RT telemetry (playhead step / voice lamps / peak meters) from AudioWorklet.
+   */
+  setRtStatus(statusBigInt, hitsU32) {
+    if (typeof this.ex.blood_dsp_v1_gui_set_rt_status !== "function") return;
+    this.ex.blood_dsp_v1_gui_set_rt_status(this.sharedHandle, BigInt(statusBigInt), hitsU32 >>> 0);
+  }
+
+  saveStateBytes() {
+    if (!this.hasStateBytes) return null;
+    if (this.ex.blood_dsp_v1_state_save_bytes(this.sharedHandle, this._statePtr, this._stateCap, this._stateLenPtr) <= 0) {
+      return null;
+    }
+    const len = new DataView(this.ex.memory.buffer).getUint32(this._stateLenPtr, true);
+    if (len === 0) return null;
+    return new Uint8Array(this.ex.memory.buffer, this._statePtr, len).slice();
+  }
+
+  _syncStateIfDirty() {
+    if (!this.hasStateBytes || !this.onStateChange) return;
+    const bytes = this.saveStateBytes();
+    if (!bytes) return;
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    if (h !== this._lastStateHash) {
+      this._lastStateHash = h;
+      this.onStateChange(bytes);
+    }
+  }
+
   _afterInteraction() {
     this._drainMidi();
     this._drainHw();
     this._syncParams(false);
+    this._syncStateIfDirty();
     if (this.canvas) this.renderNow(false);
   }
 
