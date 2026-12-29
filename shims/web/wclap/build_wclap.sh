@@ -66,6 +66,7 @@ if [[ $# -eq 0 ]]; then
   build_one "SpectralAfterimage" "spectral_afterimage" "$REPO_ROOT/examples/spectral_afterimage/plugin.json" "spectral_afterimage_entry" "bloodspaf" "$OUT_DIR" "$MAX_MEM"
   build_one "Awakth"             "awakth"              "$REPO_ROOT/examples/awakth/plugin.json"              "awakth_entry"              "bloodawkt" "$OUT_DIR" "$MAX_MEM"
   build_one "JT4000Editor"       "jt4000_editor"       "$REPO_ROOT/examples/jt4000_editor/plugin.json"       "jt4000_editor_entry"       "bloodjt4k" "$OUT_DIR" "$MAX_MEM"
+  build_one "Bloody"             "bloody"              "$REPO_ROOT/examples/bloody/plugin.json"              "bloody_entry"              "bloodbdy"  "$OUT_DIR" "$MAX_MEM"
   exit 0
 fi
 

@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld"
 lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
 pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
 
-bundles := "Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor"
+bundles := "Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody"
 
 [private]
 default:
@@ -17,7 +17,7 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build all 8 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
+# Build all 9 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
 [group('build')]
 build: build-core
     #!/usr/bin/env bash
@@ -32,6 +32,7 @@ build: build-core
       "SpectralAfterimage:spectral_afterimage:examples/spectral_afterimage/plugin.json:spectral_afterimage.dylib:bloodspaf:build/core/libspectral_afterimage_core.a"
       "Awakth:awakth:examples/awakth/plugin.json:awakth.dylib:bloodawkt:build/core/libawakth_core.a"
       "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/core/libjt4000_editor_core.a"
+      "Bloody:bloody:examples/bloody/plugin.json:bloody.dylib:bloodbdy:build/core/libbloody_core.a"
     )
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
@@ -62,7 +63,7 @@ build: build-core
         -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
     done
-    just _standalone-gain _standalone-reverberb _standalone-threeohthree _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000
+    just _standalone-gain _standalone-reverberb _standalone-threeohthree _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
@@ -84,6 +85,7 @@ build-core: _preflight
       "spectral_afterimage_entry:spectral_afterimage:bloodspaf"
       "awakth_entry:awakth:bloodawkt"
       "jt4000_editor_entry:jt4000_editor:bloodjt4k"
+      "bloody_entry:bloody:bloodbdy"
     )
     for spec in "${core_specs[@]}"; do
       IFS=: read -r pkg name pfx <<< "$spec"
@@ -107,6 +109,7 @@ build-web: build-core
       "spectral_afterimage:examples/spectral_afterimage/plugin.json:build/core/spectral_afterimage_core.wasm:spectral_afterimage_entry:bloodspaf"
       "awakth:examples/awakth/plugin.json:build/core/awakth_core.wasm:awakth_entry:bloodawkt"
       "jt4000_editor:examples/jt4000_editor/plugin.json:build/core/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
+      "bloody:examples/bloody/plugin.json:build/core/bloody_core.wasm:bloody_entry:bloodbdy"
     )
     for spec in "${web_specs[@]}"; do
       IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
@@ -173,6 +176,11 @@ pathogen-arp *args: _standalone-pathogen-arp
 spectral *args: _standalone-spectral
     output/blood_dsp_spectral_afterimage_standalone "$@"
 
+# Build and launch the Bloody B Circulation Synthesizer standalone app (CoreAudio + CoreMIDI + Angiogram UI)
+[group('run')]
+bloody *args: _standalone-bloody
+    output/blood_dsp_bloody_standalone "$@"
+
 # Serve the interactive WebAssembly Canvas2D + WebAudio + WebMIDI playground in your browser
 [group('run')]
 web-demo port="8787":
@@ -211,7 +219,7 @@ fuzz secs="5s": _preflight
 
 # ── validate ──────────────────────────────────────────────────────────
 
-# Validate all plugin formats (CLAP, VST3, AUv2, LV2) across all 8 bundles
+# Validate all plugin formats (CLAP, VST3, AUv2, LV2) across all 9 bundles
 [group('validate')]
 validate: validate-clap validate-vst3 validate-au validate-lv2
 
@@ -242,7 +250,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aumu:303B" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aumu:303B" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -265,6 +273,7 @@ validate-lv2: build
       "SpectralAfterimage:spectral_afterimage.dylib:blood-dsp-spectral-afterimage"
       "Awakth:awakth.dylib:blood-dsp-awakth"
       "JT4000Editor:jt4000_editor.dylib:blood-dsp-jt4000-editor"
+      "Bloody:bloody.dylib:blood-dsp-bloody"
     )
     for spec in "${lv2_bins[@]}"; do
       IFS=: read -r bname dylib uris <<< "$spec"
@@ -330,6 +339,24 @@ _standalone-nineohnine:
 [private]
 _standalone-spectral:
     just _standalone-canvas spectral_afterimage_entry spectral_afterimage bloodspaf "Spectral Afterimage" 0 2 2
+
+[private]
+_standalone-bloody: _preflight
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    BLOOD_CC="{{blood_cc}}" blood build bloody_entry --release --symbols --emit staticlib --rt-prefix bloodbdy -o build/core/libbloody_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodbdy -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"BLOODY — Circulation Synthesizer\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libbloody_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_bloody_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_bloody_standalone
 
 [private]
 _standalone-pathogen-fx: _preflight

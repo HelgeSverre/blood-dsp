@@ -20,7 +20,7 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
     set(IMPL_TARGET "${TARGET_NAME}_clap_impl")
     set(IMPL_SOURCES "${BLOOD_REPO_ROOT}/shims/clap_entry/clap_entry_shim.c")
     set(HAS_CANVAS OFF)
-    if (GUI_MODE STREQUAL "CANVAS" OR GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+    if (GUI_MODE STREQUAL "CANVAS" OR GUI_MODE STREQUAL "CANVAS_KEY" OR GUI_MODE STREQUAL "CANVAS_HW_MIDI")
         set(HAS_CANVAS ON)
     endif()
     if (HAS_CANVAS)
@@ -79,6 +79,9 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
                 "-framework CoreGraphics"
                 "-framework CoreText"
             )
+            if (GUI_MODE STREQUAL "CANVAS_KEY")
+                target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_UI_KEY_INPUT=1)
+            endif()
             if (GUI_MODE STREQUAL "CANVAS_HW_MIDI")
                 target_compile_definitions(${IMPL_TARGET} PRIVATE
                     BLOOD_UI_KEY_INPUT=1

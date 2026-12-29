@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **8 multi-format reference bundles (9 plugins total)** with **8 full 2× Retina `Canvas2D` GUIs** (`Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, AUv3, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32**, plus **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **Phase-2 zero-C++ Direct AUv2/VST3 shims**, and 3-OS GitHub Actions CI — backed by **68 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`).
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference bundles (10 plugins total)** with **9 full 2× Retina `Canvas2D` GUIs** (`Bloody`, `Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, AUv3, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32**, plus **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **Phase-2 zero-C++ Direct AUv2/VST3 shims**, and 3-OS GitHub Actions CI — backed by **84 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`).
 
 ---
 
@@ -78,20 +78,21 @@ just
 # Static RT-safety lint, workspace typecheck, and release + @budget(0) tests
 just lint && just check && just test
 
-# Build all 8 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
+# Build all 9 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
 just build && just build-web
 
-# Launch any of the 8 interactive 2× Retina standalone apps
+# Launch any of the 9 interactive 2× Retina standalone apps
+just bloody        # Bloody (B — Circulation Concept) 51-param Synth + Animated Angiogram
 just jt4000        # Behringer JT-4000 / JT-4000M Micro Editor & Patch Librarian
 just awakth        # Awakth 189-param Dual-Layer Supersaw Poly-Synth
-just threeohthree  # ThreeOhThree TB-303 Acid Bass Synth + 16-step Sequencer
+just threeohthree  # ThreeOhThree TB-303 Acid Bass Synth + Direct-Edit 16-Step Matrix
 just reverberb     # Reverberb Pop-Art KA-DOOOOM Morphing Plate Reverb
 just nineohnine    # NineOhNine TR-909 Rhythm Composer + 48-pattern Sequencer
 just pathogen-fx   # Pathogen | FX 7-unit 46.875 kHz Multi-FX
 just pathogen-arp  # Pathogen | ARP 64-pattern MIDI Arpeggiator
 just spectral      # Spectral Afterimage STFT Freeze/Warp Waterfall
 
-# Or launch all 8 zero-import WASM GUIs live in your browser (WebAudio + WebMIDI + .syx)
+# Or launch all 9 zero-import WASM GUIs live in your browser (WebAudio + WebMIDI + .syx)
 just web-demo
 
 # Scaffold a new pure-Blood plugin (`caps: []` + C-ABI entry + plugin.json)

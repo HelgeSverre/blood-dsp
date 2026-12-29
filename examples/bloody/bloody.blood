@@ -1,0 +1,218 @@
+namespace example.bloody
+
+// Bloody (B — Circulation Concept) Out-of-Process Safe Shared / Audio Pair (`caps: []`).
+// Connects `example.bloody.dsp.BloodyDsp` (RT audio thread) and `example.bloody.ui.BloodyUiState`
+// (main/UI thread) via lock-free `ParamStore` + wait-free `TripleBuffer<BloodyTelemetry>`.
+
+pub const PARAM_COUNT: u32 = example.bloody.params.PARAM_COUNT
+pub const STATE_SCHEMA_VER: u32 = example.bloody.params.STATE_SCHEMA_VER
+
+pub linear struct BloodyShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub tail_atomic: std.sync.Shared<std.sync.Atomic<u32>>
+    pub telem_key: std.hot.BoxKey<example.bloody.params.BloodyTelemetry>
+    pub telem_rx: blood_dsp_core.rt_sync.TripleReader<example.bloody.params.BloodyTelemetry>
+    pub last_telem: example.bloody.params.BloodyTelemetry
+    pub ui: Vec<example.bloody.ui.BloodyUiState>
+}
+
+pub linear struct BloodyAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub tail_atomic: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub telem_key: std.hot.BoxKey<example.bloody.params.BloodyTelemetry>
+    pub telem_tx: blood_dsp_core.rt_sync.TripleWriter<example.bloody.params.BloodyTelemetry>
+    pub last_gen: u64
+    pub telem_frames: u32
+    pub dsp: example.bloody.dsp.BloodyDsp
+}
+
+pub fn create_pair() -> (BloodyShared, BloodyAudio) {
+    let store = std.sync.Shared.new(blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64()))
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let (_, _, def_v, _) = example.bloody.params.param_bounds_fast(i)
+        let norm = example.bloody.params.normalize_plain_fast(i, def_v)
+        std.sync.Shared.with(store, { st => st.set_normalized_from(i.to_u64(), norm, .StateRestore) })
+        i = i + 1u32
+    }
+
+    let dsp = example.bloody.dsp.BloodyDsp.new(48000.0)
+    let tail = std.sync.Shared.new(std.sync.Atomic.new(dsp.tail_samples()))
+    let key = std.hot.box_key<example.bloody.params.BloodyTelemetry>()
+    let (ttx, trx) = blood_dsp_core.rt_sync.triple_buffer_pair<example.bloody.params.BloodyTelemetry>(
+        key,
+        { => example.bloody.params.BloodyTelemetry.empty() },
+    )
+
+    let shared = BloodyShared {
+        store: std.sync.Shared.share(store)
+        tail_atomic: std.sync.Shared.share(tail)
+        telem_key: key
+        telem_rx: move trx
+        last_telem: example.bloody.params.BloodyTelemetry.empty()
+        ui: Vec.new<example.bloody.ui.BloodyUiState>()
+    }
+    let audio_st = BloodyAudio {
+        store: .Some(move store)
+        tail_atomic: .Some(move tail)
+        telem_key: key
+        telem_tx: move ttx
+        last_gen: 0u64
+        telem_frames: 0u32
+        dsp: move dsp
+    }
+    (move shared, move audio_st)
+}
+
+pub fn BloodyShared.destroy(move s: BloodyShared) {
+    let BloodyShared { store, tail_atomic, telem_key, telem_rx, last_telem: _, ui } = move s
+    let _ = telem_key
+    let _ = move ui
+    telem_rx.close_off_rt()
+    store.release()
+    tail_atomic.release()
+}
+
+pub fn BloodyAudio.empty_sentinel() -> BloodyAudio {
+    BloodyAudio {
+        store: .None
+        tail_atomic: .None
+        telem_key: std.hot.box_key<example.bloody.params.BloodyTelemetry>()
+        telem_tx: blood_dsp_core.rt_sync.TripleWriter.empty<example.bloody.params.BloodyTelemetry>()
+        last_gen: 0u64
+        telem_frames: 0u32
+        dsp: example.bloody.dsp.BloodyDsp.new(48000.0)
+    }
+}
+
+pub fn BloodyAudio.destroy(move a: BloodyAudio) {
+    let BloodyAudio { store, tail_atomic, telem_key, telem_tx, last_gen: _, telem_frames: _, dsp } = move a
+    let _ = telem_key
+    let _ = move dsp
+    telem_tx.destroy_off_rt()
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move tail_atomic { .Some(t) => t.release(), .None => {} }
+}
+
+pub fn BloodyShared.get_param_plain(s: BloodyShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(example.bloody.params.denormalize_norm_fast(id, norm))
+}
+
+pub fn BloodyShared.set_param_plain(s: BloodyShared, id: u32, plain: f64) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let norm = example.bloody.params.normalize_plain_fast(id, plain)
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .PluginUi) })
+    true
+}
+
+pub fn BloodyShared.tail_samples(s: BloodyShared) -> u32 {
+    std.sync.Shared.with(s.tail_atomic, { t => t.load(std.sync.Ordering.Relaxed) })
+}
+
+pub fn encode_state_payload(s: BloodyShared) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(PARAM_COUNT.to_u64() * 4u64)
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let v = match s.get_param_plain(i) { .Some(x) => x.to_f32(), .None => 0.0f32 }
+        let b = v.to_bits()
+        out.push((b & 0xFFu32).to_u8())
+        out.push(((b >> 8u32) & 0xFFu32).to_u8())
+        out.push(((b >> 16u32) & 0xFFu32).to_u8())
+        out.push(((b >> 24u32) & 0xFFu32).to_u8())
+        i = i + 1u32
+    }
+    out
+}
+
+pub fn decode_state_payload(s: BloodyShared, payload: [u8]) -> bool {
+    if payload.len() < PARAM_COUNT.to_u64() * 4u64 { return false }
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let off = i.to_u64() * 4u64
+        let bits = payload[off].to_u32()
+            | (payload[off + 1u64].to_u32() << 8u32)
+            | (payload[off + 2u64].to_u32() << 16u32)
+            | (payload[off + 3u64].to_u32() << 24u32)
+        let _ = s.set_param_plain(i, std.f32.from_bits(bits).to_f64())
+        i = i + 1u32
+    }
+    true
+}
+
+pub fn BloodyShared.poll_telemetry(mut s: BloodyShared) -> bool {
+    let updated = false
+    let latest = s.last_telem
+    let _ = s.telem_rx.try_read(s.telem_key, { t =>
+        latest = t
+        updated = true
+    })
+    if updated { s.last_telem = latest }
+    updated
+}
+
+pub fn BloodyShared.gui_build_canvas(mut s: BloodyShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.bloody.ui.BloodyUiState.new()) }
+    let _ = s.poll_telemetry()
+    s.ui[0].tick_anim(0.0166667f32)
+    s.ui[0].build_canvas(s.store, s.last_telem)
+}
+
+pub fn BloodyShared.gui_pointer(
+    mut s: BloodyShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.bloody.ui.BloodyUiState.new()) }
+    if s.ui[0].canvas.cmds.len() == 0u64 {
+        let _ = s.ui[0].build_canvas(s.store, s.last_telem)
+    }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn BloodyShared.gui_key(
+    mut s: BloodyShared,
+    kind: u32,
+    codepoint: u32,
+    modifiers: u32,
+) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.bloody.ui.BloodyUiState.new()) }
+    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+}
+
+pub fn BloodyShared.gui_pop_midi(mut s: BloodyShared) -> Option<example.bloody.ui.UiMidiEvent> {
+    if s.ui.len() == 0u64 { return .None }
+    s.ui[0].pop_midi()
+}
+
+/// Packs live Heart/Artery/SpO2/Voices telemetry for Web Demo AudioWorklet -> UI bridge.
+pub fn BloodyShared.pack_rt_status(mut s: BloodyShared) -> (u64, u32) {
+    let _ = s.poll_telemetry()
+    let t = s.last_telem
+    let hp = blood_dsp_core.math.clamp_f32(t.heart_phase * 1000.0f32, 0.0f32, 1000.0f32).to_u64()
+    let hpl = blood_dsp_core.math.clamp_f32(t.heart_pulse * 255.0f32, 0.0f32, 255.0f32).to_u64()
+    let ap = blood_dsp_core.math.clamp_f32(t.artery_pos * 1000.0f32, 0.0f32, 1000.0f32).to_u64()
+    let o2 = blood_dsp_core.math.clamp_f32(t.spo2_live * 255.0f32, 0.0f32, 255.0f32).to_u64()
+    let vc = (t.active_voices & 0x1Fu32).to_u64()
+    let ma = (t.midi_activity & 0xFFu32).to_u64()
+    let packed = (hp & 0x3FFu64)
+        | ((hpl & 0xFFu64) << 10u64)
+        | ((ap & 0x3FFu64) << 18u64)
+        | ((o2 & 0xFFu64) << 28u64)
+        | ((vc & 0x1Fu64) << 36u64)
+        | ((ma & 0xFFu64) << 41u64)
+    (packed, t.active_voices)
+}
+
+pub fn BloodyShared.apply_rt_status(mut s: BloodyShared, packed: u64) {
+    s.last_telem.heart_phase = (packed & 0x3FFu64).to_f32() * 0.001f32
+    s.last_telem.heart_pulse = ((packed >> 10u64) & 0xFFu64).to_f32() / 255.0f32
+    s.last_telem.artery_pos = ((packed >> 18u64) & 0x3FFu64).to_f32() * 0.001f32
+    s.last_telem.spo2_live = ((packed >> 28u64) & 0xFFu64).to_f32() / 255.0f32
+    s.last_telem.active_voices = ((packed >> 36u64) & 0x1Fu64).to_u32()
+    s.last_telem.midi_activity = ((packed >> 41u64) & 0xFFu64).to_u32()
+}

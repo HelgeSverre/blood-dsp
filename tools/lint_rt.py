@@ -33,6 +33,7 @@ PURE_PACKAGES = [
     ROOT / "examples" / "spectral_afterimage",
     ROOT / "examples" / "awakth",
     ROOT / "examples" / "jt4000_editor",
+    ROOT / "examples" / "bloody",
 ]
 
 ALL_SOURCE_DIRS = [

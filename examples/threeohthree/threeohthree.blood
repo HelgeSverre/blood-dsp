@@ -463,7 +463,29 @@ pub fn ThreeOhThreeShared.gui_build_canvas(mut s: ThreeOhThreeShared) -> bool {
     let step_u = std.sync.Shared.with(s.active_step, { st => st.load(std.sync.Ordering.Acquire) })
     let playhead = if step_u >= 16u32 { -1i32 } else { step_u.to_i32() }
     let tempo_x10 = std.sync.Shared.with(s.live_tempo_x10, { tp => tp.load(std.sync.Ordering.Relaxed) })
-    s.ui[0].build_canvas(s.store, playhead, tempo_x10)
+    let pk = std.sync.Shared.with(s.peak, { p => p.take_peak() })
+    s.ui[0].build_canvas(s.store, playhead, tempo_x10, pk)
+}
+
+pub fn ThreeOhThreeShared.get_rt_status(s: ThreeOhThreeShared) -> (u64, u32) {
+    let step_u = std.sync.Shared.with(s.active_step, { st => st.load(std.sync.Ordering.Acquire) })
+    let step_b: u64 = if step_u < 16u32 { step_u.to_u64() } else { 255u64 }
+    let tempo_x10 = std.sync.Shared.with(s.live_tempo_x10, { tp => tp.load(std.sync.Ordering.Relaxed) })
+    let pk = std.sync.Shared.with(s.peak, { p => p.take_peak() })
+    let packed = step_b | ((tempo_x10.to_u64() & 0xFFFFu64) << 8u64)
+    (packed, pk.to_bits())
+}
+
+pub fn ThreeOhThreeShared.set_rt_status(s: ThreeOhThreeShared, status: u64, hits: u32) {
+    let step_b = (status & 0xFFu64).to_u32()
+    let step_u = if step_b < 16u32 { step_b } else { 0xFFFF_FFFFu32 }
+    let tempo_x10 = ((status >> 8u64) & 0xFFFFu64).to_u32()
+    std.sync.Shared.with(s.active_step, { st => st.store(step_u, std.sync.Ordering.Release) })
+    std.sync.Shared.with(s.live_tempo_x10, { tp => tp.store(tempo_x10, std.sync.Ordering.Relaxed) })
+    let pk = std.f32.from_bits(hits)
+    if pk > 0.0f32 && pk <= 8.0f32 {
+        std.sync.Shared.with(s.peak, { p => p.update_peak(pk) })
+    }
 }
 
 pub fn ThreeOhThreeShared.gui_pointer(
@@ -512,7 +534,8 @@ pub fn ThreeOhThreeShared.snapshot_params(s: ThreeOhThreeShared) -> [f32; 12] {
 }
 
 pub fn encode_state_payload(s: ThreeOhThreeShared) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(12u64 * 4u64)
+    let pat_len = blood_dsp_synth.sequencer.PATTERN_TEXT_LEN
+    let out = Vec.with_capacity<u8>(12u64 * 4u64 + pat_len)
     let i = 0u32
     while i < PARAM_COUNT {
         let v = match s.get_param_plain(i) { .Some(x) => x.to_f32(), .None => 0.0f32 }
@@ -523,11 +546,21 @@ pub fn encode_state_payload(s: ThreeOhThreeShared) -> Vec<u8> {
         out.push(((b >> 24u32) & 0xFFu32).to_u8())
         i = i + 1u32
     }
+    let pat = std.sync.Shared.with(s.pattern_sync, { ps => ps.unpack() })
+    let pbytes = Vec.with_capacity<u8>(pat_len)
+    blood_dsp_synth.sequencer.format_pattern_bytes(pat, mut pbytes)
+    let pi = 0u64
+    while pi < pbytes.len() {
+        out.push(pbytes[pi])
+        pi = pi + 1u64
+    }
     out
 }
 
-pub fn decode_state_payload(s: ThreeOhThreeShared, bytes: [u8]) -> bool {
-    if bytes.len() != 12u64 * 4u64 { return false }
+pub fn decode_state_payload(mut s: ThreeOhThreeShared, bytes: [u8]) -> bool {
+    let params_len = 12u64 * 4u64
+    let full_len = params_len + blood_dsp_synth.sequencer.PATTERN_TEXT_LEN
+    if bytes.len() != params_len && bytes.len() != full_len { return false }
     let vals: [f64; 12] = [0.0; 12]
     let i = 0u32
     while i < PARAM_COUNT {
@@ -542,10 +575,27 @@ pub fn decode_state_payload(s: ThreeOhThreeShared, bytes: [u8]) -> bool {
         vals[i.to_u64()] = v
         i = i + 1u32
     }
+    let decoded_pat = if bytes.len() == full_len {
+        match blood_dsp_synth.sequencer.parse_pattern_bytes(bytes[params_len..full_len]) {
+            .Some(p) => Option.Some<blood_dsp_synth.sequencer.StepPattern>(p)
+            .None => return false
+        }
+    } else {
+        Option.None<blood_dsp_synth.sequencer.StepPattern>
+    }
     let j = 0u32
     while j < PARAM_COUNT {
         let _ = s.set_param_plain(j, vals[j.to_u64()])
         j = j + 1u32
+    }
+    match decoded_pat {
+        .Some(pat) => {
+            std.sync.Shared.with(s.pattern_sync, { ps => ps.publish(pat) })
+            if s.ui.len() > 0u64 {
+                s.ui[0].sync_external_pattern(pat)
+            }
+        }
+        .None => {}
     }
     true
 }

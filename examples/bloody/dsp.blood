@@ -1,0 +1,1752 @@
+namespace example.bloody.dsp
+
+// Bloody (B — Circulation Concept) Complete Pure Blood Real-Time DSP Engine (`caps: []`)
+// Exact 1:1 Circulation signal-flow matching `docs/design/bloody/SPEC.md` and `examples/bloody/params.blood`:
+//   Per-voice: HEART -> BLOOD (RED CELL + WHITE + PLASMA + TYPE + Rh) + OXYGEN -> VESSEL (PLAQUE + PRESSURE + ZDF SVF) -> BODY (ADSR)
+//   Stereo bus: CLOT (2s circular grain player + probabilistic hold + FREEZE)
+//             -> VEIN (heart/note-period feedback delay + DAMP + VALVE + tanh -> active voices' VESSEL input)
+//             -> BLEED (WOUND 3-tap chorus -> SPATTER 4-tap heart delay -> POOL/STAIN 8-line Hadamard FDN -> TONE tilt -> MIX)
+//             -> OUTPUT (MASTER v^3 + soft limiter + safe_output_f32)
+// Strictly `@budget(max_heap_allocs: 0)` inside `tick()` — all tables and delay buffers pre-allocated in `new()`/`prepare()`.
+
+pub const MAX_VOICES: u64   = 16u64
+pub const MAX_UNISON: u64   = 7u64
+pub const WT_TABLES: u64    = 8u64
+pub const WT_FRAMES: u64    = 64u64
+pub const WT_LEN: u64       = 256u64
+pub const WT_TABLE_STRIDE: u64 = 16384u64   // 64 * 256
+pub const WT_TOTAL: u64     = 131072u64     // 8 * 64 * 256
+
+priv const PI_F32: f32      = 3.141592653589793f32
+priv const TAU_F32: f32     = 6.283185307179586f32
+priv const HALF_PI_F32: f32 = 1.5707963267948966f32
+priv const PI_F64: f64      = 3.14159265358979323846
+priv const TAU_F64: f64     = 6.28318530717958647692
+priv const HADAMARD_NORM: f32 = 0.3535533905932738f32 // 1 / sqrt(8)
+priv const INV_LN2_6DB: f64 = 6.020599913279624
+
+// ============================================================================
+// Fast RT-Safe PRNG & Math Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn inc_wrap_u32(x: u32) -> u32 {
+    x + 1u32
+}
+
+@overflow(wrap)
+priv fn xorshift32(in_x: u32) -> u32 {
+    let x = if in_x == 0u32 { 0x9E37_79B9u32 } else { in_x }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    if x == 0u32 { 1u32 } else { x }
+}
+
+priv fn rng_next_01(mut state: u32) -> f32 {
+    state = xorshift32(state)
+    (state >> 8u32).to_f32() * 5.9604645e-8f32 // 1 / 2^24
+}
+
+priv fn rng_next_bi(mut state: u32) -> f32 {
+    state = xorshift32(state)
+    ((state >> 8u32).to_f32() * 1.1920929e-7f32) - 1.0f32 // [-1, 1)
+}
+
+priv fn env_time_sec(v01: f64) -> f64 {
+    0.001 * std.f64.exp2(13.3 * blood_dsp_core.math.clamp_f64(v01, 0.0, 1.0))
+}
+
+priv fn one_pole_coeff(tau_sec: f64, sr: f64) -> f32 {
+    let denom = tau_sec * sr
+    if denom <= 1.0 { return 1.0f32 }
+    (1.0 - std.f64.exp(-1.0 / denom)).to_f32()
+}
+
+priv fn one_pole_hz_coeff(fc_hz: f64, sr: f64) -> f32 {
+    let fc = blood_dsp_core.math.clamp_f64(fc_hz, 5.0, 0.45 * sr)
+    (1.0 - std.f64.exp(-TAU_F64 * fc / sr)).to_f32()
+}
+
+priv fn wrap_phase_f32(p: f32) -> f32 {
+    p - std.f32.floor(p)
+}
+
+priv fn soft_limit_f32(x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax <= 0.75f32 { return x }
+    let sign = if x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let over = (ax - 0.75f32) * 2.5f32
+    sign * (0.75f32 + 0.35f32 * blood_dsp_core.math.soft_clip_f32(over))
+}
+
+// ============================================================================
+// Wavetable Bank (8 tables x 64 frames x 256 samples — pre-baked once!)
+// ============================================================================
+
+priv fn bake_wavetables() -> Vec<f32> {
+    let bank = Vec.filled<f32>(WT_TOTAL, 0.0f32)
+    let tb = 0i32
+    while tb < 8i32 {
+        let tb_off = tb.to_u64() * WT_TABLE_STRIDE
+        let fr = 0u64
+        while fr < WT_FRAMES {
+            let t = fr.to_f32() / 63.0f32
+            let fr_off = tb_off + fr * WT_LEN
+            let s = 0u64
+            while s < WT_LEN {
+                let ph = s.to_f32() / 256.0f32
+                bank[fr_off + s] = example.bloody.params.eval_wavetable_sample(tb, t, 0i32, 0.0f32, ph)
+                s = s + 1u64
+            }
+            fr = fr + 1u64
+        }
+        tb = tb + 1i32
+    }
+    bank
+}
+
+/// Bilinear wavetable lookup with live BEND / SYNC / FOLD / CRUSH warp (strictly 0 heap allocs).
+priv fn lookup_wavetable(
+    bank: Vec<f32>,
+    table_idx: u64,
+    pos01: f32,
+    warp_mode: i32,
+    warp_amt: f32,
+    ph_in: f32,
+) -> f32 {
+    let ph = ph_in - std.f32.floor(ph_in)
+    if warp_mode == 0i32 {
+        if warp_amt > 0.001f32 {
+            ph = std.f32.pow(ph + 1.0e-7f32, 1.0f32 + 2.5f32 * warp_amt)
+            if ph >= 1.0f32 { ph = 0.999999f32 }
+        }
+    } else if warp_mode == 1i32 {
+        if warp_amt > 0.001f32 {
+            let sp = ph * (1.0f32 + 3.0f32 * warp_amt)
+            ph = sp - std.f32.floor(sp)
+        }
+    } else if warp_mode == 3i32 && warp_amt > 0.01f32 {
+        let q = 4.0f32 + std.f32.round((1.0f32 - warp_amt) * 28.0f32)
+        ph = std.f32.floor(ph * q) / q
+    }
+
+    let tb = if table_idx < WT_TABLES { table_idx } else { 0u64 }
+    let fpos = blood_dsp_core.math.clamp_f32(pos01, 0.0f32, 1.0f32) * 63.0f32
+    let f0 = std.f32.floor(fpos).to_u64()
+    let f1 = if f0 < 63u64 { f0 + 1u64 } else { 63u64 }
+    let ff = fpos - f0.to_f32()
+
+    let spos = blood_dsp_core.math.clamp_f32(ph, 0.0f32, 0.999999f32) * 256.0f32
+    let s0_f = std.f32.floor(spos)
+    let s0 = s0_f.to_u64() & 255u64
+    let s1 = (s0 + 1u64) & 255u64
+    let sf = spos - s0_f
+
+    let b0 = tb * WT_TABLE_STRIDE + f0 * WT_LEN
+    let b1 = tb * WT_TABLE_STRIDE + f1 * WT_LEN
+    let y0 = bank[b0 + s0] * (1.0f32 - sf) + bank[b0 + s1] * sf
+    let y1 = bank[b1 + s0] * (1.0f32 - sf) + bank[b1 + s1] * sf
+    let y = y0 * (1.0f32 - ff) + y1 * ff
+
+    if warp_mode == 2i32 && warp_amt > 0.001f32 {
+        y = std.f32.sin(y * (1.0f32 + 4.0f32 * warp_amt) * HALF_PI_F32)
+    } else if warp_mode == 3i32 && warp_amt > 0.01f32 {
+        let lv = 2.0f32 + std.f32.round((1.0f32 - warp_amt) * 14.0f32)
+        y = std.f32.round(y * lv) / lv
+    }
+    blood_dsp_core.math.clamp_f32(y, -1.0f32, 1.0f32)
+}
+
+// ============================================================================
+// Per-Voice State (HEART + BLOOD + RED CELL + OXYGEN + VESSEL + BODY)
+// ============================================================================
+
+@derive(Copy)
+priv struct HeldNote {
+    pub note: i32
+    pub vel: f32
+    pub order: u64
+}
+
+priv fn HeldNote.empty() -> HeldNote {
+    HeldNote { note: -1i32, vel: 0.0f32, order: 0u64 }
+}
+
+@derive(Copy)
+priv struct BloodyVoice {
+    pub active: bool
+    pub gate: bool
+    pub note: i32
+    pub vel: f32
+    pub order: u64
+    pub cur_note_st: f64
+    pub target_note_st: f64
+    pub has_pitch: bool
+
+    // RED CELL + PLASMA oscillator phases
+    pub red_phases: [f32; 7]
+    pub dub_old_phases: [f32; 7]
+    pub dub_xfade_rem: i32
+    pub plasma_phase: f32
+
+    // Per-voice HEART phase (used in KEY sync double-sync formant mode)
+    pub heart_phase: f64
+    pub heart_dub_fired: bool
+    pub heart_cycle_jitter: f64
+    pub heart_dub_drop: bool
+
+    // OXYGEN per-voice envelope
+    pub oxy_val: f64
+    pub oxy_stage: u8   // 0=idle/decaying, 1=attack(5ms)
+
+    // BODY exponential ADSR (f64 precision — never stalls at 192 kHz)
+    pub body_val: f64
+    pub body_stage: u8  // 0=Idle, 1=Attack, 2=Decay, 3=Sustain, 4=Release
+
+    // WHITE 2-pole Cytomic Band-Pass state & cached coeffs
+    pub wp_ic1: f32
+    pub wp_ic2: f32
+    pub wp_a1: f32
+    pub wp_a2: f32
+    pub wp_a3: f32
+    pub wp_gain: f32
+
+    // VESSEL Stereo ZDF 2-pole Cytomic SVF state & cached coeffs
+    pub svf_l_ic1: f32
+    pub svf_l_ic2: f32
+    pub svf_r_ic1: f32
+    pub svf_r_ic2: f32
+    pub svf_a1: f32
+    pub svf_a2: f32
+    pub svf_a3: f32
+    pub svf_k: f32
+
+    // VEIN DRIFT & PLAQUE per-voice noise / RNG
+    pub rng: u32
+    pub drift_pitch: f32
+    pub drift_cut: f32
+    pub plaque_noise: f32
+}
+
+priv fn BloodyVoice.new(seed: u32) -> BloodyVoice {
+    let init_ph: [f32; 7] = [0.0f32, 0.14f32, 0.29f32, 0.43f32, 0.57f32, 0.71f32, 0.86f32]
+    BloodyVoice {
+        active: false
+        gate: false
+        note: 60i32
+        vel: 0.0f32
+        order: 0u64
+        cur_note_st: 60.0
+        target_note_st: 60.0
+        has_pitch: false
+
+        red_phases: init_ph
+        dub_old_phases: init_ph
+        dub_xfade_rem: 0i32
+        plasma_phase: 0.0f32
+
+        heart_phase: 0.0
+        heart_dub_fired: false
+        heart_cycle_jitter: 1.0
+        heart_dub_drop: false
+
+        oxy_val: 1.0
+        oxy_stage: 0u8
+
+        body_val: 0.0
+        body_stage: 0u8
+
+        wp_ic1: 0.0f32, wp_ic2: 0.0f32
+        wp_a1: 0.5f32, wp_a2: 0.25f32, wp_a3: 0.125f32, wp_gain: 1.5f32
+
+        svf_l_ic1: 0.0f32, svf_l_ic2: 0.0f32
+        svf_r_ic1: 0.0f32, svf_r_ic2: 0.0f32
+        svf_a1: 0.5f32, svf_a2: 0.25f32, svf_a3: 0.125f32, svf_k: 1.4142f32
+
+        rng: if seed == 0u32 { 0xA341_316Cu32 } else { seed }
+        drift_pitch: 0.0f32
+        drift_cut: 0.0f32
+        plaque_noise: 0.0f32
+    }
+}
+
+priv fn compute_svf_coeffs(fc_hz: f64, q: f64, sr: f64) -> (f32, f32, f32, f32) {
+    let fc = blood_dsp_core.math.clamp_f64(fc_hz, 20.0, 0.45 * sr)
+    let qq = blood_dsp_core.math.clamp_f64(q, 0.3, 18.0)
+    let g = std.f64.tan(PI_F64 * fc / sr)
+    let k = 1.0 / qq
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    (a1.to_f32(), a2.to_f32(), a3.to_f32(), k.to_f32())
+}
+
+// ============================================================================
+// Main BloodyDsp Struct
+// ============================================================================
+
+pub struct BloodyDsp {
+    pub sample_rate: f64
+    pub host_bpm: f64
+    pub params: [f64; 51]
+    pub pitch_bend_st: f32
+    pub mod_wheel_val: f32
+
+    // Pre-baked 8 x 64 x 256 wavetable bank (allocated once in new/prepare)
+    pub wavetables: Vec<f32>
+
+    // Voice pool + held-key tracking (for MONO/LEGATO priority & keyboard telemetry)
+    voices: [BloodyVoice; 16]
+    held_notes: [HeldNote; 16]
+    held_count: u64
+    note_order_seq: u64
+    last_note_st: f64
+    last_note_hz: f64
+    has_ever_played: bool
+    keys_lo: u64
+    keys_hi: u64
+    midi_activity: u32
+
+    // Global HEART clock (FREE/HOST lub-dub pulse h(t) + KEY visual pulse)
+    heart_phase: f64
+    heart_dub_fired: bool
+    heart_cycle_jitter: f64
+    heart_dub_drop: bool
+    lub_env: f32
+    lub_stage: u8     // 0=decay, 1=attack(5ms)
+    dub_env: f32
+    dub_stage: u8     // 0=decay, 1=attack(5ms)
+    heart_pulse: f32  // h(t) in 0..1
+    artery_pos: f64   // 0..1 continuous blood cell travel cycle
+    breath_phase: f64 // 0.25 Hz global breath LFO phase
+    global_rng: u32
+
+    // VISCOSITY-slewed & 5ms-smoothed parameters
+    sm_dilate: f32
+    sm_pos: f32
+    sm_red: f32
+    sm_white: f32
+    sm_coarse_st: f64
+    sm_fine_ct: f64
+    sm_bend_st: f64
+    sm_coag: f32
+    sm_vol: f32
+    sm_mix: f32
+    sm_return: f32
+    sm_pressure: f32
+    sm_elastic: f32
+    sm_warp: f32
+    sm_detune: f32
+    ctrl_counter: u32
+
+    // CLOT — 2-second stereo circular grain player
+    clot_buf_l: Vec<f32>
+    clot_buf_r: Vec<f32>
+    clot_cap: u64
+    clot_write: u64
+    clot_was_frozen: bool
+    clot_holding: bool
+    g0_start: u64
+    g0_len: u64
+    g0_pos: u64
+    g1_start: u64
+    g1_len: u64
+    g1_pos: u64
+
+    // VEIN — post-CLOT heart/note-period feedback loop
+    vein_l: blood_dsp_core.delay.DelayLine
+    vein_r: blood_dsp_core.delay.DelayLine
+    vein_dt_smooth: f32
+    vein_lp_l: f32
+    vein_lp_r: f32
+    vein_dc_x_l: f32
+    vein_dc_y_l: f32
+    vein_dc_x_r: f32
+    vein_dc_y_r: f32
+    vein_fb_l: f32
+    vein_fb_r: f32
+
+    // BLEED — WOUND (3-tap stereo chorus), SPATTER (4-tap heart delay), POOL/STAIN (8-line Hadamard FDN), TONE
+    wound_l: blood_dsp_core.delay.DelayLine
+    wound_r: blood_dsp_core.delay.DelayLine
+    wound_ph0: f32
+    wound_ph1: f32
+    wound_ph2: f32
+    spatter_l: blood_dsp_core.delay.DelayLine
+    spatter_r: blood_dsp_core.delay.DelayLine
+    spatter_lp_l: f32
+    spatter_lp_r: f32
+    spatter_dt_smooth: f32
+    fdn0: blood_dsp_core.delay.DelayLine
+    fdn1: blood_dsp_core.delay.DelayLine
+    fdn2: blood_dsp_core.delay.DelayLine
+    fdn3: blood_dsp_core.delay.DelayLine
+    fdn4: blood_dsp_core.delay.DelayLine
+    fdn5: blood_dsp_core.delay.DelayLine
+    fdn6: blood_dsp_core.delay.DelayLine
+    fdn7: blood_dsp_core.delay.DelayLine
+    fdn_lp: [f32; 8]
+    tone_lp_l: f32
+    tone_lp_r: f32
+
+    // Live Telemetry snapshot fields
+    spo2_live: f32
+    active_voices: u32
+    peak_l: f32
+    peak_r: f32
+    scope_ring: [f32; 64]
+    scope_idx: u64
+    scope_decim: u32
+}
+
+priv fn make_voices() -> [BloodyVoice; 16] {
+    let vs: [BloodyVoice; 16] = [BloodyVoice.new(1u32); 16]
+    let i = 0u64
+    while i < MAX_VOICES {
+        vs[i] = BloodyVoice.new((i.to_u32() + 1u32) * 0x9E37u32 + 0x1357u32)
+        i = i + 1u64
+    }
+    vs
+}
+
+priv fn clot_capacity_for_sr(sr: f64) -> u64 {
+    let cap = std.f64.ceil(2.1 * sr).to_u64()
+    if cap < 4096u64 { 4096u64 } else { cap }
+}
+
+priv fn sync_smoothers_to_params(mut d: BloodyDsp) {
+    d.sm_dilate = (d.params[example.bloody.params.P_FC.to_u64()] * 0.01).to_f32()
+    d.sm_pos = (d.params[example.bloody.params.P_CP.to_u64()] * 0.01).to_f32()
+    let r = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_VR.to_u64()] * 0.01, 0.0, 1.0)
+    let w = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_VW.to_u64()] * 0.01, 0.0, 1.0 - r)
+    d.sm_red = r.to_f32()
+    d.sm_white = w.to_f32()
+    d.sm_coarse_st = d.params[example.bloody.params.P_BC.to_u64()] - 24.0
+    d.sm_fine_ct = d.params[example.bloody.params.P_BF.to_u64()] - 50.0
+    d.sm_bend_st = d.pitch_bend_st.to_f64()
+    d.sm_coag = if d.params[example.bloody.params.P_KF.to_u64()] >= 0.5 { 1.0f32 } else { (d.params[example.bloody.params.P_KC.to_u64()] * 0.01).to_f32() }
+    d.sm_vol = (d.params[example.bloody.params.P_VOL.to_u64()] * 0.01).to_f32()
+    d.sm_mix = (d.params[example.bloody.params.P_W6.to_u64()] * 0.01).to_f32()
+    d.sm_return = (d.params[example.bloody.params.P_RR.to_u64()] * 0.01).to_f32()
+    d.sm_pressure = (d.params[example.bloody.params.P_FP.to_u64()] * 0.01).to_f32()
+    d.sm_elastic = (d.params[example.bloody.params.P_FE.to_u64()] * 0.01).to_f32()
+    d.sm_warp = (d.params[example.bloody.params.P_CW.to_u64()] * 0.01).to_f32()
+    d.sm_detune = (d.params[example.bloody.params.P_CD.to_u64()] * 0.01).to_f32()
+}
+
+pub fn BloodyDsp.new(sample_rate: f64) -> BloodyDsp {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let ccap = clot_capacity_for_sr(sr)
+    let init_glen = blood_dsp_core.math.clamp_f64(std.f64.round(0.020 * std.f64.exp2(4.0 * 0.45) * sr), 64.0, (ccap / 2u64).to_f64()).to_u64()
+    let vein_cap = (2.1 * sr).to_f32()
+    let wound_cap = (0.045 * sr).to_f32()
+    let spat_cap = (2.15 * sr).to_f32()
+    let fdn_cap = (0.090 * sr).to_f32()
+    let init_params = example.bloody.params.arterial_patch_values()
+
+    let dsp = BloodyDsp {
+        sample_rate: sr
+        host_bpm: 120.0
+        params: init_params
+        pitch_bend_st: 0.0f32
+        mod_wheel_val: 0.0f32
+
+        wavetables: bake_wavetables()
+
+        voices: make_voices()
+        held_notes: [HeldNote.empty(); 16]
+        held_count: 0u64
+        note_order_seq: 0u64
+        last_note_st: 60.0
+        last_note_hz: 261.6255653005986
+        has_ever_played: false
+        keys_lo: 0u64
+        keys_hi: 0u64
+        midi_activity: 0u32
+
+        heart_phase: 0.0
+        heart_dub_fired: false
+        heart_cycle_jitter: 1.0
+        heart_dub_drop: false
+        lub_env: 0.0f32
+        lub_stage: 0u8
+        dub_env: 0.0f32
+        dub_stage: 0u8
+        heart_pulse: 0.0f32
+        artery_pos: 0.0
+        breath_phase: 0.0
+        global_rng: 0x51F2_8E3Du32
+
+        sm_dilate: 0.62f32
+        sm_pos: 0.38f32
+        sm_red: 0.62f32
+        sm_white: 0.10f32
+        sm_coarse_st: 0.0
+        sm_fine_ct: 0.0
+        sm_bend_st: 0.0
+        sm_coag: 0.30f32
+        sm_vol: 0.80f32
+        sm_mix: 0.30f32
+        sm_return: 0.35f32
+        sm_pressure: 0.45f32
+        sm_elastic: 0.54f32
+        sm_warp: 0.22f32
+        sm_detune: 0.28f32
+        ctrl_counter: 0u32
+
+        clot_buf_l: Vec.filled<f32>(ccap, 0.0f32)
+        clot_buf_r: Vec.filled<f32>(ccap, 0.0f32)
+        clot_cap: ccap
+        clot_write: 0u64
+        clot_was_frozen: false
+        clot_holding: false
+        g0_start: 0u64
+        g0_len: init_glen
+        g0_pos: 0u64
+        g1_start: 0u64
+        g1_len: init_glen
+        g1_pos: init_glen / 2u64
+
+        vein_l: blood_dsp_core.delay.DelayLine.new(vein_cap)
+        vein_r: blood_dsp_core.delay.DelayLine.new(vein_cap)
+        vein_dt_smooth: (sr * 60.0 / 72.0).to_f32()
+        vein_lp_l: 0.0f32
+        vein_lp_r: 0.0f32
+        vein_dc_x_l: 0.0f32
+        vein_dc_y_l: 0.0f32
+        vein_dc_x_r: 0.0f32
+        vein_dc_y_r: 0.0f32
+        vein_fb_l: 0.0f32
+        vein_fb_r: 0.0f32
+
+        wound_l: blood_dsp_core.delay.DelayLine.new(wound_cap)
+        wound_r: blood_dsp_core.delay.DelayLine.new(wound_cap)
+        wound_ph0: 0.0f32
+        wound_ph1: 0.33f32
+        wound_ph2: 0.67f32
+        spatter_l: blood_dsp_core.delay.DelayLine.new(spat_cap)
+        spatter_r: blood_dsp_core.delay.DelayLine.new(spat_cap)
+        spatter_lp_l: 0.0f32
+        spatter_lp_r: 0.0f32
+        spatter_dt_smooth: (sr * 60.0 / 72.0).to_f32()
+        fdn0: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn1: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn2: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn3: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn4: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn5: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn6: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn7: blood_dsp_core.delay.DelayLine.new(fdn_cap)
+        fdn_lp: [0.0f32; 8]
+        tone_lp_l: 0.0f32
+        tone_lp_r: 0.0f32
+
+        spo2_live: 0.85f32
+        active_voices: 0u32
+        peak_l: 0.0f32
+        peak_r: 0.0f32
+        scope_ring: [0.0f32; 64]
+        scope_idx: 0u64
+        scope_decim: 0u32
+    }
+    sync_smoothers_to_params(mut dsp)
+    dsp
+}
+
+pub fn BloodyDsp.prepare(mut d: BloodyDsp, sample_rate: f64) {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    d.sample_rate = sr
+    if d.wavetables.len() != WT_TOTAL {
+        d.wavetables = bake_wavetables()
+    }
+    let ccap = clot_capacity_for_sr(sr)
+    if d.clot_cap != ccap {
+        d.clot_buf_l = Vec.filled<f32>(ccap, 0.0f32)
+        d.clot_buf_r = Vec.filled<f32>(ccap, 0.0f32)
+        d.clot_cap = ccap
+    }
+    d.vein_l.prepare((2.1 * sr).to_f32())
+    d.vein_r.prepare((2.1 * sr).to_f32())
+    d.wound_l.prepare((0.045 * sr).to_f32())
+    d.wound_r.prepare((0.045 * sr).to_f32())
+    d.spatter_l.prepare((2.15 * sr).to_f32())
+    d.spatter_r.prepare((2.15 * sr).to_f32())
+    let fdn_cap = (0.090 * sr).to_f32()
+    d.fdn0.prepare(fdn_cap); d.fdn1.prepare(fdn_cap)
+    d.fdn2.prepare(fdn_cap); d.fdn3.prepare(fdn_cap)
+    d.fdn4.prepare(fdn_cap); d.fdn5.prepare(fdn_cap)
+    d.fdn6.prepare(fdn_cap); d.fdn7.prepare(fdn_cap)
+    d.reset()
+}
+
+pub fn BloodyDsp.reset(mut d: BloodyDsp) {
+    let i = 0u64
+    while i < MAX_VOICES {
+        d.voices[i] = BloodyVoice.new((i.to_u32() + 1u32) * 0x9E37u32 + 0x1357u32)
+        i = i + 1u64
+    }
+    d.held_count = 0u64
+    d.keys_lo = 0u64
+    d.keys_hi = 0u64
+    d.has_ever_played = false
+
+    d.heart_phase = 0.0
+    d.heart_dub_fired = false
+    d.heart_cycle_jitter = 1.0
+    d.heart_dub_drop = false
+    d.lub_env = 0.0f32
+    d.lub_stage = 0u8
+    d.dub_env = 0.0f32
+    d.dub_stage = 0u8
+    d.heart_pulse = 0.0f32
+    d.artery_pos = 0.0
+    d.breath_phase = 0.0
+    d.ctrl_counter = 0u32
+
+    let ci = 0u64
+    while ci < d.clot_cap {
+        d.clot_buf_l[ci] = 0.0f32
+        d.clot_buf_r[ci] = 0.0f32
+        ci = ci + 1u64
+    }
+    d.clot_write = 0u64
+    d.clot_was_frozen = false
+    d.clot_holding = false
+    let size01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_KS.to_u64()] * 0.01, 0.0, 1.0)
+    let glen = blood_dsp_core.math.clamp_f64(std.f64.round(0.020 * std.f64.exp2(4.0 * size01) * d.sample_rate), 64.0, (d.clot_cap / 2u64).to_f64()).to_u64()
+    d.g0_start = 0u64; d.g0_len = glen; d.g0_pos = 0u64
+    d.g1_start = 0u64; d.g1_len = glen; d.g1_pos = glen / 2u64
+
+    d.vein_l.reset(); d.vein_r.reset()
+    d.vein_dt_smooth = (d.sample_rate * 60.0 / 72.0).to_f32()
+    d.vein_lp_l = 0.0f32; d.vein_lp_r = 0.0f32
+    d.vein_dc_x_l = 0.0f32; d.vein_dc_y_l = 0.0f32
+    d.vein_dc_x_r = 0.0f32; d.vein_dc_y_r = 0.0f32
+    d.vein_fb_l = 0.0f32; d.vein_fb_r = 0.0f32
+
+    d.wound_l.reset(); d.wound_r.reset()
+    d.wound_ph0 = 0.0f32; d.wound_ph1 = 0.33f32; d.wound_ph2 = 0.67f32
+    d.spatter_l.reset(); d.spatter_r.reset()
+    d.spatter_lp_l = 0.0f32; d.spatter_lp_r = 0.0f32
+    d.spatter_dt_smooth = (d.sample_rate * 60.0 / 72.0).to_f32()
+    d.fdn0.reset(); d.fdn1.reset(); d.fdn2.reset(); d.fdn3.reset()
+    d.fdn4.reset(); d.fdn5.reset(); d.fdn6.reset(); d.fdn7.reset()
+    d.fdn_lp = [0.0f32; 8]
+    d.tone_lp_l = 0.0f32; d.tone_lp_r = 0.0f32
+
+    d.active_voices = 0u32
+    d.peak_l = 0.0f32; d.peak_r = 0.0f32
+    d.spo2_live = (d.params[example.bloody.params.P_OS.to_u64()] * 0.01).to_f32()
+    d.scope_ring = [0.0f32; 64]
+    d.scope_idx = 0u64
+    d.scope_decim = 0u32
+    sync_smoothers_to_params(mut d)
+}
+
+pub fn BloodyDsp.set_param(mut d: BloodyDsp, id: u32, plain: f64) {
+    if id >= example.bloody.params.PARAM_COUNT { return }
+    if std.f64.is_nan(plain) || std.f64.is_infinite(plain) { return }
+    let (mn, mx, _, stepped) = example.bloody.params.param_bounds_fast(id)
+    let clamped = blood_dsp_core.math.clamp_f64(plain, mn, mx)
+    d.params[id.to_u64()] = if stepped { std.f64.round(clamped) } else { clamped }
+}
+
+pub fn BloodyDsp.set_host_tempo(mut d: BloodyDsp, bpm: f64) {
+    if std.f64.is_nan(bpm) || std.f64.is_infinite(bpm) { return }
+    d.host_bpm = blood_dsp_core.math.clamp_f64(bpm, 20.0, 300.0)
+}
+
+pub fn BloodyDsp.pitch_bend(mut d: BloodyDsp, semitones: f32) {
+    if semitones == semitones && (semitones - semitones) == 0.0f32 {
+        d.pitch_bend_st = blood_dsp_core.math.clamp_f32(semitones, -24.0f32, 24.0f32)
+    }
+}
+
+pub fn BloodyDsp.mod_wheel(mut d: BloodyDsp, val01: f32) {
+    if val01 == val01 && (val01 - val01) == 0.0f32 {
+        d.mod_wheel_val = blood_dsp_core.math.clamp_f32(val01, 0.0f32, 1.0f32)
+    }
+}
+
+// ============================================================================
+// Voice Allocation (POLY / MONO / LEGATO, 1..16 voices, oldest-stolen)
+// ============================================================================
+
+priv fn rebuild_key_masks(mut d: BloodyDsp) {
+    let lo = 0u64
+    let hi = 0u64
+    let i = 0u64
+    while i < d.held_count {
+        let k = d.held_notes[i].note
+        if k >= 0i32 && k < 64i32 {
+            lo = lo | (1u64 << k.to_u64())
+        } else if k >= 64i32 && k < 128i32 {
+            hi = hi | (1u64 << (k - 64i32).to_u64())
+        }
+        i = i + 1u64
+    }
+    d.keys_lo = lo
+    d.keys_hi = hi
+}
+
+priv fn update_voice_filter_coeffs(mut d: BloodyDsp, vi: u64) {
+    let sr = d.sample_rate
+    let v = d.voices[vi]
+    let oxy_feeds = std.f64.round(d.params[example.bloody.params.P_OF.to_u64()]).to_i32()
+    let breath = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_OB.to_u64()] * 0.01, 0.0, 1.0)
+    let breath_lfo = 0.1 * breath * std.f64.sin(TAU_F64 * d.breath_phase)
+    let o_live = blood_dsp_core.math.clamp_f64(v.oxy_val + breath_lfo, 0.0, 1.0)
+
+    // VESSEL cutoff: 40 Hz * 300^DILATE + 50% key tracking + OXYGEN + DRIFT + PLAQUE
+    let fc_base = 40.0 * std.f64.pow(300.0, blood_dsp_core.math.clamp_f64(d.sm_dilate.to_f64(), 0.0, 1.0))
+    let kt_mul = std.f64.exp2(0.5 * (v.cur_note_st - 60.0) / 12.0)
+    let oxy_mul = if oxy_feeds == 0i32 || oxy_feeds == 2i32 { std.f64.exp2((o_live - 1.0) * 4.0) } else { 1.0 }
+    let drift = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_DF.to_u64()] * 0.01, 0.0, 1.0)
+    let plaque = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_PL.to_u64()] * 0.01, 0.0, 1.0)
+    let mod_mul = (1.0 + 0.05 * drift * v.drift_cut.to_f64()) * (1.0 + 0.03 * plaque * v.plaque_noise.to_f64())
+    let fc = blood_dsp_core.math.clamp_f64(fc_base * kt_mul * oxy_mul * mod_mul, 20.0, 0.45 * sr)
+    let el = blood_dsp_core.math.clamp_f64(d.sm_elastic.to_f64(), 0.0, 1.0)
+    let q = 0.70710678 + 11.0 * el * el
+    let (a1, a2, a3, k) = compute_svf_coeffs(fc, q, sr)
+    d.voices[vi].svf_a1 = a1
+    d.voices[vi].svf_a2 = a2
+    d.voices[vi].svf_a3 = a3
+    d.voices[vi].svf_k = k
+
+    // WHITE 2-pole Cytomic Band-Pass: f0*(1 + 7*GRIT), Q = 8 - 7*GRIT
+    let grit = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_BG.to_u64()] * 0.01, 0.0, 1.0)
+    let f0 = blood_dsp_core.math.midi_note_to_hz_f64(v.cur_note_st + d.sm_bend_st + d.sm_coarse_st + d.sm_fine_ct * 0.01)
+    let wp_fc = blood_dsp_core.math.clamp_f64(f0 * (1.0 + 7.0 * grit), 40.0, 0.45 * sr)
+    let wp_q = blood_dsp_core.math.clamp_f64(8.0 - 7.0 * grit, 0.5, 10.0)
+    let (wa1, wa2, wa3, _) = compute_svf_coeffs(wp_fc, wp_q, sr)
+    d.voices[vi].wp_a1 = wa1
+    d.voices[vi].wp_a2 = wa2
+    d.voices[vi].wp_a3 = wa3
+    d.voices[vi].wp_gain = blood_dsp_core.math.clamp_f32(1.2f32 + 0.30f32 * wp_q.to_f32(), 1.0f32, 3.6f32)
+}
+
+priv fn trigger_voice_slot(mut d: BloodyDsp, vi: u64, note: i32, vel: f32, legato_glide: bool) {
+    let target_st = note.to_f64()
+    let visc = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_VI.to_u64()] * 0.01, 0.0, 1.0)
+    d.voices[vi].active = true
+    d.voices[vi].gate = true
+    d.voices[vi].note = note
+    d.voices[vi].vel = blood_dsp_core.math.clamp_f32(vel, 0.01f32, 1.0f32)
+    d.voices[vi].order = d.note_order_seq
+    d.voices[vi].target_note_st = target_st
+
+    if !legato_glide {
+        if d.has_ever_played && visc > 0.02 {
+            d.voices[vi].cur_note_st = d.last_note_st
+        } else {
+            d.voices[vi].cur_note_st = target_st
+        }
+        d.voices[vi].has_pitch = true
+        d.voices[vi].body_stage = 1u8
+        // Click-free retrigger from current body_val if stealing, else from 0
+        if d.voices[vi].body_val < 1.0e-4 { d.voices[vi].body_val = 0.0 }
+        // Retrigger OXYGEN (5ms attack toward SAT)
+        d.voices[vi].oxy_stage = 1u8
+        // Reset KEY heart phase cleanly on fresh note
+        d.voices[vi].heart_phase = 0.0
+        d.voices[vi].heart_dub_fired = false
+        d.voices[vi].dub_xfade_rem = 0i32
+        // Spread unison start phases slightly for rich attack without hollow phasing
+        let ph0: [f32; 7] = [0.0f32, 0.14f32, 0.29f32, 0.43f32, 0.57f32, 0.71f32, 0.86f32]
+        d.voices[vi].red_phases = ph0
+        d.voices[vi].dub_old_phases = ph0
+        d.voices[vi].plasma_phase = 0.0f32
+    } else {
+        // LEGATO: smoothly glide pitch without retriggering BODY or OXYGEN
+        if !d.voices[vi].has_pitch {
+            d.voices[vi].cur_note_st = target_st
+            d.voices[vi].has_pitch = true
+        }
+        if d.voices[vi].body_stage == 0u8 || d.voices[vi].body_stage == 4u8 {
+            d.voices[vi].body_stage = 1u8
+            d.voices[vi].oxy_stage = 1u8
+        }
+    }
+
+    d.last_note_st = target_st
+    d.last_note_hz = blood_dsp_core.math.midi_note_to_hz_f64(target_st)
+    d.has_ever_played = true
+    update_voice_filter_coeffs(mut d, vi)
+}
+
+priv fn allocate_poly_slot(d: BloodyDsp, note: i32, max_v: u64) -> u64 {
+    // 1. Reuse voice already playing the exact same note if present
+    let i = 0u64
+    while i < max_v {
+        if d.voices[i].active && d.voices[i].note == note { return i }
+        i = i + 1u64
+    }
+    // 2. First idle voice
+    i = 0u64
+    while i < max_v {
+        if !d.voices[i].active { return i }
+        i = i + 1u64
+    }
+    // 3. Oldest releasing voice first, otherwise oldest active voice
+    let best_rel = max_v
+    let best_rel_ord = 0xFFFF_FFFF_FFFF_FFFFu64
+    let best_any = 0u64
+    let best_any_ord = 0xFFFF_FFFF_FFFF_FFFFu64
+    i = 0u64
+    while i < max_v {
+        if !d.voices[i].gate && d.voices[i].order < best_rel_ord {
+            best_rel_ord = d.voices[i].order
+            best_rel = i
+        }
+        if d.voices[i].order < best_any_ord {
+            best_any_ord = d.voices[i].order
+            best_any = i
+        }
+        i = i + 1u64
+    }
+    if best_rel < max_v { best_rel } else { best_any }
+}
+
+pub fn BloodyDsp.note_on(mut d: BloodyDsp, note: i32, vel: f32) {
+    if note < 0i32 || note > 127i32 { return }
+    if vel <= 0.0f32 {
+        d.note_off(note)
+        return
+    }
+    d.midi_activity = inc_wrap_u32(d.midi_activity)
+    d.note_order_seq = d.note_order_seq + 1u64
+
+    // Track held notes (dedup existing note)
+    let found = false
+    let hi = 0u64
+    while hi < d.held_count {
+        if d.held_notes[hi].note == note {
+            d.held_notes[hi].vel = vel
+            d.held_notes[hi].order = d.note_order_seq
+            found = true
+        }
+        hi = hi + 1u64
+    }
+    if !found {
+        if d.held_count >= 16u64 {
+            // Drop oldest held note
+            let oldest = 0u64
+            let k = 1u64
+            while k < d.held_count {
+                if d.held_notes[k].order < d.held_notes[oldest].order { oldest = k }
+                k = k + 1u64
+            }
+            d.held_notes[oldest] = HeldNote { note: note, vel: vel, order: d.note_order_seq }
+        } else {
+            d.held_notes[d.held_count] = HeldNote { note: note, vel: vel, order: d.note_order_seq }
+            d.held_count = d.held_count + 1u64
+        }
+    }
+    rebuild_key_masks(mut d)
+
+    let vmode = std.f64.round(d.params[example.bloody.params.P_VM.to_u64()]).to_i32()
+    let max_v = std.f64.round(blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_VN.to_u64()], 1.0, 16.0)).to_u64()
+
+    if vmode == 0i32 {
+        // POLY: release any voices above max_v
+        let j = max_v
+        while j < MAX_VOICES {
+            if d.voices[j].active && d.voices[j].gate {
+                d.voices[j].gate = false
+                d.voices[j].body_stage = 4u8
+            }
+            j = j + 1u64
+        }
+        let slot = allocate_poly_slot(d, note, max_v)
+        trigger_voice_slot(mut d, slot, note, vel, false)
+    } else {
+        // MONO (1) or LEGATO (2): single voice in slot 0; release any lingering poly voices
+        let j = 1u64
+        while j < MAX_VOICES {
+            if d.voices[j].active && d.voices[j].gate {
+                d.voices[j].gate = false
+                d.voices[j].body_stage = 4u8
+            }
+            j = j + 1u64
+        }
+        let was_held = d.voices[0].active && d.voices[0].gate && d.held_count > 1u64
+        let is_legato = (vmode == 2i32) && was_held
+        trigger_voice_slot(mut d, 0u64, note, vel, is_legato)
+    }
+}
+
+pub fn BloodyDsp.note_off(mut d: BloodyDsp, note: i32) {
+    if note < 0i32 || note > 127i32 { return }
+    d.midi_activity = inc_wrap_u32(d.midi_activity)
+
+    // Remove from held_notes
+    let i = 0u64
+    while i < d.held_count {
+        if d.held_notes[i].note == note {
+            let j = i + 1u64
+            while j < d.held_count {
+                d.held_notes[j - 1u64] = d.held_notes[j]
+                j = j + 1u64
+            }
+            d.held_count = d.held_count - 1u64
+            break
+        }
+        i = i + 1u64
+    }
+    rebuild_key_masks(mut d)
+
+    let vmode = std.f64.round(d.params[example.bloody.params.P_VM.to_u64()]).to_i32()
+    if vmode == 0i32 {
+        let vi = 0u64
+        while vi < MAX_VOICES {
+            if d.voices[vi].active && d.voices[vi].gate && d.voices[vi].note == note {
+                d.voices[vi].gate = false
+                d.voices[vi].body_stage = 4u8
+            }
+            vi = vi + 1u64
+        }
+    } else {
+        if d.held_count == 0u64 {
+            if d.voices[0].active {
+                d.voices[0].gate = false
+                d.voices[0].body_stage = 4u8
+            }
+        } else if d.voices[0].note == note {
+            // Return to most recently held remaining key
+            let best = 0u64
+            let k = 1u64
+            while k < d.held_count {
+                if d.held_notes[k].order > d.held_notes[best].order { best = k }
+                k = k + 1u64
+            }
+            let hn = d.held_notes[best]
+            let is_legato = vmode == 2i32
+            trigger_voice_slot(mut d, 0u64, hn.note, hn.vel, is_legato)
+        }
+    }
+}
+
+pub fn BloodyDsp.all_notes_off(mut d: BloodyDsp) {
+    d.held_count = 0u64
+    d.keys_lo = 0u64
+    d.keys_hi = 0u64
+    let i = 0u64
+    while i < MAX_VOICES {
+        if d.voices[i].active {
+            d.voices[i].gate = false
+            d.voices[i].body_stage = 4u8
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn BloodyDsp.tail_samples(d: BloodyDsp) -> u32 {
+    if d.params[example.bloody.params.P_KF.to_u64()] >= 0.5 {
+        let frozen_smp = std.f64.round(10.0 * d.sample_rate)
+        return if frozen_smp > 960000.0 { 960000u32 } else { frozen_smp.to_u32() }
+    }
+    let rel_sec = env_time_sec(d.params[example.bloody.params.P_ER.to_u64()] * 0.01)
+    let mix = d.params[example.bloody.params.P_W6.to_u64()] * 0.01
+    let stain = d.params[example.bloody.params.P_W4.to_u64()] * 0.01
+    let rev_sec = if mix > 0.005 { 0.3 * std.f64.pow(20.0 / 0.3, stain) } else { 0.0 }
+    let ret = d.params[example.bloody.params.P_RR.to_u64()] * 0.01
+    let vein_sec = if ret > 0.01 { 0.4 + 3.0 * ret * ret } else { 0.0 }
+    let coag = d.params[example.bloody.params.P_KC.to_u64()] * 0.01
+    let clot_sec = if coag > 0.01 { 0.35 + 1.5 * coag } else { 0.0 }
+    let fx_max = if rev_sec > vein_sec { rev_sec } else { vein_sec }
+    let fx_tail = if fx_max > clot_sec { fx_max } else { clot_sec }
+    let tot = rel_sec + fx_tail + 0.1
+    let smp = std.f64.round(tot * d.sample_rate)
+    if smp < 4096.0 { 4096u32 } else if smp > 960000.0 { 960000u32 } else { smp.to_u32() }
+}
+
+// ============================================================================
+// Global HEART Clock Helper (FREE / HOST / KEY)
+// ============================================================================
+
+priv fn step_global_heart(mut d: BloodyDsp, hs: i32, gap01: f64, dub01: f64, skip01: f64) -> (bool, f64) {
+    let sr = d.sample_rate
+    let bpm = if hs == 1i32 {
+        blood_dsp_core.math.clamp_f64(d.host_bpm, 20.0, 300.0)
+    } else {
+        blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_HR.to_u64()], 40.0, 200.0)
+    }
+    let period_sec = if hs == 2i32 { 0.45 } else { 60.0 / bpm }
+    let g_pos = 0.15 + 0.5 * gap01
+    let inc = 1.0 / (period_sec * d.heart_cycle_jitter * sr)
+
+    let lub_fired = false
+    d.heart_phase = d.heart_phase + inc
+    if d.heart_phase >= 1.0 {
+        d.heart_phase = d.heart_phase - std.f64.floor(d.heart_phase)
+        d.heart_dub_fired = false
+        let r_jit = rng_next_bi(mut d.global_rng).to_f64()
+        d.heart_cycle_jitter = blood_dsp_core.math.clamp_f64(1.0 + 0.30 * skip01 * r_jit, 0.5, 1.5)
+        let r_drop = rng_next_01(mut d.global_rng).to_f64()
+        d.heart_dub_drop = r_drop < (0.25 * skip01)
+        d.lub_stage = 1u8
+        lub_fired = true
+    }
+    if !d.heart_dub_fired && d.heart_phase >= g_pos {
+        d.heart_dub_fired = true
+        if !d.heart_dub_drop && dub01 > 0.001 {
+            d.dub_stage = 1u8
+        }
+    }
+
+    // LUB envelope: 5ms attack to 1.0, 120ms exponential decay
+    let atk_step = (1.0 / (0.005 * sr)).to_f32()
+    let lub_dec = std.f64.exp(-1.0 / (0.120 * sr)).to_f32()
+    let dub_dec = std.f64.exp(-1.0 / (0.080 * sr)).to_f32()
+    if d.lub_stage == 1u8 {
+        d.lub_env = d.lub_env + atk_step
+        if d.lub_env >= 1.0f32 { d.lub_env = 1.0f32; d.lub_stage = 0u8 }
+    } else {
+        d.lub_env = blood_dsp_core.math.flush_denormal_f32(d.lub_env * lub_dec)
+    }
+
+    // DUB envelope: 5ms attack to dub01, 80ms exponential decay
+    let dub_target = dub01.to_f32()
+    if d.dub_stage == 1u8 {
+        d.dub_env = d.dub_env + atk_step * dub_target
+        if d.dub_env >= dub_target { d.dub_env = dub_target; d.dub_stage = 0u8 }
+    } else {
+        d.dub_env = blood_dsp_core.math.flush_denormal_f32(d.dub_env * dub_dec)
+    }
+
+    d.heart_pulse = blood_dsp_core.math.clamp_f32(d.lub_env + d.dub_env, 0.0f32, 1.0f32)
+
+    // Continuous arterial cell travel cycle (SPEC: 8 beats clamped 2.5..12s; 2.2s in KEY)
+    let artery_sec = if hs == 2i32 { 2.2 } else { blood_dsp_core.math.clamp_f64(8.0 * period_sec, 2.5, 12.0) }
+    d.artery_pos = d.artery_pos + 1.0 / (artery_sec * sr)
+    if d.artery_pos >= 1.0 { d.artery_pos = d.artery_pos - 1.0 }
+
+    // 0.25 Hz global breath LFO (15 breaths per minute)
+    d.breath_phase = d.breath_phase + 0.25 / sr
+    if d.breath_phase >= 1.0 { d.breath_phase = d.breath_phase - 1.0 }
+
+    (lub_fired, period_sec)
+}
+
+// ============================================================================
+// Stereo Bus Stage: CLOT (2s Circular Ring Grain Player + Probabilistic Hold + FREEZE)
+// ============================================================================
+
+priv fn process_clot(mut d: BloodyDsp, in_l: f32, in_r: f32) -> (f32, f32) {
+    let sr = d.sample_rate
+    let freeze = d.params[example.bloody.params.P_KF.to_u64()] >= 0.5
+    let size01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_KS.to_u64()] * 0.01, 0.0, 1.0)
+    let scab01 = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_KH.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32)
+    let c_raw = if freeze { 1.0f32 } else { blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_KC.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32) }
+    let max_glen = if d.clot_cap > 128u64 { d.clot_cap / 2u64 - 4u64 } else { 64u64 }
+    let glen = blood_dsp_core.math.clamp_f64(std.f64.round(0.020 * std.f64.exp2(4.0 * size01) * sr), 64.0, max_glen.to_f64()).to_u64()
+
+    // Handle FREEZE rising/falling edge cleanly
+    if freeze && !d.clot_was_frozen {
+        let cap_start = (d.clot_write + d.clot_cap - glen) % d.clot_cap
+        d.g0_start = cap_start
+        d.g0_len = glen
+        d.g0_pos = 0u64
+        d.g1_start = cap_start
+        d.g1_len = glen
+        d.g1_pos = glen / 2u64
+        d.clot_was_frozen = true
+        d.clot_holding = true
+    } else if !freeze && d.clot_was_frozen {
+        d.clot_was_frozen = false
+        d.clot_holding = false
+    }
+
+    // Continuous 2s circular buffer recording (paused while frozen or probabilistically holding)
+    if !freeze && !d.clot_holding {
+        d.clot_buf_l[d.clot_write] = blood_dsp_core.math.flush_denormal_f32(in_l)
+        d.clot_buf_r[d.clot_write] = blood_dsp_core.math.flush_denormal_f32(in_r)
+        d.clot_write = d.clot_write + 1u64
+        if d.clot_write >= d.clot_cap { d.clot_write = 0u64 }
+    }
+
+    // Stream 0 grain boundary
+    if d.g0_pos >= d.g0_len {
+        d.g0_pos = 0u64
+        let recap0 = if freeze {
+            false
+        } else if c_raw <= 0.5f32 {
+            true
+        } else {
+            rng_next_01(mut d.global_rng) < 2.0f32 * (1.0f32 - c_raw)
+        }
+        if recap0 {
+            d.clot_holding = false
+            d.g0_len = glen
+            d.g0_start = (d.clot_write + d.clot_cap - glen) % d.clot_cap
+        } else if c_raw > 0.5f32 {
+            d.clot_holding = true
+        }
+    }
+
+    // Stream 1 grain boundary (half-grain offset)
+    if d.g1_pos >= d.g1_len {
+        d.g1_pos = 0u64
+        let recap1 = if freeze {
+            false
+        } else if c_raw <= 0.5f32 {
+            true
+        } else {
+            rng_next_01(mut d.global_rng) < 2.0f32 * (1.0f32 - c_raw)
+        }
+        if recap1 {
+            d.clot_holding = false
+            d.g1_len = glen
+            d.g1_start = (d.clot_write + d.clot_cap - glen) % d.clot_cap
+        } else if c_raw > 0.5f32 {
+            d.clot_holding = true
+        }
+    }
+
+    // Skip expensive pow() windowing when dry and not frozen
+    let c = d.sm_coag
+    if c <= 0.0005f32 && !freeze {
+        d.g0_pos = d.g0_pos + 1u64
+        d.g1_pos = d.g1_pos + 1u64
+        return (in_l, in_r)
+    }
+
+    let idx0 = (d.g0_start + d.g0_pos) % d.clot_cap
+    let idx1 = (d.g1_start + d.g1_pos) % d.clot_cap
+    let u0 = d.g0_pos.to_f32() / d.g0_len.to_f32()
+    let u1 = d.g1_pos.to_f32() / d.g1_len.to_f32()
+    let k_win = 0.25f32 + 3.0f32 * (1.0f32 - scab01)
+    let s0 = blood_dsp_core.math.clamp_f32(std.f32.sin(PI_F32 * u0), 0.0f32, 1.0f32)
+    let s1 = blood_dsp_core.math.clamp_f32(std.f32.sin(PI_F32 * u1), 0.0f32, 1.0f32)
+    let w0 = std.f32.pow(s0 + 1.0e-7f32, k_win)
+    let w1 = std.f32.pow(s1 + 1.0e-7f32, k_win)
+    let wsum = w0 + w1
+    let wnorm = 1.0f32 / (if wsum > 0.70f32 { wsum } else { 0.70f32 })
+    let gl = (d.clot_buf_l[idx0] * w0 + d.clot_buf_l[idx1] * w1) * wnorm
+    let gr = (d.clot_buf_r[idx0] * w0 + d.clot_buf_r[idx1] * w1) * wnorm
+
+    d.g0_pos = d.g0_pos + 1u64
+    d.g1_pos = d.g1_pos + 1u64
+
+    (
+        (1.0f32 - c) * in_l + c * gl,
+        (1.0f32 - c) * in_r + c * gr,
+    )
+}
+
+// ============================================================================
+// Stereo Bus Stage: VEIN Feedback Delay (Heart / Note Period + DAMP + VALVE + tanh)
+// ============================================================================
+
+priv fn process_vein(mut d: BloodyDsp, in_l: f32, in_r: f32, hs: i32, heart_period_sec: f64) {
+    let sr = d.sample_rate
+    let target_dt = if hs == 2i32 {
+        // KEY mode: tuned comb at last note period
+        let hz = blood_dsp_core.math.clamp_f64(d.last_note_hz, 16.0, 8000.0)
+        blood_dsp_core.math.clamp_f32((sr / hz).to_f32(), 4.0f32, (2.0 * sr).to_f32())
+    } else {
+        // FREE / HOST: 1 heart period clamped 10 ms .. 2 s
+        let p = blood_dsp_core.math.clamp_f64(heart_period_sec, 0.010, 2.0)
+        (p * sr).to_f32()
+    }
+    if d.vein_dt_smooth < 2.0f32 { d.vein_dt_smooth = target_dt }
+    let dt_k = if hs == 2i32 { 0.008f32 } else { 0.0005f32 }
+    d.vein_dt_smooth = d.vein_dt_smooth + (target_dt - d.vein_dt_smooth) * dt_k
+
+    let raw_l = d.vein_l.tap_linear(d.vein_dt_smooth)
+    let raw_r = d.vein_r.tap_linear(d.vein_dt_smooth)
+    d.vein_l.push(in_l)
+    d.vein_r.push(in_r)
+
+    // 1-pole LP damping at 18 kHz * 2^(-6 * DAMP)
+    let damp = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_RD.to_u64()] * 0.01, 0.0, 1.0)
+    let fc_damp = 18000.0 * std.f64.exp2(-6.0 * damp)
+    let lp_a = one_pole_hz_coeff(fc_damp, sr)
+    d.vein_lp_l = blood_dsp_core.math.flush_denormal_f32(d.vein_lp_l + lp_a * (raw_l - d.vein_lp_l))
+    d.vein_lp_r = blood_dsp_core.math.flush_denormal_f32(d.vein_lp_r + lp_a * (raw_r - d.vein_lp_r))
+
+    // Subtle 10 Hz DC blocker in feedback loop so asymmetric PLAQUE never rails DC
+    let dc_r = 0.9985f32
+    let dcl = blood_dsp_core.math.flush_denormal_f32(d.vein_lp_l - d.vein_dc_x_l + dc_r * d.vein_dc_y_l)
+    d.vein_dc_x_l = d.vein_lp_l; d.vein_dc_y_l = dcl
+    let dcr = blood_dsp_core.math.flush_denormal_f32(d.vein_lp_r - d.vein_dc_x_r + dc_r * d.vein_dc_y_r)
+    d.vein_dc_x_r = d.vein_lp_r; d.vein_dc_y_r = dcr
+
+    // Valve gating: 1 - VALVE * (1 - h(t)); loop gain: 0.95 * RETURN^2; tanh soft-clip
+    let ret = d.sm_return
+    let valve = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_RV.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32)
+    let gate = 1.0f32 - valve * (1.0f32 - d.heart_pulse)
+    let gain = 0.95f32 * ret * ret * gate
+    d.vein_fb_l = blood_dsp_core.math.soft_clip_f32(dcl * gain)
+    d.vein_fb_r = blood_dsp_core.math.soft_clip_f32(dcr * gain)
+}
+
+// ============================================================================
+// Stereo Bus Stage: BLEED (WOUND -> SPATTER -> POOL/STAIN Hadamard FDN -> TONE -> MIX)
+// ============================================================================
+
+priv fn process_bleed(mut d: BloodyDsp, dry_l: f32, dry_r: f32, hs: i32, heart_period_sec: f64) -> (f32, f32) {
+    let sr = d.sample_rate
+    let inv_sr = 1.0 / sr
+    let mix = d.sm_mix
+
+    // 1. WOUND: 3-tap modulated stereo chorus (5..25 ms) with L/R cross-feed
+    let wound = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_W1.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32)
+    d.wound_ph0 = wrap_phase_f32(d.wound_ph0 + (0.43 * inv_sr).to_f32())
+    d.wound_ph1 = wrap_phase_f32(d.wound_ph1 + (0.71 * inv_sr).to_f32())
+    d.wound_ph2 = wrap_phase_f32(d.wound_ph2 + (1.13 * inv_sr).to_f32())
+
+    let wl = dry_l
+    let wr = dry_r
+    let w_mod = 0.004 * wound.to_f64() // +/-4 ms inside 5..25 ms
+    let dl0 = (sr * (0.009 + w_mod * std.f32.sin(TAU_F32 * d.wound_ph0).to_f64())).to_f32()
+    let dl1 = (sr * (0.015 + w_mod * std.f32.sin(TAU_F32 * d.wound_ph1).to_f64())).to_f32()
+    let dl2 = (sr * (0.021 + w_mod * std.f32.sin(TAU_F32 * d.wound_ph2).to_f64())).to_f32()
+    let dr0 = (sr * (0.009 + w_mod * std.f32.sin(TAU_F32 * (d.wound_ph0 + 0.33f32)).to_f64())).to_f32()
+    let dr1 = (sr * (0.015 + w_mod * std.f32.sin(TAU_F32 * (d.wound_ph1 + 0.33f32)).to_f64())).to_f32()
+    let dr2 = (sr * (0.021 + w_mod * std.f32.sin(TAU_F32 * (d.wound_ph2 + 0.33f32)).to_f64())).to_f32()
+
+    let cl_avg = (d.wound_l.tap_linear(dl0) + d.wound_l.tap_linear(dl1) + d.wound_l.tap_linear(dl2)) * 0.3333333f32
+    let cr_avg = (d.wound_r.tap_linear(dr0) + d.wound_r.tap_linear(dr1) + d.wound_r.tap_linear(dr2)) * 0.3333333f32
+    let xf = 0.35f32 * wound
+    d.wound_l.push(blood_dsp_core.math.soft_clip_f32(wl + xf * cr_avg))
+    d.wound_r.push(blood_dsp_core.math.soft_clip_f32(wr + xf * cl_avg))
+    if wound > 0.001f32 {
+        wl = wl * (1.0f32 - 0.45f32 * wound) + cl_avg * (0.75f32 * wound)
+        wr = wr * (1.0f32 - 0.45f32 * wound) + cr_avg * (0.75f32 * wound)
+    }
+
+    // 2. SPATTER: 4 stereo-panned delay taps at 1/4, 1/2, 3/4, 1 heart period (375 ms base in KEY)
+    let spatter = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_W2.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32)
+    let spat_base = if hs == 2i32 { 0.375 } else { blood_dsp_core.math.clamp_f64(heart_period_sec, 0.15, 2.0) }
+    let target_sp = (spat_base * sr).to_f32()
+    if d.spatter_dt_smooth < 16.0f32 { d.spatter_dt_smooth = target_sp }
+    d.spatter_dt_smooth = d.spatter_dt_smooth + (target_sp - d.spatter_dt_smooth) * 0.0005f32
+
+    let t1_l = d.spatter_l.tap_linear(d.spatter_dt_smooth * 0.25f32)
+    let t1_r = d.spatter_r.tap_linear(d.spatter_dt_smooth * 0.25f32)
+    let t2_l = d.spatter_l.tap_linear(d.spatter_dt_smooth * 0.50f32)
+    let t2_r = d.spatter_r.tap_linear(d.spatter_dt_smooth * 0.50f32)
+    let t3_l = d.spatter_l.tap_linear(d.spatter_dt_smooth * 0.75f32)
+    let t3_r = d.spatter_r.tap_linear(d.spatter_dt_smooth * 0.75f32)
+    let t4_l = d.spatter_l.tap_linear(d.spatter_dt_smooth)
+    let t4_r = d.spatter_r.tap_linear(d.spatter_dt_smooth)
+
+    // Wide stereo-panned 4-tap sum
+    let sp_l = 0.72f32 * t1_l + 0.24f32 * t2_r + 0.54f32 * t3_l + 0.16f32 * t4_r
+    let sp_r = 0.22f32 * t1_l + 0.66f32 * t2_r + 0.18f32 * t3_l + 0.44f32 * t4_r
+    d.spatter_lp_l = blood_dsp_core.math.flush_denormal_f32(d.spatter_lp_l + 0.35f32 * (t4_r - d.spatter_lp_l))
+    d.spatter_lp_r = blood_dsp_core.math.flush_denormal_f32(d.spatter_lp_r + 0.35f32 * (t4_l - d.spatter_lp_r))
+    let sp_fb = 0.28f32 * spatter
+    d.spatter_l.push(blood_dsp_core.math.soft_clip_f32(wl + sp_fb * d.spatter_lp_l))
+    d.spatter_r.push(blood_dsp_core.math.soft_clip_f32(wr + sp_fb * d.spatter_lp_r))
+    wl = wl + spatter * 0.70f32 * sp_l
+    wr = wr + spatter * 0.70f32 * sp_r
+
+    // 3. POOL + STAIN: 8-line Walsh-Hadamard FDN Stereo Reverb
+    let pool = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_W3.to_u64()] * 0.01, 0.0, 1.0)
+    let stain = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_W4.to_u64()] * 0.01, 0.0, 1.0)
+    let pool_scale = 0.3 + 0.7 * pool
+    let rt60 = 0.3 * std.f64.pow(20.0 / 0.3, stain) // 0.3 s .. 20 s
+    let base_ms: [f64; 8] = [0.0297, 0.0371, 0.0413, 0.0479, 0.0533, 0.0599, 0.0673, 0.0731]
+
+    let x0 = d.fdn0.tap_linear((base_ms[0] * pool_scale * sr).to_f32())
+    let x1 = d.fdn1.tap_linear((base_ms[1] * pool_scale * sr).to_f32())
+    let x2 = d.fdn2.tap_linear((base_ms[2] * pool_scale * sr).to_f32())
+    let x3 = d.fdn3.tap_linear((base_ms[3] * pool_scale * sr).to_f32())
+    let x4 = d.fdn4.tap_linear((base_ms[4] * pool_scale * sr).to_f32())
+    let x5 = d.fdn5.tap_linear((base_ms[5] * pool_scale * sr).to_f32())
+    let x6 = d.fdn6.tap_linear((base_ms[6] * pool_scale * sr).to_f32())
+    let x7 = d.fdn7.tap_linear((base_ms[7] * pool_scale * sr).to_f32())
+
+    // Per-line high-frequency air damping LP (~8.5 kHz) + passive RT60 decay gain
+    let air_a = one_pole_hz_coeff(8500.0, sr)
+    d.fdn_lp[0] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[0] + air_a * (x0 - d.fdn_lp[0]))
+    d.fdn_lp[1] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[1] + air_a * (x1 - d.fdn_lp[1]))
+    d.fdn_lp[2] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[2] + air_a * (x2 - d.fdn_lp[2]))
+    d.fdn_lp[3] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[3] + air_a * (x3 - d.fdn_lp[3]))
+    d.fdn_lp[4] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[4] + air_a * (x4 - d.fdn_lp[4]))
+    d.fdn_lp[5] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[5] + air_a * (x5 - d.fdn_lp[5]))
+    d.fdn_lp[6] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[6] + air_a * (x6 - d.fdn_lp[6]))
+    d.fdn_lp[7] = blood_dsp_core.math.flush_denormal_f32(d.fdn_lp[7] + air_a * (x7 - d.fdn_lp[7]))
+
+    let g0 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[0] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g1 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[1] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g2 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[2] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g3 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[3] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g4 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[4] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g5 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[5] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g6 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[6] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+    let g7 = blood_dsp_core.math.clamp_f64(std.f64.exp(-6.9078 * (base_ms[7] * pool_scale) / rt60), 0.0, 0.995).to_f32()
+
+    let v0 = d.fdn_lp[0] * g0; let v1 = d.fdn_lp[1] * g1
+    let v2 = d.fdn_lp[2] * g2; let v3 = d.fdn_lp[3] * g3
+    let v4 = d.fdn_lp[4] * g4; let v5 = d.fdn_lp[5] * g5
+    let v6 = d.fdn_lp[6] * g6; let v7 = d.fdn_lp[7] * g7
+
+    // Orthogonal 8-point Walsh-Hadamard butterfly (unitary norm-preserving H_8 / sqrt(8))
+    let a0 = v0 + v1; let a1 = v0 - v1; let a2 = v2 + v3; let a3 = v2 - v3
+    let a4 = v4 + v5; let a5 = v4 - v5; let a6 = v6 + v7; let a7 = v6 - v7
+    let b0 = a0 + a2; let b2 = a0 - a2; let b1 = a1 + a3; let b3 = a1 - a3
+    let b4 = a4 + a6; let b6 = a4 - a6; let b5 = a5 + a7; let b7 = a5 - a7
+    let h0 = (b0 + b4) * HADAMARD_NORM; let h4 = (b0 - b4) * HADAMARD_NORM
+    let h1 = (b1 + b5) * HADAMARD_NORM; let h5 = (b1 - b5) * HADAMARD_NORM
+    let h2 = (b2 + b6) * HADAMARD_NORM; let h6 = (b2 - b6) * HADAMARD_NORM
+    let h3 = (b3 + b7) * HADAMARD_NORM; let h7 = (b3 - b7) * HADAMARD_NORM
+
+    let in_scale = 0.32f32
+    d.fdn0.push(wl *  in_scale + h0)
+    d.fdn1.push(wr *  in_scale + h1)
+    d.fdn2.push(wl *  in_scale + h2)
+    d.fdn3.push(wr *  in_scale + h3)
+    d.fdn4.push(wl * -in_scale + h4)
+    d.fdn5.push(wr * -in_scale + h5)
+    d.fdn6.push(wl * -in_scale + h6)
+    d.fdn7.push(wr * -in_scale + h7)
+
+    let rev_l = (d.fdn_lp[0] - d.fdn_lp[2] + d.fdn_lp[5] - d.fdn_lp[7]) * 0.45f32
+    let rev_r = (d.fdn_lp[1] - d.fdn_lp[3] + d.fdn_lp[6] - d.fdn_lp[4]) * 0.45f32
+    let rev_amt = 0.35f32 + 0.65f32 * stain.to_f32()
+    wl = wl * (1.0f32 - 0.35f32 * rev_amt) + rev_l * rev_amt
+    wr = wr * (1.0f32 - 0.35f32 * rev_amt) + rev_r * rev_amt
+
+    // 4. TONE: wet 1-pole tilt filter (dark -> bright around 1 kHz)
+    let tone01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_W5.to_u64()] * 0.01, 0.0, 1.0)
+    let tilt = (tone01 - 0.5) * 2.0 // -1..+1
+    let tp = one_pole_hz_coeff(1000.0, sr)
+    d.tone_lp_l = blood_dsp_core.math.flush_denormal_f32(d.tone_lp_l + tp * (wl - d.tone_lp_l))
+    d.tone_lp_r = blood_dsp_core.math.flush_denormal_f32(d.tone_lp_r + tp * (wr - d.tone_lp_r))
+    let g_lo = std.f64.exp2(-0.75 * tilt).to_f32()
+    let g_hi = std.f64.exp2(0.75 * tilt).to_f32()
+    wl = d.tone_lp_l * g_lo + (wl - d.tone_lp_l) * g_hi
+    wr = d.tone_lp_r * g_lo + (wr - d.tone_lp_r) * g_hi
+
+    // 5. Equal-power MIX
+    let ang = mix * HALF_PI_F32
+    let dry_g = std.f32.cos(ang)
+    let wet_g = std.f32.sin(ang)
+    (
+        dry_g * dry_l + wet_g * wl,
+        dry_g * dry_r + wet_g * wr,
+    )
+}
+
+// ============================================================================
+// Per-Sample Audio Tick — STRICTLY ZERO HEAP ALLOCATIONS (`@budget(0)`)
+// ============================================================================
+
+pub fn BloodyDsp.tick(mut d: BloodyDsp) -> (f32, f32) {
+    let sr = d.sample_rate
+    let inv_sr = 1.0 / sr
+
+    // 1. Parameter smoothing: VISCOSITY slew on pitch/cutoff/POS/vial mix; 5ms on other continuous controls
+    let visc01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_VI.to_u64()] * 0.01, 0.0, 1.0)
+    let visc_tau = 0.001 * std.f64.exp2(10.0 * visc01) // 1 ms .. 1.024 s
+    let visc_a = one_pole_coeff(visc_tau, sr)
+    let visc_a64 = visc_a.to_f64()
+    let fast_a = one_pole_coeff(0.005, sr)
+
+    let t_dilate = (d.params[example.bloody.params.P_FC.to_u64()] * 0.01).to_f32()
+    let t_pos = (d.params[example.bloody.params.P_CP.to_u64()] * 0.01).to_f32()
+    let t_red = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_VR.to_u64()] * 0.01, 0.0, 1.0).to_f32()
+    let t_white = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_VW.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32 - t_red)
+    let t_coarse = d.params[example.bloody.params.P_BC.to_u64()] - 24.0
+    let t_fine = d.params[example.bloody.params.P_BF.to_u64()] - 50.0
+    let t_bend = d.pitch_bend_st.to_f64()
+
+    d.sm_dilate = d.sm_dilate + (t_dilate - d.sm_dilate) * visc_a
+    d.sm_pos = d.sm_pos + (t_pos - d.sm_pos) * visc_a
+    d.sm_red = d.sm_red + (t_red - d.sm_red) * visc_a
+    d.sm_white = d.sm_white + (t_white - d.sm_white) * visc_a
+    d.sm_coarse_st = d.sm_coarse_st + (t_coarse - d.sm_coarse_st) * visc_a64
+    d.sm_fine_ct = d.sm_fine_ct + (t_fine - d.sm_fine_ct) * visc_a64
+    d.sm_bend_st = d.sm_bend_st + (t_bend - d.sm_bend_st) * visc_a64
+
+    let t_coag = if d.params[example.bloody.params.P_KF.to_u64()] >= 0.5 { 1.0f32 } else { (d.params[example.bloody.params.P_KC.to_u64()] * 0.01).to_f32() }
+    d.sm_coag = d.sm_coag + (t_coag - d.sm_coag) * fast_a
+    d.sm_vol = d.sm_vol + ((d.params[example.bloody.params.P_VOL.to_u64()] * 0.01).to_f32() - d.sm_vol) * fast_a
+    d.sm_mix = d.sm_mix + ((d.params[example.bloody.params.P_W6.to_u64()] * 0.01).to_f32() - d.sm_mix) * fast_a
+    d.sm_return = d.sm_return + ((d.params[example.bloody.params.P_RR.to_u64()] * 0.01).to_f32() - d.sm_return) * fast_a
+    d.sm_pressure = d.sm_pressure + ((d.params[example.bloody.params.P_FP.to_u64()] * 0.01).to_f32() - d.sm_pressure) * fast_a
+    d.sm_elastic = d.sm_elastic + ((d.params[example.bloody.params.P_FE.to_u64()] * 0.01).to_f32() - d.sm_elastic) * fast_a
+    d.sm_warp = d.sm_warp + ((d.params[example.bloody.params.P_CW.to_u64()] * 0.01).to_f32() - d.sm_warp) * fast_a
+    d.sm_detune = d.sm_detune + ((d.params[example.bloody.params.P_CD.to_u64()] * 0.01).to_f32() - d.sm_detune) * fast_a
+
+    // 2. Global HEART tick
+    let hs = std.f64.round(d.params[example.bloody.params.P_HS.to_u64()]).to_i32()
+    let gap01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_HG.to_u64()] * 0.01, 0.0, 1.0)
+    let dub01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_HK.to_u64()] * 0.01, 0.0, 1.0)
+    let skip01 = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_HX.to_u64()] * 0.01, 0.0, 1.0)
+    let (lub_fired, heart_period_sec) = step_global_heart(mut d, hs, gap01, dub01, skip01)
+
+    // 3. Common BLOOD / RED CELL / OXYGEN / VESSEL / BODY parameters
+    let r_share = blood_dsp_core.math.clamp_f32(d.sm_red, 0.0f32, 1.0f32)
+    let w_share = blood_dsp_core.math.clamp_f32(d.sm_white, 0.0f32, 1.0f32 - r_share)
+    let p_share = blood_dsp_core.math.clamp_f32(1.0f32 - r_share - w_share, 0.0f32, 1.0f32)
+    let g_red = std.f32.sqrt(r_share)
+    let g_white = std.f32.sqrt(w_share)
+    let g_plasma = std.f32.sqrt(p_share)
+
+    let bt = std.f64.round(d.params[example.bloody.params.P_BT.to_u64()]).to_i32()
+    let rh_pos = d.params[example.bloody.params.P_BH.to_u64()] >= 0.5
+    let depth_v = d.params[example.bloody.params.P_BD.to_u64()]
+    let plasma_div = if depth_v < 34.0 { 1.0 } else if depth_v <= 66.0 { 2.0 } else { 4.0 }
+    let rw_tune_mul = std.f64.exp2((d.sm_coarse_st + d.sm_fine_ct * 0.01) / 12.0)
+
+    let table_idx = std.f64.round(blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_CT.to_u64()], 0.0, 7.0)).to_u64()
+    let warp_mode = std.f64.round(d.params[example.bloody.params.P_CM.to_u64()]).to_i32()
+    let warp_amt = d.sm_warp
+    let unison = std.f64.round(blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_CU.to_u64()], 1.0, 7.0)).to_u64()
+    let detune01 = d.sm_detune.to_f64()
+    let uni_inv_sqrt = 1.0f32 / std.f32.sqrt(unison.to_f32())
+    let n_even = (unison + 1u64) / 2u64
+    let n_odd = if unison >= 2u64 { unison / 2u64 } else { 1u64 }
+    let rh_even_norm = 1.0f32 / std.f32.sqrt(n_even.to_f32())
+    let rh_odd_norm = 1.0f32 / std.f32.sqrt(n_odd.to_f32())
+
+    let oxy_feeds = std.f64.round(d.params[example.bloody.params.P_OF.to_u64()]).to_i32()
+    let oxy_sat = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_OS.to_u64()] * 0.01, 0.0, 1.0)
+    let oxy_dep = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_OD.to_u64()] * 0.01, 0.0, 1.0)
+    let oxy_floor = oxy_sat * blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_OL.to_u64()] * 0.01, 0.0, 1.0)
+    let oxy_breath = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_OB.to_u64()] * 0.01, 0.0, 1.0)
+    let oxy_atk_step = 1.0 / (0.005 * sr)
+    let oxy_dec_mul = std.f64.exp(-1.0 / (0.030 * std.f64.exp2(8.0 * oxy_dep) * sr))
+    let breath_offset = 0.1 * oxy_breath * std.f64.sin(TAU_F64 * d.breath_phase)
+
+    let filt_mode = std.f64.round(d.params[example.bloody.params.P_FM.to_u64()]).to_i32()
+    let drive_db = 24.0 * d.sm_pressure.to_f64()
+    let drive_gain = std.f64.exp2(drive_db / INV_LN2_6DB).to_f32()
+    let trim_gain = std.f64.exp2((-0.5 * drive_db) / INV_LN2_6DB).to_f32()
+    let plaque01 = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_PL.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32)
+    let drift01 = blood_dsp_core.math.clamp_f32((d.params[example.bloody.params.P_DF.to_u64()] * 0.01).to_f32(), 0.0f32, 1.0f32)
+    let drift_a = one_pole_hz_coeff(0.8, sr)
+    let plaque_a = one_pole_hz_coeff(120.0, sr)
+
+    // BODY ADSR exponential coefficients
+    let a_sec = env_time_sec(d.params[example.bloody.params.P_EA.to_u64()] * 0.01)
+    let d_sec = env_time_sec(d.params[example.bloody.params.P_ED.to_u64()] * 0.01)
+    let s_lvl = blood_dsp_core.math.clamp_f64(d.params[example.bloody.params.P_ES.to_u64()] * 0.01, 0.0, 1.0)
+    let r_sec = env_time_sec(d.params[example.bloody.params.P_ER.to_u64()] * 0.01)
+    let a_coeff = 1.0 - std.f64.exp(-4.0 / (a_sec * sr))
+    let d_coeff = 1.0 - std.f64.exp(-6.9078 / (d_sec * sr))
+    let r_keep = std.f64.exp(-6.9078 / (r_sec * sr))
+
+    // Pitch glide coefficient (VISCOSITY slew; minimum 35ms in LEGATO mode)
+    let vmode = std.f64.round(d.params[example.bloody.params.P_VM.to_u64()]).to_i32()
+    let glide_tau = if vmode == 2i32 && visc_tau < 0.035 { 0.035 } else { visc_tau }
+    let glide_a = (1.0 - std.f64.exp(-1.0 / (glide_tau * sr)))
+
+    // Count active voices first for VEIN 1/sqrt(active_voices) scaling
+    let active_cnt = 0u32
+    let ci = 0u64
+    while ci < MAX_VOICES {
+        if d.voices[ci].active { active_cnt = active_cnt + 1u32 }
+        ci = ci + 1u64
+    }
+    let inv_sqrt_v = if active_cnt > 0u32 { 1.0f32 / std.f32.sqrt(active_cnt.to_f32()) } else { 0.0f32 }
+    let vein_in_l = d.vein_fb_l * inv_sqrt_v
+    let vein_in_r = d.vein_fb_r * inv_sqrt_v
+
+    let do_ctrl_update = d.ctrl_counter == 0u32
+    d.ctrl_counter = (d.ctrl_counter + 1u32) & 7u32
+    let g_pos_key = 0.15 + 0.5 * gap01
+    let dub_f32 = dub01.to_f32()
+
+    // 4. Per-Voice Processing: HEART -> BLOOD -> OXYGEN -> VESSEL -> BODY
+    let bus_l = 0.0f32
+    let bus_r = 0.0f32
+    let oxy_sum = 0.0f32
+    let live_cnt = 0u32
+
+    let vi = 0u64
+    while vi < MAX_VOICES {
+        if d.voices[vi].active {
+            // (a) BODY exponential ADSR
+            let bv = d.voices[vi].body_val
+            let bs = d.voices[vi].body_stage
+            if bs == 1u8 {
+                bv = bv + (1.02 - bv) * a_coeff
+                if bv >= 1.0 { bv = 1.0; bs = 2u8 }
+            } else if bs == 2u8 {
+                bv = bv + (s_lvl - bv) * d_coeff
+                if std.f64.abs(bv - s_lvl) < 1.0e-5 { bv = s_lvl; bs = 3u8 }
+            } else if bs == 3u8 {
+                bv = bv + (s_lvl - bv) * d_coeff
+            } else if bs == 4u8 {
+                bv = bv * r_keep
+                if bv < 1.0e-4 {
+                    bv = 0.0
+                    bs = 0u8
+                    d.voices[vi].active = false
+                }
+            } else {
+                d.voices[vi].active = false
+            }
+            d.voices[vi].body_val = bv
+            d.voices[vi].body_stage = bs
+
+            if !d.voices[vi].active {
+                vi = vi + 1u64
+                continue
+            }
+            live_cnt = live_cnt + 1u32
+
+            // (b) OXYGEN envelope (retriggered by LUB in FREE & HOST)
+            if lub_fired && hs != 2i32 {
+                d.voices[vi].oxy_stage = 1u8
+            }
+            let ov = d.voices[vi].oxy_val
+            if d.voices[vi].oxy_stage == 1u8 {
+                ov = ov + oxy_atk_step * (if oxy_sat > 0.05 { oxy_sat } else { 1.0 })
+                if ov >= oxy_sat {
+                    ov = oxy_sat
+                    d.voices[vi].oxy_stage = 0u8
+                }
+            } else {
+                ov = oxy_floor + (ov - oxy_floor) * oxy_dec_mul
+            }
+            d.voices[vi].oxy_val = blood_dsp_core.math.clamp_f64(ov, 0.0, 1.0)
+            let o_live = blood_dsp_core.math.clamp_f64(d.voices[vi].oxy_val + breath_offset, 0.0, 1.0)
+            oxy_sum = oxy_sum + o_live.to_f32()
+
+            // (c) Voice pitch slew (VISCOSITY) + VEIN DRIFT + PLAQUE noise
+            let vrng = d.voices[vi].rng
+            let n_white = rng_next_bi(mut vrng)
+            let n_dp = rng_next_bi(mut vrng)
+            let n_dc = rng_next_bi(mut vrng)
+            d.voices[vi].rng = vrng
+
+            // Scale noise up before lowpass so RMS stays ~0.5..1.0 for organic ±15¢ / ±5% drift
+            d.voices[vi].drift_pitch = blood_dsp_core.math.flush_denormal_f32(
+                d.voices[vi].drift_pitch + drift_a * (blood_dsp_core.math.clamp_f32(n_dp * 8.0f32, -1.5f32, 1.5f32) - d.voices[vi].drift_pitch)
+            )
+            d.voices[vi].drift_cut = blood_dsp_core.math.flush_denormal_f32(
+                d.voices[vi].drift_cut + drift_a * (blood_dsp_core.math.clamp_f32(n_dc * 8.0f32, -1.5f32, 1.5f32) - d.voices[vi].drift_cut)
+            )
+            d.voices[vi].plaque_noise = blood_dsp_core.math.flush_denormal_f32(
+                d.voices[vi].plaque_noise + plaque_a * (n_white - d.voices[vi].plaque_noise)
+            )
+
+            d.voices[vi].cur_note_st = d.voices[vi].cur_note_st + (d.voices[vi].target_note_st - d.voices[vi].cur_note_st) * glide_a
+            let drift_st = 0.15 * drift01.to_f64() * d.voices[vi].drift_pitch.to_f64() // ±15 cents
+            let f0_base = blood_dsp_core.math.midi_note_to_hz_f64(d.voices[vi].cur_note_st + d.sm_bend_st + drift_st)
+            let f_rw = f0_base * rw_tune_mul
+            let f_plasma = f0_base / plasma_div
+
+            // (d) KEY Sync mode: per-voice HEART at f0 hard-resets RED CELL on LUB & crossfades over 8 samples on DUB
+            if hs == 2i32 {
+                let hp_inc = blood_dsp_core.math.clamp_f64((f0_base * inv_sr) / d.voices[vi].heart_cycle_jitter, 1.0e-6, 0.45)
+                d.voices[vi].heart_phase = d.voices[vi].heart_phase + hp_inc
+                if d.voices[vi].heart_phase >= 1.0 {
+                    d.voices[vi].heart_phase = d.voices[vi].heart_phase - std.f64.floor(d.voices[vi].heart_phase)
+                    d.voices[vi].heart_dub_fired = false
+                    let vr2 = d.voices[vi].rng
+                    let rj = rng_next_bi(mut vr2).to_f64()
+                    let rd = rng_next_01(mut vr2).to_f64()
+                    d.voices[vi].rng = vr2
+                    d.voices[vi].heart_cycle_jitter = blood_dsp_core.math.clamp_f64(1.0 + 0.30 * skip01 * rj, 0.5, 1.5)
+                    d.voices[vi].heart_dub_drop = rd < (0.25 * skip01)
+                    // LUB hard reset of RED CELL phases
+                    let zp: [f32; 7] = [0.0f32; 7]
+                    d.voices[vi].red_phases = zp
+                    d.voices[vi].dub_xfade_rem = 0i32
+                }
+                if !d.voices[vi].heart_dub_fired && d.voices[vi].heart_phase >= g_pos_key {
+                    d.voices[vi].heart_dub_fired = true
+                    if !d.voices[vi].heart_dub_drop && dub_f32 > 0.001f32 {
+                        d.voices[vi].dub_old_phases = d.voices[vi].red_phases
+                        let ui = 0u64
+                        while ui < MAX_UNISON {
+                            d.voices[vi].red_phases[ui] = d.voices[vi].red_phases[ui] * (1.0f32 - dub_f32)
+                            ui = ui + 1u64
+                        }
+                        d.voices[vi].dub_xfade_rem = 8i32
+                    }
+                }
+            }
+
+            // (e) PLASMA sine sub-oscillator
+            let p_dt = blood_dsp_core.math.clamp_f64(f_plasma * inv_sr, 1.0e-6, 0.45).to_f32()
+            let p_next = d.voices[vi].plasma_phase + p_dt
+            let plasma_wrapped = p_next >= 1.0f32
+            d.voices[vi].plasma_phase = if plasma_wrapped { p_next - std.f32.floor(p_next) } else { p_next }
+            let plasma_sig = std.f32.sin(TAU_F32 * d.voices[vi].plasma_phase)
+
+            // (f) RED CELL wavetable oscillator (1..7 unison, BEND/SYNC/FOLD/CRUSH, BLOOD TYPE O/A/B/AB, Rh+/Rh-)
+            let eff_pos = if oxy_feeds == 1i32 || oxy_feeds == 2i32 {
+                blood_dsp_core.math.clamp_f32(d.sm_pos * (0.25f32 + 0.75f32 * o_live.to_f32()), 0.0f32, 1.0f32)
+            } else {
+                d.sm_pos
+            }
+            let slave_mul = if bt == 2i32 { 1.0 + 2.0 * p_share.to_f64() } else { 1.0 }
+            let fm_offset = if bt == 1i32 { (4.0f32 * p_share * plasma_sig) / TAU_F32 } else { 0.0f32 }
+            let xf_rem = d.voices[vi].dub_xfade_rem
+            let dub_xf = if xf_rem > 0i32 { (9i32 - xf_rem).to_f32() * 0.125f32 } else { 1.0f32 }
+
+            let red_l = 0.0f32
+            let red_r = 0.0f32
+            let u = 0u64
+            while u < unison {
+                let frac = if unison <= 1u64 { 0.0 } else { (u.to_f64() / (unison - 1u64).to_f64()) * 2.0 - 1.0 }
+                let det_mul = std.f64.exp2((frac * 50.0 * detune01) / 1200.0)
+                let dt_u = blood_dsp_core.math.clamp_f64(f_rw * det_mul * slave_mul * inv_sr, 1.0e-6, 0.45).to_f32()
+                let ph_u = if bt == 2i32 && plasma_wrapped {
+                    wrap_phase_f32(d.voices[vi].plasma_phase * slave_mul.to_f32())
+                } else {
+                    wrap_phase_f32(d.voices[vi].red_phases[u] + dt_u)
+                }
+                d.voices[vi].red_phases[u] = ph_u
+
+                let y_u = lookup_wavetable(d.wavetables, table_idx, eff_pos, warp_mode, warp_amt, ph_u + fm_offset)
+                if xf_rem > 0i32 {
+                    let old_ph = wrap_phase_f32(d.voices[vi].dub_old_phases[u] + dt_u)
+                    d.voices[vi].dub_old_phases[u] = old_ph
+                    let y_old = lookup_wavetable(d.wavetables, table_idx, eff_pos, warp_mode, warp_amt, old_ph + fm_offset)
+                    y_u = y_old * (1.0f32 - dub_xf) + y_u * dub_xf
+                }
+                if bt == 3i32 {
+                    // Type AB: ring mod red * (1 - p + p * plasma)
+                    y_u = y_u * (1.0f32 - p_share + p_share * plasma_sig)
+                }
+
+                if rh_pos && unison >= 2u64 {
+                    // Rh+: alternating left/right stereo pan & alternating polarity invert
+                    if (u & 1u64) == 0u64 {
+                        let s = y_u * rh_even_norm
+                        red_l = red_l + s * 0.92f32
+                        red_r = red_r + s * 0.39f32
+                    } else {
+                        let s = -y_u * rh_odd_norm
+                        red_l = red_l + s * 0.39f32
+                        red_r = red_r + s * 0.92f32
+                    }
+                } else {
+                    // Rh- (or unison == 1): mono core
+                    let s = y_u * uni_inv_sqrt
+                    red_l = red_l + s
+                    red_r = red_r + s
+                }
+                u = u + 1u64
+            }
+            if xf_rem > 0i32 { d.voices[vi].dub_xfade_rem = xf_rem - 1i32 }
+
+            // (g) Refresh Cytomic SVF & WHITE BP coefficients at control rate (every 8 samples)
+            if do_ctrl_update {
+                update_voice_filter_coeffs(mut d, vi)
+            }
+
+            // (h) WHITE: white noise through per-voice 2-pole Cytomic BP
+            let w_v3 = n_white - d.voices[vi].wp_ic2
+            let w_v1 = d.voices[vi].wp_a1 * d.voices[vi].wp_ic1 + d.voices[vi].wp_a2 * w_v3
+            let w_v2 = d.voices[vi].wp_ic2 + d.voices[vi].wp_a2 * d.voices[vi].wp_ic1 + d.voices[vi].wp_a3 * w_v3
+            d.voices[vi].wp_ic1 = blood_dsp_core.math.flush_denormal_f32(2.0f32 * w_v1 - d.voices[vi].wp_ic1)
+            d.voices[vi].wp_ic2 = blood_dsp_core.math.flush_denormal_f32(2.0f32 * w_v2 - d.voices[vi].wp_ic2)
+            let white_sig = w_v1 * d.voices[vi].wp_gain
+
+            // (i) BLOOD equal-power mix + VEIN venous return injection
+            let v_in_l = g_red * red_l + g_white * white_sig + g_plasma * plasma_sig + vein_in_l
+            let v_in_r = g_red * red_r + g_white * white_sig + g_plasma * plasma_sig + vein_in_r
+
+            // (j) VESSEL pre-filter: PLAQUE asymmetric shaping + PRESSURE drive/trim
+            let sh_l = if plaque01 > 0.001f32 {
+                let px = blood_dsp_core.math.clamp_f32(v_in_l, -1.5f32, 1.5f32)
+                v_in_l + 0.6f32 * plaque01 * (std.f32.abs(px) - px * px)
+            } else { v_in_l }
+            let sh_r = if plaque01 > 0.001f32 {
+                let px = blood_dsp_core.math.clamp_f32(v_in_r, -1.5f32, 1.5f32)
+                v_in_r + 0.6f32 * plaque01 * (std.f32.abs(px) - px * px)
+            } else { v_in_r }
+
+            let drv_l = blood_dsp_core.math.soft_clip_f32(sh_l * drive_gain) * trim_gain
+            let drv_r = blood_dsp_core.math.soft_clip_f32(sh_r * drive_gain) * trim_gain
+
+            // (k) VESSEL Stereo ZDF 2-pole Cytomic SVF (LOW / BAND / HIGH)
+            let sa1 = d.voices[vi].svf_a1
+            let sa2 = d.voices[vi].svf_a2
+            let sa3 = d.voices[vi].svf_a3
+            let sk  = d.voices[vi].svf_k
+
+            let lv3 = drv_l - d.voices[vi].svf_l_ic2
+            let lv1 = sa1 * d.voices[vi].svf_l_ic1 + sa2 * lv3
+            let lv2 = d.voices[vi].svf_l_ic2 + sa2 * d.voices[vi].svf_l_ic1 + sa3 * lv3
+            d.voices[vi].svf_l_ic1 = blood_dsp_core.math.flush_denormal_f32(2.0f32 * lv1 - d.voices[vi].svf_l_ic1)
+            d.voices[vi].svf_l_ic2 = blood_dsp_core.math.flush_denormal_f32(2.0f32 * lv2 - d.voices[vi].svf_l_ic2)
+
+            let rv3 = drv_r - d.voices[vi].svf_r_ic2
+            let rv1 = sa1 * d.voices[vi].svf_r_ic1 + sa2 * rv3
+            let rv2 = d.voices[vi].svf_r_ic2 + sa2 * d.voices[vi].svf_r_ic1 + sa3 * rv3
+            d.voices[vi].svf_r_ic1 = blood_dsp_core.math.flush_denormal_f32(2.0f32 * rv1 - d.voices[vi].svf_r_ic1)
+            d.voices[vi].svf_r_ic2 = blood_dsp_core.math.flush_denormal_f32(2.0f32 * rv2 - d.voices[vi].svf_r_ic2)
+
+            let fl = if filt_mode == 1i32 { lv1 } else if filt_mode == 2i32 { drv_l - sk * lv1 - lv2 } else { lv2 }
+            let fr = if filt_mode == 1i32 { rv1 } else if filt_mode == 2i32 { drv_r - sk * rv1 - rv2 } else { rv2 }
+
+            // (l) BODY amplitude envelope & headroom scaling
+            let amp = (bv.to_f32()) * d.voices[vi].vel * 0.38f32
+            bus_l = bus_l + fl * amp
+            bus_r = bus_r + fr * amp
+        }
+        vi = vi + 1u64
+    }
+
+    d.active_voices = live_cnt
+    if live_cnt > 0u32 {
+        d.spo2_live = oxy_sum / live_cnt.to_f32()
+    } else {
+        let idle_o = blood_dsp_core.math.clamp_f64(oxy_sat + breath_offset, 0.0, 1.0).to_f32()
+        d.spo2_live = d.spo2_live + (idle_o - d.spo2_live) * fast_a
+    }
+
+    // 5. CLOT stereo bus grain player
+    let (clot_l, clot_r) = process_clot(mut d, bus_l, bus_r)
+
+    // 6. VEIN feedback path (taps post-CLOT -> feeds back into next sample's VESSEL input)
+    process_vein(mut d, clot_l, clot_r, hs, heart_period_sec)
+
+    // 7. BLEED stereo FX chain (WOUND -> SPATTER -> POOL/STAIN -> TONE -> MIX)
+    let (bled_l, bled_r) = process_bleed(mut d, clot_l, clot_r, hs, heart_period_sec)
+
+    // 8. OUTPUT: MASTER gain (v^3) + soft limiter + safe_output_f32
+    let v = d.sm_vol
+    let master_g = v * v * v
+    let out_l = blood_dsp_core.math.safe_output_f32(soft_limit_f32(bled_l * master_g), 1.5f32)
+    let out_r = blood_dsp_core.math.safe_output_f32(soft_limit_f32(bled_r * master_g), 1.5f32)
+
+    // 9. Update live peak meters & 64-sample oscilloscope ring
+    let al = std.f32.abs(out_l)
+    let ar = std.f32.abs(out_r)
+    let pk_dec = std.f64.exp(-1.0 / (0.150 * sr)).to_f32()
+    d.peak_l = if al > d.peak_l { al } else { blood_dsp_core.math.flush_denormal_f32(d.peak_l * pk_dec) }
+    d.peak_r = if ar > d.peak_r { ar } else { blood_dsp_core.math.flush_denormal_f32(d.peak_r * pk_dec) }
+
+    if d.scope_decim == 0u32 {
+        d.scope_ring[d.scope_idx] = (out_l + out_r) * 0.5f32
+        d.scope_idx = (d.scope_idx + 1u64) & 63u64
+    }
+    d.scope_decim = (d.scope_decim + 1u32) & 3u32
+
+    (out_l, out_r)
+}
+
+pub fn BloodyDsp.telemetry(d: BloodyDsp) -> example.bloody.params.BloodyTelemetry {
+    let sc: [f32; 64] = [0.0f32; 64]
+    let i = 0u64
+    while i < 64u64 {
+        sc[i] = d.scope_ring[(d.scope_idx + i) & 63u64]
+        i = i + 1u64
+    }
+    example.bloody.params.BloodyTelemetry {
+        heart_phase: d.heart_phase.to_f32()
+        heart_pulse: d.heart_pulse
+        artery_pos: d.artery_pos.to_f32()
+        spo2_live: d.spo2_live
+        active_voices: d.active_voices
+        keys_lo: d.keys_lo
+        keys_hi: d.keys_hi
+        peak_l: d.peak_l
+        peak_r: d.peak_r
+        midi_activity: d.midi_activity
+        scope: sc
+    }
+}
