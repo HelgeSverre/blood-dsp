@@ -143,6 +143,11 @@ awakth *args: _standalone-awakth
 jt4000 *args: _standalone-jt4000
     output/blood_dsp_jt4000_editor_standalone "$@"
 
+# Serve the interactive WebAssembly Canvas2D + WebAudio + WebMIDI playground in your browser
+[group('run')]
+web-demo port="8787":
+    python3 tools/serve_web_demo.py --port "{{port}}"
+
 # ── check ─────────────────────────────────────────────────────────────
 
 # Type-check all Blood workspace packages

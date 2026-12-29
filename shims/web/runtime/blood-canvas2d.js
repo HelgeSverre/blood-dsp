@@ -5,6 +5,12 @@
  * macOS by CoreGraphics + CoreText (`shims/ui_native/blood_ui_macos.m`) inside any
  * browser at native `devicePixelRatio` sharpness — zero framework dependencies.
  *
+ * Features:
+ *   - Pixel-faithful Canvas2D replay of all 14 `BloodDrawOpV1` opcodes (incl. shadows, dashes, paths, gradients)
+ *   - Live bidirectional parameter sync (`blood_dsp_v1_param_get` / `blood_dsp_v1_param_set`) -> `AudioWorklet`
+ *   - Hardware MIDI / SysEx & `.syx` import/export bridge (`blood_dsp_v1_hw_*`) for WebMIDI editors
+ *   - Clean `AbortController` listener lifecycle so hot-switching plugins leaks zero listeners
+ *
  * Binary ABI (`shims/include/blood_dsp_ui_v1.h`, little-endian wasm32):
  *   - BloodDrawCmdV1: 72 bytes (18 x 32-bit slots)
  *   - BloodPathSegV1: 28 bytes (7 x 32-bit slots)
@@ -57,26 +63,32 @@ export const BLOOD_KEY_LEFT      = 6;
 export const BLOOD_KEY_RIGHT     = 7;
 export const BLOOD_KEY_TAB       = 8;
 
+export const BLOOD_FILE_ACTION_NONE        = 0;
+export const BLOOD_FILE_ACTION_IMPORT_SYX  = 1;
+export const BLOOD_FILE_ACTION_EXPORT_SYX  = 2;
+export const BLOOD_FILE_ACTION_BACKUP_BANK = 3;
+
 export const CMD_BYTES = 72;
 export const SEG_BYTES = 28;
 
 const CURSOR_CSS = ["default", "pointer", "ns-resize", "ew-resize", "crosshair"];
 
 const FONT_SLOTS = [
-  { weight: "400", style: "",       family: "'Inter', system-ui, sans-serif" },
-  { weight: "700", style: "",       family: "'Inter', system-ui, sans-serif" },
-  { weight: "400", style: "",       family: "'Audiowide', 'Inter', sans-serif" },
-  { weight: "700", style: "",       family: "'JetBrains Mono', ui-monospace, Menlo, monospace" },
-  { weight: "500", style: "",       family: "'Chakra Petch', system-ui, sans-serif" },
-  { weight: "600", style: "",       family: "'Chakra Petch', system-ui, sans-serif" },
-  { weight: "700", style: "",       family: "'Chakra Petch', system-ui, sans-serif" },
-  { weight: "700", style: "italic", family: "'Chakra Petch', system-ui, sans-serif" },
-  { weight: "500", style: "",       family: "'JetBrains Mono', ui-monospace, monospace" },
-  { weight: "700", style: "",       family: "'JetBrains Mono', ui-monospace, monospace" },
-  { weight: "400", style: "",       family: "'VT323', ui-monospace, monospace" },
+  { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" },
+  { weight: "700", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" },
+  { weight: "400", style: "",       family: "'BloodWordmark', 'Audiowide', 'Inter', sans-serif" },
+  { weight: "700", style: "",       family: "'BloodMono', 'JetBrains Mono', ui-monospace, Menlo, monospace" },
+  { weight: "500", style: "",       family: "'BloodChakra', 'Chakra Petch', system-ui, sans-serif" },
+  { weight: "600", style: "",       family: "'BloodChakra', 'Chakra Petch', system-ui, sans-serif" },
+  { weight: "700", style: "",       family: "'BloodChakra', 'Chakra Petch', system-ui, sans-serif" },
+  { weight: "700", style: "italic", family: "'BloodChakra', 'Chakra Petch', system-ui, sans-serif" },
+  { weight: "500", style: "",       family: "'BloodMono', 'JetBrains Mono', ui-monospace, monospace" },
+  { weight: "700", style: "",       family: "'BloodMono', 'JetBrains Mono', ui-monospace, monospace" },
+  { weight: "400", style: "",       family: "'BloodVT323', 'VT323', ui-monospace, monospace" },
 ];
 
 const UTF8_DECODER = new TextDecoder("utf-8");
+const UTF8_ENCODER = new TextEncoder();
 
 function rgbaCss(packed) {
   const r = packed & 0xff;
@@ -183,8 +195,6 @@ function drawTextCmd(ctx, flags, c0, x, y, size, tracking, str) {
   ctx.fillStyle = rgbaCss(c0);
   ctx.textBaseline = alignV === 1 ? "top" : (alignV === 2 ? "bottom" : "middle");
 
-  // Native Canvas2D letterSpacing is widely supported in modern Chrome/Safari/Firefox;
-  // fall back gracefully to manual glyph advance when absent.
   const hasLetterSpacing = typeof ctx.letterSpacing === "string";
   if (hasLetterSpacing) {
     ctx.letterSpacing = tracking > 0.001 ? `${tracking}px` : "0px";
@@ -353,13 +363,18 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
 export class BloodCanvas2DHost {
   constructor(canvas, wasmInstance, opts = {}) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
+    this.ctx = canvas ? canvas.getContext("2d") : null;
     this.ex = wasmInstance.exports;
     this.onMidi = opts.onMidi || null;
-    this.onParamSync = opts.onParamSync || null;
+    this.onParamChange = opts.onParamChange || opts.onParamSync || null;
+    this.onTxSysEx = opts.onTxSysEx || null;
+    this.onFileAction = opts.onFileAction || null;
     this.maxCmds = opts.maxCmds || 4096;
     this.maxSegs = opts.maxSegs || 16384;
     this.maxText = opts.maxText || 65536;
+    this._syxCap = opts.syxCap || 65536;
+    this._namesCap = 4096;
+    this._ac = typeof AbortController !== "undefined" ? new AbortController() : null;
 
     if (typeof this.ex.__wasm_call_ctors === "function") this.ex.__wasm_call_ctors();
     if (this.ex.blood_dsp_v1_module_init() !== 1) {
@@ -389,17 +404,41 @@ export class BloodCanvas2DHost {
     this._textLenPtr = this.ex.blood_alloc(4, 4);
     this._cursorPtr  = this.ex.blood_alloc(4, 4);
     this._midiPtr    = this.ex.blood_alloc(4, 1);
+    this._paramValPtr = this.ex.blood_alloc(8, 8);
+
+    const detectedParams = typeof this.ex.blood_dsp_v1_param_count === "function"
+      ? this.ex.blood_dsp_v1_param_count()
+      : 0;
+    this.paramCount = opts.paramCount != null ? opts.paramCount : detectedParams;
+    this._lastParams = new Float64Array(this.paramCount);
+    this._lastParamsValid = new Uint8Array(this.paramCount);
+
+    this.hasHwMidi = typeof this.ex.blood_dsp_v1_hw_pop_tx_sysex === "function";
+    if (this.hasHwMidi) {
+      this._syxBufPtr  = this.ex.blood_alloc(this._syxCap, 1);
+      this._syxLenPtr  = this.ex.blood_alloc(4, 4);
+      this._portIdxPtr = this.ex.blood_alloc(4, 4);
+      this._fileActPtr = this.ex.blood_alloc(4, 4);
+      this._namesPtr   = this.ex.blood_alloc(this._namesCap, 1);
+    }
 
     this._dpr = Math.max(1, globalThis.devicePixelRatio || 1);
-    this._resizeCanvas();
     this._pointerDown = false;
     this._lastDownTime = 0;
     this._lastDownX = -100;
     this._lastDownY = -100;
     this._raf = 0;
-    this._lastTickMs = performance.now();
-    this._bindEvents();
-    this.renderNow(true);
+    this._lastTickMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    this.lastCmdCount = 0;
+
+    // Seed baseline parameter mirror without emitting spurious changes on mount
+    this._syncParams(true);
+
+    if (this.canvas) {
+      this._resizeCanvas();
+      this._bindEvents();
+      this.renderNow(true);
+    }
   }
 
   _resizeCanvas() {
@@ -422,6 +461,58 @@ export class BloodCanvas2DHost {
     return (ev.shiftKey ? 1 : 0) | (ev.altKey ? 2 : 0) | ((ev.metaKey || ev.ctrlKey) ? 4 : 0);
   }
 
+  _syncParams(silent = false) {
+    if (this.paramCount <= 0 || typeof this.ex.blood_dsp_v1_param_get !== "function") return 0;
+    let changed = 0;
+    for (let id = 0; id < this.paramCount; id++) {
+      if (this.ex.blood_dsp_v1_param_get(this.sharedHandle, id, this._paramValPtr) === 1) {
+        const dv = new DataView(this.ex.memory.buffer);
+        const v = dv.getFloat64(this._paramValPtr, true);
+        const wasValid = this._lastParamsValid[id] === 1;
+        const prev = this._lastParams[id];
+        if (!wasValid || (v !== prev && !(Number.isNaN(v) && Number.isNaN(prev)))) {
+          this._lastParams[id] = v;
+          this._lastParamsValid[id] = 1;
+          changed++;
+          if (!silent && this.onParamChange) {
+            this.onParamChange(id, v);
+          }
+        }
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Pushes every current parameter plain value to `onParamChange` (e.g., right after starting AudioWorklet).
+   */
+  pushAllParams() {
+    this._syncParams(true);
+    if (!this.onParamChange) return;
+    for (let id = 0; id < this.paramCount; id++) {
+      if (this._lastParamsValid[id] === 1) {
+        this.onParamChange(id, this._lastParams[id]);
+      }
+    }
+  }
+
+  /**
+   * Sets a parameter value from the host/MIDI side and updates the cached mirror + GUI.
+   */
+  setParamFromHost(id, plainVal) {
+    if (typeof this.ex.blood_dsp_v1_param_set !== "function") return false;
+    const rc = this.ex.blood_dsp_v1_param_set(this.sharedHandle, id, plainVal);
+    if (rc === 1) {
+      if (id >= 0 && id < this.paramCount) {
+        this._lastParams[id] = plainVal;
+        this._lastParamsValid[id] = 1;
+      }
+      if (this.canvas) this.renderNow(false);
+      return true;
+    }
+    return false;
+  }
+
   _drainMidi() {
     if (typeof this.ex.blood_dsp_v1_gui_pop_midi !== "function") return;
     while (
@@ -437,6 +528,117 @@ export class BloodCanvas2DHost {
     }
   }
 
+  _drainHw() {
+    if (!this.hasHwMidi) return;
+    while (
+      this.ex.blood_dsp_v1_hw_pop_tx_sysex(
+        this.sharedHandle,
+        this._syxBufPtr,
+        this._syxCap,
+        this._syxLenPtr
+      ) > 0
+    ) {
+      const dv = new DataView(this.ex.memory.buffer);
+      const len = dv.getUint32(this._syxLenPtr, true);
+      if (len > 0 && this.onTxSysEx) {
+        const copy = new Uint8Array(this.ex.memory.buffer, this._syxBufPtr, len).slice();
+        this.onTxSysEx(copy);
+      }
+    }
+    if (typeof this.ex.blood_dsp_v1_hw_pop_file_action === "function") {
+      while (this.ex.blood_dsp_v1_hw_pop_file_action(this.sharedHandle, this._fileActPtr) > 0) {
+        const dv = new DataView(this.ex.memory.buffer);
+        const kind = dv.getUint32(this._fileActPtr, true);
+        if (kind !== BLOOD_FILE_ACTION_NONE && this.onFileAction) {
+          this.onFileAction(kind);
+        }
+      }
+    }
+  }
+
+  /**
+   * Synchronizes the WebMIDI port list into hardware-editor plugins (`blood_dsp_v1_hw_sync_ports`).
+   */
+  syncHwPorts(portNames) {
+    if (!this.hasHwMidi || typeof this.ex.blood_dsp_v1_hw_sync_ports !== "function") return;
+    const chunks = [];
+    let total = 0;
+    for (const raw of portNames) {
+      const b = UTF8_ENCODER.encode(String(raw));
+      if (total + b.length + 1 > this._namesCap) break;
+      chunks.push(b);
+      total += b.length + 1;
+    }
+    const dst = new Uint8Array(this.ex.memory.buffer, this._namesPtr, total);
+    let pos = 0;
+    for (const b of chunks) {
+      dst.set(b, pos);
+      pos += b.length;
+      dst[pos++] = 0;
+    }
+    this.ex.blood_dsp_v1_hw_sync_ports(this.sharedHandle, chunks.length, this._namesPtr, total);
+    if (this.canvas) this.renderNow(false);
+  }
+
+  getSelectedHwPort() {
+    if (!this.hasHwMidi || typeof this.ex.blood_dsp_v1_hw_get_selected_port !== "function") return 0;
+    if (this.ex.blood_dsp_v1_hw_get_selected_port(this.sharedHandle, this._portIdxPtr) > 0) {
+      return new DataView(this.ex.memory.buffer).getUint32(this._portIdxPtr, true);
+    }
+    return 0;
+  }
+
+  /**
+   * Pushes an incoming WebMIDI SysEx frame into the Blood hardware editor (`blood_dsp_v1_hw_push_rx_sysex`).
+   */
+  pushRxSysEx(bytes) {
+    if (!this.hasHwMidi || typeof this.ex.blood_dsp_v1_hw_push_rx_sysex !== "function") return false;
+    const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (src.length === 0 || src.length > this._syxCap) return false;
+    new Uint8Array(this.ex.memory.buffer, this._syxBufPtr, src.length).set(src);
+    const rc = this.ex.blood_dsp_v1_hw_push_rx_sysex(this.sharedHandle, this._syxBufPtr, src.length);
+    this._afterInteraction();
+    return rc === 1;
+  }
+
+  /**
+   * Imports a `.syx` patch or bank file selected via `<input type="file">`.
+   */
+  importSyxBytes(bytes) {
+    if (!this.hasHwMidi || typeof this.ex.blood_dsp_v1_hw_apply_imported_syx !== "function") return false;
+    const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (src.length === 0 || src.length > this._syxCap) return false;
+    new Uint8Array(this.ex.memory.buffer, this._syxBufPtr, src.length).set(src);
+    const rc = this.ex.blood_dsp_v1_hw_apply_imported_syx(this.sharedHandle, this._syxBufPtr, src.length);
+    this._afterInteraction();
+    return rc > 0;
+  }
+
+  /**
+   * Builds a `.syx` export payload (`BLOOD_FILE_ACTION_EXPORT_SYX` or `BLOOD_FILE_ACTION_BACKUP_BANK`).
+   */
+  buildExportSyx(kind = BLOOD_FILE_ACTION_EXPORT_SYX) {
+    if (!this.hasHwMidi || typeof this.ex.blood_dsp_v1_hw_build_export_syx !== "function") return null;
+    const rc = this.ex.blood_dsp_v1_hw_build_export_syx(
+      this.sharedHandle,
+      kind,
+      this._syxBufPtr,
+      this._syxCap,
+      this._syxLenPtr
+    );
+    if (rc <= 0) return null;
+    const len = new DataView(this.ex.memory.buffer).getUint32(this._syxLenPtr, true);
+    if (len === 0) return null;
+    return new Uint8Array(this.ex.memory.buffer, this._syxBufPtr, len).slice();
+  }
+
+  _afterInteraction() {
+    this._drainMidi();
+    this._drainHw();
+    this._syncParams(false);
+    if (this.canvas) this.renderNow(false);
+  }
+
   renderNow(force = false) {
     const changed = this.ex.blood_dsp_v1_gui_build_canvas(
       this.sharedHandle,
@@ -447,12 +649,15 @@ export class BloodCanvas2DHost {
     );
     const dv = new DataView(this.ex.memory.buffer);
     const cur = dv.getUint32(this._cursorPtr, true);
-    this.canvas.style.cursor = CURSOR_CSS[cur < CURSOR_CSS.length ? cur : 0];
+    if (this.canvas) {
+      this.canvas.style.cursor = CURSOR_CSS[cur < CURSOR_CSS.length ? cur : 0];
+    }
     if (changed > 0 || force) {
       const cmdsLen = dv.getUint32(this._cmdsLenPtr, true);
       const segsLen = dv.getUint32(this._segsLenPtr, true);
       const textLen = dv.getUint32(this._textLenPtr, true);
-      if (cmdsLen > 0) {
+      this.lastCmdCount = cmdsLen;
+      if (cmdsLen > 0 && this.ctx) {
         this.ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
         renderBloodCanvas2D(
           this.ctx,
@@ -463,72 +668,87 @@ export class BloodCanvas2DHost {
         );
       }
     }
+    return changed;
+  }
+
+  tick(dtMs) {
+    if (typeof this.ex.blood_dsp_v1_hw_tick === "function") {
+      this.ex.blood_dsp_v1_hw_tick(this.sharedHandle, dtMs);
+    }
+    this._drainMidi();
+    this._drainHw();
+    this._syncParams(false);
+    if (this.canvas) this.renderNow(false);
   }
 
   startLoop() {
-    const tick = (now) => {
+    const step = (now) => {
       const dt = Math.max(1, Math.min(100, Math.round(now - this._lastTickMs)));
       this._lastTickMs = now;
-      if (typeof this.ex.blood_dsp_v1_hw_tick === "function") {
-        this.ex.blood_dsp_v1_hw_tick(this.sharedHandle, dt);
-      }
-      this._drainMidi();
-      this.renderNow(false);
-      this._raf = requestAnimationFrame(tick);
+      this.tick(dt);
+      this._raf = requestAnimationFrame(step);
     };
-    this._raf = requestAnimationFrame(tick);
+    this._raf = requestAnimationFrame(step);
+  }
+
+  /**
+   * Injects a synthetic pointer event (also useful for headless Node testing).
+   */
+  sendPointer(kind, x, y, delta = 0, mods = 0) {
+    this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, kind, x, y, delta, mods);
+    this._afterInteraction();
   }
 
   _bindEvents() {
     const c = this.canvas;
+    const sig = this._ac ? { signal: this._ac.signal } : undefined;
+
     c.addEventListener("pointerdown", (ev) => {
       c.focus();
-      c.setPointerCapture(ev.pointerId);
+      try { c.setPointerCapture(ev.pointerId); } catch {}
       const { x, y } = this._coords(ev);
       if (ev.button === 2) {
         this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_RIGHT_DOWN, x, y, 0, this._mods(ev));
       } else {
         this._pointerDown = true;
         const now = performance.now();
-        const isDbl = (now - this._lastDownTime) < 350 && Math.hypot(x - this._lastDownX, y - this._lastDownY) < 6;
+        const isDbl = (now - this._lastDownTime) < 320 && Math.hypot(x - this._lastDownX, y - this._lastDownY) < 6;
         this._lastDownTime = isDbl ? 0 : now;
         this._lastDownX = x;
         this._lastDownY = y;
         const kind = isDbl ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
         this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, kind, x, y, 0, this._mods(ev));
       }
-      this._drainMidi();
-      this.renderNow(false);
-    });
+      this._afterInteraction();
+    }, sig);
 
     c.addEventListener("pointermove", (ev) => {
       const { x, y } = this._coords(ev);
       const kind = this._pointerDown ? BLOOD_PTR_DRAG : BLOOD_PTR_MOVE;
       this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, kind, x, y, 0, this._mods(ev));
       if (this._pointerDown) {
-        this._drainMidi();
+        this._afterInteraction();
+      } else {
         this.renderNow(false);
       }
-    });
+    }, sig);
 
     c.addEventListener("pointerup", (ev) => {
       if (!this._pointerDown) return;
       this._pointerDown = false;
       const { x, y } = this._coords(ev);
       this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_UP, x, y, 0, this._mods(ev));
-      this._drainMidi();
-      this.renderNow(false);
-    });
+      this._afterInteraction();
+    }, sig);
 
-    c.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    c.addEventListener("contextmenu", (ev) => ev.preventDefault(), sig);
 
     c.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       const { x, y } = this._coords(ev);
       this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_SCROLL, x, y, -ev.deltaY * 0.05, this._mods(ev));
-      this._drainMidi();
-      this.renderNow(false);
-    }, { passive: false });
+      this._afterInteraction();
+    }, sig ? { passive: false, signal: this._ac.signal } : { passive: false });
 
     c.addEventListener("keydown", (ev) => {
       if (typeof this.ex.blood_dsp_v1_gui_key !== "function") return;
@@ -551,15 +771,16 @@ export class BloodCanvas2DHost {
         const consumed = this.ex.blood_dsp_v1_gui_key(this.sharedHandle, kind, cp, this._mods(ev));
         if (consumed > 0) {
           ev.preventDefault();
-          this._drainMidi();
-          this.renderNow(false);
+          ev.stopPropagation();
+          this._afterInteraction();
         }
       }
-    });
+    }, sig);
   }
 
   destroy() {
     if (this._raf) cancelAnimationFrame(this._raf);
+    if (this._ac) this._ac.abort();
     this.ex.blood_dsp_v1_destroy(this._handlesPtr);
   }
 }
