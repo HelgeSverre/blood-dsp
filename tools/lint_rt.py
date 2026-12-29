@@ -32,6 +32,7 @@ PURE_PACKAGES = [
     ROOT / "examples" / "nineohnine",
     ROOT / "examples" / "spectral_afterimage",
     ROOT / "examples" / "awakth",
+    ROOT / "examples" / "virus_editor",
 ]
 
 ALL_SOURCE_DIRS = [

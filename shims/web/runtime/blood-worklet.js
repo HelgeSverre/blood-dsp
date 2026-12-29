@@ -271,7 +271,7 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
 
     // Transport struct (flags@0, tempo_bpm@8, song_pos_beats@24)
     this._u8.fill(0, this._trPtr, this._trPtr + 96);
-    dv.setUint32(this._trPtr + 0, (1 << 0) | (1 << 1) | (this._playing ? (1 << 3) : 0), true);
+    dv.setUint32(this._trPtr + 0, (1 << 0) | (1 << 1) | (this._playing ? (1 << 4) : 0), true);
     dv.setFloat64(this._trPtr + 8, this._tempoBpm, true);
     dv.setFloat64(this._trPtr + 24, this._songPosBeats, true);
 

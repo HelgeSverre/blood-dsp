@@ -161,6 +161,8 @@ typedef struct BloodStreamV1 {
 _Static_assert(sizeof(BloodAudioBusPtrsV1) == 32, "wasm32 BloodAudioBusPtrsV1 must be 32 B");
 _Static_assert(offsetof(BloodAudioBusPtrsV1, channel_count) == 16, "wasm32 channel_count offset 16");
 _Static_assert(offsetof(BloodAudioBusPtrsV1, constant_mask) == 24, "wasm32 constant_mask offset 24");
+_Static_assert(sizeof(BloodEventV1) == 80, "wasm32 BloodEventV1 must be 80 B");
+_Static_assert(offsetof(BloodEventV1, sysex_ptr) == 76, "wasm32 BloodEventV1.sysex_ptr offset 76");
 _Static_assert(sizeof(BloodStreamV1) == 12, "wasm32 BloodStreamV1 must be 12 B");
 #else
 _Static_assert(sizeof(BloodAudioBusPtrsV1) == 48, "64-bit BloodAudioBusPtrsV1 must be 48 B");

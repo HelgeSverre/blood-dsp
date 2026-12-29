@@ -9,117 +9,133 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld"
 lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
 pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
 
+bundles := "Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage Awakth VirusEditor"
+
 [private]
 default:
     @just --list --unsorted
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build all reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
+# Build all 8 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
 [group('build')]
 build: build-core
-    mkdir -p build/m1 output/Gain.lv2 output/Reverberb.lv2 output/ThreeOhThree.lv2 output/PathogenSuite.lv2 output/NineOhNine.lv2 output/SpectralAfterimage.lv2
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/m1 build/gen
+    plugin_specs=(
+      "Gain:gain:examples/gain/plugin.json:gain.dylib:bloodgain:build/m0/libgain_core.a"
+      "Reverberb:reverberb:examples/reverberb/plugin.json:reverberb.dylib:bloodrvrb:build/m2/libreverberb_core.a"
+      "ThreeOhThree:threeohthree:examples/threeohthree/plugin.json:threeohthree.dylib:blood303:build/m2/libthreeohthree_core.a"
+      "PathogenSuite:pathogen_suite:examples/pathogen_suite_entry/plugin.json:pathogen_suite.dylib:bloodptgn:build/m3/libpathogen_suite_core.a"
+      "NineOhNine:nineohnine:examples/nineohnine/plugin.json:nineohnine.dylib:blood909:build/m4/libnineohnine_core.a"
+      "SpectralAfterimage:spectral_afterimage:examples/spectral_afterimage/plugin.json:spectral_afterimage.dylib:bloodspaf:build/m4/libspectral_afterimage_core.a"
+      "Awakth:awakth:examples/awakth/plugin.json:awakth.dylib:bloodawkt:build/m5/libawakth_core.a"
+      "VirusEditor:virus_editor:examples/virus_editor/plugin.json:virus_editor.dylib:bloodvirs:build/m5/libvirus_editor_core.a"
+    )
+    for spec in "${plugin_specs[@]}"; do
+      IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
+      python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+        --emit-c-header "build/gen/${slug}_profile.h" \
+        --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib"
+    done
     bash scripts/fetch_m1_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
     cmake -S shims/clap_wrapper -B build/m1/clap-wrapper-build -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build/m1/clap-wrapper-build --target blood_all_plugins
-    for p in Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage; do \
-      codesign --force --sign - --timestamp=none "output/${p}.clap" "output/${p}.vst3" "output/${p}.component"; \
+    for spec in "${plugin_specs[@]}"; do
+      IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
+      python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+        --emit-presets "output/${bname}.clap/Contents/Resources/Presets"
     done
-    # LV2 bundles (auto-generated TTL + strict single-symbol dylibs)
-    python3 tools/gen_lv2_ttl.py --plugin gain --out-dir output/Gain.lv2 --binary gain.dylib
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_PLUGIN_PROFILE=1 -DBLOOD_RT_PREFIX=bloodgain -dynamiclib \
-      -I "$(brew --prefix lv2)/include" -I shims/include \
-      shims/lv2/lv2_adapter.c build/m0/libgain_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor -o output/Gain.lv2/gain.dylib
-    python3 tools/gen_lv2_ttl.py --plugin reverberb --out-dir output/Reverberb.lv2 --binary reverberb.dylib
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_PLUGIN_PROFILE=2 -DBLOOD_RT_PREFIX=bloodrvrb -dynamiclib \
-      -I "$(brew --prefix lv2)/include" -I shims/include \
-      shims/lv2/lv2_adapter.c build/m2/libreverberb_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor -o output/Reverberb.lv2/reverberb.dylib
-    python3 tools/gen_lv2_ttl.py --plugin threeohthree --out-dir output/ThreeOhThree.lv2 --binary threeohthree.dylib
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_PLUGIN_PROFILE=3 -DBLOOD_RT_PREFIX=blood303 -dynamiclib \
-      -I "$(brew --prefix lv2)/include" -I shims/include \
-      shims/lv2/lv2_adapter.c build/m2/libthreeohthree_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor -o output/ThreeOhThree.lv2/threeohthree.dylib
-    python3 tools/gen_lv2_ttl.py --plugin pathogen-suite --out-dir output/PathogenSuite.lv2 --binary pathogen_suite.dylib
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_PLUGIN_PROFILE=4 -DBLOOD_RT_PREFIX=bloodptgn -dynamiclib \
-      -I "$(brew --prefix lv2)/include" -I shims/include \
-      shims/lv2/lv2_adapter.c build/m3/libpathogen_suite_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor -o output/PathogenSuite.lv2/pathogen_suite.dylib
-    python3 tools/gen_lv2_ttl.py --plugin nineohnine --out-dir output/NineOhNine.lv2 --binary nineohnine.dylib
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_PLUGIN_PROFILE=5 -DBLOOD_RT_PREFIX=blood909 -dynamiclib \
-      -I "$(brew --prefix lv2)/include" -I shims/include \
-      shims/lv2/lv2_adapter.c build/m4/libnineohnine_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor -o output/NineOhNine.lv2/nineohnine.dylib
-    python3 tools/gen_lv2_ttl.py --plugin spectral-afterimage --out-dir output/SpectralAfterimage.lv2 --binary spectral_afterimage.dylib
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-      -DBLOOD_PLUGIN_PROFILE=6 -DBLOOD_RT_PREFIX=bloodspaf -dynamiclib \
-      -I "$(brew --prefix lv2)/include" -I shims/include \
-      shims/lv2/lv2_adapter.c build/m4/libspectral_afterimage_core.a \
-      -Wl,-exported_symbol,_lv2_descriptor -o output/SpectralAfterimage.lv2/spectral_afterimage.dylib
-    codesign --force --sign - --timestamp=none \
-      output/Gain.lv2/gain.dylib output/Reverberb.lv2/reverberb.dylib \
-      output/ThreeOhThree.lv2/threeohthree.dylib output/PathogenSuite.lv2/pathogen_suite.dylib \
-      output/NineOhNine.lv2/nineohnine.dylib output/SpectralAfterimage.lv2/spectral_afterimage.dylib
-    # Standalone miniaudio host
+    for p in {{bundles}}; do
+      codesign --force --sign - --timestamp=none "output/${p}.clap" "output/${p}.vst3" "output/${p}.component"
+    done
+    lv2_inc="$(brew --prefix lv2)/include"
+    for spec in "${plugin_specs[@]}"; do
+      IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
+      hdr="$(pwd)/build/gen/${slug}_profile.h"
+      "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
+        -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -dynamiclib \
+        -I "$lv2_inc" -I shims/include shims/lv2/lv2_adapter.c "$core" \
+        -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
+      codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
+    done
     "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodgain -I build/deps/miniaudio -I shims/include \
       shims/standalone/standalone_main.c build/m0/libgain_core.a \
       -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
       -lpthread -lm -o output/blood_dsp_gain_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodvirs \
+      -DBLOOD_STANDALONE_TITLE="\"Blood DSP — Access Virus Editor\"" \
+      -I shims/include shims/standalone/blood_standalone_gui_macos.m build/m5/libvirus_editor_core.a \
+      -framework Cocoa -framework CoreGraphics -lpthread -lm \
+      -o output/blood_dsp_virus_editor_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_virus_editor_standalone
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
 build-core: _preflight
-    mkdir -p build/m0 build/m2 build/m3 build/m4
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/m0 build/m2 build/m3 build/m4 build/m5
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols \
       --emit cdylib --rt-prefix bloodgain --emit-header build/m0/gain_native.h -o build/m0/libgain_core.dylib
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols \
       --emit staticlib --rt-prefix bloodgain -o build/m0/libgain_core.a
     BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build gain_entry --release \
       --target wasm32-unknown --emit cdylib --rt-prefix bloodgain --emit-header build/m0/gain_wasm32.h -o build/m0/gain_core.wasm
-    BLOOD_CC="{{blood_cc}}" blood build reverberb_entry --release --symbols \
-      --emit cdylib --rt-prefix bloodrvrb -o build/m2/libreverberb_core.dylib
-    BLOOD_CC="{{blood_cc}}" blood build reverberb_entry --release --symbols \
-      --emit staticlib --rt-prefix bloodrvrb -o build/m2/libreverberb_core.a
-    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build reverberb_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix bloodrvrb -o build/m2/reverberb_core.wasm
-    BLOOD_CC="{{blood_cc}}" blood build threeohthree_entry --release --symbols \
-      --emit cdylib --rt-prefix blood303 -o build/m2/libthreeohthree_core.dylib
-    BLOOD_CC="{{blood_cc}}" blood build threeohthree_entry --release --symbols \
-      --emit staticlib --rt-prefix blood303 -o build/m2/libthreeohthree_core.a
-    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build threeohthree_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix blood303 -o build/m2/threeohthree_core.wasm
-    BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols \
-      --emit cdylib --rt-prefix bloodptgn -o build/m3/libpathogen_suite_core.dylib
-    BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols \
-      --emit staticlib --rt-prefix bloodptgn -o build/m3/libpathogen_suite_core.a
-    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build pathogen_suite_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix bloodptgn -o build/m3/pathogen_suite_core.wasm
-    BLOOD_CC="{{blood_cc}}" blood build nineohnine_entry --release --symbols \
-      --emit cdylib --rt-prefix blood909 -o build/m4/libnineohnine_core.dylib
-    BLOOD_CC="{{blood_cc}}" blood build nineohnine_entry --release --symbols \
-      --emit staticlib --rt-prefix blood909 -o build/m4/libnineohnine_core.a
-    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build nineohnine_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix blood909 -o build/m4/nineohnine_core.wasm
-    BLOOD_CC="{{blood_cc}}" blood build spectral_afterimage_entry --release --symbols \
-      --emit cdylib --rt-prefix bloodspaf -o build/m4/libspectral_afterimage_core.dylib
-    BLOOD_CC="{{blood_cc}}" blood build spectral_afterimage_entry --release --symbols \
-      --emit staticlib --rt-prefix bloodspaf -o build/m4/libspectral_afterimage_core.a
-    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build spectral_afterimage_entry --release \
-      --target wasm32-unknown --emit cdylib --rt-prefix bloodspaf -o build/m4/spectral_afterimage_core.wasm
+    core_specs=(
+      "reverberb_entry:m2:reverberb:bloodrvrb"
+      "threeohthree_entry:m2:threeohthree:blood303"
+      "pathogen_suite_entry:m3:pathogen_suite:bloodptgn"
+      "nineohnine_entry:m4:nineohnine:blood909"
+      "spectral_afterimage_entry:m4:spectral_afterimage:bloodspaf"
+      "awakth_entry:m5:awakth:bloodawkt"
+      "virus_editor_entry:m5:virus_editor:bloodvirs"
+    )
+    for spec in "${core_specs[@]}"; do
+      IFS=: read -r pkg dir name pfx <<< "$spec"
+      BLOOD_CC="{{blood_cc}}" blood build "$pkg" --release --symbols --emit cdylib --rt-prefix "$pfx" -o "build/${dir}/lib${name}_core.dylib"
+      BLOOD_CC="{{blood_cc}}" blood build "$pkg" --release --symbols --emit staticlib --rt-prefix "$pfx" -o "build/${dir}/lib${name}_core.a"
+      BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$pkg" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "build/${dir}/${name}_core.wasm"
+    done
+
+# Build Web bundles (WAM 2.0 + zero-import WCLAP32)
+[group('build')]
+build-web: build-core
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/gen output/wam2 output/wclap
+    web_specs=(
+      "gain:examples/gain/plugin.json:build/m0/gain_core.wasm:gain_entry:bloodgain"
+      "reverberb:examples/reverberb/plugin.json:build/m2/reverberb_core.wasm:reverberb_entry:bloodrvrb"
+      "threeohthree:examples/threeohthree/plugin.json:build/m2/threeohthree_core.wasm:threeohthree_entry:blood303"
+      "pathogen_suite:examples/pathogen_suite_entry/plugin.json:build/m3/pathogen_suite_core.wasm:pathogen_suite_entry:bloodptgn"
+      "nineohnine:examples/nineohnine/plugin.json:build/m4/nineohnine_core.wasm:nineohnine_entry:blood909"
+      "spectral_afterimage:examples/spectral_afterimage/plugin.json:build/m4/spectral_afterimage_core.wasm:spectral_afterimage_entry:bloodspaf"
+      "awakth:examples/awakth/plugin.json:build/m5/awakth_core.wasm:awakth_entry:bloodawkt"
+      "virus_editor:examples/virus_editor/plugin.json:build/m5/virus_editor_core.wasm:virus_editor_entry:bloodvirs"
+    )
+    for spec in "${web_specs[@]}"; do
+      IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
+      python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+        --emit-c-header "build/gen/${slug}_profile.h" \
+        --emit-wam2 output/wam2 --wasm "$wasm"
+    done
+    bash shims/web/wclap/build_wclap.sh
+
+# Package staged plugins into installers (pkg, dmg, or tarball)
+[group('build')]
+package installer="tarball" out="output/dist": build
+    python3 tools/package_release.py --installer "{{installer}}" --out-dir "{{out}}"
 
 # Remove build and output artifacts (keeps build/deps)
 [group('build')]
 clean:
-    rm -rf build/m0 build/m1 build/m2 build/m3 build/m4 output
+    rm -rf build/gen build/m0 build/m1 build/m2 build/m3 build/m4 build/m5 output
 
 # ── run ───────────────────────────────────────────────────────────────
 
@@ -127,6 +143,11 @@ clean:
 [group('run')]
 standalone *args: build
     output/blood_dsp_gain_standalone "$@"
+
+# Build and launch the interactive Access Virus Editor standalone GUI
+[group('run')]
+virus-editor *args: build
+    output/blood_dsp_virus_editor_standalone "$@"
 
 # ── check ─────────────────────────────────────────────────────────────
 
@@ -161,14 +182,14 @@ fuzz secs="5s": _preflight
 
 # ── validate ──────────────────────────────────────────────────────────
 
-# Validate all plugin formats (CLAP, VST3, AUv2, LV2) across all reference plugins & suites
+# Validate all plugin formats (CLAP, VST3, AUv2, LV2) across all 8 bundles
 [group('validate')]
 validate: validate-clap validate-vst3 validate-au validate-lv2
 
 # Validate CLAP bundles with clap-validator and symbol-export checks
 [group('validate')]
 validate-clap: build
-    for p in Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage; do \
+    for p in {{bundles}}; do \
       test "$(nm -gU "output/${p}.clap/Contents/MacOS/${p}" | wc -l | tr -d ' ')" -eq 1; \
       clap-validator validate "output/${p}.clap"; \
     done
@@ -176,7 +197,7 @@ validate-clap: build
 # Validate VST3 bundles with pluginval (strictness 10)
 [group('validate')]
 validate-vst3: build
-    for p in Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage; do \
+    for p in {{bundles}}; do \
       "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "output/${p}.vst3"; \
     done
 
@@ -184,7 +205,7 @@ validate-vst3: build
 [group('validate')]
 validate-au: build
     mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
-    for p in Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage; do \
+    for p in {{bundles}}; do \
       plist="$(plutil -p "output/${p}.component/Contents/Info.plist")"; \
       echo "$plist" | grep -q '"sandboxSafe" => 1' || { echo "ERROR: ${p} AUv2 sandboxSafe missing!" >&2; exit 1; }; \
       if echo "$plist" | grep -q 'resourceUsage'; then echo "ERROR: ${p} AUv2 plist contains resourceUsage!" >&2; exit 1; fi; \
@@ -192,39 +213,39 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    auval -v aufx Gain BlDs -strict
-    auval -v aufx Rvrb BlDs -strict
-    auval -v aumu 303B BlDs -strict
-    auval -v aufx Pfx1 BlDs -strict
-    auval -v aumi Par1 BlDs -strict
-    auval -v aumu N9o9 BlDs -strict
-    auval -v aufx SpAf BlDs -strict
-    for p in Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aumu:303B" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:VirE" "aumf:VirB"; do \
+      IFS=: read -r ty sub <<< "$au"; \
+      auval -v "$ty" "$sub" BlDs -strict; \
+    done
+    for p in {{bundles}}; do \
       "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
 
 # Validate LV2 bundles with sord_validate and lv2lint
 [group('validate')]
 validate-lv2: build
-    @test "$(nm -gU output/Gain.lv2/gain.dylib | wc -l | tr -d ' ')" -eq 1
-    @test "$(nm -gU output/Reverberb.lv2/reverberb.dylib | wc -l | tr -d ' ')" -eq 1
-    @test "$(nm -gU output/ThreeOhThree.lv2/threeohthree.dylib | wc -l | tr -d ' ')" -eq 1
-    @test "$(nm -gU output/PathogenSuite.lv2/pathogen_suite.dylib | wc -l | tr -d ' ')" -eq 1
-    @test "$(nm -gU output/NineOhNine.lv2/nineohnine.dylib | wc -l | tr -d ' ')" -eq 1
-    @test "$(nm -gU output/SpectralAfterimage.lv2/spectral_afterimage.dylib | wc -l | tr -d ' ')" -eq 1
-    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/Gain.lv2/*.ttl
-    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/Reverberb.lv2/*.ttl
-    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/ThreeOhThree.lv2/*.ttl
-    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/PathogenSuite.lv2/*.ttl
-    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/NineOhNine.lv2/*.ttl
-    sord_validate "$(brew --prefix lv2)"/lib/lv2/*/*.ttl output/SpectralAfterimage.lv2/*.ttl
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/Gain.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-gain
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/Reverberb.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-reverberb
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/ThreeOhThree.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-threeohthree
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/PathogenSuite.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-pathogen-fx
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/PathogenSuite.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-pathogen-arp
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/NineOhNine.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-nineohnine
-    LV2_PATH="$(brew --prefix lv2)/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/SpectralAfterimage.lv2/" -Ewarn https://helge.audio/plugins/blood-dsp-spectral-afterimage
+    #!/usr/bin/env bash
+    set -euo pipefail
+    lv2_pfx="$(brew --prefix lv2)"
+    lv2_bins=(
+      "Gain:gain.dylib:blood-dsp-gain"
+      "Reverberb:reverberb.dylib:blood-dsp-reverberb"
+      "ThreeOhThree:threeohthree.dylib:blood-dsp-threeohthree"
+      "PathogenSuite:pathogen_suite.dylib:blood-dsp-pathogen-fx,blood-dsp-pathogen-arp"
+      "NineOhNine:nineohnine.dylib:blood-dsp-nineohnine"
+      "SpectralAfterimage:spectral_afterimage.dylib:blood-dsp-spectral-afterimage"
+      "Awakth:awakth.dylib:blood-dsp-awakth"
+      "VirusEditor:virus_editor.dylib:blood-dsp-virus-editor,blood-dsp-virus-bridge"
+    )
+    for spec in "${lv2_bins[@]}"; do
+      IFS=: read -r bname dylib uris <<< "$spec"
+      test "$(nm -gU "output/${bname}.lv2/${dylib}" | wc -l | tr -d ' ')" -eq 1
+      sord_validate "${lv2_pfx}"/lib/lv2/*/*.ttl "output/${bname}.lv2"/*.ttl
+      IFS=, read -ra ulist <<< "$uris"
+      for u in "${ulist[@]}"; do
+        LV2_PATH="${lv2_pfx}/lib/lv2" "{{lv2lint_bin}}" -I "$(pwd)/output/${bname}.lv2/" -Ewarn "https://helge.audio/plugins/${u}"
+      done
+    done
 
 # ── helpers ───────────────────────────────────────────────────────────
 
