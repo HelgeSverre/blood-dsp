@@ -36,9 +36,15 @@ build: build-core
     )
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
-      python3 tools/gen_plugin_meta.py --manifest "$manifest" \
-        --emit-c-header "build/gen/${slug}_profile.h" \
-        --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib"
+      if [[ "$bname" != "Gain" ]]; then
+        python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+          --emit-c-header "build/gen/${slug}_profile.h" \
+          --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib" --lv2-ui-binary "${slug}_ui.dylib"
+      else
+        python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+          --emit-c-header "build/gen/${slug}_profile.h" \
+          --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib"
+      fi
     done
     bash scripts/fetch_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
@@ -62,6 +68,21 @@ build: build-core
         -I "$lv2_inc" -I shims/include shims/lv2/lv2_adapter.c "$core" \
         -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
+      if [[ "$bname" != "Gain" ]]; then
+        key_def="-DBLOOD_UI_NO_KEY=1"
+        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" ]]; then
+          key_def="-DBLOOD_UI_KEY_INPUT=1"
+        fi
+        "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
+          -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" "$key_def" -dynamiclib \
+          -I "$lv2_inc" -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
+          shims/lv2/lv2_ui_macos.m \
+          shims/clap_entry/blood_clap_gui_macos.m shims/ui_native/blood_ui_macos.m "$core" \
+          -framework Cocoa -framework CoreGraphics -framework CoreText -lpthread -lm \
+          -Wl,-exported_symbol,_lv2ui_descriptor \
+          -o "output/${bname}.lv2/${slug}_ui.dylib"
+        codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
+      fi
     done
     just _standalone-gain _standalone-reverberb _standalone-threeohthree _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody
 
@@ -123,6 +144,42 @@ build-web: build-core
 [group('build')]
 package installer="tarball" out="output/dist": build
     python3 tools/package_release.py --installer "{{installer}}" --out-dir "{{out}}"
+
+# Install all 9 Blood DSP bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/
+[group('build')]
+install: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "$HOME/Library/Audio/Plug-Ins/CLAP" \
+             "$HOME/Library/Audio/Plug-Ins/VST3" \
+             "$HOME/Library/Audio/Plug-Ins/Components" \
+             "$HOME/Library/Audio/Plug-Ins/LV2"
+    for p in {{bundles}}; do
+      rm -rf "$HOME/Library/Audio/Plug-Ins/CLAP/${p}.clap" \
+             "$HOME/Library/Audio/Plug-Ins/VST3/${p}.vst3" \
+             "$HOME/Library/Audio/Plug-Ins/Components/${p}.component" \
+             "$HOME/Library/Audio/Plug-Ins/LV2/${p}.lv2"
+      cp -R "output/${p}.clap"      "$HOME/Library/Audio/Plug-Ins/CLAP/${p}.clap"
+      cp -R "output/${p}.vst3"      "$HOME/Library/Audio/Plug-Ins/VST3/${p}.vst3"
+      cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"
+      cp -R "output/${p}.lv2"       "$HOME/Library/Audio/Plug-Ins/LV2/${p}.lv2"
+    done
+    killall -9 AudioComponentRegistrar 2>/dev/null || true
+    echo "[OK] Installed all 9 Blood DSP bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/"
+
+# Remove Blood DSP bundles from ~/Library/Audio/Plug-Ins/ (leaves other plugins untouched)
+[group('build')]
+uninstall:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for p in {{bundles}}; do
+      rm -rf "$HOME/Library/Audio/Plug-Ins/CLAP/${p}.clap" \
+             "$HOME/Library/Audio/Plug-Ins/VST3/${p}.vst3" \
+             "$HOME/Library/Audio/Plug-Ins/Components/${p}.component" \
+             "$HOME/Library/Audio/Plug-Ins/LV2/${p}.lv2"
+    done
+    killall -9 AudioComponentRegistrar 2>/dev/null || true
+    echo "[OK] Removed Blood DSP bundles from ~/Library/Audio/Plug-Ins/"
 
 # Remove build and output artifacts (keeps build/deps)
 [group('build')]

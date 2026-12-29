@@ -36,6 +36,8 @@ bool blood_clap_gui_mac_get_size(BloodClapGuiMac *gui, uint32_t *out_w, uint32_t
 bool blood_clap_gui_mac_set_parent(BloodClapGuiMac *gui, void *parent_nsview);
 bool blood_clap_gui_mac_show(BloodClapGuiMac *gui);
 bool blood_clap_gui_mac_hide(BloodClapGuiMac *gui);
+void *blood_clap_gui_mac_get_view(BloodClapGuiMac *gui);
+void blood_clap_gui_mac_idle(BloodClapGuiMac *gui);
 
 #ifdef __cplusplus
 }

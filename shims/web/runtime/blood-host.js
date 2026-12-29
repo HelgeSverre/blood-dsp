@@ -156,6 +156,15 @@ export async function createBloodPluginNode(audioCtx, config) {
     loadState(bytes) {
       node.port.postMessage({ type: "loadState", bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) });
     },
+    dispose() {
+      midiListeners.clear();
+      faultListeners.clear();
+      rtStatusListeners.clear();
+      try { node.port.postMessage({ type: "dispose" }); } catch {}
+      try { node.port.onmessage = null; } catch {}
+      try { node.disconnect(); } catch {}
+      if (dummySink) { try { dummySink.disconnect(); } catch {} }
+    },
     onRtStatus(fn) {
       rtStatusListeners.add(fn);
       return () => rtStatusListeners.delete(fn);

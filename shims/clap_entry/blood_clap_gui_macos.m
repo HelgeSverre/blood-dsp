@@ -132,8 +132,10 @@ static void gui_drain_midi(BloodClapGuiMac *g) {
     if (!g) return;
     uint8_t batch[64][3];
     uint32_t count = 0u;
+#ifdef BLOOD_PLUGIN_HW_MIDI
     uint32_t sel_port = 0u;
     bool has_hw_port = false;
+#endif
 
     gui_shared_lock(g);
 #ifdef BLOOD_PLUGIN_HW_MIDI
@@ -547,7 +549,7 @@ BloodClapGuiMac *blood_clap_gui_mac_create(
     if (shared_mutex) pthread_mutex_lock(shared_mutex);
     int32_t sz_rc = blood_dsp_v1_gui_size(shared_handle, &w, &h);
     if (shared_mutex) pthread_mutex_unlock(shared_mutex);
-    if (sz_rc != 0 || w == 0u || h == 0u) {
+    if (sz_rc != BLOOD_OK || w == 0u || h == 0u) {
         return NULL;
     }
 
@@ -656,6 +658,20 @@ bool blood_clap_gui_mac_hide(BloodClapGuiMac *g) {
     gui_stop_timer(g);
     [g->view setHidden:YES];
     return true;
+}
+
+void *blood_clap_gui_mac_get_view(BloodClapGuiMac *g) {
+    if (!g || !g->view) return NULL;
+    g->attached = true;
+    g->visible = true;
+    gui_render_frame(g);
+    gui_start_timer(g);
+    return (__bridge void *)g->view;
+}
+
+void blood_clap_gui_mac_idle(BloodClapGuiMac *g) {
+    if (!g || !g->visible) return;
+    gui_tick_frame(g);
 }
 
 #endif /* __APPLE__ */

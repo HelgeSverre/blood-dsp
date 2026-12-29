@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference bundles (10 plugins total)** with **9 full 2× Retina `Canvas2D` GUIs** (`Bloody`, `Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, AUv3, LV2, macOS Standalone, WAM 2.0, and zero-import WCLAP32**, plus **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **Phase-2 zero-C++ Direct AUv2/VST3 shims**, and 3-OS GitHub Actions CI — backed by **84 passing tests** (including `@budget(0)` real-time checks) and strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint`).
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference bundles (10 plugins total)** with **9 full 2× Retina `Canvas2D` GUIs** (`Bloody`, `Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, out-of-process AUv3 (`auval -oop -strict`), LV2 (with pure out-of-process `ui:CocoaUI`), macOS Standalone, WAM 2.0, and zero-import WCLAP32**, plus **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends and **Phase-2 zero-C++ Direct C11 AUv2 (`auval -strict`) & VST3 (`pluginval` L10 w/ `IPlugView`) shims** — backed by **84 passing tests** (`--release`, ASan, TSan, UBSan, 199k VM fuzz cases), strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint -Ewarn`), Chromium Playwright verification (`just web-demo`), and **live DAW verification in Bitwig Studio, Ableton Live 12, and FL Studio 2026**.
 
 ---
 
@@ -78,8 +78,11 @@ just
 # Static RT-safety lint, workspace typecheck, and release + @budget(0) tests
 just lint && just check && just test
 
-# Build all 9 plugins (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0 & WCLAP32)
+# Build all 9 plugins (CLAP, VST3, AUv2, LV2 + CocoaUI, Standalone) + Web (WAM 2.0 & WCLAP32)
 just build && just build-web
+
+# Install all 9 bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/ for DAWs
+just install
 
 # Launch any of the 9 interactive 2× Retina standalone apps
 just bloody        # Bloody (B — Circulation Concept) 51-param Synth + Animated Angiogram

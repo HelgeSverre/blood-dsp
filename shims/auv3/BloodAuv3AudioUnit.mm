@@ -144,8 +144,8 @@ typedef struct Auv3DspState {
     };
     _parameterTree.implementorValueProvider = ^AUValue(AUParameter *param) {
         BloodAuv3AudioUnit *strongSelf = weakSelf;
-        if (!strongSelf) return param.value;
-        double v = (double)param.value;
+        if (!strongSelf) return 0.0f;
+        double v = 0.0;
         [strongSelf lockBloodShared];
         blood_dsp_v1_param_get(strongSelf->_dsp.handles.shared_handle, (uint32_t)param.address, &v);
         [strongSelf unlockBloodShared];
@@ -153,14 +153,14 @@ typedef struct Auv3DspState {
     };
     _parameterTree.implementorStringFromValueCallback = ^NSString *(AUParameter *param, const AUValue *valuePtr) {
         BloodAuv3AudioUnit *strongSelf = weakSelf;
-        AUValue val = valuePtr ? *valuePtr : param.value;
+        AUValue val = valuePtr ? *valuePtr : (strongSelf ? ({ double tmp = 0.0; [strongSelf lockBloodShared]; blood_dsp_v1_param_get(strongSelf->_dsp.handles.shared_handle, (uint32_t)param.address, &tmp); [strongSelf unlockBloodShared]; (AUValue)tmp; }) : 0.0f);
         if (!strongSelf) return [NSString stringWithFormat:@"%.2f", val];
         uint8_t buf[64];
         memset(buf, 0, sizeof(buf));
         [strongSelf lockBloodShared];
-        int32_t n = blood_dsp_v1_param_format(strongSelf->_dsp.handles.shared_handle, (uint32_t)param.address, (double)val, buf, sizeof(buf));
+        int32_t rc = blood_dsp_v1_param_format(strongSelf->_dsp.handles.shared_handle, (uint32_t)param.address, (double)val, buf, sizeof(buf));
         [strongSelf unlockBloodShared];
-        if (n > 0) return [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding] ?: @"";
+        if (rc == BLOOD_OK && buf[0] != '\0') return [NSString stringWithUTF8String:(const char *)buf] ?: @"";
         return [NSString stringWithFormat:@"%.2f", val];
     };
 

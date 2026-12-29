@@ -126,6 +126,12 @@ typedef struct BloodLv2Plugin {
     bool   state_restored_pending;
     float *last_param_port;
 
+    /* Shared UI synchronization & wait-free GUI -> RT MIDI ring */
+    pthread_mutex_t shared_mutex;
+    uint32_t        gui_midi_ring[64];
+    atomic_uint     gui_midi_w;
+    atomic_uint     gui_midi_r;
+
     /* Instance-owned RT scratch (zero RT heap allocation!) */
     BloodEventV1 in_events[BLOOD_LV2_MAX_EVENTS];
     BloodEventV1 out_events[BLOOD_LV2_MAX_EVENTS];
@@ -212,6 +218,9 @@ static LV2_Handle lv2_instantiate(
     p->pmap = compute_port_map(pr);
     p->sample_rate = sample_rate;
     p->max_frames = BLOOD_LV2_DEFAULT_MAXF;
+    pthread_mutex_init(&p->shared_mutex, NULL);
+    atomic_init(&p->gui_midi_w, 0u);
+    atomic_init(&p->gui_midi_r, 0u);
     p->urid_atom_sequence    = map->map(map->handle, LV2_ATOM__Sequence);
     p->urid_atom_chunk       = map->map(map->handle, LV2_ATOM__Chunk);
     p->urid_atom_int         = map->map(map->handle, LV2_ATOM__Int);
@@ -298,6 +307,7 @@ static void lv2_cleanup(LV2_Handle instance) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
     blood_dsp_v1_destroy(&p->handles);
+    pthread_mutex_destroy(&p->shared_mutex);
     free(p->param_ports);
     free(p->last_param_port);
     free(p);
@@ -402,6 +412,25 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
                 bev->midi_bytes[2] = (sz > 2u) ? msg[2] : 0u;
             }
         }
+    }
+
+    /* Drain lock-free MIDI from embedded LV2 CocoaUI keybed / buttons */
+    {
+        uint32_t r = atomic_load_explicit(&p->gui_midi_r, memory_order_relaxed);
+        uint32_t w = atomic_load_explicit(&p->gui_midi_w, memory_order_acquire);
+        while (r != w && ev_count < BLOOD_LV2_MAX_EVENTS) {
+            uint32_t packed = p->gui_midi_ring[r & 63u];
+            r++;
+            BloodEventV1 *bev = &p->in_events[ev_count++];
+            memset(bev, 0, sizeof(*bev));
+            bev->kind = BLOOD_EVT_MIDI1;
+            bev->sample_offset = 0u;
+            bev->port_index = 0;
+            bev->midi_bytes[0] = (uint8_t)(packed & 0xFFu);
+            bev->midi_bytes[1] = (uint8_t)((packed >> 8u) & 0xFFu);
+            bev->midi_bytes[2] = (uint8_t)((packed >> 16u) & 0xFFu);
+        }
+        atomic_store_explicit(&p->gui_midi_r, r, memory_order_release);
     }
 
     uint32_t proc_flags = 0u;
@@ -634,4 +663,36 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor *lv2_descriptor(uint32_t index) {
         g_lv2_descs_ready = true;
     }
     return (index < BLOOD_PLUGIN_PROFILE_COUNT) ? &g_lv2_descs[index] : NULL;
+}
+
+/* Internal in-bundle accessors used by `shims/lv2/lv2_ui_macos.m` (not exported). */
+uint64_t blood_lv2_shared_handle(LV2_Handle instance) {
+    BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
+    return p ? p->handles.shared_handle : 0u;
+}
+
+pthread_mutex_t *blood_lv2_shared_mutex(LV2_Handle instance) {
+    BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
+    return p ? &p->shared_mutex : NULL;
+}
+
+uint32_t blood_lv2_param_port_base(LV2_Handle instance) {
+    BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
+    return p ? p->pmap.param_base : 0u;
+}
+
+const BloodPluginProfile *blood_lv2_profile(LV2_Handle instance) {
+    BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
+    return p ? p->profile : NULL;
+}
+
+void blood_lv2_push_gui_midi(LV2_Handle instance, uint8_t st, uint8_t d1, uint8_t d2) {
+    BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
+    if (!p) return;
+    uint32_t w = atomic_load_explicit(&p->gui_midi_w, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&p->gui_midi_r, memory_order_acquire);
+    if ((w - r) < 64u) {
+        p->gui_midi_ring[w & 63u] = (uint32_t)st | ((uint32_t)d1 << 8u) | ((uint32_t)d2 << 16u);
+        atomic_store_explicit(&p->gui_midi_w, w + 1u, memory_order_release);
+    }
 }

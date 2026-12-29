@@ -117,6 +117,10 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (e) => {
       const msg = e.data;
       if (!msg || typeof msg !== "object") return;
+      if (msg.type === "dispose") {
+        this._disposed = true;
+        return;
+      }
       if (msg.type === "transport") {
         if (typeof msg.playing === "boolean") this._playing = msg.playing;
         if (typeof msg.tempoBpm === "number" && msg.tempoBpm > 1) this._tempoBpm = msg.tempoBpm;
@@ -252,6 +256,7 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
+    if (this._disposed) return false;
     const outBus0 = outputs[0];
     const frames = (outBus0 && outBus0[0]) ? outBus0[0].length : 128;
     if (this._faulted) {

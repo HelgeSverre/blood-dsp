@@ -269,7 +269,7 @@ def _ttl_filename(plugin: dict, idx: int) -> str:
     return f"{slug}.ttl"
 
 
-def emit_lv2_manifest(manifest: dict, binary_name: str) -> str:
+def emit_lv2_manifest(manifest: dict, binary_name: str, ui_binary_name: str | None = None) -> str:
     entries = []
     for idx, p in enumerate(manifest["plugins"]):
         ttl = _ttl_filename(p, idx)
@@ -280,15 +280,24 @@ def emit_lv2_manifest(manifest: dict, binary_name: str) -> str:
             f"    lv2:binary <{binary_name}> ;\n"
             f"    rdfs:seeAlso <{ttl}> ."
         )
+        if ui_binary_name:
+            entries.append(
+                f"<{p['lv2_uri']}#ui>\n"
+                f"    a ui:CocoaUI ;\n"
+                f"    ui:binary <{ui_binary_name}> ;\n"
+                f"    rdfs:seeAlso <{ttl}> ."
+            )
+    ui_pfx = "@prefix ui:   <http://lv2plug.in/ns/extensions/ui#> .\n" if ui_binary_name else ""
     return (
         "@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .\n"
-        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\n"
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+        + ui_pfx + "\n"
         + "\n\n".join(entries)
         + "\n"
     )
 
 
-def emit_lv2_plugin_ttl(p: dict) -> str:
+def emit_lv2_plugin_ttl(p: dict, has_ui: bool = False) -> str:
     uri = p["lv2_uri"]
     ports = []
     groups = []
@@ -471,6 +480,17 @@ def emit_lv2_plugin_ttl(p: dict) -> str:
     groups_block = ("\n\n".join(groups) + "\n\n") if groups else ""
     bus_props_block = ("\n".join(bus_props) + "\n") if bus_props else ""
     ports_block = " ,\n".join(ports)
+    ui_prefix = "@prefix ui:    <http://lv2plug.in/ns/extensions/ui#> .\n" if has_ui else ""
+    ui_link = f"    ui:ui <{uri}#ui> ;\n" if has_ui else ""
+    ui_decl = (
+        f"\n<{uri}#ui>\n"
+        f"    a ui:CocoaUI ;\n"
+        f"    lv2:optionalFeature ui:noUserResize ,\n"
+        f"                        ui:idleInterface ,\n"
+        f"                        ui:resize ,\n"
+        f"                        urid:map ;\n"
+        f"    lv2:extensionData ui:idleInterface .\n"
+    ) if has_ui else ""
 
     return f"""@prefix atom:  <http://lv2plug.in/ns/ext/atom#> .
 @prefix bufsz: <http://lv2plug.in/ns/ext/buf-size#> .
@@ -483,7 +503,7 @@ def emit_lv2_plugin_ttl(p: dict) -> str:
 @prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix rsz:   <http://lv2plug.in/ns/ext/resize-port#> .
 @prefix state: <http://lv2plug.in/ns/ext/state#> .
-@prefix urid:  <http://lv2plug.in/ns/ext/urid#> .
+{ui_prefix}@prefix urid:  <http://lv2plug.in/ns/ext/urid#> .
 
 {groups_block}<{p['project_uri']}>
     a doap:Project ;
@@ -510,9 +530,9 @@ def emit_lv2_plugin_ttl(p: dict) -> str:
                         opts:options ;
     opts:supportedOption bufsz:maxBlockLength ;
     lv2:extensionData state:interface ;
-{bus_props_block}    lv2:port
+{ui_link}{bus_props_block}    lv2:port
 {ports_block} .
-"""
+{ui_decl}"""
 
 
 def emit_wam2_descriptor(p: dict) -> dict:
@@ -627,6 +647,7 @@ def main() -> int:
     ap.add_argument("--emit-c-header", help="Output path for generated C profile header")
     ap.add_argument("--emit-lv2", help="Output .lv2 bundle directory")
     ap.add_argument("--lv2-binary", help="LV2 binary filename inside .lv2 bundle")
+    ap.add_argument("--lv2-ui-binary", help="Separate LV2 ui:CocoaUI binary filename inside .lv2 bundle")
     ap.add_argument("--emit-wam2", help="Output directory for WAM 2.0 bundle(s)")
     ap.add_argument("--emit-presets", help="Output directory for .bdsp-preset factory files")
     ap.add_argument("--wasm", help="Path to compiled wasm32 dsp.wasm to stage into WAM 2.0 bundle")
@@ -647,10 +668,11 @@ def main() -> int:
             return 2
         lv2_dir = Path(args.emit_lv2)
         lv2_dir.mkdir(parents=True, exist_ok=True)
-        (lv2_dir / "manifest.ttl").write_text(emit_lv2_manifest(manifest, args.lv2_binary), encoding="utf-8")
+        has_ui = bool(args.lv2_ui_binary)
+        (lv2_dir / "manifest.ttl").write_text(emit_lv2_manifest(manifest, args.lv2_binary, ui_binary_name=args.lv2_ui_binary), encoding="utf-8")
         for idx, p in enumerate(manifest["plugins"]):
             ttl = _ttl_filename(p, idx)
-            (lv2_dir / ttl).write_text(emit_lv2_plugin_ttl(p), encoding="utf-8")
+            (lv2_dir / ttl).write_text(emit_lv2_plugin_ttl(p, has_ui=has_ui), encoding="utf-8")
         print(f"[OK] Generated LV2 TTLs -> {lv2_dir} ({len(manifest['plugins'])} plugin(s))")
 
     if args.emit_wam2:
