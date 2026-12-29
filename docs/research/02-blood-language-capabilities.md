@@ -1,6 +1,6 @@
-# Anomaly Blood (`0.0.25`) Language & Toolchain Capabilities for Native Audio Plugins
+# Anomaly Blood (`0.0.25` / `0.0.26`) Language & Toolchain Capabilities for Native Audio Plugins
 
-> **Scope & Evidence Standard:** This report evaluates Anomaly's Blood programming language (`github.com/anomalyco/blood`) for building **Blood DSP** — a single-codebase native audio plugin framework targeting VST3, CLAP, AU (AUv2/AUv3), LV2, and Standalone. Every capability claim is tagged as **Empirically Verified** (compiled, linked, disassembled, and executed against a real C host harness on the locally installed toolchain `/Users/helge/.blood/bin/blood`, `blood 0.0.25 (store vintage #e480e909)`, Apple Silicon macOS), **Upstream / Primary Source** (quoted directly from the `v0.0.25` toolchain guides, `std.sig`/`pkg.sig`, and `github.com/anomalyco/blood` at tag `v0.0.25`), or **Confirmed Gap / Blocker** (with exact compiler error text and verified workaround).
+> **Scope & Evidence Standard:** This report evaluates Anomaly's Blood programming language (`github.com/anomalyco/blood`) for building **Blood DSP** — a single-codebase native audio plugin framework targeting VST3, CLAP, AU (AUv2/AUv3), LV2, and Standalone. Sections 1–8 preserve the baseline empirical probe suite run on `/Users/helge/.blood/bin/blood` (`blood 0.0.25`, store vintage `#e480e909`, Apple Silicon macOS) and upstream tag `v0.0.25`. **See [§9 Blood `0.0.26` Verified Delta Addendum](#9-blood-0026-verified-delta-addendum)** for the re-verified `blood 0.0.26` (`#26b18274`, store vintage `#33f2e756`) toolchain deltas — most notably `pkg/audio` becoming strictly **`caps: []`** on native and `wasm32-unknown`, the removal of `ui.inbox`, improved SIMD codegen (`312.2 ns/iter`), and the Clang `23.1.1` vectorization workaround. Every capability claim is tagged as **Empirically Verified**, **Upstream / Primary Source**, or **Confirmed Gap / Blocker**.
 >
 > Scratch probes were isolated outside the repository in the session scratch directory and compiled with `/Users/helge/.blood/bin/blood` and Apple `clang`.
 
@@ -319,7 +319,7 @@ Blood `0.0.25` already ships a substantial **pure-Blood, zero-allocation studio 
 * **DSP:** `CytomicSvf`, 4-stage nonlinear ZDF `LadderFilter` & `Ladder2x`, 2x/4x oversampled `TapeSaturator`, uniform partitioned-FFT true-stereo `StereoConvolver`, 16-voice `AnalogPolySynth`, 24-voice `FmVoice`, `EnsembleChorus`, `TapeDrift`, orthogonal FDN reverb, `SidechainDucker`, `TransientShaper`, `GlueCompressor`, `YinDetector`, `phase_vocoder_pitch_shift`.
 * **Audio QA:** BS.1770-4 LUFS, true-peak, LRA, click/seam detector, and zero-allocation invariant tests.
 
-Blood DSP can directly reuse or draw idioms from `pkg/audio` (while adding plugin-grade lock-free SPSC queues, sample-accurate automation splitting, multi-bus buffers, MPE/CLAP poly-mod voice management, and plugin format adapters).
+Blood DSP can directly reuse or draw idioms from `pkg/audio` (while adding plugin-grade lock-free SPSC queues, sample-accurate automation splitting, multi-bus buffers, MPE/CLAP poly-mod voice management, and plugin format adapters). **Blood `0.0.26` upgrade (see §9):** upstream removed the 4 WAV file-writing helpers from `pkg/audio`, making the entire package strictly **`caps: []`** on both native and `wasm32-unknown` so `blood_dsp_core` can depend on `pkg/audio` directly!
 
 ---
 
@@ -378,7 +378,7 @@ Crucially, `pkg/ui`'s **retained layout, styling, widget kit, spring animation, 
 | `windows-x64` | `x86_64-pc-windows-msvc` | Experimental (CI) | **Refused** | Experimental MSVC target (`windows.yml`); `staticlib` unsupported. |
 | `windows-arm64` | `aarch64-pc-windows-msvc` | Experimental | **Refused** | Cross-compile ABI checks only. |
 | `ios-arm64` | `arm64-apple-ios17.4` | Not supported | Supported (Xcode SDK) | Ideal for **AUv3** iOS/iPadOS `.appex` static linking! |
-| `wasm32-unknown` | `wasm32-unknown-unknown` | Supported (CI) | N/A | Single-threaded, SIMD128 on — viable for future **WCLAP / AudioWorklet**! |
+| `wasm32-unknown` | `wasm32-unknown-unknown` | Supported (CI) | N/A | Single-threaded, SIMD128 on — **empirically verified** for **AudioWorklet / WAM 2.0 / WCLAP32** (`0` imports, `6.4 KB` gz SIMD128 DSP, `1.4 KB` gz WCLAP32; in `0.0.26`, `pkg/audio` builds to `7,737 B` / `3,401 B` WCLAP32 with `imports: []` — see [./06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md) & §9). |
 
 ### 7.3 Pre-Alpha Maturity & Risks to Manage
 
@@ -398,7 +398,7 @@ Based on every empirically verified boundary in Blood `0.0.25`, **Blood DSP** sh
 * All DSP algorithms, oscillators, ZDF filters, reverbs, delays, FFT/STFT, oversampling, voice management, modulation matrices, parameter descriptors, smoothing, and state serialization (`bind.Pack` / JSON).
 * All unit tests, property/fuzz tests (`std.Tape`, `pkg/verify`), `@budget(max_heap_allocs: 0)` RT-safety tests, golden offline audio tests, and `-O3` microbenchmarks (`blood bench`).
 * Portable UI layout/state/widgets (`ui.Scene` / `FrameBuffers` or pure-Blood SIMD 2D software canvas).
-* Typed C-ABI bridge (`blood_dsp.cabi` package, separated like `pkg/bsqlite/cabi` so pure DSP packages need zero FFI authority!) using `Box<PluginState>` inside `std.hot` with `const BoxKey<T>` + `try_box_lease` and `@indirect` for host callbacks.
+* Typed C-ABI bridge (`blood_dsp_cabi` package, separated like `pkg/bsqlite/cabi` so pure DSP packages need zero FFI authority!) using `Box<PluginState>` inside `std.hot` with `const BoxKey<T>` + `try_box_lease` and `@indirect` for host callbacks.
 
 ### What Must Live in the Thin C / C++ / ObjC Format & Platform Shim
 1. **CLAP static data symbol (`const clap_plugin_entry_t clap_entry`)** — and optionally `free-audio/clap-wrapper` to project CLAP to VST3/AUv2/AUv3/Standalone (plus thin C entry for LV2 `lv2_descriptor` + auto-generated `.ttl`). Linked statically against `libdsp.a` (`--emit staticlib --rt-prefix <plugin>`) on Apple arm64 & Linux, or dynamically against sibling `cdylib` (`@loader_path/` / delay-load DLL) on `macos-x64` & `windows-x64`.
@@ -408,9 +408,45 @@ Based on every empirically verified boundary in Blood `0.0.25`, **Blood DSP** sh
 
 ---
 
+## 9. Blood `0.0.26` Verified Delta Addendum
+
+Re-verified empirically on local `/Users/helge/.blood/bin/blood` **`0.0.26`** (`#26b18274`, store vintage `#33f2e756`, board `#37`). Blood DSP workspaces should pin **`toolchain: "0.0.26"`**.
+
+### 9.1 Major Architecture Win: `pkg/audio` Is Now Strictly `caps: []` (Native + `wasm32-unknown`)
+* Upstream `0.0.26` removed the 4 WAV file-writing helpers (`audio.write_wav`, `audio.write_wav_i16`, `Score.render_wav`, `Score.render_loop_wav`) from `pkg/audio` while keeping all in-memory `encode_wav_*` / `decode_wav*` codecs and every DSP kernel intact.
+* **Empirically verified:**
+  * `probe_audio_v26` (`caps: []` depending directly on `Dep { name: "audio", source: .Blood }`) passes `blood pkg lock`, `blood check`, and `blood test` natively and compiles on `wasm32-unknown --emit cdylib` to **`7,737 B`** with **`imports: []`**.
+  * `probe_wclap_v26` (linking `pkg/audio` + `pkg/abi` + C `clap_entry` + `@indirect`) compiles on `wasm32-unknown --emit cdylib` to **`3,401 B`** with **`imports: []`**.
+* **Architectural Impact:** `blood_dsp_core` (pure `caps: []`) can now **depend directly on first-party `pkg/audio`** across native desktop, iOS, and `wasm32-unknown` builds — no forking or copying `pkg/audio` sources to strip `Fs` capabilities!
+
+### 9.2 Breaking Removal: `ui.inbox` & `ui.inbox.darwin` Removed
+* Upstream removed `ui.inbox` and `ui.inbox.darwin` (64 symbols total).
+* **Architectural Impact:** Audio↔UI wakeups and command queues must use Blood DSP's own pure lock-free `SpscU64Ring` + per-platform native wake callback (host timer / `CADisplayLink` / Win32 `PostMessageW` / X11 eventfd or wakeup pipe) rather than `ui.inbox`.
+
+### 9.3 Codegen Performance, CLI Flags & Compiler Warning
+* **SIMD Benchmark Improvement:** `bench_simd4` holds at **`275.2 ns/iter`** (`1.07 ns/sample`), while **`bench_simd4_ops`** improved from `418.4 ns/iter` (`0.0.25`) to **`312.2 ns/iter`** (`1.4 MiB` RSS) — a ~25% speedup on vector math ops.
+* **New `blood build` Flags:** `--export-rt` (for hot-reload host executables; mutually exclusive with `--emit`) and `--offline` (airgapped / reproducible CI builds).
+* **Clang `23.1.1` Miscompile Warning:** `0.0.26` explicitly warns against a loop-vectorization miscompile in Clang `23.1.1`; pin **`BLOOD_CC`** to **Clang 22** (e.g., `/opt/homebrew/opt/llvm@22/bin/clang` on macOS) or **Clang `23.1.8+`**.
+
+### 9.4 Useful `0.0.26` `std` / `pkg` API Additions for Blood DSP
+* **Containers & Packing:** `std.NonEmptyVec<T>` (`get_masked` / `set_masked` for bounds-safe power-of-two circular/table indexing), `std.BitSet.{words, from_words}` (dirty parameter bitmasks!), `std.bytes.Bytes.with_vec`, and `bind.unpack_u8_span` (zero-copy state/SysEx/MIDI parsing).
+* **SIMD & Math:** `std.simd` gained **+84 integer intrinsics** (`u32x16`, `u64x2/4/8`; `f32x4/8` unchanged), `std.cpu.has_avx512_vbmi()`, and `f64` geometry types `math.DVec2..4` / `DMat3..4` / `DQuat`.
+* **UI Engine:** `ui.View.on_right_click` (context menus on knobs/steps), `ui.View.describe_label` + `ui.engine.a11y_node_rect` (accessibility rects for screen readers), `ui.Scene.{display_hz, set_frame_rate}` (ProMotion / variable-refresh animation sync), and `ui.AndroidViewHost`.
+
+### 9.5 Empirically Re-Verified Unchanged Constraints in `0.0.26`
+All core C-ABI and RT-safety constraints documented in §§1–7 were re-checked on `0.0.26` and remain **unchanged**:
+* `--emit staticlib` is still **Apple `arm64` + Linux ELF only** (still refused on `macos-x64` and `windows-x64`).
+* macOS deployment floor is still **`14.4` hard minimum** (`15.0` default).
+* `needs {}` still rejects `Fs`, `Clock`, `Tasks`, `Mem.Arena`, `Unsafe`, and `extern service`, and **still allows** heap allocations (`Vec`/`Box`) and `std.sync.Mutex` (retaining the 4-layer RT contract).
+* `@export const` struct data symbols and `Atomic<f32>` are still refused; in-place `@export` slice aliasing still traps (`code=9`); `setjmp` trap firewall, `@indirect`, `CFn<F>`, foreign pthreads, and `dlopen`/`dlclose`/re-`dlopen` all pass.
+* Package manifests unchanged: `pkg/ui` (`caps: []` + native `ffi` for `WindowHost`; still cannot embed directly in DAW child windows), `pkg/bsqlite` (`caps: [.Clock, .Fs, .Stdio]`), `pkg/watch` (`caps: [.Clock, .Env, .Fs]` + `ffi`).
+
+---
+
 ## Primary Sources & Verification Artifacts
 
 * **Local Toolchain:** `/Users/helge/.blood/bin/blood` (`blood 0.0.25`, store vintage `#e480e909`), `/Users/helge/.blood/toolchains/v0.0.25/README.md`, `share/skill/std.sig`, `share/skill/pkg.sig`, `share/skill/references/language.md`, `share/skill/references/traps.md`, and `blood guide {ffi,ownership,effects,concurrency,perf,ui,packages,testing,traps,std}`.
 * **Local Real-World Blood Project:** `/Users/helge/code/blood-fluid/{package.blood,main.blood,sim.blood,render.blood,color.blood,sim_tests.blood}`.
 * **Upstream `github.com/anomalyco/blood` (tag `v0.0.25`):** `docs/targets.md`, `docs/guide/ffi.md`, `docs/blood-defaults.md`, `.github/SECURITY.md`, `std/hot.blood`, `pkg/audio/README.md`, `pkg/ui/{README.md,package.blood,ui_host_abi.h,host/abi.blood,mac/shell_mac.m,win/shell_win.c,linux/shell_linux.c}`, `pkg/jni/jni.blood`, `pkg/bsqlite/cabi/{README.md,package.blood,abi.blood}`, `pkg/watch/cabi/{package.blood,ffi.blood}`.
-* **Empirical Probes Executed:** `probe_cabi` (`cdylib`, `staticlib --rt-prefix`, `macos-x64` cross-compile + `lipo`, `host_test.c` with `dlopen`/`dlclose`/4 foreign `pthread`s/vtable/`@indirect`/in-place aliasing/trap firewall), `probe_clap_shim` (`staticlib` + `clap_shim.c` single-file `.clap` + `FPCR.FZ` assembly audit), `probe_rt_effects` (`simd<f32, 4>` LLVM IR + ARM64 NEON disassembly + `blood bench` + `blood test --asan/--tsan` + `@budget(max_heap_allocs: 0)` trap + `blood profile --alloc`), and `probe_negatives` (compile-time verification of `needs {}`, `Atomic<f32>`, and `@export const`).
+* **Empirical Probes Executed:** `probe_cabi` (`cdylib`, `staticlib --rt-prefix`, `macos-x64` cross-compile + `lipo`, `host_test.c` with `dlopen`/`dlclose`/4 foreign `pthread`s/vtable/`@indirect`/in-place aliasing/trap firewall), `probe_clap_shim` (`staticlib` + `clap_shim.c` single-file `.clap` + `FPCR.FZ` assembly audit), `probe_rt_effects` (`simd<f32, 4>` LLVM IR + ARM64 NEON disassembly + `blood bench` + `blood test --asan/--tsan` + `@budget(max_heap_allocs: 0)` trap + `blood profile --alloc`), `probe_negatives` (compile-time verification of `needs {}`, `Atomic<f32>`, and `@export const`), and `0.0.26` delta probes `probe_audio_v26` / `probe_wclap_v26` (`#26b18274`, store vintage `#33f2e756`, board `#37`).
+* **Sibling Research Cross-References:** [01-local-plugins-audit.md](./01-local-plugins-audit.md), [03-plugin-frameworks-and-dsp-libs.md](./03-plugin-frameworks-and-dsp-libs.md), [04-plugin-formats-and-abi.md](./04-plugin-formats-and-abi.md), [05-gui-embedding-and-rt-dsp.md](./05-gui-embedding-and-rt-dsp.md), [06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md), [07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md), [08-sysex-and-hardware-editors.md](./08-sysex-and-hardware-editors.md).

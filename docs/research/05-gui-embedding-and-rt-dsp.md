@@ -1,8 +1,8 @@
 # Cross-Format Plugin GUI Embedding, Real-Time Audio Safety & DSP Architecture for Blood DSP
 
-> **Scope:** Primary-source engineering research on the hardest cross-platform challenges for **Blood DSP** — a single-codebase audio plugin framework in Anomaly's Blood language (`0.0.25`) targeting **CLAP, VST3, AUv2/AUv3, LV2, and Standalone** across macOS, Windows, and Linux.
+> **Scope:** Primary-source engineering research on the hardest cross-platform challenges for **Blood DSP** — a single-codebase audio plugin framework in Anomaly's Blood language (`0.0.25`, re-verified on **`0.0.26`** `#26b18274`) targeting **CLAP, VST3, AUv2/AUv3, LV2, Standalone, and Web/WASM** across macOS, Windows, Linux, and browsers.
 >
-> **Primary sources audited:** `free-audio/clap` headers & issue `#474`, `steinbergmedia/vst3_pluginterfaces` (SDK 3.8.0 `iplugview.h`, `iplugviewcontentscalesupport.h`, `iwaylandframe.h`), LV2 UI extension spec, `RustAudio/baseview`, `drobilla/pugl`, `VitalAudio/visage`, `Tremus/CPLUG`, `Tracktion/choc` (`choc_WebView.h`), `juce-framework/JUCE` (JUCE 8/9 WebView2, `ObjCClass`, `ScopedNoDenormals`), `robbert-vdh/nih-plug`, `Chowdhury-DSP/chowdsp_utils`, `surge-synthesizer/{surge, sst-voicemanager, sst-filters, sst-waveshapers}`, `Signalsmith-Audio/dsp`, `hogliux/farbot`, `hiir`, LLVM `RealtimeSanitizer` (RTSan), local Blood `0.0.25` toolchain guides + empirical probes (board `#8`), and Helge's 10 local audio repositories (`01-local-plugins-audit.md`, board `#6`).
+> **Primary sources audited:** `free-audio/clap` headers & issue `#474`, `steinbergmedia/vst3_pluginterfaces` (SDK `3.8.0` `iplugview.h`, `iplugviewcontentscalesupport.h`, `iwaylandframe.h`; **pin `3.8.1+`** for the `IMidiMapping2` cross-compiler ABI fix — see [./07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md)), LV2 UI extension spec, `RustAudio/baseview`, `drobilla/pugl`, `VitalAudio/visage`, `Tremus/CPLUG`, `Tracktion/choc` (`choc_WebView.h`), `juce-framework/JUCE` (JUCE 8/9 WebView2, `ObjCClass`, `ScopedNoDenormals`), `robbert-vdh/nih-plug`, `Chowdhury-DSP/chowdsp_utils`, `surge-synthesizer/{surge, sst-voicemanager, sst-filters, sst-waveshapers}`, `Signalsmith-Audio/dsp`, `hogliux/farbot`, `hiir`, LLVM `RealtimeSanitizer` (RTSan), local Blood `0.0.25` / `0.0.26` toolchain guides + empirical probes (boards `#8`, `#37`), and Helge's 10 local audio repositories ([./01-local-plugins-audit.md](./01-local-plugins-audit.md), board `#6`).
 
 ---
 
@@ -14,8 +14,8 @@
    - **Recommended Rendering Strategy:** Define a pluggable **`Editor` trait** (modeled on `nih-plug` + Blood `linear` handles) with **two first-party canvas backends over the same pure-Blood scene/canvas API**, plus optional third-party escape hatches:
      - **Default Tier-1 Backend:** Pure-Blood SIMD 2D software rasterizer + `pkg/ui` `FrameBuffers` blitted through a tiny per-OS native child-view shim (`CAMetalLayer` texture upload / `CGContext` on macOS, `CreateDIBSection`+`BitBlt` on Windows, `MIT-SHM` `XShmPutImage`/`XPutImage` on X11). This delivers **zero GPU driver crashes**, **100% multi-instance isolation**, **MSVC compatibility** (eliminating Helge's MinGW-w64 `GL/glext.h` workaround), **instant cold start (<5 ms)**, **tiny binaries**, and **bit-deterministic offscreen screenshot tests** (preserving Helge's `*Capture` workflow).
      - **Opt-In Tier-2 GPU Backend:** Thin native Metal / D3D11 / Vulkan instanced renderer consuming the exact same `FrameBuffers` (or C-ABI bridge to `Visage`) for shader-heavy 120 fps visualizers.
-     - **Opt-In Tier-3 WebView Backend:** Separate opt-in package (`blood-dsp-webview` over CHOC-style `WKWebView`/`WebView2`/`WebKitGTK`) — **never mandatory**, since Helge ships **zero WebViews** across all 6 production plugins and WebViews impose 50–150+ MB RAM overhead, WebView2 UDF locks, and Linux GTK3/GTK4 host symbol collisions.
-   - **Mandatory Multi-Instance Rules:** Dynamic per-view Objective-C class registration (`objc_allocateClassPair` + unique suffix + `objc_disposeClassPair`), UUID-suffixed Win32 `WNDCLASSW` + `UnregisterClassW`, zero global mutable singletons, Blood `--rt-prefix <plugin_name>` runtime symbol isolation, and **zero raw pointer direct-access UI coupling** (replacing DPF's `DISTRHO_PLUGIN_WANT_DIRECT_ACCESS` with format-safe lock-free/message-channel telemetry so out-of-process sandboxed DAWs work identically to in-process DAWs).
+     - **Opt-In Tier-3 WebView Backend:** Separate opt-in package (`blood_dsp_ui_webview` over CHOC-style `WKWebView`/`WebView2`/`WebKitGTK`) — **never mandatory**, since Helge ships **zero WebViews** across all 6 production plugins and WebViews impose 50–150+ MB RAM overhead, WebView2 UDF locks, and Linux GTK3/GTK4 host symbol collisions.
+   - **Mandatory Multi-Instance Rules:** Dynamic per-view Objective-C class registration (`objc_allocateClassPair` + unique suffix + `objc_disposeClassPair`), UUID-suffixed Win32 `WNDCLASSW` + `UnregisterClassW`, zero global mutable singletons, Blood `--rt-prefix <plugin_name>` runtime symbol isolation, and **zero raw pointer direct-access UI coupling** (replacing DPF's `DISTRHO_PLUGIN_WANT_DIRECT_ACCESS` with format-safe lock-free/message-channel telemetry — using our own pure lock-free `SpscU64Ring` + platform wake callback, as Blood `0.0.26` removed `ui.inbox` — so out-of-process sandboxed DAWs work identically to in-process DAWs).
 
 2. **Real-Time Audio Safety — 4-Layer Defense-in-Depth Using Blood's Unique Type System:**
    - **Empirical Blood `0.0.25` finding:** Blood's empty effect row `needs {}` statically rejects `Fs`, `Clock`, `Tasks`, `Libc`, `Mem.Arena`, `Unsafe`, and `extern service` at compile time (`service_wiring`), **but does NOT statically forbid heap allocations (`Vec`/`Box`/`.clone()`) or `std.sync.Mutex`**.
@@ -27,7 +27,7 @@
      3. **`std.hot` Value-Move Trap:** Never store large DSP structs directly in `std.hot` via `try_with_box_mut` (which stack-copies `T` and re-hashes BLAKE3); store `Box<DspState>` (8B) via `try_box_lease` + `const BoxKey<T>` or pass an opaque instance `void*` from the C shim.
 
 3. **Modular DSP Engine Architecture:**
-   - Extend Blood `0.0.25`'s existing first-party `pkg/audio` (`CytomicSvf`, ZDF `LadderFilter`/`Ladder2x`, 2×/4× `TapeSaturator`, true-stereo partitioned-FFT `StereoConvolver`, `AnalogPolySynth`, `FmVoice`, FDN reverb, `simd<f32, 4>` fast trig/tanh/denorm helpers, BS.1770-4 LUFS verifier — empirically proven in `#10` to compile to zero-bounds-check 2×-unrolled ARM64 NEON at **1.07 ns/sample**) into a cohesive, zero-alloc **`blood-dsp-core`** library with deinterleaved multi-bus buffers, CPLUG/`awakth`-style sample-accurate event-sliced block processing (`BLOCK_SIZE = 32|64`), `@align(128)` Apple-Silicon-safe SPSC rings & triple buffers, `@derive(std.SoA)` cross-voice SIMD polyphony (`sst-voicemanager` + CLAP poly-mod + MPE), HIIR/FIR `VariableOversampling`, ADAA1/ADAA2 waveshapers, and a 6-tier deterministic offline verification harness.
+   - Build directly on Blood `0.0.26`'s first-party `pkg/audio` — now strictly **`caps: []`** on both native and `wasm32-unknown` (`#37`), shipping `CytomicSvf`, ZDF `LadderFilter`/`Ladder2x`, 2×/4× `TapeSaturator`, true-stereo partitioned-FFT `StereoConvolver`, `AnalogPolySynth`, `FmVoice`, FDN reverb, `simd<f32, 4>` fast trig/tanh/denorm helpers, and BS.1770-4 LUFS verifier (empirically proven in `#10`/`#37` to compile to zero-bounds-check 2×-unrolled ARM64 NEON at **1.07 ns/sample**, with `bench_simd4_ops` improved to `312.2 ns/iter` in `0.0.26`) — into a cohesive, zero-alloc **`blood_dsp_core`** library with deinterleaved multi-bus buffers, CPLUG/`awakth`-style sample-accurate event-sliced block processing (`BLOCK_SIZE = 32|64`), `@align(128)` Apple-Silicon-safe SPSC rings & triple buffers, `@derive(std.SoA)` cross-voice SIMD polyphony (`sst-voicemanager` + CLAP poly-mod + MPE + MIDI 2.0 UMP — see [./07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md)), HIIR/FIR `VariableOversampling`, ADAA1/ADAA2 waveshapers, and a 6-tier deterministic offline verification harness.
 
 ---
 
@@ -44,7 +44,7 @@ Unlike standalone desktop applications, an audio plugin does **not** own the OS 
 | **macOS Handle** | `CLAP_WINDOW_API_COCOA` (`"cocoa"`), `clap_window.cocoa` = `NSView*` | `kPlatformTypeNSView` (`"NSView"`), `IPlugView::attached(parent, type)` = `NSView*` | `kAudioUnitProperty_CocoaUI` returns `AudioUnitCocoaViewInfo` → `AUCocoaUIBase` factory returns child `NSView*` | `AUViewController` (`NSViewController` / `UIViewController` inside `.appex` out-of-process) | `ui:CocoaUI`, parent `NSView*` passed via `LV2_UI__parent` feature; `instantiate()` returns child `NSView*` widget |
 | **Windows Handle** | `CLAP_WINDOW_API_WIN32` (`"win32"`), `clap_window.win32` = `HWND` | `kPlatformTypeHWND` (`"HWND"`), `parent` = `HWND` | N/A | N/A | `ui:WindowsUI`, parent `HWND` via `LV2_UI__parent`; returns child `HWND` |
 | **Linux X11 Handle** | `CLAP_WINDOW_API_X11` (`"x11"`), `clap_window.x11` = X11 `Window` (`unsigned long`, XEmbed) | `kPlatformTypeX11EmbedWindowID` (`"X11EmbedWindowID"`), `parent` = X11 `Window` (XEmbed) | N/A | N/A | `ui:X11UI`, parent X11 `Window` via `LV2_UI__parent`; returns child X11 `Window` |
-| **Linux Wayland** | `CLAP_WINDOW_API_WAYLAND` (`"wayland"`): **floating only** (`embed is currently not supported`); active redesign in `#474` | SDK 3.8.0 (Oct 2025): `kPlatformTypeWaylandSurfaceID` + `IWaylandHost::openWaylandConnection()` (`wl_surface` subsurface) | N/A | N/A | No standard embedded Wayland UI class yet |
+| **Linux Wayland** | `CLAP_WINDOW_API_WAYLAND` (`"wayland"`): **floating only** (`embed is currently not supported`); active redesign in `#474` | SDK `3.8.0+` (Oct 2025; pin `3.8.1+`): `kPlatformTypeWaylandSurfaceID` + `IWaylandHost::openWaylandConnection()` (`wl_surface` subsurface) | N/A | N/A | No standard embedded Wayland UI class yet |
 | **Coordinate Units** | macOS: **logical points** (do NOT call `set_scale`); Win32 & X11: **physical pixels** | macOS: **logical points**; Win32 & X11: **physical pixels** | macOS: **logical points** (`NSSize`) | macOS/iOS: **logical points** | macOS: **logical points**; Win32/X11: **physical pixels** (`ui:scaleFactor` option) |
 | **DPI / Scale API** | `clap_plugin_gui::set_scale(double)` (Win/Linux only; never macOS) | `IPlugViewContentScaleSupport::setContentScaleFactor(float)` (Win/Linux) | Native `NSView` `backingScaleFactor` / `viewDidChangeBackingProperties` | Native AppKit/UIKit `backingScaleFactor` | `LV2_UI__scaleFactor` option (`float`) |
 | **Plugin → Host Resize** | `clap_host_gui::request_resize(w, h)` (if `true`, host need not call `set_size`) | `IPlugFrame::resizeView(view, &rect)` (host synchronously calls `onSize`) | `[nsView setFrameSize:]` observed via `NSViewFrameDidChangeNotification` | `preferredContentSize` / Auto Layout | `LV2UI_Resize::ui_resize(handle, w, h)` |
@@ -124,7 +124,7 @@ Unlike standalone desktop applications, an audio plugin does **not** own the OS 
   - **Bitwig Studio:** Runs plugins inside **out-of-process sandboxed plugin hosts** (crash isolation). Embedded plugin GUIs on Linux still rely on X11/XWayland; out-of-process sandboxing makes passing in-process `wl_display*` pointers impossible without a nested compositor or IPC proxy.
   - **REAPER:** Runs rock-solid on X11/XWayland; native Wayland support remains experimental and falls back to XWayland for embedded VST3/CLAP/LV2 plugin windows.
   - **Ardour:** Built on GTK2/X11, relying on XWayland under Wayland compositors; primarily hosts LV2 and VST3 via X11 `Window` handles.
-  - **VST3 SDK 3.8.0 (`pluginterfaces/gui/iwaylandframe.h`, Oct 2025, contributed by PreSonus):** Defines `kPlatformTypeWaylandSurfaceID`, `IWaylandHost::openWaylandConnection() -> wl_display*`, and `IWaylandFrame` (`getParentSurface()` / `getParentToplevel()`). Under this model, **the DAW itself acts as a nested Wayland subcompositor**; the plugin attaches a `wl_subsurface` to the host-supplied `wl_surface*`.
+  - **VST3 SDK 3.8.0+ (`pluginterfaces/gui/iwaylandframe.h`, introduced Oct 2025 by PreSonus; pin `3.8.1+`):** Defines `kPlatformTypeWaylandSurfaceID`, `IWaylandHost::openWaylandConnection() -> wl_display*`, and `IWaylandFrame` (`getParentSurface()` / `getParentToplevel()`). Under this model, **the DAW itself acts as a nested Wayland subcompositor**; the plugin attaches a `wl_subsurface` to the host-supplied `wl_surface*`.
   - **CLAP (`free-audio/clap#474` "GUI on Wayland", still open as of Oct 2026 with 242 comments):** `include/clap/ext/gui.h:66` still explicitly states `CLAP_WINDOW_API_WAYLAND: embed is currently not supported, use floating windows`. As documented in Oct 2026 comments by `baconpaul` and `mike-acmtaudio`, the CLAP community actively pushed back against VST3's raw `wl_display*`/`wl_surface*` pointer passing because it couples host and plugin to the same `libwayland` C-ABI and breaks out-of-process sandboxing; instead, CLAP prototypes separate a **compositor socket `fd`** from an **opaque surface token** (or use `xdg-foreign-v2` to export/import transient parent handles for floating windows).
 - **Engineering Conclusion for Blood DSP:**
   - **Linux Baseline (Required Day 1):** Full native **X11 (`XCB`/Xlib + XEmbed + `posix-fd`/`IRunLoop`)** — works everywhere on native X11 AND seamlessly under XWayland on Wayland desktops in Bitwig, REAPER, Ardour, and Carla.
@@ -223,22 +223,22 @@ pub linear struct EditorHandle {
 }
 
 pub trait Editor {
-    fn initial_size(self) -> (u32, u32)                       // logical pixels
-    fn resize_constraints(self) -> ResizeHints                // fixed / aspect / free + min/max
-    fn spawn(self, parent: ParentWindow, ctx: GuiContext) -> EditorHandle
-    fn set_scale_factor(mut self, scale: f32) -> bool         // Win/Linux; ignored on macOS
-    fn set_size(mut self, logical_w: u32, logical_h: u32) -> bool
-    fn set_visible(mut self, visible: bool) -> ()             // pauses/resumes display link!
-    fn on_param_changed(mut self, id: u32, norm: f32) -> ()
-    fn on_host_timer_tick(mut self) -> ()                     // CLAP timer / VST3 IRunLoop / LV2 idle
+    fn initial_size(ed: Self) -> Size2                                  // logical pixels
+    fn resize_constraints(ed: Self) -> ResizeHints                      // fixed / aspect / free + min/max
+    fn spawn(mut ed: Self, parent: ParentWindow, ctx: GuiContext) -> Option<EditorHandle>
+    fn set_scale_factor(mut ed: Self, scale: f32) -> bool               // Win/Linux; ignored on macOS
+    fn set_size(mut ed: Self, logical_w: u32, logical_h: u32) -> bool
+    fn set_visible(mut ed: Self, visible: bool) -> ()                   // pauses/resumes display link!
+    fn on_param_changed(mut ed: Self, id: u32, norm: f32) -> ()
+    fn on_host_timer_tick(mut ed: Self, now_ns: u64) -> ()              // CLAP timer / VST3 IRunLoop / LV2 idle
 }
 ```
 
-This single abstraction cleanly supports **4 swappable editor implementations**:
-1. **`blood-dsp-ui-cpu` (Primary Default):** `pkg/ui` `Scene` + Audio Widget Kit + Pure-Blood SIMD Software Rasterizer → tiny native blit shim (`CAMetalLayer` / `BitBlt` / `XShmPutImage`).
-2. **`blood-dsp-ui-gpu` (Optional High-FPS Tier):** Same `pkg/ui` `FrameBuffers` rendered by a thin native Metal / D3D11 / Vulkan instanced shader backend (zero changes to plugin UI code!).
-3. **`blood-dsp-ui-webview` (Optional Opt-In Package):** CHOC-style `WKWebView` / `WebView2` / `WebKitGTK` bridge with binary telemetry channel for developers who specifically prefer HTML/CSS/JS.
-4. **`HeadlessEditor` (Built-In):** Returns no custom view (uses DAW's generic parameter sliders; ideal for CLI tools, unit tests, and minimal utility plugins).
+This single abstraction cleanly supports **4 swappable editor implementations** (plus Blood `0.0.26`'s new `ui.View.on_right_click`, `ui.View.describe_label`, `ui.engine.a11y_node_rect`, and `ui.Scene.{display_hz, set_frame_rate}` hooks inside `blood_dsp_ui`; note `ui.inbox` was removed in `0.0.26`, so cross-thread wakeups use our own `SpscU64Ring` + platform wake callback):
+1. **`blood_dsp_ui_cpu` (Primary Default):** `pkg/ui` `Scene` + Audio Widget Kit + Pure-Blood SIMD Software Rasterizer → tiny native blit shim (`CAMetalLayer` / `BitBlt` / `XShmPutImage`), plus split `ui.wasm` `<canvas>` target for Web/WASM ([./06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md)).
+2. **`blood_dsp_ui_gpu` (Optional High-FPS Tier):** Same `pkg/ui` `FrameBuffers` rendered by a thin native Metal / D3D11 / Vulkan instanced shader backend (zero changes to plugin UI code!).
+3. **`blood_dsp_ui_webview` (Optional Opt-In Package):** CHOC-style `WKWebView` / `WebView2` / `WebKitGTK` bridge with binary telemetry channel for developers who specifically prefer HTML/CSS/JS.
+4. **`HeadlessEditor` (Built-In):** Returns `Option.None` (uses DAW's generic parameter sliders; ideal for CLI tools, unit tests, and minimal utility plugins).
 
 #### Side-by-Side Comparison Matrix of Rendering Backends
 
@@ -266,11 +266,11 @@ Audio threads run at deterministic buffer cadences (e.g., 375–3,000 Hz callbac
 flowchart LR
     subgraph RT["Real-Time Audio Thread (needs {}, 0 allocs, 0 locks)"]
         DSP["DSP Engine process()"]
-        ParamRead["Atomic<u32> Param Store\n(f32 bitcast, Relaxed)"]
+        ParamRead["Atomic u32 Param Store\n(f32 bitcast, Relaxed)"]
         CmdPop["SPSC Command Ring\n(UI -> Audio: Capture/Clear/Preset)"]
         ScopePush["SPSC Sample Ring\n(Audio -> UI: Oscilloscope)"]
-        SpecSwap["TripleBuffer<T>\n(Audio -> UI: 160-band FFT / Filter Curve)"]
-        MeterStore["Atomic<u32> Peak/RMS\n(Audio -> UI: Relaxed CAS max)"]
+        SpecSwap["TripleBuffer T\n(Audio -> UI: 160-band FFT / Filter Curve)"]
+        MeterStore["Atomic u32 Peak/RMS\n(Audio -> UI: Relaxed CAS max)"]
     end
 
     subgraph UI["UI / Main Thread (DisplayLink / Host Timer)"]
@@ -399,7 +399,7 @@ pub fn process_block(
 ) -> ProcessStatus {
     // Non-blocking hot-swap: if a new wavetable arrived AND reaper has room, swap linearly!
     if reaper.has_space() {
-        if incoming.try_pop() is .Some(move next_wt) {
+        if incoming.try_pop() is .Some(next_wt) {
             let old_wt: WavetableAsset = engine.swap_wavetable(move next_wt)
             // Removing the line below is a COMPILE ERROR (`linear_not_consumed`)!
             reaper.push_guaranteed(move old_wt)
@@ -477,7 +477,7 @@ void c_shim_process(...) {
 }
 ```
 
-- **Secondary Algorithmic Defense (for WASM / WCLAP / portable DSP tests):** Inject a tiny alternating DC-free anti-denormal bias (`±1e-25f`, matching Blood `0.0.25` `pkg/audio`'s `DENORM_BIAS`) or branchless threshold flush (`if abs(x) < 1e-20 { 0.0 } else { x }`) at recursive filter/reverb feedback junctions.
+- **Secondary Algorithmic Defense (Mandatory on WASM / WCLAP / Portable DSP Tests — see [./06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md)):** WebAssembly exposes no hardware FTZ/DAZ register, so portable DSP kernels must inject a tiny alternating DC-free anti-denormal bias (`±1e-25f`, matching Blood `0.0.26` `pkg/audio`'s `DENORM_BIAS`) or branchless threshold flush (`if abs(x) < 1e-20 { 0.0 } else { x }`) at recursive filter/reverb feedback junctions.
 - **Deterministic FP Reproducibility Flag (`-ffp-contract=off`):** As empirically proven in `reverberb/CMakeLists.txt:16-18` (`01-local-plugins-audit.md` §5.2), compiler FMA contraction (`a * b + c` fused into single-rounding `fmadd`) subtly diverges recursive feedback trajectories across architectures/opt levels. Blood DSP's build profile should expose a strict deterministic-FP toggle for recursive reverbs and golden WAV regression suites.
 
 ---
@@ -544,11 +544,11 @@ Covering **every** topology across Helge's portfolio (`0→2` synth, `0→12` mu
   2. `reset()` — RT-safe; clears filter/delay/FFT ring states and voice pools without reallocating.
   3. `process(mut audio: AudioIo, events: EventSlice, transport: Transport) -> ProcessStatus` — `needs {}`, RT-safe!
 
-#### 2.5.2 Core DSP Primitives Standard Library (`blood-dsp-core`)
+#### 2.5.2 Core DSP Primitives Standard Library (`blood_dsp_core`)
 
-Blood `0.0.25` already ships a first-party **`pkg/audio`** (`CytomicSvf`, ZDF `LadderFilter`/`Ladder2x`, 2×/4× `TapeSaturator`, true-stereo partitioned-FFT `StereoConvolver`, `AnalogPolySynth`, `FmVoice`, FDN reverb, `simd<f32, 4>` fast trig/tanh/denorm helpers, and BS.1770-4 LUFS verifier — `#10`). Blood DSP should build on or unify with `pkg/audio` to deliver a complete, zero-alloc, SIMD-ready primitive suite covering every module duplicated across Helge's 6 repos:
+Blood `0.0.26` ships a first-party, strictly **`caps: []`** **`pkg/audio`** (both native and `wasm32-unknown` — see [./02-blood-language-capabilities.md §9](./02-blood-language-capabilities.md#9-blood-0026-verified-delta-addendum)) containing `CytomicSvf`, ZDF `LadderFilter`/`Ladder2x`, 2×/4× `TapeSaturator`, true-stereo partitioned-FFT `StereoConvolver`, `AnalogPolySynth`, `FmVoice`, FDN reverb, `simd<f32, 4>` fast trig/tanh/denorm helpers, and BS.1770-4 LUFS verifier. `blood_dsp_core` can depend directly on `pkg/audio` (with `caps: []`) and extend it into a complete, zero-alloc, SIMD-ready primitive suite covering every module duplicated across Helge's 6 repos:
 
-| Category | Primitives to Ship in `blood-dsp-core` | Primary-Source Algorithmic Spec & Key Engineering Details |
+| Category | Primitives to Ship in `blood_dsp_core` | Primary-Source Algorithmic Spec & Key Engineering Details |
 |---|---|---|
 | **Oscillators & Wavetables** | `PolyBlepOsc` (saw/pulse/tri/sine), `MinBlepOsc` (hard sync), `UnisonSupersaw`, `MipmappedWavetable`, `NoiseGen` (white/pink/LFSR) | Välimäki & Huovilainen (2006) PolyBLEP / Esqueda et al. (2016) PolyBLAMP; Eli Brandt (2001) MinBLEP for hard-sync; octave-spaced FFT-truncated mipmap tables with cubic Hermite interpolation (Nigel Redmon / Surge / Vital); `@overflow(wrap)` `u32` phase accumulators (`f64` option for slow LFOs); Nyquist fadeout guard. |
 | **Filters (ZDF/TPT & Biquad)** | `CytomicSvf` (LP/HP/BP/Notch/AP/Bell/Shelf/MultiMode), `TptLadder4` (Moog/Diode/K35 nonlinear), `BiquadTdf2` (RBJ + Vicanek matched-Z), `DcBlocker`, `LinkwitzRileyCrossover` | Vadim Zavalishin *The Art of VA Filter Design* (rev. 2.1.2); Andy Simper (Cytomic) `SvfLinearTrapAllOutputs.pdf` (unconditionally stable under audio-rate cutoff modulation!); `chowdsp_VicanekHelpers.h` matched-Z biquads (avoiding bilinear Nyquist cramping); `f64` state option for low-cutoff precision at 96/192 kHz; bounded Newton-Raphson / Mystran cheap-nonlinear solver for ladders. |
@@ -565,7 +565,7 @@ Synthesizing `surge-synthesizer/sst-voicemanager` (MIT), CLAP `include/clap/even
 
 - **Fixed-Capacity Pre-Allocated Voice Pool:** Store up to `MAX_VOICES` (e.g., 16–64) voices inline in a pre-allocated `@derive(std.SoA)` voice bank — zero dynamic allocation when chords are played!
 - **CLAP 4-Tuple Voice Addressing:** Track every active voice by **`(port: i16, channel: i16, key: i16, note_id: i32)`**, supporting `-1` wildcards per `free-audio/clap/include/clap/events.h:126-169`. When a voice finishes releasing (or is stolen after its kill ramp completes), emit **`CLAP_EVENT_NOTE_END`** back to the host so Bitwig/REAPER know the exact voice lifetime!
-- **MPE & CLAP Polyphonic Modulation Unification:**
+- **MPE, MIDI 2.0 UMP & CLAP Polyphonic Modulation Unification (see [./07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md)):**
   - Translate MPE Lower/Upper Zone messages (Master channel global pitch bend/CC + Member channels 2..15 per-note Pitch Bend ±48 st, CC74 Slide/Brightness, Channel Pressure) into the **exact same internal per-voice expression state** as CLAP `CLAP_EVENT_NOTE_EXPRESSION` (`TUNING`, `VOLUME`, `PAN`, `BRIGHTNESS`, `PRESSURE`, `VIBRATO`) and VST3 `INoteExpressionController`.
   - Support CLAP **`CLAP_EVENT_PARAM_MOD`**: store per-voice modulation offsets separately from base parameter values (`effective_value = base_param + poly_mod`, where per-voice poly-mod supersedes monophonic mod when both are active, per `clap/events.h:103-107`) without ever mutating host base parameters!
 - **Voice Allocation, Stealing & Click-Free Kill Ramp:**
@@ -593,7 +593,7 @@ Audio DSP has **three distinct SIMD parallelism axes**; Blood DSP should target 
 
 #### 2.5.5 Deterministic Offline DSP Testing & Verification Pipeline
 
-Preserving and automating Helge's high-craft QA discipline (`01-local-plugins-audit.md` §7) as a built-in `blood-dsp-test` harness:
+Preserving and automating Helge's high-craft QA discipline ([./01-local-plugins-audit.md](./01-local-plugins-audit.md) §7) as a built-in `blood_dsp_test` harness:
 
 | Verification Tier | What It Tests | Concrete Pass Criteria & Tools |
 |---|---|---|
@@ -610,7 +610,7 @@ Preserving and automating Helge's high-craft QA discipline (`01-local-plugins-au
 
 1. **Phase 1 — RT-Safe DSP Core & C-ABI Foundation:**
    - Thin C format shim handling hardware `MXCSR` (`0x8040`) / `FPCR.FZ` (`1 << 24`) outside the Blood FFI boundary, `in == out` pointer aliasing detection, and `--rt-prefix` symbol isolation.
-   - `blood-dsp-core` unifying Blood `0.0.25` `pkg/audio` with `ChannelPair`, `EventSlice` sub-block slicing, `@align(128)` SPSC rings & `TripleBuffer<T>`, `linear` asset retirement, `Smoother<T>`, `SoftBypass`, `@derive(std.SoA)` `VoiceManager`, and `blood-dsp-test` (null tests + `@budget(max_heap_allocs: 0)` + RTSan CI).
+   - `blood_dsp_core` depending directly on Blood `0.0.26`'s `caps: []` `pkg/audio`, adding `ChannelPair`, `EventSlice` sub-block slicing, `@align(128)` SPSC rings & `TripleBuffer<T>`, `linear` asset retirement, `Smoother<T>`, `SoftBypass`, `@derive(std.SoA)` `VoiceManager`, and `blood_dsp_test` (null tests + `@budget(max_heap_allocs: 0)` + RTSan CI).
 2. **Phase 2 — Native Child-View Shim & Tier-1 Pure-Blood CPU Canvas Editor:**
    - Define the pluggable `Editor` trait with linear `EditorHandle` and transport-agnostic `TelemetryBus`.
    - Build the ~600 LOC total native child-view embedding layer:
@@ -620,7 +620,8 @@ Preserving and automating Helge's high-craft QA discipline (`01-local-plugins-au
    - Connect `pkg/ui`'s `ui.Scene` / `FrameBuffers` + an Audio Widget Kit (rotary knobs, `ScrollAccumulator`, inline unit entry, step grids, response plots, spectrums) rendered via Pure-Blood SIMD CPU rasterization with dirty rects and deterministic PNG capture tests.
 3. **Phase 3 — Optional Tier-2 GPU & Tier-3 WebView Backends:**
    - Add an opt-in thin Metal / D3D11 / Vulkan instanced renderer consuming the exact same `FrameBuffers` (zero UI code changes) for 120 fps shader/bloom plugins.
-   - Optionally package a CHOC-style `blood-dsp-webview` crate implementing `Editor` for teams wanting web UIs, keeping the core framework 100% WebView-free and GTK-free.
+   - Optionally package a CHOC-style `blood_dsp_ui_webview` package implementing `Editor` for teams wanting web UIs, keeping the core framework 100% WebView-free and GTK-free.
+   - Extend the same `blood_dsp_ui` scene architecture to Web/WASM via a split `ui.wasm` `<canvas>` target ([./06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md)) and to hardware synth editor / librarian widgets (patch browser, SysEx progress/sync bar, off-RT `MidiHardware` port picker — [./08-sysex-and-hardware-editors.md](./08-sysex-and-hardware-editors.md)).
 
 ---
 
@@ -629,7 +630,7 @@ Preserving and automating Helge's high-craft QA discipline (`01-local-plugins-au
 ### Plugin Format & Window Embedding Specifications
 - **CLAP GUI, Timer, POSIX-FD & Events Headers:** `free-audio/clap` — [`include/clap/ext/gui.h`](https://github.com/free-audio/clap/blob/main/include/clap/ext/gui.h), [`include/clap/ext/timer-support.h`](https://github.com/free-audio/clap/blob/main/include/clap/ext/timer-support.h), [`include/clap/ext/posix-fd-support.h`](https://github.com/free-audio/clap/blob/main/include/clap/ext/posix-fd-support.h), [`include/clap/events.h`](https://github.com/free-audio/clap/blob/main/include/clap/events.h).
 - **CLAP Wayland Discussion:** `free-audio/clap` Issue [#474 "GUI on Wayland"](https://github.com/free-audio/clap/issues/474) (242 comments, active Oct 2026) & [`free-audio/clap-wayland-experiment`](https://github.com/free-audio/clap-wayland-experiment).
-- **VST3 SDK 3.8.0 GUI & Wayland Headers:** `steinbergmedia/vst3_pluginterfaces` — [`gui/iplugview.h`](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugview.h) (`IPlugView`, `Linux::IRunLoop`), [`gui/iplugviewcontentscalesupport.h`](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugviewcontentscalesupport.h), [`gui/iwaylandframe.h`](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iwaylandframe.h) (Oct 2025, PreSonus/Steinberg).
+- **VST3 SDK `3.8.0` / `3.8.1+` GUI & Wayland Headers:** `steinbergmedia/vst3_pluginterfaces` — [`gui/iplugview.h`](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugview.h) (`IPlugView`, `Linux::IRunLoop`), [`gui/iplugviewcontentscalesupport.h`](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugviewcontentscalesupport.h), [`gui/iwaylandframe.h`](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iwaylandframe.h) (Oct 2025, PreSonus/Steinberg; pin **`3.8.1+`** for the `IMidiMapping2` ABI fix).
 - **LV2 UI Extension Spec:** [`http://lv2plug.in/ns/extensions/ui`](https://lv2plug.in/ns/extensions/ui) (`ui:CocoaUI`, `ui:WindowsUI`, `ui:X11UI`, `ui:idleInterface`, `ui:resize`).
 - **Apple Cocoa / AppKit / Audio Unit / CoreAudio:** Apple Developer Docs for `AUCocoaUIBase`, `CADisplayLink` on `NSView` (macOS 14.0+, deprecating `CVDisplayLink`), `CAMetalLayer`, and CoreAudio Real-Time Thread Guidelines.
 - **Microsoft Win32 High-DPI Docs:** `SetThreadDpiAwarenessContext`, `WM_DPICHANGED_BEFOREPARENT` / `WM_DPICHANGED_AFTERPARENT`, `GetDpiForWindow`.
@@ -651,4 +652,4 @@ Preserving and automating Helge's high-craft QA discipline (`01-local-plugins-au
   - Laurent de Soras, **HIIR** polyphase IIR oversampling library (`ldesoras.fr`).
   - Dimitrios Giannoulis, Michael Massberg & Joshua D. Reiss, *"Digital Dynamic Range Compressor Design—A Tutorial and Analysis"*, *JAES*, Vol. 60, No. 6, pp. 399–408 (June 2012).
   - `Chowdhury-DSP/chowdsp_utils` (`StateVariableFilter.h`, `VariableOversampling.h`, `chowdsp_VicanekHelpers.h`, `chowdsp_simd`); `surge-synthesizer/{surge, sst-voicemanager, sst-filters, sst-waveshapers}`; `Signalsmith-Audio/dsp`; Farbrausch V2 / Fabian Giesen (`rygorous`) SoA SIMD synthesis patterns.
-- **Local Toolchain & Sibling Audits:** Blood `0.0.25` toolchain (`/Users/helge/.blood/bin/blood guide {ui, effects, ownership, perf, concurrency}`), `@blood-lang` empirical verification (board `#8`), `@local-plugins` portfolio audit (`docs/research/01-local-plugins-audit.md`, board `#6`), and `@frameworks` analysis (`docs/research/03-plugin-frameworks-and-dsp-libs.md`, board `#7`).
+- **Local Toolchain & Sibling Audits:** Blood `0.0.25` / `0.0.26` toolchain (`/Users/helge/.blood/bin/blood guide {ui, effects, ownership, perf, concurrency}`), `@blood-lang` empirical verification ([02-blood-language-capabilities.md](./02-blood-language-capabilities.md), boards `#8`, `#37`), `@local-plugins` portfolio audit ([01-local-plugins-audit.md](./01-local-plugins-audit.md), board `#6`), `@frameworks` analysis ([03-plugin-frameworks-and-dsp-libs.md](./03-plugin-frameworks-and-dsp-libs.md), board `#7`), `@plugin-formats` ABI audit ([04-plugin-formats-and-abi.md](./04-plugin-formats-and-abi.md)), and Wave-4 extensions ([06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md), [07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md), [08-sysex-and-hardware-editors.md](./08-sysex-and-hardware-editors.md)).

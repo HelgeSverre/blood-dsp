@@ -1,6 +1,8 @@
 # Web Audio, WebAssembly (WASM), WAM 2.0 & WCLAP Packaging Research for Blood DSP
 
-> **Scope & Evidence Standard:** This report evaluates established standard approaches for compiling and packaging audio plugins and DSP into **WebAssembly (WASM)** for the web — specifically **WAM 2.0 (Web Audio Modules v2)**, **WCLAP (WebAssembly CLAP)**, and **Direct Web Audio `AudioWorklet` + WASM ESM** packages — alongside browser GUI strategies (including Anomaly Blood `0.0.25`'s first-party `pkg/ui/web` surface). Every Blood `0.0.25` WASM claim is tagged as **Empirically Verified** (compiled with `/Users/helge/.blood/bin/blood 0.0.25`, disassembled with `wasm-tools`, and executed live on `node v22.22.3` from isolated scratch probes outside this repository), **Primary Source** (quoted directly from upstream specs, TypeScript/C headers, and `anomalyco/blood` tag `v0.0.25`), or **Confirmed Gap / Gotcha** (with exact compiler/runtime error text and verified workaround).
+> **Scope & Evidence Standard:** This report evaluates established standard approaches for compiling and packaging audio plugins and DSP into **WebAssembly (WASM)** for the web — specifically **WAM 2.0 (Web Audio Modules v2)**, **WCLAP (WebAssembly CLAP)**, and **Direct Web Audio `AudioWorklet` + WASM ESM** packages — alongside browser GUI strategies (including Anomaly Blood `0.0.25`/`0.0.26`'s first-party `pkg/ui/web` surface). Every Blood WASM claim is tagged as **Empirically Verified** (compiled with local `blood`, disassembled with `wasm-tools`, and executed live on `node v22.22.3` from isolated scratch probes outside this repository), **Primary Source** (quoted directly from upstream specs, TypeScript/C headers, and `anomalyco/blood` tags `v0.0.25`/`v0.0.26`), or **Confirmed Gap / Gotcha** (with exact compiler/runtime error text and verified workaround).
+>
+> **Blood `0.0.26` Empirical Update (`#26b18274`, store vintage `#33f2e756`):** Re-verified on Blood `0.0.26`: **`pkg/audio` is now strictly `caps: []`** (retiring `0.0.25` gotcha `G6` below!) — compiling `probe_audio_v26` (`caps: []` + `pkg/audio` `CytomicSvf` + `DENORM_BIAS` + `@derive(Copy, std.SoA)`) to `wasm32-unknown --emit cdylib` produces **`7,737 B`** with **`imports: []`**, and `probe_wclap_v26` (`caps: []` + `pkg/audio` + C `clap_entry` + Blood `@indirect` + `BLOOD_WASM_LD`) produces a **`3,401 B`** zero-import WCLAP32 binary with growable `__indirect_function_table` executing cleanly in Node v22. Note: `0.0.26` emits a loop-vectorization warning for Clang `23.1.1` — use **Clang 22 or Clang 23.1.8+** for `BLOOD_CC`.
 >
 > **Prerequisite Baseline:** Builds directly on [02-blood-language-capabilities.md](./02-blood-language-capabilities.md) (§1, §5, §6, §7.2), [04-plugin-formats-and-abi.md](./04-plugin-formats-and-abi.md), [05-gui-embedding-and-rt-dsp.md](./05-gui-embedding-and-rt-dsp.md), and [00-blood-dsp-master-plan.md](../plans/00-blood-dsp-master-plan.md).
 
@@ -8,7 +10,7 @@
 
 ## Executive Summary
 
-**Verdict: Blood `0.0.25` is exceptionally well-suited for WebAssembly audio DSP and can target all three web standards — Standalone `AudioWorklet` ESM (`--format wasm`), WAM 2.0 (`--format wam2`), and WCLAP32 (`--format wclap`) — from the exact same single Blood plugin codebase with zero Emscripten or WASI-SDK dependency.**
+**Verdict: Blood `0.0.26` (baseline probes verified on `0.0.25` and re-verified on `0.0.26`) is exceptionally well-suited for WebAssembly audio DSP and can target all three web standards — Standalone `AudioWorklet` ESM (`--formats wasm`), WAM 2.0 (`--formats wam2`), and WCLAP32 (`--formats wclap`) — from the exact same single Blood plugin codebase with zero Emscripten or WASI-SDK dependency.**
 
 ### Headline Empirical Findings (`blood 0.0.25 --target wasm32-unknown --emit cdylib`)
 
@@ -33,7 +35,7 @@
 
 ### 1.1 Side-by-Side Comparison Matrix: WAM 2.0 vs. WCLAP vs. Standalone `AudioWorklet` ESM
 
-| Dimension | **Standalone `AudioWorklet` + WASM ESM** (`--format wasm`) | **WAM 2.0 (Web Audio Modules v2)** (`--format wam2`) | **WCLAP (WebAssembly CLAP)** (`--format wclap`) |
+| Dimension | **Standalone `AudioWorklet` + WASM ESM** (`--formats wasm`) | **WAM 2.0 (Web Audio Modules v2)** (`--formats wam2`) | **WCLAP (WebAssembly CLAP)** (`--formats wclap`) |
 |---|---|---|---|
 | **Primary Spec / Governance** | W3C Web Audio API 1.0 / 1.1 (`AudioWorkletNode`, `AudioWorkletProcessor`) | `webaudiomodules/api` v2 (`2.0.0`, MIT; Michel Buffa, Tom Burns, Shihong Ren, Jari Kleimola, Oliver Larkin, et al.) | `WebCLAP/*` (`wclap-host-cpp`, `wclap-host-js`, `wclap-bridge`, MIT; Geraint Luff / Signalsmith Audio + `free-audio/clap-wrapper`) |
 | **Core Purpose** | Embeddable DSP library / standalone web app / custom web audio graph node | "VSTs for the Web" — dynamically loadable URI-addressed browser plugins & inter-plugin event routing | Universal sandboxed CLAP binary running in **both** browser `AudioWorklet`s AND native desktop DAWs (via Wasmtime) |
@@ -384,10 +386,10 @@ All five probes were isolated in the session scratch directory (`scratch/blood-w
 | **G1** | **No `setjmp` trap firewall on `wasm32`** | `probe1_slice.wasm` aliased `in == out` threw `WebAssembly.RuntimeError: unreachable` and wrote `{ kind: 9, exprId: 0xFFFFFFFF }` to `__blood_last_trap_ptr()` (without unwinding stack or `std.hot` leases). | Always cross WASM FFI via `Ptr<f32>`/`MutPtr<f32>` (never aliased slices), wrap JS `process()` in `try/catch (WebAssembly.RuntimeError)`, decode `__blood_last_trap_ptr()` via `pkg/ui/web/js/trap.js` logic, mark instance poisoned, output silence, and optionally cold-reinstantiate from cached param state. |
 | **G2** | **Single-threaded WASM only (`Tasks.width() == 1`)** | `docs/guide/ffi.md`: `PoolTasks` runs inline; no `wasm32-threads` shared linear memory. | Ideal for `AudioWorklet` (DSP runs on 1 RT thread). Run UI in a separate main-thread WASM instance and bridge Audio <-> Main via JS `SharedArrayBuffer` SPSC rings (or `MessagePort`). Background IR/wavetable builds run in a separate Web Worker WASM instance and stream completed bytes across! |
 | **G3** | **Keep-alive anchor required for `--emit cdylib`** | Verified in `bench/wasm/blood/bench.blood` & Probes 1–5: `cdylib` rooted at `entry:` dead-strips `@export` functions not transitively referenced by `entry:`. | Include one tiny `@export("blood_dsp_wasm_root")` anchor referencing the 8–10 `blood_dsp_wasm_v1` exports (never invoked in production, costs <100 bytes). |
-| **G4** | **`package.blood` `ld_flags` allowlist blocks WCLAP linker flags** | `docs/guide/ffi.md`: wasm `ld_flags` allows only `--allow-undefined`, `--export-memory`, `-L<dir>`. Blood also hides C `clap_entry` by default, and already defines `malloc` internally (defining `malloc` in C causes `duplicate symbol: malloc`). | `blood-dsp build --format wclap` transparently invokes Blood with a 2-line `BLOOD_WASM_LD` wrapper appending `--export=clap_entry --export=malloc --export-table --growable-table` (using Blood's built-in `malloc`!). |
+| **G4** | **`package.blood` `ld_flags` allowlist blocks WCLAP linker flags** | `docs/guide/ffi.md`: wasm `ld_flags` allows only `--allow-undefined`, `--export-memory`, `-L<dir>`. Blood also hides C `clap_entry` by default, and already defines `malloc` internally (defining `malloc` in C causes `duplicate symbol: malloc`). | `blood-dsp build --formats wclap` transparently invokes Blood with a 2-line `BLOOD_WASM_LD` wrapper appending `--export=clap_entry --export=malloc --export-table --growable-table --max-memory=<bytes>` (using Blood's built-in `malloc`!). |
 | **G5** | **`--emit staticlib` refused on `wasm32-unknown-unknown`** | Exact error: `error: --staticlib is supported for arm64 Apple and Linux ELF targets only; 'wasm32-unknown-unknown' is not supported`. | Unnecessary on WASM: `--emit cdylib` directly compiles and links `Ffi.common.c_sources` (like `clap_entry_shim.c`) into the final `.wasm`! |
-| **G6** | **`pkg/audio` manifest declares `caps: [.Fs]`** | `blood pkg lock` refused `caps: []` on `probe2_audio`: `cannot grant 'audio' capability '.Fs'`. Even though `wasm32-unknown` dead-strips all `Fs` functions to 0 imports, the package-level manifest ceiling must include `.Fs` to depend directly on `pkg/audio`. | Either (a) keep `blood_dsp_core` strictly `caps: []` and port/vendor the pure math/filter algorithms from `pkg/audio` (MIT/Apache-2.0) or request upstream split of `audio.core`/`audio.dsp` (`caps: []`) from `audio.sample` (`caps: [.Fs]`), while preserving compile-time `needs {}` on every DSP function! |
-| **G7** | **macOS requires Homebrew LLVM + `lld` for WASM** | Apple's `/usr/bin/clang` lacks the `wasm32` target; `docs/targets.md` requires `brew install llvm lld` + `BLOOD_CC` / `BLOOD_WASM_LD`. | `blood-dsp build --format wasm|wam2|wclap` auto-detects `/opt/homebrew/opt/llvm/bin/clang` + `/opt/homebrew/bin/wasm-ld` (Linux: `clang` + `wasm-ld`) and emits an actionable diagnostic if missing. |
+| **G6** | **`pkg/audio` manifest declared `caps: [.Fs]` in `0.0.25` *(RESOLVED in `0.0.26`!)*** | In `0.0.25`, `blood pkg lock` refused `caps: []` on `probe2_audio` (`cannot grant 'audio' capability '.Fs'`). **Resolved in Blood `0.0.26`:** upstream dropped `caps: [.Fs]` -> **`caps: []`** by removing the 4 file-writing WAV helpers (retaining all in-memory `encode_wav_*`/`decode_wav*`). Re-verified on `0.0.26`: `probe_audio_v26` (`caps: []` + `pkg/audio`) compiles to **`7,737 B`** with **`imports: []`**, and `probe_wclap_v26` (`caps: []` + `pkg/audio` + WCLAP32) compiles to **`3,401 B`** with **`imports: []`**. | **No workaround needed on Blood `0.0.26+`:** `blood_dsp_core` (`caps: []`) directly depends on `Dep { name: "audio", source: .Blood }` on both native and `wasm32-unknown`! |
+| **G7** | **macOS requires Homebrew LLVM + `lld` for WASM (and avoid Clang `23.1.1`)** | Apple's `/usr/bin/clang` lacks the `wasm32` target; `docs/targets.md` requires `brew install llvm lld` + `BLOOD_CC` / `BLOOD_WASM_LD`. Blood `0.0.26` also warns against Clang `23.1.1` loop-vectorization miscompiles. | `blood-dsp build --formats wasm,wam2,wclap` auto-detects Homebrew **Clang 22 (`llvm@22`) or Clang 23.1.8+** + `/opt/homebrew/bin/wasm-ld` (Linux: `clang` + `wasm-ld`) and emits an actionable diagnostic if missing. |
 | **G8** | **`wasm32-wasip1` omits freestanding exports & imports `proc_exit`** | `probe1_wasip1.wasm` imported `wasi_snapshot_preview1.proc_exit` and did not export `blood_alloc`/`blood_free`/`__blood_last_trap_ptr`. | Standardize all three Blood DSP web targets (`wasm`, `wam2`, `wclap`) on bare **`wasm32-unknown`** (`0` imports, built-in `blood_alloc`/`malloc`/`__blood_last_trap_ptr`). Only opt into `wasm32-wasip1` if a future plugin explicitly requires WASI virtual filesystem access. |
 
 ---
@@ -434,7 +436,7 @@ flowchart TD
     end
 
     subgraph Build["blood-dsp build --target wasm32-unknown --release"]
-        DspWasm["dsp.wasm (bare wasm32-unknown, 0 imports, SIMD128)\n~25-90 KB gzipped | blood_dsp_wasm_v1 exports\nPtr/MutPtr staging, Box<Instance> std.hot, DENORM_BIAS"]
+        DspWasm["dsp.wasm (bare wasm32-unknown, 0 imports, SIMD128)\n~25-90 KB gzipped | blood_dsp_wasm_v1 exports\nPtr/MutPtr staging, Box Instance std.hot, DENORM_BIAS"]
         UiWasm["ui.wasm (lazy-loaded main thread, 0 imports, SIMD128)\n~40-90 KB gzipped | blood_dsp_ui_cpu dirty-rect RGBA\n(or optional pkg/ui/web Surface)"]
         WclapWasm["MyPlugin.wclap.wasm (0 imports, SIMD128)\nReuses shims/clap_entry + BLOOD_WASM_LD:\n--export=clap_entry --export=malloc --export-table --growable-table"]
         Meta["plugin-meta.json (emitted via blood_dsp_describe())\nBus layout, ParamSpecs, Units, Presets, Initial Size"]
@@ -445,10 +447,10 @@ flowchart TD
     Core --> WclapWasm
     Core --> Meta
 
-    subgraph Targets["Three Shipping Web Targets (`blood-dsp build --format wasm|wam2|wclap`)"]
-        T1["1. Standalone ESM (`--format wasm`)\nindex.js + worklet.js + dsp.wasm + ui.wasm + index.d.ts\nDual Transport: SAB SPSC Ring + MessagePort Fallback\nWebMIDI + QWERTY Fallback + Autoplay Resume Helper"]
-        T2["2. WAM 2.0 Plugin (`--format wam2`)\ndescriptor.json + index.js (WebAudioModule) + BloodWamProcessor\nZero-GC WamEvent -> WASM ring + WamGroup routing\nShadow DOM createGui() mounting <canvas> ui.wasm"]
-        T3["3. WCLAP32 Bundle (`--format wclap`)\nMyPlugin.wclap.wasm or MyPlugin.wclap/ (.tar.gz)\nOptional clap.webview/3 UI bundle (index.html + ui.wasm)\nRuns in browser-test-host / openDAW / native wclap-bridge!"]
+    subgraph Targets["Three Shipping Web Targets (blood-dsp build --formats wasm,wam2,wclap)"]
+        T1["1. Standalone ESM (--formats wasm)\nindex.js + worklet.js + dsp.wasm + ui.wasm + index.d.ts\nDual Transport: SAB SPSC Ring + MessagePort Fallback\nWebMIDI + QWERTY Fallback + Autoplay Resume Helper"]
+        T2["2. WAM 2.0 Plugin (--formats wam2)\ndescriptor.json + index.js (WebAudioModule) + BloodWamProcessor\nZero-GC WamEvent -> WASM ring + WamGroup routing\nShadow DOM createGui() mounting canvas ui.wasm"]
+        T3["3. WCLAP32 Bundle (--formats wclap)\nMyPlugin.wclap.wasm or MyPlugin.wclap/ (.tar.gz)\nOptional clap.webview/3 UI bundle (index.html + ui.wasm)\nRuns in browser-test-host / openDAW / native wclap-bridge!"]
     end
 
     DspWasm --> T1
@@ -530,18 +532,18 @@ shims/
     └── wclap/                 # WCLAP32 wasm-ld flag wrapper + optional clap.webview/3 index.html shell
 ```
 
-**CLI Commands (Seamless Single-Codebase UX):**
+**CLI Commands (Seamless Single-Codebase UX; `--format` accepted as an alias for `--formats`):**
 ```sh
 # 1. Standalone AudioWorklet ESM package (+ optional local dev playground):
-blood-dsp build examples/reverberb --format wasm --release
+blood-dsp build examples/reverberb --formats wasm --release
 blood-dsp preview examples/reverberb --web --port 8080   # local HTTP server w/ COOP/COEP headers + WebMIDI + QWERTY
 
 # 2. WAM 2.0 plugin bundle (descriptor.json + index.js + worklet.js + dsp.wasm + ui.wasm):
-blood-dsp build examples/reverberb --format wam2 --release
+blood-dsp build examples/reverberb --formats wam2 --release
 # -> output/reverberb/wam2/{descriptor.json,index.js,worklet.js,dsp.wasm,ui.wasm,thumbnail.png}
 
 # 3. WCLAP32 bundle (.wclap.wasm or .wclap/ + .wclap.tar.gz with optional clap.webview/3 UI):
-blood-dsp build examples/reverberb --format wclap --release
+blood-dsp build examples/reverberb --formats wclap --release
 # -> output/reverberb/wclap/Reverberb.wclap/{module.wasm,ui/index.html,ui/ui.wasm} + Reverberb.wclap.tar.gz
 
 # 4. Build ALL native + web formats in one command:
@@ -559,8 +561,8 @@ blood-dsp validate output/reverberb/ --web
 | Milestone | Web / WASM Deliverable | Rationale & Acceptance Gate |
 |---|---|---|
 | **M1** *(CI Guardrail — Low Cost)* | Add `blood check` / `blood build --target wasm32-unknown --emit cdylib` CI step on `blood_dsp_core`, `blood_dsp_params`, `blood_dsp_plugin`, and `examples/gain` + Node v22 headless golden audio parity check against native CLAP. | Costs <1 day in M1 and **guarantees** zero native-only assumptions leak into `blood_dsp_core` or `blood_dsp_params` during M2–M5; verifies bit-compatible state save/load and algorithmic denormal safety from Day 1. |
-| **M3** *(Early Interactive Web Playgrounds)* | Ship **`--format wasm`** (Standalone `AudioWorklet` ESM + dual SAB/`MessagePort` transport + `blood_dsp_ui_cpu` `<canvas>` `ui.wasm` + `blood-dsp preview --web`). | Unlocks instant zero-install browser demos for **`Reverberb`**, **`ThreeOhThree`**, **`PathogenFx`**, and **`PathogenArp`** right after M2/M3 — validating the 2-WASM split (`dsp.wasm` + `ui.wasm`), dirty-rect canvas blitting, Safari `MessagePort` fallback, and Safari QWERTY MIDI fallback early! |
-| **M5 / M6** *(Full Web Plugin Standards)* | Ship **`--format wam2`** (full WAM 2.0 `descriptor.json` + zero-GC `BloodWamProcessor` + `WamGroup` event routing + Shadow DOM `createGui()`) and **`--format wclap`** (WCLAP32 `.wclap.wasm` / `.wclap.tar.gz` + `clap.webview/3` UI bundle + automated `wclap-bridge` validation). | Reuses the complete M5 CLAP/poly-mod/MPE/multi-bus architecture (`NineOhNine`, `Spectral Afterimage`, `Awakth`) so both WAM 2.0 (`wam-mpe`, `wam-midi`, `wam-transport`) and WCLAP32 ship with full-portfolio topology parity and pass real-host smoke tests (`sequencer.party`, `wam-studio`, `WebCLAP/browser-test-host`, `wclap-bridge`). |
+| **M3** *(Early Interactive Web Playgrounds)* | Ship **`--formats wasm`** (Standalone `AudioWorklet` ESM + dual SAB/`MessagePort` transport + `blood_dsp_ui_cpu` `<canvas>` `ui.wasm` + `blood-dsp preview --web`). | Unlocks instant zero-install browser demos for **`Reverberb`**, **`ThreeOhThree`**, **`PathogenFx`**, and **`PathogenArp`** right after M2/M3 — validating the 2-WASM split (`dsp.wasm` + `ui.wasm`), dirty-rect canvas blitting, Safari `MessagePort` fallback, and Safari QWERTY MIDI fallback early! |
+| **M5 / M6** *(Full Web Plugin Standards)* | Ship **`--formats wam2`** (full WAM 2.0 `descriptor.json` + zero-GC `BloodWamProcessor` + `WamGroup` event routing + Shadow DOM `createGui()`) and **`--formats wclap`** (WCLAP32 `.wclap.wasm` / `.wclap.tar.gz` + `clap.webview/3` UI bundle + automated `wclap-bridge` validation). | Reuses the complete M5 CLAP/poly-mod/MPE/multi-bus architecture (`NineOhNine`, `Spectral Afterimage`, `Awakth`) so both WAM 2.0 (`wam-mpe`, `wam-midi`, `wam-transport`) and WCLAP32 ship with full-portfolio topology parity and pass real-host smoke tests (`sequencer.party`, `wam-studio`, `WebCLAP/browser-test-host`, `wclap-bridge`). |
 
 ---
 

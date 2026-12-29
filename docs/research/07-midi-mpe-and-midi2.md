@@ -11,7 +11,7 @@
 > - **Audio Unit & CoreMIDI (macOS `26.2` SDK, inspected locally):** `CoreMIDI.framework/Headers/{MIDIMessages,MIDIServices,MIDIUMPCI,MIDIUMPCIProfile,MIDIUMPEndpoint,MIDIUMPFunctionBlock}.h` and `AudioToolbox.framework/Headers/{MusicDevice,AudioUnitProperties,AUAudioUnit,AUAudioUnitImplementation}.h`
 > - **LV2 `1.18.10` (inspected locally):** `/opt/homebrew/include/lv2/midi/midi.h` (`http://lv2plug.in/ns/ext/midi`)
 > - **OS & Web Stacks:** Microsoft *Windows MIDI Services* (`Microsoft.Windows.Devices.Midi2`), Linux Kernel 6.5+ ALSA UMP (`CONFIG_SND_UMP`, `snd_seq_ump_event_t`), PipeWire SPA (`SPA_CONTROL_UMP`), W3C Web MIDI API & Web Audio Modules 2.0 (`WAM 2.0`)
-> - **Blood `0.0.25` Verification:** All Blood `0.0.25` code snippets in Section 5 were **empirically compiled and executed** under `/Users/helge/.blood/bin/blood test` with `caps: []`, `needs {}`, and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` (`passed=1, failed=0`).
+> - **Blood `0.0.25` / `0.0.26` Verification:** All Blood code snippets in Section 5 were **empirically compiled and executed** under `blood test` with `caps: []`, `needs {}`, and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` (`passed=1, failed=0`), and verified 100% compatible with **Blood `0.0.26`** (`#26b18274`, zero breaking removals affecting `blood_dsp_midi`, plus new `0.0.26` helpers such as `std.NonEmptyVec.get_masked` and `bind.unpack_u8_span`).
 
 ---
 
@@ -450,30 +450,30 @@ Add **`packages/blood_dsp_midi/`** (`caps: []`, zero `std.Unsafe`, zero FFI, zer
 ```mermaid
 flowchart LR
     subgraph Inputs["All Format & OS Inputs (blood_dsp_cabi -> BloodEventV1)"]
-        I1["Raw MIDI 1.0 Wire Bytes<br/>(DIN/SMF/LV2/Standalone)"]
-        I2["MIDI 1.0 / MPE Packets<br/>(CLAP_EVENT_MIDI, AUv2 MIDIEvent, VST3 IMidiMapping)"]
-        I3["MIDI 2.0 UMP [u32; 4]<br/>(CLAP_EVENT_MIDI2, AU MIDIEventList, CoreMIDI, WinMIDI2, ALSA/PW)"]
-        I4["Native Plugin Events<br/>(CLAP Note/Expr/ParamMod, VST3 Note/INoteExpression)"]
+        I1["Raw MIDI 1.0 Wire Bytes\n(DIN/SMF/LV2/Standalone)"]
+        I2["MIDI 1.0 / MPE Packets\n(CLAP_EVENT_MIDI, AUv2 MIDIEvent, VST3 IMidiMapping)"]
+        I3["MIDI 2.0 UMP [u32; 4]\n(CLAP_EVENT_MIDI2, AU MIDIEventList, CoreMIDI, WinMIDI2, ALSA/PW)"]
+        I4["Native Plugin Events\n(CLAP Note/Expr/ParamMod, VST3 Note/INoteExpression)"]
     end
 
     subgraph Engine["packages/blood_dsp_midi (caps: [], needs {}, 0 Heap Allocs)"]
-        BP["Midi1ByteParser<br/>Running Status + RT Interleaving<br/>+ SysEx7 Reassembly"]
-        CH["ChannelMidiState[16][16]<br/>14-bit CC + RPN/NRPN + Bank<br/>+ PB Sensitivity (00 00 / 00 07)"]
-        MPE["MpeZoneConfig[16]<br/>Lower/Upper MCM (RPN 00 06)<br/>Boundary Arbitration + Latching"]
-        UMP["UmpDecoder (MT 0x0..0xF)<br/>Appendix D Scaling + Pitch 7.9/7.25<br/>+ RPNC/APNC + Per-Note Detach/Reset"]
-        NORM["NormalizedEvent Stream<br/>Pre-allocated fixed-capacity ring"]
+        BP["Midi1ByteParser\nRunning Status + RT Interleaving\n+ SysEx7 Reassembly"]
+        CH["ChannelMidiState[16][16]\n14-bit CC + RPN/NRPN + Bank\n+ PB Sensitivity (00 00 / 00 07)"]
+        MPE["MpeZoneConfig[16]\nLower/Upper MCM (RPN 00 06)\nBoundary Arbitration + Latching"]
+        UMP["UmpDecoder (MT 0x0..0xF)\nAppendix D Scaling + Pitch 7.9/7.25\n+ RPNC/APNC + Per-Note Detach/Reset"]
+        NORM["NormalizedEvent Stream\nPre-allocated fixed-capacity ring"]
     end
 
     subgraph Consumers["Unified DSP Consumers (blood_dsp_synth)"]
-        VM["@derive(std.SoA) VoiceManager<br/>(port, ch, key, note_id, detached)<br/>Pitch 7.9 + Pitch 7.25 + TuningSt + Kill Ramp"]
-        MM["Two-Pass ModMatrix<br/>Per-Note RPNC/APNC + Channel CCs"]
-        SEQ["SequencerClock / ArpEngine<br/>(NineOhNine, ThreeOhThree, PathogenArp)"]
+        VM["@derive(std.SoA) VoiceManager\n(port, ch, key, note_id, detached)\nPitch 7.9 + Pitch 7.25 + TuningSt + Kill Ramp"]
+        MM["Two-Pass ModMatrix\nPer-Note RPNC/APNC + Channel CCs"]
+        SEQ["SequencerClock / ArpEngine\n(NineOhNine, ThreeOhThree, PathogenArp)"]
     end
 
     subgraph Outputs["Unified MIDI / File Outputs (blood_dsp_midi.encode)"]
-        OUT1["Midi1Encoder<br/>(vel 0->1 guard, MPE round-robin)"]
-        OUT2["UmpEncoder<br/>(MT=0x2 / MT=0x4 / SysEx7)"]
-        SMF["SmfWriter (RP-001)<br/>VLQ + MThd/MTrk for NineOhNine .mid"]
+        OUT1["Midi1Encoder\n(vel 0->1 guard, MPE round-robin)"]
+        OUT2["UmpEncoder\n(MT=0x2 / MT=0x4 / SysEx7)"]
+        SMF["SmfWriter (RP-001)\nVLQ + MThd/MTrk for NineOhNine .mid"]
     end
 
     I1 --> BP --> CH

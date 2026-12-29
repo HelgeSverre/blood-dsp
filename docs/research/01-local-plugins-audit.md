@@ -352,7 +352,7 @@ To cleanly replace DPF and unify Helge's entire plugin catalog under a single **
    - Canonical host BBT/tempo/playhead adapter (with drift hysteresis helper so sequencers don't re-implement `hostTicks()`).
    - Sample-accurate MIDI in/out queue (supporting 14-bit pitch bend, CC, poly aftertouch, SysEx/all-notes-off).
 
-### 9.3 Real-Time Audio Safety & Standard DSP Library (`blood-dsp-std`)
+### 9.3 Real-Time Audio Safety & Standard DSP Library (`blood_dsp_core` / `blood_dsp_*`)
 7. **Compiler-enforced + empirically verifiable RT safety:**
    - Strict `prepare()` (allocating) vs. `reset()` / `process()` (zero-alloc, zero-lock, zero-syscall — ideally enforced at compile time via Blood's effect system, backed by an automated allocation-counting test helper!).
    - Built-in scoped **RAII Denormal Guard** (ARM64 `FPCR.FZ`, x86 `MXCSR` FTZ+DAZ) wrapped automatically around every host audio callback, plus `safe_output_sample()` NaN/Inf/clamp helper and deterministic FP contraction controls (`-ffp-contract=off` option where feedback reproducibility matters, as in `reverberb`).
@@ -386,3 +386,15 @@ To cleanly replace DPF and unify Helge's entire plugin catalog under a single **
     - `screenshots` (deterministic offscreen PNG capture at fixed scale factors),
     - `validate` (automated runner invoking `pluginval`, `clap-validator`, `lv2_validate`, `auval`, and optionally `vst-host` smoke/timeline checks),
     - `install`, `sign`, and `notarize`.
+
+---
+
+## Companion Research Cross-References
+
+- **[02-blood-language-capabilities.md](./02-blood-language-capabilities.md)** — Empirical Blood `0.0.25` / `0.0.26` C-ABI, `needs {}`, `linear` types, SIMD/NEON benchmarks, and `pkg/audio` (`caps: []` in `0.0.26`).
+- **[03-plugin-frameworks-and-dsp-libs.md](./03-plugin-frameworks-and-dsp-libs.md)** — JUCE, iPlug2, DPF, CPLUG, `clap-wrapper`, NIH-plug, Clack, SST, ChowDSP, Signalsmith, FAUST, and Cmajor comparative audit.
+- **[04-plugin-formats-and-abi.md](./04-plugin-formats-and-abi.md)** — Deep ABI specifications for CLAP 1.2.11, VST3 (MIT `3.8.0`, pinned `3.8.1+`), AUv2/AUv3, and LV2 1.18.
+- **[05-gui-embedding-and-rt-dsp.md](./05-gui-embedding-and-rt-dsp.md)** — Cross-format native GUI embedding, 4-layer RT-safety architecture, lock-free telemetry, and modular DSP design.
+- **[06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md)** — Web Audio / `AudioWorklet`, WAM 2.0, WCLAP32, and empirical Blood `wasm32-unknown` SIMD128 compilation.
+- **[07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md)** — Unified MIDI 1.0, MPE, MIDI 2.0 UMP, VST3 `3.8.1+` `IMidiMapping2`, and MIDI-CI / Property Exchange architecture.
+- **[08-sysex-and-hardware-editors.md](./08-sysex-and-hardware-editors.md)** — SysEx framing, hardware synth editor / librarian architecture (`blood_dsp_hw` / `blood_dsp_hw_librarian`), and bidirectional DAW-host MIDI plumbing.

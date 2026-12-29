@@ -4,7 +4,7 @@
 >
 > **Strict Research Boundary:** All inspection of installed third-party binaries was strictly read-only and restricted exclusively to audio/MIDI/UI plugin architecture (`Info.plist`, `moduleinfo.json`, `otool -L`, `otool -l`, `nm -u`/`nm -gU`/`nm -m`, `auval -v`, LV2 `.ttl`, and public non-licensing preferences/database schemas). No DRM, licensing, or copy-protection routines or files were inspected or touched.
 >
-> **Blood `0.0.25` Verification:** All Blood `0.0.25` APIs in §6 (`ChecksumKind`, `pack_7to8_block`/`unpack_7to8_block`, `@budget(max_heap_allocs: 0)` RT path, `service MidiHardware`, `layer MidiHardware.FakeVirus`, linear `defer` cleanup) were empirically compiled and executed (`3/3` passing tests) on local `/Users/helge/.blood/bin/blood` (`0.0.25`). Companion reports: [02-blood-language-capabilities.md](./02-blood-language-capabilities.md), [04-plugin-formats-and-abi.md](./04-plugin-formats-and-abi.md), [06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md), and [07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md).
+> **Blood `0.0.25` / `0.0.26` Verification:** All Blood APIs in §6 (`ChecksumKind`, `pack_7to8_block`/`unpack_7to8_block`, `@budget(max_heap_allocs: 0)` RT path, `service MidiHardware`, `layer MidiHardware.FakeVirus`, linear `defer` cleanup) were empirically compiled and executed (`3/3` passing tests) on local `blood` and re-verified against **Blood `0.0.26`** (`#26b18274`). **Blood `0.0.26` Delta:** `pkg/ui.inbox` / `ui.inbox.darwin` were removed upstream in `0.0.26` (replaced below with our pure lock-free `SpscU64Ring` + platform wake callback), and desktop SQLite/watcher storage (`pkg/bsqlite` `caps: [.Clock, .Fs, .Stdio]` + `pkg/watch` `caps: [.Clock, .Env, .Fs]`) is isolated into **`packages/blood_dsp_hw_librarian`** so `packages/blood_dsp_hw` remains strictly `caps: []` and WASM-clean! Companion reports: [02-blood-language-capabilities.md](./02-blood-language-capabilities.md), [04-plugin-formats-and-abi.md](./04-plugin-formats-and-abi.md), [06-web-audio-and-wasm.md](./06-web-audio-and-wasm.md), and [07-midi-mpe-and-midi2.md](./07-midi-mpe-and-midi2.md).
 
 ---
 
@@ -20,7 +20,7 @@ Building a commercial-grade **hardware synthesizer editor / librarian plugin** (
    In C++ (`iPlug2` + `RtMidi` + `@rpath/libsqlite.dylib`), nothing prevents a developer from accidentally calling OS MIDI I/O or SQLite on the real-time audio thread, and testing requires physical hardware attached over MIDI cables. In Blood DSP:
    - `AudioProcessor.process()` declares **`needs {}`** — statically forbidding `MidiHardware`, `std.sys.Fs`, `std.sys.Clock`, and OS I/O at compile time.
    - Off-thread hardware transport runs behind a typed **`service MidiHardware`** — enabling **100% deterministic, hardware-free CI testing** by providing a `layer MidiHardware.FakeSynth(...)` virtual synth in `blood test`!
-   - Blood `0.0.25` already ships first-party **`pkg/bsqlite`** (SQLite), **`pkg/fuzzy`** (fuzzy patch search), **`pkg/watch`** (auto-reindexing `.syx`/`.mid` folders), and **`pkg/ui.inbox`** (background-to-UI delivery) — replicating and improving on AURA Plugins' 2026 SQLite WAL librarian (`librarian_database.db`) with **zero external `@rpath/libsqlite.dylib` installer dependencies**!
+   - Blood `0.0.26` already ships first-party **`pkg/bsqlite`** (SQLite), **`pkg/fuzzy`** (fuzzy patch search, `caps: []`), and **`pkg/watch`** (auto-reindexing `.syx`/`.mid` folders) — isolated into an optional off-RT desktop package **`blood_dsp_hw_librarian`** (`caps: [.Clock, .Env, .Fs, .Stdio]`) paired with our pure lock-free **`SpscU64Ring` + platform wake callback** for background-to-UI delivery (replacing `0.0.25`'s `ui.inbox`, which was removed in `0.0.26`), replicating and improving on AURA Plugins' 2026 SQLite WAL librarian (`librarian_database.db`) with **zero external `@rpath/libsqlite.dylib` installer dependencies**!
 4. **DIN-MIDI Physics, USB-MIDI 3-Byte Packet Alignment, Drag Coalescing, and Echo-Loop Suppression Separate Rock-Solid Editors from Bricked Dumps:**
    Vintage hardware UARTs run at **3,125 bytes/sec (0.32 ms/byte)** with tiny 32–256 byte receive FIFOs; unpaced USB-MIDI bursts silently drop bytes. Furthermore, chunking SysEx on non-multiples of 3 bytes (e.g., 256-byte buffers) triggers a notorious **USB-MIDI `CIN 0x4..0x7` / CoreMIDI UMP alignment bug** that drops bytes on real synths — chunks MUST be aligned to multiples of **6 bytes** (simultaneously a multiple of USB-MIDI's 3-byte packets and UMP SysEx7's 6-byte packets, e.g., **240 or 252 bytes**). On top of pacing, hardware editors require **30–60 Hz latest-value-wins drag coalescing** (guaranteed final value on release) and **per-parameter echo-loop suppression** so front-panel knob turns never loop back through DAW automation.
 5. **MIDI 2.0 UMP (`SysEx7`, `SysEx8`, Mixed Data Set) Solves Legacy 7-Bit Bloat — And macOS 14.0+ / Windows MIDI Services / Linux 6.5+ Already Ship It:**
@@ -349,21 +349,22 @@ Building directly on the workspace architecture in [00-blood-dsp-master-plan.md]
 
 - **`packages/blood_dsp_midi`** (`caps: []`, pure & RT-safe):
   - `blood_dsp_midi.sysex`: Zero-alloc MIDI 1.0 SysEx stream parser (with Real-Time `0xF8..0xFF` interleaving), UMP `SysEx7`/`SysEx8`/`MDS` packetizer & reassembler, checksums (`Sum7Bit`, `Roland7Bit`, `Xor7Bit`, `Sum14Be`), 4-bit nibblizer, 7-to-8-bit MSB bit-packer (both bit orders), Universal Identity & Handshake codecs, and `.syx`/`.mid` (SMF) SysEx parser/writer.
-- **`packages/blood_dsp_hw`** (`caps: []`, pure logic parameterized over `service MidiHardware`):
+- **`packages/blood_dsp_hw`** (`caps: []`, pure WASM-clean logic parameterized over `service MidiHardware` + `pkg/fuzzy` `caps: []`):
   - Declarative `SysExParamBinding` / `DeviceProfile` engine (bidirectional `Param ↔ SysEx`, OS version migrations, unknown-byte base preservation, destructive-message `SafeMode` tags).
   - Smart TX Scheduler (DIN/USB token-bucket pacer, 6-byte chunk alignment, 30–60 Hz parameter-drag coalescer with guaranteed final flush).
   - Hardware-Feedback Echo Suppressor (source tagging + per-parameter TX shadow window).
-  - Async Bulk Dump & Handshake State Machine (Request/Receive/Send/ACK-NAK-WAIT-CANCEL, timeouts, retries, progress events for UI).
-  - Librarian Engine (first-party `pkg/bsqlite` WAL cache + `pkg/fuzzy` search + `pkg/watch` folder auto-sync + virtual category banks + Compare / Init / `ParamScope` Section Presets / Safe Randomizer / Patch Morph).
-  - Total Recall Manager (DAW state serialization + safe opt-in hardware sync policy).
+  - Async Bulk Dump & Handshake State Machine (Request/Receive/Send/ACK-NAK-WAIT-CANCEL, timeouts, retries, progress events pushed over `SpscU64Ring` + platform wake callback).
+  - In-Memory Librarian Core (`pkg/fuzzy` search + virtual category banks + Compare / Init / `ParamScope` Section Presets / Safe Randomizer / Patch Morph) and Total Recall Manager (DAW state serialization + safe opt-in hardware sync policy).
+- **`packages/blood_dsp_hw_librarian`** (`caps: [.Clock, .Env, .Fs, .Stdio]`, optional off-RT desktop storage package):
+  - Persistent SQLite WAL cache (`pkg/bsqlite`) + live `.syx`/`.mid` folder auto-reindexer (`pkg/watch`), cleanly isolated from `blood_dsp_hw` so `blood_dsp_hw` stays strictly `caps: []` and compiles cleanly to `wasm32-unknown`.
 - **`shims/midi_hw/`** + **`packages/blood_dsp_cabi`** (FFI quarantine):
   - Implements `layer MidiHardware.Live` over CoreMIDI (`mac_midi_hw.m`), WinMM / Windows MIDI Services (`win_midi_hw.cpp`), ALSA Seq/UMP (`linux_midi_hw.c`), and WebMIDI (`web_midi_hw.js`).
 
 ```mermaid
 flowchart LR
-    subgraph Audio["RT Audio Thread — needs {} (ZERO MidiHardware, ZERO Fs, ZERO Alloc!)"]
+    subgraph Audio["RT Audio Thread — needs {} (Zero MidiHardware/Fs) + @budget(0 alloc)"]
         HostIn["Host MIDI + Automation\n(CLAP/VST3/AU/LV2)"]
-        Proc["AudioProcessor<S>\n• Optional 2->2 HW Audio Bridge\n• Hardware MIDI Clock (0xF8) Gen\n• Optional Host SysEx Mirror\n• PDC Latency Reporting"]
+        Proc["AudioProcessor\n• Optional 2->2 HW Audio Bridge\n• Hardware MIDI Clock (0xF8) Gen\n• Optional Host SysEx Mirror\n• PDC Latency Reporting"]
         HostIn --> Proc
     end
 
@@ -371,7 +372,7 @@ flowchart LR
         ParamStore["ParamStore (Atomics)\nSource-Tagged Changes"]
         RtToHw["RT -> HW Ring\n(Notes, CCs, Automation, Clock)"]
         HwToRt["HW -> RT Ring\n(Opt-in HW Notes/CCs/Sync)"]
-        UiInbox["ui.inbox / Event Channel\n(Dump Progress, Identity, Activity LEDs)"]
+        UiQueue["SpscU64Ring + Platform Wake\n(Dump Progress, Identity, Activity LEDs)"]
     end
 
     subgraph HwWorker["Dedicated Hardware MIDI Worker Thread — needs { MidiHardware, Clock }"]
@@ -379,7 +380,7 @@ flowchart LR
         Echo["Echo-Loop Suppressor\nShadow Table + Window (ms)"]
         Pacer["DIN / USB TX Pacer\n3,125 B/s + Inter-Msg Delay\n+ 6-Byte Chunk Alignment"]
         BulkFSM["Async Bulk & Handshake FSM\nRQ1/DT1, ACK/NAK/WAIT/Timeout"]
-        Codec["blood_dsp_midi.sysex\nCodec + Checksums + 7<->8 Pack"]
+        Codec["blood_dsp_midi.sysex\nCodec + Checksums + 7-to-8 Pack"]
         Svc["service MidiHardware\nLive (CoreMIDI/WinMIDI/ALSA/Web)\nor FakeSynth (Unit Tests!)"]
 
         Coalesce --> Codec
@@ -391,7 +392,7 @@ flowchart LR
 
     subgraph UI["Main / UI Thread — Librarian & Editor"]
         Editor["blood_dsp_ui Editor\nKnobs, Patch Browser, Sync Bar"]
-        Lib["Patch Librarian\npkg/bsqlite (WAL) + pkg/fuzzy\n+ pkg/watch (.syx/.mid)"]
+        Lib["blood_dsp_hw_librarian (Desktop Off-RT)\npkg/bsqlite (WAL) + pkg/watch (.syx/.mid)\n+ pkg/fuzzy (caps: [])"]
         Recall["Total Recall Controller\nSafe Opt-In Sync on Load"]
         Editor <--> Lib
         Editor <--> Recall
@@ -401,7 +402,7 @@ flowchart LR
     Proc --> RtToHw --> Coalesce
     Echo --> ParamStore
     Echo --> HwToRt --> Proc
-    BulkFSM --> UiInbox --> Editor
+    BulkFSM --> UiQueue --> Editor
     Editor --> ParamStore
     Editor --> BulkFSM
 ```
@@ -575,7 +576,7 @@ Hardware patch archives in the wild ship as both raw `.syx` files (concatenated 
 - Writing exports both `.syx` (with optional inter-message padding) and `.mid` (embedding proper delta-time ticks matching `TxPacingProfile` so users can drop an exported `.mid` bank directly onto any hardware sequencer or DAW track!).
 
 #### Async Request / Send / Handshake State Machine
-All bulk transfers run as an explicit pure state machine (`BulkTransferFsm`) driven by `MidiHardware` + `Clock`, emitting typed progress events (`ui.inbox`) to the UI:
+All bulk transfers run as an explicit pure state machine (`BulkTransferFsm`) driven by `MidiHardware` + `Clock`, emitting typed progress events over our lock-free `SpscU64Ring` + platform wake callback to the UI:
 ```text
 Idle ──[Request/Send]──> ProbingIdentity (optional)
                               │
@@ -590,8 +591,8 @@ Idle ──[Request/Send]──> ProbingIdentity (optional)
 - Supports **open-loop timed dumps** (Virus, JP-8000, DX7, JT-4000 — using `TxPacingProfile` + inter-message silence detector `sysexGroupGapMs` to detect end-of-bank receive!) AND **closed-loop handshaked dumps** (Universal `0x7E` `ACK`/`NAK`/`WAIT`/`CANCEL`/`EOF` + vendor handshakes).
 - **SafeMode Protection:** Any message marked `is_destructive: true` (e.g., JT-4000 firmware update `0x02`, full Flash bank overwrite, factory reset) requires explicit UI confirmation before entering `StreamingPackets`.
 
-#### Patch Librarian Powered by First-Party `pkg/bsqlite`, `pkg/fuzzy` & `pkg/watch`
-Inspired directly by AURA Plugins' 2026 `librarian_database.db` schema (§1.2) — and eliminating its external `@rpath/libsqlite.dylib` dependency — Blood DSP's `blood_dsp_hw.librarian` uses Blood's first-party **`pkg/bsqlite`** (WAL mode) + **`pkg/fuzzy`** + **`pkg/watch`**:
+#### Patch Librarian Powered by `blood_dsp_hw_librarian` (`pkg/bsqlite` + `pkg/watch`) & `pkg/fuzzy`
+Inspired directly by AURA Plugins' 2026 `librarian_database.db` schema (§1.2) — and eliminating its external `@rpath/libsqlite.dylib` dependency — desktop persistent library caching lives in **`packages/blood_dsp_hw_librarian`** (`caps: [.Clock, .Env, .Fs, .Stdio]`, using Blood's first-party **`pkg/bsqlite`** WAL mode + **`pkg/watch`**), while pure fuzzy matching (`pkg/fuzzy`, `caps: []`), virtual banks, compare/morph, and randomization stay in `packages/blood_dsp_hw`:
 - **Schema:** `banks` (path, `mtime`, `size`, `blake3` hash, raw blob, synth model), `patches` (bank_id, slot, name, category1/2, author, tags, os_version, `raw_patch_blob`), `favorites` (keyed by content hash + `(bank_path, slot)` so favorites survive file moves AND DB rebuilds!).
 - **Virtual Search/Category Banks:** Search results (`pkg/fuzzy` fuzzy match + category/model/favorite filters) expose the exact same `PatchBankView` cursor as hardware RAM/ROM banks so arrow-key auditioning sends edits straight to the synth's Edit Buffer (never overwriting Flash!).
 - **Built-in Sound Design Tools:**
@@ -638,7 +639,8 @@ To make Blood DSP a first-class platform for hardware synth editors without bloa
 
 1. **Workspace Package Additions (`docs/plans/00-blood-dsp-master-plan.md` §3):**
    - Extend `packages/blood_dsp_midi` (`caps: []`) with submodule **`blood_dsp_midi.sysex`** (MIDI 1.0 SysEx stream parser w/ RT interleaving, UMP SysEx7/SysEx8/MDS codecs, checksums, 4-bit nibbles, 7-to-8-bit MSB packing, Universal Identity/Handshakes, `.syx`/`.mid` bank I/O).
-   - Add optional package **`packages/blood_dsp_hw`** (`caps: []`, depends on `blood_dsp_midi`, `blood_dsp_params`, `blood_dsp_plugin`, and first-party `bsqlite`/`fuzzy`/`watch`): `service MidiHardware`, declarative `SysExParamBinding` / `DeviceProfile`, `TxPacingProfile` + 6-byte chunk aligner, Drag Coalescer, Echo-Loop Suppressor, `BulkTransferFsm`, SQLite WAL Librarian, and `TotalRecallChunk`.
+   - Add optional package **`packages/blood_dsp_hw`** (`caps: []`, WASM-clean, depends on `blood_dsp_midi`, `blood_dsp_params`, `blood_dsp_plugin`, and first-party `pkg/fuzzy` `caps: []`): `service MidiHardware`, declarative `SysExParamBinding` / `DeviceProfile`, `TxPacingProfile` + 6-byte chunk aligner, Drag Coalescer, Echo-Loop Suppressor, `BulkTransferFsm`, in-memory Librarian/Morph/Randomizer, and `TotalRecallChunk`.
+   - Add optional desktop storage package **`packages/blood_dsp_hw_librarian`** (`caps: [.Clock, .Env, .Fs, .Stdio]`, depends on `blood_dsp_hw` + first-party `pkg/bsqlite` & `pkg/watch`): persistent SQLite WAL patch index and live `.syx`/`.mid` folder watcher (keeping `blood_dsp_hw` strictly `caps: []`!).
    - Add **`shims/midi_hw/`** (`mac_midi_hw.m` CoreMIDI UMP + macOS 14+ `MIDISendUMPSysex`/`SysEx8`, `win_midi_hw.cpp` WinMM + Windows MIDI Services, `linux_midi_hw.c` ALSA Seq/UMP, `web_midi_hw.js` WebMIDI) bridged only inside `blood_dsp_cabi` / `shims/standalone`.
 2. **Format Adapter Deltas (`docs/plans/01-abi-and-format-adapters.md`):**
    - Wire `CLAP_EVENT_MIDI_SYSEX` (respecting call-scoped buffer copy!) and `CLAP_EVENT_MIDI2` (SysEx7/SysEx8/MDS) in `blood_dsp_v1`.
