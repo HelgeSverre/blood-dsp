@@ -82,10 +82,13 @@ pub struct Spectrum160 {
     pub capture_count: u32
     pub hold_active: bool
     pub last_capture_onset: bool
+    /// Counts STFT hops. The editor paces its waterfall rows by it, and a split-memory GUI
+    /// uses it to tell a new frame from a repeated one.
+    pub hop_serial: u32
 }
 
 pub fn Spectrum160.empty() -> Spectrum160 {
-    Spectrum160 { bands: [0.0f32; 160], active_voices: 0u32, capture_count: 0u32, hold_active: false, last_capture_onset: false }
+    Spectrum160 { bands: [0.0f32; 160], active_voices: 0u32, capture_count: 0u32, hold_active: false, last_capture_onset: false, hop_serial: 0u32 }
 }
 
 /// Pre-allocated spectral snapshot voice (zero RT allocations during capture/evolution).
@@ -101,6 +104,9 @@ pub struct SnapshotVoice {
     pub phase_r: Vec<f32>
     pub dphase_l: Vec<f32>
     pub dphase_r: Vec<f32>
+    /// For each bin, the bin of the spectral peak whose region it belongs to. Bend moves a
+    /// whole region by one shift so that a partial's main lobe stays intact.
+    pub peak_of: Vec<u32>
 }
 
 pub fn SnapshotVoice.new(bins: u64) -> SnapshotVoice {
@@ -116,6 +122,7 @@ pub fn SnapshotVoice.new(bins: u64) -> SnapshotVoice {
         phase_r: Vec.filled<f32>(bins, 0.0f32)
         dphase_l: Vec.filled<f32>(bins, 0.0f32)
         dphase_r: Vec.filled<f32>(bins, 0.0f32)
+        peak_of: Vec.filled<u32>(bins, 0u32)
     }
 }
 
@@ -126,25 +133,43 @@ pub fn SnapshotVoice.clear(mut v: SnapshotVoice) {
     v.age_hops = 0.0f32
 }
 
-priv fn body_target_gain(target: i32, hz: f32) -> f32 {
-    if target == 0i32 { return 1.0f32 } // Flat
+/// `G(f; centre, sigma) = exp(-0.5 (log2(max(f, 20) / centre) / sigma)^2)`
+pub fn body_gaussian(hz: f64, centre: f64, sigma_oct: f64) -> f64 {
+    let f = if hz < 20.0 { 20.0 } else { hz }
+    let oct = std.f64.log2(f / centre) / sigma_oct
+    std.f64.exp(-0.5 * oct * oct)
+}
+
+/// The Body target curve in dB (0 = Flat, 1 = Hollow, 2 = A-like, 3 = E-like). The engine and
+/// the editor's warp preview both read this one definition.
+pub fn body_target_db(target: i32, hz: f64) -> f64 {
+    if target == 0i32 { return 0.0 }
     if target == 1i32 {
-        // Hollow: notch around 600 Hz, lift highs
-        let d = (hz - 600.0f32) / 350.0f32
-        return 0.35f32 + 0.85f32 * (1.0f32 - std.f32.exp(-(d * d)))
+        return 6.0 * body_gaussian(hz, 220.0, 0.45)
+            - 12.0 * body_gaussian(hz, 900.0, 0.60)
+            + 8.0 * body_gaussian(hz, 2400.0, 0.50)
     }
     if target == 2i32 {
-        // A-like vowel formants (~730 Hz, 1090 Hz, 2440 Hz)
-        let d1 = (hz - 730.0f32) / 140.0f32
-        let d2 = (hz - 1090.0f32) / 180.0f32
-        let d3 = (hz - 2440.0f32) / 300.0f32
-        return 0.25f32 + 1.1f32 * std.f32.exp(-(d1 * d1)) + 0.7f32 * std.f32.exp(-(d2 * d2)) + 0.4f32 * std.f32.exp(-(d3 * d3))
+        return 12.0 * body_gaussian(hz, 700.0, 0.35)
+            + 10.0 * body_gaussian(hz, 1200.0, 0.25)
+            + 8.0 * body_gaussian(hz, 2600.0, 0.35)
     }
-    // E-like vowel formants (~530 Hz, 1840 Hz, 2480 Hz)
-    let d1 = (hz - 530.0f32) / 120.0f32
-    let d2 = (hz - 1840.0f32) / 220.0f32
-    let d3 = (hz - 2480.0f32) / 300.0f32
-    0.25f32 + 1.0f32 * std.f32.exp(-(d1 * d1)) + 0.85f32 * std.f32.exp(-(d2 * d2)) + 0.5f32 * std.f32.exp(-(d3 * d3))
+    12.0 * body_gaussian(hz, 400.0, 0.30)
+        + 10.0 * body_gaussian(hz, 2000.0, 0.30)
+        + 8.0 * body_gaussian(hz, 3000.0, 0.35)
+}
+
+/// Bend's frequency map: identity at or below `pivot`; above it, with `x = ln(hz / pivot)`,
+/// `t = clamp(x / ln 2, 0, 1)`, `s = t^2 (3 - 2t)` and `a = u (2^bend - 1)`, the target is
+/// `pivot * exp(x (1 + a s))`. `u` in `[0, 1]` is the evolution amount.
+pub fn warp_frequency(hz: f64, bend: f64, pivot: f64, u: f64) -> f64 {
+    if !(hz > pivot) { return hz }
+    let a = u * (std.f64.exp2(bend) - 1.0)
+    if std.f64.abs(a) < 1.0e-9 { return hz }
+    let x = std.f64.ln(hz / pivot)
+    let t = blood_dsp_core.math.clamp_f64(x / 0.6931471805599453, 0.0, 1.0)
+    let sm = t * t * (3.0 - 2.0 * t)
+    pivot * std.f64.exp(x * (1.0 + a * sm))
 }
 
 pub struct AfterimageDsp {
@@ -172,6 +197,12 @@ pub struct AfterimageDsp {
     pub low_lp_r: f32
     pub bypass_gain: f32
     pub band_edges: [u64; 161]
+    /// Body target curves on the FFT grid as natural-log gain per unit Body amount:
+    /// `body_ln[target * bins + bin] = body_target_db(target, bin_hz) * ln(10) / 20`.
+    pub body_ln: Vec<f32>
+    /// Per-hop scratch: destination bin (0 = dropped) and Body gain of each source bin.
+    pub dst_scratch: Vec<u32>
+    pub gain_scratch: Vec<f32>
     pub latest_spectrum: Spectrum160
     pub spectrum_dirty: bool
 }
@@ -209,6 +240,9 @@ pub fn AfterimageDsp.new(sample_rate: f64, channels: u32) -> AfterimageDsp {
         low_lp_r: 0.0f32
         bypass_gain: 1.0f32
         band_edges: [1u64; 161]
+        body_ln: Vec.new<f32>()
+        dst_scratch: Vec.new<u32>()
+        gain_scratch: Vec.new<f32>()
         latest_spectrum: Spectrum160.empty()
         spectrum_dirty: false
     }
@@ -243,6 +277,21 @@ pub fn AfterimageDsp.prepare(mut d: AfterimageDsp, sample_rate: f64, channels: u
     let vi = 0u64
     while vi < MAX_SNAP_VOICES { vs.push(SnapshotVoice.new(d.bins)); vi = vi + 1u64 }
     d.voices = move vs
+
+    let hz_per_bin = sample_rate / n.to_f64()
+    let curves = Vec.with_capacity<f32>(4u64 * d.bins)
+    let ti = 0i32
+    while ti < 4i32 {
+        let cb = 0u64
+        while cb < d.bins {
+            curves.push((body_target_db(ti, cb.to_f64() * hz_per_bin) * 0.1151292546497023).to_f32())
+            cb = cb + 1u64
+        }
+        ti = ti + 1i32
+    }
+    d.body_ln = move curves
+    d.dst_scratch = Vec.filled<u32>(d.bins, 0u32)
+    d.gain_scratch = Vec.filled<f32>(d.bins, 1.0f32)
 
     // 160 log-spaced spectrum band edges (20 Hz .. 20 kHz)
     let bins_per_hz = n.to_f64() / sample_rate
@@ -279,7 +328,9 @@ pub fn AfterimageDsp.reset(mut d: AfterimageDsp) {
     d.low_lp_l = 0.0f32
     d.low_lp_r = 0.0f32
     d.bypass_gain = if d.params[PARAM_BYPASS.to_u64()] >= 0.5 { 0.0f32 } else { 1.0f32 }
+    let serial = d.latest_spectrum.hop_serial
     d.latest_spectrum = Spectrum160.empty()
+    d.latest_spectrum.hop_serial = serial
     d.spectrum_dirty = false
 }
 
@@ -336,6 +387,34 @@ priv fn capture_current_frame(mut d: AfterimageDsp, stereo: bool) {
         }
         b = b + 1u64
     }
+
+    // Split the spectrum into peak regions at the local minima of the channel-summed magnitude.
+    let region_start = 1u64
+    let peak = 1u64
+    let peak_mag = d.voices[slot].mag_l[1] + (if stereo { d.voices[slot].mag_r[1] } else { 0.0f32 })
+    let prev = peak_mag
+    let q = 2u64
+    while q < bins {
+        let cur = d.voices[slot].mag_l[q] + (if stereo { d.voices[slot].mag_r[q] } else { 0.0f32 })
+        let next = if q + 1u64 < bins {
+            d.voices[slot].mag_l[q + 1u64] + (if stereo { d.voices[slot].mag_r[q + 1u64] } else { 0.0f32 })
+        } else { cur }
+        if cur < prev && cur <= next {
+            let f = region_start
+            while f < q { d.voices[slot].peak_of[f] = peak.to_u32(); f = f + 1u64 }
+            region_start = q
+            peak = q
+            peak_mag = cur
+        } else if cur > peak_mag {
+            peak = q
+            peak_mag = cur
+        }
+        prev = cur
+        q = q + 1u64
+    }
+    let f = region_start
+    while f < bins { d.voices[slot].peak_of[f] = peak.to_u32(); f = f + 1u64 }
+    d.voices[slot].peak_of[0] = 0u32
     d.capture_count = d.capture_count + 1u32
 }
 
@@ -398,12 +477,13 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
     // T60 decay factor per hop: exp(-6.907755 * hop_sec / mem_sec)
     let hold = d.params[PARAM_HOLD.to_u64()] >= 0.5
     let decay_hop = if hold { 1.0f32 } else { std.f64.exp(-6.907755278982137 * hop_sec / mem_sec).to_f32() }
-    let bend = d.params[PARAM_BEND.to_u64()].to_f32()
-    let pivot_bin = (d.params[PARAM_PIVOT.to_u64()] * d.fft_size.to_f64() / d.sample_rate).to_f32()
+    let bend = d.params[PARAM_BEND.to_u64()]
+    let pivot_bin = d.params[PARAM_PIVOT.to_u64()] * d.fft_size.to_f64() / d.sample_rate
     let over_tail = d.params[PARAM_EVOLUTION_MODE.to_u64()] >= 0.5
     let body_amt = d.params[PARAM_BODY_AMOUNT.to_u64()].to_f32()
-    let body_tgt = std.f64.round(d.params[PARAM_BODY_TARGET.to_u64()]).to_i32()
-    let hz_per_bin = (d.sample_rate / d.fft_size.to_f64()).to_f32()
+    let body_tgt = blood_dsp_core.math.clamp_f64(std.f64.round(d.params[PARAM_BODY_TARGET.to_u64()]), 0.0, 3.0).to_u64()
+    let body_off = body_tgt * bins
+    let last_bin = (bins - 1u64).to_f64()
 
     let active_cnt = 0u32
     let vi = 0u64
@@ -421,42 +501,73 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
             }
             active_cnt = active_cnt + 1u32
             d.voices[vi].age_hops = d.voices[vi].age_hops + 1.0f32
+            // Evolution amount u: 1 in Instant mode, smoothstep of the progress in Over-tail mode.
             let evo = if over_tail {
-                blood_dsp_core.math.clamp_f32(d.voices[vi].age_hops / d.voices[vi].evol_hops, 0.0f32, 1.0f32)
+                let t = blood_dsp_core.math.clamp_f32(d.voices[vi].age_hops / d.voices[vi].evol_hops, 0.0f32, 1.0f32)
+                t * t * (3.0f32 - 2.0f32 * t)
             } else { 1.0f32 }
-            let cur_bend = bend * evo
             let cur_body = body_amt * evo
+            let body_on = cur_body > 0.001f32 && body_tgt != 0u64
             let vgain = d.voices[vi].gain * 2.2f32
 
+            // Pass 1: destination bin and Body gain per source bin. Every bin of a peak region
+            // moves by the shift of its peak, so a partial's main lobe is translated whole.
+            let e_src = 0.0f32
+            let e_out = 0.0f32
+            let region_peak = 0u32
+            let region_shift = 0i64
             let b = 1u64
             while b < bins - 1u64 {
-                let bf = b.to_f32()
-                let dst_b = b
-                if bf > pivot_bin && std.f32.abs(cur_bend) > 0.001f32 {
-                    let ratio = bf / (if pivot_bin > 1.0f32 { pivot_bin } else { 1.0f32 })
-                    let warped = pivot_bin * (1.0f32 + (ratio - 1.0f32) * (1.0f32 + cur_bend * 0.5f32))
-                    let wi = std.f32.round(warped).to_i64()
-                    if wi >= 1i64 && wi < (bins - 1u64).to_i64() { dst_b = wi.to_u64() }
+                let pk = d.voices[vi].peak_of[b]
+                if pk != region_peak {
+                    region_peak = pk
+                    let pkf = pk.to_f64()
+                    let warped = warp_frequency(pkf, bend, pivot_bin, evo.to_f64())
+                    // A target at or above Nyquist drops the region.
+                    region_shift = if warped >= last_bin { bins.to_i64() } else { std.f64.round(warped - pkf).to_i64() }
                 }
-                let bgain = if cur_body > 0.001f32 {
-                    1.0f32 + cur_body * (body_target_gain(body_tgt, dst_b.to_f32() * hz_per_bin) - 1.0f32)
-                } else { 1.0f32 }
-                let g = vgain * bgain
-
-                let pl = d.voices[vi].phase_l[b] + d.voices[vi].dphase_l[b]
-                d.voices[vi].phase_l[b] = pl
-                let ml = d.voices[vi].mag_l[b] * g
-                d.stft_l.spec_re[dst_b] = d.stft_l.spec_re[dst_b] + ml * std.f32.cos(pl)
-                d.stft_l.spec_im[dst_b] = d.stft_l.spec_im[dst_b] + ml * std.f32.sin(pl)
-
-                if stereo {
-                    let pr = d.voices[vi].phase_r[b] + d.voices[vi].dphase_r[b]
-                    d.voices[vi].phase_r[b] = pr
-                    let mr = d.voices[vi].mag_r[b] * g
-                    d.stft_r.spec_re[dst_b] = d.stft_r.spec_re[dst_b] + mr * std.f32.cos(pr)
-                    d.stft_r.spec_im[dst_b] = d.stft_r.spec_im[dst_b] + mr * std.f32.sin(pr)
+                let di = b.to_i64() + region_shift
+                let dst = if di >= 1i64 && di < (bins - 1u64).to_i64() { di.to_u64() } else { 0u64 }
+                let g = if body_on && dst != 0u64 { std.f32.exp(cur_body * d.body_ln[body_off + dst]) } else { 1.0f32 }
+                d.dst_scratch[b] = dst.to_u32()
+                d.gain_scratch[b] = g
+                if body_on && dst != 0u64 {
+                    let ml = d.voices[vi].mag_l[b]
+                    let m2 = if stereo { ml * ml + d.voices[vi].mag_r[b] * d.voices[vi].mag_r[b] } else { ml * ml }
+                    e_src = e_src + m2
+                    e_out = e_out + m2 * g * g
                 }
                 b = b + 1u64
+            }
+            // Body reshapes the spectrum and never raises a voice above its captured energy.
+            let trim = if body_on && e_out > e_src && e_out > 1.0e-20f32 { std.f32.sqrt(e_src / e_out) } else { 1.0f32 }
+
+            // Pass 2: advance phases and accumulate. A bin moved by `k` bins needs `k * pi / 2`
+            // more phase per hop (hop = N / 4), or its overlap-added frames cancel.
+            let c = 1u64
+            while c < bins - 1u64 {
+                let dst = d.dst_scratch[c].to_u64()
+                let quarter = ((dst.to_i64() - c.to_i64()) & 3i64).to_f32() * 1.5707964f32
+                let adv_l = d.voices[vi].phase_l[c] + d.voices[vi].dphase_l[c] + quarter
+                let pl = adv_l - TWO_PI_F32 * std.f32.round(adv_l / TWO_PI_F32)
+                d.voices[vi].phase_l[c] = pl
+                let pr = if stereo {
+                    let adv_r = d.voices[vi].phase_r[c] + d.voices[vi].dphase_r[c] + quarter
+                    adv_r - TWO_PI_F32 * std.f32.round(adv_r / TWO_PI_F32)
+                } else { 0.0f32 }
+                if stereo { d.voices[vi].phase_r[c] = pr }
+                if dst != 0u64 {
+                    let g = vgain * trim * d.gain_scratch[c]
+                    let ml = d.voices[vi].mag_l[c] * g
+                    d.stft_l.spec_re[dst] = d.stft_l.spec_re[dst] + ml * std.f32.cos(pl)
+                    d.stft_l.spec_im[dst] = d.stft_l.spec_im[dst] + ml * std.f32.sin(pl)
+                    if stereo {
+                        let mr = d.voices[vi].mag_r[c] * g
+                        d.stft_r.spec_re[dst] = d.stft_r.spec_re[dst] + mr * std.f32.cos(pr)
+                        d.stft_r.spec_im[dst] = d.stft_r.spec_im[dst] + mr * std.f32.sin(pr)
+                    }
+                }
+                c = c + 1u64
             }
         }
         vi = vi + 1u64
@@ -479,13 +590,14 @@ priv fn process_spectral_hop(mut d: AfterimageDsp, manual_capture: bool) {
             }
             k = k + 1u64
         }
-        d.latest_spectrum.bands[band] = blood_dsp_core.math.clamp_f32(std.f32.sqrt(max_p2) * inv_scale * 8.0f32, 0.0f32, 1.0f32)
+        d.latest_spectrum.bands[band] = blood_dsp_core.math.clamp_f32(std.f32.sqrt(max_p2) * inv_scale * 2.0f32, 0.0f32, 1.0f32)
         band = band + 1u64
     }
     d.latest_spectrum.active_voices = active_cnt
     d.latest_spectrum.capture_count = d.capture_count
     d.latest_spectrum.hold_active = hold
     d.latest_spectrum.last_capture_onset = d.last_capture_onset
+    d.latest_spectrum.hop_serial = if d.latest_spectrum.hop_serial >= 0x7FFFFFFFu32 { 1u32 } else { d.latest_spectrum.hop_serial + 1u32 }
     d.spectrum_dirty = true
 
     d.stft_l.commit_hop()
@@ -681,6 +793,79 @@ pub fn AfterimageShared.poll_spectrum(mut s: AfterimageShared) -> bool {
     got
 }
 
+// ----------------------------------------------------------------------------
+// Split-memory RT telemetry blob (Web `AudioWorklet` -> main-thread GUI instance)
+// ----------------------------------------------------------------------------
+//
+// The packed `u64` RT status carries voice count, capture count and meters, but not the
+// 160 band magnitudes. Where audio and GUI run in separate instances the `TripleBuffer`
+// does not connect them, so the bands travel in this blob.
+
+pub const RT_BLOB_HEADER_BYTES: u64 = 24u64
+pub const RT_BLOB_BYTES: u64 = 664u64 // 24-byte header + 160 x f32
+priv const RT_BLOB_VER: u32 = 1u32
+
+priv fn blob_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn blob_read_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+/// Serializes the latest spectrum frame into a 664-byte `"SPAF"` blob:
+///   [0..4]    magic         : 'S', 'P', 'A', 'F'
+///   [4..8]    version       : u32 LE (1)
+///   [8..12]   hop_serial    : u32 LE (changes once per STFT hop)
+///   [12..16]  active_voices : u32 LE
+///   [16..20]  capture_count : u32 LE
+///   [20..24]  flags         : u32 LE (bit 0 = hold_active, bit 1 = last_capture_onset)
+///   [24..664] bands[0..160] : 160 x f32 LE bits
+pub fn AfterimageShared.pack_rt_blob(mut s: AfterimageShared, mut out: Vec<u8>) {
+    let _ = s.poll_spectrum()
+    let sp = s.last_spectrum
+    out.clear()
+    out.push(0x53u8)
+    out.push(0x50u8)
+    out.push(0x41u8)
+    out.push(0x46u8)
+    blob_push_u32(mut out, RT_BLOB_VER)
+    blob_push_u32(mut out, sp.hop_serial)
+    blob_push_u32(mut out, sp.active_voices)
+    blob_push_u32(mut out, sp.capture_count)
+    blob_push_u32(mut out, (if sp.hold_active { 1u32 } else { 0u32 }) | (if sp.last_capture_onset { 2u32 } else { 0u32 }))
+    let i = 0u64
+    while i < SPECTRUM_BANDS {
+        blob_push_u32(mut out, sp.bands[i].to_bits())
+        i = i + 1u64
+    }
+}
+
+/// Decodes a `"SPAF"` blob into `s.last_spectrum`. Returns `false` and leaves state untouched
+/// on a bad magic, version or length.
+pub fn AfterimageShared.apply_rt_blob(mut s: AfterimageShared, data: [u8]) -> bool {
+    if data.len() < RT_BLOB_BYTES { return false }
+    if data[0] != 0x53u8 || data[1] != 0x50u8 || data[2] != 0x41u8 || data[3] != 0x46u8 { return false }
+    if blob_read_u32(data, 4u64) != RT_BLOB_VER { return false }
+    let flags = blob_read_u32(data, 20u64)
+    s.last_spectrum.active_voices = blob_read_u32(data, 12u64)
+    s.last_spectrum.capture_count = blob_read_u32(data, 16u64)
+    s.last_spectrum.hold_active = (flags & 1u32) != 0u32
+    s.last_spectrum.last_capture_onset = (flags & 2u32) != 0u32
+    let i = 0u64
+    while i < SPECTRUM_BANDS {
+        let v = std.f32.from_bits(blob_read_u32(data, RT_BLOB_HEADER_BYTES + i * 4u64))
+        // NaN fails both comparisons and falls through to 0.
+        s.last_spectrum.bands[i] = if v >= 1.0f32 { 1.0f32 } else if v > 0.0f32 { v } else { 0.0f32 }
+        i = i + 1u64
+    }
+    s.last_spectrum.hop_serial = blob_read_u32(data, 8u64)
+    true
+}
+
 pub fn AfterimageShared.get_param_plain(s: AfterimageShared, id: u32) -> Option<f64> {
     if id >= PARAM_COUNT { return .None }
     let spec = param_spec_of(id)
@@ -728,12 +913,12 @@ pub fn decode_state_payload(s: AfterimageShared, payload: [u8]) -> bool {
 
 pub fn AfterimageShared.gui_build_canvas(mut s: AfterimageShared) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.spectral_afterimage.ui.AfterimageUiState.new()) }
-    let got_spec = s.poll_spectrum()
+    let _ = s.poll_spectrum()
     let in_pk = std.sync.Shared.with(s.in_peak, { p => p.take_peak() })
     let out_pk = std.sync.Shared.with(s.out_peak, { p => p.take_peak() })
     let sr = std.sync.Shared.with(s.sample_rate_hz, { r => r.load(std.sync.Ordering.Relaxed) })
     let lat = std.sync.Shared.with(s.latency, { l => l.load(std.sync.Ordering.Acquire) })
-    s.ui[0].build_canvas(s.store, s.last_spectrum, got_spec, in_pk, out_pk, sr, lat)
+    s.ui[0].build_canvas(s.store, s.last_spectrum, in_pk, out_pk, sr, lat)
 }
 
 pub fn AfterimageShared.gui_pointer(

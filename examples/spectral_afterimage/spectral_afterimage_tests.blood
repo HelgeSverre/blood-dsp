@@ -152,3 +152,204 @@ test "spectral_afterimage_tier2_canvas_ui_interactions" {
     sh.destroy()
     au.destroy()
 }
+
+test "spectral_afterimage_rt_blob_carries_bands_to_split_memory_gui" {
+    // Audio-side instance: capture and hold a 440 Hz tone, then pack what the worklet would post.
+    let (sh_a, au) = example.spectral_afterimage.create_pair()
+    au.dsp.params[example.spectral_afterimage.PARAM_CAPTURE_MODE.to_u64()] = 0.0
+    au.dsp.params[example.spectral_afterimage.PARAM_HOLD.to_u64()] = 1.0
+    au.dsp.params[example.spectral_afterimage.PARAM_BEND.to_u64()] = 0.0
+    let pc = false
+    let i = 0u32
+    while i < 4096u32 {
+        if i == 2048u32 { pc = true }
+        let s = std.f64.sin(6.283185307179586 * 440.0 * i.to_f64() / 48000.0).to_f32() * 0.25f32
+        let _ = au.dsp.tick(s, s, mut pc)
+        i = i + 1u32
+    }
+    assert au.spec_tx.publish(au.spec_key, au.dsp.latest_spectrum)
+    let (status, _) = sh_a.pack_rt_status()
+    let blob = Vec.with_capacity<u8>(example.spectral_afterimage.RT_BLOB_BYTES)
+    sh_a.pack_rt_blob(mut blob)
+    assert blob.len() == example.spectral_afterimage.RT_BLOB_BYTES
+
+    // GUI-side instance with its own memory (Web main thread): no TripleBuffer link to the audio.
+    let (sh_g, au_g) = example.spectral_afterimage.create_pair()
+    sh_g.apply_rt_status(status)
+    assert sh_g.apply_rt_blob(blob.view_of())
+    assert sh_g.last_spectrum.active_voices >= 1u32 && sh_g.last_spectrum.hold_active
+    let _ = sh_g.gui_build_canvas()
+    assert sh_g.ui[0].live_count == 1u64
+
+    // The front trace peaks at 440 Hz on the 20 Hz..20 kHz log axis (point 71 of 160).
+    let best = 0u64
+    let best_v = 0.0f32
+    let k = 0u64
+    while k < example.spectral_afterimage.ui.WATERFALL_PTS {
+        if sh_g.ui[0].live_rows[k] > best_v { best_v = sh_g.ui[0].live_rows[k]; best = k }
+        k = k + 1u64
+    }
+    assert best_v > 0.5f32
+    assert best >= 69u64 && best <= 73u64
+
+    // A repeated blob adds no row, nor does a single hop; 64 ms of hops (6 at 48 kHz) does.
+    assert sh_g.apply_rt_blob(blob.view_of())
+    let _ = sh_g.gui_build_canvas()
+    assert sh_g.ui[0].live_count == 1u64
+    let j = 0u32
+    while j < 512u32 {
+        let off = false
+        let _ = au.dsp.tick(0.0f32, 0.0f32, mut off)
+        j = j + 1u32
+    }
+    assert au.spec_tx.publish(au.spec_key, au.dsp.latest_spectrum)
+    sh_a.pack_rt_blob(mut blob)
+    assert sh_g.apply_rt_blob(blob.view_of())
+    let _ = sh_g.gui_build_canvas()
+    assert sh_g.ui[0].live_count == 1u64
+    let j2 = 0u32
+    while j2 < 2560u32 {
+        let off = false
+        let _ = au.dsp.tick(0.0f32, 0.0f32, mut off)
+        j2 = j2 + 1u32
+    }
+    assert au.spec_tx.publish(au.spec_key, au.dsp.latest_spectrum)
+    sh_a.pack_rt_blob(mut blob)
+    assert sh_g.apply_rt_blob(blob.view_of())
+    let _ = sh_g.gui_build_canvas()
+    assert sh_g.ui[0].live_count == 2u64
+
+    // Corrupt or truncated blobs are rejected.
+    let bad = Vec.with_capacity<u8>(blob.len())
+    let b = 0u64
+    while b < blob.len() { bad.push(blob[b]); b = b + 1u64 }
+    bad[0] = 0x58u8
+    assert !sh_g.apply_rt_blob(bad.view_of())
+    assert !sh_g.apply_rt_blob(blob.view_of()[0u64..100u64])
+
+    sh_a.destroy()
+    au.destroy()
+    sh_g.destroy()
+    au_g.destroy()
+}
+
+/// Goertzel magnitude of `x` at `hz` (48 kHz), normalized so a full-length sine of amplitude A reads A.
+priv fn tone_level(x: Vec<f32>, hz: f64) -> f64 {
+    let w = 6.283185307179586 * hz / 48000.0
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < x.len() {
+        re = re + x[i].to_f64() * std.f64.cos(w * i.to_f64())
+        im = im + x[i].to_f64() * std.f64.sin(w * i.to_f64())
+        i = i + 1u64
+    }
+    2.0 * std.f64.sqrt(re * re + im * im) / x.len().to_f64()
+}
+
+priv fn loudest_band(sp: example.spectral_afterimage.Spectrum160, lo: u64, hi: u64) -> (u64, f32) {
+    let best = lo
+    let best_v = 0.0f32
+    let b = lo
+    while b < hi {
+        if sp.bands[b] > best_v { best_v = sp.bands[b]; best = b }
+        b = b + 1u64
+    }
+    (best, best_v)
+}
+
+test "spectral_afterimage_bend_moves_a_partial_whole_and_keeps_it_steady" {
+    // 880 Hz is two octaves above a 220 Hz pivot, so Bend +1 (a = 1) squares the ratio:
+    // 220 * 4^2 = 3520 Hz. The peak bin (38) moves by a whole-bin shift to bin 154,
+    // which puts the partial at 880 + 116 bins * 23.4375 Hz = 3598.75 Hz.
+    let (sh, au) = example.spectral_afterimage.create_pair()
+    au.dsp.params[example.spectral_afterimage.PARAM_CAPTURE_MODE.to_u64()] = 0.0
+    au.dsp.params[example.spectral_afterimage.PARAM_HOLD.to_u64()] = 1.0
+    au.dsp.params[example.spectral_afterimage.PARAM_EVOLUTION_MODE.to_u64()] = 0.0 // Instant
+    au.dsp.params[example.spectral_afterimage.PARAM_BEND.to_u64()] = 1.0
+    au.dsp.params[example.spectral_afterimage.PARAM_PIVOT.to_u64()] = 220.0
+    au.dsp.params[example.spectral_afterimage.PARAM_MIX.to_u64()] = 1.0
+    au.dsp.params[example.spectral_afterimage.PARAM_OUTPUT.to_u64()] = 0.0
+    au.dsp.params[example.spectral_afterimage.PARAM_LOW_ANCHOR.to_u64()] = 0.0
+    let pc = false
+    let i = 0u32
+    while i < 4096u32 {
+        if i == 2048u32 { pc = true }
+        let s = std.f64.sin(6.283185307179586 * 880.0 * i.to_f64() / 48000.0).to_f32() * 0.1f32
+        let _ = au.dsp.tick(s, s, mut pc)
+        i = i + 1u32
+    }
+    // Let the held voice settle through the STFT latency, then record two windows of the tail.
+    let j = 0u32
+    while j < 8192u32 {
+        let off = false
+        let _ = au.dsp.tick(0.0f32, 0.0f32, mut off)
+        j = j + 1u32
+    }
+    let win_a = Vec.with_capacity<f32>(4096u64)
+    let win_b = Vec.with_capacity<f32>(4096u64)
+    let k = 0u32
+    while k < 8192u32 {
+        let off = false
+        let (ol, _) = au.dsp.tick(0.0f32, 0.0f32, mut off)
+        if k < 4096u32 { win_a.push(ol) } else { win_b.push(ol) }
+        k = k + 1u32
+    }
+    let moved_a = tone_level(win_a, 3598.75)
+    let moved_b = tone_level(win_b, 3598.75)
+    let stayed = tone_level(win_a, 880.0)
+    assert moved_a > 0.05
+    assert moved_a > 20.0 * stayed
+    // A wrong phase advance makes overlapping frames cancel and the level wander.
+    assert std.f64.abs(moved_a - moved_b) < 0.05 * moved_a
+
+    // The published wet spectrum shows the partial where it sounds (band 119 or 120 of 160).
+    let (band, level) = loudest_band(au.dsp.latest_spectrum, 0u64, 160u64)
+    assert level > 0.1f32
+    assert band >= 118u64 && band <= 121u64
+
+    sh.destroy()
+    au.destroy()
+}
+
+test "spectral_afterimage_body_hollow_follows_the_target_curve" {
+    // Hollow is +6 dB at 220 Hz and -12 dB at 900 Hz: two equal partials end up about 18 dB apart.
+    let (sh, au) = example.spectral_afterimage.create_pair()
+    au.dsp.params[example.spectral_afterimage.PARAM_CAPTURE_MODE.to_u64()] = 0.0
+    au.dsp.params[example.spectral_afterimage.PARAM_HOLD.to_u64()] = 1.0
+    au.dsp.params[example.spectral_afterimage.PARAM_EVOLUTION_MODE.to_u64()] = 0.0 // Instant
+    au.dsp.params[example.spectral_afterimage.PARAM_BEND.to_u64()] = 0.0
+    au.dsp.params[example.spectral_afterimage.PARAM_BODY_TARGET.to_u64()] = 1.0
+    au.dsp.params[example.spectral_afterimage.PARAM_BODY_AMOUNT.to_u64()] = 0.0
+    let pc = false
+    let i = 0u32
+    while i < 4096u32 {
+        if i == 2048u32 { pc = true }
+        let t = i.to_f64() / 48000.0
+        let s = ((std.f64.sin(6.283185307179586 * 220.0 * t) + std.f64.sin(6.283185307179586 * 900.0 * t)) * 0.05).to_f32()
+        let _ = au.dsp.tick(s, s, mut pc)
+        i = i + 1u32
+    }
+    // Bands 48..63 cover 161..309 Hz; bands 84..92 cover 770..1090 Hz.
+    let (_, flat_lo) = loudest_band(au.dsp.latest_spectrum, 48u64, 63u64)
+    let (_, flat_hi) = loudest_band(au.dsp.latest_spectrum, 84u64, 92u64)
+    let flat_db = 20.0 * std.f64.log10(flat_lo.to_f64() / flat_hi.to_f64())
+    assert std.f64.abs(flat_db) < 1.0
+
+    au.dsp.params[example.spectral_afterimage.PARAM_BODY_AMOUNT.to_u64()] = 1.0
+    let j = 0u32
+    while j < 1024u32 {
+        let off = false
+        let _ = au.dsp.tick(0.0f32, 0.0f32, mut off)
+        j = j + 1u32
+    }
+    let (_, body_lo) = loudest_band(au.dsp.latest_spectrum, 48u64, 63u64)
+    let (_, body_hi) = loudest_band(au.dsp.latest_spectrum, 84u64, 92u64)
+    let body_db = 20.0 * std.f64.log10(body_lo.to_f64() / body_hi.to_f64())
+    assert body_db > 16.5 && body_db < 19.5
+    // Body reshapes without raising the voice above its captured energy.
+    assert body_lo * body_lo + body_hi * body_hi <= (flat_lo * flat_lo + flat_hi * flat_hi) * 1.05f32
+
+    sh.destroy()
+    au.destroy()
+}

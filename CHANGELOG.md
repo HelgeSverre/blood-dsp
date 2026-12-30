@@ -18,8 +18,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Redesigned WebAssembly Playground:** Upgraded `shims/web/runtime/canvas-demo.html` with studio console styling, WAI-ARIA `tablist` + `toolbar` keyboard navigation, URL deep-linking (`#plugin`), and persistent WebAudio switching.
 - **OSS repository infrastructure:** Added `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue templates, and hardened macOS/Linux/Windows CI (`/W3 /WX`, live x64 MXCSR + Direct2D WIC offscreen smoke test, consumer installer smoke checks).
 
+### Changed
+- **Spectral Afterimage Bend and Body follow the original engine:** Bend uses the log-domain map `pivot * exp(x (1 + a s))` and moves each spectral peak region by one whole-bin shift, with the phase advance corrected for the shift, so a bent partial stays one steady tone. Body applies the original target curves in dB (Hollow: +6 dB at 220 Hz, -12 dB at 900 Hz, +8 dB at 2.4 kHz) and never raises a voice above its captured energy. Both change the sound. The editor's warp preview reads the same functions, shows Memory as a 60 dB decay, and is labelled "Warp preview" while no voice sounds.
+- **Spectral Afterimage waterfall:** one trace point per spectrum band (160, was 80) over an 84 dB range, and one row per 64 ms of audio, so the 14 rows span about 0.9 s instead of 0.23 s.
+
 ### Fixed
 - **Metal path sharpness under magnification:** paths drawn under a transform that scales up by more than 4x were rasterized at 4x and stretched. They now rasterize at the transformed resolution, and the anti-aliasing margin no longer inflates tiles for paths authored in unit space.
+- **Spectral Afterimage wet spectrum on the web:** the 160 band magnitudes now reach the GUI instance through `blood_dsp_v1_gui_get_rt_blob` / `gui_set_rt_blob` (664-byte `"SPAF"` blob). Before, only the packed `u64` status crossed from the `AudioWorklet`, so the display fell to a flat line at the first capture. Band magnitudes are also published at true amplitude (Hann coherent gain) instead of 12 dB hot.
 
 ## [0.1.0] — 2026-12-30
 

@@ -18,8 +18,12 @@ pub const GUI_W: u32 = 840u32
 pub const GUI_H: u32 = 680u32
 
 pub const PRESET_COUNT: u32 = 8u32
+// 14 rows is what fits the Metal backend's 4096 x 4096 path-tile atlas at 2x; more rows
+// overflow it and every repaint re-rasterizes all of them.
 pub const WATERFALL_DEPTH: u64 = 14u64
-pub const WATERFALL_PTS: u64 = 80u64
+pub const WATERFALL_PTS: u64 = 160u64 // one point per spectrum band
+/// Seconds between waterfall rows: 14 rows span about 0.9 s of the tail.
+const WATERFALL_ROW_SECONDS: f64 = 0.064
 
 const PI_F32: f32 = 3.14159265f32
 const LN2_F64: f64 = 0.6931471805599453
@@ -231,6 +235,7 @@ pub struct AfterimageUiState {
     pub disp_out_peak: f32
     pub live_rows: Vec<f32>
     pub live_count: u64
+    pub live_row_serial: u32
     pub preview_rows: Vec<f32>
     pub preview_valid: bool
     pub preview_sig: [f64; 8]
@@ -264,6 +269,7 @@ pub fn AfterimageUiState.new() -> AfterimageUiState {
         disp_out_peak: 0.0f32
         live_rows: Vec.filled<f32>(WATERFALL_DEPTH * WATERFALL_PTS, 0.0f32)
         live_count: 0u64
+        live_row_serial: 0u32
         preview_rows: Vec.filled<f32>(WATERFALL_DEPTH * WATERFALL_PTS, 0.0f32)
         preview_valid: false
         preview_sig: [0.0; 8]
@@ -483,52 +489,17 @@ priv fn smoothstep01(x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-priv fn warp_frequency(hz: f64, bend: f64, pivot: f64, u: f64) -> f64 {
-    if !(hz > pivot) { return hz }
-    let a = u * (std.f64.exp2(bend) - 1.0)
-    if std.f64.abs(a) < 1.0e-9 { return hz }
-    let x = std.f64.ln(hz / pivot)
-    let t = blood_dsp_core.math.clamp_f64(x / LN2_F64, 0.0, 1.0)
-    let s = t * t * (3.0 - 2.0 * t)
-    pivot * std.f64.exp(x * (1.0 + a * s))
-}
-
-priv fn body_gaussian(hz: f64, centre: f64, sigma_oct: f64) -> f64 {
-    let f = if hz < 20.0 { 20.0 } else { hz }
-    let oct = std.f64.log2(f / centre) / sigma_oct
-    std.f64.exp(-0.5 * oct * oct)
-}
-
-priv fn body_target_db(target: i32, hz: f64) -> f64 {
-    if target == 0i32 { return 0.0 }
-    if target == 1i32 {
-        return 6.0 * body_gaussian(hz, 220.0, 0.45)
-            - 12.0 * body_gaussian(hz, 900.0, 0.60)
-            + 8.0 * body_gaussian(hz, 2400.0, 0.50)
-    }
-    if target == 2i32 {
-        return 12.0 * body_gaussian(hz, 700.0, 0.35)
-            + 10.0 * body_gaussian(hz, 1200.0, 0.25)
-            + 8.0 * body_gaussian(hz, 2600.0, 0.35)
-    }
-    12.0 * body_gaussian(hz, 400.0, 0.30)
-        + 10.0 * body_gaussian(hz, 2000.0, 0.30)
-        + 8.0 * body_gaussian(hz, 3000.0, 0.35)
-}
-
-/// Converts a 160-band raw spectrum frame into a smoothed 80-point log-dB trace and pushes into ring.
+/// Turns a 160-band spectrum frame into a smoothed trace (-84 dB .. 0 dB) and pushes it as the
+/// front waterfall row. Narrow peaks are spread in log space so a single low FFT bin stays legible.
 priv fn push_live_spectrum(mut ui: AfterimageUiState, spec: example.spectral_afterimage.Spectrum160) {
-    let trace: [f32; 80] = [0.0f32; 80]
+    let trace: [f32; 160] = [0.0f32; 160]
     let i = 0u64
     while i < WATERFALL_PTS {
-        let b0 = spec.bands[i * 2u64]
-        let b1 = spec.bands[i * 2u64 + 1u64]
-        let pk = if b0 > b1 { b0 } else { b1 }
-        let level = blood_dsp_core.math.clamp_f64(1.0 + amp_to_db(pk.to_f64()) / 72.0, 0.0, 1.0)
-        if level > 0.001 {
-            let w = if i < 30u64 { 1.75 } else { 1.15 }
-            let lo = if i > 5u64 { i - 5u64 } else { 0u64 }
-            let hi = if i + 6u64 < WATERFALL_PTS { i + 6u64 } else { WATERFALL_PTS }
+        let level = blood_dsp_core.math.clamp_f64(1.0 + amp_to_db(spec.bands[i].to_f64()) / 84.0, 0.0, 1.0)
+        if level > 0.0 {
+            let w = if i < 60u64 { 2.6 } else { 1.65 }
+            let lo = if i > 9u64 { i - 9u64 } else { 0u64 }
+            let hi = if i + 10u64 < WATERFALL_PTS { i + 10u64 } else { WATERFALL_PTS }
             let j = lo
             while j < hi {
                 let d = (j.to_f64() - i.to_f64()) / w
@@ -560,7 +531,8 @@ priv fn push_live_spectrum(mut ui: AfterimageUiState, spec: example.spectral_aft
     }
 }
 
-/// Generates an expressive, parameter-reactive 14-slice harmonic waterfall preview when idle.
+/// Draws the warp preview shown while no voice sounds: a reference harmonic series run through
+/// the engine's own Bend map, Body curve and Memory decay. It never enters the audio path.
 priv fn ensure_preview_waterfall(mut ui: AfterimageUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>) {
     let mem   = get_plain(store, example.spectral_afterimage.PARAM_MEMORY)
     let bend  = get_plain(store, example.spectral_afterimage.PARAM_BEND)
@@ -597,16 +569,16 @@ priv fn ensure_preview_waterfall(mut ui: AfterimageUiState, store: std.sync.Shar
         let frac = row.to_f64() / (WATERFALL_DEPTH - 1u64).to_f64()
         let seconds = etime * frac
         let u = if instant { 1.0 } else { smoothstep01(frac) }
-        // Gentle tail slope so back ribbons stay rich & legible while tracking Memory
-        let decay_db = if is_hold { 0.0 } else { -20.0 * (seconds / (mem + 0.35)) }
-        let raw: [f64; 80] = [0.0; 80]
+        // Memory is the tail's T60: 60 dB down after `mem` seconds.
+        let decay_db = if is_hold { 0.0 } else { -60.0 * seconds / mem }
+        let raw: [f64; 160] = [0.0; 160]
 
         // Low resonant foundation (20..150 Hz)
         let li = 0u64
         while li < 5u64 {
-            let hz = warp_frequency(lows[li], bend, pivot, u)
+            let hz = example.spectral_afterimage.warp_frequency(lows[li], bend, pivot, u)
             if hz < 13500.0 {
-                let db = -10.0 + decay_db + bamt * u * body_target_db(tgt_i, hz) * 0.55
+                let db = -10.0 + decay_db + bamt * u * example.spectral_afterimage.body_target_db(tgt_i, hz)
                 let amp = db_to_amp(db) * low_amps[li]
                 let idx = std.f64.round(spectrum_pos(hz) * (WATERFALL_PTS - 1u64).to_f64()).to_u64()
                 if idx < WATERFALL_PTS && amp > raw[idx] { raw[idx] = amp }
@@ -623,7 +595,7 @@ priv fn ensure_preview_waterfall(mut ui: AfterimageUiState, store: std.sync.Shar
             let h = 1i32
             while h <= max_h {
                 let base_hz = roots[ri] * h.to_f64()
-                let hz = warp_frequency(base_hz, bend, pivot, u)
+                let hz = example.spectral_afterimage.warp_frequency(base_hz, bend, pivot, u)
                 if hz > 12500.0 { break }
                 // Soft rolloff above 8.5 kHz to calm 12k..20k horizon
                 let hi_atten = if hz > 8500.0 {
@@ -631,7 +603,7 @@ priv fn ensure_preview_waterfall(mut ui: AfterimageUiState, store: std.sync.Shar
                     1.0 - t * t
                 } else { 1.0 }
                 let ripple = 0.78 + 0.22 * std.f32.cos((h.to_f32() * 1.45f32) + ri.to_f32() * 1.1f32).to_f64()
-                let db = -5.0 + decay_db + bamt * u * body_target_db(tgt_i, hz) * 0.6
+                let db = -5.0 + decay_db + bamt * u * example.spectral_afterimage.body_target_db(tgt_i, hz)
                 let amp = db_to_amp(db) * r_gain[ri] * ripple * hi_atten / std.f64.pow(h.to_f64(), 0.72)
                 let idx = std.f64.round(spectrum_pos(hz) * (WATERFALL_PTS - 1u64).to_f64()).to_u64()
                 if idx < WATERFALL_PTS && amp > raw[idx] { raw[idx] = amp }
@@ -640,7 +612,7 @@ priv fn ensure_preview_waterfall(mut ui: AfterimageUiState, store: std.sync.Shar
             ri = ri + 1u64
         }
 
-        // Smooth Gaussian lobe spread across 80 log-frequency bins
+        // Smooth Gaussian lobe spread across the 160 log-frequency points
         let dst = row * WATERFALL_PTS
         let z = 0u64
         while z < WATERFALL_PTS { ui.preview_rows[dst + z] = 0.0f32; z = z + 1u64 }
@@ -649,9 +621,9 @@ priv fn ensure_preview_waterfall(mut ui: AfterimageUiState, store: std.sync.Shar
             if raw[b] > 1.0e-5 {
                 let lvl = blood_dsp_core.math.clamp_f64(1.0 + amp_to_db(raw[b]) / 66.0, 0.0, 0.90)
                 if lvl > 0.005 {
-                    let w = if b < 26u64 { 1.95 } else if b < 52u64 { 1.30 } else { 1.05 }
-                    let lo = if b > 6u64 { b - 6u64 } else { 0u64 }
-                    let hi = if b + 7u64 < WATERFALL_PTS { b + 7u64 } else { WATERFALL_PTS }
+                    let w = if b < 52u64 { 3.9 } else if b < 104u64 { 2.6 } else { 2.1 }
+                    let lo = if b > 12u64 { b - 12u64 } else { 0u64 }
+                    let hi = if b + 13u64 < WATERFALL_PTS { b + 13u64 } else { WATERFALL_PTS }
                     let j = lo
                     while j < hi {
                         let d = (j.to_f64() - b.to_f64()) / w
@@ -1114,6 +1086,8 @@ priv fn draw_screen(
         "Pivot ${ps} Hz    Bend ${bs}"
     } else if hovered {
         "Drag across for Pivot, up for Bend"
+    } else if ui.live_count == 0u64 {
+        "Warp preview"
     } else {
         "Wet spectrum"
     }
@@ -1566,7 +1540,6 @@ pub fn AfterimageUiState.build_canvas(
     mut ui: AfterimageUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
     spec: example.spectral_afterimage.Spectrum160,
-    got_new_spec: bool,
     raw_in_peak: f32,
     raw_out_peak: f32,
     sample_rate_hz: u32,
@@ -1582,10 +1555,18 @@ pub fn AfterimageUiState.build_canvas(
         ensure_preview_waterfall(mut ui, store)
     } else {
         ui.status_cleared = false
-        if got_new_spec {
+        // One row per WATERFALL_ROW_SECONDS of audio, counted in STFT hops (hop = latency / 4).
+        let hop = (latency_samples / 4u32).to_f64()
+        let per_row = if hop >= 1.0 { std.f64.round(WATERFALL_ROW_SECONDS * sample_rate_hz.to_f64() / hop) } else { 1.0 }
+        let hops_per_row = if per_row < 1.0 { 1u32 } else { per_row.to_u32() }
+        let due = if ui.live_count == 0u64 || spec.hop_serial < ui.live_row_serial {
+            true
+        } else {
+            spec.hop_serial - ui.live_row_serial >= hops_per_row
+        }
+        if due {
             push_live_spectrum(mut ui, spec)
-        } else if ui.live_count == 0u64 {
-            push_live_spectrum(mut ui, spec)
+            ui.live_row_serial = spec.hop_serial
         }
     }
 
