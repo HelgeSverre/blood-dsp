@@ -1,0 +1,121 @@
+// DISPLAY mod=fr: none
+namespace example.rack.mod_fr
+
+// RASP (RUST) · starved state filter
+// Two-pole low-pass whose integrators are input-limited; BITE lowers damping and limit together.
+//
+// Spec: docs/design/rack/modules-additions.md § RUST (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_fr_tests.blood`.
+//
+//   controls  FR_K_FREQ 0..100 (f = clamp(20 · 400^u · 2^V(cv), 10, min(12000, 0.3 · fs)) Hz),
+//             FR_K_BITE 0..100 (b = u: damping r = 1 − 0.92 · b, limit L = 6 · (1 − 0.85 · b) V)
+//   inputs    FR_IN_IN, FR_IN_CV (1 V/oct)
+//   outputs   FR_OUT_OUT = mean of the low-pass state after each of the two sub-steps
+//
+// 20 · 400^u, 2^V and g = 2 · sin(π · f / (2 · fs)) are recomputed when their inputs change,
+// not every sample; the result is identical.
+
+priv const K_FREQ: u64 = example.rack.tables.FR_K_FREQ
+priv const K_BITE: u64 = example.rack.tables.FR_K_BITE
+priv const IN: u64 = example.rack.tables.FR_IN_IN
+priv const IN_CV: u64 = example.rack.tables.FR_IN_CV
+priv const OUT: u64 = example.rack.tables.FR_OUT_OUT
+
+priv const LN_400: f64 = 5.991464547107982
+/// Safety bound of both integrator states, volts.
+pub const STATE_LIMIT: f64 = 24.0
+
+pub struct State {
+    pub fs: f64
+    /// Upper frequency limit min(12000, 0.3 · fs).
+    f_max: f64
+    pub bp: f64
+    pub lp: f64
+    /// Cutoff and integrator gain of the last sample.
+    pub f: f64
+    pub g: f64
+    // Caches
+    key_u: f32
+    base: f64
+    key_v: f32
+    mul: f64
+}
+
+priv fn g_of(f: f64, fs: f64) -> f64 {
+    2.0 * std.f64.sin(example.rack.dsp.PI * f / (2.0 * fs))
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let lim = 0.3 * sample_rate
+    State {
+        fs: sample_rate
+        f_max: if lim < 12000.0 { lim } else { 12000.0 }
+        bp: 0.0
+        lp: 0.0
+        f: 400.0
+        g: g_of(400.0, sample_rate)
+        key_u: -1.0f32
+        base: 20.0
+        key_v: 0.0f32
+        mul: 1.0
+    }
+}
+
+/// Initial state of the spec: bp = lp = 0. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.bp = 0.0
+    s.lp = 0.0
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // Frequency F(fr.freq), clamped
+    let u = io.u[K_FREQ]
+    if u != s.key_u {
+        s.key_u = u
+        s.base = 20.0 * std.f64.exp(LN_400 * u.to_f64())
+    }
+    let v = io.v[IN_CV]
+    if v != s.key_v {
+        s.key_v = v
+        s.mul = std.f64.exp2(v.to_f64())
+    }
+    let f = example.rack.dsp.clamp(s.base * s.mul, 10.0, s.f_max)
+    if f != s.f {
+        s.f = f
+        s.g = g_of(f, s.fs)
+    }
+    let g = s.g
+
+    // BITE
+    let b = example.rack.dsp.clamp(io.u[K_BITE].to_f64(), 0.0, 1.0)
+    let r = 1.0 - 0.92 * b
+    let lim = 6.0 * (1.0 - 0.85 * b)
+
+    // Two sub-steps with the same input (zero-order hold)
+    let x = io.v[IN].to_f64()
+    let bp = s.bp
+    let lp = s.lp
+    let acc = 0.0
+    let n = 0u32
+    while n < 2u32 {
+        let hp = x - lp - r * bp
+        bp = bp + g * example.rack.dsp.sat(hp, lim)
+        lp = lp + g * example.rack.dsp.sat(bp, lim)
+        bp = example.rack.dsp.clamp(bp, -STATE_LIMIT, STATE_LIMIT)
+        lp = example.rack.dsp.clamp(lp, -STATE_LIMIT, STATE_LIMIT)
+        acc = acc + lp
+        n = n + 1u32
+    }
+    s.bp = bp
+    s.lp = lp
+    io.o[OUT] = (0.5 * acc).to_f32()
+}
+
+/// No display.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

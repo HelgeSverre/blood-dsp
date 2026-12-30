@@ -1,0 +1,125 @@
+namespace example.rack.mod_m8_tests
+
+// MULT 2X4 (VEINS) against docs/design/rack/modules-additions.md § VEINS.
+
+priv const M8: u64 = example.rack.tables.M_M8
+priv const INA: u64 = example.rack.tables.M8_IN_INA
+priv const INB: u64 = example.rack.tables.M8_IN_INB
+priv const A1: u64 = example.rack.tables.M8_OUT_A1
+priv const B1: u64 = example.rack.tables.M8_OUT_B1
+
+/// Asserts A 1 … A 4 = `a` and B 1 … B 4 = `b`, bit for bit.
+priv fn expect(io: example.rack.engine.Io, a: f32, b: f32) {
+    let j = 0u64
+    while j < 4u64 {
+        assert io.o[A1 + j] == a
+        assert io.o[B1 + j] == b
+        j = j + 1u64
+    }
+}
+
+test "m8_jack_order_is_a1_to_a4_then_b1_to_b4" {
+    assert A1 == 0u64 && example.rack.tables.M8_OUT_A4 == 3u64
+    assert B1 == 4u64 && example.rack.tables.M8_OUT_B4 == 7u64
+    assert example.rack.tables.M8_OUT_A2 == 1u64 && example.rack.tables.M8_OUT_A3 == 2u64
+    assert example.rack.tables.M8_OUT_B2 == 5u64 && example.rack.tables.M8_OUT_B3 == 6u64
+}
+
+test "m8_nothing_patched_all_outputs_are_0_v" {
+    let s = example.rack.mod_m8.State.new(48000.0)
+    let io = example.rack.testkit.default_io(M8)
+    // stale values on the outputs are overwritten
+    let j = 0u64
+    while j < 8u64 {
+        io.o[j] = 3.0f32
+        j = j + 1u64
+    }
+    s.step(mut io)
+    expect(io, 0.0f32, 0.0f32)
+}
+
+test "m8_in_a_alone_feeds_all_eight_outputs" {
+    let s = example.rack.mod_m8.State.new(48000.0)
+    let io = example.rack.testkit.default_io(M8)
+    example.rack.testkit.patch_in(mut io, INA, 3.25f32)
+    s.step(mut io)
+    expect(io, 3.25f32, 3.25f32)
+    // a voltage left on the unpatched IN B jack is not used
+    io.v[INB] = -9.0f32
+    s.step(mut io)
+    expect(io, 3.25f32, 3.25f32)
+}
+
+test "m8_in_b_patched_splits_into_two_groups_of_four" {
+    let s = example.rack.mod_m8.State.new(48000.0)
+    let io = example.rack.testkit.default_io(M8)
+    example.rack.testkit.patch_in(mut io, INA, 1.5f32)
+    example.rack.testkit.patch_in(mut io, INB, -7.75f32)
+    s.step(mut io)
+    expect(io, 1.5f32, -7.75f32)
+    // a patched IN B at 0 V is 0 V, not IN A
+    io.v[INB] = 0.0f32
+    s.step(mut io)
+    expect(io, 1.5f32, 0.0f32)
+}
+
+test "m8_in_b_alone_leaves_the_a_group_at_0_v" {
+    let s = example.rack.mod_m8.State.new(48000.0)
+    let io = example.rack.testkit.default_io(M8)
+    example.rack.testkit.patch_in(mut io, INB, 4.0f32)
+    s.step(mut io)
+    expect(io, 0.0f32, 4.0f32)
+}
+
+test "m8_copies_audio_pitch_and_gates_exactly_in_the_same_sample" {
+    let s = example.rack.mod_m8.State.new(48000.0)
+    let io = example.rack.testkit.default_io(M8)
+    example.rack.testkit.patch_in(mut io, INA, 0.0f32)
+    example.rack.testkit.patch_in(mut io, INB, 0.0f32)
+    let rng = example.rack.dsp.Rng.new(7u32)
+    let i = 0u64
+    while i < 2000u64 {
+        // A: full-range noise (audio); B: a gate with an odd pitch voltage between the pulses
+        let a = (12.0 * rng.rnd2()).to_f32()
+        let b = if i % 100u64 < 30u64 { 10.0f32 } else { 0.083333336f32 }
+        io.v[INA] = a
+        io.v[INB] = b
+        s.step(mut io)
+        expect(io, a, b)
+        i = i + 1u64
+    }
+    // no state: a reset changes nothing, and there is no display
+    s.reset(5u32)
+    io.v[INA] = -12.0f32
+    io.v[INB] = 12.0f32
+    s.step(mut io)
+    expect(io, -12.0f32, 12.0f32)
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_m8.State, mut io: example.rack.engine.Io, n: u64) -> bool {
+    let rng = example.rack.dsp.Rng.new(2024u32)
+    let ok = true
+    let i = 0u64
+    while i < n {
+        let a = (12.0 * rng.rnd2()).to_f32()
+        let b = (12.0 * rng.rnd2()).to_f32()
+        io.v[INA] = a
+        io.v[INB] = b
+        // IN B plugged and unplugged while running
+        io.in_mask = if (i / 1000u64) % 2u64 == 0u64 { 3u32 } else { 1u32 }
+        s.step(mut io)
+        let want_b = if (i / 1000u64) % 2u64 == 0u64 { b } else { a }
+        if io.o[A1] != a || io.o[A1 + 3u64] != a || io.o[B1] != want_b || io.o[B1 + 3u64] != want_b { ok = false }
+        i = i + 1u64
+    }
+    ok
+}
+
+test "m8_step_does_not_allocate" {
+    let s = example.rack.mod_m8.State.new(48000.0)
+    let io = example.rack.testkit.default_io(M8)
+    assert run_budget0(mut s, mut io, 48000u64)
+}

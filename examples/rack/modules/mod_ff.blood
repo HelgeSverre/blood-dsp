@@ -1,0 +1,146 @@
+// DISPLAY mod=ff: none
+namespace example.rack.mod_ff
+
+// FORM (THROAT) · formant filter
+// Three parallel band-passes at the lowest formants of a sung vowel, morphing A-E-I-O-U.
+//
+// Spec: docs/design/rack/modules-additions.md § THROAT (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ff_tests.blood`.
+//
+//   controls  FF_K_VOW 0..100 (vowel position p = 4 · u: 0 A, 1 E, 2 I, 3 O, 4 U),
+//             FF_K_SIZE 0..100 (formant shift sh = 2 · (u − 0.5) + V(cv) octaves)
+//   inputs    FF_IN_IN, FF_IN_CV (1 V/oct on the shift)
+//   outputs   FF_OUT_OUT = 1.5 · Σ A_k · B_k
+//
+// Notes:
+//   - F_k[i]^(1 − t) · F_k[i + 1]^t is computed as exp((1 − t) · ln F_k[i] + t · ln F_k[i + 1])
+//     (the same number; the logarithms of the table are taken once in `State.new`).
+//   - The morphed table row, 2^sh and the three coefficient sets are recomputed when their
+//     inputs change, not every sample; the result is identical.
+
+priv const K_VOW: u64 = example.rack.tables.FF_K_VOW
+priv const K_SIZE: u64 = example.rack.tables.FF_K_SIZE
+priv const IN: u64 = example.rack.tables.FF_IN_IN
+priv const IN_CV: u64 = example.rack.tables.FF_IN_CV
+priv const OUT: u64 = example.rack.tables.FF_OUT_OUT
+
+/// Vowel table, rows A E I O U, columns F1 F2 F3 in Hz.
+pub const VOWEL_HZ: [f64; 15] = [
+    730.0, 1090.0, 2440.0,
+    530.0, 1840.0, 2480.0,
+    270.0, 2290.0, 3010.0,
+    570.0, 840.0, 2410.0,
+    300.0, 870.0, 2240.0
+]
+/// Vowel table, rows A E I O U, columns A1 A2 A3 (linear).
+pub const VOWEL_AMP: [f64; 15] = [
+    1.00, 0.50, 0.25,
+    1.00, 0.35, 0.28,
+    1.00, 0.25, 0.22,
+    1.00, 0.45, 0.10,
+    1.00, 0.30, 0.08
+]
+/// Fixed Q per formant.
+pub const FORMANT_Q: [f64; 3] = [8.0, 10.0, 12.0]
+/// Output gain.
+pub const OUT_GAIN: f64 = 1.5
+
+pub struct State {
+    pub fs: f64
+    /// Upper frequency limit min(16000, 0.45 · fs).
+    f_max: f64
+    /// ln of `VOWEL_HZ`.
+    ln_hz: [f64; 15]
+    svf: [example.rack.dsp.Svf; 3]
+    coef: [example.rack.dsp.SvfCoef; 3]
+    /// Formant frequencies the coefficient sets belong to (after shift and clamp).
+    pub fk: [f64; 3]
+    /// Formant amplitudes A_k of the current vowel position.
+    pub ak: [f64; 3]
+    // Caches
+    key_vow: f32
+    /// Morphed formant frequencies before the shift.
+    base: [f64; 3]
+    key_sh: f64
+    mul: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let lim = 0.45 * sample_rate
+    let ln_hz: [f64; 15] = [0.0; 15]
+    let j = 0u64
+    while j < 15u64 {
+        ln_hz[j] = std.f64.ln(VOWEL_HZ[j])
+        j = j + 1u64
+    }
+    let c0 = example.rack.dsp.SvfCoef.new(VOWEL_HZ[0], FORMANT_Q[0], sample_rate)
+    let c1 = example.rack.dsp.SvfCoef.new(VOWEL_HZ[1], FORMANT_Q[1], sample_rate)
+    let c2 = example.rack.dsp.SvfCoef.new(VOWEL_HZ[2], FORMANT_Q[2], sample_rate)
+    State {
+        fs: sample_rate
+        f_max: if lim < 16000.0 { lim } else { 16000.0 }
+        ln_hz
+        svf: [example.rack.dsp.Svf.new(); 3]
+        coef: [c0, c1, c2]
+        fk: [VOWEL_HZ[0], VOWEL_HZ[1], VOWEL_HZ[2]]
+        ak: [VOWEL_AMP[0], VOWEL_AMP[1], VOWEL_AMP[2]]
+        key_vow: -1.0f32
+        base: [VOWEL_HZ[0], VOWEL_HZ[1], VOWEL_HZ[2]]
+        key_sh: 0.0
+        mul: 1.0
+    }
+}
+
+/// Initial state of the spec: the three filters cleared. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.svf = [example.rack.dsp.Svf.new(); 3]
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Vowel position, 2. morphed table row
+    let vu = io.u[K_VOW]
+    if vu != s.key_vow {
+        s.key_vow = vu
+        let p = example.rack.dsp.clamp(4.0 * vu.to_f64(), 0.0, 4.0)
+        let fl = std.f64.floor(p)
+        let i = if fl < 3.0 { fl.to_u64() } else { 3u64 }
+        let t = p - i.to_f64()
+        let k = 0u64
+        while k < 3u64 {
+            let a = 3u64 * i + k
+            s.base[k] = std.f64.exp((1.0 - t) * s.ln_hz[a] + t * s.ln_hz[a + 3u64])
+            s.ak[k] = (1.0 - t) * VOWEL_AMP[a] + t * VOWEL_AMP[a + 3u64]
+            k = k + 1u64
+        }
+    }
+    let sh = 2.0 * (io.u[K_SIZE].to_f64() - 0.5) + io.v[IN_CV].to_f64()
+    if sh != s.key_sh {
+        s.key_sh = sh
+        s.mul = std.f64.exp2(sh)
+    }
+
+    // 3. Three band-passes with gain 1 at F_k, 4. weighted sum
+    let x = io.v[IN].to_f64()
+    let acc = 0.0
+    let k = 0u64
+    while k < 3u64 {
+        let f = example.rack.dsp.clamp(s.base[k] * s.mul, 40.0, s.f_max)
+        if f != s.fk[k] {
+            s.fk[k] = f
+            s.coef[k] = example.rack.dsp.SvfCoef.new(f, FORMANT_Q[k], s.fs)
+        }
+        let band = s.svf[k].step(x, s.coef[k]).band
+        acc = acc + s.ak[k] * band / FORMANT_Q[k]
+        k = k + 1u64
+    }
+    io.o[OUT] = (OUT_GAIN * acc).to_f32()
+}
+
+/// No display.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

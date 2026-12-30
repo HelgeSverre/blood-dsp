@@ -1,0 +1,165 @@
+// DISPLAY mod=eu: d0=bits_A, integer 0..65535: bit i (LSB = step 0) is 1 when step i of pattern A is a hit, for i < n_A; d1=bits_B, the same for pattern B; d2=pos = q_A + 32 * q_B, where q is the current step p (0..15) or 31 while p = -1 (before the first clock and after a reset), so q_A = d2 mod 32 and q_B = floor(d2 / 32); d3=len = n_A + 32 * n_B (pattern lengths 1..16), so n_A = d3 mod 32 and n_B = floor(d3 / 32); trace0=none (the module has no trace channel); text T1=none; T2=none (two rows of dots, A above B, n dots per row: hit = filled dot, rest = small dim dot, current step = ring)
+namespace example.rack.mod_eu
+
+// EUCLID (SINUS) · dual euclidean gates
+// Two gate patterns that spread hits evenly over a number of steps.
+//
+// Spec: docs/design/rack/modules-additions.md § SINUS (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_eu_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     EU_K_AS       eu.as      stepped knob  1 .. 16          default 16
+//     EU_K_AF       eu.af      stepped knob  0 .. 16          default 4
+//     EU_K_AR       eu.ar      stepped knob  0 .. 15          default 0
+//     EU_K_BS       eu.bs      stepped knob  1 .. 16          default 12
+//     EU_K_BF       eu.bf      stepped knob  0 .. 16          default 5
+//     EU_K_BR       eu.br      stepped knob  0 .. 15          default 0
+//   inputs    io.v[..] volts, io.patched(i)
+//     EU_IN_CLK     eu.clk     CLOCK    clock
+//     EU_IN_RST     eu.rst     RESET    gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     EU_OUT_A      eu.a       A        gate
+//     EU_OUT_B      eu.b       B        gate
+//     EU_OUT_ACC    eu.acc     ACCENT   gate
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// One pattern: its controls as used in the last sample and its position.
+@derive(Copy)
+pub struct Pat {
+    /// Length n, 1 … 16.
+    pub n: i32
+    /// Hits k, 0 … n.
+    pub k: i32
+    /// Rotation r, 0 … n − 1.
+    pub r: i32
+    /// Position p, 0 … n − 1, or −1 before the first step.
+    pub p: i32
+}
+
+/// Reads STEPS, FILLS and ROT: n = S(steps), k = min(S(fills), n), r = S(rot) mod n.
+pub fn Pat.set(mut t: Pat, steps: i32, fills: i32, rot: i32) {
+    t.n = clamp_i32(steps, 1i32, 16i32)
+    t.k = clamp_i32(fills, 0i32, t.n)
+    t.r = example.rack.dsp.mod_i(rot.to_i64(), t.n.to_i64()).to_i32()
+}
+
+/// j = (i − r) mod n.
+pub fn Pat.rel(t: Pat, i: i32) -> i32 {
+    example.rack.dsp.mod_i((i - t.r).to_i64(), t.n.to_i64()).to_i32()
+}
+
+/// hit(i): (j · k) mod n < k.
+pub fn Pat.hit(t: Pat, i: i32) -> bool {
+    (t.rel(i) * t.k) % t.n < t.k
+}
+
+/// The current step is a hit (false before the first step).
+pub fn Pat.playing(t: Pat) -> bool {
+    t.p >= 0i32 && t.hit(t.p)
+}
+
+/// bits = Σ hit(i) · 2^i for i < n.
+pub fn Pat.bits(t: Pat) -> u32 {
+    let b = 0u32
+    let i = 0i32
+    while i < t.n {
+        if t.hit(i) { b = b | (1u32 << i.to_u32()) }
+        i = i + 1i32
+    }
+    b
+}
+
+pub struct State {
+    pub fs: f64
+    pub a: Pat
+    pub b: Pat
+    pub clk: example.rack.dsp.Schmitt
+    pub rst: example.rack.dsp.Schmitt
+    /// Clock level G of the previous sample.
+    pub g_prev: bool
+    /// io.run of the previous sample.
+    pub run_prev: bool
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    // the catalogue defaults until the first sample: A 16 / 4 / 0, B 12 / 5 / 0
+    State {
+        fs: sample_rate
+        a: Pat { n: 16i32, k: 4i32, r: 0i32, p: -1i32 }
+        b: Pat { n: 12i32, k: 5i32, r: 0i32, p: -1i32 }
+        clk: example.rack.dsp.Schmitt.new()
+        rst: example.rack.dsp.Schmitt.new()
+        g_prev: false
+        run_prev: false
+    }
+}
+
+/// Initial state of the spec: both patterns before their first step. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.a.p = -1i32
+    s.b.p = -1i32
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.rst = example.rack.dsp.Schmitt.new()
+    s.g_prev = false
+    s.run_prev = false
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    s.a.set(io.s(example.rack.tables.EU_K_AS), io.s(example.rack.tables.EU_K_AF), io.s(example.rack.tables.EU_K_AR))
+    s.b.set(io.s(example.rack.tables.EU_K_BS), io.s(example.rack.tables.EU_K_BF), io.s(example.rack.tables.EU_K_BR))
+    // 1. Clock level G and its rising edge E
+    let ext = io.patched(example.rack.tables.EU_IN_CLK)
+    let ck = s.clk.update(if ext { io.v[example.rack.tables.EU_IN_CLK].to_f64() } else { 0.0 })
+    let g = false
+    let e = false
+    if ext {
+        g = s.clk.h
+        e = ck
+    } else {
+        // internal clock: sixteenth notes of the transport, high for the first half of each
+        if io.run && !s.run_prev {
+            s.a.p = -1i32
+            s.b.p = -1i32
+        }
+        g = io.run && io.phi16 < 0.5
+        e = g && !s.g_prev
+    }
+    s.g_prev = g
+    s.run_prev = io.run
+    // 2. Reset: the next clock plays step 0
+    let rs = s.rst.update(if io.patched(example.rack.tables.EU_IN_RST) { io.v[example.rack.tables.EU_IN_RST].to_f64() } else { 0.0 })
+    if rs {
+        s.a.p = -1i32
+        s.b.p = -1i32
+    }
+    // 3. Advance
+    if e {
+        s.a.p = (s.a.p + 1i32) % s.a.n
+        s.b.p = (s.b.p + 1i32) % s.b.n
+    }
+    // 4. STEPS was lowered: the position is folded into the new length
+    if s.a.p >= s.a.n { s.a.p = s.a.p % s.a.n }
+    if s.b.p >= s.b.n { s.b.p = s.b.p % s.b.n }
+    // 5. Outputs: as long as the clock pulse
+    let ha = g && s.a.playing()
+    let hb = g && s.b.playing()
+    let acc = ha && s.a.rel(s.a.p) == 0i32
+    io.o[example.rack.tables.EU_OUT_A] = example.rack.dsp.gate_v(ha).to_f32()
+    io.o[example.rack.tables.EU_OUT_B] = example.rack.dsp.gate_v(hb).to_f32()
+    io.o[example.rack.tables.EU_OUT_ACC] = example.rack.dsp.gate_v(acc).to_f32()
+}
+
+/// Display state for the UI: [bits_A, bits_B, pos, len]. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    let qa = if s.a.p < 0i32 { 31i32 } else { s.a.p }
+    let qb = if s.b.p < 0i32 { 31i32 } else { s.b.p }
+    [s.a.bits().to_f32(), s.b.bits().to_f32(), (qa + 32i32 * qb).to_f32(), (s.a.n + 32i32 * s.b.n).to_f32()]
+}

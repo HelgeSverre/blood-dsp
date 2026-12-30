@@ -1,0 +1,123 @@
+// DISPLAY mod=ft: none
+namespace example.rack.mod_ft
+
+// TWIN (LUNGS) · twin peak filter
+// Difference of two resonant low-passes: a band with two peaks whose distance is a control.
+//
+// Spec: docs/design/rack/modules-additions.md § LUNGS (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ft_tests.blood`.
+//
+//   controls  FT_K_FREQ 0..100 (centre f = 20 · 400^u · 2^V(cv) Hz),
+//             FT_K_SPR 0..100 (peak distance s = 0.1 + 3.9 · u octaves)
+//   inputs    FT_IN_IN, FT_IN_CV (1 V/oct)
+//   outputs   FT_OUT_OUT = sat((LP_2 − LP_1) / 3, 10)
+//
+// The control mappings and the two coefficient sets are recomputed when their inputs change,
+// not every sample; a coefficient set is a pure function of its frequency, so the result is
+// identical to recomputing unconditionally.
+
+priv const K_FREQ: u64 = example.rack.tables.FT_K_FREQ
+priv const K_SPR: u64 = example.rack.tables.FT_K_SPR
+priv const IN: u64 = example.rack.tables.FT_IN_IN
+priv const IN_CV: u64 = example.rack.tables.FT_IN_CV
+priv const OUT: u64 = example.rack.tables.FT_OUT_OUT
+
+priv const LN_400: f64 = 5.991464547107982
+/// Q of both low-passes.
+pub const Q: f64 = 6.0
+
+pub struct State {
+    pub fs: f64
+    /// Upper frequency limit min(18000, 0.45 · fs).
+    f_max: f64
+    svf1: example.rack.dsp.Svf
+    svf2: example.rack.dsp.Svf
+    coef1: example.rack.dsp.SvfCoef
+    coef2: example.rack.dsp.SvfCoef
+    /// Frequencies the coefficient sets belong to (lower and upper peak).
+    pub f1: f64
+    pub f2: f64
+    // Caches
+    key_u: f32
+    base: f64
+    key_v: f32
+    mul: f64
+    key_s: f32
+    /// 2^(s / 2)
+    half: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let lim = 0.45 * sample_rate
+    State {
+        fs: sample_rate
+        f_max: if lim < 18000.0 { lim } else { 18000.0 }
+        svf1: example.rack.dsp.Svf.new()
+        svf2: example.rack.dsp.Svf.new()
+        coef1: example.rack.dsp.SvfCoef.new(400.0, Q, sample_rate)
+        coef2: example.rack.dsp.SvfCoef.new(400.0, Q, sample_rate)
+        f1: 400.0
+        f2: 400.0
+        key_u: -1.0f32
+        base: 20.0
+        key_v: 0.0f32
+        mul: 1.0
+        key_s: -1.0f32
+        half: 1.0
+    }
+}
+
+/// Initial state of the spec: both filters cleared. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.svf1 = example.rack.dsp.Svf.new()
+    s.svf2 = example.rack.dsp.Svf.new()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // Centre frequency F(ft.freq)
+    let u = io.u[K_FREQ]
+    if u != s.key_u {
+        s.key_u = u
+        s.base = 20.0 * std.f64.exp(LN_400 * u.to_f64())
+    }
+    let v = io.v[IN_CV]
+    if v != s.key_v {
+        s.key_v = v
+        s.mul = std.f64.exp2(v.to_f64())
+    }
+    let f = s.base * s.mul
+    let su = io.u[K_SPR]
+    if su != s.key_s {
+        s.key_s = su
+        s.half = std.f64.exp2(0.5 * (0.1 + 3.9 * su.to_f64()))
+    }
+
+    // 1. Peak frequencies
+    let f1 = example.rack.dsp.clamp(f / s.half, 10.0, s.f_max)
+    let f2 = example.rack.dsp.clamp(f * s.half, 10.0, s.f_max)
+    if f1 != s.f1 {
+        s.f1 = f1
+        s.coef1 = example.rack.dsp.SvfCoef.new(f1, Q, s.fs)
+    }
+    if f2 != s.f2 {
+        s.f2 = f2
+        s.coef2 = example.rack.dsp.SvfCoef.new(f2, Q, s.fs)
+    }
+
+    // 2. Two low-passes on the same input
+    let x = io.v[IN].to_f64()
+    let lp1 = s.svf1.step(x, s.coef1).low
+    let lp2 = s.svf2.step(x, s.coef2).low
+
+    // 3. Difference
+    io.o[OUT] = example.rack.dsp.sat((lp2 - lp1) / 3.0, 10.0).to_f32()
+}
+
+/// No display.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

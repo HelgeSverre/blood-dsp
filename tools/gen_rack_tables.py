@@ -6,6 +6,8 @@ Single source of truth for everything in `examples/rack` that mirrors the design
 
   docs/design/rack/rack_catalogue.json   module types, controls, jacks, default rack and patch
   docs/design/rack/ClassicRack.dc.html   panel layout data of the mock-up (KN, JK, SG, TG, ST)
+                                         (modules added after the mock-up carry their layout in the
+                                         catalogue instead: `xy` / `w` on controls, `cell` on jacks)
   docs/design/rack/modules-*.md          which knobs are "stepped knobs" (Controls tables)
 
 Outputs (all checked in):
@@ -35,13 +37,13 @@ ROOT = Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "design" / "rack"
 CATALOGUE = DESIGN / "rack_catalogue.json"
 MOCKUP = DESIGN / "ClassicRack.dc.html"
-SPECS = [DESIGN / "modules-core.md", DESIGN / "modules-extended.md"]
+SPECS = [DESIGN / "modules-core.md", DESIGN / "modules-extended.md", DESIGN / "modules-additions.md"]
 OUT_DIR = ROOT / "examples" / "rack"
 MOD_DIR = OUT_DIR / "modules"
 
 # Engine capacity limits (fixed-size arrays in `engine.blood`; array lengths must be literals).
 MAX_MODS = 64
-MAX_INS = 128
+MAX_INS = 192
 MAX_OUTS = 128
 MAX_MOD_CTL = 16
 MAX_MOD_IN = 8
@@ -60,7 +62,8 @@ CTL_PARAM_BASE = 2
 #   ar  three channels (SAW, PULSE, TRI): the UI picks the one feeding the oldest cable
 #   mh  four stacked traces (OUT 1..4)
 #   ve, ox, ti, mu, sq  draw a computed picture, not a recorded waveform
-TRACE_CHANNELS = {"ar": 3, "mh": 4, "ve": 0, "ox": 0, "ti": 0, "mu": 0, "sq": 0}
+#   vm, eu  draw text or dots from display() only
+TRACE_CHANNELS = {"ar": 3, "mh": 4, "ve": 0, "ox": 0, "ti": 0, "mu": 0, "sq": 0, "vm": 0, "eu": 0}
 
 KIND_KNOB, KIND_STEPPED, KIND_SELECTOR, KIND_STEPPER, KIND_TOGGLE = 0, 1, 2, 3, 4
 KIND_NAMES = ["knob", "stepped knob", "selector", "stepper", "toggle"]
@@ -253,7 +256,7 @@ def build_model() -> dict:
             "cat": cat_ids.index(cat_labels[m["category"]]),
             "finish": FINISHES.index(m["classicFinish"]), "display": bool(m["hasDisplay"]),
             "ctl0": len(ctls), "in0": len(ins), "out0": len(outs),
-            "purpose": m["purpose"], "ctls": [], "ins": [], "outs": [],
+            "purpose": m["purpose"], "tags": " ".join(m.get("tags", [])), "ctls": [], "ins": [], "outs": [],
         }
         for c in m["controls"]:
             cid = f"{mid}.{c['id']}"
@@ -262,7 +265,11 @@ def build_model() -> dict:
             panel_label = c.get("labelClassic", c["label"])
             if kind_name == "knob":
                 kind = KIND_STEPPED if cid in stepped else KIND_KNOB
-                r = kn.get(cid)
+                if "xy" in c:      # layout carried by the catalogue (module not in the mock-up)
+                    r = [cid, c["label"], c["xy"][0], c["xy"][1], c["min"], c["max"], c["default"], c["unit"],
+                         c.get("flags", "") + ("t" if c.get("trimmer") else "")]
+                else:
+                    r = kn.get(cid)
                 if not r:
                     errors.append(f"{cid}: knob missing from the mock-up KN table")
                     continue
@@ -275,7 +282,7 @@ def build_model() -> dict:
                     errors.append(f"{cid}: trimmer flag differs between catalogue and mock-up")
             elif kind_name == "selector":
                 kind = KIND_SELECTOR
-                r = sg.get(cid)
+                r = [cid, c["xy"][1], c["w"], c["options"]] if "xy" in c else sg.get(cid)
                 if not r:
                     errors.append(f"{cid}: selector missing from the mock-up SG table")
                     continue
@@ -294,7 +301,7 @@ def build_model() -> dict:
                 lay["tx"], lay["tw"], lay["ty"], lay["prefix"] = float(r[4]), float(r[5]), float(r[6]), r[7]
             elif kind_name == "toggle":
                 kind = KIND_TOGGLE
-                r = tg.get(cid)
+                r = [cid, c["xy"][0], c["xy"][1], c["label"], c["default"], c["label"]] if "xy" in c else tg.get(cid)
                 if not r:
                     errors.append(f"{cid}: toggle missing from the mock-up TG table")
                     continue
@@ -324,7 +331,7 @@ def build_model() -> dict:
         for direction, src, dst, key in (("i", m["inputs"], ins, "ins"), ("o", m["outputs"], outs, "outs")):
             for j in src:
                 jid = f"{mid}.{j['id']}"
-                r = jk.get((jid, direction))
+                r = [jid, j["label"], j["cell"][0], j["cell"][1], direction] if "cell" in j else jk.get((jid, direction))
                 if not r:
                     errors.append(f"{jid}: {'input' if direction == 'i' else 'output'} jack missing from the mock-up JK table")
                     continue
@@ -349,8 +356,9 @@ def build_model() -> dict:
         if cid not in seen_layout:
             errors.append(f"{cid}: in the mock-up but not in the catalogue")
     n_jacks = sum(1 for (jid, _d) in jk)
-    if n_jacks != len(ins) + len(outs):
-        errors.append(f"mock-up has {n_jacks} jacks, catalogue has {len(ins) + len(outs)}")
+    n_cat = sum(1 for m in cat["modules"] for j in m["inputs"] + m["outputs"] if "cell" not in j)
+    if n_jacks != n_cat:
+        errors.append(f"mock-up has {n_jacks} jacks, catalogue has {n_cat} without a layout of their own")
 
     t0 = 0
     for mod in mods:
@@ -494,6 +502,7 @@ def emit_tables(md: dict) -> str:
     o.append(arr("MOD_NAME", "str", [bstr(m["name"]) for m in mods], 6, doc="Classic skin name."))
     o.append(arr("MOD_SUBTITLE", "str", [bstr(m["sub"]) for m in mods], 4, doc="Classic skin subtitle."))
     o.append(arr("MOD_SUBTITLE_UPPER", "str", [bstr(m["sub"].upper()) for m in mods], 4, doc="Subtitle as printed on the panel (upper case)."))
+    o.append(arr("MOD_TAGS", "str", [bstr(m["tags"]) for m in mods], 3, doc="Search tags of the module picker."))
     o.append(arr("MOD_HP", "u8", [f"{m['hp']}u8" for m in mods], 19))
     o.append(arr("MOD_CATEGORY", "u8", [f"{m['cat']}u8" for m in mods], 19, doc="Index into CATEGORY_ID / CATEGORY_LABEL."))
     o.append(arr("MOD_FINISH", "u8", [f"{m['finish']}u8" for m in mods], 19))

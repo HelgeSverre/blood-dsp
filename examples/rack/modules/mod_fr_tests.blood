@@ -1,0 +1,424 @@
+namespace example.rack.mod_fr_tests
+
+// RASP (RUST) against docs/design/rack/modules-additions.md § RUST.
+
+priv const FR: u64 = example.rack.tables.M_FR
+priv const OUT: u64 = example.rack.tables.FR_OUT_OUT
+priv const IN: u64 = example.rack.tables.FR_IN_IN
+priv const CV: u64 = example.rack.tables.FR_IN_CV
+priv const K_FREQ: u64 = example.rack.tables.FR_K_FREQ
+priv const K_BITE: u64 = example.rack.tables.FR_K_BITE
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f64, b: f64, rel: f64) -> bool {
+    std.f64.abs(a - b) <= rel * std.f64.abs(b)
+}
+
+priv fn set(mut io: example.rack.engine.Io, k: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, FR, k, v)
+}
+
+priv fn io_with(freq: f32, bite: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(FR)
+    set(mut io, K_FREQ, freq)
+    set(mut io, K_BITE, bite)
+    io
+}
+
+/// One second of steady-state output for a sine of `amp` volts at `freq` Hz (after one second).
+priv fn sine_out(mut io: example.rack.engine.Io, freq: f64, amp: f64, fs: f64) -> Vec<f32> {
+    let s = example.rack.mod_fr.State.new(fs)
+    let n = fs.to_u64()
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let w = example.rack.dsp.TAU * freq / fs
+    let i = 0u64
+    while i < 2u64 * n {
+        example.rack.testkit.patch_in(mut io, IN, (amp * std.f64.sin(w * i.to_f64())).to_f32())
+        s.step(mut io)
+        if i >= n { xs[i - n] = io.o[OUT] }
+        i = i + 1u64
+    }
+    xs
+}
+
+/// Gain of the fundamental.
+priv fn gain_at(freq_knob: f32, bite: f32, freq: f64, amp: f64, fs: f64) -> f64 {
+    let io = io_with(freq_knob, bite)
+    let xs = sine_out(mut io, freq, amp, fs)
+    example.rack.testkit.tone_amplitude(xs.view_of(), freq, fs) / amp
+}
+
+/// Harmonics 2 … 9 relative to the fundamental.
+priv fn thd(freq_knob: f32, bite: f32, freq: f64, amp: f64) -> f64 {
+    let io = io_with(freq_knob, bite)
+    let xs = sine_out(mut io, freq, amp, FS)
+    let f1 = example.rack.testkit.tone_amplitude(xs.view_of(), freq, FS)
+    let acc = 0.0
+    let h = 2u64
+    while h <= 9u64 {
+        let a = example.rack.testkit.tone_amplitude(xs.view_of(), freq * h.to_f64(), FS)
+        acc = acc + a * a
+        h = h + 1u64
+    }
+    std.f64.sqrt(acc) / f1
+}
+
+/// Two-pole low-pass with Q = 1 / r at the frequency ratio w = f / fc.
+priv fn lp2(w: f64, r: f64) -> f64 {
+    1.0 / std.f64.sqrt((1.0 - w * w) * (1.0 - w * w) + r * r * w * w)
+}
+
+test "fr_small_signal_is_a_12_db_per_octave_low_pass_with_q_1_over_r" {
+    // 0.1 V sine, FREQ 50 = 400 Hz. BITE 0: r = 1 (Q = 1). BITE 50: r = 0.54 (Q = 1.852).
+    let bites: [f32; 2] = [0.0f32, 50.0f32]
+    let rs: [f64; 2] = [1.0, 0.54]
+    let m: [f64; 6] = [0.125, 0.5, 1.0, 2.0, 4.0, 8.0]
+    let j = 0u64
+    while j < 2u64 {
+        let g: [f64; 6] = [0.0; 6]
+        let k = 0u64
+        while k < 6u64 {
+            g[k] = gain_at(50.0f32, bites[j], 400.0 * m[k], 0.1, FS)
+            // the whole curve is the analog two-pole within 1.5 % (measured: within 1.2 %)
+            assert near(g[k], lp2(m[k], rs[j]), 0.015)
+            k = k + 1u64
+        }
+        assert near(g[0], 1.0, 0.02)                    // pass band
+        assert near(g[2], 1.0 / rs[j], 0.005)           // gain Q at the cutoff: 1.000 / 1.850
+        assert g[4] / g[5] > 3.9 && g[4] / g[5] < 4.3   // 12 dB per octave: 4.11 / 4.19
+        assert g[5] < 0.0165
+        j = j + 1u64
+    }
+}
+
+test "fr_resonance_at_full_bite_needs_a_very_small_signal_to_reach_q_12_5" {
+    // BITE 100: r = 0.08, L = 0.9 V. Q = 12.5 holds while the band-pass state stays far below
+    // the 0.9 V limit; 0.1 V at the cutoff would ring to 1.25 V and is already compressed.
+    let small = gain_at(50.0f32, 100.0f32, 400.0, 0.002, FS)
+    assert small > 12.0
+    assert small < 12.6
+    let tenth = gain_at(50.0f32, 100.0f32, 400.0, 0.1, FS)
+    assert tenth > 4.5
+    assert tenth < 5.1
+    // away from the resonance 0.1 V is small: the curve is the Q = 12.5 two-pole
+    assert near(gain_at(50.0f32, 100.0f32, 200.0, 0.1, FS), lp2(0.5, 0.08), 0.01)
+    assert near(gain_at(50.0f32, 100.0f32, 1600.0, 0.1, FS), lp2(4.0, 0.08), 0.01)
+}
+
+test "fr_large_signal_distortion_rises_with_bite" {
+    // ±5 V sine at 100 Hz, two octaves below the 400 Hz cutoff
+    let t0 = thd(50.0f32, 0.0f32, 100.0, 5.0)
+    let t35 = thd(50.0f32, 35.0f32, 100.0, 5.0)
+    let t70 = thd(50.0f32, 70.0f32, 100.0, 5.0)
+    let t100 = thd(50.0f32, 100.0f32, 100.0, 5.0)
+    assert t0 < t35 && t35 < t70 && t70 < t100
+    // BITE 0: "a ±5 V input passes almost cleanly": 0.14 % and unity gain
+    assert t0 > 0.0010
+    assert t0 < 0.0018
+    assert near(gain_at(50.0f32, 0.0f32, 100.0, 5.0, FS), lp2(0.25, 1.0), 0.01)
+    assert t35 > 0.002
+    assert t35 < 0.006
+    assert t70 > 0.010
+    assert t70 < 0.020
+    // BITE 100: 9.5 %
+    assert t100 > 0.08
+    assert t100 < 0.11
+    // the same sweep with 0.1 V stays clean: sat is the identity for small signals
+    assert thd(50.0f32, 0.0f32, 100.0, 0.1) < 1.0e-5
+    assert thd(50.0f32, 100.0f32, 100.0, 0.1) < 1.0e-4
+}
+
+test "fr_loud_signals_make_the_filter_fall_behind" {
+    // ±5 V sine at the cutoff. Small-signal gain there is Q; the limited integrators cannot
+    // follow, so the gain drops as BITE lowers the limit: the cutoff has moved down.
+    let g0 = gain_at(50.0f32, 0.0f32, 400.0, 5.0, FS)
+    let g50 = gain_at(50.0f32, 50.0f32, 400.0, 5.0, FS)
+    let g100 = gain_at(50.0f32, 100.0f32, 400.0, 5.0, FS)
+    // BITE 0 (limit 6 V): 0.82 instead of 1.0. "Almost cleanly" holds below the cutoff only.
+    assert g0 > 0.78
+    assert g0 < 0.86
+    assert g50 < 1.852
+    assert g50 > g100
+    assert g100 < 0.5
+    assert g100 > 0.05
+}
+
+/// Runs `n` samples of silence; true if OUT and both states end below 1 µV.
+priv fn silent_after(mut s: example.rack.mod_fr.State, mut io: example.rack.engine.Io, n: u64) -> bool {
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    std.f64.abs(s.lp) < 1.0e-6 && std.f64.abs(s.bp) < 1.0e-6 && std.f32.abs(io.o[OUT]) < 1.0e-6f32
+}
+
+/// Silence allowance: 200 periods of the cutoff plus 0.1 s (measured need at BITE 100 from
+/// the ±24 V bound: about 118 periods).
+priv fn settle_samples(f: f64, fs: f64) -> u64 {
+    ((200.0 / f + 0.1) * fs).to_u64()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_noise(mut s: example.rack.mod_fr.State, mut io: example.rack.engine.Io, n: u64, seed: u32) -> (f32, bool) {
+    let rng = example.rack.dsp.Rng.new(seed)
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[IN] = (5.0 * rng.rnd2()).to_f32()
+        s.step(mut io)
+        let o = io.o[OUT]
+        if !example.rack.testkit.is_finite(o) { ok = false }
+        if std.f32.abs(o) > peak { peak = std.f32.abs(o) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+priv fn run_square(mut s: example.rack.mod_fr.State, mut io: example.rack.engine.Io, freq: f64, fs: f64, n: u64) -> (f32, bool) {
+    let peak = 0.0f32
+    let ok = true
+    let ph = 0.0
+    let i = 0u64
+    while i < n {
+        ph = example.rack.dsp.frac(ph + freq / fs)
+        example.rack.testkit.patch_in(mut io, IN, if ph < 0.5 { 5.0f32 } else { -5.0f32 })
+        s.step(mut io)
+        let o = io.o[OUT]
+        if !example.rack.testkit.is_finite(o) { ok = false }
+        if std.f32.abs(o) > peak { peak = std.f32.abs(o) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+test "fr_corner_settings_are_bounded_and_return_to_silence_without_allocating" {
+    // FREQ 0 / 100 × BITE 0 / 100 × CV −5 / 0 / +5 V: cutoffs 10 Hz … 12 kHz.
+    // ±5 V noise, then a ±5 V square at the cutoff, each followed by silence.
+    let fq: [f32; 2] = [0.0f32, 100.0f32]
+    let bt: [f32; 2] = [0.0f32, 100.0f32]
+    let cv: [f32; 3] = [-5.0f32, 0.0f32, 5.0f32]
+    let want_f: [f64; 6] = [10.0, 20.0, 640.0, 250.0, 8000.0, 12000.0]
+    let worst_clean = 0.0f32
+    let worst_bite = 0.0f32
+    let a = 0u64
+    while a < 2u64 {
+        let c = 0u64
+        while c < 3u64 {
+            let b = 0u64
+            while b < 2u64 {
+                let s = example.rack.mod_fr.State.new(FS)
+                let io = io_with(fq[a], bt[b])
+                example.rack.testkit.patch_in(mut io, CV, cv[c])
+                example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+                let (p1, ok1) = run_noise(mut s, mut io, 96000u64, 7u32)
+                assert near(s.f, want_f[3u64 * a + c], 1.0e-9)
+                let wait = settle_samples(s.f, FS)
+                assert ok1
+                assert silent_after(mut s, mut io, wait)
+                let (p2, ok2) = run_square(mut s, mut io, s.f, FS, 192000u64)
+                assert ok2
+                assert silent_after(mut s, mut io, wait)
+                // a third of the cutoff: the third harmonic of the square sits on the resonance
+                let (p3, ok3) = run_square(mut s, mut io, s.f / 3.0, FS, 192000u64)
+                assert ok3
+                assert silent_after(mut s, mut io, wait)
+                let p = if p1 > p2 { if p1 > p3 { p1 } else { p3 } } else { if p2 > p3 { p2 } else { p3 } }
+                assert p > 0.2f32 && p <= 24.0f32
+                if b == 0u64 {
+                    if p > worst_clean { worst_clean = p }
+                } else {
+                    if p > worst_bite { worst_bite = p }
+                }
+                b = b + 1u64
+            }
+            c = c + 1u64
+        }
+        a = a + 1u64
+    }
+    // BITE 0 (Q = 1): at most the step overshoot of a Q = 1 two-pole on a ±5 V square
+    assert worst_clean > 5.0f32
+    assert worst_clean < 6.6f32                    // measured 6.53 V
+    // BITE 100 (Q = 12.5): the ±24 V state bound IS reached with ordinary signals. A ±5 V
+    // square at a third of an 8 kHz or 12 kHz cutoff sits on it (17 … 20 V at lower cutoffs),
+    // ±5 V noise through 12 kHz reaches 20.4 V. The engine limits the jack to ±12 V.
+    assert worst_bite == 24.0f32
+}
+
+test "fr_states_decay_to_zero_from_the_safety_bound_for_every_setting" {
+    // Input silence, both states forced to the ±24 V bound, FREQ and BITE in steps of 10.
+    let fi = 0u64
+    while fi <= 10u64 {
+        let bi = 0u64
+        while bi <= 10u64 {
+            let sg = 0u64
+            while sg < 2u64 {
+                let s = example.rack.mod_fr.State.new(FS)
+                let io = io_with(10.0f32 * fi.to_f32(), 10.0f32 * bi.to_f32())
+                s.step(mut io)
+                s.lp = 24.0
+                s.bp = if sg == 0u64 { 24.0 } else { -24.0 }
+                assert silent_after(mut s, mut io, settle_samples(s.f, FS))
+                sg = sg + 1u64
+            }
+            bi = bi + 1u64
+        }
+        fi = fi + 1u64
+    }
+    // the same at 96 kHz for the corners
+    let fq: [f32; 2] = [0.0f32, 100.0f32]
+    let a = 0u64
+    while a < 2u64 {
+        let s = example.rack.mod_fr.State.new(96000.0)
+        let io = io_with(fq[a], 100.0f32)
+        example.rack.testkit.patch_in(mut io, CV, if a == 0u64 { -5.0f32 } else { 5.0f32 })
+        s.step(mut io)
+        s.lp = -24.0
+        s.bp = 24.0
+        assert silent_after(mut s, mut io, settle_samples(s.f, 96000.0))
+        a = a + 1u64
+    }
+}
+
+test "fr_frequency_mapping_clamp_and_integrator_gain" {
+    let s = example.rack.mod_fr.State.new(FS)
+    let io = io_with(0.0f32, 35.0f32)
+    s.step(mut io)
+    assert near(s.f, 20.0, 1.0e-12)
+    set(mut io, K_FREQ, 50.0f32)
+    s.step(mut io)
+    assert near(s.f, 400.0, 1.0e-12)
+    // g = 2 · sin(π · f / (2 · fs)): the core runs at 2 · fs
+    assert near(s.g, 2.0 * std.f64.sin(example.rack.dsp.PI * 400.0 / 96000.0), 1.0e-12)
+    set(mut io, K_FREQ, 100.0f32)
+    s.step(mut io)
+    assert near(s.f, 8000.0, 1.0e-9)
+    // 1 V/oct, clamp 10 … min(12000, 0.3 · fs)
+    example.rack.testkit.patch_in(mut io, CV, -1.0f32)
+    s.step(mut io)
+    assert near(s.f, 4000.0, 1.0e-9)
+    example.rack.testkit.patch_in(mut io, CV, 0.5f32)
+    s.step(mut io)
+    assert near(s.f, 8000.0 * std.f64.sqrt(2.0), 1.0e-9)
+    example.rack.testkit.patch_in(mut io, CV, 1.0f32)
+    s.step(mut io)
+    assert s.f == 12000.0
+    assert near(s.g, 2.0 * std.f64.sin(example.rack.dsp.PI / 8.0), 1.0e-12)      // 0.765
+    set(mut io, K_FREQ, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CV, -3.0f32)
+    s.step(mut io)
+    assert s.f == 10.0
+    let lo = example.rack.mod_fr.State.new(32000.0)
+    let io_hi = io_with(100.0f32, 35.0f32)
+    example.rack.testkit.patch_in(mut io_hi, CV, 5.0f32)
+    lo.step(mut io_hi)
+    assert near(lo.f, 9600.0, 1.0e-12)                                           // 0.3 · fs
+    assert near(lo.g, 2.0 * std.f64.sin(0.15 * example.rack.dsp.PI), 1.0e-12)    // 0.908, the largest g
+    let hi = example.rack.mod_fr.State.new(96000.0)
+    hi.step(mut io_hi)
+    assert hi.f == 12000.0
+}
+
+test "fr_small_signal_response_holds_at_96_khz" {
+    let g1 = gain_at(50.0f32, 50.0f32, 400.0, 0.1, 96000.0)
+    assert near(g1, 1.0 / 0.54, 0.005)
+    let g4 = gain_at(50.0f32, 50.0f32, 1600.0, 0.1, 96000.0)
+    let g8 = gain_at(50.0f32, 50.0f32, 3200.0, 0.1, 96000.0)
+    assert near(g4, lp2(4.0, 0.54), 0.015) && near(g8, lp2(8.0, 0.54), 0.015)
+    assert near(gain_at(50.0f32, 0.0f32, 50.0, 0.1, 96000.0), 1.0, 0.02)
+}
+
+/// The algorithm with everything recomputed for this sample. `literal`: F written as in the
+/// spec (20 · 400^u · 2^V with `pow`); otherwise with the module's exp / exp2 (same value to
+/// the last bit or two).
+priv fn ref_step(mut st: [f64; 2], x: f64, u_freq: f64, u_bite: f64, cv: f64, literal: bool) -> f64 {
+    let raw = if literal {
+        20.0 * std.f64.pow(400.0, u_freq) * std.f64.pow(2.0, cv)
+    } else {
+        20.0 * std.f64.exp(5.991464547107982 * u_freq) * std.f64.exp2(cv)
+    }
+    let f = example.rack.dsp.clamp(raw, 10.0, 12000.0)
+    let g = 2.0 * std.f64.sin(example.rack.dsp.PI * f / (2.0 * FS))
+    let r = 1.0 - 0.92 * u_bite
+    let lim = 6.0 * (1.0 - 0.85 * u_bite)
+    let sum = 0.0
+    let n = 0u32
+    while n < 2u32 {
+        let hp = x - st[1] - r * st[0]
+        st[0] = st[0] + g * (lim * std.f64.tanh(hp / lim))
+        st[1] = st[1] + g * (lim * std.f64.tanh(st[0] / lim))
+        st[0] = example.rack.dsp.clamp(st[0], -24.0, 24.0)
+        st[1] = example.rack.dsp.clamp(st[1], -24.0, 24.0)
+        sum = sum + st[1]
+        n = n + 1u32
+    }
+    0.5 * sum
+}
+
+test "fr_matches_a_per_sample_transcription_of_the_algorithm" {
+    // Controls and CV move every sample (and hold still every other block). `amp` 5 V: the
+    // cached coefficients give bit-identical output to recomputing them per sample.
+    // The loud case cannot be compared against the `pow` spelling of F: at high FREQ and BITE
+    // the driven filter is that sensitive: a last-bit difference in f grows to 1e-4 V within
+    // 2000 samples. That comparison is made with 0.05 V, where the filter is linear.
+    let pass = 0u64
+    while pass < 2u64 {
+        let literal = pass == 1u64
+        let amp = if literal { 0.05 } else { 5.0 }
+        let s = example.rack.mod_fr.State.new(FS)
+        let io = example.rack.testkit.default_io(FR)
+        let st: [f64; 2] = [0.0, 0.0]
+        let rng = example.rack.dsp.Rng.new(5u32)
+        let i = 0u64
+        while i < 48000u64 {
+            let t = i.to_f64()
+            let hold = (i / 4000u64) % 2u64 == 1u64
+            let fk = if hold { 40.0f32 } else { (50.0 + 50.0 * std.f64.sin(0.0007 * t)).to_f32() }
+            let bk = if hold { 80.0f32 } else { (50.0 + 50.0 * std.f64.sin(0.0011 * t)).to_f32() }
+            let cv = if hold { 0.5f32 } else { (3.0 * std.f64.sin(0.013 * t)).to_f32() }
+            let x = (amp * rng.rnd2()).to_f32()
+            set(mut io, K_FREQ, fk)
+            set(mut io, K_BITE, bk)
+            example.rack.testkit.patch_in(mut io, CV, cv)
+            example.rack.testkit.patch_in(mut io, IN, x)
+            s.step(mut io)
+            let want = ref_step(mut st, x.to_f64(), io.u[K_FREQ].to_f64(), io.u[K_BITE].to_f64(), cv.to_f64(), literal)
+            if literal {
+                assert example.rack.testkit.approx(io.o[OUT].to_f64(), want, 1.0e-6)
+            } else {
+                assert io.o[OUT] == want.to_f32()
+            }
+            i = i + 1u64
+        }
+        pass = pass + 1u64
+    }
+}
+
+test "fr_stays_finite_under_audio_rate_cv_and_reset_clears_the_states" {
+    let s = example.rack.mod_fr.State.new(FS)
+    let io = io_with(100.0f32, 100.0f32)
+    let rng = example.rack.dsp.Rng.new(13u32)
+    let i = 0u64
+    while i < 96000u64 {
+        example.rack.testkit.patch_in(mut io, IN, (12.0 * rng.rnd2()).to_f32())
+        example.rack.testkit.patch_in(mut io, CV, (12.0 * rng.rnd2()).to_f32())
+        s.step(mut io)
+        assert example.rack.testkit.is_finite(io.o[OUT]) && std.f32.abs(io.o[OUT]) <= 24.0f32
+        i = i + 1u64
+    }
+    assert s.lp != 0.0
+    s.reset(1u32)
+    assert s.lp == 0.0 && s.bp == 0.0
+    // unpatched: silent, no self-oscillation at full BITE
+    let quiet = io_with(50.0f32, 100.0f32)
+    i = 0u64
+    while i < 4800u64 {
+        s.step(mut quiet)
+        assert quiet.o[OUT] == 0.0f32
+        i = i + 1u64
+    }
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}

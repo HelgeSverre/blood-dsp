@@ -1,0 +1,162 @@
+namespace example.rack.ui
+
+// Displays of the modules of docs/design/rack/modules-additions.md: METER (text), COMPARE
+// (trace with the window), EUCLID (two rows of dots). The text and pattern rules are public
+// functions so that the tests can pin them.
+
+/// "<sign><whole>.<decimals>" of `v` with 1 or 2 decimals; `plus` writes "+" for values ≥ 0.
+pub fn fixed_text(v: f32, decimals: u32, plus: bool) -> str {
+    let scale: i64 = if decimals >= 2u32 { 100i64 } else { 10i64 }
+    let n = std.f32.round(std.f32.abs(v) * scale.to_f32()).to_i64()
+    let sign = if v < 0.0f32 && n > 0i64 { "-" } else if plus { "+" } else { "" }
+    let whole = n / scale
+    let fr = n % scale
+    let pad = if scale == 100i64 && fr < 10i64 { "0" } else { "" }
+    "${sign}${whole}.${pad}${fr}"
+}
+
+/// METER value text (modules-additions.md, VITALS, Display). `read`: 0 V, 1 NOTE, 2 HZ.
+pub fn meter_text(read: i64, mean: f32, freq: f32) -> str {
+    if read == 0i64 {
+        return "${fixed_text(mean, 2u32, true)} V"
+    }
+    if read == 1i64 {
+        // an audio-rate signal is read by its frequency, anything else as pitch CV (0 V = C4)
+        let semis: f64 = if freq >= 20.0f32 {
+            69.0 + 12.0 * std.f64.log2(freq.to_f64() / 440.0)
+        } else {
+            60.0 + 12.0 * mean.to_f64()
+        }
+        let note = std.f64.round(semis)
+        let cents = std.f64.round((semis - note) * 100.0).to_i64()
+        let c = if cents < 0i64 { "${cents}" } else { "+${cents}" }
+        return "${example.rack.note_name(note.to_i32())} ${c}"
+    }
+    if freq >= 1000.0f32 { return "${fixed_text(freq / 1000.0f32, 2u32, false)}k" }
+    if freq >= 20.0f32 { return "${fixed_text(freq, 1u32, false)} Hz" }
+    if freq > 0.0f32 {
+        let bpm = std.f32.round(60.0f32 * freq).to_i64()
+        return "${bpm} BPM"
+    }
+    "-- Hz"
+}
+
+/// METER. White. Two lines, A above B: "<A|B> <value>", or "<A|B> --" while unpatched or
+/// before audio has run.
+priv fn render_vm(mut ui: RackUiState, patch: example.rack.patch.Patch, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_VM
+    let color = col_display(2u32)
+    let read = ks(ui, ty, example.rack.tables.VM_K_READ)
+    let ch = 0u64
+    while ch < 2u64 {
+        let input = example.rack.tables.MOD_IN0[ty].to_u64() + (if ch == 0u64 { example.rack.tables.VM_IN_INA } else { example.rack.tables.VM_IN_INB })
+        let name = if ch == 0u64 { "A" } else { "B" }
+        let value = if live && patch.cable_into(input).is_some() {
+            meter_text(read, dslot(ui, ty, ch * 2u64), dslot(ui, ty, ch * 2u64 + 1u64))
+        } else {
+            "--"
+        }
+        txt(
+            mut ui.canvas, r.x + 6.0f32, r.y + 5.0f32 + 23.0f32 * ch.to_f32(), 20.0f32, "${name} ${value}", 20.0f32, color,
+            blood_dsp_ui.canvas.FONT_VT323, blood_dsp_ui.canvas.ALIGN_LEFT, 0.0f32,
+        )
+        ch = ch + 1u64
+    }
+}
+
+/// COMPARE. White. Trace of the input over 2 s (±10 V) with the window's two edges; T1 the
+/// state, T2 the window centre. Before audio has run the window comes from the knobs and the
+/// input is taken as 0 V.
+priv fn render_cm(
+    mut ui: RackUiState,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let ty = example.rack.tables.M_CM
+    let color = col_display(2u32)
+    let c = kv(ui, ty, example.rack.tables.CM_K_THR) / 10.0f32
+    let w = kv(ui, ty, example.rack.tables.CM_K_WID) / 20.0f32
+    let lo = if live { dslot(ui, ty, 0u64) } else { c - w * 0.5f32 }
+    let hi = if live { dslot(ui, ty, 1u64) } else { c + w * 0.5f32 }
+    let z = if live { dslot(ui, ty, 2u64) } else if 0.0f32 > hi { 1.0f32 } else if 0.0f32 < lo { -1.0f32 } else { 0.0f32 }
+    let plot = rect(r.x + 3.0f32, r.y + 17.0f32, r.w - 6.0f32, r.h - 21.0f32)
+    let y_lo = map_y(lo, -10.0f32, 10.0f32, plot.y, plot.y + plot.h)
+    let y_hi = map_y(hi, -10.0f32, 10.0f32, plot.y, plot.y + plot.h)
+    ui.canvas.fill_rrect(rect(plot.x, y_hi, plot.w, if y_lo > y_hi { y_lo - y_hi } else { 0.0f32 }), fade(color, 0.12f32), 0.0f32)
+    ui.canvas.line(plot.x, y_hi, plot.x + plot.w, y_hi, fade(color, 0.55f32), 1.0f32)
+    ui.canvas.line(plot.x, y_lo, plot.x + plot.w, y_lo, fade(color, 0.55f32), 1.0f32)
+    if live {
+        let rate = if telem.trace_rate > 1000.0f32 { telem.trace_rate } else { 48000.0f32 }
+        plot_trace(mut ui.canvas, tb, example.rack.tables.MOD_TRACE0[ty].to_u64(), plot, dpos(ui, ty), (2.0f32 * rate).to_u64(), -10.0f32, 10.0f32, color)
+    } else {
+        let y0 = map_y(0.0f32, -10.0f32, 10.0f32, plot.y, plot.y + plot.h)
+        ui.canvas.line(plot.x, y0, plot.x + plot.w, y0, color, 1.5f32)
+    }
+    let t1 = if z > 0.5f32 { "ABOVE" } else if z < -0.5f32 { "BELOW" } else { "INSIDE" }
+    let centre = (lo + hi) * 0.5f32
+    draw_display_text(mut ui.canvas, r, t1, "${fixed_text(centre, 1u32, true)}V", color)
+}
+
+/// EUCLID: step `i` of a pattern with `n` steps, `k` hits and rotation `r` is a hit when
+/// ((i − r) mod n) · k mod n < k (modules-additions.md, SINUS, Algorithm).
+pub fn euclid_hit(i: u64, n: u64, k: u64, r: u64) -> bool {
+    if n == 0u64 { return false }
+    let kk = if k > n { n } else { k }
+    let j = (i + n - (r % n)) % n
+    (j * kk) % n < kk
+}
+
+/// bits = Σ hit(i) · 2^i for i < n.
+pub fn euclid_bits(n: u64, k: u64, r: u64) -> u64 {
+    let bits = 0u64
+    let i = 0u64
+    while i < n && i < 16u64 {
+        if euclid_hit(i, n, k, r) { bits = bits | (1u64 << i) }
+        i = i + 1u64
+    }
+    bits
+}
+
+priv fn euclid_row(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    r: blood_dsp_ui.scene.Rect,
+    cy: f32,
+    name: str,
+    n: u64,
+    bits: u64,
+    pos: u64,
+    color: blood_dsp_ui.scene.Color,
+) {
+    txt(mut c, r.x + 6.0f32, cy - 7.0f32, 14.0f32, name, 15.0f32, color, blood_dsp_ui.canvas.FONT_VT323, blood_dsp_ui.canvas.ALIGN_LEFT, 0.0f32)
+    let x0 = r.x + 22.0f32
+    let span = r.w - 22.0f32 - 8.0f32
+    let pitch = if n > 1u64 { span / (n - 1u64).to_f32() } else { 0.0f32 }
+    let i = 0u64
+    while i < n && i < 16u64 {
+        let x = x0 + pitch * i.to_f32()
+        if ((bits >> i) & 1u64) == 1u64 {
+            c.fill_circle(x, cy, 3.0f32, color)
+        } else {
+            c.fill_circle(x, cy, 1.2f32, fade(color, 0.45f32))
+        }
+        if i == pos { c.stroke_circle(x, cy, 5.0f32, color, 1.0f32) }
+        i = i + 1u64
+    }
+}
+
+/// EUCLID. Gold. Two rows of dots, A above B: a hit is a filled dot, a rest a small dim dot,
+/// the current step has a ring. Before audio has run the patterns come from the knobs.
+priv fn render_eu(mut ui: RackUiState, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_EU
+    let color = col_display(1u32)
+    let na = ks(ui, ty, example.rack.tables.EU_K_AS).to_u64()
+    let nb = ks(ui, ty, example.rack.tables.EU_K_BS).to_u64()
+    let bits_a = euclid_bits(na, ks(ui, ty, example.rack.tables.EU_K_AF).to_u64(), ks(ui, ty, example.rack.tables.EU_K_AR).to_u64())
+    let bits_b = euclid_bits(nb, ks(ui, ty, example.rack.tables.EU_K_BF).to_u64(), ks(ui, ty, example.rack.tables.EU_K_BR).to_u64())
+    // d2 = pos: q_A + 32 · q_B, q = 31 before the first step
+    let packed = if live { std.f32.round(dslot(ui, ty, 2u64)).to_u64() } else { 31u64 + 32u64 * 31u64 }
+    euclid_row(mut ui.canvas, r, r.y + 17.0f32, "A", na, bits_a, packed % 32u64, color)
+    euclid_row(mut ui.canvas, r, r.y + 38.0f32, "B", nb, bits_b, (packed / 32u64) % 32u64, color)
+}

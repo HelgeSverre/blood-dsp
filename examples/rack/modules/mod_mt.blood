@@ -1,0 +1,122 @@
+// DISPLAY mod=mt: d0=unused (0); d1=unused (0); d2=unused (0); d3=unused (0); trace0=none (the module has no trace channel and no display); text T1=none; T2=none (each lamp shows its button, the toggle value of control mt.on<n>)
+namespace example.rack.mod_mt
+
+// MUTES (CLAMP) · 4 channel mute
+// Switches four signals on and off without clicks, from buttons or gates.
+//
+// Spec: docs/design/rack/modules-additions.md § CLAMP (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_mt_tests.blood`.
+//
+// gain_n is kept as an integer ramp position 0 … N_ramp (gain_n = pos_n / N_ramp), so a full
+// ramp takes exactly N_ramp samples and ends on exactly 0 or 1.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     MT_K_ON1      mt.on1     toggle        0 .. 1           default 1
+//     MT_K_ON2      mt.on2     toggle        0 .. 1           default 1
+//     MT_K_ON3      mt.on3     toggle        0 .. 1           default 1
+//     MT_K_ON4      mt.on4     toggle        0 .. 1           default 1
+//   inputs    io.v[..] volts, io.patched(i)
+//     MT_IN_IN1     mt.in1     IN 1     audio
+//     MT_IN_IN2     mt.in2     IN 2     audio
+//     MT_IN_IN3     mt.in3     IN 3     audio
+//     MT_IN_IN4     mt.in4     IN 4     audio
+//     MT_IN_G1      mt.g1      GATE 1   gate
+//     MT_IN_G2      mt.g2      GATE 2   gate
+//     MT_IN_G3      mt.g3      GATE 3   gate
+//     MT_IN_G4      mt.g4      GATE 4   gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     MT_OUT_OUT1   mt.out1    OUT 1    audio
+//     MT_OUT_OUT2   mt.out2    OUT 2    audio
+//     MT_OUT_OUT3   mt.out3    OUT 3    audio
+//     MT_OUT_OUT4   mt.out4    OUT 4    audio
+
+/// N_ramp = ceil(0.002 · fs): samples in the 2 ms ramp.
+pub fn n_ramp(fs: f64) -> u32 {
+    let n = std.f64.ceil(0.002 * fs).to_u32()
+    if n < 1u32 { 1u32 } else { n }
+}
+
+pub struct State {
+    pub fs: f64
+    pub n_ramp: u32
+    /// Ramp position of each channel, 0 … n_ramp. gain_n = pos[n] / n_ramp.
+    pub pos: [u32; 4]
+    pub gate: [example.rack.dsp.Schmitt; 4]
+    /// The next sample is the first after `new` / `reset`: gain_n takes the button state without a ramp.
+    pub fresh: bool
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let n = n_ramp(sample_rate)
+    State {
+        fs: sample_rate
+        n_ramp: n
+        pos: [n; 4]
+        gate: [example.rack.dsp.Schmitt.new(); 4]
+        fresh: true
+    }
+}
+
+/// Initial state of the spec: gates low, gain_n = button state of the next sample. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    let n = 0u64
+    while n < 4u64 {
+        s.pos[n] = s.n_ramp
+        s.gate[n] = example.rack.dsp.Schmitt.new()
+        n = n + 1u64
+    }
+    s.fresh = true
+}
+
+/// gain_n of the last sample, 0 … 1.
+pub fn State.gain(s: State, n: u64) -> f64 {
+    s.pos[n].to_f64() / s.n_ramp.to_f64()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let nr = s.n_ramp
+    let src = 0.0f64
+    let n = 0u64
+    while n < 4u64 {
+        // 1. Source: the own input, or the source of the channel above (channel 1: 0 V)
+        let jin = example.rack.tables.MT_IN_IN1 + n
+        if n == 0u64 || io.patched(jin) {
+            src = io.v[jin].to_f64()
+        }
+        // 2. want = button XOR gate; an unpatched gate is low
+        let jg = example.rack.tables.MT_IN_G1 + n
+        let gv = if io.patched(jg) { io.v[jg].to_f64() } else { 0.0 }
+        let sch = s.gate[n]
+        let _ = sch.update(gv)
+        s.gate[n] = sch
+        let button = io.on(example.rack.tables.MT_K_ON1 + n)
+        let want = button != sch.h
+        // first sample after a reset: gain = button state, no ramp
+        if s.fresh {
+            s.pos[n] = if button { nr } else { 0u32 }
+        }
+        // 3. 2 ms linear ramp towards want
+        let p = s.pos[n]
+        if want {
+            if p < nr { s.pos[n] = p + 1u32 }
+        } else {
+            if p > 0u32 { s.pos[n] = p - 1u32 }
+        }
+        // 4.
+        let g = s.pos[n].to_f64() / nr.to_f64()
+        io.o[example.rack.tables.MT_OUT_OUT1 + n] = (src * g).to_f32()
+        n = n + 1u64
+    }
+    s.fresh = false
+}
+
+/// No display. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

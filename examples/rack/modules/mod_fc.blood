@@ -1,0 +1,116 @@
+// DISPLAY mod=fc: none
+namespace example.rack.mod_fc
+
+// COMB (SPINE) · tuned comb filter
+// Feedback comb filter that tracks pitch and rings like a string.
+//
+// Spec: docs/design/rack/modules-additions.md § SPINE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_fc_tests.blood`.
+//
+//   controls  FC_K_FREQ 0..100 (f = clamp(20 · 400^u · 2^V(cv), 20, min(8000, fs / 4)) Hz),
+//             FC_K_FB −50..50 (g = 0.98 · K / 50)
+//   inputs    FC_IN_IN, FC_IN_CV (1 V/oct)
+//   outputs   FC_OUT_OUT = y · (1 − 0.6 · |g|)
+//
+// Notes:
+//   - The delay line is `example.rack.dsp.Delay` (f32 storage, the S6 exception); it holds past
+//     values of y. `tap(j)` is the value written j samples ago, so "(D − 0.25) samples behind the
+//     value being written" is `read_hermite(D − 0.25)`, read before this sample's write.
+//   - 20 · 400^u and 2^V are recomputed when the trimmer value or the CV changes, not every
+//     sample; the result is the same.
+//   - g is limited to ±0.98 (a no-op for the catalogue range −50 … 50) so that the loop gain
+//     stays below 1 whatever range the control table carries.
+
+priv const K_FREQ: u64 = example.rack.tables.FC_K_FREQ
+priv const K_FB: u64 = example.rack.tables.FC_K_FB
+priv const IN: u64 = example.rack.tables.FC_IN_IN
+priv const IN_CV: u64 = example.rack.tables.FC_IN_CV
+priv const OUT: u64 = example.rack.tables.FC_OUT_OUT
+
+priv const LN_400: f64 = 5.991464547107982
+/// Largest feedback gain.
+pub const G_MAX: f64 = 0.98
+/// Ceiling of the saturator in the feedback path, volts.
+pub const SAT_V: f64 = 8.0
+/// Delay compensation for the damping filter (its low-frequency delay), samples.
+pub const DAMP_DELAY: f64 = 0.25
+
+pub struct State {
+    pub fs: f64
+    /// Upper frequency limit min(8000, fs / 4).
+    f_max: f64
+    /// Past values of y: ceil(fs / 20) + 8 samples.
+    pub line: example.rack.dsp.Delay
+    /// Damping memory.
+    pub lp: f64
+    /// Frequency of the first peak and delay D = fs / f of the last sample.
+    pub f: f64
+    pub d: f64
+    // Caches
+    key_u: f32
+    base: f64
+    key_v: f32
+    mul: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let n = std.f64.ceil(sample_rate / 20.0).to_u64() + 8u64
+    let quarter = sample_rate / 4.0
+    State {
+        fs: sample_rate
+        f_max: if quarter < 8000.0 { quarter } else { 8000.0 }
+        line: example.rack.dsp.Delay { buf: Vec.filled<f32>(n, 0.0f32), w: 0u64 }
+        lp: 0.0
+        f: 400.0
+        d: sample_rate / 400.0
+        key_u: -1.0f32
+        base: 20.0
+        key_v: 0.0f32
+        mul: 1.0
+    }
+}
+
+/// Initial state of the spec: delay line and damping memory 0. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.line.clear()
+    s.lp = 0.0
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // Frequency F(fc.freq), clamped
+    let u = io.u[K_FREQ]
+    if u != s.key_u {
+        s.key_u = u
+        s.base = 20.0 * std.f64.exp(LN_400 * u.to_f64())
+    }
+    let v = io.v[IN_CV]
+    if v != s.key_v {
+        s.key_v = v
+        s.mul = std.f64.exp2(v.to_f64())
+    }
+    let f = example.rack.dsp.clamp(s.base * s.mul, 20.0, s.f_max)
+    s.f = f
+
+    // 1. Delay in samples
+    let d = s.fs / f
+    s.d = d
+    // 2. Read (D − 0.25) samples behind the value written below
+    let z = s.line.read_hermite(d - DAMP_DELAY)
+    // 3. Damping
+    s.lp = 0.8 * z + 0.2 * s.lp
+    // 4. Feedback
+    let g = example.rack.dsp.clamp(G_MAX * io.k[K_FB].to_f64() / 50.0, -G_MAX, G_MAX)
+    let y = io.v[IN].to_f64() + g * example.rack.dsp.sat(s.lp, SAT_V)
+    // 5. Write and output
+    s.line.write(y)
+    io.o[OUT] = (y * (1.0 - 0.6 * std.f64.abs(g))).to_f32()
+}
+
+/// No display.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

@@ -1,0 +1,475 @@
+namespace example.rack.mod_fc_tests
+
+// COMB (SPINE) against docs/design/rack/modules-additions.md § SPINE.
+// Responses are measured: an impulse of 0.01 V (far inside the linear range of the 8 V
+// saturator) is run through the module and its spectrum is evaluated at arbitrary frequencies.
+
+priv const FC: u64 = example.rack.tables.M_FC
+priv const OUT: u64 = example.rack.tables.FC_OUT_OUT
+priv const IN: u64 = example.rack.tables.FC_IN_IN
+priv const CV: u64 = example.rack.tables.FC_IN_CV
+priv const K_FREQ: u64 = example.rack.tables.FC_K_FREQ
+priv const K_FB: u64 = example.rack.tables.FC_K_FB
+priv const FS: f64 = 48000.0
+priv const AMP: f64 = 0.01
+
+priv fn near(a: f64, b: f64, rel: f64) -> bool {
+    std.f64.abs(a - b) <= rel * std.f64.abs(b)
+}
+
+priv fn set(mut io: example.rack.engine.Io, k: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, FC, k, v)
+}
+
+/// Defaults with FREQ and FDBK set.
+priv fn io_with(freq: f32, fb: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(FC)
+    set(mut io, K_FREQ, freq)
+    set(mut io, K_FB, fb)
+    io
+}
+
+/// 20 · 400^(freq / 100): the trimmer frequency.
+priv fn knob_hz(freq: f64) -> f64 {
+    20.0 * std.f64.pow(400.0, freq / 100.0)
+}
+
+/// Response to an impulse of `AMP` volts, `n` samples, from a fresh state.
+priv fn impulse(mut io: example.rack.engine.Io, fs: f64, n: u64) -> Vec<f32> {
+    let s = example.rack.mod_fc.State.new(fs)
+    let h = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        example.rack.testkit.patch_in(mut io, IN, if i == 0u64 { AMP.to_f32() } else { 0.0f32 })
+        s.step(mut io)
+        h[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    h
+}
+
+/// |H(freq)| from an impulse response (discrete-time Fourier transform, rotating phasor).
+priv fn mag(h: [f32], freq: f64, fs: f64) -> f64 {
+    let w = example.rack.dsp.TAU * freq / fs
+    let cw = std.f64.cos(w)
+    let sw = std.f64.sin(w)
+    let cr = 1.0
+    let ci = 0.0
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < h.len() {
+        let x = h[i].to_f64()
+        re = re + x * cr
+        im = im - x * ci
+        let nr = cr * cw - ci * sw
+        ci = cr * sw + ci * cw
+        cr = nr
+        i = i + 1u64
+    }
+    std.f64.sqrt(re * re + im * im) / AMP
+}
+
+/// Frequency and gain of the largest response within ±8 % of `f0` (grid, then ternary search).
+priv fn peak_near(h: [f32], f0: f64, fs: f64) -> (f64, f64) {
+    let lo = 0.92 * f0
+    let hi = 1.08 * f0
+    let step = (hi - lo) / 160.0
+    let best = lo
+    let bm = 0.0
+    let i = 0u64
+    while i <= 160u64 {
+        let f = lo + step * i.to_f64()
+        let m = mag(h, f, fs)
+        if m > bm { bm = m; best = f }
+        i = i + 1u64
+    }
+    let a = best - step
+    let b = best + step
+    let k = 0u32
+    while k < 40u32 {
+        let m1 = a + (b - a) / 3.0
+        let m2 = b - (b - a) / 3.0
+        if mag(h, m1, fs) < mag(h, m2, fs) { a = m1 } else { b = m2 }
+        k = k + 1u32
+    }
+    let f = 0.5 * (a + b)
+    (f, mag(h, f, fs))
+}
+
+/// Relative error of the measured peak near `f0`.
+priv fn peak_err(h: [f32], f0: f64, fs: f64) -> f64 {
+    let (pf, _) = peak_near(h, f0, fs)
+    std.f64.abs(pf / f0 - 1.0)
+}
+
+test "fc_positive_feedback_puts_peaks_at_f_2f_3f" {
+    // FREQ 50: f = 20 · 400^0.5 = 400 Hz, D = 120 samples. FDBK 50: g = 0.98.
+    let io = io_with(50.0f32, 50.0f32)
+    let h = impulse(mut io, FS, 96000u64)
+    assert peak_err(h.view_of(), 400.0, FS) < 1.0e-4
+    assert peak_err(h.view_of(), 800.0, FS) < 1.0e-4
+    assert peak_err(h.view_of(), 1200.0, FS) < 1.0e-4
+    // peak gain (1 − 0.6 · g) / (1 − g · |damping|): 20.2 at 400 Hz, falling with the damping
+    let (_, g1) = peak_near(h.view_of(), 400.0, FS)
+    let (_, g2) = peak_near(h.view_of(), 800.0, FS)
+    let (_, g3) = peak_near(h.view_of(), 1200.0, FS)
+    assert near(g1, 20.18, 0.01)
+    assert g2 < g1 && g3 < g2 && g3 > 15.0
+    // between the peaks the response is a notch: (1 − 0.6 g) / (1 + g · |damping|) = 0.21
+    let notch = mag(h.view_of(), 600.0, FS)
+    assert notch > 0.19 && notch < 0.23
+    // the default feedback (35: g = 0.686) keeps the same peak frequencies with less gain
+    let io_d = example.rack.testkit.default_io(FC)
+    let hd = impulse(mut io_d, FS, 48000u64)
+    assert peak_err(hd.view_of(), 400.0, FS) < 1.0e-3
+    assert peak_err(hd.view_of(), 800.0, FS) < 1.0e-3
+    let (_, gd) = peak_near(hd.view_of(), 400.0, FS)
+    assert near(gd, (1.0 - 0.6 * 0.686) / (1.0 - 0.686), 0.02)     // 1.87
+}
+
+test "fc_first_peak_sits_at_f_with_the_quarter_sample_compensation" {
+    // A fractional delay: FREQ 75 = 1788.85 Hz, D = 26.83 samples. Without the 0.25-sample
+    // compensation the peak would be 0.93 % flat, one sample of read offset is 3.7 %.
+    let io = io_with(75.0f32, 50.0f32)
+    let h = impulse(mut io, FS, 48000u64)
+    let f = knob_hz(75.0)
+    assert peak_err(h.view_of(), f, FS) < 5.0e-4               // measured 0.013 %
+    assert peak_err(h.view_of(), 2.0 * f, FS) < 2.0e-3         // measured 0.053 %
+    assert peak_err(h.view_of(), 3.0 * f, FS) < 3.0e-3         // measured 0.11 %
+    // FREQ 90 = 4394 Hz
+    let io90 = io_with(90.0f32, 50.0f32)
+    let h90 = impulse(mut io90, FS, 48000u64)
+    assert peak_err(h90.view_of(), knob_hz(90.0), FS) < 3.0e-3 // measured 0.16 %
+    // The top of the range, 8 kHz (D = 6): the damping filter's delay is below 0.25 samples
+    // this high, so the peaks are sharp: +0.74 % at f, +1.2 % at 2f (outside 1 %).
+    let io100 = io_with(100.0f32, 50.0f32)
+    let h100 = impulse(mut io100, FS, 48000u64)
+    let (p1, _) = peak_near(h100.view_of(), 8000.0, FS)
+    assert p1 > 8000.0 && p1 < 8080.0
+    let (p2, _) = peak_near(h100.view_of(), 16000.0, FS)
+    assert p2 > 16160.0 && p2 < 16240.0
+}
+
+test "fc_read_offset_is_d_minus_a_quarter_sample" {
+    // f = 400 Hz: D = 120, read position 119.75 = Hermite over the values written 118 … 121
+    // samples ago with t = 0.75. A 1 V impulse at n = 0 is first seen at n = 118.
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = io_with(50.0f32, 50.0f32)
+    let h = Vec.filled<f32>(130u64, 0.0f32)
+    let i = 0u64
+    while i < 130u64 {
+        example.rack.testkit.patch_in(mut io, IN, if i == 0u64 { 1.0f32 } else { 0.0f32 })
+        s.step(mut io)
+        h[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    let og = 1.0 - 0.6 * 0.98
+    assert near(h[0].to_f64(), og, 1.0e-6)
+    i = 1u64
+    while i < 118u64 {
+        assert h[i] == 0.0f32
+        i = i + 1u64
+    }
+    // Catmull-Rom weights at t = 0.75 for x[i − 1], x[i], x[i + 1], x[i + 2]
+    let c0 = -0.0234375
+    let c1 = 0.2265625
+    let c2 = 0.8671875
+    let c3 = -0.0703125
+    // lp ← 0.8 z + 0.2 lp, y = g · sat(lp, 8), out = y · (1 − 0.6 g)
+    let lp = 0.8 * c0
+    assert near(h[118].to_f64(), og * 0.98 * example.rack.dsp.sat(lp, 8.0), 1.0e-5)
+    lp = 0.8 * c1 + 0.2 * lp
+    assert near(h[119].to_f64(), og * 0.98 * example.rack.dsp.sat(lp, 8.0), 1.0e-5)
+    lp = 0.8 * c2 + 0.2 * lp
+    assert near(h[120].to_f64(), og * 0.98 * example.rack.dsp.sat(lp, 8.0), 1.0e-5)
+    lp = 0.8 * c3 + 0.2 * lp
+    assert near(h[121].to_f64(), og * 0.98 * example.rack.dsp.sat(lp, 8.0), 1.0e-5)
+    // the echo is largest exactly D samples after the impulse
+    i = 118u64
+    while i < 130u64 {
+        assert i == 120u64 || std.f32.abs(h[i]) < std.f32.abs(h[120])
+        i = i + 1u64
+    }
+    assert near(s.d, 120.0, 1.0e-12) && near(s.f, 400.0, 1.0e-12)
+}
+
+test "fc_negative_feedback_puts_peaks_at_half_f_and_three_halves_f" {
+    let io = io_with(50.0f32, -50.0f32)
+    let h = impulse(mut io, FS, 96000u64)
+    assert peak_err(h.view_of(), 200.0, FS) < 1.0e-4
+    assert peak_err(h.view_of(), 600.0, FS) < 1.0e-4
+    assert peak_err(h.view_of(), 1000.0, FS) < 1.0e-4
+    // and notches where positive feedback has its peaks
+    let (_, g1) = peak_near(h.view_of(), 200.0, FS)
+    assert near(g1, 20.49, 0.01)
+    assert mag(h.view_of(), 400.0, FS) < 0.23
+    // fractional delay
+    let io75 = io_with(75.0f32, -50.0f32)
+    let h75 = impulse(mut io75, FS, 48000u64)
+    let f = knob_hz(75.0)
+    assert peak_err(h75.view_of(), 0.5 * f, FS) < 5.0e-4       // measured 0.003 %
+    assert peak_err(h75.view_of(), 1.5 * f, FS) < 2.0e-3       // measured 0.03 %
+}
+
+test "fc_feedback_zero_passes_the_input_unchanged" {
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = io_with(50.0f32, 0.0f32)
+    let rng = example.rack.dsp.Rng.new(3u32)
+    let i = 0u32
+    while i < 20000u32 {
+        let x = (5.0 * rng.rnd2()).to_f32()
+        example.rack.testkit.patch_in(mut io, IN, x)
+        example.rack.testkit.patch_in(mut io, CV, (3.0 * std.f64.sin(0.001 * i.to_f64())).to_f32())
+        s.step(mut io)
+        assert io.o[OUT] == x
+        i = i + 1u32
+    }
+}
+
+test "fc_cv_is_one_volt_per_octave_and_the_frequency_is_clamped" {
+    // +1 V doubles the peak frequency, −1 V halves it
+    let io_up = io_with(50.0f32, 50.0f32)
+    example.rack.testkit.patch_in(mut io_up, CV, 1.0f32)
+    let hu = impulse(mut io_up, FS, 96000u64)
+    assert peak_err(hu.view_of(), 800.0, FS) < 1.0e-4
+    assert peak_err(hu.view_of(), 1600.0, FS) < 1.0e-3
+    let io_dn = io_with(50.0f32, 50.0f32)
+    example.rack.testkit.patch_in(mut io_dn, CV, -1.0f32)
+    let hd = impulse(mut io_dn, FS, 192000u64)
+    assert peak_err(hd.view_of(), 200.0, FS) < 1.0e-4
+    assert peak_err(hd.view_of(), 400.0, FS) < 1.0e-4
+    // trimmer range 20 Hz … 8 kHz, clamp 20 … min(8000, fs / 4)
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = io_with(0.0f32, 35.0f32)
+    s.step(mut io)
+    assert near(s.f, 20.0, 1.0e-12) && near(s.d, 2400.0, 1.0e-12)
+    set(mut io, K_FREQ, 25.0f32)
+    s.step(mut io)
+    assert near(s.f, 20.0 * std.f64.pow(400.0, 0.25), 1.0e-9)       // 89.44 Hz
+    set(mut io, K_FREQ, 100.0f32)
+    s.step(mut io)
+    assert near(s.f, 8000.0, 1.0e-9)
+    example.rack.testkit.patch_in(mut io, CV, 5.0f32)
+    s.step(mut io)
+    assert s.f == 8000.0 && s.d == 6.0   // clamped: exact
+    set(mut io, K_FREQ, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CV, -5.0f32)
+    s.step(mut io)
+    assert s.f == 20.0
+    example.rack.testkit.patch_in(mut io, CV, 2.0f32)
+    s.step(mut io)
+    assert near(s.f, 80.0, 1.0e-12)
+    // fs / 4 is the limit at low sample rates
+    let lo = example.rack.mod_fc.State.new(22050.0)
+    let io_lo = io_with(100.0f32, 35.0f32)
+    lo.step(mut io_lo)
+    assert near(lo.f, 5512.5, 1.0e-12) && near(lo.d, 4.0, 1.0e-12)
+    // delay line: ceil(fs / 20) + 8 samples
+    assert s.line.len() == 2408u64
+    assert lo.line.len() == 1111u64
+    assert example.rack.mod_fc.State.new(96000.0).line.len() == 4808u64
+}
+
+test "fc_tuning_holds_at_96_khz" {
+    let io = io_with(50.0f32, 50.0f32)
+    let h = impulse(mut io, 96000.0, 192000u64)
+    assert peak_err(h.view_of(), 400.0, 96000.0) < 1.0e-4
+    assert peak_err(h.view_of(), 800.0, 96000.0) < 1.0e-4
+    assert peak_err(h.view_of(), 1200.0, 96000.0) < 1.0e-4
+    let io_n = io_with(75.0f32, -50.0f32)
+    let hn = impulse(mut io_n, 96000.0, 96000u64)
+    assert peak_err(hn.view_of(), 0.5 * knob_hz(75.0), 96000.0) < 5.0e-4
+    // 8 kHz is D = 12 at 96 kHz: +0.2 % instead of the +0.74 % at 48 kHz
+    let io_t = io_with(100.0f32, 50.0f32)
+    let ht = impulse(mut io_t, 96000.0, 96000u64)
+    assert peak_err(ht.view_of(), 8000.0, 96000.0) < 4.0e-3
+}
+
+/// Sum of squares of h[a .. b).
+priv fn energy(h: [f32], a: u64, b: u64) -> f64 {
+    let e = 0.0
+    let i = a
+    while i < b {
+        e = e + h[i].to_f64() * h[i].to_f64()
+        i = i + 1u64
+    }
+    e
+}
+
+test "fc_impulse_response_decays_at_maximum_feedback" {
+    // 1 V click, |g| = 0.98, both signs, three frequencies: the energy of every 100 ms block is
+    // below the block before it, and the ring is gone (−100 dB) in the end.
+    let fr: [f32; 3] = [50.0f32, 75.0f32, 100.0f32]
+    let sg: [f32; 2] = [50.0f32, -50.0f32]
+    let a = 0u64
+    while a < 3u64 {
+        let b = 0u64
+        while b < 2u64 {
+            let s = example.rack.mod_fc.State.new(FS)
+            let io = io_with(fr[a], sg[b])
+            let n = 3u64 * 48000u64
+            let h = Vec.filled<f32>(n, 0.0f32)
+            let i = 0u64
+            while i < n {
+                example.rack.testkit.patch_in(mut io, IN, if i == 0u64 { 1.0f32 } else { 0.0f32 })
+                s.step(mut io)
+                h[i] = io.o[OUT]
+                i = i + 1u64
+            }
+            let prev = energy(h.view_of(), 0u64, 4800u64)
+            let blk = 1u64
+            while blk < 10u64 {
+                let e = energy(h.view_of(), blk * 4800u64, (blk + 1u64) * 4800u64)
+                // (below 1e-60 the f32 delay line holds a few denormal steps, about 1e-44 V, that
+                // 0.98 · x no longer shrinks without flush-to-zero; that is silence)
+                assert e < prev || e < 1.0e-60
+                prev = e
+                blk = blk + 1u64
+            }
+            assert energy(h.view_of(), n - 4800u64, n) < 1.0e-10 * energy(h.view_of(), 0u64, 4800u64)
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    // "rings for seconds" needs a low note: at 400 Hz one trip round the loop is 2.5 ms and
+    // loses 2 %, so the ring falls 60 dB in 0.86 s; at 20 Hz (50 ms per trip) in 17 s.
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = io_with(50.0f32, 50.0f32)
+    let h = Vec.filled<f32>(48000u64, 0.0f32)
+    let i = 0u64
+    while i < 48000u64 {
+        example.rack.testkit.patch_in(mut io, IN, if i == 0u64 { 1.0f32 } else { 0.0f32 })
+        s.step(mut io)
+        h[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    let early = example.rack.testkit.peak(h[1200u64..2400u64])
+    let late = example.rack.testkit.peak(h[37200u64..38400u64])
+    // 300 trips later: 0.98^300 = 0.0023 at most (the damping takes more)
+    assert late < 0.0024f32 * early && late > 0.0f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_noise(mut s: example.rack.mod_fc.State, mut io: example.rack.engine.Io, n: u64, seed: u32) -> (f32, bool) {
+    let rng = example.rack.dsp.Rng.new(seed)
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[IN] = (5.0 * rng.rnd2()).to_f32()
+        s.step(mut io)
+        let o = io.o[OUT]
+        if !example.rack.testkit.is_finite(o) { ok = false }
+        if std.f32.abs(o) > peak { peak = std.f32.abs(o) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+test "fc_is_bounded_with_5_v_noise_at_maximum_feedback_without_allocating" {
+    // |y| ≤ 5 + 0.98 · 8 = 12.84 V whatever happens, so |OUT| ≤ 12.84 · 0.412 = 5.29 V.
+    let fr: [f32; 4] = [0.0f32, 50.0f32, 83.0f32, 100.0f32]
+    let sg: [f32; 2] = [50.0f32, -50.0f32]
+    let a = 0u64
+    while a < 4u64 {
+        let b = 0u64
+        while b < 2u64 {
+            let s = example.rack.mod_fc.State.new(FS)
+            let io = io_with(fr[a], sg[b])
+            io.in_mask = 3u32
+            let (peak, ok) = run_noise(mut s, mut io, 4u64 * 48000u64, 21u32 + a.to_u32())
+            assert ok
+            assert peak > 2.0f32 && peak <= 5.3f32
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    // a ±5 V sine exactly on the first peak drives the saturator hard and stays inside the bound
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = io_with(50.0f32, 50.0f32)
+    let peak = 0.0f32
+    let i = 0u64
+    while i < 96000u64 {
+        example.rack.testkit.patch_in(mut io, IN, (5.0 * std.f64.sin(example.rack.dsp.TAU * 400.0 * i.to_f64() / FS)).to_f32())
+        s.step(mut io)
+        if std.f32.abs(io.o[OUT]) > peak { peak = std.f32.abs(io.o[OUT]) }
+        i = i + 1u64
+    }
+    assert peak > 4.0f32 && peak <= 5.3f32
+    // audio-rate CV over the whole range at maximum feedback
+    let s2 = example.rack.mod_fc.State.new(FS)
+    let io2 = io_with(50.0f32, -50.0f32)
+    let rng = example.rack.dsp.Rng.new(77u32)
+    i = 0u64
+    while i < 96000u64 {
+        example.rack.testkit.patch_in(mut io2, IN, (5.0 * rng.rnd2()).to_f32())
+        example.rack.testkit.patch_in(mut io2, CV, (12.0 * rng.rnd2()).to_f32())
+        s2.step(mut io2)
+        assert example.rack.testkit.is_finite(io2.o[OUT]) && std.f32.abs(io2.o[OUT]) <= 5.3f32
+        i = i + 1u64
+    }
+}
+
+test "fc_matches_a_per_sample_transcription_of_the_algorithm" {
+    // Controls and CV move every sample; the module (cached 20 · 400^u and 2^V) must give what
+    // the five algorithm steps give when everything is recomputed per sample.
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = example.rack.testkit.default_io(FC)
+    let line = example.rack.dsp.Delay { buf: Vec.filled<f32>(2408u64, 0.0f32), w: 0u64 }
+    let lp = 0.0
+    let rng = example.rack.dsp.Rng.new(5u32)
+    let i = 0u64
+    while i < 48000u64 {
+        let t = i.to_f64()
+        let hold = (i / 4000u64) % 2u64 == 1u64             // every other block: nothing moves
+        let fk = if hold { 40.0f32 } else { (50.0 + 45.0 * std.f64.sin(0.0007 * t)).to_f32() }
+        let gk = if hold { -30.0f32 } else { (50.0 * std.f64.sin(0.0011 * t)).to_f32() }
+        let cv = if hold { 0.5f32 } else { (2.0 * std.f64.sin(0.013 * t)).to_f32() }
+        let x = (3.0 * rng.rnd2()).to_f32()
+        set(mut io, K_FREQ, fk)
+        set(mut io, K_FB, gk)
+        example.rack.testkit.patch_in(mut io, CV, cv)
+        example.rack.testkit.patch_in(mut io, IN, x)
+        s.step(mut io)
+        // reference
+        let f = example.rack.dsp.clamp(20.0 * std.f64.pow(400.0, io.u[K_FREQ].to_f64()) * std.f64.pow(2.0, cv.to_f64()), 20.0, 8000.0)
+        let z = line.read_hermite(FS / f - 0.25)
+        lp = 0.8 * z + 0.2 * lp
+        let g = 0.98 * gk.to_f64() / 50.0
+        let y = x.to_f64() + g * 8.0 * std.f64.tanh(lp / 8.0)
+        line.write(y)
+        let want = y * (1.0 - 0.6 * std.f64.abs(g))
+        assert example.rack.testkit.approx(io.o[OUT].to_f64(), want, 1.0e-4)
+        i = i + 1u64
+    }
+}
+
+test "fc_unpatched_is_silent_and_reset_clears_the_line" {
+    let s = example.rack.mod_fc.State.new(FS)
+    let io = io_with(50.0f32, 50.0f32)
+    let i = 0u32
+    while i < 4800u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32                 // no self-oscillation from silence
+        i = i + 1u32
+    }
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    i = 0u32
+    while i < 4800u32 {
+        s.step(mut io)
+        i = i + 1u32
+    }
+    assert io.o[OUT] != 0.0f32 && s.lp != 0.0
+    s.reset(1u32)
+    assert s.lp == 0.0
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    i = 0u32
+    while i < 4800u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32
+        i = i + 1u32
+    }
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}

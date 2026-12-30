@@ -1,0 +1,437 @@
+namespace example.rack.mod_ff_tests
+
+// FORM (THROAT) against docs/design/rack/modules-additions.md § THROAT.
+// Responses are measured from the response to a 0.01 V impulse (the module is linear) and
+// compared with the vowel table and with the analytic sum of three TPT band-passes.
+
+priv const FF: u64 = example.rack.tables.M_FF
+priv const OUT: u64 = example.rack.tables.FF_OUT_OUT
+priv const IN: u64 = example.rack.tables.FF_IN_IN
+priv const CV: u64 = example.rack.tables.FF_IN_CV
+priv const K_VOW: u64 = example.rack.tables.FF_K_VOW
+priv const K_SIZE: u64 = example.rack.tables.FF_K_SIZE
+priv const FS: f64 = 48000.0
+priv const AMP: f64 = 0.01
+
+/// The vowel table of the spec, typed in again here: rows A E I O U, F1 F2 F3 A1 A2 A3.
+priv const TABLE: [f64; 30] = [
+    730.0, 1090.0, 2440.0, 1.00, 0.50, 0.25,
+    530.0, 1840.0, 2480.0, 1.00, 0.35, 0.28,
+    270.0, 2290.0, 3010.0, 1.00, 0.25, 0.22,
+    570.0, 840.0, 2410.0, 1.00, 0.45, 0.10,
+    300.0, 870.0, 2240.0, 1.00, 0.30, 0.08
+]
+priv const QS: [f64; 3] = [8.0, 10.0, 12.0]
+
+priv fn near(a: f64, b: f64, rel: f64) -> bool {
+    std.f64.abs(a - b) <= rel * std.f64.abs(b)
+}
+
+priv fn db(x: f64) -> f64 {
+    20.0 * std.f64.log10(x)
+}
+
+priv fn set(mut io: example.rack.engine.Io, k: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, FF, k, v)
+}
+
+priv fn io_with(vow: f32, size: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(FF)
+    set(mut io, K_VOW, vow)
+    set(mut io, K_SIZE, size)
+    io
+}
+
+priv fn impulse(mut io: example.rack.engine.Io, fs: f64, n: u64) -> Vec<f32> {
+    let s = example.rack.mod_ff.State.new(fs)
+    let h = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        example.rack.testkit.patch_in(mut io, IN, if i == 0u64 { AMP.to_f32() } else { 0.0f32 })
+        s.step(mut io)
+        h[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    h
+}
+
+/// |H(freq)| from an impulse response.
+priv fn mag(h: [f32], freq: f64, fs: f64) -> f64 {
+    let w = example.rack.dsp.TAU * freq / fs
+    let cw = std.f64.cos(w)
+    let sw = std.f64.sin(w)
+    let cr = 1.0
+    let ci = 0.0
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < h.len() {
+        let x = h[i].to_f64()
+        re = re + x * cr
+        im = im - x * ci
+        let nr = cr * cw - ci * sw
+        ci = cr * sw + ci * cw
+        cr = nr
+        i = i + 1u64
+    }
+    std.f64.sqrt(re * re + im * im) / AMP
+}
+
+/// Frequency and gain of the largest response within ±`span` of `f0`.
+priv fn peak_near(h: [f32], f0: f64, fs: f64, span: f64) -> (f64, f64) {
+    let lo = (1.0 - span) * f0
+    let hi = (1.0 + span) * f0
+    let step = (hi - lo) / 160.0
+    let best = lo
+    let bm = 0.0
+    let i = 0u64
+    while i <= 160u64 {
+        let f = lo + step * i.to_f64()
+        let m = mag(h, f, fs)
+        if m > bm { bm = m; best = f }
+        i = i + 1u64
+    }
+    let a = best - step
+    let b = best + step
+    let k = 0u32
+    while k < 40u32 {
+        let m1 = a + (b - a) / 3.0
+        let m2 = b - (b - a) / 3.0
+        if mag(h, m1, fs) < mag(h, m2, fs) { a = m1 } else { b = m2 }
+        k = k + 1u32
+    }
+    let f = 0.5 * (a + b)
+    (f, mag(h, f, fs))
+}
+
+/// Analytic 1.5 · |Σ A_k · BP_k(freq)| with BP_k = (j·W / Q) / (1 − W² + j·W / Q),
+/// W = tan(π f / fs) / tan(π F_k / fs): gain 1 at F_k.
+priv fn model(freq: f64, fk: [f64; 3], ak: [f64; 3], fs: f64) -> f64 {
+    let t = std.f64.tan(example.rack.dsp.PI * freq / fs)
+    let re = 0.0
+    let im = 0.0
+    let k = 0u64
+    while k < 3u64 {
+        let w = t / std.f64.tan(example.rack.dsp.PI * fk[k] / fs)
+        let a = w / QS[k]
+        let b = 1.0 - w * w
+        let d = a * a + b * b
+        re = re + ak[k] * a * a / d
+        im = im + ak[k] * a * b / d
+        k = k + 1u64
+    }
+    1.5 * std.f64.sqrt(re * re + im * im)
+}
+
+priv fn row_f(v: u64) -> [f64; 3] {
+    [TABLE[6u64 * v], TABLE[6u64 * v + 1u64], TABLE[6u64 * v + 2u64]]
+}
+
+priv fn row_a(v: u64) -> [f64; 3] {
+    [TABLE[6u64 * v + 3u64], TABLE[6u64 * v + 4u64], TABLE[6u64 * v + 5u64]]
+}
+
+test "ff_five_vowels_have_their_three_peaks_at_the_table_frequencies" {
+    // VOWL 0 / 25 / 50 / 75 / 100 = A E I O U at SIZE 50 (no shift).
+    // Largest measured deviation: +1.5 % (third formant of O).
+    let v = 0u64
+    while v < 5u64 {
+        let io = io_with(25.0f32 * v.to_f32(), 50.0f32)
+        let h = impulse(mut io, FS, 48000u64)
+        let k = 0u64
+        while k < 3u64 {
+            let f = TABLE[6u64 * v + k]
+            let (p, _) = peak_near(h.view_of(), f, FS, 0.06)
+            assert near(p, f, 0.03)
+            assert near(p, f, 0.017)
+            k = k + 1u64
+        }
+        v = v + 1u64
+    }
+}
+
+test "ff_peak_levels_follow_the_table_amplitudes_within_the_overlap_of_the_bands" {
+    // Level at each peak relative to 1.5 · A_k, in dB. A lone band-pass would give 0 dB; the
+    // skirts of the other two bands add to it. Within 1 dB for A, E and I. For O and U the
+    // weak third formant (A3 = 0.10 / 0.08) sits on the skirts of the two strong ones, and the
+    // second formant of O is half an octave from the first: +1.6 dB, +1.1 dB and +1.1 dB.
+    let limit: [f64; 15] = [
+        1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0,
+        1.0, 1.2, 1.7,
+        1.0, 1.0, 1.2
+    ]
+    let worst = 0.0
+    let v = 0u64
+    while v < 5u64 {
+        let io = io_with(25.0f32 * v.to_f32(), 50.0f32)
+        let h = impulse(mut io, FS, 48000u64)
+        let k = 0u64
+        while k < 3u64 {
+            let f = TABLE[6u64 * v + k]
+            let a = TABLE[6u64 * v + 3u64 + k]
+            let (p, g) = peak_near(h.view_of(), f, FS, 0.06)
+            let err = db(g / (1.5 * a))
+            assert err >= 0.0 && err <= limit[3u64 * v + k]
+            if err > worst { worst = err }
+            // the level is exactly what three unity-gain band-passes of Q 8 / 10 / 12 give
+            assert near(g, model(p, row_f(v), row_a(v), FS), 0.003)
+            k = k + 1u64
+        }
+        v = v + 1u64
+    }
+    assert worst > 1.5 && worst < 1.7                          // O, third formant: +1.61 dB
+    // first formants are the cleanest: A1 = 1.00 gives 1.5 within 0.1 dB
+    let io = io_with(50.0f32, 50.0f32)
+    let h = impulse(mut io, FS, 48000u64)
+    let (_, g) = peak_near(h.view_of(), 270.0, FS, 0.06)
+    assert near(g, 1.5, 0.002)
+}
+
+test "ff_response_is_the_weighted_sum_of_three_unity_gain_band_passes" {
+    let fr: [f64; 10] = [60.0, 200.0, 450.0, 730.0, 1000.0, 1500.0, 2440.0, 4000.0, 9000.0, 15000.0]
+    let v = 0u64
+    while v < 5u64 {
+        let io = io_with(25.0f32 * v.to_f32(), 50.0f32)
+        let h = impulse(mut io, FS, 48000u64)
+        let k = 0u64
+        while k < 10u64 {
+            assert near(mag(h.view_of(), fr[k], FS), model(fr[k], row_f(v), row_a(v), FS), 0.005)
+            k = k + 1u64
+        }
+        // DC is rejected (band-passes only)
+        assert mag(h.view_of(), 0.5, FS) < 1.0e-3
+        v = v + 1u64
+    }
+}
+
+test "ff_morph_interpolates_frequencies_geometrically_and_amplitudes_linearly" {
+    // Halfway between two vowels (VOWL 12.5, 37.5, 62.5, 87.5): F = sqrt(F[i] · F[i + 1]),
+    // A = (A[i] + A[i + 1]) / 2.
+    let v = 0u64
+    while v < 4u64 {
+        let s = example.rack.mod_ff.State.new(FS)
+        let io = io_with(12.5f32 + 25.0f32 * v.to_f32(), 50.0f32)
+        s.step(mut io)
+        let h = impulse(mut io, FS, 48000u64)
+        let k = 0u64
+        while k < 3u64 {
+            let geo = std.f64.sqrt(TABLE[6u64 * v + k] * TABLE[6u64 * v + 6u64 + k])
+            let lin = 0.5 * (TABLE[6u64 * v + k] + TABLE[6u64 * v + 6u64 + k])
+            let amp = 0.5 * (TABLE[6u64 * v + 3u64 + k] + TABLE[6u64 * v + 9u64 + k])
+            assert near(s.fk[k], geo, 1.0e-9)
+            assert near(s.ak[k], amp, 1.0e-9)
+            // the measured peak is at the geometric mean, which the arithmetic mean misses
+            // wherever the two vowels are far apart
+            let (p, _) = peak_near(h.view_of(), geo, FS, 0.06)
+            assert near(p, geo, 0.03)
+            if lin > 1.05 * geo { assert p < 0.97 * lin }
+            k = k + 1u64
+        }
+        v = v + 1u64
+    }
+    // A → E halfway in numbers: 622.0 Hz, 1416.2 Hz, 2459.9 Hz
+    let s = example.rack.mod_ff.State.new(FS)
+    let io = io_with(12.5f32, 50.0f32)
+    s.step(mut io)
+    assert near(s.fk[0], 622.01, 1.0e-4) && near(s.fk[1], 1416.19, 1.0e-4) && near(s.fk[2], 2459.92, 1.0e-4)
+    assert near(s.ak[1], 0.425, 1.0e-9) && near(s.ak[2], 0.265, 1.0e-9)
+    // a quarter of the way from I to O (VOWL 56.25: p = 2.25, i = 2, t = 0.25)
+    set(mut io, K_VOW, 56.25f32)
+    s.step(mut io)
+    assert near(s.fk[0], std.f64.pow(270.0, 0.75) * std.f64.pow(570.0, 0.25), 1.0e-9)
+    assert near(s.fk[1], std.f64.pow(2290.0, 0.75) * std.f64.pow(840.0, 0.25), 1.0e-9)
+    assert near(s.ak[2], 0.75 * 0.22 + 0.25 * 0.10, 1.0e-9)
+    // the ends: i = min(floor(p), 3), so VOWL 100 is t = 1 on the O → U segment = U
+    set(mut io, K_VOW, 100.0f32)
+    s.step(mut io)
+    assert near(s.fk[0], 300.0, 1.0e-9) && near(s.fk[1], 870.0, 1.0e-9) && near(s.fk[2], 2240.0, 1.0e-9)
+    assert near(s.ak[1], 0.30, 1.0e-9) && near(s.ak[2], 0.08, 1.0e-9)
+    set(mut io, K_VOW, 0.0f32)
+    s.step(mut io)
+    assert near(s.fk[0], 730.0, 1.0e-9) && near(s.fk[1], 1090.0, 1.0e-9) && near(s.fk[2], 2440.0, 1.0e-9)
+}
+
+test "ff_size_and_cv_shift_all_formants_by_octaves" {
+    // SIZE 100: one octave up; SIZE 0: one octave down; measured on vowel E
+    let io_up = io_with(25.0f32, 100.0f32)
+    let hu = impulse(mut io_up, FS, 48000u64)
+    let io_dn = io_with(25.0f32, 0.0f32)
+    let hd = impulse(mut io_dn, FS, 48000u64)
+    let io_cv = io_with(25.0f32, 50.0f32)
+    example.rack.testkit.patch_in(mut io_cv, CV, 1.0f32)
+    let hc = impulse(mut io_cv, FS, 48000u64)
+    let io_neg = io_with(25.0f32, 50.0f32)
+    example.rack.testkit.patch_in(mut io_neg, CV, -1.0f32)
+    let hn = impulse(mut io_neg, FS, 48000u64)
+    let k = 0u64
+    while k < 3u64 {
+        let f = TABLE[6u64 + k]
+        let (pu, _) = peak_near(hu.view_of(), 2.0 * f, FS, 0.06)
+        let (pd, _) = peak_near(hd.view_of(), 0.5 * f, FS, 0.06)
+        let (pc, _) = peak_near(hc.view_of(), 2.0 * f, FS, 0.06)
+        let (pn, _) = peak_near(hn.view_of(), 0.5 * f, FS, 0.06)
+        assert near(pu, 2.0 * f, 0.03) && near(pd, 0.5 * f, 0.03)
+        assert near(pc, 2.0 * f, 0.03) && near(pn, 0.5 * f, 0.03)
+        // 1 V on CV is the same shift as the whole upper half of SIZE
+        assert near(pc, pu, 1.0e-6) && near(pn, pd, 1.0e-6)
+        k = k + 1u64
+    }
+    // sh = 2 · (u − 0.5) + V: trimmer and CV add
+    let s = example.rack.mod_ff.State.new(FS)
+    let io = io_with(0.0f32, 75.0f32)
+    s.step(mut io)
+    assert near(s.fk[0], 730.0 * std.f64.sqrt(2.0), 1.0e-9)         // +0.5 octave
+    example.rack.testkit.patch_in(mut io, CV, 1.5f32)
+    s.step(mut io)
+    assert near(s.fk[0], 2920.0, 1.0e-9)                            // +2 octaves
+    assert near(s.fk[1], 4360.0, 1.0e-9) && near(s.fk[2], 9760.0, 1.0e-9)
+    set(mut io, K_SIZE, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CV, -2.0f32)
+    s.step(mut io)
+    assert near(s.fk[0], 91.25, 1.0e-9)                             // −3 octaves
+    // clamp 40 Hz … min(16000, 0.45 · fs), each formant on its own
+    example.rack.testkit.patch_in(mut io, CV, -5.0f32)
+    s.step(mut io)
+    assert s.fk[0] == 40.0 && s.fk[1] == 40.0 && s.fk[2] == 40.0   // 2440 / 64 = 38 Hz clamped
+    set(mut io, K_SIZE, 100.0f32)
+    example.rack.testkit.patch_in(mut io, CV, 3.0f32)
+    s.step(mut io)
+    assert near(s.fk[0], 11680.0, 1.0e-9) && s.fk[1] == 16000.0 && s.fk[2] == 16000.0
+    let lo = example.rack.mod_ff.State.new(32000.0)
+    lo.step(mut io)
+    assert near(lo.fk[0], 11680.0, 1.0e-9) && near(lo.fk[1], 14400.0, 1.0e-12) && near(lo.fk[2], 14400.0, 1.0e-12)
+}
+
+test "ff_vowels_hold_at_96_khz" {
+    let vs: [u64; 2] = [0u64, 2u64]
+    let j = 0u64
+    while j < 2u64 {
+        let v = vs[j]
+        let io = io_with(25.0f32 * v.to_f32(), 50.0f32)
+        let h = impulse(mut io, 96000.0, 96000u64)
+        let k = 0u64
+        while k < 3u64 {
+            let f = TABLE[6u64 * v + k]
+            let a = TABLE[6u64 * v + 3u64 + k]
+            let (p, g) = peak_near(h.view_of(), f, 96000.0, 0.06)
+            assert near(p, f, 0.03)
+            assert std.f64.abs(db(g / (1.5 * a))) < 1.0
+            assert near(g, model(p, row_f(v), row_a(v), 96000.0), 0.003)
+            k = k + 1u64
+        }
+        j = j + 1u64
+    }
+}
+
+test "ff_matches_a_per_sample_transcription_of_the_algorithm" {
+    let s = example.rack.mod_ff.State.new(FS)
+    let io = example.rack.testkit.default_io(FF)
+    let f0 = example.rack.dsp.Svf.new()
+    let f1 = example.rack.dsp.Svf.new()
+    let f2 = example.rack.dsp.Svf.new()
+    let rng = example.rack.dsp.Rng.new(5u32)
+    let n = 0u64
+    while n < 48000u64 {
+        let tt = n.to_f64()
+        let hold = (n / 4000u64) % 2u64 == 1u64
+        let vk = if hold { 60.0f32 } else { (50.0 + 50.0 * std.f64.sin(0.0007 * tt)).to_f32() }
+        let sk = if hold { 30.0f32 } else { (50.0 + 50.0 * std.f64.sin(0.0011 * tt)).to_f32() }
+        let cv = if hold { 0.5f32 } else { (3.0 * std.f64.sin(0.013 * tt)).to_f32() }
+        let x = (5.0 * rng.rnd2()).to_f32()
+        set(mut io, K_VOW, vk)
+        set(mut io, K_SIZE, sk)
+        example.rack.testkit.patch_in(mut io, CV, cv)
+        example.rack.testkit.patch_in(mut io, IN, x)
+        s.step(mut io)
+        // reference: steps 1 … 4 recomputed
+        let p = 4.0 * io.u[K_VOW].to_f64()
+        let fl = std.f64.floor(p)
+        let i = if fl < 3.0 { fl.to_u64() } else { 3u64 }
+        let t = p - i.to_f64()
+        let sh = 2.0 * (io.u[K_SIZE].to_f64() - 0.5) + cv.to_f64()
+        let acc = 0.0
+        let k = 0u64
+        while k < 3u64 {
+            let fa = TABLE[6u64 * i + k]
+            let fb = TABLE[6u64 * i + 6u64 + k]
+            let f = example.rack.dsp.clamp(std.f64.pow(fa, 1.0 - t) * std.f64.pow(fb, t) * std.f64.pow(2.0, sh), 40.0, 16000.0)
+            let a = (1.0 - t) * TABLE[6u64 * i + 3u64 + k] + t * TABLE[6u64 * i + 9u64 + k]
+            let c = example.rack.dsp.SvfCoef.new(f, QS[k], FS)
+            let band = if k == 0u64 { f0.step(x.to_f64(), c).band } else if k == 1u64 { f1.step(x.to_f64(), c).band } else { f2.step(x.to_f64(), c).band }
+            acc = acc + a * band / QS[k]
+            k = k + 1u64
+        }
+        assert example.rack.testkit.approx(io.o[OUT].to_f64(), 1.5 * acc, 1.0e-4)
+        n = n + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_noise(mut s: example.rack.mod_ff.State, mut io: example.rack.engine.Io, n: u64) -> (f32, bool) {
+    let rng = example.rack.dsp.Rng.new(31u32)
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[IN] = (12.0 * rng.rnd2()).to_f32()
+        io.v[CV] = (12.0 * rng.rnd2()).to_f32()
+        s.step(mut io)
+        let o = io.o[OUT]
+        if !example.rack.testkit.is_finite(o) { ok = false }
+        if std.f32.abs(o) > peak { peak = std.f32.abs(o) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+test "ff_stays_finite_under_audio_rate_modulation_without_allocating" {
+    let v = 0u64
+    while v < 5u64 {
+        let s = example.rack.mod_ff.State.new(FS)
+        let io = io_with(25.0f32 * v.to_f32(), 50.0f32)
+        io.in_mask = 3u32
+        let (peak, ok) = run_noise(mut s, mut io, 2u64 * 48000u64)
+        assert ok
+        assert peak > 1.0f32 && peak < 200.0f32
+        v = v + 1u64
+    }
+    // steady ±5 V noise, no modulation: the output stays inside the ±12 V of the jack
+    let s = example.rack.mod_ff.State.new(FS)
+    let io = io_with(0.0f32, 50.0f32)
+    let rng = example.rack.dsp.Rng.new(4u32)
+    let peak = 0.0f32
+    let i = 0u64
+    while i < 96000u64 {
+        example.rack.testkit.patch_in(mut io, IN, (5.0 * rng.rnd2()).to_f32())
+        s.step(mut io)
+        if std.f32.abs(io.o[OUT]) > peak { peak = std.f32.abs(io.o[OUT]) }
+        i = i + 1u64
+    }
+    assert peak > 0.3f32 && peak < 12.0f32
+}
+
+test "ff_unpatched_is_silent_and_reset_clears_the_filters" {
+    let s = example.rack.mod_ff.State.new(FS)
+    let io = example.rack.testkit.default_io(FF)
+    let i = 0u32
+    while i < 4800u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32
+        i = i + 1u32
+    }
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    i = 0u32
+    while i < 100u32 {
+        s.step(mut io)
+        i = i + 1u32
+    }
+    assert io.o[OUT] != 0.0f32
+    s.reset(1u32)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == 0.0f32
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}

@@ -1,0 +1,134 @@
+// DISPLAY mod=vm: d0=mean m_A of IN A, volts (30 ms one-pole average, -12..+12); d1=frequency f_A of IN A, Hz, 0 = no frequency measured (constant voltage, or no rising edge for 4 s), else 0.25..fs/2; d2=mean m_B of IN B, volts; d3=frequency f_B of IN B, Hz, as d1; trace0=none (the module has no trace channel); text T1="A " + value of channel A; T2="B " + value of channel B, where the value depends on S(vm.read): 0 V = mean with sign and two decimals ("+2.00 V"); 1 NOTE = note of f if f >= 20 Hz (A4 = 440 Hz), else note of the mean read as pitch CV (0 V = C4), as "<note><octave> <+/-cents>"; 2 HZ = "440.0 Hz" / "1.25k" if f >= 20, "<round(60 f)> BPM" if 0 < f < 20, "-- Hz" if f = 0; an unpatched channel shows "--" (the patch state is not part of display())
+namespace example.rack.mod_vm
+
+// METER (VITALS) · volt note hz meter
+// Shows the voltage, note or frequency of two signals and passes them through.
+//
+// Spec: docs/design/rack/modules-additions.md § VITALS (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_vm_tests.blood`.
+//
+// READ (`vm.read`) only chooses what the UI prints; `step` does not read it.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     VM_K_READ     vm.read    selector      0 .. 2           default 0
+//   inputs    io.v[..] volts, io.patched(i)
+//     VM_IN_INA     vm.ina     IN A     cv
+//     VM_IN_INB     vm.inb     IN B     cv
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     VM_OUT_THRA   vm.thra    THRU A   cv
+//     VM_OUT_THRB   vm.thrb    THRU B   cv
+
+/// Schmitt thresholds on the deviation from the mean, volts.
+priv const DEV_H: f64 = 0.05
+/// Time constant of the mean, seconds.
+priv const MEAN_TAU: f64 = 0.03
+/// A channel without a rising edge for this long has no frequency, seconds.
+priv const TIMEOUT_S: f64 = 4.0
+
+/// One measured channel.
+@derive(Copy)
+pub struct Chan {
+    /// Mean m, volts.
+    pub m: f64
+    /// Schmitt state h of the deviation.
+    pub h: bool
+    /// Samples since the last rising edge n.
+    pub n: u64
+    /// Edge seen flag e: a period can be measured at the next edge.
+    pub e: bool
+    /// Frequency f, Hz. 0 = none.
+    pub f: f64
+    /// Previous deviation d1, volts.
+    pub d1: f64
+    /// Fractional position t of the previous edge's crossing. The spec's carried remainder is
+    /// t_prev = 1 − t_last; keeping t itself makes P = n + (t − t_last) exact for a steady input
+    /// (with 1 − t stored, rounding could give P = 2 − 1 ulp at fs / 2 and drop the measurement).
+    pub t_last: f64
+}
+
+pub fn Chan.new() -> Chan {
+    Chan { m: 0.0, h: false, n: 0u64, e: false, f: 0.0, d1: 0.0, t_last: 1.0 }
+}
+
+/// Steps 2 … 7 for the input sample `x`. `a` is the mean coefficient, `timeout` is 4 · fs in samples.
+pub fn Chan.step(mut c: Chan, x: f64, a: f64, fs: f64, timeout: u64) {
+    // 2. Mean
+    c.m = c.m + a * (x - c.m)
+    // 3. Deviation and its Schmitt state
+    let d = x - c.m
+    let was = c.h
+    if d > DEV_H {
+        c.h = true
+    } else if d < -DEV_H {
+        c.h = false
+    }
+    // 4.
+    c.n = c.n + 1u64
+    // 5. Rising edge: period with the crossing interpolated inside the last sample
+    if c.h && !was {
+        let t = if d != c.d1 { example.rack.dsp.clamp((DEV_H - c.d1) / (d - c.d1), 0.0, 1.0) } else { 0.0 }
+        // P = n − 1 + t + t_prev with t_prev = 1 − t_last
+        let p = c.n.to_f64() + (t - c.t_last)
+        c.t_last = t
+        c.n = 0u64
+        if c.e && p >= 2.0 {
+            let f_new = fs / p
+            c.f = if c.f == 0.0 { f_new } else { 0.5 * c.f + 0.5 * f_new }
+        }
+        c.e = true
+    }
+    // 6. No rising edge for 4 s
+    if c.n > timeout {
+        c.f = 0.0
+        c.e = false
+    }
+    // 7.
+    c.d1 = d
+}
+
+pub struct State {
+    pub fs: f64
+    /// a = 1 − exp(−1 / (0.03 · fs)).
+    pub a: f64
+    /// 4 · fs, samples.
+    pub timeout: u64
+    pub ch_a: Chan
+    pub ch_b: Chan
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        a: 1.0 - std.f64.exp(-1.0 / (MEAN_TAU * sample_rate))
+        timeout: std.f64.floor(TIMEOUT_S * sample_rate).to_u64()
+        ch_a: Chan.new()
+        ch_b: Chan.new()
+    }
+}
+
+/// Initial state of the spec: means 0 V, no frequency. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.ch_a = Chan.new()
+    s.ch_b = Chan.new()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Through outputs: the input, same sample
+    let xa = io.v[example.rack.tables.VM_IN_INA]
+    let xb = io.v[example.rack.tables.VM_IN_INB]
+    io.o[example.rack.tables.VM_OUT_THRA] = xa
+    io.o[example.rack.tables.VM_OUT_THRB] = xb
+    // 2 … 7. Measurement
+    s.ch_a.step(xa.to_f64(), s.a, s.fs, s.timeout)
+    s.ch_b.step(xb.to_f64(), s.a, s.fs, s.timeout)
+}
+
+/// Display state for the UI: [m_A, f_A, m_B, f_B]. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.ch_a.m.to_f32(), s.ch_a.f.to_f32(), s.ch_b.m.to_f32(), s.ch_b.f.to_f32()]
+}

@@ -1,0 +1,249 @@
+namespace example.rack.mod_cm_tests
+
+// COMPARE (TRIAGE) against docs/design/rack/modules-additions.md § TRIAGE.
+
+priv const CM: u64 = example.rack.tables.M_CM
+priv const THR: u64 = example.rack.tables.CM_K_THR
+priv const WID: u64 = example.rack.tables.CM_K_WID
+priv const IN: u64 = example.rack.tables.CM_IN_IN
+priv const CV: u64 = example.rack.tables.CM_IN_CV
+priv const ABOVE: u64 = example.rack.tables.CM_OUT_ABOVE
+priv const BELOW: u64 = example.rack.tables.CM_OUT_BELOW
+priv const INSIDE: u64 = example.rack.tables.CM_OUT_INSIDE
+
+/// IN and TH CV patched at 0 V, controls at their defaults (THRESH 0, WIDTH 20: window −0.5 … +0.5 V).
+priv fn patched_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(CM)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CV, 0.0f32)
+    io
+}
+
+/// Runs one sample with IN = `x` and returns z read from the three gates (−1, 0, +1).
+/// Asserts that exactly one gate is at +10 V and the others at 0 V, and that the trace is the input.
+priv fn feed(mut s: example.rack.mod_cm.State, mut io: example.rack.engine.Io, x: f32) -> i32 {
+    io.v[IN] = x
+    s.step(mut io)
+    let a = io.o[ABOVE]
+    let b = io.o[BELOW]
+    let n = io.o[INSIDE]
+    assert (a == 0.0f32 || a == 10.0f32) && (b == 0.0f32 || b == 10.0f32) && (n == 0.0f32 || n == 10.0f32)
+    assert a + b + n == 10.0f32
+    assert io.trace[0] == x
+    let z = if a == 10.0f32 { 1i32 } else if b == 10.0f32 { -1i32 } else { 0i32 }
+    assert s.display()[2] == z.to_f32()
+    z
+}
+
+test "cm_unpatched_with_defaults_inside_is_high_and_the_window_is_plus_minus_half_a_volt" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    // before the first sample the display already shows the default window
+    let d0 = s.display()
+    assert d0[0] == -0.5f32 && d0[1] == 0.5f32 && d0[2] == 0.0f32 && d0[3] == 0.0f32
+    let io = example.rack.testkit.default_io(CM)
+    let i = 0u64
+    while i < 100u64 {
+        s.step(mut io)
+        assert io.o[INSIDE] == 10.0f32 && io.o[ABOVE] == 0.0f32 && io.o[BELOW] == 0.0f32
+        assert io.trace[0] == 0.0f32
+        i = i + 1u64
+    }
+    let d = s.display()
+    assert d[0] == -0.5f32 && d[1] == 0.5f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}
+
+test "cm_enters_a_side_only_beyond_the_window_edge" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    // step 3 uses strict comparisons: exactly on the edge is still inside
+    assert feed(mut s, mut io, 0.5f32) == 0i32
+    assert feed(mut s, mut io, 0.49f32) == 0i32
+    assert feed(mut s, mut io, 0.51f32) == 1i32
+    s.reset(1u32)
+    assert feed(mut s, mut io, -0.5f32) == 0i32
+    assert feed(mut s, mut io, -0.49f32) == 0i32
+    assert feed(mut s, mut io, -0.51f32) == -1i32
+}
+
+test "cm_leaves_above_only_below_hi_minus_50_mv" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    assert feed(mut s, mut io, 0.6f32) == 1i32
+    // back inside the window but within the hysteresis (hi − h = 0.45 V): still ABOVE
+    assert feed(mut s, mut io, 0.49f32) == 1i32
+    assert feed(mut s, mut io, 0.46f32) == 1i32
+    assert feed(mut s, mut io, 0.44f32) == 0i32
+    // INSIDE again: it takes x > hi = 0.5 V to go back up
+    assert feed(mut s, mut io, 0.49f32) == 0i32
+    assert feed(mut s, mut io, 0.51f32) == 1i32
+}
+
+test "cm_leaves_below_only_above_lo_plus_50_mv" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    assert feed(mut s, mut io, -0.6f32) == -1i32
+    assert feed(mut s, mut io, -0.49f32) == -1i32
+    assert feed(mut s, mut io, -0.46f32) == -1i32
+    assert feed(mut s, mut io, -0.44f32) == 0i32
+    assert feed(mut s, mut io, -0.49f32) == 0i32
+    assert feed(mut s, mut io, -0.51f32) == -1i32
+}
+
+test "cm_a_jump_across_the_window_goes_from_above_to_below_in_one_sample" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    assert feed(mut s, mut io, 5.0f32) == 1i32
+    assert feed(mut s, mut io, -5.0f32) == -1i32
+    assert feed(mut s, mut io, 5.0f32) == 1i32
+    assert feed(mut s, mut io, 0.0f32) == 0i32
+}
+
+test "cm_thresh_and_width_knobs_set_the_window" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    // THRESH 20 → c = 2 V, WIDTH 40 → w = 2 V: window 1 … 3 V
+    example.rack.testkit.set_k(mut io, CM, THR, 20.0f32)
+    example.rack.testkit.set_k(mut io, CM, WID, 40.0f32)
+    assert feed(mut s, mut io, 2.0f32) == 0i32
+    let d = s.display()
+    assert d[0] == 1.0f32 && d[1] == 3.0f32 && d[3] == 0.0f32
+    assert feed(mut s, mut io, 0.9f32) == -1i32
+    assert feed(mut s, mut io, 1.04f32) == -1i32                 // lo + h = 1.05 V
+    assert feed(mut s, mut io, 1.06f32) == 0i32
+    assert feed(mut s, mut io, 3.1f32) == 1i32
+    assert feed(mut s, mut io, 2.96f32) == 1i32                  // hi − h = 2.95 V
+    assert feed(mut s, mut io, 2.94f32) == 0i32
+    // the knob ends: THRESH ±50 → c = ±5 V, WIDTH 100 → w = 5 V
+    example.rack.testkit.set_k(mut io, CM, THR, -50.0f32)
+    example.rack.testkit.set_k(mut io, CM, WID, 100.0f32)
+    let _ = feed(mut s, mut io, 0.0f32)
+    assert s.display()[0] == -7.5f32 && s.display()[1] == -2.5f32
+    example.rack.testkit.set_k(mut io, CM, THR, 50.0f32)
+    let _ = feed(mut s, mut io, 0.0f32)
+    assert s.display()[0] == 2.5f32 && s.display()[1] == 7.5f32
+}
+
+test "cm_th_cv_moves_the_window_centre_1_v_per_volt" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    io.v[CV] = 3.0f32
+    assert feed(mut s, mut io, 3.0f32) == 0i32
+    assert s.display()[0] == 2.5f32 && s.display()[1] == 3.5f32
+    assert feed(mut s, mut io, 0.0f32) == -1i32
+    // the window moves away under a constant input: the CV alone changes the state
+    io.v[CV] = -3.0f32
+    assert feed(mut s, mut io, 0.0f32) == 1i32
+    assert s.display()[0] == -3.5f32 && s.display()[1] == -2.5f32
+    // knob and CV add: THRESH 10 (1 V) + 1.5 V = 2.5 V
+    example.rack.testkit.set_k(mut io, CM, THR, 10.0f32)
+    io.v[CV] = 1.5f32
+    assert feed(mut s, mut io, 2.5f32) == 0i32
+    assert s.display()[0] == 2.0f32 && s.display()[1] == 3.0f32
+}
+
+test "cm_width_0_is_a_plain_comparator_with_50_mv_of_hysteresis" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    example.rack.testkit.set_k(mut io, CM, WID, 0.0f32)
+    example.rack.testkit.set_k(mut io, CM, THR, 10.0f32)         // lo = hi = 1 V
+    assert feed(mut s, mut io, 1.2f32) == 1i32
+    assert s.display()[0] == 1.0f32 && s.display()[1] == 1.0f32
+    // inside the hysteresis band the side is kept
+    assert feed(mut s, mut io, 1.0f32) == 1i32
+    assert feed(mut s, mut io, 0.96f32) == 1i32
+    // 50 mV past the threshold: ABOVE → BELOW in the same sample (step 2, then step 3)
+    assert feed(mut s, mut io, 0.94f32) == -1i32
+    assert feed(mut s, mut io, 1.0f32) == -1i32
+    assert feed(mut s, mut io, 1.04f32) == -1i32
+    assert feed(mut s, mut io, 1.06f32) == 1i32
+}
+
+test "cm_width_0_inside_is_high_only_while_the_input_equals_the_threshold_from_the_initial_state" {
+    // Pins the reading of the edge case "WIDTH 0": steps 2 and 3 as written leave z = 0 only
+    // when x is exactly the threshold and no side has been entered since the reset. Once a side
+    // has been entered, leaving it (x beyond the 50 mV hysteresis) enters the other side in the
+    // same sample, so INSIDE never goes high again while the input moves.
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    example.rack.testkit.set_k(mut io, CM, WID, 0.0f32)
+    assert feed(mut s, mut io, 0.0f32) == 0i32
+    assert feed(mut s, mut io, 0.0f32) == 0i32
+    // a slow triangle ±1 V in 1 mV steps: ABOVE and BELOW alternate, INSIDE stays low
+    let inside = 0u64
+    let flips = 0u64
+    let last = 0i32
+    let i = 0u64
+    while i < 8000u64 {
+        let ph = (i % 4000u64).to_i64()
+        let mv = if ph < 2000i64 { ph - 1000i64 } else { 3000i64 - ph }
+        let z = feed(mut s, mut io, mv.to_f32() * 0.001f32 + 0.0005f32)
+        if z == 0i32 { inside = inside + 1u64 }
+        if z != last && last != 0i32 { flips = flips + 1u64 }
+        last = z
+        i = i + 1u64
+    }
+    assert inside == 0u64
+    assert flips == 4u64
+}
+
+test "cm_exactly_one_gate_is_high_in_every_sample" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    let rng = example.rack.dsp.Rng.new(99u32)
+    let seen_a = 0u64
+    let seen_b = 0u64
+    let seen_i = 0u64
+    let i = 0u64
+    while i < 20000u64 {
+        // random input, window centre and width (including width 0)
+        if i % 500u64 == 0u64 {
+            example.rack.testkit.set_k(mut io, CM, THR, (50.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.set_k(mut io, CM, WID, if (i / 500u64) % 4u64 == 0u64 { 0.0f32 } else { (100.0 * rng.rnd()).to_f32() })
+        }
+        io.v[CV] = (2.0 * rng.rnd2()).to_f32()
+        let z = feed(mut s, mut io, (10.0 * rng.rnd2()).to_f32())   // `feed` asserts the one-hot rule
+        if z == 1i32 { seen_a = seen_a + 1u64 }
+        if z == -1i32 { seen_b = seen_b + 1u64 }
+        if z == 0i32 { seen_i = seen_i + 1u64 }
+        i = i + 1u64
+    }
+    assert seen_a > 1000u64 && seen_b > 1000u64 && seen_i > 1000u64
+}
+
+test "cm_reset_returns_to_inside_and_the_next_sample_decides_again" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    assert feed(mut s, mut io, 0.6f32) == 1i32
+    assert feed(mut s, mut io, 0.47f32) == 1i32
+    s.reset(1u32)
+    assert s.display()[2] == 0.0f32
+    // 0.47 V is inside the window: without the remembered side it reads INSIDE
+    assert feed(mut s, mut io, 0.47f32) == 0i32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_cm.State, mut io: example.rack.engine.Io, n: u64) -> (u64, bool) {
+    let rng = example.rack.dsp.Rng.new(2024u32)
+    let ok = true
+    let changes = 0u64
+    let last = 10.0f32
+    let i = 0u64
+    while i < n {
+        io.v[IN] = (10.0 * rng.rnd2()).to_f32()
+        io.v[CV] = (10.0 * rng.rnd2()).to_f32()
+        s.step(mut io)
+        if io.o[ABOVE] + io.o[BELOW] + io.o[INSIDE] != 10.0f32 { ok = false }
+        if io.o[INSIDE] != last { changes = changes + 1u64 }
+        last = io.o[INSIDE]
+        i = i + 1u64
+    }
+    (changes, ok)
+}
+
+test "cm_step_does_not_allocate" {
+    let s = example.rack.mod_cm.State.new(48000.0)
+    let io = patched_io()
+    let (changes, ok) = run_budget0(mut s, mut io, 48000u64)
+    assert ok
+    assert changes > 100u64
+}
