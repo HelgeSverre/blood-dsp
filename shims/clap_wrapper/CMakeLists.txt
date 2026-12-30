@@ -46,10 +46,6 @@ blood_add_plugin(
     "${BLOOD_GEN_DIR}/reverberb_profile.h" "bloodrvrb" "${BLOOD_REPO_ROOT}/build/core/libreverberb_core.a" 1 "CANVAS"
 )
 blood_add_plugin(
-    blood_threeohthree "ThreeOhThree" "com.helgesverre.blood-dsp.threeohthree"
-    "${BLOOD_GEN_DIR}/threeohthree_profile.h" "blood303" "${BLOOD_REPO_ROOT}/build/core/libthreeohthree_core.a" 1 "CANVAS"
-)
-blood_add_plugin(
     blood_pathogen_suite "PathogenSuite" "com.helgesverre.blood-dsp.pathogen-suite"
     "${BLOOD_GEN_DIR}/pathogen_suite_profile.h" "bloodptgn" "${BLOOD_REPO_ROOT}/build/core/libpathogen_suite_core.a" 2 "CANVAS"
 )
@@ -78,7 +74,6 @@ add_custom_target(blood_all_plugins
     DEPENDS
         blood_gain_all
         blood_reverberb_all
-        blood_threeohthree_all
         blood_pathogen_suite_all
         blood_nineohnine_all
         blood_spectral_afterimage_all

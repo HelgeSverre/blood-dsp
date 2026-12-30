@@ -26,7 +26,6 @@ PURE_PACKAGES = [
     ROOT / "packages" / "blood_dsp_ui_cpu",
     ROOT / "examples" / "gain",
     ROOT / "examples" / "reverberb",
-    ROOT / "examples" / "threeohthree",
     ROOT / "examples" / "pathogen_fx",
     ROOT / "examples" / "pathogen_arp",
     ROOT / "examples" / "nineohnine",

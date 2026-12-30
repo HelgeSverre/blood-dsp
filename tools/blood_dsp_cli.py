@@ -1772,7 +1772,7 @@ def main() -> int:
     sub.add_parser("uninstall", help="Uninstall Blood DSP bundles from ~/Library/Audio/Plug-Ins/")
 
     p_prev = sub.add_parser("preview", help="Launch standalone GUI preview or browser Web Demo (--web)")
-    p_prev.add_argument("plugin", nargs="?", default="bloody", help="Plugin recipe (bloody, awakth, threeohthree, ...)")
+    p_prev.add_argument("plugin", nargs="?", default="bloody", help="Plugin recipe (bloody, awakth, nineohnine, ...)")
     p_prev.add_argument("--web", action="store_true", help="Serve the interactive Web Demo")
     p_prev.add_argument("--port", default="8787", help="Port for --web server")
 
@@ -1820,7 +1820,7 @@ def main() -> int:
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         bins = [
-            "bloody", "threeohthree", "awakth", "jt4000_editor",
+            "bloody", "awakth", "jt4000_editor",
             "nineohnine", "reverberb", "pathogen_fx", "pathogen_arp", "spectral_afterimage",
         ]
         for b in bins:

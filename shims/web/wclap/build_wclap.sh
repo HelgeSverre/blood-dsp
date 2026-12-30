@@ -60,7 +60,6 @@ if [[ $# -eq 0 ]]; then
   MAX_MEM="${BLOOD_WCLAP_MAX_MEMORY:-}"
   build_one "Gain"               "gain"                "$REPO_ROOT/examples/gain/plugin.json"                "gain_entry"                "bloodgain" "$OUT_DIR" "$MAX_MEM"
   build_one "Reverberb"          "reverberb"           "$REPO_ROOT/examples/reverberb/plugin.json"           "reverberb_entry"           "bloodrvrb" "$OUT_DIR" "$MAX_MEM"
-  build_one "ThreeOhThree"       "threeohthree"        "$REPO_ROOT/examples/threeohthree/plugin.json"        "threeohthree_entry"        "blood303"  "$OUT_DIR" "$MAX_MEM"
   build_one "PathogenSuite"      "pathogen_suite"      "$REPO_ROOT/examples/pathogen_suite_entry/plugin.json" "pathogen_suite_entry"     "bloodptgn" "$OUT_DIR" "$MAX_MEM"
   build_one "NineOhNine"         "nineohnine"          "$REPO_ROOT/examples/nineohnine/plugin.json"          "nineohnine_entry"          "blood909"  "$OUT_DIR" "$MAX_MEM"
   build_one "SpectralAfterimage" "spectral_afterimage" "$REPO_ROOT/examples/spectral_afterimage/plugin.json" "spectral_afterimage_entry" "bloodspaf" "$OUT_DIR" "$MAX_MEM"

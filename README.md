@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference bundles (10 plugins total)** with **9 full 2× Retina `Canvas2D` GUIs** (`Bloody` w/ `BLD2` state recall & coalesced `Cmd+Z` Undo/Redo, 100%-parity `Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, out-of-process AUv3 (`auval -oop -strict`), LV2 (with pure out-of-process `ui:CocoaUI`), macOS Standalone, WAM 2.0, and zero-import WCLAP32**, with **bidirectional `UI → DAW` automation gestures**, **native `CLAP_EXT_CONTEXT_MENU`**, **proportional `0.6×–1.6×` GUI zoom**, **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **zero-FFI `blood-dsp new` + auto-entry `blood-dsp bundle` + `blood-dsp doctor`** + verified macOS `.tar.gz`/`.pkg`/`.dmg` packaging, and **Phase-2 zero-C++ Direct C11 VST3 3.8.1+ (`moduleinfo.json`, multi-bus, multi-plugin factory, outgoing MIDI, `IPlugView` + `beginEdit/performEdit/endEdit` + zoom, `IMidiMapping2`, `pluginval` L10) & AUv2 (`aumu`/`aufx` UMP + SysEx + native `AUCocoaUIBase` + `AUEventListener` gestures, `auval -strict`) shims** — backed by **95 passing tests** (`--release`, ASan, TSan, UBSan, 199k VM fuzz cases), strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint -Ewarn`), Chromium Playwright verification (`just web-demo`), and **live DAW verification in Bitwig Studio, Ableton Live 12, and FL Studio 2026**.
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **8 multi-format reference bundles (9 plugins total)** with **8 full 2× Retina `Canvas2D` GUIs** (`Bloody` w/ `BLD2` state recall & coalesced `Cmd+Z` Undo/Redo, 100%-parity `Awakth`, `JT-4000 Micro`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, out-of-process AUv3 (`auval -oop -strict`), LV2 (with pure out-of-process `ui:CocoaUI`), macOS Standalone, WAM 2.0, and zero-import WCLAP32**, with **bidirectional `UI → DAW` automation gestures**, **native `CLAP_EXT_CONTEXT_MENU`**, **proportional `0.6×–1.6×` GUI zoom**, **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **zero-FFI `blood-dsp new` + auto-entry `blood-dsp bundle` + `blood-dsp doctor`** + verified macOS `.tar.gz`/`.pkg`/`.dmg` packaging, and **Phase-2 zero-C++ Direct C11 VST3 3.8.1+ (`moduleinfo.json`, multi-bus, multi-plugin factory, outgoing MIDI, `IPlugView` + `beginEdit/performEdit/endEdit` + zoom, `IMidiMapping2`, `pluginval` L10) & AUv2 (`aumu`/`aufx` UMP + SysEx + native `AUCocoaUIBase` + `AUEventListener` gestures, `auval -strict`) shims** — backed by **93 passing tests** (`--release`, ASan, TSan, UBSan, 199k VM fuzz cases), strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint -Ewarn`), Chromium Playwright verification (`just web-demo`), and **live DAW verification in Bitwig Studio, Ableton Live 12, and FL Studio 2026**.
 
 ---
 
@@ -78,24 +78,23 @@ just
 # Static RT-safety lint, workspace typecheck, and release + @budget(0) tests
 just lint && just check && just test
 
-# Build all 9 plugins (CLAP, VST3, AUv2, LV2 + CocoaUI, Standalone) + Web (WAM 2.0 & WCLAP32)
+# Build all plugins (CLAP, VST3, AUv2, LV2 + CocoaUI, Standalone) + Web (WAM 2.0 & WCLAP32)
 just build && just build-web
 
-# Install all 9 bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/ for DAWs
+# Install all bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/ for DAWs
 just install
 
-# Launch any of the 9 interactive 2× Retina standalone apps
+# Launch any of the interactive 2× Retina standalone apps
 just bloody        # Bloody (B — Circulation Concept) 51-param Synth + Animated Angiogram
 just jt4000        # Behringer JT-4000 / JT-4000M Micro Editor & Patch Librarian
 just awakth        # Awakth 189-param Dual-Layer Supersaw Poly-Synth
-just threeohthree  # ThreeOhThree TB-303 Acid Bass Synth + Direct-Edit 16-Step Matrix
 just reverberb     # Reverberb Pop-Art KA-DOOOOM Morphing Plate Reverb
 just nineohnine    # NineOhNine TR-909 Rhythm Composer + 48-pattern Sequencer
 just pathogen-fx   # Pathogen | FX 7-unit 46.875 kHz Multi-FX
 just pathogen-arp  # Pathogen | ARP 64-pattern MIDI Arpeggiator
 just spectral      # Spectral Afterimage STFT Freeze/Warp Waterfall
 
-# Or launch all 9 zero-import WASM GUIs live in your browser (WebAudio + WebMIDI + .syx)
+# Or launch all zero-import WASM GUIs live in your browser (WebAudio + WebMIDI + .syx)
 just web-demo
 
 # Check your toolchain & validators

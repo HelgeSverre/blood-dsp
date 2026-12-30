@@ -5,7 +5,7 @@
  * directly over `blood_dsp_v1_*` with ZERO C++, ZERO `clap-wrapper`, and ZERO
  * `AudioUnitSDK`, producing ultra-compact `.component` binaries for:
  *   - `aufx` audio effects (e.g. Gain, Reverberb, SpectralAfterimage)
- *   - `aumu` instruments / synthesizers (e.g. ThreeOhThree, Bloody, Awakth)
+ *   - `aumu` instruments / synthesizers (e.g. Bloody, Awakth)
  *   - `aumf` MIDI-controlled effects & `aumi` MIDI processors
  *
  * Features native MIDI 1.0 (`kMusicDeviceMIDIEventSelect`), SysEx

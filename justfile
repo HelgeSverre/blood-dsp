@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld"
 lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
 pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
 
-bundles := "Gain Reverberb ThreeOhThree PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody"
+bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody"
 
 [private]
 default:
@@ -26,7 +26,6 @@ build: build-core
     plugin_specs=(
       "Gain:gain:examples/gain/plugin.json:gain.dylib:bloodgain:build/core/libgain_core.a"
       "Reverberb:reverberb:examples/reverberb/plugin.json:reverberb.dylib:bloodrvrb:build/core/libreverberb_core.a"
-      "ThreeOhThree:threeohthree:examples/threeohthree/plugin.json:threeohthree.dylib:blood303:build/core/libthreeohthree_core.a"
       "PathogenSuite:pathogen_suite:examples/pathogen_suite_entry/plugin.json:pathogen_suite.dylib:bloodptgn:build/core/libpathogen_suite_core.a"
       "NineOhNine:nineohnine:examples/nineohnine/plugin.json:nineohnine.dylib:blood909:build/core/libnineohnine_core.a"
       "SpectralAfterimage:spectral_afterimage:examples/spectral_afterimage/plugin.json:spectral_afterimage.dylib:bloodspaf:build/core/libspectral_afterimage_core.a"
@@ -84,7 +83,7 @@ build: build-core
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
       fi
     done
-    just _standalone-gain _standalone-reverberb _standalone-threeohthree _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody
+    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
@@ -100,7 +99,6 @@ build-core: _preflight
       --target wasm32-unknown --emit cdylib --rt-prefix bloodgain --emit-header build/core/gain_wasm32.h -o build/core/gain_core.wasm
     core_specs=(
       "reverberb_entry:reverberb:bloodrvrb"
-      "threeohthree_entry:threeohthree:blood303"
       "pathogen_suite_entry:pathogen_suite:bloodptgn"
       "nineohnine_entry:nineohnine:blood909"
       "spectral_afterimage_entry:spectral_afterimage:bloodspaf"
@@ -124,7 +122,6 @@ build-web: build-core
     web_specs=(
       "gain:examples/gain/plugin.json:build/core/gain_core.wasm:gain_entry:bloodgain"
       "reverberb:examples/reverberb/plugin.json:build/core/reverberb_core.wasm:reverberb_entry:bloodrvrb"
-      "threeohthree:examples/threeohthree/plugin.json:build/core/threeohthree_core.wasm:threeohthree_entry:blood303"
       "pathogen_suite:examples/pathogen_suite_entry/plugin.json:build/core/pathogen_suite_core.wasm:pathogen_suite_entry:bloodptgn"
       "nineohnine:examples/nineohnine/plugin.json:build/core/nineohnine_core.wasm:nineohnine_entry:blood909"
       "spectral_afterimage:examples/spectral_afterimage/plugin.json:build/core/spectral_afterimage_core.wasm:spectral_afterimage_entry:bloodspaf"
@@ -203,9 +200,9 @@ awakth *args: _standalone-awakth
 jt4000 *args: _standalone-jt4000
     output/blood_dsp_jt4000_editor_standalone "$@"
 
-# Build and launch the ThreeOhThree TB-303 Acid Bass Synth standalone app
+# Build and launch the TB-303 Acid Bass Synth standalone app
 [group('run')]
-threeohthree *args: _standalone-threeohthree
+threeohthree *args:
     output/blood_dsp_threeohthree_standalone "$@"
 
 # Build and launch the Reverberb pop-art Morphing Plate Reverb standalone app (with live preview signal)
@@ -307,7 +304,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aumu:303B" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -324,7 +321,6 @@ validate-lv2: build
     lv2_bins=(
       "Gain:gain.dylib:blood-dsp-gain"
       "Reverberb:reverberb.dylib:blood-dsp-reverberb"
-      "ThreeOhThree:threeohthree.dylib:blood-dsp-threeohthree"
       "PathogenSuite:pathogen_suite.dylib:blood-dsp-pathogen-fx,blood-dsp-pathogen-arp"
       "NineOhNine:nineohnine.dylib:blood-dsp-nineohnine"
       "SpectralAfterimage:spectral_afterimage.dylib:blood-dsp-spectral-afterimage"
@@ -380,10 +376,6 @@ _standalone-canvas pkg slug pfx title plugin_idx="0" audio_in="0" audio_out="2":
 [private]
 _standalone-awakth:
     just _standalone-canvas awakth_entry awakth bloodawkt "Awakth" 0 0 2
-
-[private]
-_standalone-threeohthree:
-    just _standalone-canvas threeohthree_entry threeohthree blood303 "ThreeOhThree — TB-303 Bass Line" 0 0 2
 
 [private]
 _standalone-reverberb:
