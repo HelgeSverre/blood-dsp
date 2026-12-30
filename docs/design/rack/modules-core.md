@@ -299,7 +299,7 @@ HP: 16 · Category: SOURCES · Mock-up id: `pl`
 | `pl.aux` AUX | audio (`a`) | ±5 V | 5 V · G · env · sub sine (one octave below the engine pitch), decimated to fs. Independent of the SUB knob (design decision). |
 
 ### Algorithm
-The oscillator core runs at fs2 = 2 · fs (S9). All eight engines are oversampled, not only the nonlinear ones (design decision). Anti-aliasing: polyBLEP for all saw and square shapes, harmonic muting for the additive engine, and the 2× oversampling with the S9 decimator for everything else.
+The oscillator core runs at fs2 = 2 · fs (S9). All eight engines are oversampled, not only the nonlinear ones (design decision). Anti-aliasing: polyBLEP for all saw and square shapes, harmonic fading for the additive engine, a pitch-dependent index limit for FOLDED and IRON FM, and the 2× oversampling with the S9 decimator for everything else.
 
 Common state: master phase φ = 0; sub phase φs = 0; envelope `env` = 0 with stage `est` = IDLE; envelope mix `em` = 1; fade-in gain `fi` = 1; two S9 decimators (OUT and AUX); xorshift32 generators: stream 0 (SWARM phases), stream 1 (PLUCK noise). Engine state is listed per engine and is set to its initial values whenever the engine is selected.
 
@@ -308,7 +308,7 @@ Per sample (at fs):
 1. Macros: a = clamp(u(`pl.dens`) + V(`pl.dens`) / 10, 0, 1); b = clamp(u(`pl.col`) + V(`pl.col`) / 10, 0, 1); c = clamp(u(`pl.flow`) + V(`pl.flow`) / 10, 0, 1).
 2. Pitch: f0 = clamp(261.626 · 2^(V(`pl.voct`) + K(`pl.freq`) / 12), 8 Hz, min(10000 Hz, 0.2 · fs)). For engine 8 the lower limit is 20 Hz.
 3. Gain: G = u(`pl.level`) · clamp(V(`pl.lvl`) / 10, 0, 1) (V = 10 when unpatched). β = u(`pl.fm`). sb = u(`pl.sub`).
-4. Engine change: if S(`pl.eng`) differs from the previous sample: initialise the new engine's state and set `fi` = 0. Then `fi` = min(1, `fi` + 1 / (0.005 · fs)) (5 ms linear fade-in; design decision). φ and φs are not reset.
+4. Engine change: E is the running engine. If S(`pl.eng`) ≠ E: `fi` −= 1 / (0.005 · fs); when `fi` reaches 0: `fi` = 0, E = S(`pl.eng`), initialise its state. Otherwise `fi` = min(1, `fi` + 1 / (0.005 · fs)). (5 ms linear fade-out of the old engine, then 5 ms fade-in of the new one; design decision.) Steps 2, 6 and 7 use E. φ and φs are not reset.
 5. Trigger: `tr` = rising edge of V(`pl.trig`).
 6. Envelope (engines 1 … 7):
    - If `tr`: `est` = ATTACK.
@@ -346,13 +346,13 @@ The three macros per engine (all eight recipes and macro assignments are design 
 **Engine 2, FOLDED.** No extra state.
 
 1. x = sin(2πφ) + a · sin(2π · frac(2φ) + π · c).
-2. y = sin(0.5π · (1 + 5b) · x). (Sine wavefolder; a gain of 1 reproduces the input sine exactly.)
+2. g = min(0.5π · (1 + 5b), max(0.5π, (1.5 · fs / f0 − 2) / (1 + 2a))); y = sin(g · x). (Sine wavefolder; a gain of 1 reproduces the input sine exactly. The limit keeps the highest strong partial below 1.5 · fs; it is inactive below f0 = 2.1 kHz.)
 
 **Engine 3, IRON FM.** Two-operator phase modulation. State: φm = 0, m1 = 0, m2 = 0.
 
 1. Ratio R = RATIOS[floor(min(a · 8, 7))], RATIOS = [0.5, 1, 1.414, 2, 3, 3.5, 5, 7] (design decision).
 2. m = sin(2π · φm + 1.5 · c · 0.5 · (m1 + m2)); m2 = m1; m1 = m.
-3. y = sin(2π · φ + 6 · b² · m).
+3. I = min(6 · b², max(0, (1.5 · fs − f0) / (R · f0) − 1)); y = sin(2π · φ + I · m). (The limit is inactive below f0 = 1.3 kHz.)
 4. φm = frac(φm + R · inc).
 
 **Engine 4, THROAT.** Pitch-synchronous formant synthesis: two sine bursts restart at every period of the master phase and are shaped by a decaying window. No extra state.
@@ -367,7 +367,7 @@ Both bursts are 0 at φ = 0 and the window is 0 at φ = 1, so the waveform is co
 **Engine 5, HARMONIC.** Additive, 12 harmonics, all derived from the master phase. No extra state.
 
 1. Centre hc = 1 + 11 · b. Width wd = 0.5 + 12 · a².
-2. For h = 1 … 12: A_h = exp(−(h − hc)² / wd) · (1 if h is odd, else 1 − c). If h · f0 · (1 + β) > 0.45 · fs: A_h = 0.
+2. For h = 1 … 12: A_h = exp(−(h − hc)² / wd) · (1 if h is odd, else 1 − c). A_h is then multiplied by clamp((0.45 · fs − h · f0 · (1 + β)) / (0.045 · fs), 0, 1) (linear fade over the last 10 % below 0.45 · fs, 0 above it).
 3. norm = max(Σ A_h, 1e−6).
 4. y = (Σ A_h · sin(2π · frac(h · φ))) / norm.
 
@@ -419,7 +419,7 @@ Gold. T1: "<E> <engine name>" (engine 3 shows "3 IRON FM"). T2: "D<K(pl.dens)> C
 - A trigger during ATTACK or DECAY restarts the attack from the current envelope level (no click, no reset to 0).
 - Patching or unpatching TRIG cross-fades between envelope and drone over 5 ms.
 - LEVEL input below 0 V: gain 0. Above +10 V: gain limited to the LEVEL knob value.
-- Engine switch while sounding: the new engine starts from its initial state with a 5 ms fade-in. The string of engine 8 is cleared.
+- Engine switch while sounding: the running engine fades out over 5 ms, then the new engine starts from its initial state with a 5 ms fade-in. Switching back within the fade-out keeps the running engine. The string of engine 8 is cleared.
 - FM at 100 %: the instantaneous frequency swings between 0 and 2 · f0 at half the note frequency. It never goes negative.
 - Stepped macros (IRON FM ratio, CHORD type and inversion) change on the sample their threshold is crossed; with CV modulation near a threshold they switch at audio rate.
 - HARMONIC with all harmonics above the limit: silent main output; AUX still carries the sub sine.
@@ -530,16 +530,16 @@ HP: 12 · Category: FILTERS · Mock-up id: `ve`
 | `ve.out` OUT | audio (`a`) | ±10 V before resonance gain | The selected SVF response of the driven input mix. |
 
 ### Algorithm
-State: ADAA state xp = 0 (S8); SVF states ic1 = 0, ic2 = 0. No random generator. Anti-aliasing: first-order antiderivative anti-aliasing on the saturator; the filter itself is linear and runs at fs without oversampling.
+State: ADAA state xp = 0 (S8); compensator state cp = 0; SVF states ic1 = 0, ic2 = 0. No random generator. Anti-aliasing: first-order antiderivative anti-aliasing on the saturator; the filter itself is linear and runs at fs without oversampling.
 
 1. Mix: x = V(`ve.in1`) + u(`ve.in2`) · V(`ve.in2`).
-2. Drive: gd = 10^(24 · u(`ve.drive`) / 20). xs = 10 · ADAA(gd · x / 10). (Saturator 10 V · tanh(gd · x / 10 V): at gd = 1 a ±5 V signal loses 0.7 dB.)
+2. Drive: gd = 10^(24 · u(`ve.drive`) / 20). cp ← 1.5 · ADAA(gd · x / 10) − 0.5 · cp; xs = 10 · cp. (Saturator 10 V · tanh(gd · x / 10 V): at gd = 1 a ±5 V signal loses 0.7 dB.)
 3. Cutoff: fc = clamp(20 · 1000^u(`ve.cut`) · 2^((K(`ve.env`) / 100) · V(`ve.cut`) + u(`ve.key`) · V(`ve.voct`)), 10 Hz, min(20000 Hz, 0.45 · fs)).
 4. Resonance: r = clamp(u(`ve.res`) + V(`ve.res`) / 10, 0, 1); Q = 0.5 · 100^r.
 5. Run SVF(fc, Q) on xs (coefficients computed every sample).
 6. O(`ve.out`) = LOW if S(`ve.mode`) = 0, BAND if 1, HIGH if 2.
 
-The saturator is placed before the filter only; there is no nonlinearity inside the filter loop (design decision). The ADAA stage adds half a sample of delay.
+The saturator is placed before the filter only; there is no nonlinearity inside the filter loop (design decision). For small signals the ADAA is the average of two successive samples, which alone would cost 2.0 dB at 10 kHz and 5.1 dB at 15 kHz (fs = 48 kHz); the one-pole compensator cp, gain 1.5 / (1 + 0.5 z⁻¹), brings that to 0.3 dB and 1.0 dB.
 
 ### Display
 Red. The display shows the magnitude response of the current filter, not a waveform: frequency axis 20 Hz … 20 kHz logarithmic across the width; vertical axis +22 dB at the text baseline to −42 dB at the bottom; curve = 20 · log10 |H(f)| of the selected response computed from the knob-only values fb and Q (CV not included), filled below the curve at 30 % opacity. T1: "LOW", "BAND" or "HIGH". T2: "CUT <K(ve.cut)>".
@@ -636,11 +636,11 @@ HP: 12 · Category: EFFECTS · Mock-up id: `cl`
 | `cl.outr` OUT R | audio (`a`) | ±5 V nominal | (1 − bl) · input + bl · right grain sum. |
 
 ### Algorithm
-State: mono record buffer of B = 4.0 s (S6), write index wi = 0; 32 grain voices, all inactive; scheduler countdown `cd` = 0 (samples); smoothed blend `bs` = u(`cl.blend`); one xorshift32 generator (stream 0). A grain voice holds: active flag, sample counter i, length Ng, start position sp (buffer index, float), rate rt, left gain gl, right gain gr, taper α.
+State: mono record buffer of B = 4.0 s (S6), write index wi = 0; record gain `rg` = 1; 32 grain voices, all inactive; scheduler countdown `cd` = 0 (samples); smoothed blend `bs` = u(`cl.blend`); one xorshift32 generator (stream 0). A grain voice holds: active flag, sample counter i, length Ng, start position sp (buffer index, float), rate rt, left gain gl, right gain gr, taper α.
 
 1. Controls: p = clamp(u(`cl.pos`) + V(`cl.pos`) / 10, 0, 1); z = clamp(u(`cl.size`) + V(`cl.size`) / 10, 0, 1); Gs = 0.010 · 50^z; ov = 0.5 · 16^u(`cl.dens`); sc = u(`cl.scab`); rt = 2^(K(`cl.pitch`) / 12).
 2. Freeze: fz = S(`cl.frz`) OR Schmitt state of V(`cl.frz`).
-3. Record: if not fz: buffer[wi] = V(`cl.in`); wi = (wi + 1) mod buffer length. If fz, nothing is written and wi does not move.
+3. Record: `rg` moves towards (0 if fz else 1) by 1 / (0.005 · fs) per sample (X7). If `rg` > 0: buffer[wi] = `rg` · V(`cl.in`); wi = (wi + 1) mod buffer length. Otherwise nothing is written and wi does not move.
 4. Scheduler: `cd` −= 1. If `cd` ≤ 0:
    - interval = (Gs · fs / ov) · (1 + 0.9 · sc · rnd2()); `cd` += max(1, interval).
    - Take the first inactive voice. If all 32 are active the grain is skipped.
@@ -665,7 +665,7 @@ Red. T1: "FROZEN" while fz is true, otherwise "GRAINS". Trace: O(`cl.outl`), win
 - Grains in flight keep the SIZE, PITCH, pan and window they started with; knob changes affect new grains only.
 - With maximum DENSITY and maximum SCAB the jittered schedule can request more than 32 grains; extra grains are dropped.
 - PITCH above 0 reads faster than recording; the start-delay rule prevents the read position from overtaking the record head.
-- Freeze toggled during a grain: running grains continue to read; no click is produced because the buffer content is unchanged.
+- Freeze toggled during a grain: running grains continue to read. The recorded signal fades to 0 over 5 ms before recording stops and fades in over 5 ms when it resumes, so the buffer has no step at the splice.
 
 ---
 
@@ -700,18 +700,18 @@ HP: 12 · Category: EFFECTS · Mock-up id: `le`
 | `le.out` OUT | audio (`a`) | ±10 V | (1 − mx) · input + mx · tape playback. |
 
 ### Algorithm
-State: tape buffer of 2.5 s (S6); smoothed delay `ds` (seconds) = 0.4048 (the default TIME); wow phase pw = 0; flutter phase pf = 0; playback filter states lpT = 0, hpT = 0 (the low-pass state inside HP1); clock timer `ct` = 0 (samples), `edges` = 0, period P = 0 (samples); one xorshift32 generator (stream 0).
+State: tape buffer of 2.5 s (S6); smoothed delay `ds` (seconds) = 0.4048 (the default TIME) until the first sample; flag `first` = true; one ADAA state (S8) = 0; wow phase pw = 0; flutter phase pf = 0; playback filter states lpT = 0, hpT = 0 (the low-pass state inside HP1); clock timer `ct` = 0 (samples), `edges` = 0, period P = 0 (samples); one xorshift32 generator (stream 0).
 
 1. Controls: tu = clamp(u(`le.time`) + V(`le.time`) / 10, 0, 1); fu = clamp(u(`le.feed`) + V(`le.feed`) / 10, 0, 1); wb = u(`le.wob`); ag = u(`le.age`).
 2. Clock period: `ct` += 1. On a rising edge of V(`le.clk`): if `edges` ≥ 1: P = `ct`. `ct` = 0; `edges` = min(`edges` + 1, 2). (P is valid when `edges` = 2.)
 3. Target delay time Tt (seconds):
    - If S(`le.sync`) is on and `edges` = 2: Tt = (P / fs) · RATIO[floor(min(8 · tu, 7))], RATIO = [1/4, 1/3, 1/2, 2/3, 3/4, 1, 3/2, 2]. (design decision) While Tt > 2.0: Tt = Tt / 2. Tt = max(Tt, 0.010).
    - Otherwise: Tt = 0.040 + 0.960 · tu.
-4. Tape inertia: `ds` += (1 − exp(−1 / (0.15 · fs))) · (Tt − `ds`) (time constant 150 ms; this produces the pitch glide when the time changes). (design decision)
+4. Tape inertia: if `first`: `first` = false; `ds` = Tt (a patch that loads with another TIME does not sweep the pitch of its first echoes). Then `ds` += (1 − exp(−1 / (0.15 · fs))) · (Tt − `ds`) (time constant 150 ms; this produces the pitch glide when the time changes). (design decision)
 5. Wow and flutter: pw = frac(pw + 0.6 / fs); pf = frac(pf + 7.3 / fs); dm = wb · (0.0020 · sin(2π · pw) + 0.00015 · sin(2π · pf)).
-6. Read: D = max((`ds` + dm) · fs, 4) samples; r = Hermite read of the tape buffer at delay D.
+6. Read: D = max((`ds` + dm) · fs − 0.5, 4) samples (the half sample makes up for the delay of the record saturator, so an echo peaks exactly `ds` seconds after its input); r = Hermite read of the tape buffer at delay D.
 7. Playback filter: lpT += aL · (r − lpT) with fL = min(14000 · 0.05^ag, 0.45 · fs), aL = 1 − exp(−2π · fL / fs); then w = HP1(20 · 10^ag) applied to lpT.
-8. Record: hiss = 0.025 · ag² · rnd2(); gd = 10^(18 · u(`le.drive`) / 20); rec = sat(gd · V(`le.in`) + 1.1 · fu · w + hiss, 10). Write rec to the tape buffer. (No oversampling on the saturator; design decision.)
+8. Record: hiss = 0.025 · ag² · rnd2(); gd = 10^(18 · u(`le.drive`) / 20); rec = 10 · ADAA((gd · V(`le.in`) + 1.1 · fu · w + hiss) / 10) (S8, the anti-aliased tanh). Write rec to the tape buffer. (For small signals the saturator is the mean of two samples; with the half-sample read of step 6 that costs about 0.5 dB at 5 kHz and 2.5 dB at 10 kHz per pass.)
 9. O(`le.wet`) = w. O(`le.out`) = (1 − u(`le.mix`)) · V(`le.in`) + u(`le.mix`) · w.
 
 Both the output and the feedback path take the filtered playback signal w, so every repeat is filtered once more than the previous one.
@@ -763,14 +763,14 @@ HP: 12 · Category: ENVELOPES & LFOS · Mock-up id: `ox`
 | `ox.env` ENV | unipolar CV (`m`) | 0 … +10 V | 10 V · peak factor · envelope value. |
 
 ### Algorithm
-State: stage `st` = IDLE (one of IDLE, ATTACK, DECAY, SUSTAIN, RELEASE); envelope value `e` = 0 (0 … 1); stage phase `p` = 0; stage start value `e0` = 0; latched level `lat` = 1; Schmitt states of GATE and RETRIG; one trigger pulse generator (S2). No random generator.
+State: stage `st` = IDLE (one of IDLE, ATTACK, DECAY, SUSTAIN, RELEASE); envelope value `e` = 0 (0 … 1; above 1 during an attack that follows a lower latched level); stage phase `p` = 0; stage start value `e0` = 0; latched level `lat` = 1; Schmitt states of GATE and RETRIG; one trigger pulse generator (S2). No random generator.
 
 Per sample:
 
 1. Times: T0 from S(`ox.spd`); Ta = T0 · 2000^u(`ox.atk`); Td = T0 · 2000^u(`ox.dec`); Tr = T0 · 2000^u(`ox.rel`); Sl = u(`ox.sus`); k = 6 · K(`ox.curve`) / 100.
 2. Edges: gh = Schmitt state of V(`ox.gate`); gr = its rising edge; gf = its falling edge (true → false); rt = rising edge of V(`ox.retrig`).
 3. Transitions, evaluated in this order:
-   - If gr or rt: `st` = ATTACK; `p` = 0; `e0` = `e`; `lat` = clamp(V(`ox.lvl`) / 10, 0, 1) (1 when unpatched).
+   - If gr or rt: f_old = (1 − u(`ox.vel`)) + u(`ox.vel`) · `lat`; `lat` = clamp(V(`ox.lvl`) / 10, 0, 1) (1 when unpatched); f_new = (1 − u(`ox.vel`)) + u(`ox.vel`) · `lat`; `st` = ATTACK; `p` = 0; `e0` = `e` · f_old / f_new if f_new > 1e−9, else `e`. (The new latch changes the peak factor in this sample; rescaling the start value keeps ENV continuous. `e0` can exceed 1; the attack then falls to 1.)
    - Else if gf and `st` is ATTACK, DECAY or SUSTAIN: `st` = RELEASE; `p` = 0; `e0` = `e`.
 4. Stage processing:
    - ATTACK: `p` += 1 / (Ta · fs); `e` = `e0` + (1 − `e0`) · shape(min(`p`, 1), k). If `p` ≥ 1: `e` = 1; `p` = 0; if gh: `st` = DECAY; else: `st` = RELEASE, `e0` = 1.
@@ -795,7 +795,7 @@ Gold. The display draws the envelope shape computed from the current knob values
 - SUS changed during SUSTAIN: the output follows the smoothed knob. SUS at 100: the decay stage has no audible effect.
 - Time knobs changed during a stage change the remaining rate of that stage without a jump (the phase is kept).
 - SLOW/MED/FAST changed during a stage: the same rule; the phase is kept.
-- LEVEL input changes during a note have no effect until the next attack start. LEVEL knob changes apply at once.
+- LEVEL input changes during a note have no effect until the next attack start. At that attack start ENV does not step: the attack runs from the current output to the new peak. LEVEL knob changes apply at once.
 - END fires only when a release completes; a release interrupted by a new attack fires no trigger.
 
 ---
@@ -976,8 +976,8 @@ Per sample:
 4. Function mode (`sm` false):
    1. k = 6 · K(`su.curve`) / 100. tg = rising edge of V(`su.trig`). cy = S(`su.cyc`).
    2. Start conditions: if `st` = IDLE and (tg, or (cy is on and `cp` is false)): `st` = RISE; `p` = 0; `y0` = `y`. If `st` = FALL and tg: `st` = RISE; `p` = 0; `y0` = `y` (retrigger from the current level). A trigger during RISE is ignored (design decision). `cp` = cy.
-   3. RISE: `p` += 1 / (Tr · fs); `y` = `y0` + (1 − `y0`) · shape(min(`p`, 1), k). If `p` ≥ 1: `y` = 1; `st` = FALL; `p` = 0.
-   4. FALL: `p` += 1 / (Tf · fs); `y` = 1 − shape(min(`p`, 1), k). If `p` ≥ 1: `y` = 0; fire the END trigger; if cy is on: `st` = RISE, `p` = 0, `y0` = 0; else `st` = IDLE.
+   3. RISE: `p` += 1 / (Tr · fs); `y` = `y0` + (1 − `y0`) · shape(min(`p`, 1), k). If `p` ≥ 1: over = (`p` − 1) · Tr · fs; `st` = FALL; `p` = over / (Tf · fs); `y` = 1 − shape(`p`, k).
+   4. FALL: `p` += 1 / (Tf · fs); `y` = 1 − shape(min(`p`, 1), k). If `p` ≥ 1: over = (`p` − 1) · Tf · fs; fire the END trigger; if cy is on: `st` = RISE, `y0` = 0, `p` = over / (Tr · fs), `y` = shape(`p`, k); else `y` = 0, `st` = IDLE.
    5. IDLE: `y` = 0.
    6. O(`su.out`) = 10 · u(`su.level`) · `y` + 5 · K(`su.offset`) / 100.
    7. O(`su.end`) = trigger pulse generator output.
@@ -989,7 +989,7 @@ Blue (`#9BA6F2`). T1: "SLEW" when IN is patched; otherwise "CYCLE" when CYCLE is
 
 ### Edge cases
 - Nothing patched, CYCLE off: the output is the OFFSET voltage.
-- CYCLE on: free-running rise-fall wave with period Tr + Tf (2 ms … 20 s from the knobs alone; 1 ms … 120 s with the TIME input); with OFFSET at −100 and LEVEL at 100 it is a ±5 V bipolar LFO. A trigger during the fall restarts the rise early.
+- CYCLE on: free-running rise-fall wave with period Tr + Tf (2 ms … 20 s from the knobs alone; 1 ms … 120 s with the TIME input). The period is exact on average also when Tr · fs or Tf · fs is not a whole number; the peak sample is within one increment of the full level. With OFFSET at −100 and LEVEL at 100 it is a ±5 V bipolar LFO. A trigger during the fall restarts the rise early.
 - CYCLE switched off during a cycle: the current rise and fall complete, then the function stops at 0.
 - One-shot retrigger during the fall rises from the current level over the full rise time.
 - Slew mode with RISE and FALL at 0: 1 ms per 10 V, close to a pass-through. Audio-rate inputs are low-pass filtered and distorted by the rate limit (usable as a crude filter).
@@ -1021,7 +1021,7 @@ HP: 12 · Category: EFFECTS · Mock-up id: `bl`
 | `bl.inl` IN L | audio (`a`) | ±5 V | Copy of IN R when only IN R is patched; else 0 V | Left input. |
 | `bl.inr` IN R | audio (`a`) | ±5 V | Copy of IN L when only IN L is patched; else 0 V | Right input. |
 | `bl.dec` DECAY | CV (`m`) | −5 … +10 V | 0 V | dc = clamp(u(`bl.decay`) + V(`bl.dec`) / 10, 0, 1). |
-| `bl.frz` FREEZE | gate (`g`) | 0 … +10 V | 0 V | While high: the tail is held (feedback gain 1, damping and shimmer off, input to the network muted) (design decision). |
+| `bl.frz` FREEZE | gate (`g`) | 0 … +10 V | 0 V | While high: the tail is held (feedback gain 1, damping, shimmer and line modulation off, input to the network muted; all cross-faded) (design decision). |
 
 ### Outputs
 | Jack | Signal | Range | Definition |
@@ -1049,7 +1049,7 @@ Constants (all values in this table are design decisions):
 | Output signs, right | +1, +1, −1, −1, +1, +1, −1, −1 |
 | Pitch shifter window | W = 0.060 s |
 
-State: two pre-delay buffers of 0.26 s; eight diffuser buffers (delay as listed, rounded to whole samples, minimum 1); eight FDN buffers of 0.26 s; eight damping states lp_i = 0; eight LFO phases ph_i = i / 8; eight smoothed lengths len_i (ms), initialised to their targets; two pitch shifters (for lines 0 and 4), each with a buffer of 0.1 s and a phase ψ = 0; input gain `ig` = 1; Schmitt state of FREEZE. No random generator.
+State: two pre-delay buffers of 0.26 s; eight diffuser buffers (delay as listed, rounded to whole samples, minimum 1); eight FDN buffers of 0.26 s; eight damping states lp_i = 0; eight LFO phases ph_i = i / 8; eight smoothed lengths len_i (ms), initialised to their targets; smoothed modulation depth `dp` (ms), initialised to its target; one 12 dB/oct low-pass (S5 SVF, Q 0.707) per pitch shifter; two pitch shifters (for lines 0 and 4), each with a buffer of 0.1 s and a phase ψ = 0; input gain `ig` = 1; Schmitt state of FREEZE. No random generator.
 
 Per sample:
 
@@ -1057,16 +1057,16 @@ Per sample:
 2. Freeze: fz = Schmitt state of V(`bl.frz`). `ig` += (1 − exp(−1 / (0.005 · fs))) · ((0 if fz else 1) − `ig`).
 3. Pre-delay: write xl and xr; read both at delay max(1, 0.25 · u(`bl.pre`) · fs) samples → pl, pr.
 4. Diffusion, per channel, four stages in series. One stage with delay buffer z and coefficient c = 0.625: zo = read of z; out = −c · in + zo; write in + c · out to z. Results: dl, dr.
-5. Line lengths: target_i = TABLE[S(`bl.mode`)][i] · (0.3 + 0.7 · u(`bl.size`)) ms; len_i += (1 − exp(−1 / (0.05 · fs))) · (target_i − len_i) (50 ms smoothing; SIZE and mode changes therefore glide in pitch). ph_i = frac(ph_i + (0.10 + 0.07 · i) / fs). Read delay of line i: D_i = max(1, (len_i + DEPTH[S(`bl.mode`)] · sin(2π · ph_i)) · fs / 1000) samples. o_i = linear read of line i at D_i.
-6. Damping: fd = min(16000 · 32^(−u(`bl.damp`)), 0.45 · fs); ad = 1 if fz else 1 − exp(−2π · fd / fs); lp_i += ad · (o_i − lp_i).
-7. Decay: dc = clamp(u(`bl.decay`) + V(`bl.dec`) / 10, 0, 1); T60 = Tmin · (Tmax / Tmin)^dc for the selected mode; g_i = 1 if fz else 10^(−3 · (len_i / 1000) / T60); e_i = g_i · lp_i.
+5. Line lengths: target_i = TABLE[S(`bl.mode`)][i] · (0.3 + 0.7 · u(`bl.size`)) ms; if fz, target_i is rounded to a whole number of samples. len_i += (1 − exp(−1 / (0.05 · fs))) · (target_i − len_i) (50 ms smoothing; SIZE and mode changes therefore glide in pitch). ph_i = frac(ph_i + (0.10 + 0.07 · i) / fs). Modulation depth: `dp` += (1 − exp(−1 / (0.05 · fs))) · ((0 if fz else DEPTH[S(`bl.mode`)]) − `dp`). Read delay of line i: D_i = max(1, (len_i + `dp` · sin(2π · ph_i)) · fs / 1000) samples. o_i = linear read of line i at D_i.
+6. Damping: fd = min(16000 · 32^(−u(`bl.damp`)), 0.45 · fs); a0 = 1 − exp(−2π · fd / fs); ad = a0 + (1 − `ig`) · (1 − a0) (FREEZE cross-fades the damping off with the 5 ms input gain); lp_i += ad · (o_i − lp_i).
+7. Decay: dc = clamp(u(`bl.decay`) + V(`bl.dec`) / 10, 0, 1); T60 = Tmin · (Tmax / Tmin)^dc for the selected mode; g0_i = 10^(−3 · (len_i / 1000) / T60); g_i = g0_i + (1 − `ig`) · (1 − g0_i); e_i = g_i · lp_i.
 8. Feedback matrix: f = H8 · e / sqrt(8), where H8 is the 8 × 8 Hadamard matrix defined by H1 = [1], H2n = [[Hn, Hn], [Hn, −Hn]] (computed with a fast Walsh-Hadamard transform: three butterfly stages).
-9. Shimmer: sh = 0 if fz else u(`bl.shim`). For i in {0, 4}: f_i = (1 − sh) · f_i + sh · PS_i(f_i). The pitch shifters run every sample regardless of sh.
+9. Shimmer: sh = `ig` · u(`bl.shim`). For i in {0, 4}: f_i = (1 − sh) · f_i + sh · PS_i(f_i). The pitch shifters run every sample regardless of sh.
 10. Write: line i receives sat(f_i + `ig` · inj_i, 12) (S8), with inj_i = 0.5 · dl for even i and 0.5 · dr for odd i.
 11. Wet: wl = 0.25 · Σ SL_i · o_i; wr = 0.25 · Σ SR_i · o_i (SL, SR = the output sign rows).
 12. O(`bl.outl`) = (1 − u(`bl.mix`)) · xl + u(`bl.mix`) · wl. O(`bl.outr`) = (1 − u(`bl.mix`)) · xr + u(`bl.mix`) · wr.
 
-Pitch shifter PS (one octave up, two cross-faded delay taps): write the input x to its buffer. ψ = frac(ψ + 1 / (W · fs)). For tap t in {0, 1}: ψ_t = frac(ψ + 0.5 · t); delay_t = W · fs · (1 − ψ_t) + 2 samples; gain_t = 0.5 − 0.5 · cos(2π · ψ_t); PS output = Σ gain_t · (linear read at delay_t). Each tap's delay shrinks by one sample per sample, so it reads at double speed; the raised-cosine gains sum to 1 and hide the jump when a tap wraps.
+Pitch shifter PS (one octave up, two cross-faded delay taps): write LP(x) to its buffer, LP = SVF low-pass at min(7000 Hz, 0.15 · fs), Q 0.707 (the taps read at double speed, so content above fs / 4 would alias). ψ = frac(ψ + 1 / (W · fs)). For tap t in {0, 1}: ψ_t = frac(ψ + 0.5 · t); delay_t = W · fs · (1 − ψ_t) + 2 samples; gain_t = 0.5 − 0.5 · cos(2π · ψ_t); PS output = Σ gain_t · (linear read at delay_t). Each tap's delay shrinks by one sample per sample, so it reads at double speed; the raised-cosine gains sum to 1 and hide the jump when a tap wraps.
 
 ### Display
 Red. T1: "PLATE", "HALL" or "VOID". Trace: O(`bl.outl`), window 0.1 s, ±5 V full height.
@@ -1074,10 +1074,10 @@ Red. T1: "PLATE", "HALL" or "VOID". Trace: O(`bl.outl`), window 0.1 s, ±5 V ful
 ### Edge cases
 - Both inputs unpatched: the tail of earlier input decays; then silence.
 - Mono use: patch either input; both network channels receive it and the two outputs are still decorrelated.
-- FREEZE high: the stored tail circulates without loss; new input is not added (5 ms fade) but still passes dry at the MIX setting. FREEZE low again: decay, damping and shimmer resume from the held state.
+- FREEZE high: the lines settle on whole-sample delays and the line modulation fades out within about 150 ms, after which the stored tail circulates without loss apart from the saturator. A frozen tail is static: it has no line modulation, so it does not shimmer or drift; new input is not added (5 ms fade) but still passes dry at the MIX setting. FREEZE low again: decay, damping and shimmer resume from the held state.
 - SHIMMER at 100: lines 0 and 4 feed back only their octave-up copies; each pass moves energy upward until DAMP removes it. The pitch shifter has about unity gain, so the loop gain does not exceed the DECAY setting; the ±12 V saturator on each line input is the final guard.
 - Long DECAY in VOID with loud input reaches the saturator; lower the input level for a clean tail.
-- Mode or SIZE changes while sounding bend the pitch of the tail for about 150 ms and do not click.
+- Mode or SIZE changes while sounding bend the pitch of the tail for about 150 ms; the modulation depth glides with the lengths.
 - PRE DLY changes while sounding shift the read position through the 5 ms knob smoothing; a short pitch blip is heard.
 - DECAY CV is evaluated every sample; a gate into DECAY works as a "swell" control.
 
@@ -1117,7 +1117,7 @@ Per sample:
 
 1. Inputs with normalling: l = V(`dr.inl`), r = V(`dr.inr`); if only one of the two jacks is patched, both take that jack's voltage.
 2. Mono: if S(`dr.mono`) is on: l = r = 0.5 · (l + r).
-3. Mute gain: `mg` += (1 − exp(−1 / (0.005 · fs))) · ((0 if S(`dr.mute`) is on else 1) − `mg`).
+3. Mute gain: `mg` += (1 − exp(−1 / (0.005 · fs))) · ((0 if S(`dr.mute`) is on else 1) − `mg`). On the first sample after a reset `mg` is set to that target directly, so a patch saved with MUTE on starts silent.
 4. Master: gmst = u(`dr.level`)². hl = clamp(l · gmst · `mg` / 10, −1, 1); hr = clamp(r · gmst · `mg` / 10, −1, 1). hl and hr are the host output samples of this module.
 5. Meter: `ms` += (1 − exp(−1 / (0.3 · fs))) · (0.5 · (hl² + hr²) − `ms`) (300 ms integration).
 6. Scope source: sc = V(`dr.probe`) if patched(`dr.probe`), else 0.5 · (l + r) using the values after step 2. Write sc to the scope ring buffer.

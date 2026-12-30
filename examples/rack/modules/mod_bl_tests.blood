@@ -609,3 +609,134 @@ test "bl_reset_clears_every_buffer_and_behaves_like_a_fresh_module" {
         i = i + 1u64
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Regression tests of the click and tone fixes
+// ---------------------------------------------------------------------------------------------
+
+/// RMS of OUT L over `n` samples.
+priv fn rms_l(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, n: u64) -> f64 {
+    let acc = 0.0
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        acc = acc + io.o[OUTL].to_f64() * io.o[OUTL].to_f64()
+        i = i + 1u64
+    }
+    std.f64.sqrt(acc / n.to_f64())
+}
+
+test "bl_frozen_tail_keeps_its_highs" {
+    // Regression: the frozen lines were read with linear interpolation at a modulated fractional
+    // delay, a low-pass on every pass: a 5 kHz tail lost 22 dB in 3 s and a 10 kHz tail 37 dB.
+    // Frozen lines now settle on whole-sample delays with the modulation faded out.
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    burst(mut s, mut io, 5000.0, 0.2, 24000u64)
+    example.rack.testkit.patch_in(mut io, FRZ, 10.0f32)
+    run(mut s, mut io, 24000u64)                                  // 0.5 s: lengths and modulation have settled
+    let r0 = rms_l(mut s, mut io, 48000u64)
+    run(mut s, mut io, 2u64 * 48000u64)
+    let r3 = rms_l(mut s, mut io, 48000u64)                       // 3.5 … 4.5 s after the freeze
+    run(mut s, mut io, 5u64 * 48000u64)
+    let r9 = rms_l(mut s, mut io, 48000u64)                       // 9.5 … 10.5 s
+    assert r0 > 0.01
+    assert 20.0 * std.f64.log10(r3 / r0) > -6.0                   // the level of one output beats by a few dB
+    assert 20.0 * std.f64.log10(r9 / r0) > -6.0
+    // the held lines have whole-sample lengths and no modulation
+    let i = 0u64
+    while i < 8u64 {
+        let d = s.len[i] * FS / 1000.0
+        assert std.f64.abs(d - example.rack.dsp.round_away(d)) < 1.0e-6
+        i = i + 1u64
+    }
+    assert s.depth < 1.0e-6
+    // un-freezing brings the table lengths and the modulation back
+    io.v[FRZ] = 0.0f32
+    run(mut s, mut io, 48000u64)
+    assert example.rack.testkit.approx(s.len[0], 21.3, 1.0e-6) && example.rack.testkit.approx(s.depth, 0.08, 1.0e-6)
+}
+
+/// Largest |OUT L[n] − OUT L[n − 1]| over `n` samples of a 100 Hz, 1 V sine at IN L starting at sample `t0`.
+priv fn max_step(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, t0: u64, n: u64, mut last: f64) -> f64 {
+    let m = 0.0
+    let i = 0u64
+    while i < n {
+        io.v[INL] = std.f64.sin(TAU * 100.0 * (t0 + i).to_f64() / FS).to_f32()
+        s.step(mut io)
+        let y = io.o[OUTL].to_f64()
+        if std.f64.abs(y - last) > m { m = std.f64.abs(y - last) }
+        last = y
+        i = i + 1u64
+    }
+    m
+}
+
+test "bl_freeze_does_not_step_the_tail" {
+    // Regression: FREEZE switched the damping filter off in one sample, which wrote the step
+    // (1 − ad) · (o − lp) into every line (DAMP 100, 100 Hz tail: output steps five times larger
+    // than before the freeze). The switch is now a 5 ms cross-fade with the input gain.
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    example.rack.testkit.set_k(mut io, BL, K_DAMP, 100.0f32)
+    let last = 0.0
+    let _ = max_step(mut s, mut io, 0u64, 96000u64, mut last)
+    let before = max_step(mut s, mut io, 96000u64, 19200u64, mut last)
+    example.rack.testkit.patch_in(mut io, FRZ, 10.0f32)
+    let after = max_step(mut s, mut io, 115200u64, 4800u64, mut last)
+    assert before > 0.001
+    assert after < 2.0 * before                                   // 1.4 × now, was 5 ×
+    // the same with the shimmer share, which was switched from 100 % to 0 in one sample
+    let s2 = example.rack.mod_bl.State.new(FS)
+    let io2 = wet_io()
+    example.rack.testkit.set_k(mut io2, BL, K_DAMP, 100.0f32)
+    example.rack.testkit.set_k(mut io2, BL, K_SHIM, 100.0f32)
+    let last2 = 0.0
+    let _ = max_step(mut s2, mut io2, 0u64, 96000u64, mut last2)
+    let before2 = max_step(mut s2, mut io2, 96000u64, 19200u64, mut last2)
+    example.rack.testkit.patch_in(mut io2, FRZ, 10.0f32)
+    let after2 = max_step(mut s2, mut io2, 115200u64, 4800u64, mut last2)
+    assert after2 < 1.4 * before2                                 // 1.02 × now, was 1.9 ×
+}
+
+test "bl_shimmer_input_is_band_limited_so_the_octave_up_does_not_alias" {
+    // 7 kHz at IN, SHIMMER 100: the shifters make 14 kHz, and the next pass would make 28 kHz, which
+    // folds to 20 kHz, then 40 kHz → 8 kHz and so on. With the low-pass in front of the shifters
+    // those aliases are 20 dB (20 kHz) and 40 dB (8 kHz) lower than without it.
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    example.rack.testkit.set_k(mut io, BL, K_DECAY, 80.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_SHIM, 100.0f32)
+    let xs = Vec.with_capacity<f32>(24000u64)
+    let i = 0u64
+    while i < 168000u64 {
+        io.v[INL] = (0.5 * std.f64.sin(TAU * 7000.0 * i.to_f64() / FS)).to_f32()
+        s.step(mut io)
+        if i >= 144000u64 { xs.push(io.o[OUTL]) }
+        i = i + 1u64
+    }
+    let a7 = example.rack.testkit.tone_amplitude(xs.view_of(), 7000.0, FS)
+    let a14 = example.rack.testkit.tone_amplitude(xs.view_of(), 14000.0, FS)
+    let a20 = example.rack.testkit.tone_amplitude(xs.view_of(), 20000.0, FS)
+    let a8 = example.rack.testkit.tone_amplitude(xs.view_of(), 8000.0, FS)
+    assert a7 > 0.05
+    assert a14 > 0.2 * a7                                         // the octave is still there (0.42 × the input tone)
+    assert a20 < 0.04 * a7                                        // 0.013 × now, was 0.13 ×
+    assert a8 < 0.005 * a7                                        // 0.0004 × now, was 0.038 ×
+}
+
+test "bl_mode_change_glides_the_modulation_depth" {
+    // Regression: the depth (0.08 ms PLATE, 0.90 ms VOID) changed in one sample, which jumped the
+    // read position of every line by up to 39 samples. It now follows with the 50 ms length smoothing.
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    run(mut s, mut io, 100u64)
+    assert s.depth == 0.08
+    example.rack.testkit.set_k(mut io, BL, K_MODE, 2.0f32)
+    s.step(mut io)
+    assert s.depth > 0.08 && s.depth < 0.0805                     // one step of the 50 ms one-pole
+    run(mut s, mut io, 2399u64)
+    assert example.rack.testkit.approx(s.depth, 0.90 - 0.82 * std.f64.exp(-1.0), 1.0e-6)     // 50 ms: 63 %
+    run(mut s, mut io, 48000u64)
+    assert example.rack.testkit.approx(s.depth, 0.90, 1.0e-6)
+}

@@ -17,12 +17,26 @@ namespace example.rack.mod_dm
 //
 // "previous type tp = S(dm.type)" at initialisation: tp starts at −1 and takes the selector
 // value on the first sample without the type-change clear (the state is already clear).
+//
+// Retrigger de-click. A hit restarts the sine phases at 0. On a voice that is still ringing that
+// would step the waveform, so the value the sines would have played in the hit sample is kept as
+// an offset `dk` that decays with a 2 ms time constant and is added to the KICK body (before the
+// low-pass) and to the SNARE tone. The accent can change with the hit, so `dk` and the KICK
+// low-pass state are scaled by gv_old / gv_new: the output is continuous through the hit apart
+// from the new hit's own noise. From silence dk is 0 and the hit is exactly the spec's.
+// The four envelopes are set to exactly 0 once they fall below 1e−9 (−180 dB), so an idle voice
+// costs no sines and holds no subnormal numbers.
+//
 // Cached against the value they were computed from, so nothing transcendental but the model's
 // own sines runs while the knobs rest: 2^pv, the four envelope decay factors, the KICK low-pass
 // coefficient and the SNARE / HAT filter coefficients.
 
 /// HAT frequency ratios (H1).
 priv const RH: [f64; 6] = [1.000, 1.342, 1.689, 2.137, 2.561, 3.104]
+/// Time constant of the retrigger de-click offset in seconds.
+pub const DK_TAU: f64 = 0.002
+/// Envelopes below this are set to exactly 0.
+pub const ENV_FLOOR: f64 = 1.0e-9
 
 pub struct State {
     pub fs: f64
@@ -44,6 +58,9 @@ pub struct State {
     pub tp: i32
     rng: example.rack.dsp.Rng
     h_trig: example.rack.dsp.Schmitt
+    /// Retrigger de-click offset and its per-sample decay factor (2 ms).
+    pub dk: f64
+    k_dk: f64
     // caches
     c_pv: f64
     c_pitch: f64
@@ -75,6 +92,8 @@ pub fn State.new(sample_rate: f64) -> State {
         tp: -1i32
         rng: example.rack.dsp.Rng.for_module("dm", 1u32, 0u32)
         h_trig: example.rack.dsp.Schmitt.new()
+        dk: 0.0
+        k_dk: decay(DK_TAU, sample_rate)
         c_pv: 0.0
         c_pitch: 1.0
         c_dec_ty: -1i32
@@ -104,6 +123,7 @@ pub fn State.reset(mut s: State, seed: u32) {
     s.tp = -1i32
     s.rng = example.rack.dsp.Rng.for_module("dm", seed, 0u32)
     s.h_trig = example.rack.dsp.Schmitt.new()
+    s.dk = 0.0
 }
 
 /// Per-sample decay factor exp(−1 / (τ · fs)).
@@ -125,19 +145,37 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
             s.ec = 0.0
             s.lp = example.rack.dsp.Lp1.new()
             s.svf = example.rack.dsp.Svf.new()
+            s.dk = 0.0
         }
         s.tp = ty
     }
 
     // 2. Trigger
     if s.h_trig.update(io.v[example.rack.tables.DM_IN_TRIG].to_f64()) {
+        // what the sines would have played in this sample, carried over as the de-click offset
+        let gv_new = 0.6 + 0.4 * example.rack.dsp.clamp(io.v[example.rack.tables.DM_IN_ACC].to_f64() / 10.0, 0.0, 1.0)
+        let g = s.gv / gv_new
+        if ty == 1i32 {
+            let tone = if s.e2 != 0.0 {
+                (0.6 * std.f64.sin(example.rack.dsp.TAU * s.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * s.ph2)) * s.e2
+            } else {
+                0.0
+            }
+            s.dk = g * (s.dk + tone)
+        } else if ty == 2i32 {
+            s.dk = 0.0
+        } else {
+            let body = if s.e1 != 0.0 { std.f64.sin(example.rack.dsp.TAU * s.ph1) * s.e1 } else { 0.0 }
+            s.dk = g * (s.dk + body)
+            s.lp.y = s.lp.y * g
+        }
         s.e1 = 1.0
         s.e2 = 1.0
         s.ep = 1.0
         s.ec = 1.0
         s.ph1 = 0.0
         s.ph2 = 0.0
-        s.gv = 0.6 + 0.4 * example.rack.dsp.clamp(io.v[example.rack.tables.DM_IN_ACC].to_f64() / 10.0, 0.0, 1.0)
+        s.gv = gv_new
     }
 
     // 3. Pitch, parameters, noise
@@ -222,9 +260,9 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
             // SNARE
             let f1 = std.f64.min(185.0 * pitch * (1.0 + 0.5 * pn * s.ep), f_lim)
             let f2 = std.f64.min(1.62 * f1, f_lim)
-            let tone = 0.0
+            let tone = s.dk
             if s.e2 != 0.0 {
-                tone = (0.6 * std.f64.sin(example.rack.dsp.TAU * s.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * s.ph2)) * s.e2
+                tone = tone + (0.6 * std.f64.sin(example.rack.dsp.TAU * s.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * s.ph2)) * s.e2
             }
             s.ph1 = example.rack.dsp.frac(s.ph1 + f1 / fs)
             s.ph2 = example.rack.dsp.frac(s.ph2 + f2 / fs)
@@ -233,9 +271,9 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
         } else {
             // KICK
             let f = std.f64.min(55.0 * pitch * (1.0 + 6.0 * pn * s.ep), f_lim)
-            let body = 0.0
+            let body = s.dk
             if s.e1 != 0.0 {
-                body = std.f64.sin(example.rack.dsp.TAU * s.ph1) * s.e1
+                body = body + std.f64.sin(example.rack.dsp.TAU * s.ph1) * s.e1
             }
             s.ph1 = example.rack.dsp.frac(s.ph1 + f / fs)
             let click = 0.5 * sn * nz * s.ec
@@ -254,6 +292,12 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     s.e2 = s.e2 * s.c_k2
     s.ep = s.ep * s.c_kp
     s.ec = s.ec * s.c_kc
+    s.dk = s.dk * s.k_dk
+    if s.e1 < ENV_FLOOR { s.e1 = 0.0 }
+    if s.e2 < ENV_FLOOR { s.e2 = 0.0 }
+    if s.ep < ENV_FLOOR { s.ep = 0.0 }
+    if s.ec < ENV_FLOOR { s.ec = 0.0 }
+    if std.f64.abs(s.dk) < ENV_FLOOR { s.dk = 0.0 }
 }
 
 pub fn State.display(s: State) -> [f32; 4] {

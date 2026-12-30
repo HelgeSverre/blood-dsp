@@ -171,7 +171,9 @@ test "pl_pitch_is_clamped_to_8_hz_and_0_2_fs_and_pluck_to_20_hz" {
     assert near(s.f0, 8.0, 1.0e-12)
     set(mut io, ENG, 7.0f32)
     s.step(mut io)
-    assert near(s.f0, 20.0, 1.0e-12)
+    assert near(s.f0, 8.0, 1.0e-12)                          // still the old engine, fading out
+    run(mut s, mut io, 240u64)
+    assert s.eng == 7i32 && near(s.f0, 20.0, 1.0e-12)
     example.rack.testkit.patch_in(mut io, VOCT, 10.0f32)
     s.step(mut io)
     assert near(s.f0, 9600.0, 1.0e-12)                       // 0.2 · fs
@@ -361,7 +363,7 @@ test "pl_unpatching_trig_crossfades_back_to_the_drone_in_5_ms" {
     assert near(amp(xs.view_of(), C4), 4.0, 0.005)
 }
 
-test "pl_engine_change_fades_in_over_5_ms_and_keeps_the_phases" {
+test "pl_engine_change_fades_out_then_in_over_5_ms_each_and_keeps_the_phases" {
     let s = example.rack.mod_pl.State.new(FS)
     let io = io_eng(2i32, 0.4, 0.0, 0.0)
     // the first sample initialises the engine without a fade (fi = 1 is the initial state)
@@ -372,18 +374,35 @@ test "pl_engine_change_fades_in_over_5_ms_and_keeps_the_phases" {
     let phis = s.phis
     set(mut io, ENG, 1.0f32)
     s.step(mut io)
-    assert near(s.fi, 1.0 / 240.0, 1.0e-9)                    // 5 ms linear fade-in
-    assert s.eng == 1i32 && s.display()[1] == 1.0f32
+    assert near(s.fi, 239.0 / 240.0, 1.0e-9)                  // 5 ms linear fade-out of the running engine
+    assert s.eng == 2i32 && s.display()[1] == 2.0f32          // which keeps running until it is silent
     assert example.rack.testkit.approx(s.phi, example.rack.dsp.frac(phi + C4 / FS), 1.0e-9)
     assert example.rack.testkit.approx(s.phis, example.rack.dsp.frac(phis + 0.5 * C4 / FS), 1.0e-9)
     run(mut s, mut io, 119u64)
+    assert near(s.fi, 0.5, 1.0e-9) && s.eng == 2i32
+    run(mut s, mut io, 119u64)
+    assert near(s.fi, 1.0 / 240.0, 1.0e-6) && s.eng == 2i32
+    // the sample on which the fade-out reaches 0 initialises the new engine …
+    s.step(mut io)
+    assert s.fi == 0.0
+    assert s.eng == 1i32 && s.display()[1] == 1.0f32
+    // … which then fades in over 5 ms
+    run(mut s, mut io, 120u64)
     assert near(s.fi, 0.5, 1.0e-9)
     assert near(s.display()[2].to_f64(), 0.5, 1.0e-6)
     run(mut s, mut io, 121u64)
     assert s.fi == 1.0
+    // going back before the fade-out has finished keeps the running engine and fades it back in
+    set(mut io, ENG, 3.0f32)
+    run(mut s, mut io, 100u64)
+    set(mut io, ENG, 1.0f32)
+    run(mut s, mut io, 50u64)
+    assert s.eng == 1i32 && near(s.fi, 190.0 / 240.0, 1.0e-9)
+    run(mut s, mut io, 60u64)
+    assert s.fi == 1.0
     // the stepper is clamped to 0 … 7
     io.k[ENG] = 9.0f32
-    s.step(mut io)
+    run(mut s, mut io, 240u64)
     assert s.eng == 7i32
 }
 
@@ -744,10 +763,11 @@ test "pl_pluck_rules_without_a_trig_cable_and_string_cleared_on_engine_change" {
     // engine switch clears the string: back on PLUCK with TRIG patched and no trigger there is silence
     example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
     set(mut io, ENG, 4.0f32)
-    run(mut s, mut io, 100u64)
+    run(mut s, mut io, 300u64)                                     // 240 samples fade-out, then HARMONIC runs
+    assert s.eng == 4i32
     set(mut io, ENG, 7.0f32)
-    s.step(mut io)
-    assert s.nb == 0u32
+    run(mut s, mut io, 240u64)                                     // … and 240 more until PLUCK is initialised
+    assert s.eng == 7i32 && s.nb == 0u32
     let cleared = record(mut s, mut io, OUT, 16u64, 2400u64)       // 16 samples: the decimator tail of the old engine
     assert example.rack.testkit.peak(cleared.view_of()) < 1.0e-6f32
     // excitation brightness (DENSITY): fE = f0 · 2^(1 + 6a). The same noise burst through a 2 · f0
@@ -838,4 +858,125 @@ test "pl_reset_returns_to_the_initial_state_and_reseeds" {
         assert first[i] == again[i]
         i = i + 1u64
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regression tests of the click and alias fixes
+// ---------------------------------------------------------------------------------------------
+
+test "pl_engine_switch_at_a_peak_does_not_step_the_output" {
+    // FOLDED at fold gain 1 is a sine at full level. Switching the engine at its peak used to cut
+    // 4.9 V to 0 in one sample (a 4 V step between two output samples); now the old engine fades out.
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(1i32, 0.0, 0.0, 0.0)
+    set(mut io, LEVEL, 100.0f32)
+    set(mut io, SUB, 0.0f32)
+    set(mut io, FM, 0.0f32)
+    let last = 0.0
+    let steady = 0.0
+    let i = 0u64
+    while i < 48000u64 {
+        s.step(mut io)
+        let y = io.o[OUT].to_f64()
+        if i > 4800u64 && std.f64.abs(y - last) > steady { steady = std.f64.abs(y - last) }
+        last = y
+        if i > 24000u64 && y > 4.9 { break }
+        i = i + 1u64
+    }
+    assert last > 4.9
+    set(mut io, ENG, 4.0f32)
+    let worst = 0.0
+    let quiet = 99.0
+    let j = 0u64
+    while j < 720u64 {
+        s.step(mut io)
+        let y = io.o[OUT].to_f64()
+        if std.f64.abs(y - last) > worst { worst = std.f64.abs(y - last) }
+        if j >= 244u64 && j < 252u64 && std.f64.abs(y) < quiet { quiet = std.f64.abs(y) }
+        last = y
+        j = j + 1u64
+    }
+    assert worst < 1.2 * steady                              // was 15 × steady
+    assert quiet < 0.05                                      // silent at the swap (decimator delay 7.5 samples)
+    assert s.eng == 4i32 && s.fi == 1.0
+}
+
+/// Amplitude at `96000 − harm · f0` Hz (the alias of partial `harm` after the 2× decimation) and
+/// the RMS of one second of OUT, for engine `eng` at V/OCT `voct`, LEVEL 100, no sub, no FM.
+priv fn alias_and_rms(eng: i32, a: f64, b: f64, c: f64, voct: f32, harm: f64) -> (f64, f64) {
+    let io = io_eng(eng, a, b, c)
+    set(mut io, LEVEL, 100.0f32)
+    set(mut io, SUB, 0.0f32)
+    set(mut io, FM, 0.0f32)
+    set(mut io, example.rack.tables.PL_K_FREQ, 0.0f32)
+    example.rack.testkit.patch_in(mut io, VOCT, voct)
+    let xs = render(mut io)
+    let f0 = C4 * std.f64.exp2(voct.to_f64())
+    let e = 0.0
+    let i = 0u64
+    while i < xs.len() {
+        e = e + xs[i].to_f64() * xs[i].to_f64()
+        i = i + 1u64
+    }
+    (amp(xs.view_of(), 96000.0 - harm * f0), std.f64.sqrt(e / xs.len().to_f64()))
+}
+
+test "pl_iron_fm_and_folded_limit_their_index_at_high_pitch" {
+    // IRON FM, ratio 7, index 6 at C7 (2093 Hz): partial 41 (85.8 kHz) folds to 10.19 kHz.
+    // Without the limit that alias is 1.23 V next to a 2.4 V RMS signal; with it 0.18 V.
+    let (fm_alias, fm_rms) = alias_and_rms(2i32, 1.0, 1.0, 0.0, 3.0f32, 41.0)
+    assert fm_alias < 0.25 && fm_rms > 1.0
+    // FOLDED, DENSITY 100, COLOUR 100 at 3136 Hz: partial 26 folds to 14.46 kHz (0.92 V → 0.07 V).
+    let (fold_alias, fold_rms) = alias_and_rms(1i32, 1.0, 1.0, 0.3, 3.5834f32, 26.0)
+    assert fold_alias < 0.12 && fold_rms > 1.0
+}
+
+test "pl_index_limits_change_nothing_at_c6_and_below" {
+    // FOLDED at full fold gain and second harmonic, C6 (1046.5 Hz): the harmonics are those of the
+    // unlimited spec formula (the limit starts above 2.1 kHz).
+    let io = io_eng(1i32, 1.0, 1.0, 0.3)
+    example.rack.testkit.patch_in(mut io, VOCT, 2.0f32)
+    let xs = render(mut io)
+    let h = 1u64
+    while h <= 12u64 {
+        let want = 4.0 * ideal_harmonic(1i32, 1.0, 1.0, io.u[FLOW].to_f64(), 4.0 * C4, h)
+        let got = amp(xs.view_of(), h.to_f64() * 4.0 * C4)
+        assert std.f64.abs(got - want) <= 0.01 * want + 0.01
+        h = h + 1u64
+    }
+    // IRON FM with the largest ratio and index at 1.3 kHz (V/OCT 2.3): the index is still 6. The
+    // ratio-2 formula of `ideal` at C6 is far from the limit; this one is checked at the state level.
+    let s = example.rack.mod_pl.State.new(FS)
+    let io2 = io_eng(2i32, 1.0, 1.0, 0.0)
+    example.rack.testkit.patch_in(mut io2, VOCT, 2.3f32)
+    s.step(mut io2)
+    assert s.ratio == 7.0 && s.fm_index == 6.0
+    example.rack.testkit.patch_in(mut io2, VOCT, 3.0f32)
+    s.step(mut io2)
+    // (1.5 · fs − f0) / (R · f0) − 1 at 2093 Hz
+    assert near(s.fm_index, (72000.0 - 8.0 * C4) / (7.0 * 8.0 * C4) - 1.0, 1.0e-9)
+}
+
+test "pl_harmonic_fades_the_top_harmonic_out_instead_of_muting_it" {
+    // DENSITY 100, COLOUR 100 (bump centred on harmonic 12), no FM. Gliding f0 through 1800 Hz moves
+    // harmonic 12 across 0.45 · fs = 21.6 kHz. It used to drop out in one step, which raised the
+    // remaining harmonics by a factor 1.38 at once; now it fades over the last 10 % below the limit.
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(4i32, 1.0, 1.0, 0.0)
+    set(mut io, FM, 0.0f32)
+    set(mut io, example.rack.tables.PL_K_FREQ, 0.0f32)
+    example.rack.testkit.patch_in(mut io, VOCT, std.f64.log2(1795.0 / C4).to_f32())
+    s.step(mut io)
+    let below = s.harm[10]
+    let top_below = s.harm[11]
+    example.rack.testkit.patch_in(mut io, VOCT, std.f64.log2(1805.0 / C4).to_f32())
+    s.step(mut io)
+    let above = s.harm[10]
+    assert s.harm[11] == 0.0                                  // above the limit: muted as before
+    assert top_below > 0.0 && top_below < 0.02                // nearly gone just below it
+    assert std.f64.abs(above / below - 1.0) < 0.06            // harmonic 11 does not jump (was +38 %)
+    // far below the limit nothing is faded: harmonic 12 at 12 · 1000 Hz has its full share
+    example.rack.testkit.patch_in(mut io, VOCT, std.f64.log2(1000.0 / C4).to_f32())
+    s.step(mut io)
+    assert s.harm[11] > s.harm[10] && s.harm[10] > s.harm[9]
 }

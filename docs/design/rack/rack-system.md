@@ -187,7 +187,7 @@ Row 1: OXYGEN 0, TIDE 12, MUTATION 20, SUTURE 36; gap 48…59 (12 HP); BLEED 60,
 ### 5.3 Smoothing
 
 - Every **knob** (not stepped knob) has a smoother in the engine. The smoother works on the panel value, before the mapping formula of the module is applied:
-  s[n] = s[n−1] + a · (target − s[n−1]), a = 1 − exp(−1 / (0.005 · fs)) (one-pole low-pass, time constant 5 ms).
+  s[n] = s[n−1] + a · (target − s[n−1]), a = 1 − exp(−1 / (0.005 · fs)) (one-pole low-pass, time constant 5 ms). Once |target − s| is below 10⁻⁵ of the control's range, s is set to the target exactly.
 - All formulas in the module specifications use the smoothed value. u always means the normalised smoothed value.
 - **Stepped knobs, selectors, steppers and toggles** are not smoothed; a new value takes effect on the next sample.
 - When a module is mounted or a patch is loaded, each smoother state is set to its target (no glide from a previous value).
@@ -288,7 +288,7 @@ The procedure terminates because each pass removes at least one edge from every 
 
 For each sample, for each module in evaluation order:
 
-1. For each input jack: if unpatched, use the normalled value (0 V unless specified). If patched by a direct cable, use the source output's value computed earlier in this sample. If patched by a delayed cable, use the source output's value from the previous sample (0 V on the first sample after the plan was built or the source was reset).
+1. For each input jack: if unpatched, use the normalled value (0 V unless specified). If patched by a direct cable, use the source output's value computed earlier in this sample. If patched by a delayed cable, use the source output's value from the previous sample (0 V on the first sample after the source was mounted, reset or ejected; a plan change alone does not interrupt it).
 2. Evaluate the module.
 3. Apply the output limit and the NaN rule (section 3.3).
 

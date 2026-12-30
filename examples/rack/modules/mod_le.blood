@@ -23,6 +23,13 @@ namespace example.rack.mod_le
 //   - Filter coefficients (AGE) and the record gain (DRIVE) are recomputed when their knob value
 //     changes, not every sample; the wow and flutter sines are skipped while WOBBLE is exactly 0
 //     (dm = 0 either way, the phases keep running). The results are identical.
+//   - The record saturator is the anti-aliased tanh of S8 (`example.rack.dsp.Adaa`), 10 · adaa(v / 10).
+//     For small signals it is the mean of this and the previous sample, i.e. half a sample of
+//     delay; the read position is 0.5 samples shorter to make up for it, so an echo still peaks
+//     exactly `ds` seconds after its input. Together they form the kernel
+//     [−1, 8, 18, 8, −1] / 32 around that point: −0.5 dB at 5 kHz, −2.5 dB at 10 kHz per pass.
+//   - `ds` takes the target time on the first sample after a reset (DS_INITIAL only until then),
+//     so a patch that loads with another TIME does not sweep the pitch of its first echoes.
 //   - One random number (hiss) is drawn every sample, also with AGE at 0, so the hiss sequence
 //     does not depend on the AGE history.
 
@@ -50,6 +57,10 @@ pub struct State {
     pub clock_meter: example.rack.dsp.ClockMeter
     clk: example.rack.dsp.Schmitt
     pub rng: example.rack.dsp.Rng
+    /// Anti-aliased record saturator (S8 ADAA).
+    adaa: example.rack.dsp.Adaa
+    /// The next sample is the first one after a reset: `ds` starts at the target time.
+    first: bool
     a_ds: f64
     inc_w: f64
     inc_f: f64
@@ -78,6 +89,8 @@ pub fn State.new(sample_rate: f64) -> State {
         clock_meter: example.rack.dsp.ClockMeter.new(0.0)
         clk: example.rack.dsp.Schmitt.new()
         rng: example.rack.dsp.Rng.new(1u32)
+        adaa: example.rack.dsp.Adaa.new()
+        first: true
         a_ds: example.rack.dsp.smooth_coeff(0.15, sample_rate)
         inc_w: 0.6 / sample_rate
         inc_f: 7.3 / sample_rate
@@ -105,6 +118,8 @@ pub fn State.reset(mut s: State, seed: u32) {
     s.clock_meter = example.rack.dsp.ClockMeter.new(0.0)
     s.clk = example.rack.dsp.Schmitt.new()
     s.rng = example.rack.dsp.Rng.for_module("le", seed, 0u32)
+    s.adaa = example.rack.dsp.Adaa.new()
+    s.first = true
     s.locked = false
     s.ratio_ix = 0u32
 }
@@ -171,7 +186,12 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
         free_time(tu)
     }
 
-    // 4. Tape inertia (150 ms)
+    // 4. Tape inertia (150 ms). The first sample after a reset starts at the target, so a patch
+    // that loads with another TIME does not sweep the pitch of its first echoes.
+    if s.first {
+        s.first = false
+        s.ds = tt
+    }
     s.ds = s.ds + s.a_ds * (tt - s.ds)
 
     // 5. Wow and flutter
@@ -185,8 +205,9 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
 
     s.dm = dm
 
-    // 6. Read
-    let d = (s.ds + dm) * s.fs
+    // 6. Read. The record saturator delays by half a sample (ADAA), which is taken off here so
+    // that an echo arrives after exactly `ds` seconds.
+    let d = (s.ds + dm) * s.fs - 0.5
     let r = s.tape.read_hermite(if d > 4.0 { d } else { 4.0 })
 
     // 7. Playback filter
@@ -197,7 +218,7 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     // 8. Record
     let x = io.v[example.rack.tables.LE_IN_IN].to_f64()
     let hiss = s.hiss_amp * s.rng.rnd2()
-    s.tape.write(example.rack.dsp.sat(s.gd * x + 1.1 * fu * w + hiss, 10.0))
+    s.tape.write(10.0 * s.adaa.step((s.gd * x + 1.1 * fu * w + hiss) / 10.0))
 
     // 9. Outputs
     let mx = io.u[example.rack.tables.LE_K_MIX].to_f64()

@@ -20,8 +20,21 @@ namespace example.rack.mod_pl
 //
 // Readings of the spec where it leaves room (also listed in the implementation report):
 //   · First sample after `reset`: the selected engine is initialised ("selected"), which for PLUCK
-//     with TRIG unpatched plucks the string; `fi` keeps its initial value 1 (no fade-in). Every
-//     later engine change sets `fi` = 0.
+//     with TRIG unpatched plucks the string; `fi` keeps its initial value 1 (no fade-in).
+//
+// Changes against the spec text (click and alias fixes; the spec changes are listed in the review):
+//   · Engine change: the running engine first fades out (`fi` falls by 1 / (0.005 · fs) per sample
+//     while S(pl.eng) differs from the running engine); when `fi` reaches 0 the new engine is
+//     initialised and fades in over 5 ms. Setting `fi` = 0 at once cut the old engine from full
+//     level to silence in one sample (a 4 V step on a 5 V sine). `s.eng` (display d1) is the
+//     running engine, so it follows the stepper up to 5 ms late.
+//   · FOLDED and IRON FM limit their index with the pitch so that the highest strong partial
+//     stays below 1.5 · fs, where the S9 decimator still removes its alias:
+//       fold gain ≤ max(π / 2, (1.5 · fs / f0 − 2) / (1 + 2a))
+//       FM index  ≤ max(0, (1.5 · fs − f0) / (R · f0) − 1)
+//     At 44.1 kHz and above this changes nothing below f0 = 2.1 kHz (FOLDED) and 1.3 kHz (IRON FM).
+//   · HARMONIC fades a harmonic out linearly between 0.405 · fs and 0.45 · fs instead of muting it
+//     at 0.45 · fs, so a pitch glide does not step the level of the remaining harmonics.
 //   · S4 limits an oscillator's increment to d ≤ 0.45. The master increment is ≤ 0.2 by
 //     construction; the derived increments of TWIN SAW (second saw), CHORD (voices up to 4 × inc)
 //     and SWARM are limited to 0.45 for both the polyBLEP and the phase advance.
@@ -147,7 +160,8 @@ pub struct State {
     m1: f64
     m2: f64
     pub ratio: f64
-    fm_index: f64
+    /// Modulation index in radians after the pitch-dependent limit.
+    pub fm_index: f64
     fm_fb: f64
     // ---- engine 2 FOLDED ----
     fold: f64
@@ -327,10 +341,15 @@ priv fn State.prepare(mut s: State, eng: i32, dec_u: f32) {
     if eng == ENG_TWIN {
         s.r2 = std.f64.exp2(a * a * a)
     } else if eng == ENG_FOLDED {
-        s.fold = 0.5 * PI * (1.0 + 5.0 * b)
+        // Fold gain, limited with the pitch: the partials of sin(g · x) reach about g · (1 + 2a) + 2
+        // times f0, and they have to stay below 1.5 · fs for the decimator to remove their alias.
+        let fold_max = std.f64.max(0.5 * PI, (1.5 * s.fs / f0 - 2.0) / (1.0 + 2.0 * a))
+        s.fold = std.f64.min(0.5 * PI * (1.0 + 5.0 * b), fold_max)
     } else if eng == ENG_FM {
         s.ratio = RATIOS[std.f64.floor(std.f64.min(a * 8.0, 7.0)).to_u64()]
-        s.fm_index = 6.0 * b * b
+        // Index, limited with the pitch (Carson: the sidebands reach f0 + (index + 1) · R · f0).
+        let index_max = std.f64.max(0.0, (1.5 * s.fs - f0) / (s.ratio * f0) - 1.0)
+        s.fm_index = std.f64.min(6.0 * b * b, index_max)
         s.fm_fb = 1.5 * c * 0.5
     } else if eng == ENG_THROAT {
         let v = 4.0 * b
@@ -353,7 +372,8 @@ priv fn State.prepare(mut s: State, eng: i32, dec_u: f32) {
             let hf = (h + 1u64).to_f64()
             let dh = hf - hc
             let amp = std.f64.exp(-(dh * dh) / wd) * (if (h & 1u64) == 0u64 { 1.0 } else { 1.0 - c })
-            if hf * f0 * (1.0 + s.beta) > lim { amp = 0.0 }
+            // Fade out over the last 10 % below the limit (0 at and above it).
+            amp = amp * example.rack.dsp.clamp((lim - hf * f0 * (1.0 + s.beta)) / (0.1 * lim), 0.0, 1.0)
             s.harm[h] = amp
             sum = sum + amp
             h = h + 1u64
@@ -523,7 +543,7 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     s.b = example.rack.dsp.clamp(io.u[K_COL].to_f64() + io.v[IN_COL].to_f64() / 10.0, 0.0, 1.0)
     s.c = example.rack.dsp.clamp(io.u[K_FLOW].to_f64() + io.v[IN_FLOW].to_f64() / 10.0, 0.0, 1.0)
     let es = io.s(K_ENG)
-    let eng = if es < 0i32 { 0i32 } else if es > 7i32 { 7i32 } else { es }
+    let want = if es < 0i32 { 0i32 } else if es > 7i32 { 7i32 } else { es }
 
     // 2. Pitch
     let voct = io.v[IN_VOCT].to_f64()
@@ -532,6 +552,31 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
         s.pitch_c = pitch
         s.hz = example.rack.dsp.pitch_hz(pitch)
     }
+
+    // 4. Engine change: fade the running engine out, then initialise the new one and fade it in.
+    //    (Before the pitch clamp, whose lower limit depends on the running engine.)
+    let selected = false
+    if s.eng < 0i32 {
+        // First sample after a reset: no fade.
+        s.eng = want
+        s.init_engine(want, voct)
+        s.dirty = true
+        selected = true
+    } else if want != s.eng {
+        s.fi = s.fi - s.fi_inc
+        // 1e-9: the sum of the decrements can miss 0 by a rounding error.
+        if s.fi < 1.0e-9 {
+            s.fi = 0.0
+            s.eng = want
+            s.init_engine(want, voct)
+            s.dirty = true
+            selected = true
+        }
+    } else {
+        s.fi = std.f64.min(1.0, s.fi + s.fi_inc)
+    }
+    let eng = s.eng
+
     let f0 = example.rack.dsp.clamp(s.hz, if eng == ENG_PLUCK { 20.0 } else { 8.0 }, s.f_max)
     s.f0 = f0
 
@@ -541,16 +586,6 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     s.gain = gain
     s.beta = io.u[K_FM].to_f64()
     let sb = io.u[K_SUB].to_f64()
-
-    // 4. Engine change
-    let selected = eng != s.eng
-    if selected {
-        if s.eng >= 0i32 { s.fi = 0.0 }
-        s.eng = eng
-        s.init_engine(eng, voct)
-        s.dirty = true
-    }
-    s.fi = std.f64.min(1.0, s.fi + s.fi_inc)
 
     // 5. Trigger
     let tr = s.trig.update(io.v[IN_TRIG].to_f64())

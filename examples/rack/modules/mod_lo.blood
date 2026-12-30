@@ -23,6 +23,14 @@ namespace example.rack.mod_lo
 // "with SPEED 100 %, REVERSE off, START 0 and LENGTH 100 it stays exactly under the play head".
 // (Using the ri of the previous sample would lay every overdub one sample early.)
 //
+// Seam window. The recording is a ring, and its last and first sample do not belong together.
+// Every read head is therefore multiplied by a gain that is 0 on that seam (ring index 0 = Lr)
+// and rises linearly to 1 over nf = min(5 ms, Lr / 4) samples on either side: a slice that
+// crosses or touches the seam dips to silence there instead of clicking, whatever FADE says.
+// The loop-point cross-fade is skipped when the slice is the whole recording (Ls = Lr): the
+// second head would then read the same samples as the main head (a + p − Ls ≡ a + p on the
+// ring) and the equal-power sum would only add a 3 dB swell.
+//
 // Buffer: floor(10 · fs) samples, allocated in `new`, stored as f32 like the delay lines of S6
 // (1.9 MB at 48 kHz). It is never cleared on the audio thread: a take starts with Lr = 0 and
 // every read and overdub write stays inside the Lr samples that this take has written, so old
@@ -134,6 +142,13 @@ priv fn State.read(s: State, i: f64) -> f64 {
     ((c3 * t + c2) * t + c1) * t + y0
 }
 
+/// Gain of a read head at ring index `i`: 0 on the seam between the last and the first recorded
+/// sample, 1 from `nf` samples away.
+priv fn seam_gain(i: f64, lr: f64, nf: f64) -> f64 {
+    let d = if i < lr - i { i } else { lr - i }
+    if d >= nf { 1.0 } else { d / nf }
+}
+
 /// Start of a new take (transition table, row 1).
 priv fn State.begin_take(mut s: State) {
     s.st = ST_RECORD
@@ -200,13 +215,15 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
         // 6. Read
         let rev = io.on(example.rack.tables.LO_K_REV)
         let pos = a + (if rev { ls - s.p } else { s.p })
-        let main = s.read(pos)
         s.ri = fmod_pos(pos, lrf)
+        let nf = std.f64.min(RAMP_T * s.fs, 0.25 * lrf)
+        let main = s.read(pos) * seam_gain(s.ri, lrf, nf)
         let yl = main
-        if f >= 1.0 && s.p > ls - f {
+        if f >= 1.0 && s.p > ls - f && ls < lrf {
             let t = (s.p - (ls - f)) / f
             let q = s.p - ls
-            let pre = s.read(a + (if rev { ls - q } else { q }))
+            let ppos = a + (if rev { ls - q } else { q })
+            let pre = s.read(ppos) * seam_gain(fmod_pos(ppos, lrf), lrf, nf)
             yl = example.rack.dsp.ep_l(t) * main + example.rack.dsp.ep_r(t) * pre
         }
         // 7. Play gain

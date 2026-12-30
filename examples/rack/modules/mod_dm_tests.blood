@@ -55,6 +55,8 @@ priv fn run(mut s: example.rack.mod_dm.State, mut io: example.rack.engine.Io, n:
 
 // ----------------------------------------------------------------------------
 // Reference: the algorithm of the spec written out step by step, without any caching.
+// It includes the retrigger de-click offset dk (τ = 2 ms) of step 2; the 1e−9 envelope floor is
+// far below the comparison tolerance and is left out.
 // ----------------------------------------------------------------------------
 
 priv struct Ref {
@@ -71,12 +73,13 @@ priv struct Ref {
     tp: i32
     rng: example.rack.dsp.Rng
     h: bool
+    dk: f64
 }
 
 priv fn Ref.new(seed: u32, ty: i32) -> Ref {
     Ref {
         e1: 0.0, e2: 0.0, ep: 0.0, ec: 0.0, ph1: 0.0, ph2: 0.0, phh: [0.0; 6], gv: 0.6, lp: 0.0,
-        svf: example.rack.dsp.Svf.new(), tp: ty, rng: example.rack.dsp.Rng.for_module("dm", seed, 0u32), h: false,
+        svf: example.rack.dsp.Svf.new(), tp: ty, rng: example.rack.dsp.Rng.for_module("dm", seed, 0u32), h: false, dk: 0.0,
     }
 }
 
@@ -91,6 +94,7 @@ priv fn Ref.step(mut r: Ref, io: example.rack.engine.Io) -> f64 {
         r.ec = 0.0
         r.lp = 0.0
         r.svf = example.rack.dsp.Svf.new()
+        r.dk = 0.0
         r.tp = ty
     }
     // 2
@@ -98,6 +102,16 @@ priv fn Ref.step(mut r: Ref, io: example.rack.engine.Io) -> f64 {
     let tv = io.v[TRIG].to_f64()
     if tv > 2.0 { r.h = true } else if tv < 1.0 { r.h = false }
     if r.h && !was {
+        // the value the sines have reached, scaled to the new hit gain, lives on as the offset dk
+        let g = r.gv / (0.6 + 0.4 * example.rack.dsp.clamp(io.v[ACC].to_f64() / 10.0, 0.0, 1.0))
+        if ty == 0i32 {
+            r.dk = g * (r.dk + std.f64.sin(example.rack.dsp.TAU * r.ph1) * r.e1)
+            r.lp = r.lp * g
+        } else if ty == 1i32 {
+            r.dk = g * (r.dk + (0.6 * std.f64.sin(example.rack.dsp.TAU * r.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * r.ph2)) * r.e2)
+        } else {
+            r.dk = 0.0
+        }
         r.e1 = 1.0
         r.e2 = 1.0
         r.ep = 1.0
@@ -132,7 +146,7 @@ priv fn Ref.step(mut r: Ref, io: example.rack.engine.Io) -> f64 {
         t1 = 0.05 * std.f64.pow(20.0, dc)
         t2 = t1
         let f = std.f64.min(55.0 * std.f64.pow(2.0, pv) * (1.0 + 6.0 * pn * r.ep), 0.45 * fs)
-        let body = std.f64.sin(example.rack.dsp.TAU * r.ph1) * r.e1
+        let body = std.f64.sin(example.rack.dsp.TAU * r.ph1) * r.e1 + r.dk
         r.ph1 = example.rack.dsp.frac(r.ph1 + f / fs)
         let click = 0.5 * sn * nz * r.ec
         let fc = std.f64.min(200.0 * std.f64.pow(100.0, tn), 0.45 * fs)
@@ -144,7 +158,7 @@ priv fn Ref.step(mut r: Ref, io: example.rack.engine.Io) -> f64 {
         tpp = 0.012
         let f1 = std.f64.min(185.0 * std.f64.pow(2.0, pv) * (1.0 + 0.5 * pn * r.ep), 0.45 * fs)
         let f2 = std.f64.min(1.62 * f1, 0.45 * fs)
-        let tone = (0.6 * std.f64.sin(example.rack.dsp.TAU * r.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * r.ph2)) * r.e2
+        let tone = (0.6 * std.f64.sin(example.rack.dsp.TAU * r.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * r.ph2)) * r.e2 + r.dk
         r.ph1 = example.rack.dsp.frac(r.ph1 + f1 / fs)
         r.ph2 = example.rack.dsp.frac(r.ph2 + f2 / fs)
         let fc = std.f64.min(1000.0 * std.f64.pow(6.0, tn), 0.45 * fs)
@@ -166,6 +180,7 @@ priv fn Ref.step(mut r: Ref, io: example.rack.engine.Io) -> f64 {
     r.e2 = r.e2 * std.f64.exp(-1.0 / (t2 * fs))
     r.ep = r.ep * std.f64.exp(-1.0 / (tpp * fs))
     r.ec = r.ec * std.f64.exp(-1.0 / (tc * fs))
+    r.dk = r.dk * std.f64.exp(-1.0 / (0.002 * fs))
     out
 }
 
@@ -661,5 +676,82 @@ test "dm_output_stays_inside_10_v_and_finite_at_every_extreme_and_reset_restores
     assert s.ph1 == 0.0 && s.ph2 == 0.0 && s.phh[5] == 0.0
     example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
     s.step(mut io)
+    assert io.o[OUT] == 0.0f32
+}
+
+/// KICK, TONE 100 (low-pass open), SNAP 0 (no click noise): a hit, `gap` samples, a second hit with
+/// accent `acc2`. Returns (largest step of OUT in the 2000 samples before the second hit, largest
+/// step in the three samples from the second hit on).
+priv fn retrigger_step(decay: f32, gap: u64, acc2: f32) -> (f64, f64) {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_DECAY, decay)
+    setk(mut io, K_TONE, 100.0f32)
+    setk(mut io, K_SNAP, 0.0f32)
+    let prev = 0.0
+    let before = 0.0
+    let i = 0u64
+    while i < gap {
+        tick(mut s, mut io, if i < 48u64 { 10.0f32 } else { 0.0f32 })
+        let o = io.o[OUT].to_f64()
+        if i + 2000u64 > gap && std.f64.abs(o - prev) > before { before = std.f64.abs(o - prev) }
+        prev = o
+        i = i + 1u64
+    }
+    example.rack.testkit.patch_in(mut io, ACC, acc2)
+    let at_hit = 0.0
+    i = 0u64
+    while i < 3u64 {
+        tick(mut s, mut io, 10.0f32)
+        let o = io.o[OUT].to_f64()
+        if std.f64.abs(o - prev) > at_hit { at_hit = std.f64.abs(o - prev) }
+        prev = o
+        i = i + 1u64
+    }
+    (before, at_hit)
+}
+
+test "dm_retrigger_on_a_ringing_kick_does_not_step" {
+    // DECAY 50: τ = 0.224 s, so 125 ms after a hit the body still rings at 57 %. Restarting the
+    // sine at phase 0 alone would step OUT by up to 1.5 V (measured 1.52 / 0.84 / 0.26 V for the
+    // three gaps); with the de-click offset the hit sample continues from the old value and the
+    // largest step is the slope of the new 220 Hz sweep start.
+    let gaps: [u64; 3] = [6000u64, 6100u64, 6200u64]
+    let j = 0u64
+    while j < 3u64 {
+        let (before, at_hit) = retrigger_step(50.0f32, gaps[j], 0.0f32)
+        assert before > 0.005 && before < 0.03                              // the ringing 55 Hz body
+        assert at_hit < 0.25
+        j = j + 1u64
+    }
+    // the same with the accent going from 0 V to 10 V at the second hit (hit gain 0.6 → 1.0):
+    // offset and low-pass state are rescaled, so the louder hit does not step either
+    let (_, loud) = retrigger_step(50.0f32, 6000u64, 10.0f32)
+    assert loud < 0.4
+    // a hit from silence has no offset
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(SNARE)
+    hit(mut s, mut io)
+    assert s.dk == 0.0
+    // a SNARE retrigger carries its two sines over the same way
+    run(mut s, mut io, 300u64)
+    hit(mut s, mut io)
+    assert s.dk != 0.0
+    run(mut s, mut io, 2400u64)                                           // 25 time constants of 2 ms
+    assert s.dk == 0.0
+}
+
+test "dm_envelopes_reach_exactly_zero_and_the_idle_voice_is_silent" {
+    // KICK, DECAY 0: τ = 0.05 s. e1 passes 1e−9 after 20.7 τ = 49 700 samples and is then exactly 0.
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_DECAY, 0.0f32)
+    hit(mut s, mut io)
+    run(mut s, mut io, 48000u64)
+    assert s.e1 > 0.0
+    run(mut s, mut io, 2000u64)
+    assert s.e1 == 0.0 && s.e2 == 0.0 && s.ep == 0.0 && s.ec == 0.0
+    // the low-pass tail follows; the output is exactly 0 V in the end
+    run(mut s, mut io, 48000u64)
     assert io.o[OUT] == 0.0f32
 }

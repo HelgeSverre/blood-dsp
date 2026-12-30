@@ -13,7 +13,7 @@ namespace example.rack.mod_cl
 //             CL_K_SCAB   knob 0..100     window taper α = 1 − 0.95 · sc, timing jitter ±90 % · sc
 //             CL_K_PITCH  knob −12..12 st playback rate rt = 2^(K / 12)
 //             CL_K_BLEND  knob 0..100 %   dry/wet; forced to 1 while frozen
-//             CL_K_FRZ    toggle          recording stops (OR with the FREEZE input)
+//             CL_K_FRZ    toggle          recording fades out in 5 ms and stops (OR with the FREEZE input)
 //   inputs    CL_IN_IN, CL_IN_POS (p = clamp(u + V/10, 0, 1)), CL_IN_FRZ, CL_IN_SIZE (z likewise)
 //   outputs   CL_OUT_OUTL, CL_OUT_OUTR: (1 − bs) · input + bs · grain sum
 //   traces    io.trace[0] = O(cl.outl)
@@ -24,11 +24,18 @@ namespace example.rack.mod_cl
 //   - A grain that is skipped because all 32 voices are busy draws no pan random number (the
 //     interval random number is always drawn).
 //   - `bs` starts at u(cl.blend) of the first sample after a reset (reset has no control values).
+//   - Record gain. Freezing fades the recorded signal to 0 over 5 ms (linear) and only then stops
+//     the write index; un-freezing fades it back in over 5 ms. The sample before the stop and the
+//     sample after the restart are therefore both (near) 0 V, so the buffer has no step at the
+//     splice that later grains would replay as a click. Not frozen and fully faded in, the buffer
+//     receives V(cl.in) unchanged.
 //   - The per-grain constants 1 / (Ng − 1) and 2π / α are latched with the grain, and Gs, ov and
 //     rt are recomputed only when SIZE, DENSITY or PITCH change. The results are identical.
 
 /// Record buffer length B in seconds.
 pub const BUFFER_SECONDS: f64 = 4.0
+/// Length of the record-gain ramp around a freeze, in seconds.
+pub const RECORD_FADE: f64 = 0.005
 /// Number of grain voices.
 pub const VOICES: u64 = 32u64
 
@@ -38,6 +45,8 @@ pub struct State {
     pub buf: Vec<f32>
     /// Write index `wi`.
     pub wi: u64
+    /// Record gain `rg`: 1 while recording, ramps to 0 in 5 ms when frozen (the write index stops at 0).
+    pub rg: f64
     /// Scheduler countdown `cd` in samples.
     pub cd: f64
     /// Smoothed blend `bs`.
@@ -80,6 +89,7 @@ pub fn State.new(sample_rate: f64) -> State {
         fs: sample_rate
         buf: Vec.filled<f32>(n, 0.0f32)
         wi: 0u64
+        rg: 1.0
         cd: 0.0
         bs: 0.0
         bs_seen: false
@@ -117,6 +127,7 @@ pub fn State.reset(mut s: State, seed: u32) {
         i = i + 1u64
     }
     s.wi = 0u64
+    s.rg = 1.0
     s.cd = 0.0
     s.bs = 0.0
     s.bs_seen = false
@@ -198,9 +209,13 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     let fz = io.on(example.rack.tables.CL_K_FRZ) || s.frz.h
     s.fz = fz
 
-    // 3. Record
-    if !fz {
-        s.buf[s.wi] = x_in
+    // 3. Record. The record gain ramps over 5 ms around a freeze, so the buffer is at 0 V on both
+    //    sides of the point where the write index stopped.
+    s.rg = example.rack.dsp.ramp(s.rg, if fz { 0.0 } else { 1.0 }, RECORD_FADE, fs)
+    // The sum of the ramp steps can miss 0 by a rounding error.
+    if fz && s.rg < 1.0e-9 { s.rg = 0.0 }
+    if s.rg > 0.0 {
+        s.buf[s.wi] = if s.rg >= 1.0 { x_in } else { (s.rg * x_in.to_f64()).to_f32() }
         s.wi = s.wi + 1u64
         if s.wi >= len { s.wi = 0u64 }
     }

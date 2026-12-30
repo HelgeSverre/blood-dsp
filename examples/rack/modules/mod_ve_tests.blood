@@ -44,13 +44,13 @@ priv fn gain_at(mut io: example.rack.engine.Io, freq: f64) -> f64 {
 }
 
 /// |H(f)| of the S5 TPT SVF (bilinear transform of the analog prototype, pre-warped at fc),
-/// times the cos(π·f/fs) of the half-sample ADAA stage in its linear range.
+/// times the gain of the saturator stage in its linear range (`pre_gain`).
 priv fn svf_mag(mode: i32, freq: f64, fc: f64, q: f64) -> f64 {
     let w = std.f64.tan(example.rack.dsp.PI * freq / FS) / std.f64.tan(example.rack.dsp.PI * fc / FS)
     let k = 1.0 / q
     let den = std.f64.sqrt((1.0 - w * w) * (1.0 - w * w) + k * k * w * w)
     let num = if mode == 0i32 { 1.0 } else if mode == 1i32 { w } else { w * w }
-    std.f64.cos(example.rack.dsp.PI * freq / FS) * num / den
+    pre_gain(freq) * num / den
 }
 
 /// Runs a constant voltage through the LOW response until it settles; returns OUT.
@@ -62,6 +62,27 @@ priv fn dc_out(mut io: example.rack.engine.Io) -> f64 {
         i = i + 1u32
     }
     io.o[OUT].to_f64()
+}
+
+/// Small-signal gain of the saturator stage: the ADAA's two-sample average cos(π·f/fs) times
+/// its compensator |1.5 / (1 + 0.5 z⁻¹)| = 1.5 / sqrt(1.25 + cos(2π·f/fs)).
+priv fn pre_gain(freq: f64) -> f64 {
+    let w = example.rack.dsp.TAU * freq / FS
+    std.f64.cos(0.5 * w) * 1.5 / std.f64.sqrt(1.25 + std.f64.cos(w))
+}
+
+test "ve_saturator_stage_is_flat_within_1_db_to_15_khz_at_drive_0" {
+    // without the compensator the stage loses 2.0 dB at 10 kHz and 5.1 dB at 15 kHz
+    assert pre_gain(1000.0) > 0.999 && pre_gain(1000.0) < 1.001
+    assert pre_gain(10000.0) > 0.96
+    assert pre_gain(15000.0) > 0.88
+    // HIGH with CUTOFF 0 is flat up there, so the module's gain is the stage's gain
+    let io = io_clean()
+    set(mut io, MODE, 2.0f32)
+    set(mut io, example.rack.tables.VE_K_CUT, 0.0f32)
+    set(mut io, RES, 15.0f32)
+    assert near(gain_at(mut io, 10000.0), pre_gain(10000.0), 0.02)
+    assert gain_at(mut io, 10000.0) > 0.94
 }
 
 test "ve_cutoff_knob_is_20_hz_times_1000_pow_u_clamped_to_0_45_fs" {
@@ -90,7 +111,7 @@ test "ve_resonance_is_q_0_5_times_100_pow_r_and_all_responses_have_gain_q_at_fc"
     // RES 35 (default): Q = 0.5 · 100^0.35 = 2.50594
     let q = 0.5 * std.f64.pow(100.0, 0.35)
     assert near(q, 2.50594, 1.0e-5)
-    let adaa = std.f64.cos(example.rack.dsp.PI * fc / FS)
+    let adaa = pre_gain(fc)
     let m = 0u64
     while m < 3u64 {
         let io = io_clean()
@@ -236,7 +257,7 @@ test "ve_cutoff_cv_attenuverter_and_keyboard_tracking_are_in_octaves_per_volt" {
     set(mut io_m, MODE, 1.0f32)
     example.rack.testkit.patch_in(mut io_m, example.rack.tables.VE_IN_CUT, 2.5f32)
     let q = 0.5 * std.f64.pow(100.0, 0.35)
-    assert near(gain_at(mut io_m, 2.0 * fb), q * std.f64.cos(example.rack.dsp.PI * 2.0 * fb / FS), 0.01)
+    assert near(gain_at(mut io_m, 2.0 * fb), q * pre_gain(2.0 * fb), 0.01)
 }
 
 test "ve_unpatched_is_silent_and_mode_switch_shares_one_state" {
@@ -261,6 +282,7 @@ test "ve_unpatched_is_silent_and_mode_switch_shares_one_state" {
     let k = 1.0 / (0.5 * std.f64.pow(100.0, 0.35))
     let rng = example.rack.dsp.Rng.new(5u32)
     let prev = 0.0
+    let comp = 0.0
     i = 0u32
     while i < 2000u32 {
         let x = 0.2 * rng.rnd2()
@@ -272,7 +294,9 @@ test "ve_unpatched_is_silent_and_mode_switch_shares_one_state" {
         c.step(mut io_h)
         let xf = x.to_f32().to_f64()
         // ADAA in its linear range is the mean of this and the previous input sample
-        let xs = 10.0 * std.f64.tanh(0.5 * (xf + prev) / 10.0)
+        // followed by the treble compensator 1.5 / (1 + 0.5 z⁻¹)
+        comp = 1.5 * std.f64.tanh(0.5 * (xf + prev) / 10.0) - 0.5 * comp
+        let xs = 10.0 * comp
         let sum = io_l.o[OUT].to_f64() + io_h.o[OUT].to_f64() + k * io_b.o[OUT].to_f64()
         assert example.rack.testkit.approx(sum, xs, 2.0e-4)
         prev = xf

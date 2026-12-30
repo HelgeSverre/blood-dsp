@@ -31,6 +31,22 @@ namespace example.rack.mod_bl
 //     little level per pass at high amplitudes (0.2 % at 1 V, 6 % at 5 V) and settles; it does not
 //     circulate strictly "without loss" as the Edge cases section says.
 //
+// Changes against the spec text (click and tone fixes; the spec changes are listed in the review):
+//   - FREEZE is a cross-fade, not a switch. With hold = 1 − ig (the 5 ms input-gain ramp), the
+//     damping coefficient is ad + hold · (1 − ad), the line gain g_i + hold · (1 − g_i) and the
+//     shimmer share ig · u(bl.shim). Switching them in one sample wrote a step into the lines that
+//     the frozen loop then kept.
+//   - While frozen the lines settle on whole-sample delays and the line modulation fades out
+//     (both with the 50 ms length smoothing): the length target is rounded to whole samples and
+//     the modulation depth target is 0. A linear read at a fractional, moving delay is a low-pass
+//     on every pass, which removed the highs of a held tail within seconds (5 kHz: −22 dB after
+//     3 s). A read at a whole-sample delay is exact, so the held tail keeps its spectrum.
+//   - The modulation depth is smoothed with the 50 ms length coefficient, so a MODE change no
+//     longer jumps the read positions (up to 39 samples between PLATE and VOID at 48 kHz).
+//   - Each pitch shifter is fed through a 12 dB/oct low-pass at min(7000 Hz, 0.15 · fs): the taps
+//     read at double speed, so everything above fs / 4 in their input folds back as an
+//     inharmonic alias. The un-shifted feedback is not filtered.
+//
 // Efficiency (results identical to the per-sample formulas up to rounding):
 //   - The eight line LFOs sin(2π · ph_i) are rotating phasors (4 multiplications each) instead of
 //     eight sin() calls. They start at ph_i = i / 8 and advance before use, as step 5 says.
@@ -38,6 +54,8 @@ namespace example.rack.mod_bl
 //     (gain_1 = 0.5 − 0.5 · cos(2π · (ψ + 0.5)) = 0.5 + 0.5 · cos(2π · ψ)).
 //   - T60, the damping coefficient and the line gains g_i are recomputed only when DECAY (knob or
 //     CV), the mode, DAMP or a smoothed length changes.
+//   - Not frozen (ig = 1) every cross-fade term above is exactly 0, so the unfrozen network is
+//     the per-sample formula of the spec, apart from the shimmer low-pass.
 
 pub const DIFF_MS_L: [f64; 4] = [4.77, 3.59, 12.73, 9.31]
 pub const DIFF_MS_R: [f64; 4] = [5.03, 3.89, 11.87, 9.79]
@@ -56,6 +74,9 @@ pub const SIGN_L: [f64; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
 pub const SIGN_R: [f64; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]
 /// Pitch shifter window W in seconds.
 pub const PS_WINDOW: f64 = 0.060
+/// Low-pass in front of the pitch shifters: cutoff min(PS_LP_HZ, PS_LP_FS · fs), Butterworth Q.
+pub const PS_LP_HZ: f64 = 7000.0
+pub const PS_LP_FS: f64 = 0.15
 /// −3 · ln(10) / 1000: g_i = exp(G_K · len_i / T60) = 10^(−3 · (len_i / 1000) / T60).
 priv const G_K: f64 = -0.006907755278982137
 
@@ -78,6 +99,8 @@ pub struct State {
     /// Smoothed line lengths len_i in ms.
     pub len: [f64; 8]
     len_seen: bool
+    /// Smoothed modulation depth in ms (0 while frozen).
+    pub depth: f64
     // Line LFOs as phasors: (lfo_c, lfo_s) = (cos, sin)(2π · ph_i), rotated by (rot_c, rot_s) per sample.
     lfo_c: [f64; 8]
     pub lfo_s: [f64; 8]
@@ -86,6 +109,10 @@ pub struct State {
     // Pitch shifters of lines 0 and 4.
     ps0: example.rack.dsp.Delay
     ps4: example.rack.dsp.Delay
+    // Anti-alias low-pass in front of each pitch shifter.
+    ps_lp0: example.rack.dsp.Svf
+    ps_lp4: example.rack.dsp.Svf
+    ps_lpc: example.rack.dsp.SvfCoef
     pub psi: f64
     psi_inc: f64
     ps_span: f64
@@ -151,12 +178,16 @@ pub fn State.new(sample_rate: f64) -> State {
         lp: [0.0; 8]
         len: [0.0; 8]
         len_seen: false
+        depth: MOD_DEPTH_MS[0]
         lfo_c: [1.0; 8]
         lfo_s: [0.0; 8]
         rot_c: rc
         rot_s: rs
         ps0: example.rack.dsp.Delay.new(0.1, fs)
         ps4: example.rack.dsp.Delay.new(0.1, fs)
+        ps_lp0: example.rack.dsp.Svf.new()
+        ps_lp4: example.rack.dsp.Svf.new()
+        ps_lpc: example.rack.dsp.SvfCoef.new(std.f64.min(PS_LP_HZ, PS_LP_FS * fs), 0.7071067811865476, fs)
         psi: 0.0
         psi_inc: 1.0 / (PS_WINDOW * fs)
         ps_span: PS_WINDOW * fs
@@ -201,6 +232,9 @@ pub fn State.reset(mut s: State, seed: u32) {
     s.fdn_w = 0u64
     s.lp = [0.0; 8]
     s.len_seen = false
+    s.depth = MOD_DEPTH_MS[0]
+    s.ps_lp0 = example.rack.dsp.Svf.new()
+    s.ps_lp4 = example.rack.dsp.Svf.new()
     i = 0u64
     while i < 8u64 {
         let a = example.rack.dsp.TAU * i.to_f64() / 8.0
@@ -333,12 +367,19 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
         let fd_max = 0.45 * fs
         s.ad = example.rack.dsp.lp1_coeff(if fd < fd_max { fd } else { fd_max }, fs)
     }
-    let ad = if fz { 1.0 } else { s.ad }
+    // FREEZE cross-fade: hold goes 0 → 1 with the 5 ms input-gain ramp. At hold = 0 the terms
+    // below are exactly the unfrozen values, at hold = 1 damping and decay are off.
+    let hold = 1.0 - s.ig
+    let ad = s.ad + hold * (1.0 - s.ad)
     let sz = 0.3 + 0.7 * io.u[example.rack.tables.BL_K_SIZE].to_f64()
-    let depth = MOD_DEPTH_MS[mode]
     let ms_to_samples = fs / 1000.0
     let dirty = s.g_dirty
     let first = !s.len_seen
+    // Modulation depth: smoothed (a MODE change does not jump the read positions) and 0 while
+    // frozen, so that the held lines are read at fixed whole-sample delays.
+    let depth_target = if fz { 0.0 } else { MOD_DEPTH_MS[mode] }
+    s.depth = if first { depth_target } else { s.depth + s.a_len * (depth_target - s.depth) }
+    let depth = s.depth
 
     // 5. to 7. Line reads, damping, decay
     let e: [f64; 8] = [0.0; 8]
@@ -346,7 +387,13 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     let wr = 0.0
     let i = 0u64
     while i < 8u64 {
-        let target = FDN_MS[mode * 8u64 + i] * sz
+        let target_ms = FDN_MS[mode * 8u64 + i] * sz
+        // Frozen: the nearest whole number of samples, where the linear read is exact.
+        let target = if fz {
+            example.rack.dsp.round_away(target_ms * ms_to_samples) / ms_to_samples
+        } else {
+            target_ms
+        }
         let len = if first { target } else { s.len[i] + s.a_len * (target - s.len[i]) }
         s.len[i] = len
         let c = s.lfo_c[i] * s.rot_c[i] - s.lfo_s[i] * s.rot_s[i]
@@ -360,7 +407,7 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
             s.g_len[i] = len
             s.g[i] = std.f64.exp(s.g_k * len)
         }
-        e[i] = if fz { s.lp[i] } else { s.g[i] * s.lp[i] }
+        e[i] = (s.g[i] + hold * (1.0 - s.g[i])) * s.lp[i]
         wl = wl + SIGN_L[i] * oi
         wr = wr + SIGN_R[i] * oi
         i = i + 1u64
@@ -379,12 +426,12 @@ pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
     let g1 = 0.5 + cg
     let d0 = s.ps_span * (1.0 - s.psi) + 2.0
     let d1 = s.ps_span * (1.0 - psi1) + 2.0
-    let sh = if fz { 0.0 } else { io.u[example.rack.tables.BL_K_SHIM].to_f64() }
+    let sh = s.ig * io.u[example.rack.tables.BL_K_SHIM].to_f64()
     // Reads before the write (S6): a tap at delay d returns x(n − d).
     let p0 = g0 * s.ps0.read_linear(d0) + g1 * s.ps0.read_linear(d1)
     let p4 = g0 * s.ps4.read_linear(d0) + g1 * s.ps4.read_linear(d1)
-    s.ps0.write(f[0])
-    s.ps4.write(f[4])
+    s.ps0.write(s.ps_lp0.step(f[0], s.ps_lpc).low)
+    s.ps4.write(s.ps_lp4.step(f[4], s.ps_lpc).low)
     f[0] = (1.0 - sh) * f[0] + sh * p0
     f[4] = (1.0 - sh) * f[4] + sh * p4
 

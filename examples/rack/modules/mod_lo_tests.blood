@@ -41,6 +41,23 @@ priv fn b(i: i64) -> f64 {
     example.rack.dsp.mod_i(i, LR.to_i64()).to_f64() * SLOPE
 }
 
+/// Seam window of a read head at ring index `i` (0 ≤ i < lr): 0 on the seam between the last and
+/// the first recorded sample, rising linearly to 1 over `nf` samples on either side.
+priv fn sg_of(i: f64, lr: f64, nf: f64) -> f64 {
+    let d = std.f64.min(i, lr - i)
+    std.f64.min(d / nf, 1.0)
+}
+
+/// Seam window of the ramp take: Lr = 4800, nf = min(5 ms · fs, Lr / 4) = 240.
+priv fn sg(i: i64) -> f64 {
+    sg_of(example.rack.dsp.mod_i(i, LR.to_i64()).to_f64(), LR.to_f64(), 240.0)
+}
+
+/// What a read head plays at index `i` of the ramp take: B[i] · seam window.
+priv fn bs(i: i64) -> f64 {
+    b(i) * sg(i)
+}
+
 /// Io for a whole-loop playback: START 0, LENGTH 100, FADE 0, SPEED 100, MIX 100.
 priv fn io_whole() -> example.rack.engine.Io {
     let io = example.rack.testkit.default_io(LO)
@@ -103,8 +120,8 @@ test "lo_record_then_play_loops_the_take_and_fires_a_1_ms_end_trigger_at_each_wr
         if k == 0u64 {
             assert s.st == example.rack.mod_lo.ST_PLAY && s.lr == LR
         }
-        // out = gp · B[k mod Lr]: the take, with a 5 ms fade-in at the start of playback
-        assert near(io.o[OUT], gp_at(k) * b(k.to_i64()), 1.0e-6)
+        // out = gp · B[k mod Lr] · seam window: the take, with a 5 ms fade-in at the start of playback
+        assert near(io.o[OUT], gp_at(k) * bs(k.to_i64()), 1.0e-6)
         assert io.trace[0] == io.o[OUT]
         // END: +10 V for N_trig = 48 samples from the sample on which the position wraps
         let m = k % LR
@@ -134,7 +151,9 @@ test "lo_a_take_shorter_than_64_samples_is_discarded" {
     while k < 640u64 {
         t.step(mut tio)
         assert t.st == example.rack.mod_lo.ST_PLAY && t.lr == 64u64
-        assert near(tio.o[OUT], gp_at(k) * (k % 64u64).to_f64() * SLOPE, 1.0e-6)
+        // seam window of a 64-sample take: nf = Lr / 4 = 16
+        let m = (k % 64u64).to_f64()
+        assert near(tio.o[OUT], gp_at(k) * m * SLOPE * sg_of(m, 64.0, 16.0), 1.0e-6)
         k = k + 1u64
     }
 }
@@ -177,7 +196,8 @@ test "lo_start_and_length_choose_the_slice_and_the_slice_wraps_around_the_record
     let k = 0u64
     while k < 7200u64 {
         s.step(mut io)
-        assert near(io.o[OUT], gp_at(k) * b(1200i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        assert near(io.o[OUT], gp_at(k) * bs(1200i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        assert sg(1200i64 + (k % 2400u64).to_i64()) == 1.0                 // this slice stays clear of the seam
         let m = k % 2400u64
         let high = k >= 2399u64 && (m == 2399u64 || m < 47u64)
         assert io.o[END] == (if high { 10.0f32 } else { 0.0f32 })
@@ -193,7 +213,9 @@ test "lo_start_and_length_choose_the_slice_and_the_slice_wraps_around_the_record
     k = 0u64
     while k < 4800u64 {
         w.step(mut wio)
-        assert near(wio.o[OUT], gp_at(k) * b(3600i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        // … through the seam window: silent on the seam (slice position 1200), full level 240 samples away
+        assert near(wio.o[OUT], gp_at(k) * bs(3600i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        if k == 1200u64 || k == 3600u64 { assert wio.o[OUT] == 0.0f32 }
         k = k + 1u64
     }
     assert near(w.display()[1], 0.0, 1.0e-6)
@@ -228,7 +250,7 @@ test "lo_speed_knob_and_1_v_per_octave_cv_set_the_rate_limited_to_one_sixteenth_
     let k = 0u64
     while k < 4800u64 {
         s.step(mut io)
-        assert near(io.o[OUT], gp_at(k) * b(2i64 * (k % 2400u64).to_i64()), 1.0e-6)
+        assert near(io.o[OUT], gp_at(k) * bs(2i64 * (k % 2400u64).to_i64()), 1.0e-6)
         let m = k % 2400u64
         let high = k >= 2399u64 && (m == 2399u64 || m < 47u64)
         assert io.o[END] == (if high { 10.0f32 } else { 0.0f32 })
@@ -240,7 +262,8 @@ test "lo_speed_knob_and_1_v_per_octave_cv_set_the_rate_limited_to_one_sixteenth_
     k = 0u64
     while k < 2000u64 {
         s.step(mut io)
-        if k >= 4u64 { assert near(io.o[OUT], 0.5 * k.to_f64() * SLOPE, 1.0e-6) }
+        // (index 0.5 · k is inside the seam window for the first 480 samples)
+        if k >= 4u64 { assert near(io.o[OUT], 0.5 * k.to_f64() * SLOPE * sg_of(0.5 * k.to_f64(), 4800.0, 240.0), 1.0e-6) }
         k = k + 1u64
     }
     assert s.p == 1000.0
@@ -292,10 +315,10 @@ test "lo_reverse_reads_the_slice_backwards_from_its_end" {
 /// One playback sample of the expected loop output with a cross-fade: slice start `a`, length `ls`,
 /// fade `f`, position `p` (forward).
 priv fn xfade_forward(a: i64, ls: i64, f: i64, p: i64) -> f64 {
-    let main = b(a + p)
+    let main = bs(a + p)
     if f >= 1i64 && p > ls - f {
         let t = (p - (ls - f)).to_f64() / f.to_f64()
-        let pre = b(a + p - ls)
+        let pre = bs(a + p - ls)
         return std.f64.cos(example.rack.dsp.PI * t / 2.0) * main + std.f64.sin(example.rack.dsp.PI * t / 2.0) * pre
     }
     main
@@ -336,13 +359,14 @@ test "lo_fade_crossfades_the_loop_point_with_equal_power" {
         assert near(io.o[OUT], xfade_forward(2400i64, 2400i64, 600i64, k.to_i64()), 1.0e-6)
         k = k + 1u64
     }
-    // FADE 0: a hard splice
+    // FADE 0: a hard splice. This slice ends on the seam of the recording, so its last 240 samples
+    // fade out in the seam window and the splice is from B[4799] / 240 up to B[2400]
     setk(mut io, K_FADE, 0.0f32)
     k = 0u64
     while k < 2401u64 {
         s.step(mut io)
-        assert near(io.o[OUT], b(2400i64 + (k % 2400u64).to_i64()), 1.0e-6)
-        if k == 2400u64 { assert near(io.o[OUT] - prev, b(2400i64) - b(4799i64), 1.0e-5) }
+        assert near(io.o[OUT], bs(2400i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        if k == 2400u64 { assert near(io.o[OUT] - prev, b(2400i64) - b(4799i64) / 240.0, 1.0e-5) }
         prev = io.o[OUT]
         k = k + 1u64
     }
@@ -362,10 +386,10 @@ test "lo_fade_in_reverse_uses_the_audio_just_after_the_slice_end" {
     while k < 4800u64 {
         s.step(mut io)
         let p = (k % 2400u64).to_i64()
-        let main = b(3600i64 - p)
+        let main = bs(3600i64 - p)
         let want = if p > 1200i64 {
             let t = (p - 1200i64).to_f64() / 1200.0
-            std.f64.cos(example.rack.dsp.PI * t / 2.0) * main + std.f64.sin(example.rack.dsp.PI * t / 2.0) * b(6000i64 - p)
+            std.f64.cos(example.rack.dsp.PI * t / 2.0) * main + std.f64.sin(example.rack.dsp.PI * t / 2.0) * bs(6000i64 - p)
         } else {
             main
         }
@@ -422,7 +446,7 @@ test "lo_overdub_at_dub_100_adds_the_input_under_the_play_head_with_5_ms_ramps" 
             else if q < 3000u64 { 1.0 }
             else if q < 3240u64 { (3239u64 - q).to_f64() / 240.0 }
             else { 0.0 }
-        assert near(io.o[OUT], b(q.to_i64()) + add, 2.0e-6)
+        assert near(io.o[OUT], bs(q.to_i64()) + add, 2.0e-6)              // (the overdub lies outside the seam window)
         q = q + 1u64
     }
 }
@@ -449,7 +473,7 @@ test "lo_overdub_below_dub_100_attenuates_the_old_audio_by_the_dub_value" {
     while q < LR {
         s.step(mut io)                                                    // second pass: reads what the first pass wrote
         let gd = if q == 0u64 { 0.0 } else if q < 241u64 { q.to_f64() / 240.0 } else { 1.0 }
-        assert near(io.o[OUT], b(q.to_i64()) * (1.0 - gd * 0.5) + gd * -2.0, 2.0e-6)
+        assert near(io.o[OUT], sg(q.to_i64()) * (b(q.to_i64()) * (1.0 - gd * 0.5) + gd * -2.0), 2.0e-6)
         q = q + 1u64
     }
     // a second layer at DUB 100 with 0 V input changes nothing
@@ -457,7 +481,7 @@ test "lo_overdub_below_dub_100_attenuates_the_old_audio_by_the_dub_value" {
     while q < LR {
         s.step(mut io)
         let gd = if q == 0u64 { 0.0 } else if q < 241u64 { q.to_f64() / 240.0 } else { 1.0 }
-        assert near(io.o[OUT], b(q.to_i64()) * (1.0 - gd * 0.5) + gd * -2.0, 2.0e-6)
+        assert near(io.o[OUT], sg(q.to_i64()) * (b(q.to_i64()) * (1.0 - gd * 0.5) + gd * -2.0), 2.0e-6)
         q = q + 1u64
     }
 }
@@ -491,7 +515,8 @@ test "lo_dub_below_0_5_starts_a_new_take_that_replaces_the_loop" {
     while k < 300u64 {
         s.step(mut io)
         assert s.lr == 100u64
-        assert near(io.o[OUT], gp_at(k) * 2.0, 1.0e-6)                    // the new take: 100 samples of 2 V
+        // the new take: 100 samples of 2 V through its seam window (nf = Lr / 4 = 25)
+        assert near(io.o[OUT], gp_at(k) * 2.0 * sg_of((k % 100u64).to_f64(), 100.0, 25.0), 1.0e-6)
         k = k + 1u64
     }
     // DUB 0.5 and above overdubs
@@ -530,7 +555,8 @@ test "lo_recording_ends_by_itself_after_10_seconds" {
     while k < 20000u64 {
         s.step(mut io)
         let g = std.f64.min((k.to_f64() + 1.0) / 5.0, 1.0)                // 5 ms = 5 samples at 1 kHz
-        assert near(io.o[OUT], g * (k % 10000u64).to_f64() * SLOPE, 1.0e-6)
+        let m = (k % 10000u64).to_f64()                                   // seam window: 5 ms = 5 samples
+        assert near(io.o[OUT], g * m * SLOPE * sg_of(m, 10000.0, 5.0), 1.0e-6)
         assert io.o[END] == (if k % 10000u64 == 9999u64 { 10.0f32 } else { 0.0f32 })
         assert s.st == example.rack.mod_lo.ST_PLAY
         k = k + 1u64
@@ -553,7 +579,7 @@ test "lo_play_gate_stops_with_a_5_ms_fade_freezes_the_position_and_restarts_on_a
     let k = 0u64
     while k < 1000u64 {
         s.step(mut io)
-        assert near(io.o[OUT], gp_at(k) * b(k.to_i64()), 1.0e-6)
+        assert near(io.o[OUT], gp_at(k) * bs(k.to_i64()), 1.0e-6)
         k = k + 1u64
     }
     // gate low: linear fade-out over 240 samples while the loop keeps running, then frozen and silent
@@ -578,7 +604,7 @@ test "lo_play_gate_stops_with_a_5_ms_fade_freezes_the_position_and_restarts_on_a
     k = 0u64
     while k < 600u64 {
         s.step(mut io)
-        assert near(io.o[OUT], std.f64.min(s.gp, 1.0) * b(k.to_i64()), 1.0e-6)
+        assert near(io.o[OUT], std.f64.min(s.gp, 1.0) * bs(k.to_i64()), 1.0e-6)
         if k < 239u64 { assert example.rack.testkit.approx(s.gp, (k.to_f64() + 1.0) / 240.0, 1.0e-6) }
         if k >= 240u64 { assert s.gp == 1.0 }
         k = k + 1u64
@@ -664,4 +690,68 @@ test "lo_reset_empties_the_looper_and_extreme_settings_stay_finite" {
         if s.st == example.rack.mod_lo.ST_OVERDUB { assert s.w < s.lr }
         i = i + 1u32
     }
+}
+
+/// Records `n` samples of v0 + i · slope with the RECORD toggle and stops the take.
+priv fn record_line(mut s: example.rack.mod_lo.State, mut io: example.rack.engine.Io, n: u64, v0: f64, slope: f64) {
+    setk(mut io, K_REC, 1.0f32)
+    let i = 0u64
+    while i < n {
+        example.rack.testkit.patch_in(mut io, IN, (v0 + i.to_f64() * slope).to_f32())
+        s.step(mut io)
+        i = i + 1u64
+    }
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    setk(mut io, K_REC, 0.0f32)
+}
+
+/// Plays a 1 s take of v0 + i · slope for 3 s with the given slice; returns (largest |out|, largest
+/// sample-to-sample step of out) after the first 1000 samples (the 5 ms play ramp is over).
+priv fn seam_case(start: f32, len: f32, fade: f32, v0: f64, slope: f64) -> (f64, f64) {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    setk(mut io, K_START, start)
+    setk(mut io, K_LEN, len)
+    setk(mut io, K_FADE, fade)
+    record_line(mut s, mut io, 48000u64, v0, slope)
+    let pk = 0.0
+    let dj = 0.0
+    let prev = 0.0
+    let i = 0u64
+    while i < 144000u64 {
+        s.step(mut io)
+        let o = io.o[OUT].to_f64()
+        if i > 1000u64 {
+            if std.f64.abs(o) > pk { pk = std.f64.abs(o) }
+            if std.f64.abs(o - prev) > dj { dj = std.f64.abs(o - prev) }
+        }
+        prev = o
+        i = i + 1u64
+    }
+    (pk, dj)
+}
+
+test "lo_the_seam_of_the_recording_never_clicks_when_fade_is_on" {
+    // A 1 s ramp 0 → 5 V: its end and its start are 5 V apart. Wherever the slice meets that seam
+    // the heads fade through 0 over 240 samples, so the largest step is the ramp-down 5 V / 240 =
+    // 0.021 V per sample. (Without the seam window each of these cases steps by 4.8 … 5.0 V.)
+    let slope = 5.0 / 48000.0
+    let (_, whole) = seam_case(0.0f32, 100.0f32, 100.0f32, 0.0, slope)    // whole take
+    let (_, from0) = seam_case(0.0f32, 50.0f32, 20.0f32, 0.0, slope)      // second head hands over on the seam
+    let (_, near0) = seam_case(1.0f32, 50.0f32, 20.0f32, 0.0, slope)      // second head crosses the seam mid-fade
+    let (_, wraps) = seam_case(70.0f32, 50.0f32, 20.0f32, 0.0, slope)     // slice wraps around the recording
+    assert whole < 0.03 && from0 < 0.03 && near0 < 0.03 && wraps < 0.03
+    // a slice that stays clear of the seam is not touched: only the cross-fade of two ramp pieces
+    let (_, clear) = seam_case(10.0f32, 50.0f32, 20.0f32, 0.0, slope)
+    assert clear < 0.003
+}
+
+test "lo_whole_take_loop_has_no_3_db_swell_before_the_loop_point" {
+    // 1 V DC, START 0, LENGTH 100: both heads would read the same sample, and cos + sin of the
+    // equal-power law peaks at 1.414. The cross-fade is skipped for Ls = Lr: the level stays 1 V
+    // and dips to 0 on the seam.
+    let (pk10, _) = seam_case(0.0f32, 100.0f32, 10.0f32, 1.0, 0.0)
+    let (pk100, _) = seam_case(0.0f32, 100.0f32, 100.0f32, 1.0, 0.0)
+    assert example.rack.testkit.approx(pk10, 1.0, 1.0e-6)
+    assert example.rack.testkit.approx(pk100, 1.0, 1.0e-6)
 }

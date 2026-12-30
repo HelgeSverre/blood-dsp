@@ -1045,7 +1045,7 @@ Transfer function of the folder for a normalised input s: F(s) = sin((π / 2) ·
 Red. T1: "FOLD". Trace: O(`wf.out`), window 0.02 s, range −5 … +5 V.
 
 ### Edge cases
-- Nothing patched: the folder input is 0; F(0) = sin(sy · π / 2) is a constant, which the DC blocker removes; the output settles to 0 V. Moving SYMM produces a short thump that decays with the 16 ms time constant of the DC blocker.
+- Nothing patched: the folder input is 0; F(0) = sin(sy · π / 2) is a constant, which the DC blocker removes; the output settles to 0 V. On the first sample after a reset the decimator memory and the DC blocker state are set to sin(sy · π / 2), so mounting the module or loading a patch with SYMM off centre is silent. Moving SYMM produces a short thump that decays with the 16 ms time constant of the DC blocker.
 - FOLD at 0 with a ±5 V input: no folding; the curve is a quarter sine (soft shaping, a 5 V sine keeps its peak and gains a small third harmonic).
 - Inputs above ±5 V fold more times than the count given in the Controls table; there is no input clamp.
 - A quiet input is folded less: the number of folds depends on input level times g, so the timbre follows the dynamics of the input.
@@ -1272,6 +1272,8 @@ State: buffer B of 10.0 s (mono; usable length Nmax = floor(10 · fs) samples, c
 
 Circular read R(i) for a fractional index i: j = floor(i); t = i − j; ym = B[(j − 1) mod `Lr`], y0 = B[j mod `Lr`], y1 = B[(j + 1) mod `Lr`], y2 = B[(j + 2) mod `Lr`]; result = the Hermite formula of S6 with these four values and t. The recording is treated as a ring of length `Lr`.
 
+Seam window: sg(i) = min(min(i, `Lr` − i) / nf, 1) for a ring index 0 ≤ i < `Lr`, with nf = min(0.005 · fs, `Lr` / 4) samples. The last and the first recorded sample do not belong together, so every read head is multiplied by sg of its ring index: it is silent on the seam and at full level nf samples away from it.
+
 Mode transitions:
 
 | Event | Condition | Action |
@@ -1290,10 +1292,10 @@ Per sample:
 4. Slice: a = u(`lo.start`) · `Lr`; Ls = max(K(`lo.len`) / 100 · `Lr`, 64); F = 0.5 · u(`lo.fade`) · Ls. If `p` ≥ Ls: `p` = `p` mod Ls.
 5. Retrigger: if patched(`lo.play`) and edge(`lo.play`): `p` = 0.
 6. Read. off(q) = q if S(`lo.rev`) is OFF, else Ls − q.
-   - main = R(a + off(`p`)); `ri` = (a + off(`p`)) mod `Lr`.
-   - If F ≥ 1 and `p` > Ls − F: t = (`p` − (Ls − F)) / F; pre = R(a + off(`p` − Ls)); yl = cos(π · t / 2) · main + sin(π · t / 2) · pre.
+   - `ri` = (a + off(`p`)) mod `Lr`; main = R(a + off(`p`)) · sg(`ri`).
+   - If F ≥ 1 and `p` > Ls − F and Ls < `Lr`: t = (`p` − (Ls − F)) / F; pre = R(a + off(`p` − Ls)) · sg((a + off(`p` − Ls)) mod `Lr`); yl = cos(π · t / 2) · main + sin(π · t / 2) · pre.
    - Else: yl = main.
-   The second read head plays the audio that lies just before the slice start (forward) or just after the slice end (reverse). At the wrap its position becomes the position of the main head, so the hand-over is continuous. The cross-fade is equal-power (X4).
+   The second read head plays the audio that lies just before the slice start (forward) or just after the slice end (reverse). At the wrap its position becomes the position of the main head, so the hand-over is continuous. The cross-fade is equal-power (X4). With Ls = `Lr` both heads would read the same samples, so there is no cross-fade.
 7. Play gain: ramp(`gp`, 1 if playOn else 0, 0.005 s) (X7). y = `gp` · yl.
 8. Advance: sp = clamp(K(`lo.speed`) / 100 · 2^V(`lo.speed`), 0.0625, 8). If playOn or `gp` > 0: `p` += sp; if `p` ≥ Ls: `p` −= Ls; fire the trigger pulse generator.
    Overdub write (after the reads of this sample): ramp(`gd`, 1 if `st` = OVERDUB else 0, 0.005 s). If `gd` > 0: B[`w`] = B[`w`] · (1 − `gd` · (1 − u(`lo.dub`))) + `gd` · V(`lo.in`); `w` = (`w` + 1) mod `Lr`.
@@ -1311,8 +1313,8 @@ Red. T1: "LOOP". T2: the mode: "EMPTY", "REC", "PLAY" or "DUB" (design decision;
 - A take shorter than 64 samples is discarded and the looper is EMPTY.
 - DUB at 0 with a loop present: recOn erases the loop and starts a new take. DUB at 1 or above: recOn overdubs.
 - DUB at 100: nothing is erased; repeated overdubs add up and can exceed ±12 V in the buffer (the buffer is not limited; the output is).
-- FADE at 0: the loop point is a hard splice and clicks unless the audio is continuous there. FADE at 100: the cross-fade covers the second half of the slice.
-- START + LENGTH beyond 100 %: the slice continues from the start of the recording.
+- FADE at 0: the loop point is a hard splice and clicks unless the audio is continuous there. The seam between the end and the start of the recording never clicks: a head within 5 ms of it is faded to 0, also with FADE at 0. FADE at 100: the cross-fade covers the second half of the slice.
+- START + LENGTH beyond 100 %: the slice continues from the start of the recording, with a 5 ms dip to silence at the seam.
 - START or LENGTH moved while playing: the slice boundaries move under the play head (smoothed over 5 ms); the position is wrapped into the new slice.
 - REVERSE toggled while playing: the read position mirrors inside the slice on the next sample (a click is possible).
 - SPEED: the combined knob and CV rate is limited to 1/16 … 8. Playback faster than 100 % is not band-limited and aliases for material with content above fs / (2 · sp).
@@ -1350,14 +1352,14 @@ Classic name: DRUM · HP: 12 · Category: SOURCES · Mock-up id: `dm`
 | `dm.out` OUT | audio (`a`) | ±10 V | The selected drum sound through a ±10 V soft limiter. |
 
 ### Algorithm
-State: envelopes `e1` = 0 (main), `e2` = 0 (secondary), `ep` = 0 (pitch), `ec` = 0 (click / attack); sine phases φ1 = 0, φ2 = 0; six square-wave phases φh[0 … 5] = 0; hit gain `gv` = 0.6; one LP1 state = 0 (KICK tone filter); one SVF (S5) with states 0 (SNARE and HAT filters); previous type `tp` = S(`dm.type`); one xorshift32 generator (stream 0); Schmitt state of TRIG.
+State: envelopes `e1` = 0 (main), `e2` = 0 (secondary), `ep` = 0 (pitch), `ec` = 0 (click / attack); sine phases φ1 = 0, φ2 = 0; six square-wave phases φh[0 … 5] = 0; hit gain `gv` = 0.6; one LP1 state = 0 (KICK tone filter); one SVF (S5) with states 0 (SNARE and HAT filters); previous type `tp` = S(`dm.type`); one xorshift32 generator (stream 0); Schmitt state of TRIG; de-click offset `dk` = 0.
 
-An envelope with time constant τ is updated at the end of each sample as e = e · exp(−1 / (τ · fs)). All envelopes start a hit at 1 (instant attack).
+An envelope with time constant τ is updated at the end of each sample as e = e · exp(−1 / (τ · fs)). All envelopes start a hit at 1 (instant attack). An envelope below 1e−9 is set to 0. `dk` decays the same way with τ = 0.002 s and is set to 0 once |`dk`| is below 1e−9.
 
 Common steps:
 
-1. Type change: if S(`dm.type`) ≠ `tp`: `e1` = `e2` = `ep` = `ec` = 0; clear the LP1 and SVF states; `tp` = S(`dm.type`). (The sound stops; the next trigger plays the new type.)
-2. Trigger: on edge(`dm.trig`): `e1` = `e2` = `ep` = `ec` = 1; φ1 = 0; φ2 = 0; `gv` = 0.6 + 0.4 · clamp(V(`dm.acc`) / 10, 0, 1). The square-wave phases are not reset.
+1. Type change: if S(`dm.type`) ≠ `tp`: `e1` = `e2` = `ep` = `ec` = 0; clear the LP1 and SVF states; `dk` = 0; `tp` = S(`dm.type`). (The sound stops; the next trigger plays the new type.)
+2. Trigger: on edge(`dm.trig`): g = `gv` / (0.6 + 0.4 · clamp(V(`dm.acc`) / 10, 0, 1)); KICK: `dk` = g · (`dk` + sin(2π · φ1) · `e1`) and the LP1 state is multiplied by g; SNARE: `dk` = g · (`dk` + (0.6 · sin(2π · φ1) + 0.4 · sin(2π · φ2)) · `e2`); HAT: `dk` = 0 (the value the sines had reached lives on as a decaying offset, scaled to the new hit gain). Then `e1` = `e2` = `ep` = `ec` = 1; φ1 = 0; φ2 = 0; `gv` = 0.6 + 0.4 · clamp(V(`dm.acc`) / 10, 0, 1). The square-wave phases are not reset.
 3. Pitch: pv = K(`dm.tune`) / 12 + clamp(V(`dm.voct`), −5, +5). Parameters: dc = u(`dm.decay`); pn = u(`dm.punch`); sn = u(`dm.snap`); tn = u(`dm.tone`). Noise: nz = rnd2() (one value per sample for every type).
 4. Model output x by S(`dm.type`) (sub-steps below).
 5. O(`dm.out`) = sat(5 · 1.25 · u(`dm.level`) · `gv` · x, 10) (S8).
@@ -1366,14 +1368,14 @@ Common steps:
 Type 0, KICK. Time constants: τ1 = 0.05 · 20^dc; τp = 0.025 s; τc = 0.002 s. `e2` is not used (τ2 = τ1).
 
 - K1. f = min(55 · 2^pv · (1 + 6 · pn · `ep`), 0.45 · fs).
-- K2. body = sin(2π · φ1) · `e1`; φ1 = frac(φ1 + f / fs). (A sine needs no anti-aliasing. The phase starts at 0 on each hit, so the waveform starts at 0 V.)
+- K2. body = sin(2π · φ1) · `e1` + `dk`; φ1 = frac(φ1 + f / fs). (A sine needs no anti-aliasing. The phase starts at 0 on each hit, so the waveform of a hit from silence starts at 0 V.)
 - K3. click = 0.5 · sn · nz · `ec`.
 - K4. x = LP1(fc) applied to (body + click), fc = min(200 · 100^tn, 0.45 · fs).
 
 Type 1, SNARE. Time constants: τ1 = 0.04 · 10^dc (noise); τ2 = 0.5 · τ1 (tone); τp = 0.012 s. `ec` is not used (τc = 0.002 s).
 
 - S1. f1 = min(185 · 2^pv · (1 + 0.5 · pn · `ep`), 0.45 · fs); f2 = min(1.62 · f1, 0.45 · fs).
-- S2. tone = (0.6 · sin(2π · φ1) + 0.4 · sin(2π · φ2)) · `e2`; φ1 = frac(φ1 + f1 / fs); φ2 = frac(φ2 + f2 / fs).
+- S2. tone = (0.6 · sin(2π · φ1) + 0.4 · sin(2π · φ2)) · `e2` + `dk`; φ1 = frac(φ1 + f1 / fs); φ2 = frac(φ2 + f2 / fs).
 - S3. hp = HIGH output of SVF(fc, Q = 0.7071) with input nz, fc = min(1000 · 6^tn, 0.45 · fs).
 - S4. x = (1 − 0.5 · sn) · tone + (0.4 + 0.6 · sn) · hp · `e1`.
 
@@ -1392,7 +1394,7 @@ Red. T1: the selected type name ("KICK", "SNARE" or "HAT"). Trace: O(`dm.out`), 
 
 ### Edge cases
 - Nothing patched: no trigger arrives and the output is 0 V.
-- Retrigger while sounding: the envelopes jump to 1 and the sine phases to 0; a KICK retriggered during its tail produces a step at the output of at most the current body level.
+- Retrigger while sounding: the envelopes jump to 1 and the sine phases to 0; the value the sines had reached decays as an offset over 2 ms, so the output does not step (apart from the new hit's noise).
 - ACCENT unpatched: every hit has the gain 0.6. ACCENT is read only on the trigger sample; later changes do not affect the running hit.
 - V/OCT is followed during the hit, so a pitch envelope or sequence can bend a sounding drum.
 - TUNE and V/OCT at their maxima: all frequencies are limited to 0.45 · fs; the HAT partials merge at the limit for very high settings.

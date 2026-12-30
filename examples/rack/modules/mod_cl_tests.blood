@@ -409,15 +409,23 @@ test "cl_freeze_stops_recording_forces_full_wet_in_5ms_and_keeps_playing" {
     run(mut s, mut io, 24000u64)
     assert s.wi == 24000u64
     assert s.display()[0] == 0.0f32
-    // FREEZE toggle on: the write index stops, the buffer is not written, blend fades to 1
+    // FREEZE toggle on: the record gain ramps to 0 over 5 ms (239 more samples are written, fading
+    // out), then the write index stops and the buffer is not written; blend fades to 1
     example.rack.testkit.set_k(mut io, CL, K_FRZ, 1.0f32)
-    io.v[IN] = -7.0f32
     run(mut s, mut io, 240u64)
-    assert s.wi == 24000u64
-    assert s.buf[23999] == 2.0f32 && s.buf[24000] == 0.0f32
+    let wf = s.wi
+    assert wf == 24239u64
+    assert s.rg == 0.0
+    assert s.buf[23999] == 2.0f32
+    assert near(s.buf[24000], 2.0 * 239.0 / 240.0, 1.0e-5)                          // first faded sample
+    assert near(s.buf[24119], 1.0, 1.0e-5)                                          // half way
+    assert near(s.buf[24238], 2.0 / 240.0, 1.0e-5)                                  // last one: 1 / 240
+    assert s.buf[24239] == 0.0f32
     assert s.display()[0] == 1.0f32
     assert example.rack.testkit.approx(s.bs, 1.0 - std.f64.exp(-1.0), 1.0e-6)       // 5 ms: 63 %
+    io.v[IN] = -7.0f32                                                              // not recorded any more
     run(mut s, mut io, 4800u64)
+    assert s.wi == wf && s.buf[24239] == 0.0f32
     assert example.rack.testkit.approx(s.bs, 1.0, 1.0e-6)                           // fully wet regardless of BLEND
     // the frozen 2 V keeps playing for as long as it is frozen, with IN at any level
     io.v[IN] = 0.0f32
@@ -429,11 +437,12 @@ test "cl_freeze_stops_recording_forces_full_wet_in_5ms_and_keeps_playing" {
         i = i + 1u64
     }
     assert example.rack.testkit.approx(peak, 2.0, 1.0e-3)
-    assert s.wi == 24000u64
-    // unfreeze: recording resumes where it stopped, blend returns to the knob (0)
+    assert s.wi == wf
+    // unfreeze: recording resumes where it stopped (fading in over 5 ms), blend returns to the knob (0)
     example.rack.testkit.set_k(mut io, CL, K_FRZ, 0.0f32)
     run(mut s, mut io, 4800u64)
-    assert s.wi == 28800u64
+    assert s.wi == wf + 4800u64
+    assert s.rg == 1.0
     assert s.bs < 1.0e-6
 }
 
@@ -444,18 +453,22 @@ test "cl_freeze_input_is_a_schmitt_gate_ored_with_the_toggle" {
     run(mut s, mut io, 10u64)
     assert s.wi == 10u64 && s.display()[0] == 0.0f32
     io.v[FRZ] = 2.1f32
-    run(mut s, mut io, 10u64)
-    assert s.wi == 10u64 && s.display()[0] == 1.0f32
+    run(mut s, mut io, 300u64)                                    // 5 ms record fade-out, then stopped
+    let w1 = s.wi
+    assert w1 == 249u64 && s.display()[0] == 1.0f32
     io.v[FRZ] = 1.5f32                                            // still high (hysteresis)
     run(mut s, mut io, 10u64)
-    assert s.wi == 10u64
+    assert s.wi == w1
     io.v[FRZ] = 0.9f32
     run(mut s, mut io, 10u64)
-    assert s.wi == 20u64 && s.display()[0] == 0.0f32
+    assert s.wi == w1 + 10u64 && s.display()[0] == 0.0f32
     // toggle on, gate low: frozen
     example.rack.testkit.set_k(mut io, CL, K_FRZ, 1.0f32)
+    run(mut s, mut io, 300u64)
+    let w2 = s.wi
+    assert s.display()[0] == 1.0f32 && s.rg == 0.0
     run(mut s, mut io, 10u64)
-    assert s.wi == 20u64 && s.display()[0] == 1.0f32
+    assert s.wi == w2
 }
 
 test "cl_input_gone_the_output_falls_silent_once_the_buffer_has_been_overwritten" {
@@ -584,4 +597,46 @@ test "cl_reset_clears_the_buffer_and_voices_and_reseeds" {
         assert io_a.o[OUTL] == io_b.o[OUTL] && io_a.o[OUTR] == io_b.o[OUTR]
         i = i + 1u64
     }
+}
+
+test "cl_freeze_and_unfreeze_leave_no_step_in_the_record_buffer" {
+    // Regression: recording used to stop and resume on one sample, so the last sample before a
+    // freeze (+5 V here) sat next to the first one after it (−5 V): a 10 V step that every grain
+    // reading across that point replayed. With the 5 ms record-gain ramp both sides are near 0 V
+    // and the largest step between neighbouring buffer samples is two ramp steps, 2 · 5 V / 240
+    // (the last sample before the stop is +5 V / 240, the first one after it −5 V / 240).
+    let s = example.rack.mod_cl.State.new(FS)
+    let io = single_grain_io()
+    io.v[IN] = 5.0f32
+    run(mut s, mut io, 24000u64)
+    example.rack.testkit.set_k(mut io, CL, K_FRZ, 1.0f32)
+    run(mut s, mut io, 4800u64)
+    let splice = s.wi
+    io.v[IN] = -5.0f32
+    run(mut s, mut io, 4800u64)
+    assert s.wi == splice
+    example.rack.testkit.set_k(mut io, CL, K_FRZ, 0.0f32)
+    run(mut s, mut io, 4800u64)
+    assert s.wi == splice + 4800u64
+    let worst = 0.0f32
+    let i = 23000u64
+    while i < splice + 1000u64 {
+        let d = std.f32.abs(s.buf[i + 1u64] - s.buf[i])
+        if d > worst { worst = d }
+        i = i + 1u64
+    }
+    assert worst < 0.05f32
+    assert s.buf[23999] == 5.0f32 && s.buf[splice + 999u64] == -5.0f32      // full level away from the splice
+    // and the wet output (10 ms grains just behind the head) never steps by more than the ramp either
+    let step = 0.0
+    let last = mag(io)
+    i = 0u64
+    while i < 4800u64 {
+        s.step(mut io)
+        let d = std.f64.abs(mag(io) - last)
+        if d > step { step = d }
+        last = mag(io)
+        i = i + 1u64
+    }
+    assert step < 0.1
 }
