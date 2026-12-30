@@ -25,21 +25,32 @@ sudo apt-get update && sudo apt-get install -y \
   libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
 ```
 
+**Windows (PowerShell):**
+```powershell
+winget install Python.Python.3.12 OpenJS.NodeJS.LTS LLVM.LLVM
+# Plus Visual Studio Build Tools (Desktop development with C++) for Direct2D/DirectWrite native shims
+```
+
 *(Optional format validators: `clap-validator`, `pluginval`, `lv2lint`, plus macOS `auval` included with Xcode Command Line Tools.)*
 
 ### Install the `blood-dsp` CLI & SDK
 
-Install the `blood-dsp` CLI, C/ObjC/JS format shims, and SDK packages into `~/.blood-dsp` with a launcher in `~/.local/bin/blood-dsp`:
+Install the `blood-dsp` CLI, C/ObjC/C++/JS format shims, and SDK packages into `~/.blood-dsp` with a launcher in `~/.local/bin` — no git clone required:
 
 ```sh
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
 ```
 
-*(Ensure `~/.local/bin` is on your `PATH`, or pass `--bin-dir` / `--prefix` / `--version <tag>`. Uninstall anytime with `sh ~/.blood-dsp/sdk/scripts/install.sh --uninstall`.)*
+*(Update anytime with `blood-dsp update`, pin a specific tag with `--version v0.1.0` / `-Version v0.1.0`, or uninstall with `--uninstall` / `-Uninstall`.)*
 
 Verify your environment:
 
 ```sh
+blood-dsp --version
 blood-dsp doctor
 ```
 
@@ -47,10 +58,10 @@ blood-dsp doctor
 
 ## 2. Create a Zero-FFI Plugin
 
-Use `blood-dsp new` to scaffold a standalone, strictly pure (`caps: []`) plugin with zero hand-written FFI:
+Use `blood-dsp new` to scaffold a standalone, strictly pure (`caps: []`) plugin with starter unit tests and zero hand-written FFI (pass `--gui` to also include a starter `Canvas2D` GUI wired to `ParamStore` and `UndoStack`):
 
 ```sh
-blood-dsp new blood-drive --archetype fx
+blood-dsp new blood-drive --archetype fx --gui
 cd blood_drive
 ```
 
@@ -60,16 +71,18 @@ Available archetypes:
 - `midi-fx` — `0→0` sample-accurate MIDI note effect (`aumi` / `note-effect`)
 - `hw-editor` — `0→2` hardware synth editor with MIDI CC/SysEx output + audio preview (`aumu`)
 
-`blood-dsp new` creates three files:
-- `package.blood` — pure `caps: []` manifest with `.Git` dependencies on Blood DSP packages (pass `--sdk-tag <tag>` to pin a release tag)
-- `plugin.json` — single source of truth for plugin metadata, bus layout, parameters, and format IDs
+`blood-dsp new` creates:
+- `package.blood` — pure `caps: []` manifest with `.Git` dependencies on Blood DSP packages (defaults to `tag: "v0.1.0"`; override with `--sdk-tag` / `--sdk-branch`)
+- `plugin.json` — single source of truth for plugin metadata, bus layout, parameters, GUI size, and format IDs
 - `<slug>.blood` — pure Blood `Shared`/`Audio` structs and RT-safe DSP functions
+- `<slug>_tests.blood` — ready-to-run unit tests covering parameter bounds, DSP/MIDI processing, and (with `--gui`) Canvas2D rendering + drag gestures
+- `ui.blood` *(with `--gui`)* — starter Tier-2 `Canvas2D` panel with interactive rotary knobs and `UndoStack`
 
-Lock dependencies, typecheck, and run the Layer-4 static RT-safety linter:
+Lock dependencies, run unit tests, and run the Layer-4 static RT-safety linter:
 
 ```sh
 blood pkg lock
-blood check
+blood-dsp test
 blood-dsp lint-rt .
 ```
 
@@ -161,7 +174,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                branch: "main"
+                tag: "v0.1.0"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -169,7 +182,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                branch: "main"
+                tag: "v0.1.0"
                 path: "packages/blood_dsp_params"
             }
         }
@@ -177,7 +190,7 @@ Package {
             name: "blood_dsp_synth"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                branch: "main"
+                tag: "v0.1.0"
                 path: "packages/blood_dsp_synth"
             }
         }
@@ -185,7 +198,7 @@ Package {
             name: "blood_dsp_ui"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                branch: "main"
+                tag: "v0.1.0"
                 path: "packages/blood_dsp_ui"
             }
         }
@@ -211,7 +224,7 @@ blood test --release
 >         name: "blood_dsp_test"
 >         source: .Git {
 >             url: "https://github.com/HelgeSverre/blood-dsp.git"
->             branch: "main"
+>             tag: "v0.1.0"
 >             path: "packages/blood_dsp_test"
 >         }
 >         caps: [.Stdio]
@@ -284,16 +297,16 @@ To give your plugin a 2× Retina GUI across macOS (Metal GPU default, CoreGraphi
 ### Bundle All Target Formats
 
 ```sh
-# macOS default: clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone
+# macOS default: clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone
 # Linux default: clap,lv2,wasm,wam2,wclap
 blood-dsp bundle . --out-dir dist
 ```
 
-Select specific formats with `--formats`:
+Select specific formats with `--formats` (`vst3` and `auv2`/`au` are aliases for `direct-vst3` and `direct-auv2`):
 
 ```sh
 # Native desktop formats only (macOS)
-blood-dsp bundle . --formats clap,direct-vst3,direct-auv2,lv2,standalone --out-dir dist
+blood-dsp bundle . --formats clap,vst3,auv2,lv2,standalone --out-dir dist
 
 # Web formats only (macOS or Linux)
 blood-dsp bundle . --formats wasm,wam2,wclap --out-dir dist
@@ -312,6 +325,19 @@ blood-dsp test
 blood-dsp test --sanitizers
 ```
 
+### Install Locally, Validate & Preview in the Browser
+
+```sh
+# Run installed host conformance validators (clap-validator, pluginval L10, sord_validate, AUv2 plist/auval)
+blood-dsp validate ./dist
+
+# Install .clap / .vst3 / .component / .lv2 into your user DAW plugin directories
+blood-dsp install ./dist
+
+# Serve an interactive COOP/COEP WebAssembly AudioWorklet + Canvas2D + ARIA preview
+blood-dsp preview --web ./dist
+```
+
 ### Headless Standalone Verification (macOS)
 
 Every standalone Canvas2D binary built by `blood-dsp bundle` supports deterministic headless CLI replay (useful in CI and visual regression checks):
@@ -323,16 +349,6 @@ Every standalone Canvas2D binary built by `blood-dsp bundle` supports determinis
 # Benchmark Metal GPU vs CoreGraphics fallback
 ./dist/BloodDrive_standalone --bench
 BLOOD_UI_BACKEND=cg ./dist/BloodDrive_standalone --bench
-```
-
-### Format Validation
-
-Validate your generated bundles directly with industry-standard host conformance validators:
-
-```sh
-clap-validator validate dist/BloodDrive.clap
-pluginval --strictness-level 10 --validate-in-process dist/BloodDrive.vst3
-sord_validate /usr/lib/lv2/*/*.ttl dist/BloodDrive.lv2/*.ttl   # or $(brew --prefix lv2)/lib/lv2/*/*.ttl on macOS
 ```
 
 ### iOS / iPadOS `arm64` AUv3 Cross-Compilation (macOS + Xcode)

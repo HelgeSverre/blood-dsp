@@ -113,6 +113,7 @@ for f in workspace.blood package.lock LICENSE; do
     cp "$SRC_DIR/$f" "$STAGE_DIR/$f"
   fi
 done
+printf '%s\n' "$REF" > "$STAGE_DIR/.sdk-ref"
 chmod +x "$STAGE_DIR/tools/blood_dsp_cli.py" "$STAGE_DIR/scripts/"*.sh 2>/dev/null || true
 
 rm -rf "$SDK_DIR"

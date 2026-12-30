@@ -11,6 +11,7 @@
 **Write an audio plugin once in [Blood](https://github.com/anomalyco/blood). Ship CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2, Standalone, AudioWorklet, WAM 2.0, and WCLAP32 — with zero C++, zero OpenGL, and compile-checked real-time safety.**
 
 <p>
+  <a href="https://github.com/HelgeSverre/blood-dsp/actions/workflows/ci.yml"><img src="https://github.com/HelgeSverre/blood-dsp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a?style=flat" alt="Blood 0.0.26"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat" alt="License: MIT"></a>
   <a href="docs/reports/audio-benchmark.md"><img src="https://img.shields.io/badge/audio%20bench-10%2F10%20PASS-16a34a?style=flat" alt="Audio Benchmark: 10/10 PASS"></a>
@@ -104,29 +105,40 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
 
 ### 1. Install the `blood-dsp` CLI & SDK
 
-Requires **[Blood `0.0.26`](https://github.com/anomalyco/blood)**, **Clang 22** (or Clang 18+ on Linux; avoid Clang 23.1.1), and **`wasm-ld`** (`lld`). No repository clone required:
+Requires **[Blood `0.0.26`](https://github.com/anomalyco/blood)**, **Clang 22** (or Clang 18+ on Linux / MSVC or Clang on Windows; avoid Clang 23.1.1), and **`wasm-ld`** (`lld`). No repository clone required:
 
 ```sh
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
+
 blood-dsp doctor
 ```
 
-### 2. Scaffold, Check & Bundle Your Plugin
+### 2. Scaffold, Test, Bundle & Preview Your Plugin
 
 ```sh
-# Scaffold a pure caps: [] plugin (archetypes: fx | synth | midi-fx | hw-editor)
-blood-dsp new blood-drive --archetype fx
+# Scaffold a pure caps: [] plugin with starter tests + Canvas2D GUI
+# (archetypes: fx | synth | midi-fx | hw-editor; omit --gui for headless)
+blood-dsp new blood-drive --archetype fx --gui
 cd blood_drive
 
-# Resolve & pin Blood DSP packages, typecheck, and lint real-time safety
-blood pkg lock && blood check
+# Resolve & pin Blood DSP packages, run unit tests, and lint real-time safety
+blood pkg lock && blood-dsp test
 blood-dsp lint-rt .
 
 # Bundle native & web plugin formats (auto-synthesizes the FFI boundary)
 blood-dsp bundle . --out-dir dist
+
+# Validate, install into your DAW plugin folders, or preview in your browser
+blood-dsp validate ./dist
+blood-dsp install ./dist
+blood-dsp preview --web ./dist
 ```
 
-On macOS this produces signed `BloodDrive.clap`, `BloodDrive.vst3`, `BloodDrive.component` (AUv2), `BloodDrive.lv2`, `BloodDrive_standalone`, `wasm/`, `wam2/`, and `wclap/BloodDrive.wclap.wasm`. On Linux it defaults to `clap,lv2,wasm,wam2,wclap`.
+On macOS `--formats` defaults to `clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` (signed). On Linux it defaults to `clap,lv2,wasm,wam2,wclap`.
 
 ### 3. Or Add Packages Directly to Any Blood Project
 
@@ -143,7 +155,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                branch: "main"
+                tag: "v0.1.0"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -151,7 +163,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                branch: "main"
+                tag: "v0.1.0"
                 path: "packages/blood_dsp_params"
             }
         }

@@ -6,24 +6,27 @@ toolchain diagnostics (`doctor`), RT linting, metadata/format codegen, building,
 turnkey external bundling, standalone/web preview, headless Retina screenshots,
 multi-format validation, local DAW installation, and release packaging for ANY
 Blood DSP plugin:
+  blood-dsp --version
   blood-dsp doctor [--json]
-  blood-dsp new <name> --archetype <fx|synth|midi-fx|hw-editor> [--dir <path>] [--sdk-tag <tag>|--workspace-deps] [--emit-entry]
+  blood-dsp update [--version <ref>]
+  blood-dsp new <name> --archetype <fx|synth|midi-fx|hw-editor> [--gui] [--dir <path>] [--sdk-tag <tag>|--workspace-deps] [--emit-entry]
   blood-dsp bundle <manifest-or-dir> [--entry-pkg <pkg>] [--auto-entry] [--rt-prefix <pfx>] \\
-                   [--name <Name>] [--formats <clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone>] \\
+                   [--name <Name>] [--formats <clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone>] \\
                    [--out-dir <dir>] [--has-gui] [--subtype <4cc>]
   blood-dsp lint-rt [paths...] [--self-test]
   blood-dsp check
   blood-dsp test [--filter <expr>] [--sanitizers]
+  blood-dsp install [bundle-or-dir]
+  blood-dsp validate [bundle-or-dir]
+  blood-dsp preview [plugin | --web [dist-dir]] [--port 8787]
   blood-dsp gen-meta --manifest <plugin.json> [--emit-c-header ...] [--emit-lv2 ...] [--emit-wam2 ...]
   blood-dsp auv3 [--ios [--sdk iphoneos|iphonesimulator] [--min-ios 17.4] [--pkg <pkg>]] \\
                  --name <Name> --slug <slug> --rt-prefix <pfx> [--core <lib.a>] --manifest <plugin.json> [--no-canvas]
   blood-dsp direct-auv2 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json>
   blood-dsp direct-vst3 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json> [--has-gui]
   blood-dsp build [--web]                 # framework repo portfolio
-  blood-dsp install | uninstall           # framework repo portfolio
-  blood-dsp preview <plugin> | --web      # framework repo portfolio
+  blood-dsp uninstall                     # framework repo portfolio
   blood-dsp screenshots [--out-dir ...]   # framework repo portfolio
-  blood-dsp validate                      # framework repo portfolio
   blood-dsp bench [--plugin <name>]       # framework repo portfolio
   blood-dsp package --installer <tarball|pkg|dmg> [--out-dir ...]
 """
@@ -47,9 +50,22 @@ if str(TOOLS_DIR) not in sys.path:
 
 import gen_entry_blood  # noqa: E402
 
+SDK_VERSION = "0.1.0"
 REQUIRED_BLOOD_VERSION = "0.0.26"
 DEFAULT_SDK_GIT_URL = "https://github.com/HelgeSverre/blood-dsp.git"
-DEFAULT_SDK_BRANCH = "main"
+DEFAULT_SDK_TAG = "v0.1.0"
+DEFAULT_SDK_BRANCH = ""
+FORMAT_ALIASES = {
+    "vst3": "direct-vst3",
+    "auv2": "direct-auv2",
+    "au": "direct-auv2",
+}
+
+
+def _sdk_version_string() -> str:
+    ref_file = REPO_ROOT / ".sdk-ref"
+    ref = ref_file.read_text(encoding="utf-8").strip() if ref_file.is_file() else "git-checkout"
+    return f"blood-dsp {SDK_VERSION} (ref={ref}, Blood {REQUIRED_BLOOD_VERSION}, sdk={REPO_ROOT})"
 
 
 def _default_blood_cc() -> str:
@@ -421,11 +437,19 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     rt_prefix = args.rt_prefix or f"blood{re.sub(r'[^a-zA-Z0-9]', '', slug)[:6]}"
     use_gui = bool(args.has_gui or p0.get("has_gui") or p0.get("gui"))
 
-    formats = [f.strip().lower() for f in args.formats.split(",") if f.strip()]
-    unknown = [f for f in formats if f not in VALID_BUNDLE_FORMATS]
+    raw_formats = [f.strip().lower() for f in args.formats.split(",") if f.strip()]
+    formats: list[str] = []
+    unknown: list[str] = []
+    for rf in raw_formats:
+        mapped = FORMAT_ALIASES.get(rf, rf)
+        if mapped not in VALID_BUNDLE_FORMATS:
+            unknown.append(rf)
+        elif mapped not in formats:
+            formats.append(mapped)
     if unknown:
         print(
-            f"ERROR: Unknown format(s): {', '.join(unknown)}. Valid: {', '.join(VALID_BUNDLE_FORMATS)}",
+            f"ERROR: Unknown format(s): {', '.join(unknown)}. "
+            "Valid: clap, vst3 (direct-vst3), auv2/au (direct-auv2), lv2, wasm, wam2, wclap, standalone",
             file=sys.stderr,
         )
         return 2
@@ -1556,6 +1580,366 @@ def _scaffold_archetype_files(
     return manifest, src
 
 
+def _scaffold_gui_file(slug: str, title: str, archetype: str) -> str:
+    """Return a clean pure-Blood `Canvas2D` starter UI (`ui.blood`) wired to ParamStore + UndoStack."""
+    sub_map = {
+        "fx": "STEREO AUDIO EFFECT · BLOOD DSP",
+        "synth": "SYNTHESIZER · BLOOD DSP",
+        "midi-fx": "MIDI NOTE EFFECT · BLOOD DSP",
+        "hw-editor": "HARDWARE SYNTH EDITOR · BLOOD DSP",
+    }
+    subtitle = sub_map.get(archetype, "BLOOD DSP PLUGIN")
+    return (
+        f"namespace {slug}.ui\n\n"
+        f"// Pure `caps: []` Tier-2 Canvas2D starter GUI — renders via Metal GPU / CoreGraphics,\n"
+        f"// Direct2D, Cairo/Pango, UIKit (iOS AUv3), and HTML5 Canvas2D.\n\n"
+        f"pub const GUI_W: u32 = 520u32\n"
+        f"pub const GUI_H: u32 = 280u32\n"
+        f"const PI_F32: f32 = 3.14159265f32\n"
+        f"const KNOB_R: f32 = 34.0f32\n"
+        f"const KNOB_Y: f32 = 152.0f32\n\n"
+        f"pub struct {title}UiState {{\n"
+        f"    pub canvas: blood_dsp_ui.canvas.Canvas2D\n"
+        f"    pub undo: blood_dsp_params.undo.UndoStack\n"
+        f"    pub fmt_buf: Vec<u8>\n"
+        f"    pub drag_param: i32\n"
+        f"    pub drag_start_y: f32\n"
+        f"    pub drag_start_norm: f32\n"
+        f"    pub hover_param: i32\n"
+        f"    pub last_gen: u64\n"
+        f"    pub dirty: bool\n"
+        f"}}\n\n"
+        f"pub fn {title}UiState.new() -> {title}UiState {{\n"
+        f"    {title}UiState {{\n"
+        f"        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)\n"
+        f"        undo: blood_dsp_params.undo.UndoStack.new(64u64)\n"
+        f"        fmt_buf: Vec.with_capacity<u8>(64u64)\n"
+        f"        drag_param: -1i32\n"
+        f"        drag_start_y: 0.0f32\n"
+        f"        drag_start_norm: 0.0f32\n"
+        f"        hover_param: -1i32\n"
+        f"        last_gen: 0u64\n"
+        f"        dirty: true\n"
+        f"    }}\n"
+        f"}}\n\n"
+        f"pub fn knob_center(param_id: u32) -> (f32, f32) {{\n"
+        f"    let count = {slug}.PARAM_COUNT\n"
+        f"    let span = GUI_W.to_f32() - 80.0f32\n"
+        f"    let step = span / (if count > 0u32 {{ count.to_f32() }} else {{ 1.0f32 }})\n"
+        f"    let cx = 40.0f32 + step * (param_id.to_f32() + 0.5f32)\n"
+        f"    (cx, KNOB_Y)\n"
+        f"}}\n\n"
+        f"priv fn hit_knob(x: f32, y: f32) -> i32 {{\n"
+        f"    let i = 0u32\n"
+        f"    while i < {slug}.PARAM_COUNT {{\n"
+        f"        let (cx, cy) = knob_center(i)\n"
+        f"        let dx = x - cx\n"
+        f"        let dy = y - cy\n"
+        f"        if dx * dx + dy * dy <= (KNOB_R + 12.0f32) * (KNOB_R + 12.0f32) {{\n"
+        f"            return i.to_i32()\n"
+        f"        }}\n"
+        f"        i = i + 1u32\n"
+        f"    }}\n"
+        f"    -1i32\n"
+        f"}}\n\n"
+        f"pub fn {title}UiState.handle_pointer(\n"
+        f"    mut u: {title}UiState,\n"
+        f"    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n"
+        f"    kind: u32,\n"
+        f"    x: f32,\n"
+        f"    y: f32,\n"
+        f"    delta: f32,\n"
+        f"    modifiers: u32,\n"
+        f") {{\n"
+        f"    if kind == blood_dsp_ui.canvas.PTR_DOWN {{\n"
+        f"        let hit = hit_knob(x, y)\n"
+        f"        u.drag_param = hit\n"
+        f"        u.drag_start_y = y\n"
+        f"        if hit >= 0i32 {{\n"
+        f"            let pid = hit.to_u32()\n"
+        f"            let spec = {slug}.param_spec_of(pid)\n"
+        f"            let n = std.sync.Shared.with(store, {{ st => st.get_normalized(pid.to_u64()) }})\n"
+        f"            u.drag_start_norm = n\n"
+        f"            let plain = blood_dsp_params.spec.denormalize_norm(spec, n.to_f64())\n"
+        f"            u.undo.begin_gesture(pid, plain)\n"
+        f"            u.dirty = true\n"
+        f"        }}\n"
+        f"    }} else if kind == blood_dsp_ui.canvas.PTR_DRAG {{\n"
+        f"        if u.drag_param >= 0i32 {{\n"
+        f"            let pid = u.drag_param.to_u32()\n"
+        f"            let sens = if (modifiers & 1u32) != 0u32 {{ 0.0012f32 }} else {{ 0.0055f32 }}\n"
+        f"            let next = blood_dsp_core.math.clamp_f32(u.drag_start_norm + (u.drag_start_y - y) * sens, 0.0f32, 1.0f32)\n"
+        f"            std.sync.Shared.with(store, {{ st => st.set_normalized_from(pid.to_u64(), next, .PluginUi) }})\n"
+        f"            let spec = {slug}.param_spec_of(pid)\n"
+        f"            let plain = blood_dsp_params.spec.denormalize_norm(spec, next.to_f64())\n"
+        f"            u.undo.update_gesture(pid, plain)\n"
+        f"            u.dirty = true\n"
+        f"        }}\n"
+        f"    }} else if kind == blood_dsp_ui.canvas.PTR_UP {{\n"
+        f"        if u.drag_param >= 0i32 {{\n"
+        f"            let spec = {slug}.param_spec_of(u.drag_param.to_u32())\n"
+        f"            u.undo.commit_gesture(spec.name)\n"
+        f"            u.drag_param = -1i32\n"
+        f"            u.dirty = true\n"
+        f"        }}\n"
+        f"    }} else if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {{\n"
+        f"        let hit = hit_knob(x, y)\n"
+        f"        if hit >= 0i32 {{\n"
+        f"            let pid = hit.to_u32()\n"
+        f"            let spec = {slug}.param_spec_of(pid)\n"
+        f"            let old_n = std.sync.Shared.with(store, {{ st => st.get_normalized(pid.to_u64()) }})\n"
+        f"            let old_p = blood_dsp_params.spec.denormalize_norm(spec, old_n.to_f64())\n"
+        f"            let def_n = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()\n"
+        f"            std.sync.Shared.with(store, {{ st => st.set_normalized_from(pid.to_u64(), def_n, .PluginUi) }})\n"
+        f"            u.undo.push_single(spec.name, pid, old_p, spec.default_plain)\n"
+        f"            u.dirty = true\n"
+        f"        }}\n"
+        f"    }} else if kind == blood_dsp_ui.canvas.PTR_SCROLL {{\n"
+        f"        let hit = hit_knob(x, y)\n"
+        f"        if hit >= 0i32 {{\n"
+        f"            let pid = hit.to_u32()\n"
+        f"            let cur = std.sync.Shared.with(store, {{ st => st.get_normalized(pid.to_u64()) }})\n"
+        f"            let step = if (modifiers & 1u32) != 0u32 {{ 0.004f32 }} else {{ 0.02f32 }}\n"
+        f"            let next = blood_dsp_core.math.clamp_f32(cur + delta * step, 0.0f32, 1.0f32)\n"
+        f"            std.sync.Shared.with(store, {{ st => st.set_normalized_from(pid.to_u64(), next, .PluginUi) }})\n"
+        f"            u.dirty = true\n"
+        f"        }}\n"
+        f"    }} else if kind == blood_dsp_ui.canvas.PTR_MOVE {{\n"
+        f"        let h = hit_knob(x, y)\n"
+        f"        if h != u.hover_param {{ u.hover_param = h; u.dirty = true }}\n"
+        f"    }} else if kind == blood_dsp_ui.canvas.PTR_LEAVE {{\n"
+        f"        if u.hover_param != -1i32 {{ u.hover_param = -1i32; u.dirty = true }}\n"
+        f"    }}\n"
+        f"}}\n\n"
+        f"pub fn {title}UiState.build_canvas(\n"
+        f"    mut u: {title}UiState,\n"
+        f"    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n"
+        f") -> bool {{\n"
+        f"    let gen = std.sync.Shared.with(store, {{ st => st.generation() }})\n"
+        f"    if !u.dirty && gen == u.last_gen {{ return false }}\n"
+        f"    u.last_gen = gen\n"
+        f"    u.dirty = false\n\n"
+        f"    let bg_top = blood_dsp_ui.scene.Color.rgb(24u8, 27u8, 36u8)\n"
+        f"    let bg_bot = blood_dsp_ui.scene.Color.rgb(14u8, 16u8, 22u8)\n"
+        f"    let panel_bg = blood_dsp_ui.scene.Color.rgb(20u8, 23u8, 31u8)\n"
+        f"    let border = blood_dsp_ui.scene.Color.rgb(44u8, 51u8, 68u8)\n"
+        f"    let accent = blood_dsp_ui.scene.Color.rgb(220u8, 31u8, 58u8)\n"
+        f"    let cap_top = blood_dsp_ui.scene.Color.rgb(54u8, 60u8, 76u8)\n"
+        f"    let cap_bot = blood_dsp_ui.scene.Color.rgb(28u8, 32u8, 42u8)\n"
+        f"    let track = blood_dsp_ui.scene.Color.rgb(40u8, 46u8, 60u8)\n"
+        f"    let txt_hi = blood_dsp_ui.scene.Color.rgb(238u8, 241u8, 247u8)\n"
+        f"    let txt_lo = blood_dsp_ui.scene.Color.rgb(148u8, 160u8, 182u8)\n\n"
+        f"    u.canvas.clear(GUI_W, GUI_H)\n"
+        f"    u.canvas.cursor = if u.drag_param >= 0i32 || u.hover_param >= 0i32 {{\n"
+        f"        blood_dsp_ui.canvas.CURSOR_UP_DOWN\n"
+        f"    }} else {{\n"
+        f"        blood_dsp_ui.canvas.CURSOR_ARROW\n"
+        f"    }}\n\n"
+        f"    // Chassis & header\n"
+        f"    u.canvas.fill_rrect_vgrad(blood_dsp_ui.scene.Rect.new(0.0f32, 0.0f32, GUI_W.to_f32(), GUI_H.to_f32()), bg_top, bg_bot, 0.0f32)\n"
+        f"    u.canvas.fill_rrect(blood_dsp_ui.scene.Rect.new(0.0f32, 0.0f32, GUI_W.to_f32(), 3.0f32), accent, 0.0f32)\n"
+        f'    u.canvas.text(24.0f32, 26.0f32, "{title}", 20.0f32, txt_hi, blood_dsp_ui.canvas.FONT_CHAKRA_BOLD, blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.8f32)\n'
+        f'    u.canvas.text(24.0f32, 46.0f32, "{subtitle}", 10.0f32, txt_lo, blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 1.1f32)\n'
+        f"    u.canvas.fill_rrect(blood_dsp_ui.scene.Rect.new(18.0f32, 66.0f32, GUI_W.to_f32() - 36.0f32, GUI_H.to_f32() - 84.0f32), panel_bg, 12.0f32)\n"
+        f"    u.canvas.stroke_rrect(blood_dsp_ui.scene.Rect.new(18.0f32, 66.0f32, GUI_W.to_f32() - 36.0f32, GUI_H.to_f32() - 84.0f32), border, 12.0f32, 1.2f32)\n\n"
+        f"    // Parameter rotary knobs\n"
+        f"    let start_ang = 0.75f32 * PI_F32\n"
+        f"    let sweep = 1.5f32 * PI_F32\n"
+        f"    let i = 0u32\n"
+        f"    while i < {slug}.PARAM_COUNT {{\n"
+        f"        let spec = {slug}.param_spec_of(i)\n"
+        f"        let norm = blood_dsp_core.math.clamp_f32(\n"
+        f"            std.sync.Shared.with(store, {{ st => st.get_normalized(i.to_u64()) }}),\n"
+        f"            0.0f32, 1.0f32,\n"
+        f"        )\n"
+        f"        let plain = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())\n"
+        f"        let (cx, cy) = knob_center(i)\n"
+        f"        let active = u.drag_param == i.to_i32() || u.hover_param == i.to_i32()\n"
+        f"        let val_ang = start_ang + norm * sweep\n\n"
+        f"        u.canvas.arc(cx, cy, KNOB_R + 7.0f32, start_ang, start_ang + sweep, track, 4.0f32)\n"
+        f"        if norm > 0.004f32 {{\n"
+        f"            u.canvas.arc(cx, cy, KNOB_R + 7.0f32, start_ang, val_ang, accent, 4.0f32)\n"
+        f"        }}\n"
+        f"        u.canvas.fill_circle_vgrad(cx, cy, KNOB_R - 2.0f32, cap_top, cap_bot)\n"
+        f"        u.canvas.stroke_circle(cx, cy, KNOB_R - 2.0f32, if active {{ accent }} else {{ border }}, if active {{ 1.8f32 }} else {{ 1.2f32 }})\n"
+        f"        let px0 = cx + std.f32.cos(val_ang) * 8.0f32\n"
+        f"        let py0 = cy + std.f32.sin(val_ang) * 8.0f32\n"
+        f"        let px1 = cx + std.f32.cos(val_ang) * (KNOB_R - 6.0f32)\n"
+        f"        let py1 = cy + std.f32.sin(val_ang) * (KNOB_R - 6.0f32)\n"
+        f"        u.canvas.line_round(px0, py0, px1, py1, txt_hi, 2.6f32)\n\n"
+        f"        u.canvas.text(cx, cy - KNOB_R - 24.0f32, spec.name, 12.0f32, txt_hi, blood_dsp_ui.canvas.FONT_CHAKRA_SEMIBOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.8f32)\n"
+        f"        blood_dsp_params.format.format_plain_bytes(spec, plain, mut u.fmt_buf)\n"
+        f"        u.canvas.text_bytes_slice(cx, cy + KNOB_R + 26.0f32, u.fmt_buf.view_of(), 12.0f32, txt_lo, blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.4f32)\n"
+        f"        i = i + 1u32\n"
+        f"    }}\n"
+        f"    true\n"
+        f"}}\n"
+    )
+
+
+def _scaffold_tests_file(archetype: str, slug: str, title: str, has_gui: bool) -> str:
+    """Return a passing starter `<slug>_tests.blood` suite for `blood test --release`."""
+    if archetype == "fx":
+        dsp_test = (
+            f'test "fx_processes_finite_stereo" {{\n'
+            f"    let (sh, au) = {slug}.create_pair()\n"
+            f"    au.prepare(48000.0, 128u32)\n"
+            f"    au.set_param({slug}.PARAM_GAIN, 0.5)\n"
+            f"    au.set_param({slug}.PARAM_MIX, 100.0)\n"
+            f"    let (yl, yr) = au.process_stereo(0.8f32, -0.4f32)\n"
+            f"    assert(yl > 0.39f32 && yl < 0.41f32)\n"
+            f"    assert(yr > -0.21f32 && yr < -0.19f32)\n"
+            f"    sh.destroy()\n"
+            f"    au.destroy()\n"
+            f"}}\n"
+        )
+    elif archetype == "synth":
+        dsp_test = (
+            f'test "synth_renders_note_audio" {{\n'
+            f"    let (sh, au) = {slug}.create_pair()\n"
+            f"    au.prepare(48000.0)\n"
+            f"    au.note_on(0u8, 60u8, 0.9f32)\n"
+            f"    let peak = 0.0f32\n"
+            f"    let i = 0u32\n"
+            f"    while i < 256u32 {{\n"
+            f"        let (yl, yr) = au.render_stereo()\n"
+            f"        assert(yl == yl && yr == yr)\n"
+            f"        let a = if yl < 0.0f32 {{ -yl }} else {{ yl }}\n"
+            f"        if a > peak {{ peak = a }}\n"
+            f"        i = i + 1u32\n"
+            f"    }}\n"
+            f"    assert(peak > 0.01f32)\n"
+            f"    sh.destroy()\n"
+            f"    au.destroy()\n"
+            f"}}\n"
+        )
+    elif archetype == "midi-fx":
+        dsp_test = (
+            f'test "midi_fx_transposes_notes" {{\n'
+            f"    let (sh, au) = {slug}.create_pair()\n"
+            f"    au.prepare(48000.0)\n"
+            f"    au.set_param({slug}.PARAM_TRANSPOSE, 7.0)\n"
+            f"    au.on_midi1(12u32, 0x90u8, 60u8, 100u8)\n"
+            f"    match au.pop_midi_out() {{\n"
+            f"        .Some((off, st, d1, d2)) => {{\n"
+            f"            assert(off == 12u32 && st == 0x90u8 && d1 == 67u8 && d2 == 100u8)\n"
+            f"        }}\n"
+            f"        .None => assert(false)\n"
+            f"    }}\n"
+            f"    sh.destroy()\n"
+            f"    au.destroy()\n"
+            f"}}\n"
+        )
+    else:
+        dsp_test = (
+            f'test "hw_editor_emits_cc_and_preview" {{\n'
+            f"    let (sh, au) = {slug}.create_pair()\n"
+            f"    au.prepare(48000.0)\n"
+            f"    au.set_param({slug}.PARAM_CUTOFF_CC, 96.0)\n"
+            f"    match au.pop_midi_out() {{\n"
+            f"        .Some((_, st, cc, val)) => assert(st == 0xB0u8 && cc == 74u8 && val == 96u8)\n"
+            f"        .None => assert(false)\n"
+            f"    }}\n"
+            f"    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)\n"
+            f"    let peak = 0.0f32\n"
+            f"    let i = 0u32\n"
+            f"    while i < 256u32 {{\n"
+            f"        let (yl, _) = au.render_stereo()\n"
+            f"        let a = if yl < 0.0f32 {{ -yl }} else {{ yl }}\n"
+            f"        if a > peak {{ peak = a }}\n"
+            f"        i = i + 1u32\n"
+            f"    }}\n"
+            f"    assert(peak > 0.01f32)\n"
+            f"    sh.destroy()\n"
+            f"    au.destroy()\n"
+            f"}}\n"
+        )
+
+    gui_test = ""
+    if has_gui:
+        gui_test = (
+            f'\ntest "gui_renders_and_handles_drag" {{\n'
+            f"    let (sh, au) = {slug}.create_pair()\n"
+            f"    assert(sh.gui_build_canvas())\n"
+            f"    assert(sh.ui.len() == 1u64 && sh.ui[0].canvas.cmds.len() > 8u64)\n"
+            f"    let (kx, ky) = {slug}.ui.knob_center(0u32)\n"
+            f"    let before = std.sync.Shared.with(sh.store, {{ st => st.get_normalized(0u64) }})\n"
+            f"    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, kx, ky, 0.0f32, 0u32)\n"
+            f"    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, kx, ky - 40.0f32, 0.0f32, 0u32)\n"
+            f"    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, kx, ky - 40.0f32, 0.0f32, 0u32)\n"
+            f"    let after = std.sync.Shared.with(sh.store, {{ st => st.get_normalized(0u64) }})\n"
+            f"    assert(after >= before)\n"
+            f"    assert(sh.gui_build_canvas())\n"
+            f"    sh.destroy()\n"
+            f"    au.destroy()\n"
+            f"}}\n"
+        )
+
+    return (
+        f"namespace {slug}.tests\n\n"
+        f'test "default_params_within_spec" {{\n'
+        f"    let i = 0u32\n"
+        f"    while i < {slug}.PARAM_COUNT {{\n"
+        f"        let spec = {slug}.param_spec_of(i)\n"
+        f"        assert(spec.default_plain >= spec.min && spec.default_plain <= spec.max)\n"
+        f"        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain)\n"
+        f"        let back = blood_dsp_params.spec.denormalize_norm(spec, norm)\n"
+        f"        assert(std.f64.abs(back - spec.default_plain) < 1.0e-5)\n"
+        f"        i = i + 1u32\n"
+        f"    }}\n"
+        f"}}\n\n"
+        f"{dsp_test}"
+        f"{gui_test}"
+    )
+
+
+def _wire_gui_into_dsp_src(dsp_src: str, slug: str, title: str) -> str:
+    """Attach `pub ui: Vec<...>` and Canvas2D hooks to a scaffolded pure plugin."""
+    src = dsp_src.replace(
+        f"pub linear struct {title}Shared {{\n"
+        f"    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n"
+        f"}}",
+        f"pub linear struct {title}Shared {{\n"
+        f"    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n"
+        f"    pub ui: Vec<{slug}.ui.{title}UiState>\n"
+        f"}}",
+        1,
+    )
+    src = src.replace(
+        f"let sh = {title}Shared {{ store: std.sync.Shared.share(st) }}",
+        f"let sh = {title}Shared {{ store: std.sync.Shared.share(st), ui: Vec.new<{slug}.ui.{title}UiState>() }}",
+        1,
+    )
+    src = src.replace(
+        f"pub fn {title}Shared.destroy(move s: {title}Shared) {{\n"
+        f"    let {title}Shared {{ store }} = move s\n"
+        f"    store.release()\n"
+        f"}}",
+        f"pub fn {title}Shared.destroy(move s: {title}Shared) {{\n"
+        f"    let {title}Shared {{ store, ui }} = move s\n"
+        f"    store.release()\n"
+        f"    let _ = move ui\n"
+        f"}}\n\n"
+        f"pub fn {title}Shared.gui_build_canvas(mut s: {title}Shared) -> bool {{\n"
+        f"    if s.ui.len() == 0u64 {{ s.ui.push({slug}.ui.{title}UiState.new()) }}\n"
+        f"    s.ui[0].build_canvas(s.store)\n"
+        f"}}\n\n"
+        f"pub fn {title}Shared.gui_pointer(\n"
+        f"    mut s: {title}Shared,\n"
+        f"    kind: u32,\n"
+        f"    x: f32,\n"
+        f"    y: f32,\n"
+        f"    delta: f32,\n"
+        f"    modifiers: u32,\n"
+        f") {{\n"
+        f"    if s.ui.len() == 0u64 {{ s.ui.push({slug}.ui.{title}UiState.new()) }}\n"
+        f"    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)\n"
+        f"}}",
+        1,
+    )
+    return src
+
+
 def cmd_new(args: argparse.Namespace) -> int:
     slug = re.sub(r"[^a-zA-Z0-9_]", "_", args.name.lower().replace("-", "_").replace(" ", "_")).strip("_")
     if not slug:
@@ -1564,6 +1948,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     title = "".join(w.capitalize() for w in slug.split("_") if w)
     out = Path(args.dir) / slug
     out.mkdir(parents=True, exist_ok=True)
+    has_gui = bool(args.gui)
 
     manifest, dsp_src = _scaffold_archetype_files(
         archetype=args.archetype,
@@ -1572,17 +1957,27 @@ def cmd_new(args: argparse.Namespace) -> int:
         vendor=args.vendor,
         url=args.url,
     )
+    if has_gui:
+        manifest["has_gui"] = True
+        manifest["gui"] = {"width": 520, "height": 280}
+        dsp_src = _wire_gui_into_dsp_src(dsp_src, slug, title)
+
     manifest_path = out / "plugin.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     dep_names = ["blood_dsp_core", "blood_dsp_params"]
     if args.archetype in ("midi-fx", "hw-editor"):
         dep_names.append("blood_dsp_midi")
+    if has_gui:
+        dep_names.append("blood_dsp_ui")
 
     if args.workspace_deps:
         dep_lines = "\n".join(f'        Dep {{ name: "{d}" }}' for d in dep_names)
     else:
-        ref_field = f'tag: "{args.sdk_tag}"' if args.sdk_tag else f'branch: "{args.sdk_branch}"'
+        if args.sdk_branch:
+            ref_field = f'branch: "{args.sdk_branch}"'
+        else:
+            ref_field = f'tag: "{args.sdk_tag or DEFAULT_SDK_TAG}"'
         dep_lines = "\n".join(
             f'        Dep {{\n'
             f'            name: "{d}"\n'
@@ -1607,6 +2002,14 @@ def cmd_new(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
     (out / f"{slug}.blood").write_text(dsp_src, encoding="utf-8")
+    (out / f"{slug}_tests.blood").write_text(
+        _scaffold_tests_file(args.archetype, slug, title, has_gui),
+        encoding="utf-8",
+    )
+    file_count = 4
+    if has_gui:
+        (out / "ui.blood").write_text(_scaffold_gui_file(slug, title, args.archetype), encoding="utf-8")
+        file_count = 5
 
     if args.emit_entry:
         entry_out = Path(args.dir) / f"{slug}_entry"
@@ -1622,10 +2025,11 @@ def cmd_new(args: argparse.Namespace) -> int:
             f"and custom C-ABI entry at {entry_out}"
         )
     else:
-        print(f"[OK] Scaffolded zero-FFI {args.archetype} plugin '{title}' at {out} (pure caps: [], 3 files)")
+        gui_note = " + Canvas2D GUI" if has_gui else ""
+        print(f"[OK] Scaffolded zero-FFI {args.archetype} plugin '{title}'{gui_note} at {out} (pure caps: [], {file_count} files)")
         print("Next steps:")
         if not args.workspace_deps:
-            print(f"  cd {out} && blood pkg lock && blood check")
+            print(f"  cd {out} && blood pkg lock && blood test --release")
         print(f"  blood-dsp lint-rt {out}")
         print(f"  blood-dsp bundle {out} --out-dir dist")
     return 0
@@ -1675,7 +2079,9 @@ def _macos_version_str() -> str:
 def _run_doctor_checks() -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
     home = Path.home()
-    is_macos = platform.system() == "Darwin"
+    sys_name = platform.system()
+    is_macos = sys_name == "Darwin"
+    is_windows = sys_name == "Windows"
     mac_ver = _macos_version_str()
 
     # 1. blood (required 0.0.26)
@@ -1707,7 +2113,7 @@ def _run_doctor_checks() -> list[dict[str, str]]:
             "detail": detail,
         })
 
-    # 2. BLOOD_CC (Clang 22 / 23.1.8+; avoid Clang 23.1.1 loop-vectorization miscompile)
+    # 2. BLOOD_CC (Clang 22 / 23.1.8+ / MSVC cl on Windows; avoid Clang 23.1.1 loop-vectorization miscompile)
     env_cc = os.environ.get("BLOOD_CC", "").strip()
     cc_path = _find_binary([
         env_cc if env_cc else None,
@@ -1715,19 +2121,31 @@ def _run_doctor_checks() -> list[dict[str, str]]:
         "/usr/local/opt/llvm@22/bin/clang" if is_macos else None,
         "clang-22",
         "clang",
+        "cl" if is_windows else None,
     ])
-    cc_install_hint = (
-        "install via `brew install llvm@22` and export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang"
-        if is_macos
-        else "install via `sudo apt-get install clang` (Clang 18+ or Clang 22; avoid 23.1.1)"
-    )
+    if is_macos:
+        cc_install_hint = "install via `brew install llvm@22` and export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang"
+    elif is_windows:
+        cc_install_hint = "install LLVM/Clang (`winget install LLVM.LLVM`) or Visual Studio C++ Build Tools (`cl.exe`)"
+    else:
+        cc_install_hint = "install via `sudo apt-get install clang` (Clang 18+ or Clang 22; avoid 23.1.1)"
     if not cc_path:
         checks.append({
             "name": "BLOOD_CC",
             "status": "FAIL",
             "path": env_cc,
             "version": "",
-            "detail": f"clang not found; {cc_install_hint}",
+            "detail": f"C compiler not found; {cc_install_hint}",
+        })
+    elif is_windows and Path(cc_path).stem.lower() == "cl":
+        rc, out = _probe_cmd_output([cc_path])
+        first = out.splitlines()[0] if out else "MSVC cl.exe"
+        checks.append({
+            "name": "BLOOD_CC",
+            "status": "PASS",
+            "path": cc_path,
+            "version": first,
+            "detail": "MSVC C/C++ compiler ready for Windows Direct2D/CLAP/VST3 shims",
         })
     else:
         rc, out = _probe_cmd_output([cc_path, "--version"])
@@ -1749,7 +2167,7 @@ def _run_doctor_checks() -> list[dict[str, str]]:
             detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} verified" + (" via BLOOD_CC" if env_cc else "")
         elif not is_macos and major >= 18 and major < 23:
             status = "PASS"
-            detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} verified (Linux system Clang)"
+            detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} verified ({sys_name} Clang)"
         elif major >= 23:
             status = "WARN"
             detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} detected; prefer Clang 22 or 23.1.8+"
@@ -1772,11 +2190,16 @@ def _run_doctor_checks() -> list[dict[str, str]]:
         "/opt/homebrew/opt/lld/bin/wasm-ld" if is_macos else None,
         "/usr/local/bin/wasm-ld",
     ])
-    wasm_hint = "install via `brew install lld`" if is_macos else "install via `sudo apt-get install lld`"
+    if is_macos:
+        wasm_hint = "install via `brew install lld`"
+    elif is_windows:
+        wasm_hint = "install via `winget install LLVM.LLVM`"
+    else:
+        wasm_hint = "install via `sudo apt-get install lld`"
     if not wasm_ld_path:
         checks.append({
             "name": "wasm-ld",
-            "status": "FAIL",
+            "status": "WARN" if is_windows else "FAIL",
             "path": "",
             "version": "",
             "detail": f"missing; {wasm_hint} (required for wasm/wam2/wclap)",
@@ -1821,16 +2244,15 @@ def _run_doctor_checks() -> list[dict[str, str]]:
             "detail": ok_detail if rc == 0 else f"returned exit {rc}: {first}",
         })
 
-    # 4. cmake
+    # 4. cmake & 5. ninja (optional — only needed for framework clap-wrapper repo builds)
     _check_simple(
-        "cmake", ["cmake"], ["--version"], "WARN",
-        "missing; install via `brew install cmake`" if is_macos else "missing; install via `sudo apt-get install cmake`",
+        "cmake", ["cmake"], ["--version"], "SKIP" if not (REPO_ROOT / "justfile").is_file() else "WARN",
+        "optional (only needed for framework clap-wrapper CMake builds)",
         "ready for CMake / clap-wrapper builds",
     )
-    # 5. ninja
     _check_simple(
-        "ninja", ["ninja"], ["--version"], "WARN",
-        "missing; install via `brew install ninja`" if is_macos else "missing; install via `sudo apt-get install ninja-build`",
+        "ninja", ["ninja"], ["--version"], "SKIP" if not (REPO_ROOT / "justfile").is_file() else "WARN",
+        "optional (only needed for framework clap-wrapper Ninja builds)",
         "ready for Ninja builds",
     )
     # 6. clap-validator
@@ -1864,7 +2286,7 @@ def _run_doctor_checks() -> list[dict[str, str]]:
             "status": "SKIP",
             "path": "",
             "version": "",
-            "detail": "macOS only (Audio Unit validation not required on Linux)",
+            "detail": f"macOS only (not required on {sys_name})",
         })
     else:
         auval_path = _find_binary(["auval", "/usr/bin/auval"])
@@ -1888,39 +2310,46 @@ def _run_doctor_checks() -> list[dict[str, str]]:
                 "detail": "ready for AUv2 `-strict` validation",
             })
 
-    # 9. sord_validate
-    _check_simple(
-        "sord_validate",
-        ["sord_validate", "/opt/homebrew/bin/sord_validate" if is_macos else None],
-        ["-v"],
-        "WARN",
-        "missing; install via `brew install sord lv2`" if is_macos else "missing; install via `sudo apt-get install sordi lv2-dev`",
-        "ready for LV2 RDF/Turtle schema validation",
-    )
-
-    # 10. lv2lint
-    _check_simple(
-        "lv2lint",
-        [os.environ.get("LV2LINT"), "lv2lint", home / ".local" / "bin" / "lv2lint", "/opt/homebrew/bin/lv2lint" if is_macos else None],
-        ["-v"],
-        "WARN",
-        "optional; install lv2lint for LV2 runtime/spec linting",
-        "ready for LV2 runtime linting",
-    )
+    # 9. sord_validate & 10. lv2lint
+    if is_windows:
+        checks.append({"name": "sord_validate", "status": "SKIP", "path": "", "version": "", "detail": "optional LV2 Turtle validator (Linux/macOS)"})
+        checks.append({"name": "lv2lint", "status": "SKIP", "path": "", "version": "", "detail": "optional LV2 runtime linter (Linux/macOS)"})
+    else:
+        _check_simple(
+            "sord_validate",
+            ["sord_validate", "/opt/homebrew/bin/sord_validate" if is_macos else None],
+            ["-v"],
+            "WARN",
+            "missing; install via `brew install sord lv2`" if is_macos else "missing; install via `sudo apt-get install sordi lv2-dev`",
+            "ready for LV2 RDF/Turtle schema validation",
+        )
+        _check_simple(
+            "lv2lint",
+            [os.environ.get("LV2LINT"), "lv2lint", home / ".local" / "bin" / "lv2lint", "/opt/homebrew/bin/lv2lint" if is_macos else None],
+            ["-v"],
+            "WARN",
+            "optional; install lv2lint for LV2 runtime/spec linting",
+            "ready for LV2 runtime linting",
+        )
 
     # 11. node
+    node_hint = (
+        "missing; install Node.js (`brew install node`)"
+        if is_macos
+        else ("missing; install Node.js (`winget install OpenJS.NodeJS.LTS`)" if is_windows else "missing; install Node.js (`sudo apt-get install nodejs`)")
+    )
     _check_simple(
         "node", ["node"], ["--version"], "WARN",
-        "missing; install Node.js (`brew install node`)" if is_macos else "missing; install Node.js (`sudo apt-get install nodejs`)",
+        node_hint,
         "ready for WAM 2.0 / WCLAP32 / Web runtime checks",
     )
 
     # 12–14. macOS signing & installer tools
     if not is_macos:
         for tool_name, desc in (
-            ("codesign", "macOS only (bundle code signing)"),
-            ("pkgbuild", "macOS only (.pkg installer builder)"),
-            ("hdiutil", "macOS only (.dmg disk image builder)"),
+            ("codesign", f"macOS only (not required on {sys_name})"),
+            ("pkgbuild", f"macOS only (not required on {sys_name})"),
+            ("hdiutil", f"macOS only (not required on {sys_name})"),
         ):
             checks.append({
                 "name": tool_name,
@@ -2077,6 +2506,261 @@ def cmd_auv3(args: argparse.Namespace, rest: list[str]) -> int:
     return subprocess.call(cmd, env=_tool_env())
 
 
+def _is_framework_repo() -> bool:
+    return (REPO_ROOT / "justfile").is_file() and (REPO_ROOT / "examples").is_dir()
+
+
+def _require_repo(cmd_name: str, consumer_hint: str) -> bool:
+    if _is_framework_repo():
+        return True
+    print(
+        f"ERROR: `blood-dsp {cmd_name}` operates on the blood-dsp framework repository (not an installed SDK).\n"
+        f"  For your own plugin, use: {consumer_hint}\n"
+        f"  To work on the framework portfolio itself, clone https://github.com/HelgeSverre/blood-dsp",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _discover_bundles(target: Path) -> list[Path]:
+    exts = (".clap", ".vst3", ".component", ".lv2")
+    if target.suffix.lower() in exts and target.exists():
+        return [target.resolve()]
+    if not target.is_dir():
+        return []
+    found: list[Path] = []
+    for child in sorted(target.iterdir()):
+        if child.suffix.lower() in exts:
+            found.append(child.resolve())
+    return found
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    if not args.target:
+        if not _require_repo("install", "blood-dsp install ./dist"):
+            return 2
+        return run_just("install")
+
+    target = Path(args.target).resolve()
+    bundles = _discover_bundles(target)
+    if not bundles:
+        print(f"ERROR: No .clap, .vst3, .component, or .lv2 bundles found at '{target}'.", file=sys.stderr)
+        return 2
+
+    sys_name = platform.system()
+    home = Path.home()
+    if sys_name == "Darwin":
+        dest_map = {
+            ".clap": home / "Library" / "Audio" / "Plug-Ins" / "CLAP",
+            ".vst3": home / "Library" / "Audio" / "Plug-Ins" / "VST3",
+            ".component": home / "Library" / "Audio" / "Plug-Ins" / "Components",
+            ".lv2": home / "Library" / "Audio" / "Plug-Ins" / "LV2",
+        }
+    elif sys_name == "Windows":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        roaming_app = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+        dest_map = {
+            ".clap": local_app / "Programs" / "Common" / "CLAP",
+            ".vst3": local_app / "Programs" / "Common" / "VST3",
+            ".lv2": roaming_app / "LV2",
+        }
+    else:
+        dest_map = {
+            ".clap": home / ".clap",
+            ".vst3": home / ".vst3",
+            ".lv2": home / ".lv2",
+        }
+
+    installed_au = False
+    installed_count = 0
+    for b in bundles:
+        ext = b.suffix.lower()
+        dest_root = dest_map.get(ext)
+        if not dest_root:
+            print(f"[SKIP] {b.name} (not supported on {sys_name})")
+            continue
+        dest_root.mkdir(parents=True, exist_ok=True)
+        dst = dest_root / b.name
+        if dst.exists():
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+        if b.is_dir():
+            shutil.copytree(b, dst)
+        else:
+            shutil.copy2(b, dst)
+        print(f"[OK] Installed {b.name} -> {dst}")
+        installed_count += 1
+        if ext == ".component":
+            installed_au = True
+
+    if installed_au and sys_name == "Darwin":
+        subprocess.run(["killall", "-9", "AudioComponentRegistrar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("[OK] Refreshed macOS AudioComponentRegistrar")
+    if installed_count == 0:
+        return 1
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    if not args.target:
+        if not _require_repo("validate", "blood-dsp validate ./dist"):
+            return 2
+        return run_just("validate")
+
+    target = Path(args.target).resolve()
+    bundles = _discover_bundles(target)
+    if not bundles:
+        print(f"ERROR: No .clap, .vst3, .component, or .lv2 bundles found at '{target}'.", file=sys.stderr)
+        return 2
+
+    home = Path.home()
+    is_macos = platform.system() == "Darwin"
+    clap_val = _find_binary(["clap-validator", home / ".local" / "bin" / "clap-validator"])
+    pluginval = _find_binary([
+        os.environ.get("PLUGINVAL"),
+        "pluginval",
+        "/Applications/pluginval.app/Contents/MacOS/pluginval" if is_macos else None,
+        (home / "Applications" / "pluginval.app" / "Contents" / "MacOS" / "pluginval") if is_macos else None,
+    ])
+    sord_val = _find_binary(["sord_validate", "/opt/homebrew/bin/sord_validate" if is_macos else None])
+
+    lv2_specs: list[str] = []
+    if sord_val:
+        lv2_dirs: list[Path] = []
+        if is_macos:
+            try:
+                pfx = subprocess.check_output(["brew", "--prefix", "lv2"], text=True, stderr=subprocess.DEVNULL).strip()
+                lv2_dirs.append(Path(pfx) / "lib" / "lv2")
+            except Exception:
+                pass
+        lv2_dirs.extend([Path("/usr/lib/lv2"), Path("/usr/local/lib/lv2")])
+        for d in lv2_dirs:
+            if d.is_dir():
+                lv2_specs = sorted(str(p) for p in d.glob("*/*.ttl"))
+                if lv2_specs:
+                    break
+
+    failures = 0
+    ran = 0
+    for b in bundles:
+        ext = b.suffix.lower()
+        if ext == ".clap":
+            if not clap_val:
+                print(f"[SKIP] {b.name}: clap-validator not installed")
+                continue
+            print(f"[VALIDATE] {b.name} (clap-validator)")
+            rc = subprocess.call([clap_val, "validate", str(b)])
+            ran += 1
+            if rc != 0:
+                failures += 1
+        elif ext == ".vst3":
+            if not pluginval:
+                print(f"[SKIP] {b.name}: pluginval not installed")
+                continue
+            print(f"[VALIDATE] {b.name} (pluginval strictness 10)")
+            rc = subprocess.call([pluginval, "--strictness-level", "10", "--validate-in-process", str(b)])
+            ran += 1
+            if rc != 0:
+                failures += 1
+        elif ext == ".component":
+            if not is_macos:
+                print(f"[SKIP] {b.name}: Audio Unit validation requires macOS")
+                continue
+            import plistlib
+            plist_path = b / "Contents" / "Info.plist"
+            if not plist_path.is_file():
+                print(f"[FAIL] {b.name}: missing Contents/Info.plist", file=sys.stderr)
+                ran += 1
+                failures += 1
+                continue
+            try:
+                plist = plistlib.loads(plist_path.read_bytes())
+            except Exception as exc:
+                print(f"[FAIL] {b.name}: invalid Info.plist ({exc})", file=sys.stderr)
+                ran += 1
+                failures += 1
+                continue
+            comps = plist.get("AudioComponents", [])
+            plist_ok = bool(comps) and all(c.get("sandboxSafe") in (True, 1) and "resourceUsage" not in c for c in comps)
+            if not plist_ok:
+                print(f"[FAIL] {b.name}: AudioComponents missing sandboxSafe=true or contains forbidden resourceUsage", file=sys.stderr)
+                ran += 1
+                failures += 1
+                continue
+            installed_dirs = (
+                (home / "Library" / "Audio" / "Plug-Ins" / "Components").resolve(),
+                Path("/Library/Audio/Plug-Ins/Components").resolve(),
+            )
+            is_registered = b.parent.resolve() in installed_dirs
+            if not is_registered:
+                print(f"[PASS] {b.name} (Info.plist sandboxSafe=true verified; run `blood-dsp install` to run auval/pluginval)")
+                ran += 1
+                continue
+            auval = _find_binary(["auval", "/usr/bin/auval"])
+            if auval:
+                for c in comps:
+                    ty, sub, manu = c.get("type", ""), c.get("subtype", ""), c.get("manufacturer", "")
+                    if ty and sub and manu:
+                        print(f"[VALIDATE] {b.name} (auval -v {ty} {sub} {manu} -strict)")
+                        rc = subprocess.call([auval, "-v", ty, sub, manu, "-strict"])
+                        ran += 1
+                        if rc != 0:
+                            failures += 1
+            if pluginval:
+                print(f"[VALIDATE] {b.name} (pluginval strictness 10)")
+                rc = subprocess.call([pluginval, "--strictness-level", "10", "--validate-in-process", str(b)])
+                ran += 1
+                if rc != 0:
+                    failures += 1
+        elif ext == ".lv2":
+            if not sord_val:
+                print(f"[SKIP] {b.name}: sord_validate not installed")
+                continue
+            ttls = sorted(str(p) for p in b.glob("*.ttl"))
+            print(f"[VALIDATE] {b.name} (sord_validate)")
+            rc = subprocess.call([sord_val, *lv2_specs, *ttls])
+            ran += 1
+            if rc != 0:
+                failures += 1
+
+    if ran == 0:
+        print("[WARN] No matching validators were installed for the bundles found (run `blood-dsp doctor`).")
+        return 0
+    if failures:
+        print(f"[FAIL] {failures}/{ran} validation check(s) failed.", file=sys.stderr)
+        return 1
+    print(f"[OK] {ran}/{ran} validation check(s) passed.")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    if (REPO_ROOT / ".git").exists():
+        print(
+            f"Running from a git checkout ({REPO_ROOT}). Update with:\n"
+            f"  git -C {REPO_ROOT} pull --ff-only"
+        )
+        return 0
+    if platform.system() == "Windows":
+        ps1 = REPO_ROOT / "scripts" / "install.ps1"
+        if not ps1.is_file():
+            print("ERROR: scripts/install.ps1 not found.", file=sys.stderr)
+            return 1
+        cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+        if args.version:
+            cmd.extend(["-Version", args.version])
+        return subprocess.call(cmd)
+    sh_script = REPO_ROOT / "scripts" / "install.sh"
+    if not sh_script.is_file():
+        print("ERROR: scripts/install.sh not found.", file=sys.stderr)
+        return 1
+    cmd = ["sh", str(sh_script)]
+    if args.version:
+        cmd.extend(["--version", args.version])
+    return subprocess.call(cmd)
+
+
 def run_blood(subargs: list[str], cwd: Path | None = None) -> int:
     return subprocess.call(["blood", *subargs], cwd=cwd or REPO_ROOT, env=_tool_env())
 
@@ -2094,21 +2778,27 @@ def run_just(*recipes: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="blood-dsp", description="Blood DSP developer CLI")
+    ap.add_argument("-V", "--version", action="version", version=_sdk_version_string())
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check Blood 0.0.26, Clang 22, wasm-ld, validators, and packaging tools")
+    p_doc = sub.add_parser("doctor", help="Check Blood 0.0.26, Clang/MSVC, wasm-ld, validators, and packaging tools")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON report")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_upd = sub.add_parser("update", help="Update the installed Blood DSP CLI & SDK to the latest release or ref")
+    p_upd.add_argument("--version", default="", help="Optional git tag or branch (e.g. v0.1.0 or main)")
+    p_upd.set_defaults(func=cmd_update)
 
     p_new = sub.add_parser("new", help="Scaffold a compile-ready pure Blood DSP plugin (zero-FFI default)")
     p_new.add_argument("name")
     p_new.add_argument("--archetype", choices=["fx", "synth", "midi-fx", "hw-editor"], default="fx")
+    p_new.add_argument("--gui", action="store_true", help="Include a starter Canvas2D GUI (`ui.blood`) wired to ParamStore + UndoStack")
     p_new.add_argument("--dir", default=".")
     p_new.add_argument("--vendor", default="Example Audio")
     p_new.add_argument("--url", default="https://example.com")
     p_new.add_argument("--sdk-url", default=DEFAULT_SDK_GIT_URL, help="Git URL for Blood DSP packages")
-    p_new.add_argument("--sdk-branch", default=DEFAULT_SDK_BRANCH, help="Git branch for Blood DSP packages (default: main)")
-    p_new.add_argument("--sdk-tag", default="", help="Pin Blood DSP packages to a specific Git tag (e.g. v0.1.0)")
+    p_new.add_argument("--sdk-tag", default=DEFAULT_SDK_TAG, help=f"Git tag for Blood DSP packages (default: {DEFAULT_SDK_TAG})")
+    p_new.add_argument("--sdk-branch", default=DEFAULT_SDK_BRANCH, help="Optional Git branch override instead of --sdk-tag (e.g. main)")
     p_new.add_argument(
         "--workspace-deps",
         action="store_true",
@@ -2138,7 +2828,7 @@ def main() -> int:
     p_bun.add_argument(
         "--formats",
         default=DEFAULT_BUNDLE_FORMATS,
-        help="Comma-separated formats: clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone",
+        help="Comma-separated formats: clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone (aliases: direct-vst3,direct-auv2,au)",
     )
     p_bun.add_argument("--out-dir", default="output/bundle", help="Output directory for generated bundles")
     p_bun.add_argument("--has-gui", action="store_true", help="Include 2x Retina Canvas2D GUI in CLAP/VST3/LV2/Standalone")
@@ -2153,22 +2843,27 @@ def main() -> int:
     p_test.add_argument("-k", "--filter", default="", help="Optional test name filter")
     p_test.add_argument("--sanitizers", action="store_true", help="Run ASan, TSan, and UBSan passes")
 
+    p_inst = sub.add_parser("install", help="Install plugin bundle(s) from a dir/bundle (or all repo plugins if omitted)")
+    p_inst.add_argument("target", nargs="?", default="", help="Path to dist/ directory or bundle (.clap/.vst3/.component/.lv2)")
+    p_inst.set_defaults(func=cmd_install)
+
+    p_val = sub.add_parser("validate", help="Validate plugin bundle(s) from a dir/bundle (or all repo plugins if omitted)")
+    p_val.add_argument("target", nargs="?", default="", help="Path to dist/ directory or bundle (.clap/.vst3/.component/.lv2)")
+    p_val.set_defaults(func=cmd_validate)
+
+    p_prev = sub.add_parser("preview", help="Preview a consumer Web bundle (--web <dist>) or repo standalone/playground")
+    p_prev.add_argument("target", nargs="?", default="", help="Plugin dist/ directory (with --web) or repo plugin recipe (bloody, rack, ...)")
+    p_prev.add_argument("--web", action="store_true", help="Serve an interactive COOP/COEP WebAssembly preview")
+    p_prev.add_argument("--port", default="8787", help="Port for --web server")
+
     p_build = sub.add_parser("build", help="[repo] Build all framework reference plugin bundles (and optional Web targets)")
     p_build.add_argument("--web", action="store_true", help="Also build WAM 2.0 and zero-import WCLAP32 bundles")
 
-    sub.add_parser("install", help="[repo] Install built reference bundles to ~/Library/Audio/Plug-Ins/")
     sub.add_parser("uninstall", help="[repo] Uninstall reference bundles from ~/Library/Audio/Plug-Ins/")
-
-    p_prev = sub.add_parser("preview", help="[repo] Launch a reference standalone GUI or browser Web Demo (--web)")
-    p_prev.add_argument("plugin", nargs="?", default="bloody", help="Plugin recipe (bloody, awakth, nineohnine, rack, ...)")
-    p_prev.add_argument("--web", action="store_true", help="Serve the interactive Web Demo")
-    p_prev.add_argument("--port", default="8787", help="Port for --web server")
 
     p_ss = sub.add_parser("screenshots", help="[repo] Capture headless 2x Retina PNG snapshots for all reference GUI plugins")
     p_ss.add_argument("--out-dir", "--out", dest="out_dir", default="probes", help="Output directory for PNG snapshots")
     p_ss.add_argument("--scale", default="2", help="Retina scale factor (default 2)")
-
-    sub.add_parser("validate", help="[repo] Run clap-validator, pluginval, auval, sord_validate, and lv2lint")
 
     p_bench = sub.add_parser(
         "bench",
@@ -2209,9 +2904,15 @@ def main() -> int:
     sub.add_parser("package", add_help=False, help="[repo] Package staged plugins into tarball/pkg/dmg")
 
     args, rest = ap.parse_known_args()
-    if args.cmd in ("doctor", "new", "bundle", "bench"):
+    if args.cmd in ("doctor", "update", "new", "bundle", "install", "validate"):
         if rest:
             ap.error(f"unrecognized arguments: {' '.join(rest)}")
+        return args.func(args)
+    if args.cmd == "bench":
+        if rest:
+            ap.error(f"unrecognized arguments: {' '.join(rest)}")
+        if not _require_repo("bench", "blood-dsp test"):
+            return 2
         return args.func(args)
     if args.cmd == "lint-rt":
         return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "lint_rt.py"), *rest])
@@ -2220,7 +2921,7 @@ def main() -> int:
     if args.cmd == "test":
         if args.sanitizers:
             proj = _project_cwd()
-            if proj != REPO_ROOT:
+            if proj != REPO_ROOT or not _is_framework_repo():
                 for flag in ("--asan", "--tsan", "--ubsan"):
                     rc = run_blood(["test", flag], cwd=proj)
                     if rc != 0:
@@ -2232,19 +2933,35 @@ def main() -> int:
             cmd.extend(["-k", args.filter])
         return run_blood(cmd, cwd=_project_cwd())
     if args.cmd == "build":
+        if not _require_repo("build", "blood-dsp bundle . --out-dir dist"):
+            return 2
         rc = run_just("build")
         if rc == 0 and args.web:
             rc = run_just("build-web")
         return rc
-    if args.cmd == "install":
-        return run_just("install")
     if args.cmd == "uninstall":
+        if not _require_repo("uninstall", "remove installed plugin bundles from ~/Library/Audio/Plug-Ins/ or ~/.clap"):
+            return 2
         return run_just("uninstall")
     if args.cmd == "preview":
         if args.web:
-            return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "serve_web_demo.py"), "--port", str(args.port)])
-        return run_just(args.plugin)
+            cmd = [sys.executable, str(REPO_ROOT / "tools" / "serve_web_demo.py"), "--port", str(args.port)]
+            if args.target:
+                cmd.extend(["--plugin-dir", args.target])
+            elif not _is_framework_repo():
+                print(
+                    "ERROR: Pass your plugin's dist/ directory when previewing outside the framework repo:\n"
+                    "  blood-dsp preview --web ./dist",
+                    file=sys.stderr,
+                )
+                return 2
+            return subprocess.call(cmd)
+        if not _require_repo("preview", "blood-dsp preview --web ./dist (or run ./dist/<Name>_standalone)"):
+            return 2
+        return run_just(args.target or "bloody")
     if args.cmd == "screenshots":
+        if not _require_repo("screenshots", "./dist/<Name>_standalone --snapshot out.png"):
+            return 2
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         bins = [
@@ -2260,8 +2977,6 @@ def main() -> int:
             if rc != 0:
                 return rc
         return 0
-    if args.cmd == "validate":
-        return run_just("validate")
     if args.cmd == "auv3":
         return cmd_auv3(args, rest)
     if args.cmd == "direct-auv2":
@@ -2271,6 +2986,8 @@ def main() -> int:
     if args.cmd == "gen-meta":
         return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "gen_plugin_meta.py"), *rest], env=_tool_env())
     if args.cmd == "package":
+        if not _require_repo("package", "blood-dsp bundle . --out-dir dist"):
+            return 2
         return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "package_release.py"), *rest], env=_tool_env())
     return 1
 

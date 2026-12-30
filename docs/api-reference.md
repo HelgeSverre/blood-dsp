@@ -33,7 +33,7 @@ Parameter schema, atomic parameter storage, smoothing, formatting/parsing, versi
 | Module | Namespace | Key Types & Functions |
 | :--- | :--- | :--- |
 | `spec.blood` | `blood_dsp_params.spec` | `ParamScope`, `UnitKind`, `ScaleKind`, `ParamSpec`, `ParamTable`, `snap_plain`, `normalize_plain`, `denormalize_norm` |
-| `store.blood` | `blood_dsp_params.store` | `ParamSource`, `ParamStore` (atomic storage, dirty bitmask, generation counter, `get_plain`/`set_plain`, `get_normalized`/`set_normalized_from`) |
+| `store.blood` | `blood_dsp_params.store` | `ParamSource`, `ParamStore` (atomic storage, dirty bitmask, `generation`/`preset_generation`, `get_plain`/`set_plain`, `get_normalized`/`set_normalized_from`) |
 | `format.blood` | `blood_dsp_params.format` | `format_plain_bytes`, `parse_plain_bytes` (zero-alloc locale-independent formatting & unit parsing) |
 | `smoother.blood` | `blood_dsp_params.smoother` | `SmoothStyle`, `Smoother` |
 | `state.blood` | `blood_dsp_params.state` | `ParamsAndBlob`, `LegacyKvEntry`, `encode_bdsp_frame`, `decode_bdsp_frame`, `is_bdsp_frame`, `encode_params_and_blob` (`"BDPB"`), `encode_plain_params_and_blob`, `decode_params_and_blob`, `apply_params_to_store`, `apply_plain_params_to_store`, `parse_legacy_dpf_kv` |
@@ -102,7 +102,7 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
 
 | Package / Module | Namespace | Key Types & Functions |
 | :--- | :--- | :--- |
-| `blood_dsp_ui/canvas.blood` | `blood_dsp_ui.canvas` | `DrawCmd` (72 B), `PathSeg` (28 B), `Canvas2D` (all 20 opcodes `0..19`: `fill_rrect`, `stroke_rrect`, `fill_circle`, `stroke_circle`, `line`, `arc`, `quad_to`, `cubic_to`, `arc_to`, `fill_path`, `stroke_path`, `text`, `set_shadow`, `translate`, `rotate`, `scale`, `set_opacity`, `fill_pattern`, `register_font`), `pack_rgba`, `fade`, `measure_text`, `PTR_*` & `KEY_*` constants |
+| `blood_dsp_ui/canvas.blood` | `blood_dsp_ui.canvas` | `DrawCmd` (72 B), `PathSeg` (28 B), `Canvas2D` (all 20 opcodes `0..19`: `fill_rrect`, `stroke_rrect`, `fill_circle`, `stroke_circle`, `line`, `arc`, `quad_to`, `cubic_to`, `arc_to`, `fill_path`, `stroke_path`, `text`, `text_bytes_slice`, `set_shadow`, `translate`, `rotate`, `scale`, `set_opacity`, `fill_pattern`, `register_font`), `pack_rgba`, `fade`, `measure_text`, `PTR_*` & `KEY_*` constants |
 | `blood_dsp_ui/model.blood` | `blood_dsp_ui.model` | `ControlKind`, `ControlItem`, `ScrollAccumulator`, `FrameInfo`, `ScrollState`, `FocusRing`, `UiModel` |
 | `blood_dsp_ui/widgets.blood` | `blood_dsp_ui.widgets` | `TextFieldState`, `draw_panel`, `draw_rotary_knob`, `draw_modulated_knob`, `draw_toggle_button`, `draw_slider`, `draw_peak_meter`, `draw_step_cell`, `draw_filter_curve`, `draw_piano_keybed`, `draw_context_menu`, `draw_hw_toolbar`, `draw_active_part_strip`, `draw_text_field`, `draw_fault_banner` |
 | `blood_dsp_ui/a11y.blood` | `blood_dsp_ui.a11y` | `A11yRole`, `A11yNode`, `A11yTree` (`hit_test`, `tab_next`/`tab_prev`, `to_aria_json`), `A11yPaletteKind` (6 WCAG 2.1 AA / color-blind palettes), `relative_luminance`, `contrast_ratio`, `meets_wcag_aa`, `meets_wcag_aaa`, `palette_for_kind` |
@@ -151,18 +151,23 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
 
 ## 4. `blood-dsp` CLI (`tools/blood_dsp_cli.py`)
 
-Installed globally via `scripts/install.sh` as `blood-dsp` (or invoked directly as `python3 tools/blood_dsp_cli.py <command>` inside a framework checkout).
+Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) as `blood-dsp` (or invoked directly as `python3 tools/blood_dsp_cli.py <command>` inside a framework checkout).
 
 ### Plugin Author Commands (No Repo Clone Required)
 
 | Command | Purpose |
 | :--- | :--- |
-| `doctor [--json]` | Checks Blood `0.0.26`, Clang (`BLOOD_CC`), `wasm-ld`, CMake, Ninja, validators (`clap-validator`, `pluginval`, `auval`, `sord_validate`, `lv2lint`), Node, and platform packaging tools (OS-aware on macOS and Linux). |
-| `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`). |
-| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,lv2,wasm,wam2,wclap` on Linux. |
+| `--version` (`-V`) | Prints the installed SDK version, Git ref, Blood target version, and SDK path. |
+| `doctor [--json]` | Checks Blood `0.0.26`, Clang/MSVC (`BLOOD_CC`), `wasm-ld`, validators, Node, and platform tools (OS-aware on macOS, Linux, and Windows). |
+| `update [--version <ref>]` | Updates an installed Blood DSP SDK & CLI to the latest release or specified Git tag/branch. |
+| `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin + starter unit tests (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--gui`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`). |
+| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` — `vst3`/`auv2`/`au` alias `direct-vst3`/`direct-auv2`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,lv2,wasm,wam2,wclap` on Linux. |
 | `lint-rt [paths...]` | Runs the Layer-4 static RT-safety linter on the given plugin path(s) (or all framework packages when omitted; supports `--self-test`). |
 | `check` | Runs `blood check` in the current Blood plugin/workspace (or framework repo). |
 | `test` | Runs `blood test --release` in the current Blood plugin/workspace (`-k`/`--filter`, or `--sanitizers` for ASan/TSan/UBSan). |
+| `install <path>` | Installs `.clap`, `.vst3`, `.component`, and `.lv2` bundles from a file or `dist/` directory into the OS user plugin directories (and refreshes macOS `AudioComponentRegistrar`). |
+| `validate <path>` | Runs installed host validators (`clap-validator`, `pluginval` L10, `sord_validate`) against bundles in a file or `dist/` directory. |
+| `preview --web <dist>` | Serves a COOP/COEP local WebAssembly AudioWorklet + Canvas2D + ARIA preview for any bundled consumer plugin (`--port 8787`). |
 | `gen-meta` | Runs `tools/gen_plugin_meta.py` to emit C profile headers, LV2 `.ttl` files, CLAP presets, or WAM 2.0 bundles (`--check` for drift detection). |
 | `auv3` | Builds signed macOS AUv3 `.appex` + host `.app`, or real **iOS/iPadOS `arm64` AUv3** with `--ios` (`--sdk iphoneos\|iphonesimulator`, `--min-ios 17.4`, `--no-canvas`). |
 | `direct-vst3` / `direct-auv2` | Builds Phase-2 zero-C++ Direct C11 VST3 or AUv2 bundles (`--has-gui`). |
@@ -174,9 +179,9 @@ Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](fram
 | Command | Purpose |
 | :--- | :--- |
 | `build [--web]` | Builds all 9 reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
-| `install` / `uninstall` | Installs/removes all 9 reference bundles in `~/Library/Audio/Plug-Ins/`. |
-| `preview` | Launches a reference standalone GUI app or serves the 9-plugin WebAssembly playground (`--web --port 8787`). |
-| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 reference GUI plugins (`--out-dir`, `--scale`). |
-| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 9 reference bundles. |
+| `install` / `uninstall` | Installs/removes all 9 reference bundles in `~/Library/Audio/Plug-Ins/` (when invoked without a path). |
+| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 9-plugin WebAssembly playground. |
+| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
+| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 9 reference bundles (when invoked without a path). |
 | `bench` | Runs `tools/audio_bench.py` (`--plugin`, `--markdown`, `--json`). |
 | `package` | Packages staged reference bundles into macOS release installers (`--installer tarball\|pkg\|dmg`, `--out-dir`). |
