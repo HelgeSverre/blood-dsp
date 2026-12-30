@@ -2777,6 +2777,10 @@ def run_just(*recipes: str) -> int:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="blood-dsp", description="Blood DSP developer CLI")
     ap.add_argument("-V", "--version", action="version", version=_sdk_version_string())
     sub = ap.add_subparsers(dest="cmd", required=True)

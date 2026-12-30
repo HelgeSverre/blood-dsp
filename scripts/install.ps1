@@ -1,22 +1,29 @@
-﻿# Blood DSP CLI & SDK Installer for Windows (PowerShell)
+# Blood DSP CLI and SDK Installer for Windows (PowerShell 5.1 / 7+)
 #
-# Installs the `blood-dsp` CLI + C/C++/JS format shims + Blood SDK packages into
-# `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp") and places a `blood-dsp.cmd`
-# launcher into `$env:BLOOD_DSP_BIN` (default: "$HOME\.local\bin") — no git clone required.
+# Installs the `blood-dsp` CLI, C/C++/JS format shims, and Blood SDK packages
+# into `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp") and places a
+# `blood-dsp.cmd` launcher into `$env:BLOOD_DSP_BIN` (default: "$HOME\.local\bin").
 #
 # Usage:
 #   irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
 #   .\install.ps1 -Version v0.1.0
 #   .\install.ps1 -Uninstall
 param(
-    [string]$Version = $(if ($env:BLOOD_DSP_REF) { $env:BLOOD_DSP_REF } else { "main" }),
-    [string]$Repo    = $(if ($env:BLOOD_DSP_REPO) { $env:BLOOD_DSP_REPO } else { "HelgeSverre/blood-dsp" }),
-    [string]$HomeDir = $(if ($env:BLOOD_DSP_HOME) { $env:BLOOD_DSP_HOME } else { Join-Path $HOME ".blood-dsp" }),
-    [string]$BinDir  = $(if ($env:BLOOD_DSP_BIN) { $env:BLOOD_DSP_BIN } else { Join-Path $HOME ".local\bin" }),
+    [string]$Version = "",
+    [string]$Repo    = "",
+    [string]$HomeDir = "",
+    [string]$BinDir  = "",
     [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$userHome = if ($HOME) { $HOME } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { "C:\ProgramData" }
+if (-not $Version) { $Version = if ($env:BLOOD_DSP_REF) { $env:BLOOD_DSP_REF } else { "main" } }
+if (-not $Repo)    { $Repo    = if ($env:BLOOD_DSP_REPO) { $env:BLOOD_DSP_REPO } else { "HelgeSverre/blood-dsp" } }
+if (-not $HomeDir) { $HomeDir = if ($env:BLOOD_DSP_HOME) { $env:BLOOD_DSP_HOME } else { Join-Path $userHome ".blood-dsp" } }
+if (-not $BinDir)  { $BinDir  = if ($env:BLOOD_DSP_BIN)  { $env:BLOOD_DSP_BIN }  else { Join-Path $userHome ".local\bin" } }
 
 if ($Uninstall) {
     if (Test-Path $HomeDir) { Remove-Item -Recurse -Force $HomeDir }
@@ -81,17 +88,16 @@ try {
         $fp = Join-Path $srcDir.FullName $f
         if (Test-Path $fp) { Copy-Item -Force $fp (Join-Path $stageDir $f) }
     }
-    Set-Content -Path (Join-Path $stageDir ".sdk-ref") -Value $Version -NoNewline
+    Set-Content -Path (Join-Path $stageDir ".sdk-ref") -Value $Version -NoNewline -Encoding ASCII
 
     if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
     Move-Item -Force $stageDir $sdkDir
 
     $pyCmd = if ($pyExe -eq "py") { "py -3" } else { $pyExe }
     $launcherPath = Join-Path $BinDir "blood-dsp.cmd"
-    $launcherBody = "@echo off`r`nsetlocal`r`nif defined BLOOD_DSP_HOME (set `"_BDSP=%BLOOD_DSP_HOME%`") else (set `"_BDSP=$HomeDir`")`r`n$pyCmd `"%_BDSP%\sdk\tools\blood_dsp_cli.py`" %*`r`n"
+    $launcherBody = "@echo off`r`nsetlocal`r`nset `"PYTHONUTF8=1`"`r`nif defined BLOOD_DSP_HOME (set `"_BDSP=%BLOOD_DSP_HOME%`") else (set `"_BDSP=$HomeDir`")`r`n$pyCmd `"%_BDSP%\sdk\tools\blood_dsp_cli.py`" %*`r`n"
     Set-Content -Path $launcherPath -Value $launcherBody -Encoding ASCII
 
-    # Add $BinDir to User PATH if missing
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $parts = if ($userPath) { $userPath.Split(";") } else { @() }
     if ($parts -notcontains $BinDir) {
