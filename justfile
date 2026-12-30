@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", `command -v wasm-ld || ([ -
 lv2lint_bin   := env_var_or_default("LV2LINT", `command -v lv2lint || ([ -x "$HOME/.local/bin/lv2lint" ] && echo "$HOME/.local/bin/lv2lint") || echo lv2lint`)
 pluginval_bin := env_var_or_default("PLUGINVAL", `command -v pluginval || echo /Applications/pluginval.app/Contents/MacOS/pluginval`)
 
-bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack Post Vitriol"
+bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack BloodSausage Post Vitriol"
 
 [private]
 default:
@@ -33,6 +33,7 @@ build: build-core _ensure-cli
       "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/core/libjt4000_editor_core.a"
       "Bloody:bloody:examples/bloody/plugin.json:bloody.dylib:bloodbdy:build/core/libbloody_core.a"
       "Rack:rack:examples/rack/plugin.json:rack.dylib:bloodrack:build/core/librack_core.a"
+      "BloodSausage:blood_sausage:examples/blood_sausage/plugin.json:blood_sausage.dylib:bloodsaus:build/core/libblood_sausage_core.a"
       "Post:post:examples/post/plugin.json:post.dylib:bloodpost:build/core/libpost_core.a"
       "Vitriol:vitriol:examples/vitriol/plugin.json:vitriol.dylib:bloodvitr:build/core/libvitriol_core.a"
     )
@@ -78,7 +79,7 @@ build: build-core _ensure-cli
         fi
         "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
           -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -DBLOOD_UI_METAL=1 "$key_def" -dynamiclib \
-          -I "$lv2_inc" -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
+          -I "build/gen/assets/${slug}" -I "$lv2_inc" -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
           shims/lv2/lv2_ui_macos.m \
           shims/clap_entry/blood_clap_gui_macos.m shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m "$core" \
           -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -lpthread -lm \
@@ -87,7 +88,7 @@ build: build-core _ensure-cli
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
       fi
     done
-    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-post _standalone-vitriol
+    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-blood-sausage _standalone-post _standalone-vitriol
 
 # Build the core libraries
 [group('build')]
@@ -110,6 +111,7 @@ build-core: _preflight
       "jt4000_editor_entry:jt4000_editor:bloodjt4k"
       "bloody_entry:bloody:bloodbdy"
       "rack_entry:rack:bloodrack"
+      "blood_sausage_entry:blood_sausage:bloodsaus"
       "post_entry:post:bloodpost"
       "vitriol_entry:vitriol:bloodvitr"
     )
@@ -136,6 +138,7 @@ build-web: build-core _ensure-cli
       "jt4000_editor:examples/jt4000_editor/plugin.json:build/core/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
       "bloody:examples/bloody/plugin.json:build/core/bloody_core.wasm:bloody_entry:bloodbdy"
       "rack:examples/rack/plugin.json:build/core/rack_core.wasm:rack_entry:bloodrack"
+      "blood_sausage:examples/blood_sausage/plugin.json:build/core/blood_sausage_core.wasm:blood_sausage_entry:bloodsaus"
       "post:examples/post/plugin.json:build/core/post_core.wasm:post_entry:bloodpost"
       "vitriol:examples/vitriol/plugin.json:build/core/vitriol_core.wasm:vitriol_entry:bloodvitr"
     )
@@ -245,6 +248,11 @@ pathogen-arp *args: _standalone-pathogen-arp
 spectral *args: _standalone-spectral
     output/blood_dsp_spectral_afterimage_standalone "$@"
 
+# Run Blood Sausage
+[group('run')]
+sausage *args: _standalone-blood-sausage
+    output/blood_dsp_blood_sausage_standalone "$@"
+
 # Run Bloody
 [group('run')]
 bloody *args: _standalone-bloody
@@ -351,7 +359,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aumu:Post" "aumu:Vitr"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aufx:Saus" "aumu:Post" "aumu:Vitr"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -375,6 +383,7 @@ validate-lv2: build
       "JT4000Editor:jt4000_editor.dylib:blood-dsp-jt4000-editor"
       "Bloody:bloody.dylib:blood-dsp-bloody"
       "Rack:rack.dylib:blood-dsp-rack"
+      "BloodSausage:blood_sausage.dylib:blood-dsp-blood-sausage"
       "Post:post.dylib:blood-dsp-post"
       "Vitriol:vitriol.dylib:blood-dsp-vitriol"
     )
@@ -478,6 +487,10 @@ _standalone-nineohnine:
 [private]
 _standalone-spectral:
     just _standalone-canvas spectral_afterimage_entry spectral_afterimage bloodspaf "Spectral Afterimage" 0 2 2
+
+[private]
+_standalone-blood-sausage:
+    just _standalone-canvas blood_sausage_entry blood_sausage bloodsaus "BLOOD SAUSAGE — Fattener of Last Resort" 0 2 2
 
 [private]
 _standalone-bloody: _preflight _ensure-cli

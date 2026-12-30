@@ -1,0 +1,314 @@
+namespace example.blood_sausage
+
+// BLOOD SAUSAGE — a pure `caps: []` 2->2 fattener.
+//
+// Signal path, per channel:
+//   pre-emphasis high shelf (Spice) -> drive gain (Blood) -> 4x oversampled tanh clipper -> output gain (Casing)
+//
+// The clipper is static, so it acts as a limiter with zero attack and release: peaks flatten,
+// the quiet parts come up and odd harmonics are added. Spice brightens the signal ahead of the
+// clipper, so the clipper generates more upper harmonics. Nothing compensates the level, on purpose.
+
+pub const PARAM_BLOOD: u32  = 0u32
+pub const PARAM_SPICE: u32  = 1u32
+pub const PARAM_CASING: u32 = 2u32
+pub const PARAM_COUNT: u32  = 3u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+/// Linear-phase group delay of the 4x oversampler, in base-rate samples.
+pub const LATENCY_SAMPLES: u32 = blood_dsp_core.cv.OVERSAMPLER4X_LATENCY_SAMPLES
+
+pub const MAX_DRIVE_DB: f64 = 30.0
+pub const MAX_SPICE_DB: f64 = 12.0
+pub const SPICE_SHELF_HZ: f64 = 3200.0
+priv const SMOOTH_MS: f64 = 20.0
+priv const OUTPUT_LIMIT: f32 = 4.0f32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    if id == PARAM_BLOOD {
+        return blood_dsp_params.spec.ParamSpec.linear(0u32, "blood", "Blood", "Sausage", 0.0, 100.0, 35.0, blood_dsp_params.spec.UnitKind.Percent)
+    }
+    if id == PARAM_SPICE {
+        return blood_dsp_params.spec.ParamSpec.linear(1u32, "spice", "Spice", "Sausage", 0.0, 100.0, 25.0, blood_dsp_params.spec.UnitKind.Percent)
+    }
+    blood_dsp_params.spec.ParamSpec.linear(2u32, "casing", "Casing", "Output", -24.0, 12.0, 0.0, blood_dsp_params.spec.UnitKind.Decibels)
+}
+
+/// Blood 0..100 % -> linear drive gain 0..+30 dB.
+pub fn drive_gain_of(blood_pct: f64) -> f32 {
+    let t = blood_dsp_core.math.clamp_f64(blood_pct, 0.0, 100.0) * 0.01
+    blood_dsp_core.math.db_to_lin_f64(MAX_DRIVE_DB * t).to_f32()
+}
+
+/// Spice 0..100 % -> pre-clipper high-shelf gain 0..+12 dB.
+pub fn spice_db_of(spice_pct: f64) -> f64 {
+    MAX_SPICE_DB * blood_dsp_core.math.clamp_f64(spice_pct, 0.0, 100.0) * 0.01
+}
+
+pub linear struct BloodSausageShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub in_peak: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub out_peak: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub squash: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
+    pub ui: Vec<example.blood_sausage.ui.BloodSausageUiState>
+}
+
+pub linear struct BloodSausageAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub in_peak: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
+    pub out_peak: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
+    pub squash: Option<std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>>
+    pub last_gen: u64
+    pub sample_rate: f64
+    pub spice_db: f64
+    pub drive: blood_dsp_params.smoother.Smoother
+    pub out_gain: blood_dsp_params.smoother.Smoother
+    pub shelf_l: blood_dsp_core.filters.VicanekBiquad
+    pub shelf_r: blood_dsp_core.filters.VicanekBiquad
+    pub os_l: blood_dsp_core.cv.Oversampler4x
+    pub os_r: blood_dsp_core.cv.Oversampler4x
+    // Block meters, published to the GUI by `publish_meters`
+    pub pk_in: f32
+    pub pk_out: f32
+    pub pk_driven: f32
+    pub pk_shaped: f32
+    pub scratch_l: Vec<f32>
+    pub scratch_r: Vec<f32>
+}
+
+priv fn default_plain_of(id: u32) -> f64 {
+    param_spec_of(id).default_plain
+}
+
+pub fn create_pair() -> (BloodSausageShared, BloodSausageAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        store.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let pk_in = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
+    let pk_out = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
+    let sq = std.sync.Shared.new(blood_dsp_core.rt_sync.AtomicF32.new(0.0f32))
+    let sh = BloodSausageShared {
+        store: std.sync.Shared.share(st)
+        in_peak: std.sync.Shared.share(pk_in)
+        out_peak: std.sync.Shared.share(pk_out)
+        squash: std.sync.Shared.share(sq)
+        ui: Vec.new<example.blood_sausage.ui.BloodSausageUiState>()
+    }
+    let au = BloodSausageAudio {
+        store: .Some(move st)
+        in_peak: .Some(move pk_in)
+        out_peak: .Some(move pk_out)
+        squash: .Some(move sq)
+        last_gen: 0u64
+        sample_rate: 48000.0
+        spice_db: spice_db_of(default_plain_of(PARAM_SPICE))
+        drive: blood_dsp_params.smoother.Smoother.new(drive_gain_of(default_plain_of(PARAM_BLOOD)), .Linear)
+        out_gain: blood_dsp_params.smoother.Smoother.new(blood_dsp_core.math.db_to_lin_f64(default_plain_of(PARAM_CASING)).to_f32(), .Linear)
+        shelf_l: blood_dsp_core.filters.VicanekBiquad.new(48000.0)
+        shelf_r: blood_dsp_core.filters.VicanekBiquad.new(48000.0)
+        os_l: blood_dsp_core.cv.Oversampler4x.new()
+        os_r: blood_dsp_core.cv.Oversampler4x.new()
+        pk_in: 0.0f32
+        pk_out: 0.0f32
+        pk_driven: 0.0f32
+        pk_shaped: 0.0f32
+        scratch_l: Vec.filled<f32>(4096u64, 0.0f32)
+        scratch_r: Vec.filled<f32>(4096u64, 0.0f32)
+    }
+    au.prepare(48000.0, 4096u32)
+    (move sh, move au)
+}
+
+pub fn BloodSausageAudio.empty_sentinel() -> BloodSausageAudio {
+    BloodSausageAudio {
+        store: .None
+        in_peak: .None
+        out_peak: .None
+        squash: .None
+        last_gen: 0u64
+        sample_rate: 48000.0
+        spice_db: 0.0
+        drive: blood_dsp_params.smoother.Smoother.new(1.0f32, .Linear)
+        out_gain: blood_dsp_params.smoother.Smoother.new(1.0f32, .Linear)
+        shelf_l: blood_dsp_core.filters.VicanekBiquad.new(48000.0)
+        shelf_r: blood_dsp_core.filters.VicanekBiquad.new(48000.0)
+        os_l: blood_dsp_core.cv.Oversampler4x.new()
+        os_r: blood_dsp_core.cv.Oversampler4x.new()
+        pk_in: 0.0f32
+        pk_out: 0.0f32
+        pk_driven: 0.0f32
+        pk_shaped: 0.0f32
+        scratch_l: Vec.new<f32>()
+        scratch_r: Vec.new<f32>()
+    }
+}
+
+pub fn BloodSausageShared.destroy(move s: BloodSausageShared) {
+    let BloodSausageShared { store, in_peak, out_peak, squash, ui } = move s
+    store.release()
+    in_peak.release()
+    out_peak.release()
+    squash.release()
+    let _ = move ui
+}
+
+pub fn BloodSausageAudio.destroy(move a: BloodSausageAudio) {
+    let BloodSausageAudio {
+        store, in_peak, out_peak, squash,
+        last_gen: _, sample_rate: _, spice_db: _, drive: _, out_gain: _,
+        shelf_l: _, shelf_r: _, os_l: _, os_r: _,
+        pk_in: _, pk_out: _, pk_driven: _, pk_shaped: _,
+        scratch_l, scratch_r
+    } = move a
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move in_peak { .Some(p) => p.release(), .None => {} }
+    match move out_peak { .Some(p) => p.release(), .None => {} }
+    match move squash { .Some(p) => p.release(), .None => {} }
+    let _ = move scratch_l
+    let _ = move scratch_r
+}
+
+// ----------------------------------------------------------------------------
+// GUI hooks (main thread)
+// ----------------------------------------------------------------------------
+
+priv fn ensure_ui(mut s: BloodSausageShared) {
+    if s.ui.len() == 0u64 { s.ui.push(example.blood_sausage.ui.BloodSausageUiState.new()) }
+}
+
+pub fn BloodSausageShared.gui_build_canvas(mut s: BloodSausageShared) -> bool {
+    ensure_ui(mut s)
+    let pin = std.sync.Shared.with(s.in_peak, { p => p.take_peak() })
+    let pout = std.sync.Shared.with(s.out_peak, { p => p.take_peak() })
+    let sq = std.sync.Shared.with(s.squash, { p => p.take_peak() })
+    s.ui[0].build_canvas(s.store, pin, pout, sq)
+}
+
+pub fn BloodSausageShared.gui_pointer(
+    mut s: BloodSausageShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    ensure_ui(mut s)
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+/// Packs the three meters into the `u64` RT status word (16 bits each) so they reach a GUI
+/// that runs in a separate instance from the audio (Web `AudioWorklet`).
+pub fn BloodSausageShared.pack_rt_status(s: BloodSausageShared) -> u64 {
+    let pin = std.sync.Shared.with(s.in_peak, { p => p.take_peak() })
+    let pout = std.sync.Shared.with(s.out_peak, { p => p.take_peak() })
+    let sq = std.sync.Shared.with(s.squash, { p => p.take_peak() })
+    // Peaks are stored at half scale so +6 dBFS still fits in 16 bits
+    let a = blood_dsp_core.math.clamp_f32(pin * 32767.0f32, 0.0f32, 65535.0f32).to_u32().to_u64()
+    let b = blood_dsp_core.math.clamp_f32(pout * 32767.0f32, 0.0f32, 65535.0f32).to_u32().to_u64()
+    let c = blood_dsp_core.math.clamp_f32(sq * 65535.0f32, 0.0f32, 65535.0f32).to_u32().to_u64()
+    a | (b << 16u64) | (c << 32u64)
+}
+
+pub fn BloodSausageShared.apply_rt_status(s: BloodSausageShared, status: u64) {
+    let pin = (status & 0xFFFFu64).to_f32() / 32767.0f32
+    let pout = ((status >> 16u64) & 0xFFFFu64).to_f32() / 32767.0f32
+    let sq = ((status >> 32u64) & 0xFFFFu64).to_f32() / 65535.0f32
+    std.sync.Shared.with(s.in_peak, { p => p.update_peak(pin) })
+    std.sync.Shared.with(s.out_peak, { p => p.update_peak(pout) })
+    std.sync.Shared.with(s.squash, { p => p.update_peak(sq) })
+}
+
+// ----------------------------------------------------------------------------
+// Audio thread
+// ----------------------------------------------------------------------------
+
+pub fn BloodSausageAudio.prepare(mut a: BloodSausageAudio, sample_rate: f64, max_block: u32) {
+    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let cap = if max_block > 4096u32 { max_block.to_u64() } else { 4096u64 }
+    if a.scratch_l.len() < cap {
+        a.scratch_l = Vec.filled<f32>(cap, 0.0f32)
+        a.scratch_r = Vec.filled<f32>(cap, 0.0f32)
+    }
+    a.drive.prepare(a.sample_rate, SMOOTH_MS)
+    a.out_gain.prepare(a.sample_rate, SMOOTH_MS)
+    a.shelf_l = blood_dsp_core.filters.VicanekBiquad.new(a.sample_rate)
+    a.shelf_r = blood_dsp_core.filters.VicanekBiquad.new(a.sample_rate)
+    a.shelf_l.set_highshelf(SPICE_SHELF_HZ, a.spice_db)
+    a.shelf_r.set_highshelf(SPICE_SHELF_HZ, a.spice_db)
+}
+
+pub fn BloodSausageAudio.reset(mut a: BloodSausageAudio) {
+    a.drive.snap(a.drive.target)
+    a.out_gain.snap(a.out_gain.target)
+    a.shelf_l.reset()
+    a.shelf_r.reset()
+    a.os_l.reset()
+    a.os_r.reset()
+    a.pk_in = 0.0f32
+    a.pk_out = 0.0f32
+    a.pk_driven = 0.0f32
+    a.pk_shaped = 0.0f32
+}
+
+pub fn BloodSausageAudio.set_param(mut a: BloodSausageAudio, id: u32, plain: f64) {
+    if id == PARAM_BLOOD {
+        a.drive.set_target(drive_gain_of(plain))
+    } else if id == PARAM_SPICE {
+        a.spice_db = spice_db_of(plain)
+        a.shelf_l.set_highshelf(SPICE_SHELF_HZ, a.spice_db)
+        a.shelf_r.set_highshelf(SPICE_SHELF_HZ, a.spice_db)
+    } else if id == PARAM_CASING {
+        let db = blood_dsp_core.math.clamp_f64(plain, -24.0, 12.0)
+        a.out_gain.set_target(blood_dsp_core.math.db_to_lin_f64(db).to_f32())
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodSausageAudio.process_stereo(mut a: BloodSausageAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    let drive = a.drive.next()
+    let gain = a.out_gain.next()
+
+    let ul = a.shelf_l.tick(in_l.to_f64()).to_f32() * drive
+    let ur = a.shelf_r.tick(in_r.to_f64()).to_f32() * drive
+    let sl = a.os_l.process_sample(ul, { s => blood_dsp_core.math.fast_tanh_f32(s) })
+    let sr = a.os_r.process_sample(ur, { s => blood_dsp_core.math.fast_tanh_f32(s) })
+    let yl = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.flush_denormal_f32(sl * gain), OUTPUT_LIMIT)
+    let yr = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.flush_denormal_f32(sr * gain), OUTPUT_LIMIT)
+
+    let ai = std.f32.max(std.f32.abs(in_l), std.f32.abs(in_r))
+    let ad = std.f32.max(std.f32.abs(ul), std.f32.abs(ur))
+    let as_ = std.f32.max(std.f32.abs(sl), std.f32.abs(sr))
+    let ao = std.f32.max(std.f32.abs(yl), std.f32.abs(yr))
+    if ai > a.pk_in { a.pk_in = ai }
+    if ad > a.pk_driven { a.pk_driven = ad }
+    if as_ > a.pk_shaped { a.pk_shaped = as_ }
+    if ao > a.pk_out { a.pk_out = ao }
+    (yl, yr)
+}
+
+/// Fraction of the driven peak that the clipper removed in the block just processed (0 = clean).
+pub fn BloodSausageAudio.block_squash(a: BloodSausageAudio) -> f32 {
+    if !(a.pk_driven > 1.0e-4f32) { return 0.0f32 }
+    blood_dsp_core.math.clamp_f32(1.0f32 - a.pk_shaped / a.pk_driven, 0.0f32, 1.0f32)
+}
+
+/// Hands the block meters to the GUI and clears them. Call once per audio block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodSausageAudio.publish_meters(mut a: BloodSausageAudio) {
+    let sq = a.block_squash()
+    let pin = a.pk_in
+    let pout = a.pk_out
+    match a.in_peak { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(pin) }), .None => {} }
+    match a.out_peak { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(pout) }), .None => {} }
+    match a.squash { .Some(p) => std.sync.Shared.with(p, { x => x.update_peak(sq) }), .None => {} }
+    a.pk_in = 0.0f32
+    a.pk_out = 0.0f32
+    a.pk_driven = 0.0f32
+    a.pk_shaped = 0.0f32
+}

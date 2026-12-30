@@ -74,6 +74,10 @@ blood_add_plugin(
     "${BLOOD_GEN_DIR}/rack_profile.h" "bloodrack" "${BLOOD_REPO_ROOT}/build/core/librack_core.a" 1 "CANVAS_KEY"
 )
 blood_add_plugin(
+    blood_blood_sausage "BloodSausage" "com.helgesverre.blood-dsp.blood-sausage"
+    "${BLOOD_GEN_DIR}/blood_sausage_profile.h" "bloodsaus" "${BLOOD_REPO_ROOT}/build/core/libblood_sausage_core.a" 1 "CANVAS"
+)
+blood_add_plugin(
     blood_post "Post" "com.helgesverre.blood-dsp.post"
     "${BLOOD_GEN_DIR}/post_profile.h" "bloodpost" "${BLOOD_REPO_ROOT}/build/core/libpost_core.a" 1 "CANVAS_KEY"
 )
@@ -93,6 +97,7 @@ add_custom_target(blood_all_plugins
         blood_jt4000_editor_all
         blood_bloody_all
         blood_rack_all
+        blood_blood_sausage_all
         blood_post_all
         blood_vitriol_all
 )

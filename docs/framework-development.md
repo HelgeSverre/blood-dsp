@@ -1,6 +1,6 @@
 # Framework Development Guide
 
-This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the 9-plugin reference portfolio.
+This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the 10-plugin reference portfolio.
 
 *(If you are building your own audio plugin using Blood DSP, you do **not** need to clone this repository — follow the **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** instead.)*
 
@@ -37,17 +37,17 @@ Optional host conformance validators: `clap-validator`, `pluginval`, `lv2lint` (
 Run `just` (with no arguments) to print all categorized recipes:
 
 ```sh
-# Static RT-safety lint (18 pure packages), workspace typecheck, and all 584 release tests
+# Static RT-safety lint (19 pure packages), workspace typecheck, and all 584 release tests
 just lint && just check && just test
 
 # Sanitizers (ASan, TSan, UBSan) and Blood VM fuzzer
 just sanitizers
 just fuzz 5s
 
-# Build all 9 reference bundles (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0, WCLAP32)
+# Build all 10 reference bundles (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0, WCLAP32)
 just build && just build-web
 
-# Install / uninstall all 9 reference bundles in ~/Library/Audio/Plug-Ins/
+# Install / uninstall all 10 reference bundles in ~/Library/Audio/Plug-Ins/
 just install
 just uninstall
 ```
@@ -66,9 +66,10 @@ just reverberb     # Reverberb morphing plate reverb
 just spectral      # Spectral Afterimage STFT freeze/warp
 just pathogen-fx   # Pathogen | FX 7-unit multi-FX
 just pathogen-arp  # Pathogen | ARP 64-pattern arpeggiator
+just sausage       # Blood Sausage parody fattener
 ```
 
-### Launch the 9-Plugin WebAssembly Browser Playground
+### Launch the 10-Plugin WebAssembly Browser Playground
 
 ```sh
 just web-demo      # serves http://127.0.0.1:8787 (AudioWorklet SAB + WebMIDI + ARIA)
@@ -85,7 +86,7 @@ just validate
 # Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60 & 16-voice CPU benchmark
 build/bin/blood-dsp bench --markdown docs/reports/audio-benchmark.md
 
-# Capture 2x Retina Metal GPU PNG screenshots for all 9 reference GUI plugins
+# Capture 2x Retina Metal GPU PNG screenshots for all 10 reference GUI plugins
 build/bin/blood-dsp screenshots --out-dir probes
 
 # Build macOS release installers (.tar.gz, .pkg, .dmg — 36 bundles each)
@@ -116,5 +117,5 @@ just rack-tables-check  # fail if out of date
 - `shims/` — Thin C11 / ObjC / ObjC++ / Metal / Direct2D / Cairo / WebAssembly format adapters & headers (`shims/include/`)
 - `cli/blood_dsp/` — Unified pure-Blood `blood-dsp` CLI (`doctor`, `new`, `bundle`, `validate`, `gen-meta`, `gen-entry`, `lint-rt`, `icons`, `embed-fonts`, `embed-assets`, `package`, `pages`, `serve`, `rack-tables`, `bench`, `screenshots`)
 - `scripts/` — `install.sh`, `install.ps1` (consumer CLI/SDK installers), `fetch_deps.sh`, `apply_clap_wrapper_patches.sh`
-- `examples/` — 9 reference GUI plugins + headless `gain` utility
+- `examples/` — 10 reference GUI plugins + headless `gain` utility
 - `docs/` — Living framework documentation (`architecture.md`, `plugin-authoring-guide.md`, `api-reference.md`, `framework-development.md`) plus archived pre-build `plans/` and `research/`

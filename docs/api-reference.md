@@ -181,10 +181,10 @@ Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](fram
 
 | Command | Purpose |
 | :--- | :--- |
-| `build [--web]` | Builds all 9 reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
-| `install` / `uninstall` | Installs/removes all 9 reference bundles in `~/Library/Audio/Plug-Ins/` (when invoked without a path). |
-| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 9-plugin WebAssembly playground. |
-| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
-| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 9 reference bundles (when invoked without a path). |
+| `build [--web]` | Builds all 10 reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
+| `install` / `uninstall` | Installs/removes all 10 reference bundles in `~/Library/Audio/Plug-Ins/` (when invoked without a path). |
+| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 10-plugin WebAssembly playground. |
+| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 10 reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
+| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 10 reference bundles (when invoked without a path). |
 | `bench` | Runs the pure-Blood portfolio audio quality, loudness, T60, and CPU benchmark suite (`--plugin`, `--markdown`, `--json`). |
 | `package` | Packages staged bundles into release installers (`--installer tarball\|pkg\|dmg\|deb\|inno`, `--out-dir`, `--sign-identity`, `--notarize-profile`) + `SHA256SUMS.txt` + SBOM `manifest.json`. |

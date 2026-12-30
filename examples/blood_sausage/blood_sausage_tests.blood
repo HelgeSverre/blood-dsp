@@ -1,0 +1,248 @@
+namespace example.blood_sausage.tests
+
+priv const TAU: f64 = 6.28318530717958647692
+
+/// Runs `n` samples of a `hz` sine at `amp` and returns the output peak over the second half.
+priv fn settled_peak(mut au: example.blood_sausage.BloodSausageAudio, hz: f64, amp: f32, n: u32) -> f32 {
+    let peak = 0.0f32
+    let i = 0u32
+    while i < n {
+        let x = (std.f64.sin(TAU * hz * i.to_f64() / 48000.0)).to_f32() * amp
+        let (yl, _yr) = au.process_stereo(x, x)
+        if i >= n / 2u32 && std.f32.abs(yl) > peak { peak = std.f32.abs(yl) }
+        i = i + 1u32
+    }
+    peak
+}
+
+priv fn fresh(blood: f64, spice: f64, casing: f64) -> (example.blood_sausage.BloodSausageShared, example.blood_sausage.BloodSausageAudio) {
+    let (sh, au) = example.blood_sausage.create_pair()
+    au.prepare(48000.0, 128u32)
+    au.set_param(example.blood_sausage.PARAM_BLOOD, blood)
+    au.set_param(example.blood_sausage.PARAM_SPICE, spice)
+    au.set_param(example.blood_sausage.PARAM_CASING, casing)
+    au.reset()
+    (move sh, move au)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_rt_block(mut au: example.blood_sausage.BloodSausageAudio) -> f32 {
+    let acc = 0.0f32
+    let i = 0u32
+    while i < 128u32 {
+        let x = if (i & 8u32) == 0u32 { 0.7f32 } else { -0.7f32 }
+        let (yl, yr) = au.process_stereo(x, -x)
+        acc = acc + yl - yr
+        i = i + 1u32
+    }
+    au.publish_meters()
+    acc
+}
+
+test "blood_sausage_default_params_within_spec" {
+    let i = 0u32
+    while i < example.blood_sausage.PARAM_COUNT {
+        let spec = example.blood_sausage.param_spec_of(i)
+        assert(spec.id == i)
+        assert(spec.default_plain >= spec.min && spec.default_plain <= spec.max)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain)
+        let back = blood_dsp_params.spec.denormalize_norm(spec, norm)
+        assert(std.f64.abs(back - spec.default_plain) < 1.0e-5)
+        i = i + 1u32
+    }
+}
+
+test "blood_sausage_is_near_unity_for_quiet_signals_when_dry" {
+    let (sh, au) = fresh(0.0, 0.0, 0.0)
+    let peak = settled_peak(mut au, 1000.0, 0.05f32, 4800u32)
+    assert(peak > 0.0485f32 && peak < 0.0515f32)
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_fattens_quiet_signals_and_holds_the_ceiling" {
+    // +30 dB of drive on a -26 dBFS sine: far louder, but the clipper never passes 1.0
+    let (sh, au) = fresh(100.0, 0.0, 0.0)
+    let loud = settled_peak(mut au, 220.0, 0.05f32, 9600u32)
+    assert(loud > 0.85f32)
+    // The oversampler's band-limiting may overshoot the clipper's ceiling slightly
+    assert(loud < 1.2f32)
+    sh.destroy()
+    au.destroy()
+
+    let (sh2, au2) = fresh(100.0, 100.0, 12.0)
+    let hot = settled_peak(mut au2, 220.0, 4.0f32, 9600u32)
+    assert(hot <= 4.0f32)
+    sh2.destroy()
+    au2.destroy()
+}
+
+test "blood_sausage_adds_odd_harmonics" {
+    let (sh, au) = fresh(70.0, 0.0, 0.0)
+    let n = 9600u32
+    let re3 = 0.0
+    let im3 = 0.0
+    let re2 = 0.0
+    let im2 = 0.0
+    let i = 0u32
+    while i < n {
+        let ph = TAU * 500.0 * i.to_f64() / 48000.0
+        let (yl, _yr) = au.process_stereo((std.f64.sin(ph)).to_f32() * 0.5f32, 0.0f32)
+        if i >= 4800u32 {
+            re3 = re3 + yl.to_f64() * std.f64.cos(3.0 * ph)
+            im3 = im3 + yl.to_f64() * std.f64.sin(3.0 * ph)
+            re2 = re2 + yl.to_f64() * std.f64.cos(2.0 * ph)
+            im2 = im2 + yl.to_f64() * std.f64.sin(2.0 * ph)
+        }
+        i = i + 1u32
+    }
+    let h3 = std.f64.sqrt(re3 * re3 + im3 * im3) / 2400.0
+    let h2 = std.f64.sqrt(re2 * re2 + im2 * im2) / 2400.0
+    // A symmetric clipper: strong 3rd harmonic, no 2nd
+    assert(h3 > 0.1)
+    assert(h2 < 0.002)
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_spice_brightens_before_the_clipper" {
+    let (sh, au) = fresh(0.0, 0.0, 0.0)
+    let plain = settled_peak(mut au, 8000.0, 0.02f32, 4800u32)
+    sh.destroy()
+    au.destroy()
+    let (sh2, au2) = fresh(0.0, 100.0, 0.0)
+    let spiced = settled_peak(mut au2, 8000.0, 0.02f32, 4800u32)
+    sh2.destroy()
+    au2.destroy()
+    // +12 dB shelf is about 4x at 8 kHz
+    assert(spiced > plain * 3.0f32 && spiced < plain * 4.5f32)
+}
+
+test "blood_sausage_casing_scales_the_output" {
+    let (sh, au) = fresh(0.0, 0.0, -6.0)
+    let peak = settled_peak(mut au, 1000.0, 0.05f32, 4800u32)
+    assert(peak > 0.0240f32 && peak < 0.0262f32)
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_survives_garbage_input" {
+    let (sh, au) = fresh(100.0, 100.0, 12.0)
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    let inf = std.f32.from_bits(0x7F80_0000u32)
+    let i = 0u32
+    while i < 256u32 {
+        let x = if i == 3u32 { nan } else if i == 9u32 { inf } else if i == 17u32 { -inf } else { 0.25f32 }
+        let (yl, yr) = au.process_stereo(x, x)
+        assert(yl == yl && yr == yr)
+        assert(std.f32.abs(yl) <= 4.0f32 && std.f32.abs(yr) <= 4.0f32)
+        i = i + 1u32
+    }
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_rt_block_is_allocation_free_and_publishes_meters" {
+    let (sh, au) = fresh(80.0, 50.0, 0.0)
+    let _ = run_rt_block(mut au)
+    let pin = std.sync.Shared.with(sh.in_peak, { p => p.take_peak() })
+    let pout = std.sync.Shared.with(sh.out_peak, { p => p.take_peak() })
+    let sq = std.sync.Shared.with(sh.squash, { p => p.take_peak() })
+    assert(pin > 0.69f32 && pin < 0.71f32)
+    assert(pout > 0.5f32)
+    // 0.7 driven by +24 dB is far into the clipper
+    assert(sq > 0.5f32 && sq <= 1.0f32)
+    // Meters are cleared once published
+    assert(au.block_squash() == 0.0f32)
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_rt_status_round_trips_the_meters" {
+    let (sh, au) = example.blood_sausage.create_pair()
+    std.sync.Shared.with(sh.in_peak, { p => p.update_peak(0.5f32) })
+    std.sync.Shared.with(sh.out_peak, { p => p.update_peak(1.5f32) })
+    std.sync.Shared.with(sh.squash, { p => p.update_peak(0.25f32) })
+    let status = sh.pack_rt_status()
+    // Packing takes the peaks
+    assert(std.sync.Shared.with(sh.out_peak, { p => p.load_relaxed() }) == 0.0f32)
+    sh.apply_rt_status(status)
+    assert(std.f32.abs(std.sync.Shared.with(sh.in_peak, { p => p.load_relaxed() }) - 0.5f32) < 0.001f32)
+    assert(std.f32.abs(std.sync.Shared.with(sh.out_peak, { p => p.load_relaxed() }) - 1.5f32) < 0.001f32)
+    assert(std.f32.abs(std.sync.Shared.with(sh.squash, { p => p.load_relaxed() }) - 0.25f32) < 0.001f32)
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_gui_renders_idles_and_handles_knob_gestures" {
+    let (sh, au) = example.blood_sausage.create_pair()
+    assert(sh.gui_build_canvas())
+    assert(sh.ui.len() == 1u64 && sh.ui[0].canvas.cmds.len() > 100u64)
+    // No audio and no interaction: the next frame is identical
+    assert(!sh.gui_build_canvas())
+
+    let pid = example.blood_sausage.PARAM_BLOOD
+    let (kx, ky, _r) = example.blood_sausage.ui.knob_geom(pid)
+    let before = std.sync.Shared.with(sh.store, { st => st.get_normalized(pid.to_u64()) })
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, kx, ky, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, kx, ky - 40.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, kx, ky - 40.0f32, 0.0f32, 0u32)
+    let after = std.sync.Shared.with(sh.store, { st => st.get_normalized(pid.to_u64()) })
+    assert(after > before + 0.2f32)
+    assert(sh.gui_build_canvas())
+
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, kx, ky, -1.0f32, 0u32)
+    let scrolled = std.sync.Shared.with(sh.store, { st => st.get_normalized(pid.to_u64()) })
+    assert(scrolled < after)
+
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOUBLE_CLICK, kx, ky, 0.0f32, 0u32)
+    let reset = std.sync.Shared.with(sh.store, { st => st.get_normalized(pid.to_u64()) })
+    assert(std.f32.abs(reset - before) < 0.001f32)
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_gui_every_knob_changes_the_picture" {
+    let (sh, au) = example.blood_sausage.create_pair()
+    assert(sh.gui_build_canvas())
+    assert(!sh.gui_build_canvas())
+    let pid = 0u32
+    while pid < example.blood_sausage.PARAM_COUNT {
+        // Down to the bottom of its range, then up to the top: both must redraw
+        std.sync.Shared.with(sh.store, { st => st.set_normalized_from(pid.to_u64(), 0.0f32, .PluginUi) })
+        assert(sh.gui_build_canvas())
+        assert(!sh.gui_build_canvas())
+        std.sync.Shared.with(sh.store, { st => st.set_normalized_from(pid.to_u64(), 1.0f32, .PluginUi) })
+        assert(sh.gui_build_canvas())
+        assert(!sh.gui_build_canvas())
+        pid = pid + 1u32
+    }
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_gui_animates_only_while_audio_passes" {
+    let (sh, au) = example.blood_sausage.create_pair()
+    assert(sh.gui_build_canvas())
+    std.sync.Shared.with(sh.out_peak, { p => p.update_peak(0.9f32) })
+    std.sync.Shared.with(sh.squash, { p => p.update_peak(0.8f32) })
+    assert(sh.gui_build_canvas())
+    // Meters decay over the following frames, then the editor settles
+    let frames = 0u32
+    while frames < 400u32 && sh.gui_build_canvas() { frames = frames + 1u32 }
+    assert(frames > 4u32 && frames < 400u32)
+    assert(!sh.gui_build_canvas())
+    sh.destroy()
+    au.destroy()
+}
+
+test "blood_sausage_doneness_tracks_output_level" {
+    assert(example.blood_sausage.ui.doneness_label(0.0f32) == "COLD")
+    assert(example.blood_sausage.ui.doneness_label(0.01f32) == "RAW")
+    assert(example.blood_sausage.ui.doneness_label(0.1f32) == "RARE")
+    assert(example.blood_sausage.ui.doneness_label(0.5f32) == "MEDIUM")
+    assert(example.blood_sausage.ui.doneness_label(0.9f32) == "WELL DONE")
+    assert(example.blood_sausage.ui.doneness_label(1.2f32) == "CREMATED")
+    assert(example.blood_sausage.ui.meter_norm(0.0f32) == 0.0f32)
+    assert(example.blood_sausage.ui.meter_norm(8.0f32) == 1.0f32)
+}

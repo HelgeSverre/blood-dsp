@@ -33,7 +33,7 @@
 
 ## Example Plugins
 
-All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
+All 10 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
 
 <table>
   <tr>
@@ -88,6 +88,11 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
     </td>
   </tr>
   <tr>
+    <td align="center" width="33%">
+      <a href="https://helgesverre.github.io/blood-dsp/#blood_sausage"><img src="assets/examples/blood_sausage.png" alt="Blood Sausage Fattener" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_sausage">Blood Sausage</a></strong><br>
+      <sub>2→2 · Parody fattener: pre-emphasis, drive &amp; 4× oversampled soft clipper, with an ink-drawn sausage whose grin, heat and skin follow the knobs</sub>
+    </td>
     <td align="center" width="33%">
       <img src="assets/examples/post.png" alt="POST PC-Speaker Synthesizer" width="300"><br>
       <strong>POST</strong><br>
@@ -276,7 +281,7 @@ flowchart LR
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
 ### For Framework Contributors & Reference Portfolio
-- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the 584-test suite, building/installing the 9 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
+- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the 584-test suite, building/installing the 10 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
 - **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across all 10 reference plugins.
 
 ---
@@ -308,7 +313,7 @@ flowchart LR
 
 ## Framework Development
 
-Want to contribute to Blood DSP itself, build the 9 reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just bloody`, `just web-demo`, `just validate`).
+Want to contribute to Blood DSP itself, build the 10 reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just bloody`, `just sausage`, `just web-demo`, `just validate`).
 
 For historical pre-build architecture design documents and primary-source format/MIDI/Blood probes, see the archived [Master Architecture Plan](docs/plans/00-blood-dsp-master-plan.md) and [Research Archive](docs/research/README.md).
 
