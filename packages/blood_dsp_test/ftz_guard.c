@@ -9,11 +9,32 @@
  *   - x86_64:                MXCSR FTZ (bit 15) + DAZ (bit 6) = 0x8040
  */
 
-uint64_t blood_dsp_test_ftz_enter(void) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+static inline uint64_t blood_arm64_read_fpcr(void) {
+#if defined(__aarch64__) && defined(__clang__)
+    return __builtin_arm_rsr64("fpcr");
+#elif defined(__aarch64__)
     uint64_t fpcr = 0;
     __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
-    __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr | (1ULL << 24)));
+    return fpcr;
+#else
+    return 0;
+#endif
+}
+
+static inline void blood_arm64_write_fpcr(uint64_t val) {
+#if defined(__aarch64__) && defined(__clang__)
+    __builtin_arm_wsr64("fpcr", val);
+#elif defined(__aarch64__)
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(val));
+#else
+    (void)val;
+#endif
+}
+
+uint64_t blood_dsp_test_ftz_enter(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint64_t fpcr = blood_arm64_read_fpcr();
+    blood_arm64_write_fpcr(fpcr | (1ULL << 24));
     return fpcr;
 #elif defined(__x86_64__) || defined(_M_X64)
     unsigned int mxcsr = __builtin_ia32_stmxcsr();
@@ -26,7 +47,7 @@ uint64_t blood_dsp_test_ftz_enter(void) {
 
 void blood_dsp_test_ftz_leave(uint64_t saved) {
 #if defined(__aarch64__) || defined(_M_ARM64)
-    __asm__ __volatile__("msr fpcr, %0" : : "r"(saved));
+    blood_arm64_write_fpcr(saved);
 #elif defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_ldmxcsr((unsigned int)saved);
 #else
@@ -36,9 +57,7 @@ void blood_dsp_test_ftz_leave(uint64_t saved) {
 
 uint64_t blood_dsp_test_ftz_read_raw(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
-    uint64_t fpcr = 0;
-    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr;
+    return blood_arm64_read_fpcr();
 #elif defined(__x86_64__) || defined(_M_X64)
     return (uint64_t)__builtin_ia32_stmxcsr();
 #else
