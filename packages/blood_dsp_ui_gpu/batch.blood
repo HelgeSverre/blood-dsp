@@ -1,0 +1,710 @@
+namespace blood_dsp_ui_gpu.batch
+
+// Tier-2 Hardware-Accelerated GPU UI Batch Compiler (100% pure Blood, `caps: []`).
+//
+// Compiles `blood_dsp_ui.canvas.Canvas2D` (`BloodDrawCmdV1`) streams into GPU-portable
+// 128-byte (2 x 64-byte cache-line aligned) instanced primitive descriptors alongside
+// ordered text glyph requests, complex Bezier path requests, font registrations, and
+// draw-call reduction telemetry.
+
+pub const GPU_INSTANCE_BYTES: u64 = 128u64
+pub const GPU_INSTANCE_ALIGN: u64 = 64u64
+pub const GPU_STATE_STACK_MAX: u64 = 32u64
+
+pub const CLIP_FLAG_ACTIVE: u32      = 1u32 << 0u32
+pub const CLIP_FLAG_BOTTOM_ONLY: u32 = 1u32 << 1u32
+
+/// GPU instanced primitive kinds mirroring `shims/ui_native/blood_ui_shaders.metal`.
+@derive(Copy, Eq)
+pub enum GpuPrimitiveKind {
+    FillRRect
+    StrokeRRect
+    FillCircle
+    StrokeCircle
+    Line
+    Arc
+    FillPattern
+    TexturedQuad
+    ShadowRRect
+    ShadowCircle
+}
+
+pub fn GpuPrimitiveKind.to_u32(k: GpuPrimitiveKind) -> u32 {
+    match k {
+        .FillRRect    => 0u32
+        .StrokeRRect  => 1u32
+        .FillCircle   => 2u32
+        .StrokeCircle => 3u32
+        .Line         => 4u32
+        .Arc          => 5u32
+        .FillPattern  => 6u32
+        .TexturedQuad => 7u32
+        .ShadowRRect  => 8u32
+        .ShadowCircle => 9u32
+    }
+}
+
+/// 2D affine transform matrix `[m00 m01 tx; m10 m11 ty; 0 0 1]` (column-vector convention).
+@repr(C)
+@derive(Copy)
+pub struct Affine2D {
+    pub m00: f32
+    pub m01: f32
+    pub m10: f32
+    pub m11: f32
+    pub tx: f32
+    pub ty: f32
+}
+
+pub fn Affine2D.identity() -> Affine2D {
+    Affine2D {
+        m00: 1.0f32
+        m01: 0.0f32
+        m10: 0.0f32
+        m11: 1.0f32
+        tx: 0.0f32
+        ty: 0.0f32
+    }
+}
+
+/// Post-multiplies current transform by translation `(dx, dy)` (matching CGContextTranslateCTM).
+pub fn Affine2D.translated(a: Affine2D, dx: f32, dy: f32) -> Affine2D {
+    Affine2D {
+        m00: a.m00
+        m01: a.m01
+        m10: a.m10
+        m11: a.m11
+        tx: a.m00 * dx + a.m01 * dy + a.tx
+        ty: a.m10 * dx + a.m11 * dy + a.ty
+    }
+}
+
+/// Post-multiplies current transform by clockwise Y-down rotation `rad` (matching CGContextRotateCTM).
+pub fn Affine2D.rotated(a: Affine2D, rad: f32) -> Affine2D {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Affine2D {
+        m00: a.m00 * c + a.m01 * s
+        m01: -a.m00 * s + a.m01 * c
+        m10: a.m10 * c + a.m11 * s
+        m11: -a.m10 * s + a.m11 * c
+        tx: a.tx
+        ty: a.ty
+    }
+}
+
+/// Post-multiplies current transform by scale `(sx, sy)` (matching CGContextScaleCTM).
+pub fn Affine2D.scaled(a: Affine2D, sx: f32, sy: f32) -> Affine2D {
+    Affine2D {
+        m00: a.m00 * sx
+        m01: a.m01 * sy
+        m10: a.m10 * sx
+        m11: a.m11 * sy
+        tx: a.tx
+        ty: a.ty
+    }
+}
+
+pub fn Affine2D.transform_x(a: Affine2D, px: f32, py: f32) -> f32 {
+    a.m00 * px + a.m01 * py + a.tx
+}
+
+pub fn Affine2D.transform_y(a: Affine2D, px: f32, py: f32) -> f32 {
+    a.m10 * px + a.m11 * py + a.ty
+}
+
+pub fn Affine2D.is_identity(a: Affine2D) -> bool {
+    std.f32.abs(a.m00 - 1.0f32) < 1.0e-5f32
+        && std.f32.abs(a.m01) < 1.0e-5f32
+        && std.f32.abs(a.m10) < 1.0e-5f32
+        && std.f32.abs(a.m11 - 1.0f32) < 1.0e-5f32
+        && std.f32.abs(a.tx) < 1.0e-5f32
+        && std.f32.abs(a.ty) < 1.0e-5f32
+}
+
+/// Active rounded-rect clip descriptor in logical canvas space.
+@repr(C)
+@derive(Copy)
+pub struct ClipRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub radius: f32
+    pub flags: u32
+}
+
+pub fn ClipRect.none() -> ClipRect {
+    ClipRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32, radius: 0.0f32, flags: 0u32 }
+}
+
+pub fn ClipRect.is_active(cl: ClipRect) -> bool {
+    (cl.flags & CLIP_FLAG_ACTIVE) != 0u32
+}
+
+pub fn ClipRect.from_cmd(x: f32, y: f32, w: f32, h: f32, radius: f32, cmd_flags: u32) -> ClipRect {
+    let cf = CLIP_FLAG_ACTIVE
+        | (if (cmd_flags & blood_dsp_ui.canvas.RRECT_BOTTOM_ONLY) != 0u32 { CLIP_FLAG_BOTTOM_ONLY } else { 0u32 })
+    ClipRect { x, y, w, h, radius, flags: cf }
+}
+
+/// Intersects a new axis-aligned clip rect with an existing clip rect.
+pub fn ClipRect.intersect(cur: ClipRect, next: ClipRect) -> ClipRect {
+    if !cur.is_active() { return next }
+    let x0 = if cur.x > next.x { cur.x } else { next.x }
+    let y0 = if cur.y > next.y { cur.y } else { next.y }
+    let cur_r = cur.x + cur.w
+    let nxt_r = next.x + next.w
+    let x1 = if cur_r < nxt_r { cur_r } else { nxt_r }
+    let cur_b = cur.y + cur.h
+    let nxt_b = next.y + next.h
+    let y1 = if cur_b < nxt_b { cur_b } else { nxt_b }
+    let iw = if x1 > x0 { x1 - x0 } else { 0.0f32 }
+    let ih = if y1 > y0 { y1 - y0 } else { 0.0f32 }
+    let rad = if next.radius > 0.0f32 { next.radius } else { cur.radius }
+    ClipRect { x: x0, y: y0, w: iw, h: ih, radius: rad, flags: next.flags | CLIP_FLAG_ACTIVE }
+}
+
+/// Active drop-shadow / glow state.
+@repr(C)
+@derive(Copy)
+pub struct ShadowSpec {
+    pub color: u32
+    pub dx: f32
+    pub dy: f32
+    pub blur: f32
+}
+
+pub fn ShadowSpec.none() -> ShadowSpec {
+    ShadowSpec { color: 0u32, dx: 0.0f32, dy: 0.0f32, blur: 0.0f32 }
+}
+
+pub fn ShadowSpec.is_active(sh: ShadowSpec) -> bool {
+    ((sh.color >> 24u32) & 0xFFu32) > 0u32
+}
+
+/// GPU-portable 128-byte (2 x 64-byte aligned, 32 x 32-bit word) instanced primitive descriptor.
+///
+/// Layout (zero implicit padding under C/Metal/WGSL std430):
+/// - Words  0..7  (32 B): `kind`, `paint_kind`, `flags`, `color0`, `color1`, `opacity`, `radius`, `stroke_w`
+/// - Words  8..11 (16 B): geometry `x`, `y`, `w`, `h`
+/// - Words 12..15 (16 B): gradient / dash / pattern / UV params `gx0`, `gy0`, `gx1`, `gy1`
+/// - Words 16..21 (24 B): clip rect `clip_x`, `clip_y`, `clip_w`, `clip_h`, `clip_radius`, `clip_flags`
+/// - Words 22..27 (24 B): 2D affine transform `m00`, `m01`, `m10`, `m11`, `tx`, `ty`
+/// - Words 28..31 (16 B): shadow metadata `shadow_color`, `shadow_dx`, `shadow_dy`, `shadow_blur`
+@repr(C)
+@derive(Copy)
+pub struct GpuInstance {
+    pub kind: u32
+    pub paint_kind: u32
+    pub flags: u32
+    pub color0: u32
+    pub color1: u32
+    pub opacity: f32
+    pub radius: f32
+    pub stroke_w: f32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub gx0: f32
+    pub gy0: f32
+    pub gx1: f32
+    pub gy1: f32
+    pub clip_x: f32
+    pub clip_y: f32
+    pub clip_w: f32
+    pub clip_h: f32
+    pub clip_radius: f32
+    pub clip_flags: u32
+    pub m00: f32
+    pub m01: f32
+    pub m10: f32
+    pub m11: f32
+    pub tx: f32
+    pub ty: f32
+    pub shadow_color: u32
+    pub shadow_dx: f32
+    pub shadow_dy: f32
+    pub shadow_blur: f32
+}
+
+/// Ordered text glyph run request targeting the GPU glyph texture atlas.
+@derive(Copy)
+pub struct TextRequest {
+    pub order_idx: u32
+    pub text_off: u32
+    pub text_len: u32
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub tracking: f32
+    pub color: u32
+    pub font_slot: u32
+    pub align_h: u32
+    pub align_v: u32
+    pub opacity: f32
+    pub clip: ClipRect
+    pub transform: Affine2D
+    pub shadow: ShadowSpec
+}
+
+/// Ordered complex Bezier path tile request targeting the GPU path cache atlas.
+@derive(Copy)
+pub struct PathRequest {
+    pub order_idx: u32
+    pub is_stroke: bool
+    pub paint_kind: u32
+    pub flags: u32
+    pub color0: u32
+    pub color1: u32
+    pub seg_start: u32
+    pub seg_count: u32
+    pub stroke_w: f32
+    pub gx0: f32
+    pub gy0: f32
+    pub gx1: f32
+    pub gy1: f32
+    pub opacity: f32
+    pub clip: ClipRect
+    pub transform: Affine2D
+    pub shadow: ShadowSpec
+}
+
+/// User-registered font slot (`FONT_USER_0..3`) captured from `OP_REGISTER_FONT`.
+@derive(Copy)
+pub struct FontRegistration {
+    pub slot: u32
+    pub text_off: u32
+    pub text_len: u32
+}
+
+/// Contiguous Z-ordered GPU draw run coalescing adjacent compatible primitives.
+@derive(Copy, Eq)
+pub enum DrawRunKind {
+    InstancedPrimitives
+    TextGlyphs
+    ComplexPaths
+}
+
+@derive(Copy)
+pub struct DrawRun {
+    pub kind: DrawRunKind
+    pub start: u32
+    pub count: u32
+}
+
+/// Batch compilation and draw-call reduction telemetry.
+@derive(Copy)
+pub struct BatchStats {
+    pub input_cmd_count: u32
+    pub draw_cmd_count: u32
+    pub instance_count: u32
+    pub shadow_instance_count: u32
+    pub text_request_count: u32
+    pub path_request_count: u32
+    pub font_reg_count: u32
+    pub draw_call_count: u32
+    pub unified_draw_calls: u32
+    pub reduction_ratio: f32
+}
+
+/// Graphics state stack slot used during `Canvas2D` -> `GpuBatch` lowering.
+@derive(Copy)
+priv struct GpuGState {
+    transform: Affine2D
+    clip: ClipRect
+    shadow: ShadowSpec
+    opacity: f32
+}
+
+priv fn default_gstate() -> GpuGState {
+    GpuGState {
+        transform: Affine2D.identity()
+        clip: ClipRect.none()
+        shadow: ShadowSpec.none()
+        opacity: 1.0f32
+    }
+}
+
+/// Compiled GPU batch ready for Metal / WebGPU / Vulkan execution.
+pub struct GpuBatch {
+    pub logical_w: u32
+    pub logical_h: u32
+    pub instances: Vec<GpuInstance>
+    pub texts: Vec<TextRequest>
+    pub paths: Vec<PathRequest>
+    pub fonts: Vec<FontRegistration>
+    pub runs: Vec<DrawRun>
+    pub stats: BatchStats
+}
+
+priv fn append_run(mut runs: Vec<DrawRun>, kind: DrawRunKind, idx: u32) {
+    let n = runs.len()
+    if n > 0u64 {
+        let last = runs[n - 1u64]
+        if last.kind == kind && last.start + last.count == idx {
+            runs[n - 1u64] = DrawRun { kind: last.kind, start: last.start, count: last.count + 1u32 }
+            return
+        }
+    }
+    runs.push(DrawRun { kind, start: idx, count: 1u32 })
+}
+
+priv fn make_instance(
+    kind: GpuPrimitiveKind,
+    paint_kind: u32,
+    flags: u32,
+    color0: u32,
+    color1: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    stroke_w: f32,
+    gx0: f32,
+    gy0: f32,
+    gx1: f32,
+    gy1: f32,
+    st: GpuGState,
+) -> GpuInstance {
+    GpuInstance {
+        kind: kind.to_u32()
+        paint_kind
+        flags
+        color0
+        color1
+        opacity: st.opacity
+        radius
+        stroke_w
+        x
+        y
+        w
+        h
+        gx0
+        gy0
+        gx1
+        gy1
+        clip_x: st.clip.x
+        clip_y: st.clip.y
+        clip_w: st.clip.w
+        clip_h: st.clip.h
+        clip_radius: st.clip.radius
+        clip_flags: st.clip.flags
+        m00: st.transform.m00
+        m01: st.transform.m01
+        m10: st.transform.m10
+        m11: st.transform.m11
+        tx: st.transform.tx
+        ty: st.transform.ty
+        shadow_color: st.shadow.color
+        shadow_dx: st.shadow.dx
+        shadow_dy: st.shadow.dy
+        shadow_blur: st.shadow.blur
+    }
+}
+
+priv fn transform_clip_bounds(tf: Affine2D, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    if tf.is_identity() {
+        return (x, y, w, h)
+    }
+    let x0 = tf.transform_x(x, y)
+    let y0 = tf.transform_y(x, y)
+    let x1 = tf.transform_x(x + w, y)
+    let y1 = tf.transform_y(x + w, y)
+    let x2 = tf.transform_x(x, y + h)
+    let y2 = tf.transform_y(x, y + h)
+    let x3 = tf.transform_x(x + w, y + h)
+    let y3 = tf.transform_y(x + w, y + h)
+    let min_x = x0
+    if x1 < min_x { min_x = x1 }
+    if x2 < min_x { min_x = x2 }
+    if x3 < min_x { min_x = x3 }
+    let max_x = x0
+    if x1 > max_x { max_x = x1 }
+    if x2 > max_x { max_x = x2 }
+    if x3 > max_x { max_x = x3 }
+    let min_y = y0
+    if y1 < min_y { min_y = y1 }
+    if y2 < min_y { min_y = y2 }
+    if y3 < min_y { min_y = y3 }
+    let max_y = y0
+    if y1 > max_y { max_y = y1 }
+    if y2 > max_y { max_y = y2 }
+    if y3 > max_y { max_y = y3 }
+    (min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+/// Compiles a pure-Blood `Canvas2D` command list into a GPU-portable instanced batch.
+pub fn GpuBatch.from_canvas(c: blood_dsp_ui.canvas.Canvas2D) -> GpuBatch {
+    let n_cmds = c.cmds.len()
+    let instances = Vec.with_capacity<GpuInstance>(n_cmds)
+    let texts = Vec.with_capacity<TextRequest>(64u64)
+    let paths = Vec.with_capacity<PathRequest>(32u64)
+    let fonts = Vec.new<FontRegistration>()
+    let runs = Vec.with_capacity<DrawRun>(32u64)
+
+    let stack = Vec.filled<GpuGState>(GPU_STATE_STACK_MAX, default_gstate())
+    let depth = 0u64
+
+    let draw_cmds = 0u32
+    let shadow_instances = 0u32
+    let order_idx = 0u32
+    let opacity_groups = 0u32
+
+    let i = 0u64
+    while i < n_cmds {
+        let cmd = c.cmds[i]
+        let st = stack[depth]
+        let op = cmd.op
+
+        if op == blood_dsp_ui.canvas.OP_SAVE {
+            if depth + 1u64 < GPU_STATE_STACK_MAX {
+                stack[depth + 1u64] = st
+                depth = depth + 1u64
+            }
+        } else if op == blood_dsp_ui.canvas.OP_RESTORE {
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+        } else if op == blood_dsp_ui.canvas.OP_TRANSLATE {
+            let ns = st
+            ns.transform = st.transform.translated(cmd.x, cmd.y)
+            stack[depth] = ns
+        } else if op == blood_dsp_ui.canvas.OP_ROTATE {
+            let ns = st
+            ns.transform = st.transform.rotated(cmd.x)
+            stack[depth] = ns
+        } else if op == blood_dsp_ui.canvas.OP_SCALE {
+            let ns = st
+            ns.transform = st.transform.scaled(cmd.x, cmd.y)
+            stack[depth] = ns
+        } else if op == blood_dsp_ui.canvas.OP_SET_OPACITY {
+            let a = blood_dsp_core.math.clamp_f32(cmd.x, 0.0f32, 1.0f32)
+            let ns = st
+            ns.opacity = a
+            stack[depth] = ns
+            if a < 0.999f32 {
+                opacity_groups = opacity_groups + 1u32
+            }
+        } else if op == blood_dsp_ui.canvas.OP_SET_SHADOW {
+            let ns = st
+            ns.shadow = ShadowSpec {
+                color: cmd.color0
+                dx: cmd.gx0
+                dy: cmd.gy0
+                blur: if cmd.radius > 0.0f32 { cmd.radius } else { 0.0f32 }
+            }
+            stack[depth] = ns
+        } else if op == blood_dsp_ui.canvas.OP_CLEAR_SHADOW {
+            let ns = st
+            ns.shadow = ShadowSpec.none()
+            stack[depth] = ns
+        } else if op == blood_dsp_ui.canvas.OP_CLIP_RRECT {
+            let (cx, cy, cw, ch) = transform_clip_bounds(st.transform, cmd.x, cmd.y, cmd.w, cmd.h)
+            let next_clip = ClipRect.from_cmd(cx, cy, cw, ch, cmd.radius, cmd.flags)
+            let ns = st
+            ns.clip = st.clip.intersect(next_clip)
+            stack[depth] = ns
+        } else if op == blood_dsp_ui.canvas.OP_REGISTER_FONT {
+            fonts.push(FontRegistration {
+                slot: cmd.flags & 0x0Fu32
+                text_off: cmd.u0
+                text_len: cmd.u1
+            })
+        } else if op == blood_dsp_ui.canvas.OP_FILL_RRECT {
+            draw_cmds = draw_cmds + 1u32
+            if st.shadow.is_active() {
+                let s_idx = instances.len().to_u32()
+                instances.push(make_instance(
+                    .ShadowRRect, blood_dsp_ui.canvas.PAINT_SOLID, cmd.flags,
+                    st.shadow.color, 0u32,
+                    cmd.x + st.shadow.dx, cmd.y + st.shadow.dy, cmd.w, cmd.h,
+                    cmd.radius, st.shadow.blur,
+                    0.0f32, 0.0f32, 0.0f32, 0.0f32, st,
+                ))
+                append_run(mut runs, .InstancedPrimitives, s_idx)
+                shadow_instances = shadow_instances + 1u32
+            }
+            let idx = instances.len().to_u32()
+            instances.push(make_instance(
+                .FillRRect, cmd.paint_kind, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, cmd.h,
+                cmd.radius, cmd.stroke_w,
+                cmd.gx0, cmd.gy0, cmd.gx1, cmd.gy1, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_STROKE_RRECT {
+            draw_cmds = draw_cmds + 1u32
+            let idx = instances.len().to_u32()
+            instances.push(make_instance(
+                .StrokeRRect, cmd.paint_kind, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, cmd.h,
+                cmd.radius, cmd.stroke_w,
+                cmd.gx0, cmd.gy0, cmd.gx1, cmd.gy1, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_FILL_CIRCLE {
+            draw_cmds = draw_cmds + 1u32
+            if st.shadow.is_active() {
+                let s_idx = instances.len().to_u32()
+                instances.push(make_instance(
+                    .ShadowCircle, blood_dsp_ui.canvas.PAINT_SOLID, cmd.flags,
+                    st.shadow.color, 0u32,
+                    cmd.x + st.shadow.dx, cmd.y + st.shadow.dy, cmd.w, 0.0f32,
+                    0.0f32, st.shadow.blur,
+                    0.0f32, 0.0f32, 0.0f32, 0.0f32, st,
+                ))
+                append_run(mut runs, .InstancedPrimitives, s_idx)
+                shadow_instances = shadow_instances + 1u32
+            }
+            let idx = instances.len().to_u32()
+            instances.push(make_instance(
+                .FillCircle, cmd.paint_kind, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, 0.0f32,
+                0.0f32, cmd.stroke_w,
+                cmd.gx0, cmd.gy0, cmd.gx1, cmd.gy1, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_STROKE_CIRCLE {
+            draw_cmds = draw_cmds + 1u32
+            let idx = instances.len().to_u32()
+            instances.push(make_instance(
+                .StrokeCircle, cmd.paint_kind, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, 0.0f32,
+                0.0f32, cmd.stroke_w,
+                cmd.gx0, cmd.gy0, cmd.gx1, cmd.gy1, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_LINE {
+            draw_cmds = draw_cmds + 1u32
+            let idx = instances.len().to_u32()
+            instances.push(make_instance(
+                .Line, cmd.paint_kind, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, cmd.h,
+                0.0f32, cmd.stroke_w,
+                cmd.gx0, cmd.gy0, cmd.gx1, cmd.gy1, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_ARC {
+            draw_cmds = draw_cmds + 1u32
+            let idx = instances.len().to_u32()
+            instances.push(make_instance(
+                .Arc, cmd.paint_kind, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, cmd.h,
+                cmd.radius, cmd.stroke_w,
+                cmd.gx0, cmd.gy0, cmd.gx1, cmd.gy1, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_FILL_PATTERN {
+            draw_cmds = draw_cmds + 1u32
+            let idx = instances.len().to_u32()
+            let spacing = if cmd.gx0 >= 2.0f32 { cmd.gx0 } else { 4.0f32 }
+            let lw = if cmd.stroke_w > 0.05f32 { cmd.stroke_w } else { 1.0f32 }
+            instances.push(make_instance(
+                .FillPattern, cmd.u0, cmd.flags,
+                cmd.color0, cmd.color1,
+                cmd.x, cmd.y, cmd.w, cmd.h,
+                cmd.radius, lw,
+                spacing, 0.0f32, 0.0f32, 0.0f32, st,
+            ))
+            append_run(mut runs, .InstancedPrimitives, idx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_TEXT {
+            draw_cmds = draw_cmds + 1u32
+            let tidx = texts.len().to_u32()
+            texts.push(TextRequest {
+                order_idx
+                text_off: cmd.u0
+                text_len: cmd.u1
+                x: cmd.x
+                y: cmd.y
+                size: cmd.w
+                tracking: cmd.h
+                color: cmd.color0
+                font_slot: cmd.flags & 0x0Fu32
+                align_h: (cmd.flags >> 4u32) & 0x0Fu32
+                align_v: (cmd.flags >> 8u32) & 0x0Fu32
+                opacity: st.opacity
+                clip: st.clip
+                transform: st.transform
+                shadow: st.shadow
+            })
+            append_run(mut runs, .TextGlyphs, tidx)
+            order_idx = order_idx + 1u32
+        } else if op == blood_dsp_ui.canvas.OP_FILL_PATH || op == blood_dsp_ui.canvas.OP_STROKE_PATH {
+            draw_cmds = draw_cmds + 1u32
+            let pidx = paths.len().to_u32()
+            paths.push(PathRequest {
+                order_idx
+                is_stroke: op == blood_dsp_ui.canvas.OP_STROKE_PATH
+                paint_kind: cmd.paint_kind
+                flags: cmd.flags
+                color0: cmd.color0
+                color1: cmd.color1
+                seg_start: cmd.u0
+                seg_count: cmd.u1
+                stroke_w: cmd.stroke_w
+                gx0: cmd.gx0
+                gy0: cmd.gy0
+                gx1: cmd.gx1
+                gy1: cmd.gy1
+                opacity: st.opacity
+                clip: st.clip
+                transform: st.transform
+                shadow: st.shadow
+            })
+            append_run(mut runs, .ComplexPaths, pidx)
+            order_idx = order_idx + 1u32
+        }
+
+        i = i + 1u64
+    }
+
+    let draw_calls = runs.len().to_u32()
+    // When the Metal backend binds glyphAtlas + pathAtlas simultaneously, all non-layered
+    // primitives execute in 1 unified instanced draw call (plus 2 per opacity transparency group).
+    let unified = if draw_cmds == 0u32 { 0u32 } else { 1u32 + opacity_groups * 2u32 }
+    let ratio = if draw_calls > 0u32 {
+        draw_cmds.to_f32() / draw_calls.to_f32()
+    } else {
+        1.0f32
+    }
+
+    let stats = BatchStats {
+        input_cmd_count: n_cmds.to_u32()
+        draw_cmd_count: draw_cmds
+        instance_count: instances.len().to_u32()
+        shadow_instance_count: shadow_instances
+        text_request_count: texts.len().to_u32()
+        path_request_count: paths.len().to_u32()
+        font_reg_count: fonts.len().to_u32()
+        draw_call_count: draw_calls
+        unified_draw_calls: unified
+        reduction_ratio: ratio
+    }
+
+    GpuBatch {
+        logical_w: c.logical_w
+        logical_h: c.logical_h
+        instances
+        texts
+        paths
+        fonts
+        runs
+        stats
+    }
+}

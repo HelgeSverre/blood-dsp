@@ -34,6 +34,7 @@ PURE_PACKAGES = [
     ROOT / "packages" / "blood_dsp_plugin",
     ROOT / "packages" / "blood_dsp_ui",
     ROOT / "packages" / "blood_dsp_ui_cpu",
+    ROOT / "packages" / "blood_dsp_ui_gpu",
     ROOT / "examples" / "gain",
     ROOT / "examples" / "reverberb",
     ROOT / "examples" / "pathogen_fx",

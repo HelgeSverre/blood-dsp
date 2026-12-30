@@ -1,5 +1,9 @@
 #import "BloodAuv3AudioUnit.h"
+#import <TargetConditionals.h>
 #import <AVFoundation/AVFoundation.h>
+#if TARGET_OS_IPHONE
+#import <CoreAudioKit/CoreAudioKit.h>
+#endif
 #include "blood_dsp_v1.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
@@ -9,9 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define AUV3_MAX_EVENTS 512u
-#define AUV3_MAX_FRAMES 4096u
-#define AUV3_SYSEX_CAP  16384u
+#define AUV3_MAX_EVENTS   512u
+#define AUV3_MAX_FRAMES   4096u
+#define AUV3_SYSEX_CAP    16384u
+#define AUV3_GUI_MIDI_CAP 64u
 
 typedef struct Auv3MemStream {
     uint8_t *buf;
@@ -38,12 +43,19 @@ static int64_t auv3_stream_write(void *ctx, const uint8_t *src, uint64_t len) {
     return (int64_t)len;
 }
 
+typedef struct Auv3GuiMidiQueue {
+    uint32_t    packed[AUV3_GUI_MIDI_CAP]; /* status | (d1 << 8) | (d2 << 16) */
+    atomic_uint write_idx;
+    atomic_uint read_idx;
+} Auv3GuiMidiQueue;
+
 typedef struct Auv3DspState {
     BloodInstanceHandlesV1 handles;
     uint32_t               in_ch;
     uint32_t               out_ch;
     uint32_t               max_frames;
     atomic_int             fault_latched;
+    Auv3GuiMidiQueue       gui_midi;
     float                 *in_bufs[8];
     float                 *out_bufs[8];
     BloodEventV1           in_events[AUV3_MAX_EVENTS];
@@ -184,6 +196,25 @@ typedef struct Auv3DspState {
 - (uint64_t)bloodSharedHandle { return _dsp.handles.shared_handle; }
 - (void)lockBloodShared       { BLOOD_RT_THREAD_ENTER(); pthread_mutex_lock(&_sharedMutex); }
 - (void)unlockBloodShared     { pthread_mutex_unlock(&_sharedMutex); }
+
+- (void)enqueueGuiMidiStatus:(uint8_t)status data1:(uint8_t)d1 data2:(uint8_t)d2 {
+    uint32_t w = atomic_load_explicit(&_dsp.gui_midi.write_idx, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&_dsp.gui_midi.read_idx, memory_order_acquire);
+    if ((w - r) >= AUV3_GUI_MIDI_CAP) return;
+    _dsp.gui_midi.packed[w & (AUV3_GUI_MIDI_CAP - 1u)] =
+        (uint32_t)status | ((uint32_t)d1 << 8u) | ((uint32_t)d2 << 16u);
+    atomic_store_explicit(&_dsp.gui_midi.write_idx, w + 1u, memory_order_release);
+}
+
+#if TARGET_OS_IPHONE
+- (NSIndexSet *)supportedViewConfigurations:(NSArray<AUAudioUnitViewConfiguration *> *)availableViewConfigurations {
+    return [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, availableViewConfigurations.count)];
+}
+
+- (void)selectViewConfiguration:(AUAudioUnitViewConfiguration *)viewConfiguration {
+    (void)viewConfiguration;
+}
+#endif
 
 - (AUAudioUnitBusArray *)inputBusses  { return _inputBusArray; }
 - (AUAudioUnitBusArray *)outputBusses { return _outputBusArray; }
@@ -357,6 +388,26 @@ typedef struct Auv3DspState {
                     pkt = MIDIEventPacketNext(pkt);
                 }
             }
+        }
+
+        /* 2b. Drain lock-free GUI -> Audio MIDI events (e.g. touch keybed audition) */
+        {
+            uint32_t r = atomic_load_explicit(&dsp->gui_midi.read_idx, memory_order_relaxed);
+            uint32_t w = atomic_load_explicit(&dsp->gui_midi.write_idx, memory_order_acquire);
+            while (r != w && evCnt < AUV3_MAX_EVENTS) {
+                uint32_t pkt = dsp->gui_midi.packed[r & (AUV3_GUI_MIDI_CAP - 1u)];
+                BloodEventV1 *be = &dsp->in_events[evCnt++];
+                memset(be, 0, sizeof(*be));
+                be->kind          = BLOOD_EVT_MIDI1;
+                be->sample_offset = 0u;
+                be->note_id       = -1;
+                be->channel       = (int16_t)(pkt & 0x0Fu);
+                be->midi_bytes[0] = (uint8_t)(pkt & 0xFFu);
+                be->midi_bytes[1] = (uint8_t)((pkt >> 8u) & 0xFFu);
+                be->midi_bytes[2] = (uint8_t)((pkt >> 16u) & 0xFFu);
+                r++;
+            }
+            atomic_store_explicit(&dsp->gui_midi.read_idx, r, memory_order_release);
         }
 
         /* 3. Invoke Blood DSP under hardware FTZ/DAZ guard */

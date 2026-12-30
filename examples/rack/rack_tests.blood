@@ -201,15 +201,51 @@ test "rack_state_payload_round_trips_parameters_and_patch" {
     while i < payload.len() { assert again[i] == payload[i]; i = i + 1u64 }
 
     // damaged payloads are refused and change nothing
+    assert blood_dsp_params.state.is_bdpb_payload(payload.view_of())
     let rev = b.patch.rev
     assert !example.rack.decode_state_payload(mut b, payload.view_of()[0u64..4u64])
     assert !example.rack.decode_state_payload(mut b, payload.view_of()[0u64..(payload.len() - 3u64)])
+    // BDPB layout with 1 skip id (P_RUN): 16B header + 4B skip + PARAM_COUNT*4B values + 4B blob_len + patch bytes
+    let patch_off = 24u64 + example.rack.PARAM_COUNT.to_u64() * 4u64
     let wrong = payload.clone()
-    wrong[example.rack.PARAM_COUNT.to_u64() * 4u64 + 8u64] = 250u8        // patch format version
+    wrong[patch_off] = 250u8                                              // corrupt patch format version
     assert !example.rack.decode_state_payload(mut b, wrong.view_of())
+    // corrupt BDPB flags -> refused atomically
+    let bad_flags = payload.clone()
+    bad_flags[4] = 99u8
+    assert !example.rack.decode_state_payload(mut b, bad_flags.view_of())
+    // corrupt NaN float in BDPB values -> refused atomically
+    let bad_nan = payload.clone()
+    bad_nan[20] = 0xFFu8; bad_nan[21] = 0xFFu8; bad_nan[22] = 0xFFu8; bad_nan[23] = 0x7Fu8
+    assert !example.rack.decode_state_payload(mut b, bad_nan.view_of())
     assert b.patch.rev == rev && plain(b, param_of("ar.tune")) == 7.0
 
-    // a payload from a build with fewer parameters: the missing ones take their defaults
+    // BDPB count-change tolerance: fewer parameters -> missing ones reset to defaults
+    let def_patch_bytes = example.rack.patch.Patch.default().encode()
+    let short_store = blood_dsp_params.store.ParamStore.new(2u64)
+    short_store.set_normalized_from(0u64, example.rack.normalize_plain(example.rack.tables.P_TEMPO, 150.0), .PluginUi)
+    short_store.set_normalized_from(1u64, 1.0f32, .PluginUi)              // P_RUN = 1 must still be skipped!
+    let skip_one: [u32; 1] = [example.rack.tables.P_RUN]
+    let short_bdpb = blood_dsp_params.state.encode_params_and_blob(short_store, 2u32, skip_one, def_patch_bytes.view_of())
+    assert example.rack.decode_state_payload(mut b, short_bdpb.view_of())
+    assert plain(b, example.rack.tables.P_TEMPO) == 150.0
+    assert plain(b, example.rack.tables.P_RUN) == 0.0
+    assert plain(b, param_of("ar.tune")) == 0.0
+    assert b.patch.cables.len() == 12u64 && b.patch.slots.len() == 14u64
+
+    // BDPB count-change tolerance: more parameters than this build knows -> extras ignored cleanly
+    let extra_n = example.rack.PARAM_COUNT + 8u32
+    let extra_store = blood_dsp_params.store.ParamStore.new(extra_n.to_u64())
+    extra_store.set_normalized_from(0u64, example.rack.normalize_plain(example.rack.tables.P_TEMPO, 124.0), .PluginUi)
+    extra_store.set_normalized_from(param_of("ar.tune").to_u64(), example.rack.normalize_plain(param_of("ar.tune"), -5.0), .PluginUi)
+    extra_store.set_normalized_from((extra_n - 1u32).to_u64(), 0.9f32, .PluginUi)
+    let extra_bdpb = blood_dsp_params.state.encode_params_and_blob(extra_store, extra_n, skip_one, def_patch_bytes.view_of())
+    assert example.rack.decode_state_payload(mut b, extra_bdpb.view_of())
+    assert plain(b, example.rack.tables.P_TEMPO) == 124.0
+    assert plain(b, param_of("ar.tune")) == -5.0
+    assert plain(b, example.rack.tables.P_RUN) == 0.0
+
+    // Legacy pre-"BDPB" payload backward compatibility: fewer parameters -> missing ones take defaults
     let short = Vec.with_capacity<u8>(64u64)
     short.push(1u8); short.push(0u8); short.push(0u8); short.push(0u8)    // one parameter
     let bits = (150.0f32).to_bits()
@@ -230,6 +266,94 @@ test "rack_state_payload_round_trips_parameters_and_patch" {
     b_audio.destroy()
     a.destroy()
     b.destroy()
+}
+
+test "rack_rt_blob_round_trips_all_256_display_slots_and_rejects_corrupt" {
+    let (src, src_audio) = example.rack.create_pair()
+    let (dst, dst_audio) = example.rack.create_pair()
+    src_audio.engine.prepare(48000.0)
+
+    // Populate live audio telemetry and also stamp every one of the 256 display slots
+    assert src.set_param_plain(example.rack.tables.P_RUN, 1.0)
+    assert src.set_param_plain(example.rack.tables.P_TEMPO, 128.0)
+    src_audio.engine.note_on(64i32, 110i32)
+    let (pk, ok) = run_block_budget0(mut src_audio, 1024u32)
+    assert ok && pk > 0.0f32
+
+    let blob = Vec.with_capacity<u8>(example.rack.RT_BLOB_BYTES)
+    src.pack_rt_blob(mut blob)
+    assert blob.len() == example.rack.RT_BLOB_BYTES
+    assert blob.len() <= 8192u64
+    // Magic "RKTB" + version 1
+    assert blob[0] == 0x52u8 && blob[1] == 0x4Bu8 && blob[2] == 0x54u8 && blob[3] == 0x42u8
+
+    // Round-trip live audio telemetry into destination UI-side RackShared
+    assert dst.apply_rt_blob(blob.view_of())
+    assert dst.last_telem.run == src.last_telem.run && dst.last_telem.run
+    assert dst.last_telem.plan_serial == src.last_telem.plan_serial
+    assert dst.last_telem.tick == src.last_telem.tick
+    assert dst.last_telem.note_events == src.last_telem.note_events && dst.last_telem.note_events >= 1u32
+    assert dst.last_telem.peak_l == src.last_telem.peak_l && dst.last_telem.peak_l > 0.0f32
+    assert dst.last_telem.peak_r == src.last_telem.peak_r
+    assert dst.last_telem.phi16 == src.last_telem.phi16
+    assert dst.last_telem.bpm == src.last_telem.bpm
+    assert dst.last_telem.sample_rate == src.last_telem.sample_rate
+    assert dst.last_telem.slot(example.rack.tables.M_PU, 0u64) == 64.0f32
+    assert dst.last_telem.slot(example.rack.tables.M_PU, 1u64) == 1.0f32
+
+    // Verify ALL 256 display floats survive bit-for-bit across pack_rt_blob -> apply_rt_blob
+    let i = 0u64
+    while i < 256u64 {
+        src.last_telem.disp[i] = (i.to_f32() - 128.0f32) * 0.375f32
+        i = i + 1u64
+    }
+    src.last_telem.peak_l = 0.75f32
+    src.last_telem.peak_r = 0.625f32
+    src.last_telem.phi16 = 0.4375f32
+    src.last_telem.tick = 12345u32
+    src.last_telem.note_events = 77u32
+    src.last_telem.plan_serial = 9u32
+    src.last_telem.run = true
+    src.pack_rt_blob(mut blob)
+    assert blob.len() == example.rack.RT_BLOB_BYTES
+    assert dst.apply_rt_blob(blob.view_of())
+    assert dst.last_telem.peak_l == 0.75f32 && dst.last_telem.peak_r == 0.625f32
+    assert dst.last_telem.phi16 == 0.4375f32 && dst.last_telem.tick == 12345u32
+    assert dst.last_telem.note_events == 77u32 && dst.last_telem.plan_serial == 9u32 && dst.last_telem.run
+    i = 0u64
+    while i < 256u64 {
+        assert dst.last_telem.disp[i] == (i.to_f32() - 128.0f32) * 0.375f32
+        i = i + 1u64
+    }
+
+    // Reject bad magic, bad version, and truncated blobs without clobbering existing telemetry
+    let bad_magic = blob.clone()
+    bad_magic[0] = 0x00u8
+    assert !dst.apply_rt_blob(bad_magic.view_of())
+    let bad_ver = blob.clone()
+    bad_ver[4] = 99u8
+    assert !dst.apply_rt_blob(bad_ver.view_of())
+    assert !dst.apply_rt_blob(blob.view_of()[0u64..16u64])
+    assert !dst.apply_rt_blob(blob.view_of()[0u64..(blob.len() - 4u64)])
+    assert dst.last_telem.tick == 12345u32 && dst.last_telem.disp[255] == (255.0f32 - 128.0f32) * 0.375f32
+
+    // Also verify RackAudio.empty_sentinel() (using TripleReader.empty) works & destroys cleanly
+    let sentinel = example.rack.RackAudio.empty_sentinel()
+    sentinel.begin_block()
+    let (sl, sr) = sentinel.tick()
+    assert example.rack.testkit.is_finite(sl) && example.rack.testkit.is_finite(sr)
+    sentinel.destroy()
+
+    // Stepped parameter snapping via ParamStore.set_plain / get_plain + snap_plain
+    assert src.set_param_plain(example.rack.tables.P_RUN, 0.7)
+    assert plain(src, example.rack.tables.P_RUN) == 1.0
+    assert src.set_param_plain(param_of("ar.rng"), 2.4)
+    assert plain(src, param_of("ar.rng")) == 2.0
+
+    src_audio.destroy()
+    dst_audio.destroy()
+    src.destroy()
+    dst.destroy()
 }
 
 test "rack_host_parameter_text" {

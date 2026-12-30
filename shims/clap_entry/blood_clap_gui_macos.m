@@ -22,9 +22,12 @@
 #include <unistd.h>
 
 #include "blood_clap_gui_macos.h"
+#include "blood_dsp_a11y_v1.h"
 #include "blood_dsp_v1.h"
 #include "blood_rt_guard.h"
 #include "blood_ui_macos.h"
+
+struct BloodClapA11yItem;
 
 #ifdef BLOOD_PLUGIN_HW_MIDI
 #include "blood_midi_hw_macos.h"
@@ -74,6 +77,12 @@ struct BloodClapGuiMac {
     bool                   has_rendered_once;
     bool                   visible;
     bool                   attached;
+
+    char                      plugin_name[128];
+    NSMutableArray           *a11y_children;
+    struct BloodClapA11yItem *a11y_items;
+    uint32_t                  a11y_count;
+    int32_t                   a11y_focus_idx;
 
 #ifdef BLOOD_PLUGIN_HW_MIDI
     BloodMidiHwMac        *hw_midi;
@@ -429,6 +438,8 @@ static void gui_stop_timer(BloodClapGuiMac *g) {
     g->timer = nil;
 }
 
+#include "blood_clap_a11y_macos.h"
+
 /* --- Dynamic NSView IMPs --- */
 static BOOL imp_gui_isFlipped(id self, SEL _cmd) {
     (void)self; (void)_cmd;
@@ -702,12 +713,15 @@ static bool gui_dispatch_key_event(BloodClapGuiMac *g, NSEvent *ev) {
 #endif
 
 static void imp_gui_keyDown(id self, SEL _cmd, NSEvent *ev) {
-#ifdef BLOOD_UI_KEY_INPUT
     BloodClapGuiMac *g = gui_from_obj(self);
+#ifdef BLOOD_UI_KEY_INPUT
     if (gui_dispatch_key_event(g, ev)) {
         return;
     }
 #endif
+    if (blood_a11y_handle_key_down(g, ev)) {
+        return;
+    }
     /* Polite DAW responder chain: pass unhandled keys (Spacebar, empty Cmd+Z, etc.) to host! */
     struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
     ((void (*)(struct objc_super *, SEL, NSEvent *))objc_msgSendSuper)(&sup, _cmd, ev);
@@ -761,6 +775,7 @@ static void ensure_gui_classes(void) {
             class_addMethod(vc, @selector(scrollWheel:), (IMP)imp_gui_scrollWheel, "v@:@");
             class_addMethod(vc, @selector(keyDown:), (IMP)imp_gui_keyDown, "v@:@");
             class_addMethod(vc, @selector(performKeyEquivalent:), (IMP)imp_gui_performKeyEquivalent, "c@:@");
+            blood_a11y_register_view_methods(vc);
             objc_registerClassPair(vc);
             g_gui_view_cls = vc;
         }
@@ -800,7 +815,6 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
     BloodClapGuiParamFn  param_cb,
     void                *param_user_data
 ) {
-    (void)plugin_name;
     ensure_gui_classes();
     if (!g_gui_view_cls || !g_gui_timer_cls) return NULL;
 
@@ -827,6 +841,13 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
     g->param_cb = param_cb;
     g->param_user_data = param_user_data;
     g->last_cursor = BLOOD_CURSOR_ARROW;
+    g->a11y_focus_idx = -1;
+    snprintf(
+        g->plugin_name,
+        sizeof(g->plugin_name),
+        "%s",
+        (plugin_name && plugin_name[0] != '\0') ? plugin_name : "Blood DSP Plugin"
+    );
 
     if (param_cb && param_count > 0u) {
         g->param_count = param_count;
@@ -890,6 +911,7 @@ void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
     if (!g) return;
     gui_stop_timer(g);
     gui_end_all_gestures(g);
+    blood_a11y_teardown(g);
     if (g->timer_proxy) {
         objc_setAssociatedObject(g->timer_proxy, kGuiAssocKey, nil, OBJC_ASSOCIATION_ASSIGN);
         g->timer_proxy = nil;
