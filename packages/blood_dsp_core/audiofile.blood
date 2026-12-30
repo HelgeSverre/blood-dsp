@@ -1,0 +1,272 @@
+namespace blood_dsp_core.audiofile
+
+// Audio file decoding for plugins that take a file from the editor (`Shared.gui_file`).
+//
+// Pure `caps: []`: the host reads the file and hands over its bytes; this turns them into
+// stereo f32. It runs on the control path (it allocates), never in the per-sample path.
+//
+// `decode_wav` reads RIFF/WAVE:
+//   - PCM 8-bit unsigned, 16/24/32-bit signed, IEEE float 32/64-bit, and the same formats
+//     wrapped in WAVE_FORMAT_EXTENSIBLE;
+//   - mono (copied to both sides) and stereo; of more channels the first two are taken;
+//   - any sample rate; odd-sized chunks with their pad byte; unknown chunks before or after
+//     the data; a data chunk whose size field is 0, too large or cut short (streamed files).
+// Every read is bounds-checked and every allocation is capped by the caller's `max_frames`
+// and by what the bytes can actually hold, so a hostile file cannot read out of range or
+// make the plugin allocate from a size it merely claims.
+
+/// Upper bound on decoded frames regardless of the caller's cap (20 minutes at 48 kHz).
+pub const HARD_MAX_FRAMES: u64 = 57600000u64
+
+pub const WAV_FORMAT_PCM: u32 = 1u32
+pub const WAV_FORMAT_FLOAT: u32 = 3u32
+pub const WAV_FORMAT_EXTENSIBLE: u32 = 65534u32
+
+/// What a WAVE header says, before any sample is decoded.
+@derive(Copy)
+pub struct WavInfo {
+    pub format: u32          // WAV_FORMAT_PCM or WAV_FORMAT_FLOAT (extensible is resolved)
+    pub channels: u32        // as stored in the file
+    pub sample_rate: u32
+    pub bits: u32            // bits per sample
+    pub bytes_per_sample: u32 // container size of one sample
+    pub frames: u64          // frames the data chunk actually holds
+    pub data_offset: u64
+}
+
+/// Decoded audio: always two channels of equal length.
+pub struct StereoAudio {
+    pub sample_rate: f64
+    pub source_channels: u32
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+pub fn StereoAudio.frames(a: StereoAudio) -> u64 { a.left.len() }
+
+priv fn rd_u16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32)
+}
+
+priv fn rd_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn tag_is(b: [u8], at: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[at] == c0 && b[at + 1u64] == c1 && b[at + 2u64] == c2 && b[at + 3u64] == c3
+}
+
+/// Reads the header and locates the sample data. `.None` for anything that is not a WAVE file
+/// this decoder supports.
+pub fn probe_wav(bytes: [u8]) -> Option<WavInfo> {
+    let n = bytes.len()
+    if n < 12u64 { return .None }
+    if !tag_is(bytes, 0u64, 82u8, 73u8, 70u8, 70u8) { return .None }      // "RIFF"
+    if !tag_is(bytes, 8u64, 87u8, 65u8, 86u8, 69u8) { return .None }      // "WAVE"
+
+    let have_fmt = false
+    let format = 0u32
+    let channels = 0u32
+    let rate = 0u32
+    let bits = 0u32
+    let block_align = 0u32
+
+    let pos = 12u64
+    while pos + 8u64 <= n {
+        let size = rd_u32(bytes, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        let remaining = n - body
+        if tag_is(bytes, pos, 102u8, 109u8, 116u8, 32u8) {                // "fmt "
+            if size < 16u64 || size > remaining { return .None }
+            format = rd_u16(bytes, body)
+            channels = rd_u16(bytes, body + 2u64)
+            rate = rd_u32(bytes, body + 4u64)
+            block_align = rd_u16(bytes, body + 12u64)
+            bits = rd_u16(bytes, body + 14u64)
+            if format == WAV_FORMAT_EXTENSIBLE {
+                // cbSize (2) + valid bits (2) + channel mask (4) + sub-format GUID (16)
+                if size < 40u64 { return .None }
+                format = rd_u16(bytes, body + 24u64)
+            }
+            have_fmt = true
+        } else if tag_is(bytes, pos, 100u8, 97u8, 116u8, 97u8) {          // "data"
+            if !have_fmt { return .None }
+            if channels == 0u32 || channels > 64u32 { return .None }
+            if rate == 0u32 || rate > 768000u32 { return .None }
+            let pcm_ok = format == WAV_FORMAT_PCM && (bits == 8u32 || bits == 16u32 || bits == 24u32 || bits == 32u32)
+            let float_ok = format == WAV_FORMAT_FLOAT && (bits == 32u32 || bits == 64u32)
+            if !pcm_ok && !float_ok { return .None }
+            // The container is normally bits/8; honour a wider block alignment when it is consistent.
+            let natural = bits / 8u32
+            let container = natural
+            if block_align > natural * channels && block_align % channels == 0u32 {
+                let wide = block_align / channels
+                if format == WAV_FORMAT_PCM && wide <= 4u32 { container = wide }
+            }
+            // A size of 0 or one that runs past the end (streamed or cut-short files): use what is there.
+            let data_len = if size == 0u64 || size > remaining { remaining } else { size }
+            let frame_bytes = (container * channels).to_u64()
+            return .Some(WavInfo {
+                format: format
+                channels: channels
+                sample_rate: rate
+                bits: bits
+                bytes_per_sample: container
+                frames: data_len / frame_bytes
+                data_offset: body
+            })
+        }
+        // Next chunk: bodies are padded to an even length. A chunk that claims more than is left ends the walk.
+        if size > remaining { return .None }
+        let step = size + (size & 1u64)
+        pos = body + step
+    }
+    .None
+}
+
+priv fn sample_at(bytes: [u8], at: u64, info: WavInfo) -> f32 {
+    if info.format == WAV_FORMAT_FLOAT {
+        if info.bits == 32u32 {
+            return std.f32.from_bits(rd_u32(bytes, at))
+        }
+        let lo = rd_u32(bytes, at).to_u64()
+        let hi = rd_u32(bytes, at + 4u64).to_u64()
+        return std.f64.from_bits(lo | (hi << 32u64)).to_f32()
+    }
+    if info.bits == 8u32 {
+        return (bytes[at].to_f32() - 128.0f32) / 128.0f32
+    }
+    // Signed little-endian PCM, left-justified in its container: read the top `bits`.
+    let skip = (info.bytes_per_sample - info.bits / 8u32).to_u64()
+    let p = at + skip
+    if info.bits == 16u32 {
+        let v = rd_u16(bytes, p).to_i64()
+        let s = if v >= 32768i64 { v - 65536i64 } else { v }
+        return s.to_f32() / 32768.0f32
+    }
+    if info.bits == 24u32 {
+        let v = (rd_u16(bytes, p) | (bytes[p + 2u64].to_u32() << 16u32)).to_i64()
+        let s = if v >= 8388608i64 { v - 16777216i64 } else { v }
+        return s.to_f32() / 8388608.0f32
+    }
+    let v = rd_u32(bytes, p).to_i64()
+    let s = if v >= 2147483648i64 { v - 4294967296i64 } else { v }
+    (s.to_f64() / 2147483648.0).to_f32()
+}
+
+/// Decodes a WAVE file to stereo f32 at the file's own sample rate, at most `max_frames`
+/// frames (longer files are cut). Samples that are not finite become silence.
+pub fn decode_wav(bytes: [u8], max_frames: u64) -> Option<StereoAudio> {
+    let info = match probe_wav(bytes) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let cap = if max_frames < HARD_MAX_FRAMES { max_frames } else { HARD_MAX_FRAMES }
+    let frames = if info.frames < cap { info.frames } else { cap }
+    let left = Vec.filled<f32>(frames, 0.0f32)
+    let right = Vec.filled<f32>(frames, 0.0f32)
+    let ch = info.channels.to_u64()
+    let bps = info.bytes_per_sample.to_u64()
+    let frame_bytes = ch * bps
+    let i = 0u64
+    while i < frames {
+        let at = info.data_offset + i * frame_bytes
+        let l = sample_at(bytes, at, info)
+        let r = if ch > 1u64 { sample_at(bytes, at + bps, info) } else { l }
+        // NaN and infinities fail both comparisons and stay 0.
+        if l >= -64.0f32 && l <= 64.0f32 { left[i] = l }
+        if r >= -64.0f32 && r <= 64.0f32 { right[i] = r }
+        i = i + 1u64
+    }
+    .Some(StereoAudio {
+        sample_rate: info.sample_rate.to_f64()
+        source_channels: info.channels
+        left: move left
+        right: move right
+    })
+}
+
+/// Hann-windowed sinc, `half` zero crossings each side, evaluated at `x` input samples from the centre.
+priv fn kernel(x: f64, cutoff: f64, half: f64) -> f64 {
+    let ax = if x < 0.0 { -x } else { x }
+    let reach = half / cutoff
+    if ax >= reach { return 0.0 }
+    let w = 0.5 + 0.5 * std.f64.cos(3.141592653589793 * ax / reach)
+    if ax < 1.0e-9 { return cutoff * w }
+    let t = 3.141592653589793 * ax * cutoff
+    cutoff * std.f64.sin(t) / t * w
+}
+
+/// Band-limited resampling of one channel from `src_rate` to `dst_rate` (windowed sinc, eight
+/// zero crossings; when the rate drops the kernel also low-passes, so nothing aliases). The
+/// result has `round(len * dst_rate / src_rate)` samples, at most `max_out`.
+pub fn resample(src: [f32], src_rate: f64, dst_rate: f64, max_out: u64) -> Vec<f32> {
+    let n = src.len()
+    if n == 0u64 || !(src_rate > 0.0) || !(dst_rate > 0.0) { return Vec.new<f32>() }
+    let ratio = dst_rate / src_rate
+    let want = std.f64.round(n.to_f64() * ratio)
+    let cap = if max_out < HARD_MAX_FRAMES { max_out } else { HARD_MAX_FRAMES }
+    let out_len = if want < 1.0 { 1u64 } else if want >= cap.to_f64() { cap } else { want.to_u64() }
+    let out = Vec.filled<f32>(out_len, 0.0f32)
+    if std.f64.abs(ratio - 1.0) < 1.0e-12 {
+        let i = 0u64
+        while i < out_len && i < n { out[i] = src[i]; i = i + 1u64 }
+        return out
+    }
+    let cutoff = if ratio < 1.0 { ratio } else { 1.0 }
+    let half = 8.0
+    let reach = half / cutoff
+    let step = 1.0 / ratio
+    let last = n.to_i64() - 1i64
+    let i = 0u64
+    while i < out_len {
+        let centre = i.to_f64() * step
+        let first = std.f64.floor(centre - reach).to_i64() + 1i64
+        let end = std.f64.floor(centre + reach).to_i64()
+        let acc: f64 = 0.0
+        let norm: f64 = 0.0
+        let k = first
+        while k <= end {
+            let w = kernel(centre - k.to_f64(), cutoff, half)
+            // Past either end the edge sample is held, so a file does not fade at its borders.
+            let idx = if k < 0i64 { 0i64 } else if k > last { last } else { k }
+            acc = acc + w * src[idx.to_u64()].to_f64()
+            norm = norm + w
+            k = k + 1i64
+        }
+        out[i] = (if norm > 1.0e-9 { acc / norm } else { 0.0 }).to_f32()
+        i = i + 1u64
+    }
+    out
+}
+
+/// Resamples both channels to `dst_rate`. Returns the input unchanged when the rates already match.
+pub fn to_rate(audio: StereoAudio, dst_rate: f64, max_frames: u64) -> StereoAudio {
+    if !(dst_rate > 0.0) || std.f64.abs(audio.sample_rate - dst_rate) < 1.0e-9 {
+        return StereoAudio {
+            sample_rate: audio.sample_rate
+            source_channels: audio.source_channels
+            left: audio.left.clone()
+            right: audio.right.clone()
+        }
+    }
+    let l = resample(audio.left.view_of(), audio.sample_rate, dst_rate, max_frames)
+    let r = resample(audio.right.view_of(), audio.sample_rate, dst_rate, max_frames)
+    StereoAudio { sample_rate: dst_rate, source_channels: audio.source_channels, left: move l, right: move r }
+}
+
+/// Decodes a WAVE file and resamples it to `dst_rate`, at most `max_frames` frames at that rate.
+pub fn decode_wav_at(bytes: [u8], dst_rate: f64, max_frames: u64) -> Option<StereoAudio> {
+    let info = match probe_wav(bytes) {
+        .Some(i) => i
+        .None => return .None
+    }
+    // Decode only as much of the source as the capped result needs.
+    let src_rate = info.sample_rate.to_f64()
+    let need = if dst_rate > 0.0 { std.f64.ceil(max_frames.to_f64() * src_rate / dst_rate) + 32.0 } else { max_frames.to_f64() }
+    let src_cap = if need >= HARD_MAX_FRAMES.to_f64() { HARD_MAX_FRAMES } else { need.to_u64() }
+    match decode_wav(bytes, src_cap) {
+        .Some(a) => .Some(to_rate(a, dst_rate, max_frames))
+        .None => .None
+    }
+}
