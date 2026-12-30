@@ -1,0 +1,781 @@
+namespace blood_dsp_test.measure
+
+// Reusable DSP signal-measurement helpers, gate/clock test harnesses,
+// denormal injection + hardware FTZ/DAZ test scope, and release-mode
+// diagnostic output helpers for Blood DSP test suites.
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+pub const DB_FLOOR: f64 = -200.0
+
+// ============================================================================
+// 1. Amplitude / Power / dB Conversions
+// ============================================================================
+
+/// Converts linear amplitude `amp` to dB (`20 * log10(amp)`), floored at `DB_FLOOR` (-200 dB).
+pub fn lin_to_db(amp: f64) -> f64 {
+    if amp <= 1.0e-10 { return DB_FLOOR }
+    20.0 * std.f64.log10(amp)
+}
+
+/// Converts decibels to linear amplitude (`10^(db / 20)`).
+pub fn db_to_lin(db: f64) -> f64 {
+    std.f64.pow(10.0, db / 20.0)
+}
+
+/// Converts linear power ratio `power` to dB (`10 * log10(power)`), floored at `DB_FLOOR`.
+pub fn power_to_db(power: f64) -> f64 {
+    if power <= 1.0e-20 { return DB_FLOOR }
+    10.0 * std.f64.log10(power)
+}
+
+// ============================================================================
+// 2. Goertzel Tone Magnitude & Gain-at-Frequency Sweep
+// ============================================================================
+
+/// Generalized Goertzel algorithm returning the normalized linear sinusoidal peak
+/// amplitude of `samples` at arbitrary frequency `freq_hz` (no integer-bin restriction).
+/// A unit-amplitude sinusoid `sin(2*pi*f*n/sr)` returns `~1.0`; DC (`0 Hz`) or Nyquist
+/// (`sr/2`) returns the exact DC/Nyquist amplitude.
+pub fn goertzel_mag(samples: [f32], freq_hz: f64, sr: f64) -> f64 {
+    let n = samples.len()
+    if n == 0u64 || sr <= 0.0 { return 0.0 }
+    let w = TAU * freq_hz / sr
+    let c = std.f64.cos(w)
+    let s = std.f64.sin(w)
+    let coeff = 2.0 * c
+
+    let s1 = 0.0
+    let s2 = 0.0
+    let i = 0u64
+    while i < n {
+        let s0 = samples[i].to_f64() + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+        i = i + 1u64
+    }
+
+    // Exact magnitude for arbitrary real frequency `w`: |s1 - s2 * exp(-j*w)|
+    let re = s1 - s2 * c
+    let im = s2 * s
+    let raw_mag = std.f64.sqrt(re * re + im * im)
+    let is_dc_or_nyq = freq_hz <= 0.0 || freq_hz >= 0.5 * sr
+    let scale = if is_dc_or_nyq { 1.0 / n.to_f64() } else { 2.0 / n.to_f64() }
+    raw_mag * scale
+}
+
+/// Goertzel magnitude in dB (`20 * log10(goertzel_mag(...))`), floored at `DB_FLOOR`.
+pub fn goertzel_db(samples: [f32], freq_hz: f64, sr: f64) -> f64 {
+    lin_to_db(goertzel_mag(samples, freq_hz, sr))
+}
+
+/// Drives a unit-amplitude sinusoid at `freq_hz` (`1.0f32` at DC) through `step_fn`
+/// for `warmup` settling samples followed by `frames` measurement samples, returning
+/// `(linear_gain, gain_db)`. Accepts both stateful capturing closures (e.g.
+/// `{ x => filter.tick(x) }`) and plain functions.
+pub fn gain_at_freq(
+    freq_hz: f64,
+    sr: f64,
+    warmup: u32,
+    frames: u32,
+    step_fn: (f32) -> f32,
+) -> (f64, f64) {
+    if frames == 0u32 || sr <= 0.0 {
+        return (0.0, DB_FLOOR)
+    }
+    let w = TAU * freq_hz / sr
+    let is_dc = freq_hz <= 0.0
+    let sample_idx = 0u64
+
+    let wi = 0u32
+    while wi < warmup {
+        let inp = if is_dc { 1.0f32 } else { std.f64.sin(w * sample_idx.to_f64()).to_f32() }
+        let _ = step_fn(inp)
+        sample_idx = sample_idx + 1u64
+        wi = wi + 1u32
+    }
+
+    // Online Goertzel accumulator over the measurement window (zero heap allocs)
+    let c = std.f64.cos(w)
+    let s = std.f64.sin(w)
+    let coeff = 2.0 * c
+    let s1 = 0.0
+    let s2 = 0.0
+
+    let fi = 0u32
+    while fi < frames {
+        let inp = if is_dc { 1.0f32 } else { std.f64.sin(w * sample_idx.to_f64()).to_f32() }
+        let out = step_fn(inp)
+        let s0 = out.to_f64() + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+        sample_idx = sample_idx + 1u64
+        fi = fi + 1u32
+    }
+
+    let re = s1 - s2 * c
+    let im = s2 * s
+    let raw_mag = std.f64.sqrt(re * re + im * im)
+    let is_dc_or_nyq = is_dc || freq_hz >= 0.5 * sr
+    let scale = if is_dc_or_nyq { 1.0 / frames.to_f64() } else { 2.0 / frames.to_f64() }
+    let lin = raw_mag * scale
+    (lin, lin_to_db(lin))
+}
+
+// ============================================================================
+// 3. Peak Frequency Estimators (Zero-Crossing & Parabolic-Interpolated FFT)
+// ============================================================================
+
+/// Rising zero-crossing frequency estimator with linear sub-sample interpolation.
+/// Uses telescoping span `(last_crossing - first_crossing) / (count - 1)` to eliminate
+/// intermediate jitter. Returns `0.0` if fewer than two rising crossings exist.
+pub fn peak_freq_zcr(samples: [f32], sr: f64) -> f64 {
+    let n = samples.len()
+    if n < 2u64 || sr <= 0.0 { return 0.0 }
+
+    let count = 0u64
+    let first_t = 0.0
+    let last_t = 0.0
+    let i = 1u64
+    while i < n {
+        let prev = samples[i - 1u64].to_f64()
+        let cur = samples[i].to_f64()
+        if prev <= 0.0 && cur > 0.0 {
+            let denom = cur - prev
+            let frac = if denom > 0.0 { -prev / denom } else { 0.0 }
+            let t = (i - 1u64).to_f64() + frac
+            if count == 0u64 {
+                first_t = t
+            }
+            last_t = t
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if count < 2u64 || last_t <= first_t { return 0.0 }
+    sr * (count - 1u64).to_f64() / (last_t - first_t)
+}
+
+priv fn next_pow2_at_least(n: u64, min_pow2: u64) -> u64 {
+    let p = min_pow2
+    while p < n {
+        p = p * 2u64
+    }
+    p
+}
+
+priv fn floor_pow2(n: u64) -> u64 {
+    let p = 1u64
+    while p * 2u64 <= n {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Parabolic log-magnitude interpolated FFT peak frequency estimator backed by
+/// `blood_dsp_core.spectral.RealFftF64`. Subtracts DC, applies a Hann window,
+/// zero-pads to the next power-of-two FFT size, and refines the dominant spectral bin.
+pub fn peak_freq_fft(samples: [f32], sr: f64) -> f64 {
+    let m = samples.len()
+    if m < 16u64 || sr <= 0.0 { return 0.0 }
+
+    let n = next_pow2_at_least(m, 16u64)
+    let mean = measure_dc(samples)
+    let time_buf = Vec.filled<f64>(n, 0.0)
+    let inv_m = 1.0 / m.to_f64()
+    let i = 0u64
+    while i < m {
+        let w = 0.5 * (1.0 - std.f64.cos(TAU * i.to_f64() * inv_m))
+        time_buf[i] = (samples[i].to_f64() - mean) * w
+        i = i + 1u64
+    }
+
+    let re = Vec.filled<f64>(n, 0.0)
+    let im = Vec.filled<f64>(n, 0.0)
+    let fft = blood_dsp_core.spectral.RealFftF64.new(n)
+    let r_v = re.view_of_mut()
+    let i_v = im.view_of_mut()
+    fft.forward(time_buf.view_of(), mut r_v, mut i_v)
+
+    let half = n / 2u64
+    let best_k = 0u64
+    let best_mag = 0.0
+    let k = 1u64
+    while k < half {
+        let mag = std.f64.sqrt(re[k] * re[k] + im[k] * im[k])
+        if mag > best_mag {
+            best_mag = mag
+            best_k = k
+        }
+        k = k + 1u64
+    }
+
+    if best_k == 0u64 || best_mag <= 1.0e-12 { return 0.0 }
+
+    let delta = 0.0
+    if best_k > 1u64 && best_k + 1u64 < half {
+        let eps = 1.0e-18
+        let m_prev = std.f64.sqrt(re[best_k - 1u64] * re[best_k - 1u64] + im[best_k - 1u64] * im[best_k - 1u64])
+        let m_next = std.f64.sqrt(re[best_k + 1u64] * re[best_k + 1u64] + im[best_k + 1u64] * im[best_k + 1u64])
+        let a = std.f64.ln(if m_prev > eps { m_prev } else { eps })
+        let b = std.f64.ln(if best_mag > eps { best_mag } else { eps })
+        let c = std.f64.ln(if m_next > eps { m_next } else { eps })
+        let denom = a - 2.0 * b + c
+        if std.f64.abs(denom) > 1.0e-15 {
+            delta = blood_dsp_core.math.clamp_f64(0.5 * (a - c) / denom, -0.5, 0.5)
+        }
+    }
+
+    (best_k.to_f64() + delta) * sr / n.to_f64()
+}
+
+// ============================================================================
+// 4. RMS, Peak, DC, and T60 Decay-Time Estimate
+// ============================================================================
+
+/// Root-mean-square level of `samples` (`0.0` when empty).
+pub fn measure_rms(samples: [f32]) -> f64 {
+    let n = samples.len()
+    if n == 0u64 { return 0.0 }
+    let sum_sq = 0.0
+    let i = 0u64
+    while i < n {
+        let x = samples[i].to_f64()
+        sum_sq = sum_sq + x * x
+        i = i + 1u64
+    }
+    std.f64.sqrt(sum_sq / n.to_f64())
+}
+
+/// Peak absolute sample value `max(|x|)` (`0.0` when empty).
+pub fn measure_peak(samples: [f32]) -> f64 {
+    let n = samples.len()
+    if n == 0u64 { return 0.0 }
+    let pk = 0.0
+    let i = 0u64
+    while i < n {
+        let a = std.f64.abs(samples[i].to_f64())
+        if a > pk { pk = a }
+        i = i + 1u64
+    }
+    pk
+}
+
+/// Arithmetic mean (DC offset) of `samples` (`0.0` when empty).
+pub fn measure_dc(samples: [f32]) -> f64 {
+    let n = samples.len()
+    if n == 0u64 { return 0.0 }
+    let sum = 0.0
+    let i = 0u64
+    while i < n {
+        sum = sum + samples[i].to_f64()
+        i = i + 1u64
+    }
+    sum / n.to_f64()
+}
+
+/// Estimates reverberation/envelope decay time `T60` (seconds for 60 dB decay) by fitting
+/// the linear dB decay slope of the short-window RMS envelope from `-5 dB` to `-35 dB`
+/// relative to the peak envelope level (`T30` extrapolated to `-60 dB`, per ISO 3382).
+/// Returns `0.0` for silent or non-decaying signals.
+pub fn estimate_t60_seconds(samples: [f32], sr: f64) -> f64 {
+    let n = samples.len()
+    if n < 64u64 || sr <= 0.0 { return 0.0 }
+
+    // 5 ms RMS frames, clamped so short buffers still produce >= 32 envelope points
+    let target_block = (sr * 0.005).to_u64()
+    let max_block = n / 32u64
+    let block = if target_block < max_block { target_block } else { max_block }
+    if block < 16u64 { block = 16u64 }
+    let num_blocks = n / block
+    if num_blocks < 4u64 { return 0.0 }
+
+    let env_db = Vec.filled<f64>(num_blocks, DB_FLOOR)
+    let peak_idx = 0u64
+    let peak_db = DB_FLOOR
+    let b = 0u64
+    while b < num_blocks {
+        let start = b * block
+        let sum_sq = 0.0
+        let j = 0u64
+        while j < block {
+            let x = samples[start + j].to_f64()
+            sum_sq = sum_sq + x * x
+            j = j + 1u64
+        }
+        let rms_sq = sum_sq / block.to_f64()
+        let db = power_to_db(rms_sq)
+        env_db[b] = db
+        if db > peak_db {
+            peak_db = db
+            peak_idx = b
+        }
+        b = b + 1u64
+    }
+
+    if peak_db <= DB_FLOOR + 1.0 { return 0.0 }
+
+    let hi_thresh = peak_db - 5.0
+    let lo_thresh = peak_db - 35.0
+    let dt = block.to_f64() / sr
+
+    // Ordinary least-squares regression over contiguous points in [peak-35 dB, peak-5 dB]
+    let started = false
+    let count = 0u64
+    let sum_t = 0.0
+    let sum_y = 0.0
+    let sum_tt = 0.0
+    let sum_ty = 0.0
+    let first_y = 0.0
+    let last_y = 0.0
+
+    // Also track interpolated -5 dB / -35 dB crossing times for ultra-fast decays
+    let has_t5 = false
+    let t5 = 0.0
+    let has_t35 = false
+    let t35 = 0.0
+
+    let k = peak_idx
+    while k < num_blocks {
+        let y = env_db[k]
+        let t = (k.to_f64() + 0.5) * dt
+
+        if !has_t5 && y <= hi_thresh {
+            has_t5 = true
+            if k > peak_idx && env_db[k - 1u64] > hi_thresh {
+                let y0 = env_db[k - 1u64]
+                let frac = (y0 - hi_thresh) / (y0 - y)
+                t5 = ((k - 1u64).to_f64() + 0.5 + frac) * dt
+            } else {
+                t5 = t
+            }
+        }
+
+        if has_t5 && !has_t35 && y <= lo_thresh {
+            has_t35 = true
+            if k > peak_idx && env_db[k - 1u64] > lo_thresh {
+                let y0 = env_db[k - 1u64]
+                let frac = (y0 - lo_thresh) / (y0 - y)
+                t35 = ((k - 1u64).to_f64() + 0.5 + frac) * dt
+            } else {
+                t35 = t
+            }
+            break
+        }
+
+        if y <= hi_thresh && y > lo_thresh {
+            if !started {
+                started = true
+                first_y = y
+            }
+            last_y = y
+            sum_t = sum_t + t
+            sum_y = sum_y + y
+            sum_tt = sum_tt + t * t
+            sum_ty = sum_ty + t * y
+            count = count + 1u64
+        }
+        k = k + 1u64
+    }
+
+    if count >= 2u64 && (first_y - last_y) >= 6.0 {
+        let nf = count.to_f64()
+        let denom = nf * sum_tt - sum_t * sum_t
+        if denom > 1.0e-18 {
+            let slope_db_per_s = (nf * sum_ty - sum_t * sum_y) / denom
+            if slope_db_per_s < -1.0e-6 {
+                return -60.0 / slope_db_per_s
+            }
+        }
+    }
+
+    if has_t5 && has_t35 && t35 > t5 {
+        return 2.0 * (t35 - t5)
+    }
+
+    0.0
+}
+
+// ============================================================================
+// 5. THD and Non-Harmonic Alias Energy Measurement
+// ============================================================================
+
+/// Measures Total Harmonic Distortion (THD) and non-harmonic alias energy in dB
+/// relative to the fundamental at `fundamental_hz`.
+/// Uses a 4-term Blackman-Harris window (~-92 dB sidelobes) and `RealFftF64` to
+/// separate DC, fundamental (`h = 1`), in-band integer harmonics (`h >= 2, h*f0 < sr/2`),
+/// and remaining non-harmonic / aliased bins.
+/// Returns `(thd_db, alias_db)`.
+pub fn measure_thd_and_alias(samples: [f32], fundamental_hz: f64, sr: f64) -> (f64, f64) {
+    let m = samples.len()
+    if m < 16u64 || sr <= 0.0 || fundamental_hz <= 0.0 || fundamental_hz >= 0.5 * sr {
+        return (DB_FLOOR, DB_FLOOR)
+    }
+
+    // Use the largest power-of-2 <= m (for m >= 64) so the Blackman-Harris main lobe
+    // stays exactly +/-4 bins wide without zero-padding lobe widening.
+    let n = if m >= 64u64 { floor_pow2(m) } else { next_pow2_at_least(m, 16u64) }
+    let used = if m >= n { n } else { m }
+
+    // Subtract DC over the analyzed segment
+    let dc = measure_dc(samples[0u64..used])
+
+    let time_buf = Vec.filled<f64>(n, 0.0)
+    let inv_u = 1.0 / used.to_f64()
+    let i = 0u64
+    while i < used {
+        let ph = TAU * i.to_f64() * inv_u
+        let w = 0.35875
+            - 0.48829 * std.f64.cos(ph)
+            + 0.14128 * std.f64.cos(2.0 * ph)
+            - 0.01168 * std.f64.cos(3.0 * ph)
+        time_buf[i] = (samples[i].to_f64() - dc) * w
+        i = i + 1u64
+    }
+
+    let re = Vec.filled<f64>(n, 0.0)
+    let im = Vec.filled<f64>(n, 0.0)
+    let fft = blood_dsp_core.spectral.RealFftF64.new(n)
+    let r_v = re.view_of_mut()
+    let i_v = im.view_of_mut()
+    fft.forward(time_buf.view_of(), mut r_v, mut i_v)
+
+    let half = n / 2u64
+    let bin_f0 = fundamental_hz * n.to_f64() / sr
+
+    // Blackman-Harris main lobe half-width is 4 bins; shrink if fundamental is very low
+    let half_spacing = std.f64.floor(bin_f0 * 0.5).to_u64()
+    let radius = 4u64
+    if half_spacing <= 1u64 {
+        radius = 1u64
+    } else if half_spacing - 1u64 < radius {
+        radius = half_spacing - 1u64
+    }
+
+    // Bin classification tags: 0 = alias/non-harmonic, 1 = DC, 2 = fundamental, 3 = harmonic
+    let tags = Vec.filled<u8>(half + 1u64, 0u8)
+
+    // 1. Mark DC lobe
+    let d_k = 0u64
+    while d_k <= radius && d_k <= half {
+        tags[d_k] = 1u8
+        d_k = d_k + 1u64
+    }
+
+    // 2. Mark fundamental bin neighborhood
+    let c1 = std.f64.round(bin_f0).to_u64()
+    let lo1 = if c1 > radius { c1 - radius } else { 0u64 }
+    let hi1 = if c1 + radius < half { c1 + radius } else { half }
+    let k1 = lo1
+    while k1 <= hi1 {
+        if tags[k1] == 0u8 { tags[k1] = 2u8 }
+        k1 = k1 + 1u64
+    }
+
+    // 3. Mark in-band integer harmonics (h >= 2, h * f0 < Nyquist)
+    let h = 2u64
+    while h.to_f64() * fundamental_hz < 0.5 * sr {
+        let ch = std.f64.round(h.to_f64() * bin_f0).to_u64()
+        if ch >= half { break }
+        let lo = if ch > radius { ch - radius } else { 0u64 }
+        let hi = if ch + radius < half { ch + radius } else { half }
+        let kh = lo
+        while kh <= hi {
+            if tags[kh] == 0u8 { tags[kh] = 3u8 }
+            kh = kh + 1u64
+        }
+        h = h + 1u64
+    }
+
+    let p_fund = 0.0
+    let p_harm = 0.0
+    let p_alias = 0.0
+    let k = 1u64
+    while k < half {
+        let p = re[k] * re[k] + im[k] * im[k]
+        let t = tags[k]
+        if t == 2u8 {
+            p_fund = p_fund + p
+        } else if t == 3u8 {
+            p_harm = p_harm + p
+        } else if t == 0u8 {
+            p_alias = p_alias + p
+        }
+        k = k + 1u64
+    }
+
+    if p_fund <= 1.0e-20 {
+        return (DB_FLOOR, DB_FLOOR)
+    }
+
+    (power_to_db(p_harm / p_fund), power_to_db(p_alias / p_fund))
+}
+
+// ============================================================================
+// 6. ClockDriver and EdgeTally (Gate / Trigger Test Harnesses)
+// ============================================================================
+
+/// Deterministic clock / gate generator emitting `total_pulses` pulses with given
+/// `period_samples` and `duty` cycle in `[0.0, 1.0]`, then holding `low_level`.
+pub struct ClockDriver {
+    pub period_samples: u32
+    pub high_samples: u32
+    pub total_pulses: u32
+    pub pulses_emitted: u32
+    pub phase_sample: u32
+    pub active: bool
+    pub high_level: f32
+    pub low_level: f32
+}
+
+pub fn ClockDriver.new(period_samples: u32, duty: f64, total_pulses: u32) -> ClockDriver {
+    ClockDriver.with_levels(period_samples, duty, total_pulses, 1.0f32, 0.0f32)
+}
+
+pub fn ClockDriver.with_levels(
+    period_samples: u32,
+    duty: f64,
+    total_pulses: u32,
+    high_level: f32,
+    low_level: f32,
+) -> ClockDriver {
+    let period = if period_samples >= 1u32 { period_samples } else { 1u32 }
+    let d = blood_dsp_core.math.clamp_f64(duty, 0.0, 1.0)
+    let high = std.f64.round(period.to_f64() * d).to_u32()
+    if d > 0.0 && high == 0u32 { high = 1u32 }
+    if d < 1.0 && period >= 2u32 && high >= period { high = period - 1u32 }
+    ClockDriver {
+        period_samples: period
+        high_samples: high
+        total_pulses: total_pulses
+        pulses_emitted: 0u32
+        phase_sample: 0u32
+        active: false
+        high_level: high_level
+        low_level: low_level
+    }
+}
+
+pub fn ClockDriver.reset(mut c: ClockDriver) {
+    c.pulses_emitted = 0u32
+    c.phase_sample = 0u32
+    c.active = false
+}
+
+pub fn ClockDriver.is_done(c: ClockDriver) -> bool {
+    !c.active && c.pulses_emitted >= c.total_pulses
+}
+
+pub fn ClockDriver.tick(mut c: ClockDriver) -> f32 {
+    if !c.active {
+        if c.pulses_emitted >= c.total_pulses {
+            return c.low_level
+        }
+        c.active = true
+        c.pulses_emitted = c.pulses_emitted + 1u32
+        c.phase_sample = 0u32
+    }
+
+    let out = if c.phase_sample < c.high_samples { c.high_level } else { c.low_level }
+    c.phase_sample = c.phase_sample + 1u32
+    if c.phase_sample >= c.period_samples {
+        c.phase_sample = 0u32
+        c.active = false
+    }
+    out
+}
+
+/// Counts rising and falling edges on a gate/trigger signal and tracks the sample
+/// period between the two most recent rising edges.
+pub struct EdgeTally {
+    pub threshold: f32
+    pub low_threshold: f32
+    pub high_threshold: f32
+    pub is_high: bool
+    pub sample_index: u64
+    pub last_rising_sample: u64
+    pub has_rising: bool
+    pub rising_count: u64
+    pub falling_count: u64
+    pub last_period_samples: u64
+}
+
+pub fn EdgeTally.new(threshold: f32) -> EdgeTally {
+    EdgeTally {
+        threshold: threshold
+        low_threshold: threshold
+        high_threshold: threshold
+        is_high: false
+        sample_index: 0u64
+        last_rising_sample: 0u64
+        has_rising: false
+        rising_count: 0u64
+        falling_count: 0u64
+        last_period_samples: 0u64
+    }
+}
+
+/// Schmitt-trigger variant with separate low (re-arm) and high (trigger) thresholds.
+pub fn EdgeTally.with_hysteresis(low_threshold: f32, high_threshold: f32) -> EdgeTally {
+    let lo = if low_threshold <= high_threshold { low_threshold } else { high_threshold }
+    let hi = if high_threshold >= low_threshold { high_threshold } else { low_threshold }
+    EdgeTally {
+        threshold: hi
+        low_threshold: lo
+        high_threshold: hi
+        is_high: false
+        sample_index: 0u64
+        last_rising_sample: 0u64
+        has_rising: false
+        rising_count: 0u64
+        falling_count: 0u64
+        last_period_samples: 0u64
+    }
+}
+
+pub fn EdgeTally.reset(mut e: EdgeTally) {
+    e.is_high = false
+    e.sample_index = 0u64
+    e.last_rising_sample = 0u64
+    e.has_rising = false
+    e.rising_count = 0u64
+    e.falling_count = 0u64
+    e.last_period_samples = 0u64
+}
+
+pub fn EdgeTally.feed(mut e: EdgeTally, x: f32) {
+    if !e.is_high {
+        if x >= e.high_threshold {
+            e.is_high = true
+            if e.has_rising {
+                e.last_period_samples = e.sample_index - e.last_rising_sample
+            }
+            e.last_rising_sample = e.sample_index
+            e.has_rising = true
+            e.rising_count = e.rising_count + 1u64
+        }
+    } else {
+        if x < e.low_threshold {
+            e.is_high = false
+            e.falling_count = e.falling_count + 1u64
+        }
+    }
+    e.sample_index = e.sample_index + 1u64
+}
+
+// ============================================================================
+// 7. Denormal Injection & Scoped Hardware FTZ/DAZ Test Guard
+// ============================================================================
+
+/// Returns the smallest positive IEEE-754 f32 subnormal (`0x0000_0001u32`, ~1.401e-45).
+pub fn denormal_f32() -> f32 {
+    std.f32.from_bits(0x0000_0001u32)
+}
+
+/// Returns the smallest positive IEEE-754 f64 subnormal (`0x0000_0000_0000_0001u64`).
+pub fn denormal_f64() -> f64 {
+    std.f64.from_bits(0x0000_0000_0000_0001u64)
+}
+
+/// True iff `x` is an IEEE-754 single-precision subnormal (exponent == 0, mantissa != 0).
+pub fn is_subnormal_f32(x: f32) -> bool {
+    let bits = x.to_bits()
+    ((bits >> 23u32) & 0xFFu32) == 0u32 && (bits & 0x007F_FFFFu32) != 0u32
+}
+
+/// True iff `x` is an IEEE-754 double-precision subnormal (exponent == 0, mantissa != 0).
+pub fn is_subnormal_f64(x: f64) -> bool {
+    let bits = x.to_bits()
+    ((bits >> 52u64) & 0x7FFu64) == 0u64 && (bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+}
+
+/// Pure algorithmic FTZ/DAZ flush for a single `f32` (safe on wasm32-unknown).
+pub fn flush_subnormal_f32(x: f32) -> f32 {
+    if is_subnormal_f32(x) { 0.0f32 } else { x }
+}
+
+/// Pure algorithmic FTZ/DAZ flush for a single `f64` (safe on wasm32-unknown).
+pub fn flush_subnormal_f64(x: f64) -> f64 {
+    if is_subnormal_f64(x) { 0.0 } else { x }
+}
+
+/// Fills a mutable slice with alternating positive/negative IEEE-754 f32 subnormals
+/// (both smallest `0x0000_0001` and `~1e-40` `0x0001_16C2` patterns).
+pub fn inject_denormals_slice(mut buf: [f32]) {
+    let patterns: [u32; 4] = [0x0000_0001u32, 0x8000_0001u32, 0x0001_16C2u32, 0x8001_16C2u32]
+    let i = 0u64
+    let n = buf.len()
+    while i < n {
+        buf[i] = std.f32.from_bits(patterns[i & 3u64])
+        i = i + 1u64
+    }
+}
+
+/// Fills `buf` with alternating positive/negative IEEE-754 f32 subnormals for denormal
+/// stress testing of filters, reverbs, and feedback loops.
+pub fn inject_denormals(mut buf: Vec<f32>) {
+    let v = buf.view_of_mut()
+    inject_denormals_slice(mut v)
+}
+
+/// Counts how many samples in `samples` are IEEE-754 f32 subnormals.
+pub fn count_subnormals_f32(samples: [f32]) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    let n = samples.len()
+    while i < n {
+        if is_subnormal_f32(samples[i]) { c = c + 1u64 }
+        i = i + 1u64
+    }
+    c
+}
+
+/// Portable software FTZ+DAZ step wrapper (flushes subnormal inputs and outputs to `0.0f32`),
+/// usable even on targets without hardware FTZ/DAZ registers such as `wasm32-unknown`.
+pub fn ftz_step_f32(x: f32, step_fn: (f32) -> f32) -> f32 {
+    flush_subnormal_f32(step_fn(flush_subnormal_f32(x)))
+}
+
+/// C-backed hardware FTZ/DAZ service mirroring `shims/include/blood_rt_guard.h`.
+/// Provide `{ blood_dsp_test.measure.FtzHw }` in a `test` block to use `with_ftz_scope`.
+pub shareable extern service FtzHw {
+    fn enter() -> u64 = "blood_dsp_test_ftz_enter"
+    fn leave(saved: u64) = "blood_dsp_test_ftz_leave"
+    fn read_raw() -> u64 = "blood_dsp_test_ftz_read_raw"
+    fn is_enabled() -> bool = "blood_dsp_test_ftz_is_enabled"
+    fn add_f32(a: f32, b: f32) -> f32 = "blood_dsp_test_ftz_add_f32"
+}
+
+/// Executes `body` under the exact hardware FTZ/DAZ floating-point mode used by the
+/// native plugin shims (`FPCR.FZ` on ARM64, `MXCSR` FTZ+DAZ on x86_64), unconditionally
+/// restoring the prior control register on scope exit (normal return or failure) via `defer`.
+pub fn with_ftz_scope<R: ?Discard>(
+    body: () -> R from { body } fails E,
+) -> R needs { FtzHw } fails E {
+    let saved = FtzHw.enter()
+    defer FtzHw.leave(saved)
+    body()?
+}
+
+// ============================================================================
+// 8. Release-Mode Diagnostic Output Helpers
+// ============================================================================
+
+/// Prints a diagnostic line to stderr via `std.sys.Stdio.eprintln`, which remains
+/// active under `blood test --release` (unlike `dbg()`, which is stripped in release).
+/// In tests, wrap with `provide { std.sys.SystemStdio }` (with `--show-output`) or
+/// `provide { std.sys.Stdio.Capture }` to assert on emitted diagnostics.
+pub fn diag_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+/// Prints a labeled floating-point diagnostic value to stderr even in `--release`.
+pub fn diag_value(label: str, val: f64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[diag] ${label} = ${val}")
+}
+
+/// Prints a labeled linear + dB diagnostic pair to stderr even in `--release`.
+pub fn diag_value_db(label: str, lin: f64, db: f64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[diag] ${label} = ${lin} (${db} dB)")
+}

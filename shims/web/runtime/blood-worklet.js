@@ -27,6 +27,14 @@ const SYSEX_CAP = 8192;
 // SAB SPSC ring layout (Int32Array): [0]=writeIdx, [1]=readIdx, [2..]=entries of 8 x i32 (32 bytes each)
 const SAB_RING_MASK = 255;
 const SAB_ENTRY_I32 = 8;
+const SAB_EVENT_BYTES = (2 + 256 * SAB_ENTRY_I32) * 4; // 8200 bytes (8-byte aligned)
+
+// Appended lock-free seqlock region for variable-length RT -> GUI telemetry blobs (up to 8192 B = 2048 floats)
+const RT_BLOB_MAX_BYTES = 8192;
+const SAB_RT_BLOB_SEQ_I32 = SAB_EVENT_BYTES >>> 2;     // i32[2050] (odd = writing, even = stable)
+const SAB_RT_BLOB_LEN_I32 = SAB_RT_BLOB_SEQ_I32 + 1;   // i32[2051] (byte length 0..8192)
+const SAB_RT_BLOB_DATA_OFFSET = SAB_EVENT_BYTES + 8;   // byte 8208 (16-byte aligned)
+const SAB_TOTAL_BYTES = SAB_RT_BLOB_DATA_OFFSET + RT_BLOB_MAX_BYTES; // 16400 bytes (8-byte aligned)
 
 class BloodDspWorkletProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -45,6 +53,11 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     // Transport: SharedArrayBuffer SPSC ring (when crossOriginIsolated) or MessagePort queue
     this._sabI32 = opts.sabEventBuf ? new Int32Array(opts.sabEventBuf) : null;
     this._sabF64 = opts.sabEventBuf ? new Float64Array(opts.sabEventBuf) : null;
+    this._hasSabRtBlob = Boolean(opts.sabEventBuf && opts.sabEventBuf.byteLength >= SAB_TOTAL_BYTES);
+    this._sabBlobU8 = this._hasSabRtBlob
+      ? new Uint8Array(opts.sabEventBuf, SAB_RT_BLOB_DATA_OFFSET, RT_BLOB_MAX_BYTES)
+      : null;
+    this._sabBlobSeq = 0;
     this._portQueue = [];
 
     // Instantiate 0-import Blood wasm32-unknown module
@@ -89,6 +102,12 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     this._inSxArena = ex.blood_alloc(SYSEX_CAP, 8);
     this._rtStatPtr = ex.blood_alloc(8, 8);
     this._rtHitsPtr = ex.blood_alloc(4, 4);
+    this._hasRtStatus = typeof ex.blood_dsp_v1_gui_get_rt_status === "function";
+    this._hasRtBlob = typeof ex.blood_dsp_v1_gui_get_rt_blob === "function";
+    this._rtBlobPtr = this._hasRtBlob ? ex.blood_alloc(RT_BLOB_MAX_BYTES, 8) : 0;
+    this._rtBlobLenPtr = this._hasRtBlob ? ex.blood_alloc(4, 4) : 0;
+    this._rtBlobPrev = (this._hasRtBlob && !this._hasSabRtBlob) ? new Uint8Array(RT_BLOB_MAX_BYTES) : null;
+    this._rtBlobPrevLen = 0;
     this._stateBufCap = 65536;
     this._stateBufPtr = ex.blood_alloc(this._stateBufCap, 1);
     this._rtTickDiv = 0;
@@ -158,6 +177,9 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     this._fScR = new Float32Array(buf, this._scR, this._maxBlock);
     this._fOutL = new Float32Array(buf, this._outL, this._maxBlock);
     this._fOutR = new Float32Array(buf, this._outR, this._maxBlock);
+    this._rtBlobView = this._hasRtBlob
+      ? new Uint8Array(buf, this._rtBlobPtr, RT_BLOB_MAX_BYTES)
+      : null;
 
     const dv = this._dv;
     dv.setUint32(this._inArr0 + 0, this._inL, true);
@@ -379,15 +401,66 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
       this._songPosBeats += (n / sampleRate) * (this._tempoBpm / 60.0);
     }
 
-    // Publish lightweight RT telemetry (playhead step / voice lamps / peak meters) to UI thread (~48 Hz)
-    if (typeof ex.blood_dsp_v1_gui_get_rt_status === "function") {
-      this._rtTickDiv = (this._rtTickDiv + 1) & 7;
-      if (this._rtTickDiv === 0) {
-        if (ex.blood_dsp_v1_gui_get_rt_status(this._sharedHandle, this._rtStatPtr, this._rtHitsPtr) > 0) {
-          const tdv = new DataView(ex.memory.buffer);
-          const status = tdv.getBigUint64(this._rtStatPtr, true);
-          const hits = tdv.getUint32(this._rtHitsPtr, true);
-          this.port.postMessage({ type: "rtStatus", status, hits });
+    // Publish lightweight RT telemetry (playhead step / voice lamps / peak meters / rtBlob) (~60 Hz)
+    if (this._hasRtStatus || this._hasRtBlob) {
+      const fire = this._rtTickDiv === 0;
+      this._rtTickDiv = (this._rtTickDiv + 1) % 6;
+      if (fire) {
+        if (this._hasRtStatus) {
+          if (ex.blood_dsp_v1_gui_get_rt_status(this._sharedHandle, this._rtStatPtr, this._rtHitsPtr) > 0) {
+            if (ex.memory.buffer !== this._cachedBuf) this._refreshViews(ex.memory.buffer);
+            const status = this._dv.getBigUint64(this._rtStatPtr, true);
+            const hits = this._dv.getUint32(this._rtHitsPtr, true);
+            this.port.postMessage({ type: "rtStatus", status, hits });
+          }
+        }
+        if (this._hasRtBlob) {
+          this._dv.setUint32(this._rtBlobLenPtr, 0, true);
+          const brc = ex.blood_dsp_v1_gui_get_rt_blob(
+            this._sharedHandle,
+            this._rtBlobPtr,
+            RT_BLOB_MAX_BYTES,
+            this._rtBlobLenPtr
+          );
+          if (ex.memory.buffer !== this._cachedBuf) this._refreshViews(ex.memory.buffer);
+          if (brc > 0) {
+            let blen = this._dv.getUint32(this._rtBlobLenPtr, true);
+            if (blen > RT_BLOB_MAX_BYTES) blen = RT_BLOB_MAX_BYTES;
+            if (this._hasSabRtBlob) {
+              // Lock-free seqlock write: odd seq before mutation, even seq after -> zero tearing, zero GC
+              const seqOdd = (this._sabBlobSeq + 1) | 1;
+              Atomics.store(this._sabI32, SAB_RT_BLOB_SEQ_I32, seqOdd);
+              Atomics.store(this._sabI32, SAB_RT_BLOB_LEN_I32, blen);
+              if (blen > 0) {
+                this._sabBlobU8.set(
+                  blen === RT_BLOB_MAX_BYTES ? this._rtBlobView : this._rtBlobView.subarray(0, blen),
+                  0
+                );
+              }
+              let seqEven = (seqOdd + 1) | 0;
+              if (seqEven === 0) seqEven = 2;
+              Atomics.store(this._sabI32, SAB_RT_BLOB_SEQ_I32, seqEven);
+              this._sabBlobSeq = seqEven;
+            } else if (blen > 0) {
+              // MessagePort fallback: post only when len > 0 and payload bytes changed
+              let changed = blen !== this._rtBlobPrevLen;
+              if (!changed) {
+                for (let i = 0; i < blen; i++) {
+                  if (this._rtBlobView[i] !== this._rtBlobPrev[i]) {
+                    changed = true;
+                    break;
+                  }
+                }
+              }
+              if (changed) {
+                const src = blen === RT_BLOB_MAX_BYTES ? this._rtBlobView : this._rtBlobView.subarray(0, blen);
+                this._rtBlobPrev.set(src, 0);
+                this._rtBlobPrevLen = blen;
+                const copySlice = src.slice();
+                this.port.postMessage({ type: "rtBlob", data: copySlice }, [copySlice.buffer]);
+              }
+            }
+          }
         }
       }
     }

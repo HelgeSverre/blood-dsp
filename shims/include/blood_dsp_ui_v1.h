@@ -26,12 +26,31 @@ enum BloodDrawOpV1 {
     BLOOD_DRAW_FILL_CIRCLE   = 5u,
     BLOOD_DRAW_STROKE_CIRCLE = 6u,
     BLOOD_DRAW_LINE          = 7u,
-    BLOOD_DRAW_ARC           = 8u,
+    BLOOD_DRAW_ARC           = 8u,  /* angle 0 = +X (3 o'clock), increasing clockwise in Y-down screen coords, radians */
     BLOOD_DRAW_FILL_PATH     = 9u,
     BLOOD_DRAW_STROKE_PATH   = 10u,
     BLOOD_DRAW_TEXT          = 11u,
     BLOOD_DRAW_SET_SHADOW    = 12u, /* color0=RGBA, gx0=dx, gy0=dy, radius=blur */
     BLOOD_DRAW_CLEAR_SHADOW  = 13u,
+    /* v1.1 backwards-compatible extensions (Issue #6) */
+    BLOOD_DRAW_TRANSLATE     = 14u, /* x=tx, y=ty */
+    BLOOD_DRAW_ROTATE        = 15u, /* x=radians (clockwise in Y-down coords) */
+    BLOOD_DRAW_SCALE         = 16u, /* x=sx, y=sy */
+    BLOOD_DRAW_SET_OPACITY   = 17u, /* x=alpha in [0, 1] (group opacity within save/restore) */
+    BLOOD_DRAW_FILL_PATTERN  = 18u, /* x,y,w,h,radius, color0=fg, color1=bg, u0=pattern_kind, gx0=spacing, stroke_w=line_w */
+    BLOOD_DRAW_REGISTER_FONT = 19u, /* flags=slot (BLOOD_FONT_USER_0..3), u0=text_off, u1=text_len (path or font name) */
+};
+
+/* Aliases for state-stack push/pop (identical to SAVE/RESTORE) */
+#define BLOOD_DRAW_PUSH_STATE BLOOD_DRAW_SAVE
+#define BLOOD_DRAW_POP_STATE  BLOOD_DRAW_RESTORE
+
+/* Tiled pattern kinds for BLOOD_DRAW_FILL_PATTERN (cmd.u0) */
+enum BloodPatternKindV1 {
+    BLOOD_PATTERN_SCANLINES  = 0u, /* horizontal grain / scanlines */
+    BLOOD_PATTERN_DIAGONAL   = 1u, /* 45-degree diagonal hatch */
+    BLOOD_PATTERN_DOTS       = 2u, /* regular dot grid */
+    BLOOD_PATTERN_CROSSHATCH = 3u, /* 45/-45-degree crosshatch */
 };
 
 enum BloodPaintKindV1 {
@@ -53,7 +72,7 @@ enum BloodPathVerbV1 {
 #define BLOOD_STROKE_DASHED      (1u << 2) /* gx0=dash_len, gy0=gap_len, gx1=phase */
 #define BLOOD_RRECT_BOTTOM_ONLY  (1u << 4) /* sharp top corners, rounded bottom-left/bottom-right */
 
-/* Text flags: bits 0..3 = font_slot (0..10), bits 4..7 = align_h, bits 8..11 = align_v */
+/* Text flags: bits 0..3 = font_slot (0..10 built-in, 11..14 user-registered), bits 4..7 = align_h, bits 8..11 = align_v */
 #define BLOOD_FONT_REGULAR         0u
 #define BLOOD_FONT_BOLD            1u
 #define BLOOD_FONT_WORDMARK        2u
@@ -65,6 +84,11 @@ enum BloodPathVerbV1 {
 #define BLOOD_FONT_JBMONO_MEDIUM   8u
 #define BLOOD_FONT_JBMONO_BOLD     9u
 #define BLOOD_FONT_VT323           10u
+#define BLOOD_FONT_USER_0          11u
+#define BLOOD_FONT_USER_1          12u
+#define BLOOD_FONT_USER_2          13u
+#define BLOOD_FONT_USER_3          14u
+#define BLOOD_FONT_MAX_SLOTS       16u
 
 #define BLOOD_ALIGN_LEFT         0u
 #define BLOOD_ALIGN_CENTER       1u
@@ -83,6 +107,7 @@ enum BloodPtrKindV1 {
     BLOOD_PTR_SCROLL       = 4u,
     BLOOD_PTR_RIGHT_DOWN   = 5u,
     BLOOD_PTR_DOUBLE_CLICK = 6u,
+    BLOOD_PTR_LEAVE        = 7u, /* dispatched with (-1, -1) when pointer leaves plugin view */
 };
 
 /* Dynamic host cursor hints */
@@ -105,6 +130,9 @@ enum BloodKeyKindV1 {
     BLOOD_KEY_LEFT      = 6u,
     BLOOD_KEY_RIGHT     = 7u,
     BLOOD_KEY_TAB       = 8u,
+    BLOOD_KEY_DELETE    = 9u,
+    BLOOD_KEY_HOME      = 10u,
+    BLOOD_KEY_END       = 11u,
 };
 
 /* Native file-dialog actions requested by plugin UI (e.g. .syx import/export) */
@@ -146,6 +174,24 @@ typedef struct BloodPathSegV1 {
     float    y2;
 } BloodPathSegV1;
 
+/* Opt-in per-frame timing & reduced-motion contract (Issue #7; zero breaking changes to gui_build_canvas). */
+typedef struct blood_ui_frame_info_v1 {
+    double   time_sec;
+    float    dt_sec;
+    uint32_t reduced_motion; /* 0 = normal motion, 1 = user prefers reduced motion */
+    uint64_t frame_index;
+} blood_ui_frame_info_v1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(BloodDrawCmdV1) == 72u, "BloodDrawCmdV1 ABI must remain 72 bytes");
+static_assert(sizeof(BloodPathSegV1) == 28u, "BloodPathSegV1 ABI must remain 28 bytes");
+static_assert(sizeof(blood_ui_frame_info_v1) == 24u, "blood_ui_frame_info_v1 ABI must remain 24 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BloodDrawCmdV1) == 72u, "BloodDrawCmdV1 ABI must remain 72 bytes");
+_Static_assert(sizeof(BloodPathSegV1) == 28u, "BloodPathSegV1 ABI must remain 28 bytes");
+_Static_assert(sizeof(blood_ui_frame_info_v1) == 24u, "blood_ui_frame_info_v1 ABI must remain 24 bytes");
+#endif
+
 extern int32_t blood_dsp_v1_gui_size(uint64_t shared_handle, uint32_t *out_w, uint32_t *out_h);
 extern int32_t blood_dsp_v1_gui_pointer(
     uint64_t shared_handle,
@@ -182,6 +228,12 @@ extern int32_t blood_dsp_v1_gui_key(
     uint32_t kind,
     uint32_t codepoint,
     uint32_t modifiers
+);
+
+/* Optional per-frame timing & reduced-motion entrypoint for opt-in plugins. */
+extern int32_t blood_dsp_v1_gui_set_frame_info(
+    uint64_t shared_handle,
+    const blood_ui_frame_info_v1 *info
 );
 
 /* Optional hardware MIDI / SysEx / .syx file-dialog bridge entrypoints (standalone host). */

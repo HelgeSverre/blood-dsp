@@ -288,3 +288,506 @@ test "simd_fft_stft_identity_convolver_and_zero_alloc_budget" {
     }
     assert std.f32.abs(peak_l - 0.5f32) < 1.0e-4f32 && std.f32.abs(peak_r - 0.25f32) < 1.0e-4f32
 }
+
+// ============================================================================
+// Issue #1 — CV / Modular DSP Primitives & @budget(max_heap_allocs: 0) Tests
+// ============================================================================
+
+test "cv_schmitt_trigger_and_trigger_pulse" {
+    let st = blood_dsp_core.cv.SchmittTrigger.eurorack()
+    assert !st.state
+    assert !st.process(1.5f32)
+    assert !st.rising_edge(2.0f32) // strictly above hi (2.0)
+    assert st.rising_edge(2.05f32)
+    assert st.state
+    assert !st.rising_edge(5.0f32) // already high
+    assert st.process(1.5f32)      // inside hysteresis deadband: stays high
+    assert !st.falling_edge(1.0f32)
+    assert st.falling_edge(0.95f32)
+    assert !st.state
+    assert st.rising_edge_f64(10.0)
+    st.reset()
+    assert !st.state
+
+    let custom = blood_dsp_core.cv.SchmittTrigger.new_f32(0.2f32, 0.8f32)
+    assert !custom.process(0.5f32)
+    assert custom.rising_edge(0.9f32)
+    assert custom.process(0.3f32)
+    assert !custom.process(0.1f32)
+
+    let tp = blood_dsp_core.cv.TriggerPulse.from_ms(48000.0, 1.0)
+    assert tp.duration_samples == 48u32
+    assert !tp.active()
+    assert tp.tick() == 0.0f32
+    tp.trigger()
+    assert tp.active()
+    let high_count = 0u32
+    let i = 0u32
+    while i < 80u32 {
+        let v = tp.tick()
+        if v == 1.0f32 { high_count = high_count + 1u32 } else { assert v == 0.0f32 }
+        if i >= 48u32 { assert v == 0.0f32 && !tp.active() }
+        i = i + 1u32
+    }
+    assert high_count == 48u32
+
+    let tp44 = blood_dsp_core.cv.TriggerPulse.from_ms_with_level(44100.0, 1.0, 10.0f32)
+    assert tp44.duration_samples == 45u32
+    tp44.trigger()
+    assert tp44.tick() == 10.0f32
+    tp44.reset()
+    assert !tp44.active() && tp44.tick() == 0.0f32
+}
+
+test "cv_clock_meter_and_step_counter" {
+    let cm = blood_dsp_core.cv.ClockMeter.new(24000.0)
+    assert !cm.measured()
+    assert cm.period_samples() == 24000.0
+    assert std.f64.abs(cm.bpm(48000.0) - 120.0) < 1.0e-9
+    assert cm.step_count == 0u64
+
+    // First rising edge at sample 0 -> still uses default_period until 2nd edge!
+    cm.tick(true)
+    assert !cm.measured()
+    assert cm.step_count == 1u64
+    assert cm.period_samples() == 24000.0
+    assert cm.phase() == 0.0
+
+    // Wait 11999 samples, then rising edge at sample 12000 (period = 12000 -> 240 BPM @ 48 kHz)
+    let i = 1u32
+    while i < 12000u32 {
+        cm.tick(false)
+        i = i + 1u32
+    }
+    cm.tick(true)
+    assert cm.measured()
+    assert cm.step_count == 2u64
+    assert std.f64.abs(cm.period_samples() - 12000.0) < 1.0e-9
+    assert std.f64.abs(cm.bpm(48000.0) - 240.0) < 1.0e-9
+    assert cm.phase() == 0.0
+
+    // Advance half a period -> phase == 0.5
+    let j = 0u32
+    while j < 6000u32 {
+        cm.tick(false)
+        j = j + 1u32
+    }
+    assert std.f64.abs(cm.phase() - 0.5) < 1.0e-9
+
+    // Stall past period -> phase stays clamped strictly in [0, 1)
+    let k = 0u32
+    while k < 10000u32 {
+        cm.tick(false)
+        k = k + 1u32
+    }
+    assert cm.phase() >= 0.999999 && cm.phase() < 1.0
+
+    cm.reset()
+    assert !cm.measured() && cm.step_count == 0u64 && cm.period_samples() == 24000.0
+
+    // StepCounter
+    let sc = blood_dsp_core.cv.StepCounter.new()
+    assert sc.active() == 0i32
+    assert sc.step(true, false, 4i32, 48u32) == 0i32
+    assert sc.step(true, false, 4i32, 48u32) == 1i32
+    assert sc.step(true, false, 4i32, 48u32) == 2i32
+    assert sc.step(true, false, 4i32, 48u32) == 3i32
+    assert sc.step(true, false, 4i32, 48u32) == 0i32
+    // Coincident reset + clock lands directly on 0
+    assert sc.step(true, true, 4i32, 48u32) == 0i32
+}
+
+test "cv_tpt_svf64_separable_coeffs_and_modes" {
+    let sr = 48000.0
+    let c = blood_dsp_core.cv.TptSvfCoeffs64.compute(1000.0, 0.70710678, sr)
+    let ch_l = blood_dsp_core.cv.TptSvfState64.new()
+    let ch_r = blood_dsp_core.cv.TptSvfState64.new()
+
+    // Drive left with DC 1.0 and right with Nyquist alternating +1/-1 using SAME coeffs!
+    let lp_l = 0.0
+    let hp_l = 0.0
+    let notch_l = 0.0
+    let lp_r = 0.0
+    let hp_r = 0.0
+    let i = 0u32
+    while i < 2000u32 {
+        let (ll, _bl, hl) = ch_l.process(c, 1.0)
+        lp_l = ll
+        hp_l = hl
+        notch_l = c.notch(ll, hl)
+        let alt = if (i & 1u32) == 0u32 { 1.0 } else { -1.0 }
+        let (lr, _br, hr) = ch_r.process(c, alt)
+        lp_r = lr
+        hp_r = hr
+        i = i + 1u32
+    }
+    assert std.f64.abs(lp_l - 1.0) < 1.0e-5
+    assert std.f64.abs(hp_l) < 1.0e-5
+    assert std.f64.abs(notch_l - 1.0) < 1.0e-5
+    assert std.f64.abs(lp_r) < 0.01
+    assert std.f64.abs(std.f64.abs(hp_r) - 1.0) < 0.02
+
+    // Verify notch rejects 1000 Hz, band_norm is ~1.0 at 1000 Hz, allpass has unity magnitude!
+    let st = blood_dsp_core.cv.TptSvfState64.new()
+    let st_ap = blood_dsp_core.cv.TptSvfState64.new()
+    let st_nt = blood_dsp_core.cv.TptSvfState64.new()
+    let peak_bp = 0.0
+    let peak_nt = 0.0
+    let peak_ap = 0.0
+    let n = 0u32
+    while n < 4000u32 {
+        let x = std.f64.sin(6.28318530717958647692 * 1000.0 * n.to_f64() / sr)
+        let (_lp, bp, _hp) = st.process(c, x)
+        let nt = st_nt.process_notch(c, x)
+        let ap = st_ap.process_allpass(c, x)
+        if n >= 2000u32 {
+            let bpn = std.f64.abs(c.band_norm(bp))
+            if bpn > peak_bp { peak_bp = bpn }
+            if std.f64.abs(nt) > peak_nt { peak_nt = std.f64.abs(nt) }
+            if std.f64.abs(ap) > peak_ap { peak_ap = std.f64.abs(ap) }
+        }
+        n = n + 1u32
+    }
+    assert std.f64.abs(peak_bp - 1.0) < 0.01
+    assert peak_nt < 0.01
+    assert std.f64.abs(peak_ap - 1.0) < 0.01
+}
+
+test "cv_one_pole_smoother_and_slew_limiter" {
+    let sr = 48000.0
+    // OnePoleSmoother with tau = 5 ms reaches 1 - 1/e after exactly 240 samples
+    let sm = blood_dsp_core.cv.OnePoleSmoother.new(5.0, sr)
+    let i = 0u32
+    while i < 240u32 {
+        let _ = sm.process(1.0)
+        i = i + 1u32
+    }
+    assert std.f64.abs(sm.value - (1.0 - std.f64.exp(-1.0))) < 1.0e-9
+
+    // Complementary one-pole HP decays DC to 0
+    let hp = blood_dsp_core.cv.OnePoleSmoother.new(1.0, sr)
+    let last_hp = 1.0
+    let k = 0u32
+    while k < 1000u32 {
+        last_hp = hp.process_hp(1.0)
+        k = k + 1u32
+    }
+    assert std.f64.abs(last_hp) < 1.0e-6
+
+    // SlewLimiter: fast rise (1 ms = 48 samples) vs slow fall (20 ms = 960 samples)
+    let slew = blood_dsp_core.cv.SlewLimiter.new(1.0, 20.0, sr)
+    i = 0u32
+    while i < 48u32 {
+        let _ = slew.process(1.0)
+        i = i + 1u32
+    }
+    let after_rise = slew.value
+    assert std.f64.abs(after_rise - (1.0 - std.f64.exp(-1.0))) < 1.0e-9
+
+    // After 48 samples falling from 1.0 with 20 ms fall time, still near ~0.95 (much slower than rise)
+    slew.reset(1.0)
+    i = 0u32
+    while i < 48u32 {
+        let _ = slew.process(0.0)
+        i = i + 1u32
+    }
+    assert slew.value > 0.94 && slew.value < 0.96
+
+    // Instant 0 ms rise snaps immediately
+    let peak_f = blood_dsp_core.cv.SlewLimiter.new(0.0, 10.0, sr)
+    assert peak_f.process(0.85) == 0.85
+
+    // Linear slew step
+    let lin = blood_dsp_core.cv.linear_slew_step(0.0, 1.0, 0.01, 1000.0)
+    assert std.f64.abs(lin - 0.1) < 1.0e-12
+}
+
+test "cv_hermite_delay_line_and_delay_bank" {
+    let dl = blood_dsp_core.cv.HermiteDelayLine.new(64u64)
+    assert dl.max_delay() >= 64u64
+    // Write quadratic sequence f(n) = 0.002 * n^2 - 0.05 * n + 0.25 (exact for Catmull-Rom Hermite!)
+    let n = 0u64
+    while n < 40u64 {
+        let nf = n.to_f64()
+        dl.write(0.002 * nf * nf - 0.05 * nf + 0.25)
+        n = n + 1u64
+    }
+    // Sample at delay d corresponds to n = 40 - d (since tap(1) == n=39)
+    let delay = 5.37
+    let ref_n = 40.0 - delay
+    let expected = 0.002 * ref_n * ref_n - 0.05 * ref_n + 0.25
+    let got = dl.read_hermite(delay)
+    assert std.f64.abs(got - expected) < 1.0e-4
+
+    // Continuity across delay 1.5 .. 2.5
+    let v15 = dl.read_hermite(1.5)
+    let v20 = dl.read_hermite(2.0)
+    assert v15 == v15 && std.f64.abs(v20 - dl.tap(2u64)) < 1.0e-6
+
+    // DelayBank: independent channels + multi-tap Hermite sum
+    let bank = blood_dsp_core.cv.DelayBank.new(2u64, 32u64)
+    let k = 0u64
+    while k < 20u64 {
+        bank.write(0u64, k.to_f64())
+        bank.write(1u64, -(k.to_f64()))
+        k = k + 1u64
+    }
+    assert std.f64.abs(bank.read_hermite(0u64, 4.25) - 15.75) < 1.0e-4
+    assert std.f64.abs(bank.read_hermite(1u64, 4.25) + 15.75) < 1.0e-4
+    let taps: [f64; 2] = [3.5, 6.5]
+    let gains: [f64; 2] = [0.5, 0.25]
+    let mt = bank.read_taps_hermite(0u64, taps, gains)
+    let exp_mt = 0.5 * 16.5 + 0.25 * 13.5
+    assert std.f64.abs(mt - exp_mt) < 1.0e-4
+}
+
+test "cv_polyblep_polyblamp_xorshift_quadrature_change_cache" {
+    // 1. Standalone f64 poly_blep_f64 & poly_blamp_f64
+    let d = 0.01
+    assert std.f64.abs(blood_dsp_core.cv.poly_blep_f64(0.0, d) + 1.0) < 1.0e-12
+    assert std.f64.abs(blood_dsp_core.cv.poly_blep_f64(0.005, d) + 0.25) < 1.0e-12
+    assert std.f64.abs(blood_dsp_core.cv.poly_blep_f64(0.995, d) - 0.25) < 1.0e-12
+    assert blood_dsp_core.cv.poly_blep_f64(0.5, d) == 0.0
+    assert blood_dsp_core.cv.poly_blep_f64(0.0, 0.0) == 0.0
+
+    assert std.f64.abs(blood_dsp_core.cv.poly_blamp_f64(0.0, d) - (1.0 / 3.0)) < 1.0e-12
+    assert blood_dsp_core.cv.poly_blamp_f64(0.5, d) == 0.0
+    assert blood_dsp_core.cv.poly_blamp_f64(0.0, 0.0) == 0.0
+    assert std.f64.abs(blood_dsp_core.cv.polyblamp_tri_f64(0.5, d) - (1.0 - 4.0 * d / 3.0)) < 1.0e-12
+
+    // 2. XorShiftRng: determinism + stream decorrelation + range bounds
+    let r1 = blood_dsp_core.cv.XorShiftRng.seeded(1u64, 42u64, 0u64)
+    let r1_dup = blood_dsp_core.cv.XorShiftRng.seeded(1u64, 42u64, 0u64)
+    let r_next_id = blood_dsp_core.cv.XorShiftRng.seeded(2u64, 42u64, 0u64)
+    let r_next_stream = blood_dsp_core.cv.XorShiftRng.seeded(1u64, 42u64, 1u64)
+    assert r1.state == r1_dup.state
+    assert r1.state != r_next_id.state
+    assert r1.state != r_next_stream.state
+    assert r_next_id.state != r_next_stream.state
+
+    let dot = 0.0
+    let sum_u = 0.0
+    let n = 0u32
+    while n < 1024u32 {
+        let a = r1.next_f64_bipolar()
+        let b = r_next_stream.next_f64_bipolar()
+        let a_dup = r1_dup.next_f64_bipolar()
+        assert a == a_dup
+        assert a >= -1.0 && a < 1.0
+        let u = r_next_id.next_f64_unit()
+        assert u >= 0.0 && u < 1.0
+        let bf = r_next_id.next_f32_bipolar()
+        assert bf >= -1.0f32 && bf < 1.0f32
+        dot = dot + a * b
+        sum_u = sum_u + u
+        n = n + 1u32
+    }
+    let corr = std.f64.abs(dot / 1024.0)
+    let mean_u = sum_u / 1024.0
+    assert corr < 0.1
+    assert mean_u > 0.42 && mean_u < 0.58
+
+    // 3. QuadratureOsc: exact sin/cos + zero amplitude drift over 100,000 samples + negative freq
+    let sr = 48000.0
+    let q = blood_dsp_core.cv.QuadratureOsc.new(440.0, sr)
+    let max_phase_err = 0.0
+    let k = 0u32
+    while k < 1000u32 {
+        let (s, c) = q.tick()
+        let w = 6.28318530717958647692 * 440.0 * k.to_f64() / sr
+        let es = std.f64.abs(s - std.f64.sin(w))
+        let ec = std.f64.abs(c - std.f64.cos(w))
+        if es > max_phase_err { max_phase_err = es }
+        if ec > max_phase_err { max_phase_err = ec }
+        k = k + 1u32
+    }
+    assert max_phase_err < 1.0e-10
+    while k < 100000u32 {
+        let _ = q.tick()
+        k = k + 1u32
+    }
+    assert std.f64.abs(q.amplitude() - 1.0) < 1.0e-12
+
+    // Negative frequency rotates clockwise
+    let qneg = blood_dsp_core.cv.QuadratureOsc.new(-100.0, sr)
+    let (s0, c0) = qneg.tick()
+    let (s1, c1) = qneg.tick()
+    assert s0 == 0.0 && c0 == 1.0
+    assert s1 < 0.0 && c1 > 0.99
+
+    // 4. ChangeCacheF32, ChangeCacheF64, ChangeCache2F64
+    let cf32 = blood_dsp_core.cv.ChangeCacheF32.new()
+    assert cf32.changed(0.0f32) // first call always triggers even for 0.0
+    assert !cf32.changed(0.0f32)
+    assert cf32.changed(1.0f32)
+    assert !cf32.changed_eps(1.0001f32, 0.001f32)
+    assert cf32.changed_eps(1.01f32, 0.001f32)
+    cf32.reset()
+    assert cf32.changed(1.01f32)
+
+    let cf64 = blood_dsp_core.cv.ChangeCacheF64.new()
+    let calls = 0u32
+    assert cf64.if_changed(0.0, { _ => calls = calls + 1u32 })
+    assert !cf64.if_changed(0.0, { _ => calls = calls + 1u32 })
+    assert cf64.if_changed(440.0, { _ => calls = calls + 1u32 })
+    assert calls == 2u32
+
+    let c2 = blood_dsp_core.cv.ChangeCache2F64.new()
+    assert c2.changed(1000.0, 0.707)
+    assert !c2.changed(1000.0, 0.707)
+    assert c2.changed(1000.0, 2.0)
+    assert c2.changed(1200.0, 2.0)
+    assert !c2.changed(1200.0, 2.0)
+}
+
+test "cv_oversampler4x_latency_symmetry_and_aliasing_suppression" {
+    let os = blood_dsp_core.cv.Oversampler4x.new()
+    let lat = os.latency_samples()
+    assert lat == 19u32
+
+    // 1. Impulse response: peak at exact latency 19, linear-phase symmetry, unity DC gain
+    let imp: [f32; 45] = [0.0f32; 45]
+    let sum = 0.0
+    let peak_idx = 0u32
+    let peak_val = 0.0f32
+    let i = 0u32
+    while i < 45u32 {
+        let x = if i == 0u32 { 1.0f32 } else { 0.0f32 }
+        let y = os.process_sample(x, { s => s })
+        imp[i.to_u64()] = y
+        sum = sum + y.to_f64()
+        if std.f32.abs(y) > peak_val {
+            peak_val = std.f32.abs(y)
+            peak_idx = i
+        }
+        i = i + 1u32
+    }
+    assert peak_idx == lat
+    assert std.f64.abs(sum - 1.0) < 1.0e-5
+    let d = 1u64
+    while d <= 8u64 {
+        assert std.f32.abs(imp[19u64 - d] - imp[19u64 + d]) < 1.0e-5f32
+        d = d + 1u64
+    }
+
+    // 2. Passband fidelity at 1 kHz & 10 kHz @ 48 kHz against exact latency = 19
+    os.reset()
+    let max_err = 0.0f32
+    let n = 0u32
+    while n < 400u32 {
+        let x = std.f64.sin(6.28318530717958647692 * 1000.0 * n.to_f64() / 48000.0).to_f32()
+        let y = os.process_sample(x, { s => s })
+        if n >= 80u32 {
+            let ref_x = std.f64.sin(6.28318530717958647692 * 1000.0 * (n - lat).to_f64() / 48000.0).to_f32()
+            let err = std.f32.abs(y - ref_x)
+            if err > max_err { max_err = err }
+        }
+        n = n + 1u32
+    }
+    assert max_err < 5.0e-4f32
+
+    // 3. Aliasing suppression: x^3 on an 11250 Hz sine @ 48 kHz (exact DFT bin 120 / 512) creates
+    //    a 33750 Hz 3rd harmonic. At 1x rate it aliases to 14250 Hz (exact DFT bin 152 / 512).
+    //    At 4x rate, 33750 Hz stays well below 96 kHz Nyquist and is attenuated by > 70 dB!
+    os.reset()
+    let re_1x = 0.0
+    let im_1x = 0.0
+    let re_4x = 0.0
+    let im_4x = 0.0
+    let sr = 48000.0
+    n = 0u32
+    while n < 576u32 {
+        let x = std.f64.sin(6.28318530717958647692 * 11250.0 * n.to_f64() / sr).to_f32()
+        let y1 = x * x * x
+        let y4 = os.process_sample(x, { s => s * s * s })
+        if n >= 64u32 {
+            let w = 6.28318530717958647692 * 14250.0 * n.to_f64() / sr
+            let cw = std.f64.cos(w)
+            let sw = std.f64.sin(w)
+            re_1x = re_1x + y1.to_f64() * cw
+            im_1x = im_1x + y1.to_f64() * sw
+            re_4x = re_4x + y4.to_f64() * cw
+            im_4x = im_4x + y4.to_f64() * sw
+        }
+        n = n + 1u32
+    }
+    let alias_1x = std.f64.sqrt(re_1x * re_1x + im_1x * im_1x)
+    let alias_4x = std.f64.sqrt(re_4x * re_4x + im_4x * im_4x)
+    assert alias_1x > 60.0
+    assert alias_4x < alias_1x * 0.0003 // > 70 dB suppression (measured ~78 dB)!
+}
+
+priv struct CvRtRig {
+    pub schmitt: blood_dsp_core.cv.SchmittTrigger
+    pub pulse: blood_dsp_core.cv.TriggerPulse
+    pub meter: blood_dsp_core.cv.ClockMeter
+    pub counter: blood_dsp_core.cv.StepCounter
+    pub cache: blood_dsp_core.cv.ChangeCache2F64
+    pub svf_c: blood_dsp_core.cv.TptSvfCoeffs64
+    pub svf_s: blood_dsp_core.cv.TptSvfState64
+    pub smoother: blood_dsp_core.cv.OnePoleSmoother
+    pub slew: blood_dsp_core.cv.SlewLimiter
+    pub delay: blood_dsp_core.cv.HermiteDelayLine
+    pub bank: blood_dsp_core.cv.DelayBank
+    pub rng: blood_dsp_core.cv.XorShiftRng
+    pub os4: blood_dsp_core.cv.Oversampler4x
+    pub quad: blood_dsp_core.cv.QuadratureOsc
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_cv_rt_step(mut r: CvRtRig, clock_in: f32, cutoff: f64, q: f64, phase: f64) -> f32 {
+    let edge = r.schmitt.rising_edge(clock_in)
+    if edge { r.pulse.trigger() }
+    let trig_v = r.pulse.tick()
+    r.meter.tick(edge)
+    let _step = r.counter.step(edge, false, 8i32, 48u32)
+    let _ph = r.meter.phase()
+    if r.cache.changed(cutoff, q) {
+        r.svf_c = blood_dsp_core.cv.TptSvfCoeffs64.compute(cutoff, q, 48000.0)
+    }
+    let sm = r.smoother.process(cutoff)
+    let sl = r.slew.process(trig_v.to_f64())
+    let (qs, qc) = r.quad.tick()
+    let blep = blood_dsp_core.cv.poly_blep_f64(phase, 0.01) + blood_dsp_core.cv.poly_blamp_f64(phase, 0.01)
+    let noise = r.rng.next_f32_bipolar().to_f64() * 0.05
+    let src = qs * 0.4 + qc * 0.2 + blep * 0.1 + noise + sl * 0.1
+    let (lp, _bp, _hp) = r.svf_s.process(r.svf_c, src)
+    let d1 = r.delay.read_hermite(12.5 + 2.0 * qs)
+    r.delay.write(lp)
+    let d2 = r.bank.read_hermite(0u64, 8.25 + qc)
+    r.bank.write(0u64, lp)
+    let drive = blood_dsp_core.math.fast_exp2_f32(0.5f32)
+    let shaped = r.os4.process_sample((d1 + d2 + sm * 0.0).to_f32(), { s => blood_dsp_core.math.fast_tanh_f32(s * drive) })
+    let _t = blood_dsp_core.math.fast_tan_f32(0.5f32) + blood_dsp_core.math.fast_sin_f32(1.0f32)
+    shaped
+}
+
+test "cv_rt_zero_alloc_budget_all_primitives" {
+    let rig = CvRtRig {
+        schmitt: blood_dsp_core.cv.SchmittTrigger.eurorack()
+        pulse: blood_dsp_core.cv.TriggerPulse.from_ms(48000.0, 1.0)
+        meter: blood_dsp_core.cv.ClockMeter.new(24000.0)
+        counter: blood_dsp_core.cv.StepCounter.new()
+        cache: blood_dsp_core.cv.ChangeCache2F64.new()
+        svf_c: blood_dsp_core.cv.TptSvfCoeffs64.compute(1200.0, 0.707, 48000.0)
+        svf_s: blood_dsp_core.cv.TptSvfState64.new()
+        smoother: blood_dsp_core.cv.OnePoleSmoother.new(5.0, 48000.0)
+        slew: blood_dsp_core.cv.SlewLimiter.new(2.0, 20.0, 48000.0)
+        delay: blood_dsp_core.cv.HermiteDelayLine.new(64u64)
+        bank: blood_dsp_core.cv.DelayBank.new(2u64, 64u64)
+        rng: blood_dsp_core.cv.XorShiftRng.seeded(7u64, 1337u64, 0u64)
+        os4: blood_dsp_core.cv.Oversampler4x.new()
+        quad: blood_dsp_core.cv.QuadratureOsc.new(220.0, 48000.0)
+    }
+    let energy = 0.0f32
+    let i = 0u32
+    while i < 512u32 {
+        let clk = if (i % 64u32) < 8u32 { 5.0f32 } else { 0.0f32 }
+        let ph = ((i % 100u32).to_f64()) * 0.01
+        let y = run_cv_rt_step(mut rig, clk, 1200.0, 0.8, ph)
+        assert y == y && (y - y) == 0.0f32
+        energy = energy + y * y
+        i = i + 1u32
+    }
+    assert energy > 0.01f32
+}

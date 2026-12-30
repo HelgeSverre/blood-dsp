@@ -13,8 +13,10 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+#define BLOOD_LINUX_GSTATE_MAX 32
+
 struct BloodLinuxCanvasCtx {
-    int dummy;
+    char user_fonts[BLOOD_FONT_MAX_SLOTS][256];
 };
 
 BloodLinuxCanvasCtx *blood_linux_canvas_create(void) {
@@ -98,9 +100,12 @@ static void apply_stroke(cairo_t *cr, const BloodDrawCmdV1 *c) {
     }
 }
 
-static const char *pango_family_for_slot(uint32_t slot, PangoWeight *wt, PangoStyle *st) {
+static const char *pango_family_for_slot(const BloodLinuxCanvasCtx *ctx, uint32_t slot, PangoWeight *wt, PangoStyle *st) {
     *wt = PANGO_WEIGHT_NORMAL;
     *st = PANGO_STYLE_NORMAL;
+    if (ctx && slot >= BLOOD_FONT_USER_0 && slot < BLOOD_FONT_MAX_SLOTS && ctx->user_fonts[slot][0] != '\0') {
+        return ctx->user_fonts[slot];
+    }
     switch (slot) {
         case BLOOD_FONT_REGULAR:         return "Inter, Sans";
         case BLOOD_FONT_BOLD:            *wt = PANGO_WEIGHT_BOLD; return "Inter, Sans";
@@ -137,22 +142,132 @@ void blood_linux_canvas_draw(
     const BloodPathSegV1 *segs, uint32_t segs_len,
     const uint8_t        *text, uint32_t text_len
 ) {
-    (void)ctx;
     if (!cr || !cmds) return;
 
     bool shadow_on = false;
     uint32_t shadow_col = 0u;
     double shadow_dx = 0.0, shadow_dy = 0.0, shadow_blur = 0.0;
+    bool has_group[BLOOD_LINUX_GSTATE_MAX];
+    double group_alpha[BLOOD_LINUX_GSTATE_MAX];
+    memset(has_group, 0, sizeof(has_group));
+    for (int gi = 0; gi < BLOOD_LINUX_GSTATE_MAX; ++gi) group_alpha[gi] = 1.0;
+    int depth = 0;
 
     cairo_save(cr);
     for (uint32_t i = 0u; i < cmds_len; ++i) {
         const BloodDrawCmdV1 *c = &cmds[i];
         switch (c->op) {
             case BLOOD_DRAW_SAVE:
+                if (depth + 1 < BLOOD_LINUX_GSTATE_MAX) {
+                    depth++;
+                    has_group[depth] = false;
+                    group_alpha[depth] = 1.0;
+                }
                 cairo_save(cr);
                 break;
             case BLOOD_DRAW_RESTORE:
-                cairo_restore(cr);
+                if (has_group[depth]) {
+                    cairo_pop_group_to_source(cr);
+                    cairo_paint_with_alpha(cr, group_alpha[depth]);
+                    has_group[depth] = false;
+                    group_alpha[depth] = 1.0;
+                }
+                if (depth > 0) {
+                    depth--;
+                    cairo_restore(cr);
+                }
+                break;
+            case BLOOD_DRAW_TRANSLATE:
+                cairo_translate(cr, (double)c->x, (double)c->y);
+                break;
+            case BLOOD_DRAW_ROTATE:
+                cairo_rotate(cr, (double)c->x);
+                break;
+            case BLOOD_DRAW_SCALE:
+                cairo_scale(cr, (double)c->x, (double)c->y);
+                break;
+            case BLOOD_DRAW_SET_OPACITY: {
+                if (has_group[depth]) {
+                    cairo_pop_group_to_source(cr);
+                    cairo_paint_with_alpha(cr, group_alpha[depth]);
+                    has_group[depth] = false;
+                    group_alpha[depth] = 1.0;
+                }
+                double alpha = (double)c->x;
+                if (alpha < 0.0) alpha = 0.0;
+                if (alpha > 1.0) alpha = 1.0;
+                if (alpha < 0.999) {
+                    cairo_push_group(cr);
+                    has_group[depth] = true;
+                    group_alpha[depth] = alpha;
+                }
+                break;
+            }
+            case BLOOD_DRAW_REGISTER_FONT:
+                if (ctx && text && c->u1 > 0u && c->u0 + c->u1 <= text_len) {
+                    uint32_t slot = c->flags & 0x0Fu;
+                    if (slot >= BLOOD_FONT_USER_0 && slot < BLOOD_FONT_MAX_SLOTS) {
+                        uint32_t n = c->u1 < 255u ? c->u1 : 255u;
+                        memcpy(ctx->user_fonts[slot], text + c->u0, n);
+                        ctx->user_fonts[slot][n] = '\0';
+                    }
+                }
+                break;
+            case BLOOD_DRAW_FILL_PATTERN:
+                if (c->w > 0.0f && c->h > 0.0f) {
+                    cairo_save(cr);
+                    add_rrect_path(cr, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0);
+                    cairo_clip(cr);
+                    if (((c->color1 >> 24u) & 0xFFu) > 0u) {
+                        double br, bg, bb, ba;
+                        unpack_rgba(c->color1, &br, &bg, &bb, &ba);
+                        cairo_set_source_rgba(cr, br, bg, bb, ba);
+                        cairo_rectangle(cr, c->x, c->y, c->w, c->h);
+                        cairo_fill(cr);
+                    }
+                    if (((c->color0 >> 24u) & 0xFFu) > 0u) {
+                        double fr, fg, fb, fa;
+                        unpack_rgba(c->color0, &fr, &fg, &fb, &fa);
+                        cairo_set_source_rgba(cr, fr, fg, fb, fa);
+                        double sp = (c->gx0 >= 2.0f) ? (double)c->gx0 : 4.0;
+                        double lw = (c->stroke_w > 0.05f) ? (double)c->stroke_w : 1.0;
+                        cairo_set_line_width(cr, lw);
+                        cairo_set_dash(cr, NULL, 0, 0.0);
+                        if (c->u0 == BLOOD_PATTERN_SCANLINES) {
+                            cairo_new_path(cr);
+                            for (double py = c->y + sp * 0.5; py < c->y + c->h; py += sp) {
+                                cairo_move_to(cr, c->x, py);
+                                cairo_line_to(cr, c->x + c->w, py);
+                            }
+                            cairo_stroke(cr);
+                        } else if (c->u0 == BLOOD_PATTERN_DIAGONAL || c->u0 == BLOOD_PATTERN_CROSSHATCH) {
+                            cairo_new_path(cr);
+                            for (double d = -c->h; d < c->w + c->h; d += sp) {
+                                cairo_move_to(cr, c->x + d, c->y + c->h);
+                                cairo_line_to(cr, c->x + d + c->h, c->y);
+                            }
+                            if (c->u0 == BLOOD_PATTERN_CROSSHATCH) {
+                                for (double d = -c->h; d < c->w + c->h; d += sp) {
+                                    cairo_move_to(cr, c->x + d, c->y);
+                                    cairo_line_to(cr, c->x + d + c->h, c->y + c->h);
+                                }
+                            }
+                            cairo_stroke(cr);
+                        } else if (c->u0 == BLOOD_PATTERN_DOTS) {
+                            double dr = sp * 0.16;
+                            if (dr < 0.75) dr = 0.75;
+                            if (dr > 2.0)  dr = 2.0;
+                            for (double py = c->y + sp * 0.5; py < c->y + c->h; py += sp) {
+                                for (double px = c->x + sp * 0.5; px < c->x + c->w; px += sp) {
+                                    cairo_new_sub_path(cr);
+                                    cairo_arc(cr, px, py, dr, 0.0, M_PI * 2.0);
+                                }
+                            }
+                            cairo_fill(cr);
+                        }
+                    }
+                    cairo_restore(cr);
+                }
                 break;
             case BLOOD_DRAW_SET_SHADOW:
                 shadow_on   = (((c->color0 >> 24u) & 0xFFu) > 0u);
@@ -242,7 +357,7 @@ void blood_linux_canvas_draw(
                     uint32_t alignV = (c->flags >> 8u) & 0x0Fu;
                     PangoWeight wt = PANGO_WEIGHT_NORMAL;
                     PangoStyle st = PANGO_STYLE_NORMAL;
-                    const char *fam = pango_family_for_slot(slot, &wt, &st);
+                    const char *fam = pango_family_for_slot(ctx, slot, &wt, &st);
 
                     PangoLayout *layout = pango_cairo_create_layout(cr);
                     PangoFontDescription *desc = pango_font_description_new();
@@ -282,6 +397,15 @@ void blood_linux_canvas_draw(
             default:
                 break;
         }
+    }
+    while (depth >= 0) {
+        if (has_group[depth]) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, group_alpha[depth]);
+            has_group[depth] = false;
+        }
+        if (depth > 0) cairo_restore(cr);
+        depth--;
     }
     cairo_restore(cr);
 }

@@ -14,9 +14,10 @@ typedef struct BloodMacCanvasCtx BloodMacCanvasCtx;
 BloodMacCanvasCtx *blood_mac_canvas_create(void);
 void blood_mac_canvas_destroy(BloodMacCanvasCtx *r);
 
-/* Replay Blood's Tier-2 Canvas2D vector stream (including shadows, dashed strokes,
- * bottom-only rrects, and 11 embedded/system font slots) onto a top-down flipped CGContext.
- * If `clip_rect` is non-NULL, skips draw commands whose shadow-expanded bounds do not intersect it. */
+/* Replay Blood's Tier-2 Canvas2D vector stream (including transforms, group opacity,
+ * procedural tiled patterns, shadows, dashed strokes, bottom-only rrects, and 16 font slots
+ * [0..10 embedded/system + 11..14 per-plugin user fonts]) onto a top-down flipped CGContext.
+ * If `clip_rect` is non-NULL, skips draw commands whose transformed shadow-expanded bounds do not intersect it. */
 void blood_mac_canvas_draw(
     BloodMacCanvasCtx    *r,
     CGContextRef          ctx,
@@ -26,7 +27,29 @@ void blood_mac_canvas_draw(
     const uint8_t        *text, uint32_t text_len
 );
 
-/* Persistent 2x Retina backing surface with prefix/suffix command diffing for <1 ms drag updates. */
+/* Multi-rect dirty repaint region list (up to 16 disjoint coalesced rects; falls back to full bounds
+ * when >16 disjoint rects or >55% of total canvas area is dirty). */
+#define BLOOD_DIRTY_RECT_MAX 16u
+
+typedef struct BloodDirtyRectList {
+    CGRect   rects[BLOOD_DIRTY_RECT_MAX];
+    uint32_t count;
+    bool     full_repaint;
+} BloodDirtyRectList;
+
+/* Computes the disjoint coalesced dirty rect list between previous and current draw streams. */
+void blood_mac_compute_dirty_rects(
+    const BloodDrawCmdV1 *prev_cmds, uint32_t prev_cmds_len,
+    const BloodPathSegV1 *prev_segs, uint32_t prev_segs_len,
+    const uint8_t        *prev_text, uint32_t prev_text_len,
+    const BloodDrawCmdV1 *cmds,      uint32_t cmds_len,
+    const BloodPathSegV1 *segs,      uint32_t segs_len,
+    const uint8_t        *text,      uint32_t text_len,
+    uint32_t              logical_w, uint32_t logical_h,
+    BloodDirtyRectList   *out_list
+);
+
+/* Persistent 2x Retina backing surface with multi-rect command diffing for <1 ms drag updates. */
 typedef struct BloodMacRetinaSurface BloodMacRetinaSurface;
 
 BloodMacRetinaSurface *blood_mac_surface_create(uint32_t logical_w, uint32_t logical_h, float scale);

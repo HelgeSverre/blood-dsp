@@ -1,0 +1,1189 @@
+namespace blood_dsp_core.cv
+
+/// Mathematical constants for CV / modular DSP calculations.
+pub const PI_F64: f64 = 3.14159265358979323846
+pub const TAU_F64: f64 = 6.28318530717958647692
+
+priv const CLOCK_COUNT_MAX: u64 = 1099511627776u64 // 2^40 samples (> 260 days @ 48 kHz)
+priv const STEP_COUNT_MAX: u32 = 1073741824u32     // 2^30 samples
+
+@overflow(wrap)
+priv fn next_pow2_u64(n: u64) -> u64 {
+    if n <= 8u64 { return 8u64 }
+    let p = 8u64
+    while p < n && p < 0x4000_0000u64 {
+        p = p << 1u64
+    }
+    p
+}
+
+// ============================================================================
+// 1. SchmittTrigger: Two-threshold hysteresis comparator with edge queries
+// ============================================================================
+
+/// Dual-threshold Schmitt trigger for gate, trigger, and clock inputs.
+/// Transitions high strictly above `hi` and low strictly below `lo`.
+@derive(Copy, Eq)
+pub struct SchmittTrigger {
+    pub lo: f64
+    pub hi: f64
+    pub state: bool
+}
+
+pub fn SchmittTrigger.new(lo: f64, hi: f64) -> SchmittTrigger {
+    let low = if lo <= hi { lo } else { hi }
+    let high = if hi >= lo { hi } else { lo }
+    SchmittTrigger { lo: low, hi: high, state: false }
+}
+
+pub fn SchmittTrigger.new_f32(lo: f32, hi: f32) -> SchmittTrigger {
+    SchmittTrigger.new(lo.to_f64(), hi.to_f64())
+}
+
+/// Standard Eurorack / modular gate thresholds: low below 1.0 V, high above 2.0 V.
+pub fn SchmittTrigger.eurorack() -> SchmittTrigger {
+    SchmittTrigger { lo: 1.0, hi: 2.0, state: false }
+}
+
+pub fn SchmittTrigger.reset(mut s: SchmittTrigger) {
+    s.state = false
+}
+
+/// Updates hysteresis state with `x` and returns the resulting boolean gate state.
+pub fn SchmittTrigger.process_f64(mut s: SchmittTrigger, x: f64) -> bool {
+    if x > s.hi {
+        s.state = true
+    } else if x < s.lo {
+        s.state = false
+    }
+    s.state
+}
+
+/// Updates hysteresis state with `x` (`f32`) and returns the resulting boolean gate state.
+pub fn SchmittTrigger.process(mut s: SchmittTrigger, x: f32) -> bool {
+    s.process_f64(x.to_f64())
+}
+
+/// Updates hysteresis state with `x` and returns `true` iff a low -> high transition occurred.
+pub fn SchmittTrigger.rising_edge_f64(mut s: SchmittTrigger, x: f64) -> bool {
+    let was = s.state
+    let now = s.process_f64(x)
+    now && !was
+}
+
+/// Updates hysteresis state with `x` (`f32`) and returns `true` iff a low -> high transition occurred.
+pub fn SchmittTrigger.rising_edge(mut s: SchmittTrigger, x: f32) -> bool {
+    s.rising_edge_f64(x.to_f64())
+}
+
+/// Updates hysteresis state with `x` and returns `true` iff a high -> low transition occurred.
+pub fn SchmittTrigger.falling_edge_f64(mut s: SchmittTrigger, x: f64) -> bool {
+    let was = s.state
+    let now = s.process_f64(x)
+    !now && was
+}
+
+/// Updates hysteresis state with `x` (`f32`) and returns `true` iff a high -> low transition occurred.
+pub fn SchmittTrigger.falling_edge(mut s: SchmittTrigger, x: f32) -> bool {
+    s.falling_edge_f64(x.to_f64())
+}
+
+// ============================================================================
+// 2. TriggerPulse: N-sample one-shot trigger pulse generator
+// ============================================================================
+
+/// Fixed-duration one-shot trigger pulse generator (e.g., 1 ms modular trigger pulse).
+@derive(Copy, Eq)
+pub struct TriggerPulse {
+    pub duration_samples: u32
+    pub remaining: u32
+    pub level: f32
+}
+
+/// Computes `ceil(sr * ms / 1000)` clamped to at least 1 sample when `ms > 0`.
+pub fn trigger_pulse_samples(sr: f64, ms: f64) -> u32 {
+    if !(ms > 0.0) || !(sr > 0.0) { return 0u32 }
+    let n = std.f64.ceil(sr * ms * 0.001)
+    if n < 1.0 { 1u32 } else if n > 4294967295.0 { 4294967295u32 } else { n.to_u32() }
+}
+
+pub fn TriggerPulse.from_samples(samples: u32) -> TriggerPulse {
+    TriggerPulse { duration_samples: samples, remaining: 0u32, level: 1.0f32 }
+}
+
+pub fn TriggerPulse.from_ms(sr: f64, ms: f64) -> TriggerPulse {
+    TriggerPulse {
+        duration_samples: trigger_pulse_samples(sr, ms)
+        remaining: 0u32
+        level: 1.0f32
+    }
+}
+
+pub fn TriggerPulse.from_ms_with_level(sr: f64, ms: f64, level: f32) -> TriggerPulse {
+    TriggerPulse {
+        duration_samples: trigger_pulse_samples(sr, ms)
+        remaining: 0u32
+        level
+    }
+}
+
+pub fn TriggerPulse.set_ms(mut s: TriggerPulse, sr: f64, ms: f64) {
+    s.duration_samples = trigger_pulse_samples(sr, ms)
+}
+
+pub fn TriggerPulse.set_level(mut s: TriggerPulse, level: f32) {
+    s.level = level
+}
+
+pub fn TriggerPulse.trigger(mut s: TriggerPulse) {
+    s.remaining = s.duration_samples
+}
+
+pub fn TriggerPulse.reset(mut s: TriggerPulse) {
+    s.remaining = 0u32
+}
+
+pub fn TriggerPulse.active(s: TriggerPulse) -> bool {
+    s.remaining > 0u32
+}
+
+/// Emits `level` while active and decrements the remaining sample count; emits `0.0` when idle.
+pub fn TriggerPulse.tick(mut s: TriggerPulse) -> f32 {
+    if s.remaining > 0u32 {
+        s.remaining = s.remaining - 1u32
+        return s.level
+    }
+    0.0f32
+}
+
+pub fn TriggerPulse.tick_f64(mut s: TriggerPulse) -> f64 {
+    s.tick().to_f64()
+}
+
+// ============================================================================
+// 3. ClockMeter & StepCounter: Rising-edge period tracker and resettable counter
+// ============================================================================
+
+/// Measures inter-edge clock period in samples.
+/// Holds `default_period` until at least 2 rising edges have been observed.
+@derive(Copy, Eq)
+pub struct ClockMeter {
+    pub default_period: f64
+    pub period: f64
+    pub samples_since_edge: u64
+    pub edge_count: u64
+    pub step_count: u64
+}
+
+pub fn ClockMeter.new(default_period: f64) -> ClockMeter {
+    let dp = if default_period >= 1.0 { default_period } else { 24000.0 }
+    ClockMeter {
+        default_period: dp
+        period: dp
+        samples_since_edge: 0u64
+        edge_count: 0u64
+        step_count: 0u64
+    }
+}
+
+pub fn ClockMeter.from_bpm(bpm: f64, sr: f64) -> ClockMeter {
+    let safe_bpm = blood_dsp_core.math.clamp_f64(bpm, 1.0, 999.0)
+    let safe_sr = if sr > 0.0 { sr } else { 48000.0 }
+    ClockMeter.new((60.0 * safe_sr) / safe_bpm)
+}
+
+pub fn ClockMeter.reset(mut m: ClockMeter) {
+    m.period = m.default_period
+    m.samples_since_edge = 0u64
+    m.edge_count = 0u64
+    m.step_count = 0u64
+}
+
+/// Advances the meter by one sample. Pass `true` on samples where a clock rising edge occurs.
+pub fn ClockMeter.tick(mut m: ClockMeter, rising_edge: bool) {
+    if m.samples_since_edge < CLOCK_COUNT_MAX {
+        m.samples_since_edge = m.samples_since_edge + 1u64
+    }
+    if rising_edge {
+        if m.edge_count >= 1u64 {
+            m.period = m.samples_since_edge.to_f64()
+        }
+        m.samples_since_edge = 0u64
+        m.edge_count = m.edge_count + 1u64
+        m.step_count = m.step_count + 1u64
+    }
+}
+
+pub fn ClockMeter.step(mut m: ClockMeter, rising_edge: bool) {
+    m.tick(rising_edge)
+}
+
+/// Returns `true` once at least two rising edges have been measured.
+pub fn ClockMeter.measured(m: ClockMeter) -> bool {
+    m.edge_count >= 2u64
+}
+
+pub fn ClockMeter.period_samples(m: ClockMeter) -> f64 {
+    m.period
+}
+
+/// Converts the current period into BPM assuming 1 pulse per beat (1 PPQN).
+pub fn ClockMeter.bpm(m: ClockMeter, sr: f64) -> f64 {
+    if !(m.period > 0.0) || !(sr > 0.0) { return 0.0 }
+    (60.0 * sr) / m.period
+}
+
+/// Converts the current period into BPM for an arbitrary pulses-per-quarter-note divisor.
+pub fn ClockMeter.bpm_ppqn(m: ClockMeter, sr: f64, ppqn: f64) -> f64 {
+    if !(m.period > 0.0) || !(sr > 0.0) || !(ppqn > 0.0) { return 0.0 }
+    (60.0 * sr) / (m.period * ppqn)
+}
+
+/// Normalized phase in `[0.0, 1.0)` within the current clock period.
+pub fn ClockMeter.phase(m: ClockMeter) -> f64 {
+    if !(m.period > 0.0) { return 0.0 }
+    let p = m.samples_since_edge.to_f64() / m.period
+    if !(p >= 0.0) { return 0.0 }
+    if p >= 1.0 { return 1.0 - 1.0e-12 }
+    p
+}
+
+/// Resettable modular step counter with coincident clock/reset guard window.
+/// `pos == -1` means armed so the next clock lands on step 0.
+@derive(Copy, Eq)
+pub struct StepCounter {
+    pub pos: i32
+    pub samples_since_clock: u32
+}
+
+pub fn StepCounter.new() -> StepCounter {
+    StepCounter { pos: -1i32, samples_since_clock: STEP_COUNT_MAX }
+}
+
+pub fn StepCounter.reset(mut c: StepCounter) {
+    c.pos = -1i32
+    c.samples_since_clock = STEP_COUNT_MAX
+}
+
+/// Handles clock/reset precedence and returns `true` when the caller should advance `pos`.
+pub fn StepCounter.advance(mut c: StepCounter, clock_edge: bool, reset_edge: bool, guard_samples: u32) -> bool {
+    if c.samples_since_clock < STEP_COUNT_MAX {
+        c.samples_since_clock = c.samples_since_clock + 1u32
+    }
+    if reset_edge {
+        c.pos = if clock_edge || c.samples_since_clock <= guard_samples { 0i32 } else { -1i32 }
+        if clock_edge {
+            c.samples_since_clock = 0u32
+        }
+        return false
+    }
+    if clock_edge {
+        c.samples_since_clock = 0u32
+        return true
+    }
+    false
+}
+
+/// Advances modulo `len` (`len > 0`) and returns the active step index `>= 0`.
+pub fn StepCounter.step(mut c: StepCounter, clock_edge: bool, reset_edge: bool, len: i32, guard_samples: u32) -> i32 {
+    if c.advance(clock_edge, reset_edge, guard_samples) {
+        c.pos = if len > 0i32 { (c.pos + 1i32) % len } else { 0i32 }
+    }
+    c.active()
+}
+
+pub fn StepCounter.active(c: StepCounter) -> i32 {
+    if c.pos < 0i32 { 0i32 } else { c.pos }
+}
+
+// ============================================================================
+// 4. TptSvfCoeffs64 & TptSvfState64: Separable f64 TPT/ZDF State Variable Filter
+// ============================================================================
+
+/// Frequency/Q coefficients for an `f64` TPT State Variable Filter.
+/// Computed once per parameter change and shared across any number of `TptSvfState64` channels.
+@derive(Copy, Eq)
+pub struct TptSvfCoeffs64 {
+    pub g: f64
+    pub k: f64
+    pub a1: f64
+    pub a2: f64
+    pub a3: f64
+}
+
+pub fn TptSvfCoeffs64.compute(cutoff_hz: f64, q: f64, sr: f64) -> TptSvfCoeffs64 {
+    let fs = if sr > 1000.0 { sr } else { 48000.0 }
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, 1.0, 0.49 * fs)
+    let qq = blood_dsp_core.math.clamp_f64(q, 0.1, 100.0)
+    let g = std.f64.tan(PI_F64 * fc / fs)
+    let k = 1.0 / qq
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    TptSvfCoeffs64 { g, k, a1, a2, a3 }
+}
+
+/// Derives notch response (`lp + hp`) from simultaneous `(lp, bp, hp)` outputs.
+pub fn TptSvfCoeffs64.notch(c: TptSvfCoeffs64, lp: f64, hp: f64) -> f64 {
+    let _ = c
+    lp + hp
+}
+
+/// Derives unity-magnitude allpass response (`lp + hp - k * bp`) from simultaneous outputs.
+pub fn TptSvfCoeffs64.allpass(c: TptSvfCoeffs64, lp: f64, bp: f64, hp: f64) -> f64 {
+    lp + hp - c.k * bp
+}
+
+/// Normalizes bandpass output to unity peak gain at cutoff (`k * bp`).
+pub fn TptSvfCoeffs64.band_norm(c: TptSvfCoeffs64, bp: f64) -> f64 {
+    c.k * bp
+}
+
+/// Independent per-channel integrator state for an `f64` TPT State Variable Filter.
+@derive(Copy, Eq)
+pub struct TptSvfState64 {
+    pub ic1: f64
+    pub ic2: f64
+}
+
+pub fn TptSvfState64.new() -> TptSvfState64 {
+    TptSvfState64 { ic1: 0.0, ic2: 0.0 }
+}
+
+pub fn TptSvfState64.reset(mut st: TptSvfState64) {
+    st.ic1 = 0.0
+    st.ic2 = 0.0
+}
+
+/// Steps the filter one sample and returns `(lp, bp, hp)` simultaneously.
+pub fn TptSvfState64.process(mut st: TptSvfState64, c: TptSvfCoeffs64, x: f64) -> (f64, f64, f64) {
+    let v3 = x - st.ic2
+    let v1 = c.a1 * st.ic1 + c.a2 * v3
+    let v2 = st.ic2 + c.a2 * st.ic1 + c.a3 * v3
+    st.ic1 = blood_dsp_core.math.flush_denormal_f64(2.0 * v1 - st.ic1)
+    st.ic2 = blood_dsp_core.math.flush_denormal_f64(2.0 * v2 - st.ic2)
+    let lp = v2
+    let bp = v1
+    let hp = x - c.k * v1 - v2
+    (lp, bp, hp)
+}
+
+pub fn TptSvfState64.process_notch(mut st: TptSvfState64, c: TptSvfCoeffs64, x: f64) -> f64 {
+    let (lp, _bp, hp) = st.process(c, x)
+    lp + hp
+}
+
+pub fn TptSvfState64.process_allpass(mut st: TptSvfState64, c: TptSvfCoeffs64, x: f64) -> f64 {
+    let (lp, bp, hp) = st.process(c, x)
+    lp + hp - c.k * bp
+}
+
+// ============================================================================
+// 5. OnePoleSmoother & SlewLimiter: RC smoothing & asymmetric rise/fall slew
+// ============================================================================
+
+/// Per-sample smoothing coefficient `alpha = 1 - exp(-1 / (tau_ms * 0.001 * sr))`.
+/// Returns `1.0` (instant) when `tau_ms <= 0` or `sr <= 0`.
+pub fn one_pole_alpha(tau_ms: f64, sr: f64) -> f64 {
+    if !(tau_ms > 0.0) || !(sr > 0.0) { return 1.0 }
+    1.0 - std.f64.exp(-1.0 / (tau_ms * 0.001 * sr))
+}
+
+/// Per-sample one-pole lowpass coefficient `alpha = 1 - exp(-2*pi*fc / sr)`.
+pub fn one_pole_cutoff_alpha(cutoff_hz: f64, sr: f64) -> f64 {
+    if !(cutoff_hz > 0.0) || !(sr > 0.0) { return 0.0 }
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, 0.0, 0.49 * sr)
+    1.0 - std.f64.exp(-TAU_F64 * fc / sr)
+}
+
+/// One-pole exponential smoother (`y += alpha * (target - y)`).
+@derive(Copy, Eq)
+pub struct OnePoleSmoother {
+    pub value: f64
+    pub alpha: f64
+}
+
+pub fn OnePoleSmoother.new(tau_ms: f64, sr: f64) -> OnePoleSmoother {
+    OnePoleSmoother { value: 0.0, alpha: one_pole_alpha(tau_ms, sr) }
+}
+
+pub fn OnePoleSmoother.new_with_initial(initial: f64, tau_ms: f64, sr: f64) -> OnePoleSmoother {
+    OnePoleSmoother { value: initial, alpha: one_pole_alpha(tau_ms, sr) }
+}
+
+pub fn OnePoleSmoother.set_tau_ms(mut s: OnePoleSmoother, tau_ms: f64, sr: f64) {
+    s.alpha = one_pole_alpha(tau_ms, sr)
+}
+
+pub fn OnePoleSmoother.set_cutoff_hz(mut s: OnePoleSmoother, cutoff_hz: f64, sr: f64) {
+    s.alpha = one_pole_cutoff_alpha(cutoff_hz, sr)
+}
+
+pub fn OnePoleSmoother.reset(mut s: OnePoleSmoother, value: f64) {
+    s.value = value
+}
+
+pub fn OnePoleSmoother.process(mut s: OnePoleSmoother, target: f64) -> f64 {
+    s.value = blood_dsp_core.math.flush_denormal_f64(s.value + s.alpha * (target - s.value))
+    s.value
+}
+
+pub fn OnePoleSmoother.process_f32(mut s: OnePoleSmoother, target: f32) -> f32 {
+    s.process(target.to_f64()).to_f32()
+}
+
+/// Complementary one-pole high-pass (`x - LP1(x)`).
+pub fn OnePoleSmoother.process_hp(mut s: OnePoleSmoother, x: f64) -> f64 {
+    x - s.process(x)
+}
+
+/// Asymmetric exponential rise/fall slew limiter (also serves as attack/release follower).
+@derive(Copy, Eq)
+pub struct SlewLimiter {
+    pub value: f64
+    pub alpha_rise: f64
+    pub alpha_fall: f64
+}
+
+pub fn SlewLimiter.new(rise_ms: f64, fall_ms: f64, sr: f64) -> SlewLimiter {
+    SlewLimiter {
+        value: 0.0
+        alpha_rise: one_pole_alpha(rise_ms, sr)
+        alpha_fall: one_pole_alpha(fall_ms, sr)
+    }
+}
+
+pub fn SlewLimiter.new_with_initial(initial: f64, rise_ms: f64, fall_ms: f64, sr: f64) -> SlewLimiter {
+    SlewLimiter {
+        value: initial
+        alpha_rise: one_pole_alpha(rise_ms, sr)
+        alpha_fall: one_pole_alpha(fall_ms, sr)
+    }
+}
+
+pub fn SlewLimiter.set_times_ms(mut s: SlewLimiter, rise_ms: f64, fall_ms: f64, sr: f64) {
+    s.alpha_rise = one_pole_alpha(rise_ms, sr)
+    s.alpha_fall = one_pole_alpha(fall_ms, sr)
+}
+
+pub fn SlewLimiter.reset(mut s: SlewLimiter, value: f64) {
+    s.value = value
+}
+
+pub fn SlewLimiter.process(mut s: SlewLimiter, target: f64) -> f64 {
+    let a = if target > s.value { s.alpha_rise } else { s.alpha_fall }
+    s.value = blood_dsp_core.math.flush_denormal_f64(s.value + a * (target - s.value))
+    s.value
+}
+
+pub fn SlewLimiter.process_f32(mut s: SlewLimiter, target: f32) -> f32 {
+    s.process(target.to_f64()).to_f32()
+}
+
+/// Linear rate-limited slew step: moves `current` toward `target` by at most `1 / (time_sec * sr)`.
+pub fn linear_slew_step(current: f64, target: f64, time_sec: f64, sr: f64) -> f64 {
+    if !(time_sec > 0.0) || !(sr > 0.0) { return target }
+    let delta = 1.0 / (time_sec * sr)
+    current + blood_dsp_core.math.clamp_f64(target - current, -delta, delta)
+}
+
+// ============================================================================
+// 6. HermiteDelayLine & DelayBank: Zero-alloc modulated Hermite-4 delay lines
+// ============================================================================
+
+/// Catmull-Rom / 4-point cubic Hermite interpolation through `(ym, y0, y1, y2)` at `t in [0, 1]`.
+pub fn hermite4_f64(ym: f64, y0: f64, y1: f64, y2: f64, t: f64) -> f64 {
+    let c1 = 0.5 * (y1 - ym)
+    let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    ((c3 * t + c2) * t + c1) * t + y0
+}
+
+/// Power-of-two circular delay line with branchless masking and 4-point Hermite cubic reads.
+/// Stores `f32` samples internally; reads and writes operate in `f64` (zero heap allocs on RT).
+pub struct HermiteDelayLine {
+    pub buf: Vec<f32>
+    pub mask: u64
+    pub cursor: u64
+}
+
+/// Allocates a power-of-two circular buffer supporting delays up to at least `max_delay_samples`.
+pub fn HermiteDelayLine.new(max_delay_samples: u64) -> HermiteDelayLine {
+    let cap = next_pow2_u64(max_delay_samples + 4u64)
+    HermiteDelayLine {
+        buf: Vec.filled<f32>(cap, 0.0f32)
+        mask: cap - 1u64
+        cursor: 0u64
+    }
+}
+
+pub fn HermiteDelayLine.from_seconds(max_seconds: f64, sr: f64) -> HermiteDelayLine {
+    let secs = if max_seconds > 0.0 { max_seconds } else { 0.001 }
+    let fs = if sr > 0.0 { sr } else { 48000.0 }
+    let samples = std.f64.ceil(secs * fs).to_u64()
+    HermiteDelayLine.new(samples)
+}
+
+pub fn HermiteDelayLine.max_delay(d: HermiteDelayLine) -> u64 {
+    if d.buf.len() > 3u64 { d.buf.len() - 3u64 } else { 1u64 }
+}
+
+/// Clears buffer contents in place without reallocating (RT-safe).
+pub fn HermiteDelayLine.clear(mut d: HermiteDelayLine) {
+    let i = 0u64
+    let n = d.buf.len()
+    while i < n {
+        d.buf[i] = 0.0f32
+        i = i + 1u64
+    }
+    d.cursor = 0u64
+}
+
+pub fn HermiteDelayLine.reset(mut d: HermiteDelayLine) {
+    d.clear()
+}
+
+/// Writes one sample into the delay line and advances the write cursor (RT-safe, 0 allocs).
+@overflow(wrap)
+pub fn HermiteDelayLine.write(mut d: HermiteDelayLine, x: f64) {
+    let v = blood_dsp_core.math.flush_denormal_f32(x.to_f32())
+    d.buf[d.cursor] = v
+    d.cursor = (d.cursor + 1u64) & d.mask
+}
+
+@overflow(wrap)
+pub fn HermiteDelayLine.write_f32(mut d: HermiteDelayLine, x: f32) {
+    d.buf[d.cursor] = blood_dsp_core.math.flush_denormal_f32(x)
+    d.cursor = (d.cursor + 1u64) & d.mask
+}
+
+/// Integer tap: sample written `delay_samples` calls ago (`1 <= delay_samples <= buf.len() - 1`).
+@overflow(wrap)
+pub fn HermiteDelayLine.tap(d: HermiteDelayLine, delay_samples: u64) -> f64 {
+    let max_j = d.buf.len() - 1u64
+    let j = if delay_samples < 1u64 { 1u64 } else if delay_samples > max_j { max_j } else { delay_samples }
+    d.buf[(d.cursor - j) & d.mask].to_f64()
+}
+
+/// Linear fractional tap at `delay_samples >= 1.0`.
+pub fn HermiteDelayLine.read_linear(d: HermiteDelayLine, delay_samples: f64) -> f64 {
+    let max_d = (d.buf.len() - 2u64).to_f64()
+    let dd = blood_dsp_core.math.clamp_f64(delay_samples, 1.0, max_d)
+    let i = std.f64.floor(dd)
+    let t = dd - i
+    let iu = i.to_u64()
+    (1.0 - t) * d.tap(iu) + t * d.tap(iu + 1u64)
+}
+
+/// 4-point Hermite cubic fractional read (falls back smoothly to linear for `1.0 <= delay < 2.0`).
+pub fn HermiteDelayLine.read_hermite(d: HermiteDelayLine, delay_samples: f64) -> f64 {
+    let max_d = (d.buf.len() - 3u64).to_f64()
+    let dd = blood_dsp_core.math.clamp_f64(delay_samples, 1.0, max_d)
+    if dd < 2.0 {
+        let t = dd - 1.0
+        return (1.0 - t) * d.tap(1u64) + t * d.tap(2u64)
+    }
+    let i = std.f64.floor(dd)
+    let t = dd - i
+    let iu = i.to_u64()
+    let ym = d.tap(iu - 1u64)
+    let y0 = d.tap(iu)
+    let y1 = d.tap(iu + 1u64)
+    let y2 = d.tap(iu + 2u64)
+    hermite4_f64(ym, y0, y1, y2, t)
+}
+
+pub fn HermiteDelayLine.read_hermite_f32(d: HermiteDelayLine, delay_samples: f32) -> f32 {
+    d.read_hermite(delay_samples.to_f64()).to_f32()
+}
+
+/// Contiguous multi-channel / multi-tap Hermite delay bank (single flat `Vec<f32>` backing store).
+pub struct DelayBank {
+    pub buf: Vec<f32>
+    pub cursors: Vec<u64>
+    pub channels: u64
+    pub stride: u64
+    pub mask: u64
+}
+
+pub fn DelayBank.new(channels: u64, max_delay_samples: u64) -> DelayBank {
+    let ch = if channels > 0u64 { channels } else { 1u64 }
+    let stride = next_pow2_u64(max_delay_samples + 4u64)
+    DelayBank {
+        buf: Vec.filled<f32>(ch * stride, 0.0f32)
+        cursors: Vec.filled<u64>(ch, 0u64)
+        channels: ch
+        stride
+        mask: stride - 1u64
+    }
+}
+
+pub fn DelayBank.from_seconds(channels: u64, max_seconds: f64, sr: f64) -> DelayBank {
+    let secs = if max_seconds > 0.0 { max_seconds } else { 0.001 }
+    let fs = if sr > 0.0 { sr } else { 48000.0 }
+    DelayBank.new(channels, std.f64.ceil(secs * fs).to_u64())
+}
+
+pub fn DelayBank.clear(mut b: DelayBank) {
+    let i = 0u64
+    let n = b.buf.len()
+    while i < n {
+        b.buf[i] = 0.0f32
+        i = i + 1u64
+    }
+    let c = 0u64
+    while c < b.channels {
+        b.cursors[c] = 0u64
+        c = c + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn DelayBank.write(mut b: DelayBank, ch: u64, x: f64) {
+    if ch >= b.channels { return }
+    let cur = b.cursors[ch]
+    b.buf[ch * b.stride + cur] = blood_dsp_core.math.flush_denormal_f32(x.to_f32())
+    b.cursors[ch] = (cur + 1u64) & b.mask
+}
+
+@overflow(wrap)
+pub fn DelayBank.tap(b: DelayBank, ch: u64, delay_samples: u64) -> f64 {
+    if ch >= b.channels { return 0.0 }
+    let max_j = b.stride - 1u64
+    let j = if delay_samples < 1u64 { 1u64 } else if delay_samples > max_j { max_j } else { delay_samples }
+    let idx = (b.cursors[ch] - j) & b.mask
+    b.buf[ch * b.stride + idx].to_f64()
+}
+
+pub fn DelayBank.read_linear(b: DelayBank, ch: u64, delay_samples: f64) -> f64 {
+    if ch >= b.channels { return 0.0 }
+    let max_d = (b.stride - 2u64).to_f64()
+    let dd = blood_dsp_core.math.clamp_f64(delay_samples, 1.0, max_d)
+    let i = std.f64.floor(dd)
+    let t = dd - i
+    let iu = i.to_u64()
+    (1.0 - t) * b.tap(ch, iu) + t * b.tap(ch, iu + 1u64)
+}
+
+pub fn DelayBank.read_hermite(b: DelayBank, ch: u64, delay_samples: f64) -> f64 {
+    if ch >= b.channels { return 0.0 }
+    let max_d = (b.stride - 3u64).to_f64()
+    let dd = blood_dsp_core.math.clamp_f64(delay_samples, 1.0, max_d)
+    if dd < 2.0 {
+        let t = dd - 1.0
+        return (1.0 - t) * b.tap(ch, 1u64) + t * b.tap(ch, 2u64)
+    }
+    let i = std.f64.floor(dd)
+    let t = dd - i
+    let iu = i.to_u64()
+    let ym = b.tap(ch, iu - 1u64)
+    let y0 = b.tap(ch, iu)
+    let y1 = b.tap(ch, iu + 1u64)
+    let y2 = b.tap(ch, iu + 2u64)
+    hermite4_f64(ym, y0, y1, y2, t)
+}
+
+/// Evaluates a weighted multi-tap Hermite sum from channel `ch` (zero allocations).
+pub fn DelayBank.read_taps_hermite(b: DelayBank, ch: u64, delays: [f64], gains: [f64]) -> f64 {
+    if ch >= b.channels { return 0.0 }
+    let n = if delays.len() < gains.len() { delays.len() } else { gains.len() }
+    let acc = 0.0
+    let i = 0u64
+    while i < n {
+        acc = acc + gains[i] * b.read_hermite(ch, delays[i])
+        i = i + 1u64
+    }
+    acc
+}
+
+// ============================================================================
+// 7. Standalone f64 PolyBLEP & PolyBLAMP antialiasing residuals
+// ============================================================================
+
+/// Standalone `f64` Polynomial Band-Limited Step (PolyBLEP) residual for a +2 step at phase `0`.
+/// `t` is normalized phase in `[0, 1)`, `dt = freq / sr` in `(0, 0.5]`.
+pub fn poly_blep_f64(t: f64, dt: f64) -> f64 {
+    if !(dt > 0.0) { return 0.0 }
+    if t < dt {
+        let u = t / dt
+        return 2.0 * u - u * u - 1.0
+    }
+    if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        return u * u + 2.0 * u + 1.0
+    }
+    0.0
+}
+
+/// Standalone `f64` Polynomial Band-Limited Ramp (PolyBLAMP) residual for a slope discontinuity
+/// at phase `0` (used to antialias triangle/trapezoid/hard-sync corners).
+/// `t` is normalized phase in `[0, 1)`, `dt = freq / sr` in `(0, 0.5]`.
+pub fn poly_blamp_f64(t: f64, dt: f64) -> f64 {
+    if !(dt > 0.0) { return 0.0 }
+    if t < dt {
+        let x = t / dt - 1.0
+        return -(x * x * x) / 3.0
+    }
+    if t > 1.0 - dt {
+        let x = (t - 1.0) / dt + 1.0
+        return (x * x * x) / 3.0
+    }
+    0.0
+}
+
+/// Helper: wraps `x` into `[0, 1)`.
+pub fn frac_f64(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+/// Standalone PolyBLEP rising saw in `[-1, 1]` at phase `t in [0, 1)`.
+pub fn polyblep_saw_f64(t: f64, dt: f64) -> f64 {
+    2.0 * t - 1.0 - poly_blep_f64(t, dt)
+}
+
+/// Standalone PolyBLEP variable-width pulse in `[-1, 1]` at phase `t in [0, 1)`, duty `width`.
+pub fn polyblep_pulse_f64(t: f64, width: f64, dt: f64) -> f64 {
+    let w = blood_dsp_core.math.clamp_f64(width, 0.01, 0.99)
+    let base = if t < w { 1.0 } else { -1.0 }
+    base + poly_blep_f64(t, dt) - poly_blep_f64(frac_f64(t + 1.0 - w), dt)
+}
+
+/// Standalone PolyBLAMP triangle in `[-1, 1]` (`-1` at `t = 0`, `+1` at `t = 0.5`).
+pub fn polyblamp_tri_f64(t: f64, dt: f64) -> f64 {
+    1.0 - 4.0 * std.f64.abs(t - 0.5) + 4.0 * dt * (poly_blamp_f64(t, dt) - poly_blamp_f64(frac_f64(t + 0.5), dt))
+}
+
+// ============================================================================
+// 8. XorShiftRng: Deterministic stream-seeded xorshift64* PRNG (splitmix64 seed mix)
+// ============================================================================
+
+@overflow(wrap)
+priv fn splitmix64_mix(z_in: u64) -> u64 {
+    let z = z_in
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn fnv1a64(text: str) -> u64 {
+    let bytes: [u8] = text
+    let h = 0xCBF2_9CE4_8422_2325u64
+    let i = 0u64
+    while i < bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h * 0x0000_0100_0000_01B3u64
+        i = i + 1u64
+    }
+    h
+}
+
+/// Deterministic zero-alloc xorshift64* PRNG with SplitMix64 stream seeding.
+/// Nearby `(id, seed, stream)` triples avalanche into uncorrelated 64-bit non-zero states.
+@derive(Copy, Eq)
+pub struct XorShiftRng {
+    pub state: u64
+}
+
+@overflow(wrap)
+pub fn XorShiftRng.new(seed: u64) -> XorShiftRng {
+    let h = splitmix64_mix(seed + 0x9E37_79B9_7F4A_7C15u64)
+    XorShiftRng { state: if h == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { h } }
+}
+
+@overflow(wrap)
+pub fn XorShiftRng.seeded(id: u64, seed: u64, stream: u64) -> XorShiftRng {
+    let h = splitmix64_mix(seed + 0x9E37_79B9_7F4A_7C15u64)
+    h = splitmix64_mix(h ^ (id * 0xBF58_476D_1CE4_E5B9u64 + 0x9E37_79B9_7F4A_7C15u64))
+    h = splitmix64_mix(h ^ (stream * 0x94D0_49BB_1331_11EBu64 + 0xD1B5_4A32_D192_ED03u64))
+    XorShiftRng { state: if h == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { h } }
+}
+
+pub fn XorShiftRng.seeded_str(id: str, seed: u64, stream: u64) -> XorShiftRng {
+    XorShiftRng.seeded(fnv1a64(id), seed, stream)
+}
+
+/// Advances state via xorshift64 and returns a scrambled 64-bit output (`xorshift64*`).
+@overflow(wrap)
+pub fn XorShiftRng.next_u64(mut r: XorShiftRng) -> u64 {
+    let x = if r.state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { r.state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+/// Uniform `f64` in `[0.0, 1.0)` (53 bits of precision).
+pub fn XorShiftRng.next_f64_unit(mut r: XorShiftRng) -> f64 {
+    ((r.next_u64() >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+}
+
+/// Uniform `f64` in `[-1.0, 1.0)`.
+pub fn XorShiftRng.next_f64_bipolar(mut r: XorShiftRng) -> f64 {
+    r.next_f64_unit() * 2.0 - 1.0
+}
+
+/// Uniform `f32` in `[0.0, 1.0)` (24 bits of precision).
+pub fn XorShiftRng.next_f32_unit(mut r: XorShiftRng) -> f32 {
+    ((r.next_u64() >> 40u64).to_f32()) * (1.0f32 / 16777216.0f32)
+}
+
+/// Uniform `f32` in `[-1.0, 1.0)` (24 bits of precision).
+pub fn XorShiftRng.next_f32_bipolar(mut r: XorShiftRng) -> f32 {
+    r.next_f32_unit() * 2.0f32 - 1.0f32
+}
+
+// ============================================================================
+// 9. Oversampler4x: Linear-phase 4x Half-Band FIR oversampler (zero-tap skipping)
+//    Stage 1 (1x <-> 2x): 31-tap Kaiser half-band FIR (8 non-zero symmetric pairs)
+//    Stage 2 (2x <-> 4x): 15-tap Kaiser half-band FIR (4 non-zero symmetric pairs)
+//    All zero-valued even-offset taps skipped; symmetric taps folded before multiply.
+//    Half-sample stage alignment yields exact integer group delay = 19 base samples!
+// ============================================================================
+
+// Stage 1: 31-tap Kaiser (beta = 6.8) half-band FIR non-zero symmetric tap pairs (closest to center first).
+priv const HB31_C0: f32 = 0.3138576019f32
+priv const HB31_C1: f32 = -0.0934630031f32
+priv const HB31_C2: f32 = 0.0444943097f32
+priv const HB31_C3: f32 = -0.0220976898f32
+priv const HB31_C4: f32 = 0.0102056757f32
+priv const HB31_C5: f32 = -0.0040233540f32
+priv const HB31_C6: f32 = 0.0011778701f32
+priv const HB31_C7: f32 = -0.0001514106f32
+
+// Stage 2: 15-tap Kaiser (beta = 7.2) half-band FIR non-zero symmetric tap pairs (closest to center first).
+priv const HB15_C0: f32 = 0.2972195282f32
+priv const HB15_C1: f32 = -0.0558434553f32
+priv const HB15_C2: f32 = 0.0088480014f32
+priv const HB15_C3: f32 = -0.0002240743f32
+
+/// Exact linear-phase group delay of `Oversampler4x` in base-rate samples.
+pub const OVERSAMPLER4X_LATENCY_SAMPLES: u32 = 19u32
+
+/// 4x linear-phase half-band FIR up/down oversampler for `f32` nonlinearities.
+/// Skips all zero-valued even taps and folds symmetric pairs for minimal MAC count.
+/// Exact integer latency: `19` base-rate samples (`latency_samples() == 19u32`).
+@derive(Copy)
+pub struct Oversampler4x {
+    priv up1: [f32; 16]
+    priv up2: [f32; 8]
+    priv dn2: [f32; 15]
+    priv dn1: [f32; 31]
+    priv prev_hi: f32
+}
+
+pub fn Oversampler4x.new() -> Oversampler4x {
+    Oversampler4x {
+        up1: [0.0f32; 16]
+        up2: [0.0f32; 8]
+        dn2: [0.0f32; 15]
+        dn1: [0.0f32; 31]
+        prev_hi: 0.0f32
+    }
+}
+
+pub fn Oversampler4x.reset(mut o: Oversampler4x) {
+    o.up1 = [0.0f32; 16]
+    o.up2 = [0.0f32; 8]
+    o.dn2 = [0.0f32; 15]
+    o.dn1 = [0.0f32; 31]
+    o.prev_hi = 0.0f32
+}
+
+/// Returns the exact linear-phase group delay in base-rate samples (`19`).
+pub fn Oversampler4x.latency_samples(o: Oversampler4x) -> u32 {
+    let _ = o
+    OVERSAMPLER4X_LATENCY_SAMPLES
+}
+
+priv fn hb31_up(mut h: [f32; 16], x: f32) -> (f32, f32) {
+    let i = 15u64
+    while i > 0u64 {
+        h[i] = h[i - 1u64]
+        i = i - 1u64
+    }
+    h[0] = blood_dsp_core.math.flush_denormal_f32(x)
+    let interp =
+        HB31_C0 * (h[7] + h[8])
+        + HB31_C1 * (h[6] + h[9])
+        + HB31_C2 * (h[5] + h[10])
+        + HB31_C3 * (h[4] + h[11])
+        + HB31_C4 * (h[3] + h[12])
+        + HB31_C5 * (h[2] + h[13])
+        + HB31_C6 * (h[1] + h[14])
+        + HB31_C7 * (h[0] + h[15])
+    (h[8], 2.0f32 * interp)
+}
+
+priv fn hb15_up(mut h: [f32; 8], x: f32) -> (f32, f32) {
+    let i = 7u64
+    while i > 0u64 {
+        h[i] = h[i - 1u64]
+        i = i - 1u64
+    }
+    h[0] = blood_dsp_core.math.flush_denormal_f32(x)
+    let interp =
+        HB15_C0 * (h[3] + h[4])
+        + HB15_C1 * (h[2] + h[5])
+        + HB15_C2 * (h[1] + h[6])
+        + HB15_C3 * (h[0] + h[7])
+    (h[4], 2.0f32 * interp)
+}
+
+priv fn hb15_dn(mut h: [f32; 15], a: f32, b: f32) -> f32 {
+    let i = 14u64
+    while i >= 2u64 {
+        h[i] = h[i - 2u64]
+        i = i - 1u64
+    }
+    h[1] = blood_dsp_core.math.flush_denormal_f32(a)
+    h[0] = blood_dsp_core.math.flush_denormal_f32(b)
+    0.5f32 * h[7]
+        + HB15_C0 * (h[6] + h[8])
+        + HB15_C1 * (h[4] + h[10])
+        + HB15_C2 * (h[2] + h[12])
+        + HB15_C3 * (h[0] + h[14])
+}
+
+priv fn hb31_dn(mut h: [f32; 31], a: f32, b: f32) -> f32 {
+    let i = 30u64
+    while i >= 2u64 {
+        h[i] = h[i - 2u64]
+        i = i - 1u64
+    }
+    h[1] = blood_dsp_core.math.flush_denormal_f32(a)
+    h[0] = blood_dsp_core.math.flush_denormal_f32(b)
+    0.5f32 * h[15]
+        + HB31_C0 * (h[14] + h[16])
+        + HB31_C1 * (h[12] + h[18])
+        + HB31_C2 * (h[10] + h[20])
+        + HB31_C3 * (h[8] + h[22])
+        + HB31_C4 * (h[6] + h[24])
+        + HB31_C5 * (h[4] + h[26])
+        + HB31_C6 * (h[2] + h[28])
+        + HB31_C7 * (h[0] + h[30])
+}
+
+/// Upsamples 1 base-rate sample into 4 chronological 4x-rate subsamples.
+pub fn Oversampler4x.upsample(mut o: Oversampler4x, x: f32) -> [f32; 4] {
+    let (a, b) = hb31_up(mut o.up1, x)
+    let (s0, s1) = hb15_up(mut o.up2, a)
+    let (s2, s3) = hb15_up(mut o.up2, b)
+    [s0, s1, s2, s3]
+}
+
+/// Downsamples 4 chronological 4x-rate subsamples back to 1 base-rate sample.
+pub fn Oversampler4x.downsample(mut o: Oversampler4x, s: [f32; 4]) -> f32 {
+    let lo = hb15_dn(mut o.dn2, s[0], s[1])
+    let hi = hb15_dn(mut o.dn2, s[2], s[3])
+    let y = hb31_dn(mut o.dn1, o.prev_hi, lo)
+    o.prev_hi = hi
+    y
+}
+
+/// Oversamples `x` by 4x, applies `shaper` to each subsample, and decimates back to 1x.
+pub fn Oversampler4x.process_sample(mut o: Oversampler4x, x: f32, shaper: (f32) -> f32) -> f32 {
+    let s = o.upsample(x)
+    let y0 = shaper(s[0])
+    let y1 = shaper(s[1])
+    let y2 = shaper(s[2])
+    let y3 = shaper(s[3])
+    o.downsample([y0, y1, y2, y3])
+}
+
+// ============================================================================
+// 10. QuadratureOsc: Stable coupled sin/cos phasor oscillator (zero per-sample trig)
+// ============================================================================
+
+/// Coupled sin/cos quadrature oscillator for frequency shifters, Hilbert modulators,
+/// and phase-locked modulation. Supports positive, zero, and negative frequencies.
+/// Applies quadratic Newton-Raphson radius stabilization (`0.5 * (3 - r^2)`) every sample
+/// so unit amplitude holds to `< 1e-14` over millions of samples with zero `sqrt`/`sin`/`cos` calls.
+@derive(Copy, Eq)
+pub struct QuadratureOsc {
+    pub sin_val: f64
+    pub cos_val: f64
+    pub d_sin: f64
+    pub d_cos: f64
+}
+
+pub fn QuadratureOsc.new(hz: f64, sr: f64) -> QuadratureOsc {
+    let o = QuadratureOsc { sin_val: 0.0, cos_val: 1.0, d_sin: 0.0, d_cos: 1.0 }
+    o.set_freq(hz, sr)
+    o
+}
+
+/// Sets oscillation frequency in Hz (positive or negative, clamped to `[-0.49 * sr, +0.49 * sr]`).
+pub fn QuadratureOsc.set_freq(mut o: QuadratureOsc, hz: f64, sr: f64) {
+    let fs = if sr > 1.0 { sr } else { 48000.0 }
+    let f = blood_dsp_core.math.clamp_f64(hz, -0.49 * fs, 0.49 * fs)
+    let w = TAU_F64 * f / fs
+    o.d_sin = std.f64.sin(w)
+    o.d_cos = std.f64.cos(w)
+}
+
+pub fn QuadratureOsc.reset(mut o: QuadratureOsc) {
+    o.sin_val = 0.0
+    o.cos_val = 1.0
+}
+
+pub fn QuadratureOsc.reset_phase(mut o: QuadratureOsc, phase_rad: f64) {
+    o.sin_val = std.f64.sin(phase_rad)
+    o.cos_val = std.f64.cos(phase_rad)
+}
+
+pub fn QuadratureOsc.amplitude(o: QuadratureOsc) -> f64 {
+    std.f64.sqrt(o.sin_val * o.sin_val + o.cos_val * o.cos_val)
+}
+
+/// Returns current `(sin, cos)` pair and advances the phasor by one sample.
+pub fn QuadratureOsc.tick(mut o: QuadratureOsc) -> (f64, f64) {
+    let out_s = o.sin_val
+    let out_c = o.cos_val
+    let next_s = out_s * o.d_cos + out_c * o.d_sin
+    let next_c = out_c * o.d_cos - out_s * o.d_sin
+    let r2 = next_s * next_s + next_c * next_c
+    if r2 < 0.25 || r2 > 4.0 || !(r2 == r2) {
+        o.sin_val = 0.0
+        o.cos_val = 1.0
+    } else {
+        let gain = 0.5 * (3.0 - r2)
+        o.sin_val = next_s * gain
+        o.cos_val = next_c * gain
+    }
+    (out_s, out_c)
+}
+
+// ============================================================================
+// 11. ChangeCacheF32, ChangeCacheF64, ChangeCache2F64: Recompute-on-change guards
+// ============================================================================
+
+/// Guards expensive coefficient recomputation for a single `f32` control parameter.
+/// Always reports a change on the first call after `new()` or `reset()`.
+@derive(Copy, Eq)
+pub struct ChangeCacheF32 {
+    pub last: f32
+    pub valid: bool
+}
+
+pub fn ChangeCacheF32.new() -> ChangeCacheF32 {
+    ChangeCacheF32 { last: 0.0f32, valid: false }
+}
+
+pub fn ChangeCacheF32.reset(mut c: ChangeCacheF32) {
+    c.valid = false
+}
+
+pub fn ChangeCacheF32.changed(mut c: ChangeCacheF32, value: f32) -> bool {
+    if !c.valid || value != c.last {
+        c.last = value
+        c.valid = true
+        return true
+    }
+    false
+}
+
+pub fn ChangeCacheF32.changed_eps(mut c: ChangeCacheF32, value: f32, eps: f32) -> bool {
+    if !c.valid || std.f32.abs(value - c.last) > eps {
+        c.last = value
+        c.valid = true
+        return true
+    }
+    false
+}
+
+pub fn ChangeCacheF32.if_changed(mut c: ChangeCacheF32, value: f32, on_change: (f32) -> ()) -> bool {
+    if c.changed(value) {
+        on_change(value)
+        return true
+    }
+    false
+}
+
+/// Guards expensive coefficient recomputation for a single `f64` control parameter.
+/// Always reports a change on the first call after `new()` or `reset()`.
+@derive(Copy, Eq)
+pub struct ChangeCacheF64 {
+    pub last: f64
+    pub valid: bool
+}
+
+pub fn ChangeCacheF64.new() -> ChangeCacheF64 {
+    ChangeCacheF64 { last: 0.0, valid: false }
+}
+
+pub fn ChangeCacheF64.reset(mut c: ChangeCacheF64) {
+    c.valid = false
+}
+
+pub fn ChangeCacheF64.changed(mut c: ChangeCacheF64, value: f64) -> bool {
+    if !c.valid || value != c.last {
+        c.last = value
+        c.valid = true
+        return true
+    }
+    false
+}
+
+pub fn ChangeCacheF64.changed_eps(mut c: ChangeCacheF64, value: f64, eps: f64) -> bool {
+    if !c.valid || std.f64.abs(value - c.last) > eps {
+        c.last = value
+        c.valid = true
+        return true
+    }
+    false
+}
+
+pub fn ChangeCacheF64.if_changed(mut c: ChangeCacheF64, value: f64, on_change: (f64) -> ()) -> bool {
+    if c.changed(value) {
+        on_change(value)
+        return true
+    }
+    false
+}
+
+/// Guards expensive coefficient recomputation for a pair of `f64` parameters (e.g. `(cutoff, q)`).
+/// Always reports a change on the first call after `new()` or `reset()`.
+@derive(Copy, Eq)
+pub struct ChangeCache2F64 {
+    pub last_a: f64
+    pub last_b: f64
+    pub valid: bool
+}
+
+pub fn ChangeCache2F64.new() -> ChangeCache2F64 {
+    ChangeCache2F64 { last_a: 0.0, last_b: 0.0, valid: false }
+}
+
+pub fn ChangeCache2F64.reset(mut c: ChangeCache2F64) {
+    c.valid = false
+}
+
+pub fn ChangeCache2F64.changed(mut c: ChangeCache2F64, a: f64, b: f64) -> bool {
+    if !c.valid || a != c.last_a || b != c.last_b {
+        c.last_a = a
+        c.last_b = b
+        c.valid = true
+        return true
+    }
+    false
+}
+
+pub fn ChangeCache2F64.changed_eps(mut c: ChangeCache2F64, a: f64, b: f64, eps_a: f64, eps_b: f64) -> bool {
+    if !c.valid || std.f64.abs(a - c.last_a) > eps_a || std.f64.abs(b - c.last_b) > eps_b {
+        c.last_a = a
+        c.last_b = b
+        c.valid = true
+        return true
+    }
+    false
+}
+
+pub fn ChangeCache2F64.if_changed(mut c: ChangeCache2F64, a: f64, b: f64, on_change: (f64, f64) -> ()) -> bool {
+    if c.changed(a, b) {
+        on_change(a, b)
+        return true
+    }
+    false
+}

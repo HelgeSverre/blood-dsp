@@ -22,12 +22,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BLOOD_FONT_SLOTS       11
+#define BLOOD_FONT_SLOTS       BLOOD_FONT_MAX_SLOTS
 #define BLOOD_CTFONT_CACHE_CAP 256
 #define BLOOD_GRAD_CACHE_CAP   64
 #define BLOOD_LINE_CACHE_SIZE  1024 /* power of 2 */
 #define BLOOD_LINE_CACHE_MASK  (BLOOD_LINE_CACHE_SIZE - 1u)
 #define BLOOD_GSTATE_STACK_MAX 32
+#define BLOOD_DIFF_RESYNC_WIN  32u
 
 typedef struct CtFontCacheEntry {
     uint32_t  slot;
@@ -58,7 +59,9 @@ typedef struct CtLineCacheEntry {
 
 struct BloodMacCanvasCtx {
     CGColorSpaceRef  cs;
+    CGColorSpaceRef  pat_cs;
     CGFontRef        cg_fonts[BLOOD_FONT_SLOTS];
+    uint64_t         user_font_hash[BLOOD_FONT_SLOTS];
     CtFontCacheEntry font_cache[BLOOD_CTFONT_CACHE_CAP];
     uint32_t         font_cache_count;
     GradCacheEntry   grad_cache[BLOOD_GRAD_CACHE_CAP];
@@ -89,6 +92,7 @@ BloodMacCanvasCtx *blood_mac_canvas_create(void) {
     if (!r) return NULL;
     r->cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!r->cs) r->cs = CGColorSpaceCreateDeviceRGB();
+    r->pat_cs = CGColorSpaceCreatePattern(r->cs);
     r->cg_fonts[BLOOD_FONT_REGULAR]         = load_cgfont_from_bytes(kBloodFontRegular,          kBloodFontRegular_len);
     r->cg_fonts[BLOOD_FONT_BOLD]            = load_cgfont_from_bytes(kBloodFontBold,             kBloodFontBold_len);
     r->cg_fonts[BLOOD_FONT_WORDMARK]        = load_cgfont_from_bytes(kBloodFontWordmark,         kBloodFontWordmark_len);
@@ -114,11 +118,104 @@ void blood_mac_canvas_destroy(BloodMacCanvasCtx *r) {
     for (uint32_t i = 0; i < r->font_cache_count; ++i) {
         if (r->font_cache[i].font) CFRelease(r->font_cache[i].font);
     }
-    for (int i = 0; i < BLOOD_FONT_SLOTS; ++i) {
+    for (uint32_t i = 0; i < BLOOD_FONT_SLOTS; ++i) {
         if (r->cg_fonts[i]) CGFontRelease(r->cg_fonts[i]);
     }
+    if (r->pat_cs) CGColorSpaceRelease(r->pat_cs);
     if (r->cs) CGColorSpaceRelease(r->cs);
     free(r);
+}
+
+static void register_user_font(
+    BloodMacCanvasCtx *r,
+    uint32_t slot,
+    const uint8_t *bytes,
+    uint32_t len
+) {
+    if (!r || !bytes || len == 0u) return;
+    if (slot < BLOOD_FONT_USER_0 || slot >= BLOOD_FONT_SLOTS) return;
+
+    uint64_t h = fnv1a_bytes(bytes, (size_t)len);
+    if (r->user_font_hash[slot] == h) return;
+
+    char path_buf[1024];
+    size_t n = (len < sizeof(path_buf) - 1u) ? (size_t)len : (sizeof(path_buf) - 1u);
+    memcpy(path_buf, bytes, n);
+    path_buf[n] = '\0';
+
+    CGFontRef gf = NULL;
+
+    /* 1. Try loading from filesystem URL via CoreText font manager */
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        kCFAllocatorDefault, (const UInt8 *)path_buf, (CFIndex)n, false
+    );
+    if (url) {
+        CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromURL(url);
+        if (descs) {
+            if (CFArrayGetCount(descs) > 0) {
+                CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, 0);
+                if (desc) {
+                    CTFontRef tf = CTFontCreateWithFontDescriptor(desc, 12.0, NULL);
+                    if (tf) {
+                        gf = CTFontCopyGraphicsFont(tf, NULL);
+                        CFRelease(tf);
+                    }
+                }
+            }
+            CFRelease(descs);
+        }
+        CFRelease(url);
+    }
+
+    /* 2. Fallback: raw font file data provider */
+    if (!gf) {
+        CGDataProviderRef dp = CGDataProviderCreateWithFilename(path_buf);
+        if (dp) {
+            gf = CGFontCreateWithDataProvider(dp);
+            CGDataProviderRelease(dp);
+        }
+    }
+
+    /* 3. Fallback: installed PostScript / family name via CoreText */
+    if (!gf) {
+        CFStringRef fname = CFStringCreateWithBytes(
+            kCFAllocatorDefault, bytes, (CFIndex)n, kCFStringEncodingUTF8, false
+        );
+        if (fname) {
+            CTFontRef tf = CTFontCreateWithName(fname, 12.0, NULL);
+            if (tf) {
+                gf = CTFontCopyGraphicsFont(tf, NULL);
+                CFRelease(tf);
+            }
+            CFRelease(fname);
+        }
+    }
+
+    if (r->cg_fonts[slot]) {
+        CGFontRelease(r->cg_fonts[slot]);
+        r->cg_fonts[slot] = NULL;
+    }
+    r->cg_fonts[slot] = gf;
+    r->user_font_hash[slot] = h;
+
+    /* Evict cached CTFont / CTLine entries for this slot */
+    uint32_t out_fc = 0u;
+    for (uint32_t i = 0u; i < r->font_cache_count; ++i) {
+        if (r->font_cache[i].slot == slot) {
+            if (r->font_cache[i].font) CFRelease(r->font_cache[i].font);
+        } else {
+            if (out_fc != i) r->font_cache[out_fc] = r->font_cache[i];
+            out_fc++;
+        }
+    }
+    r->font_cache_count = out_fc;
+
+    for (uint32_t i = 0u; i < BLOOD_LINE_CACHE_SIZE; ++i) {
+        if (r->line_cache[i].line && r->line_cache[i].slot == slot) {
+            CFRelease(r->line_cache[i].line);
+            memset(&r->line_cache[i], 0, sizeof(r->line_cache[i]));
+        }
+    }
 }
 
 static inline void unpack_rgba(uint32_t packed, CGFloat out[4]) {
@@ -198,6 +295,119 @@ static void add_rrect_path(CGContextRef ctx, float x, float y, float w, float h,
     CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x, y, w, h), rad, rad, NULL);
     CGContextAddPath(ctx, path);
     CGPathRelease(path);
+}
+
+typedef struct BloodPatternTileInfo {
+    uint32_t kind;
+    CGFloat  spacing;
+    CGFloat  line_w;
+} BloodPatternTileInfo;
+
+static void blood_pattern_draw_cb(void *info, CGContextRef ctx) {
+    const BloodPatternTileInfo *p = (const BloodPatternTileInfo *)info;
+    CGFloat sp = p->spacing;
+    CGFloat lw = p->line_w;
+    switch (p->kind) {
+        case BLOOD_PATTERN_SCANLINES:
+            CGContextFillRect(ctx, CGRectMake(0.0, sp * 0.5 - lw * 0.5, sp, lw));
+            break;
+        case BLOOD_PATTERN_DIAGONAL:
+            CGContextSetLineWidth(ctx, lw);
+            CGContextSetLineCap(ctx, kCGLineCapSquare);
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, 0.0, sp);
+            CGContextAddLineToPoint(ctx, sp, 0.0);
+            CGContextMoveToPoint(ctx, -sp * 0.5, sp * 0.5);
+            CGContextAddLineToPoint(ctx, sp * 0.5, -sp * 0.5);
+            CGContextMoveToPoint(ctx, sp * 0.5, sp * 1.5);
+            CGContextAddLineToPoint(ctx, sp * 1.5, sp * 0.5);
+            CGContextStrokePath(ctx);
+            break;
+        case BLOOD_PATTERN_DOTS: {
+            CGFloat dr = sp * 0.16;
+            if (dr < 0.75) dr = 0.75;
+            if (dr > 2.0)  dr = 2.0;
+            CGContextFillEllipseInRect(ctx, CGRectMake(sp * 0.5 - dr, sp * 0.5 - dr, dr * 2.0, dr * 2.0));
+            break;
+        }
+        case BLOOD_PATTERN_CROSSHATCH:
+            CGContextSetLineWidth(ctx, lw);
+            CGContextSetLineCap(ctx, kCGLineCapSquare);
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, 0.0, sp);
+            CGContextAddLineToPoint(ctx, sp, 0.0);
+            CGContextMoveToPoint(ctx, -sp * 0.5, sp * 0.5);
+            CGContextAddLineToPoint(ctx, sp * 0.5, -sp * 0.5);
+            CGContextMoveToPoint(ctx, sp * 0.5, sp * 1.5);
+            CGContextAddLineToPoint(ctx, sp * 1.5, sp * 0.5);
+            CGContextMoveToPoint(ctx, 0.0, 0.0);
+            CGContextAddLineToPoint(ctx, sp, sp);
+            CGContextMoveToPoint(ctx, -sp * 0.5, sp * 0.5);
+            CGContextAddLineToPoint(ctx, sp * 0.5, sp * 1.5);
+            CGContextMoveToPoint(ctx, sp * 0.5, -sp * 0.5);
+            CGContextAddLineToPoint(ctx, sp * 1.5, sp * 0.5);
+            CGContextStrokePath(ctx);
+            break;
+        default:
+            break;
+    }
+}
+
+static void blood_pattern_release_cb(void *info) {
+    free(info);
+}
+
+static void draw_fill_pattern_cmd(
+    BloodMacCanvasCtx *r,
+    CGContextRef ctx,
+    const BloodDrawCmdV1 *c
+) {
+    if (c->w <= 0.0f || c->h <= 0.0f) return;
+    CGContextSaveGState(ctx);
+    CGContextBeginPath(ctx);
+    add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0u);
+    CGContextClip(ctx);
+
+    CGRect bounds = CGRectMake(c->x, c->y, c->w, c->h);
+    if (((c->color1 >> 24u) & 0xFFu) > 0u) {
+        CGFloat bg[4];
+        unpack_rgba(c->color1, bg);
+        CGContextSetRGBFillColor(ctx, bg[0], bg[1], bg[2], bg[3]);
+        CGContextFillRect(ctx, bounds);
+    }
+
+    if (((c->color0 >> 24u) & 0xFFu) > 0u && r->pat_cs) {
+        CGFloat sp = (CGFloat)(c->gx0 >= 2.0f ? c->gx0 : 4.0f);
+        CGFloat lw = (CGFloat)(c->stroke_w > 0.05f ? c->stroke_w : 1.0f);
+        BloodPatternTileInfo *tile = (BloodPatternTileInfo *)malloc(sizeof(BloodPatternTileInfo));
+        if (tile) {
+            tile->kind    = c->u0;
+            tile->spacing = sp;
+            tile->line_w  = lw;
+            CGPatternCallbacks cbs = { 0u, blood_pattern_draw_cb, blood_pattern_release_cb };
+            CGAffineTransform mat = CGAffineTransformTranslate(CGContextGetCTM(ctx), (CGFloat)c->x, (CGFloat)c->y);
+            CGPatternRef pat = CGPatternCreate(
+                tile,
+                CGRectMake(0.0, 0.0, sp, sp),
+                mat,
+                sp, sp,
+                kCGPatternTilingConstantSpacingMinimalDistortion,
+                false,
+                &cbs
+            );
+            if (pat) {
+                CGFloat fg[4];
+                unpack_rgba(c->color0, fg);
+                CGContextSetFillColorSpace(ctx, r->pat_cs);
+                CGContextSetFillPattern(ctx, pat, fg);
+                CGContextFillRect(ctx, bounds);
+                CGPatternRelease(pat);
+            } else {
+                free(tile);
+            }
+        }
+    }
+    CGContextRestoreGState(ctx);
 }
 
 static inline void apply_stroke_dash(CGContextRef ctx, const BloodDrawCmdV1 *c) {
@@ -394,6 +604,7 @@ static CGRect cmd_bounds(
 ) {
     switch (c->op) {
         case BLOOD_DRAW_FILL_RRECT:
+        case BLOOD_DRAW_FILL_PATTERN:
             return CGRectMake(c->x - 1.0f, c->y - 1.0f, c->w + 2.0f, c->h + 2.0f);
         case BLOOD_DRAW_STROKE_RRECT: {
             float p = c->stroke_w + 2.0f;
@@ -466,17 +677,28 @@ typedef struct ShadowState {
     float    blur;
 } ShadowState;
 
-typedef struct ShadowStack {
-    ShadowState items[BLOOD_GSTATE_STACK_MAX];
-    int         depth;
-} ShadowStack;
+typedef struct GStateEntry {
+    ShadowState       shadow;
+    CGAffineTransform ctm;
+    bool              has_transform;
+    bool              has_layer;
+    float             opacity;
+    uint64_t          clip_hash;
+} GStateEntry;
 
-static inline void shadow_stack_init(ShadowStack *st) {
+typedef struct GStateStack {
+    GStateEntry items[BLOOD_GSTATE_STACK_MAX];
+    int         depth;
+} GStateStack;
+
+static inline void gstate_stack_init(GStateStack *st) {
     memset(st, 0, sizeof(*st));
+    st->items[0].ctm = CGAffineTransformIdentity;
+    st->items[0].opacity = 1.0f;
 }
 
-static inline ShadowState shadow_stack_top(const ShadowStack *st) {
-    return st->items[st->depth];
+static inline const GStateEntry *gstate_stack_top(const GStateStack *st) {
+    return &st->items[st->depth];
 }
 
 static inline bool shadow_state_equal(ShadowState a, ShadowState b) {
@@ -485,11 +707,37 @@ static inline bool shadow_state_equal(ShadowState a, ShadowState b) {
         && a.dx == b.dx && a.dy == b.dy && a.blur == b.blur;
 }
 
-static inline void shadow_stack_step(ShadowStack *st, const BloodDrawCmdV1 *c) {
+static inline bool gstate_visual_equal(const GStateEntry *a, const GStateEntry *b) {
+    if (!shadow_state_equal(a->shadow, b->shadow)) return false;
+    if (a->opacity != b->opacity) return false;
+    if (a->clip_hash != b->clip_hash) return false;
+    if (!a->has_transform && !b->has_transform) return true;
+    return CGAffineTransformEqualToTransform(a->ctm, b->ctm);
+}
+
+static inline uint64_t hash_clip_cmd(uint64_t prev, const BloodDrawCmdV1 *c) {
+    uint32_t words[6];
+    memcpy(&words[0], &c->x, sizeof(float));
+    memcpy(&words[1], &c->y, sizeof(float));
+    memcpy(&words[2], &c->w, sizeof(float));
+    memcpy(&words[3], &c->h, sizeof(float));
+    memcpy(&words[4], &c->radius, sizeof(float));
+    words[5] = c->flags;
+    uint64_t h = prev ? prev : 0xCBF29CE484222325ull;
+    const uint8_t *b = (const uint8_t *)words;
+    for (size_t i = 0; i < sizeof(words); ++i) {
+        h ^= (uint64_t)b[i];
+        h *= 0x100000001B3ull;
+    }
+    return h ? h : 1ull;
+}
+
+static inline void gstate_stack_step(GStateStack *st, const BloodDrawCmdV1 *c) {
     switch (c->op) {
         case BLOOD_DRAW_SAVE:
             if (st->depth + 1 < BLOOD_GSTATE_STACK_MAX) {
                 st->items[st->depth + 1] = st->items[st->depth];
+                st->items[st->depth + 1].has_layer = false;
                 st->depth++;
             }
             break;
@@ -499,18 +747,46 @@ static inline void shadow_stack_step(ShadowStack *st, const BloodDrawCmdV1 *c) {
             }
             break;
         case BLOOD_DRAW_SET_SHADOW:
-            st->items[st->depth].active = ((c->color0 >> 24u) & 0xFFu) > 0u;
-            st->items[st->depth].color0 = c->color0;
-            st->items[st->depth].dx     = c->gx0;
-            st->items[st->depth].dy     = c->gy0;
-            st->items[st->depth].blur   = c->radius > 0.0f ? c->radius : 0.0f;
+            st->items[st->depth].shadow.active = ((c->color0 >> 24u) & 0xFFu) > 0u;
+            st->items[st->depth].shadow.color0 = c->color0;
+            st->items[st->depth].shadow.dx     = c->gx0;
+            st->items[st->depth].shadow.dy     = c->gy0;
+            st->items[st->depth].shadow.blur   = c->radius > 0.0f ? c->radius : 0.0f;
             break;
         case BLOOD_DRAW_CLEAR_SHADOW:
-            st->items[st->depth].active = false;
-            st->items[st->depth].color0 = 0u;
-            st->items[st->depth].dx     = 0.0f;
-            st->items[st->depth].dy     = 0.0f;
-            st->items[st->depth].blur   = 0.0f;
+            st->items[st->depth].shadow.active = false;
+            st->items[st->depth].shadow.color0 = 0u;
+            st->items[st->depth].shadow.dx     = 0.0f;
+            st->items[st->depth].shadow.dy     = 0.0f;
+            st->items[st->depth].shadow.blur   = 0.0f;
+            break;
+        case BLOOD_DRAW_TRANSLATE:
+            st->items[st->depth].ctm = CGAffineTransformTranslate(
+                st->items[st->depth].ctm, (CGFloat)c->x, (CGFloat)c->y
+            );
+            st->items[st->depth].has_transform = true;
+            break;
+        case BLOOD_DRAW_ROTATE:
+            st->items[st->depth].ctm = CGAffineTransformRotate(
+                st->items[st->depth].ctm, (CGFloat)c->x
+            );
+            st->items[st->depth].has_transform = true;
+            break;
+        case BLOOD_DRAW_SCALE:
+            st->items[st->depth].ctm = CGAffineTransformScale(
+                st->items[st->depth].ctm, (CGFloat)c->x, (CGFloat)c->y
+            );
+            st->items[st->depth].has_transform = true;
+            break;
+        case BLOOD_DRAW_SET_OPACITY: {
+            float a = c->x;
+            if (a < 0.0f) a = 0.0f;
+            if (a > 1.0f) a = 1.0f;
+            st->items[st->depth].opacity = a;
+            break;
+        }
+        case BLOOD_DRAW_CLIP_RRECT:
+            st->items[st->depth].clip_hash = hash_clip_cmd(st->items[st->depth].clip_hash, c);
             break;
         default:
             break;
@@ -518,7 +794,8 @@ static inline void shadow_stack_step(ShadowStack *st, const BloodDrawCmdV1 *c) {
 }
 
 static inline bool is_draw_op(uint32_t op) {
-    return op >= BLOOD_DRAW_FILL_RRECT && op <= BLOOD_DRAW_TEXT;
+    return (op >= BLOOD_DRAW_FILL_RRECT && op <= BLOOD_DRAW_TEXT)
+        || op == BLOOD_DRAW_FILL_PATTERN;
 }
 
 static inline CGRect expand_bounds_for_shadow(CGRect b, ShadowState sh) {
@@ -529,10 +806,31 @@ static inline CGRect expand_bounds_for_shadow(CGRect b, ShadowState sh) {
     return CGRectUnion(b, sb);
 }
 
-void blood_mac_canvas_draw(
+static inline CGRect cmd_bounds_in_state(
+    const BloodDrawCmdV1 *c,
+    const BloodPathSegV1 *segs,
+    uint32_t segs_len,
+    const GStateEntry *st
+) {
+    CGRect b = cmd_bounds(c, segs, segs_len);
+    if (st->has_transform && !CGRectIsNull(b) && !CGRectIsEmpty(b)) {
+        b = CGRectApplyAffineTransform(b, st->ctm);
+    }
+    return expand_bounds_for_shadow(b, st->shadow);
+}
+
+static inline bool rect_intersects_any(CGRect b, const CGRect *clips, uint32_t clip_count) {
+    for (uint32_t i = 0u; i < clip_count; ++i) {
+        if (CGRectIntersectsRect(clips[i], b)) return true;
+    }
+    return false;
+}
+
+static void blood_mac_canvas_draw_rects(
     BloodMacCanvasCtx    *r,
     CGContextRef          ctx,
-    const CGRect         *clip_rect,
+    const CGRect         *clip_rects,
+    uint32_t              clip_count,
     const BloodDrawCmdV1 *cmds, uint32_t cmds_len,
     const BloodPathSegV1 *segs, uint32_t segs_len,
     const uint8_t        *text, uint32_t text_len
@@ -547,24 +845,69 @@ void blood_mac_canvas_draw(
     CGContextSetAllowsFontSubpixelPositioning(ctx, true);
     CGContextSetShouldSubpixelPositionFonts(ctx, true);
 
-    ShadowStack sh_stack;
-    shadow_stack_init(&sh_stack);
+    GStateStack gstack;
+    gstate_stack_init(&gstack);
 
     for (uint32_t i = 0; i < cmds_len; ++i) {
         const BloodDrawCmdV1 *c = &cmds[i];
-        if (clip_rect && is_draw_op(c->op)) {
-            CGRect b = expand_bounds_for_shadow(cmd_bounds(c, segs, segs_len), shadow_stack_top(&sh_stack));
-            if (!CGRectIntersectsRect(*clip_rect, b)) continue;
+        if (clip_rects && clip_count > 0u && is_draw_op(c->op)) {
+            CGRect b = cmd_bounds_in_state(c, segs, segs_len, gstate_stack_top(&gstack));
+            if (!rect_intersects_any(b, clip_rects, clip_count)) continue;
         }
-        shadow_stack_step(&sh_stack, c);
+
         switch (c->op) {
             case BLOOD_DRAW_SAVE:
+                gstate_stack_step(&gstack, c);
                 CGContextSaveGState(ctx);
                 break;
             case BLOOD_DRAW_RESTORE:
-                CGContextRestoreGState(ctx);
+                if (gstack.items[gstack.depth].has_layer) {
+                    CGContextEndTransparencyLayer(ctx);
+                    gstack.items[gstack.depth].has_layer = false;
+                }
+                if (gstack.depth > 0) {
+                    gstate_stack_step(&gstack, c);
+                    CGContextRestoreGState(ctx);
+                }
+                break;
+            case BLOOD_DRAW_TRANSLATE:
+                gstate_stack_step(&gstack, c);
+                CGContextTranslateCTM(ctx, (CGFloat)c->x, (CGFloat)c->y);
+                break;
+            case BLOOD_DRAW_ROTATE:
+                gstate_stack_step(&gstack, c);
+                CGContextRotateCTM(ctx, (CGFloat)c->x);
+                break;
+            case BLOOD_DRAW_SCALE:
+                gstate_stack_step(&gstack, c);
+                CGContextScaleCTM(ctx, (CGFloat)c->x, (CGFloat)c->y);
+                break;
+            case BLOOD_DRAW_SET_OPACITY: {
+                if (gstack.items[gstack.depth].has_layer) {
+                    CGContextEndTransparencyLayer(ctx);
+                    CGContextSetAlpha(ctx, 1.0);
+                    gstack.items[gstack.depth].has_layer = false;
+                }
+                gstate_stack_step(&gstack, c);
+                float alpha = gstack.items[gstack.depth].opacity;
+                if (alpha < 0.999f) {
+                    CGContextSetAlpha(ctx, (CGFloat)alpha);
+                    CGContextBeginTransparencyLayer(ctx, NULL);
+                    gstack.items[gstack.depth].has_layer = true;
+                } else {
+                    CGContextSetAlpha(ctx, 1.0);
+                }
+                break;
+            }
+            case BLOOD_DRAW_REGISTER_FONT:
+                if (text && c->u1 > 0u && c->u0 < text_len) {
+                    uint32_t len = c->u1;
+                    if (c->u0 + len > text_len) len = text_len - c->u0;
+                    register_user_font(r, c->flags & 0x0Fu, text + c->u0, len);
+                }
                 break;
             case BLOOD_DRAW_SET_SHADOW: {
+                gstate_stack_step(&gstack, c);
                 CGFloat rgba[4];
                 unpack_rgba(c->color0, rgba);
                 if (rgba[3] <= 0.0) {
@@ -589,9 +932,11 @@ void blood_mac_canvas_draw(
                 break;
             }
             case BLOOD_DRAW_CLEAR_SHADOW:
+                gstate_stack_step(&gstack, c);
                 CGContextSetShadowWithColor(ctx, CGSizeZero, 0.0, NULL);
                 break;
             case BLOOD_DRAW_CLIP_RRECT:
+                gstate_stack_step(&gstack, c);
                 CGContextBeginPath(ctx);
                 add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0u);
                 CGContextClip(ctx);
@@ -600,6 +945,9 @@ void blood_mac_canvas_draw(
                 CGContextBeginPath(ctx);
                 add_rrect_path(ctx, c->x, c->y, c->w, c->h, c->radius, (c->flags & BLOOD_RRECT_BOTTOM_ONLY) != 0u);
                 fill_current_path_with_paint(r, ctx, c);
+                break;
+            case BLOOD_DRAW_FILL_PATTERN:
+                draw_fill_pattern_cmd(r, ctx, c);
                 break;
             case BLOOD_DRAW_STROKE_RRECT: {
                 CGFloat rgba[4];
@@ -685,7 +1033,33 @@ void blood_mac_canvas_draw(
                 break;
         }
     }
+
+    /* Safely close any unbalanced opacity layers / save states */
+    while (gstack.depth >= 0) {
+        if (gstack.items[gstack.depth].has_layer) {
+            CGContextEndTransparencyLayer(ctx);
+            gstack.items[gstack.depth].has_layer = false;
+        }
+        if (gstack.depth > 0) {
+            CGContextRestoreGState(ctx);
+        }
+        gstack.depth--;
+    }
     CGContextRestoreGState(ctx);
+}
+
+void blood_mac_canvas_draw(
+    BloodMacCanvasCtx    *r,
+    CGContextRef          ctx,
+    const CGRect         *clip_rect,
+    const BloodDrawCmdV1 *cmds, uint32_t cmds_len,
+    const BloodPathSegV1 *segs, uint32_t segs_len,
+    const uint8_t        *text, uint32_t text_len
+) {
+    blood_mac_canvas_draw_rects(
+        r, ctx, clip_rect, clip_rect ? 1u : 0u,
+        cmds, cmds_len, segs, segs_len, text, text_len
+    );
 }
 
 /* ========================================================================= */
@@ -727,7 +1101,7 @@ static bool cmd_equal_deep(
         || a->gx0 != b->gx0 || a->gy0 != b->gy0 || a->gx1 != b->gx1 || a->gy1 != b->gy1) {
         return false;
     }
-    if (a->op == BLOOD_DRAW_TEXT) {
+    if (a->op == BLOOD_DRAW_TEXT || a->op == BLOOD_DRAW_REGISTER_FONT) {
         if (a->u0 + a->u1 > tal || b->u0 + b->u1 > tbl) return false;
         return memcmp(ta + a->u0, tb + b->u0, a->u1) == 0;
     }
@@ -800,6 +1174,292 @@ static void save_prev_stream(
     s->has_prev      = true;
 }
 
+static inline void dirty_list_set_full(BloodDirtyRectList *list, CGRect full) {
+    list->rects[0]     = full;
+    list->count        = CGRectIsEmpty(full) ? 0u : 1u;
+    list->full_repaint = true;
+}
+
+/* Inserts an already-padded rect, coalescing transitively with any overlapping/adjacent rect. */
+static void dirty_list_merge_into(BloodDirtyRectList *list, CGRect r) {
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        CGRect probe = CGRectInset(r, -4.0, -4.0);
+        for (uint32_t i = 0u; i < list->count; ++i) {
+            if (CGRectIntersectsRect(probe, list->rects[i])) {
+                r = CGRectUnion(r, list->rects[i]);
+                list->rects[i] = list->rects[list->count - 1u];
+                list->count--;
+                merged = true;
+                break;
+            }
+        }
+    }
+    list->rects[list->count++] = r;
+}
+
+/* Inserts a dirty rect, padding by 4pt and coalescing overlapping/adjacent rects into a disjoint list.
+ * Falls back to full bounds if > BLOOD_DIRTY_RECT_MAX (16) truly disjoint regions would be required. */
+static void dirty_list_add(BloodDirtyRectList *list, CGRect raw, CGRect full) {
+    if (list->full_repaint || CGRectIsNull(raw) || CGRectIsEmpty(raw)) return;
+    CGRect r = CGRectIntersection(CGRectIntegral(CGRectInset(raw, -4.0, -4.0)), full);
+    if (CGRectIsEmpty(r)) return;
+
+    /* Coalesce transitively with any overlapping or adjacent (<= 4pt) existing rect. */
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        CGRect probe = CGRectInset(r, -4.0, -4.0);
+        for (uint32_t i = 0u; i < list->count; ++i) {
+            if (CGRectIntersectsRect(probe, list->rects[i])) {
+                r = CGRectUnion(r, list->rects[i]);
+                list->rects[i] = list->rects[list->count - 1u];
+                list->count--;
+                merged = true;
+                break;
+            }
+        }
+    }
+
+    if (list->count >= BLOOD_DIRTY_RECT_MAX) {
+        /* Before giving up to a full-canvas repaint, try coalescing the tightest nearby pair
+         * (e.g. small animated particles along a thin meter/tube band) if doing so wastes <= 2048 px^2. */
+        double best_waste = 1e18;
+        int best_i = -1;
+        int best_j = -1; /* -1 means merge `r` with `list->rects[best_i]` */
+        for (uint32_t i = 0u; i < list->count; ++i) {
+            CGRect ri = list->rects[i];
+            double ai = (double)ri.size.width * (double)ri.size.height;
+            double ar = (double)r.size.width * (double)r.size.height;
+            CGRect ur = CGRectUnion(ri, r);
+            double wr = (double)ur.size.width * (double)ur.size.height - ai - ar;
+            if (wr < best_waste) {
+                best_waste = wr;
+                best_i = (int)i;
+                best_j = -1;
+            }
+            for (uint32_t j = i + 1u; j < list->count; ++j) {
+                CGRect rj = list->rects[j];
+                double aj = (double)rj.size.width * (double)rj.size.height;
+                CGRect uij = CGRectUnion(ri, rj);
+                double wij = (double)uij.size.width * (double)uij.size.height - ai - aj;
+                if (wij < best_waste) {
+                    best_waste = wij;
+                    best_i = (int)i;
+                    best_j = (int)j;
+                }
+            }
+        }
+        if (best_i >= 0 && best_waste <= 2048.0) {
+            if (best_j < 0) {
+                CGRect merged_ir = CGRectUnion(list->rects[best_i], r);
+                list->rects[best_i] = list->rects[list->count - 1u];
+                list->count--;
+                dirty_list_merge_into(list, merged_ir);
+                return;
+            } else {
+                CGRect merged_ij = CGRectUnion(list->rects[best_i], list->rects[best_j]);
+                /* Remove higher index first so indices stay valid */
+                list->rects[best_j] = list->rects[list->count - 1u];
+                list->count--;
+                list->rects[best_i] = list->rects[list->count - 1u];
+                list->count--;
+                dirty_list_merge_into(list, merged_ij);
+                dirty_list_merge_into(list, r);
+                return;
+            }
+        }
+        dirty_list_set_full(list, full);
+        return;
+    }
+    list->rects[list->count++] = r;
+}
+
+static void dirty_list_add_cmd(
+    BloodDirtyRectList   *list,
+    const BloodDrawCmdV1 *c,
+    const BloodPathSegV1 *segs,
+    uint32_t              segs_len,
+    const GStateEntry    *st,
+    CGRect                full
+) {
+    if (list->full_repaint) return;
+    if (is_draw_op(c->op)) {
+        dirty_list_add(list, cmd_bounds_in_state(c, segs, segs_len, st), full);
+    } else if (c->op == BLOOD_DRAW_CLIP_RRECT) {
+        CGRect cr = CGRectMake(c->x, c->y, c->w, c->h);
+        if (st->has_transform) cr = CGRectApplyAffineTransform(cr, st->ctm);
+        dirty_list_add(list, cr, full);
+    } else if (c->op == BLOOD_DRAW_REGISTER_FONT) {
+        dirty_list_set_full(list, full);
+    }
+}
+
+static void dirty_list_finalize(BloodDirtyRectList *list, CGRect full) {
+    if (list->full_repaint || list->count == 0u) return;
+    double full_area = (double)full.size.width * (double)full.size.height;
+    if (full_area <= 0.0) return;
+    double dirty_area = 0.0;
+    for (uint32_t i = 0u; i < list->count; ++i) {
+        dirty_area += (double)list->rects[i].size.width * (double)list->rects[i].size.height;
+    }
+    if (dirty_area > full_area * 0.55) {
+        dirty_list_set_full(list, full);
+    }
+}
+
+void blood_mac_compute_dirty_rects(
+    const BloodDrawCmdV1 *prev_cmds, uint32_t prev_cmds_len,
+    const BloodPathSegV1 *prev_segs, uint32_t prev_segs_len,
+    const uint8_t        *prev_text, uint32_t prev_text_len,
+    const BloodDrawCmdV1 *cmds,      uint32_t cmds_len,
+    const BloodPathSegV1 *segs,      uint32_t segs_len,
+    const uint8_t        *text,      uint32_t text_len,
+    uint32_t              logical_w, uint32_t logical_h,
+    BloodDirtyRectList   *out_list
+) {
+    if (!out_list) return;
+    memset(out_list, 0, sizeof(*out_list));
+    CGRect full = CGRectMake(0.0, 0.0, (CGFloat)logical_w, (CGFloat)logical_h);
+
+    if (!prev_cmds || !cmds || logical_w == 0u || logical_h == 0u) {
+        dirty_list_set_full(out_list, full);
+        return;
+    }
+
+    if (cmds_len == prev_cmds_len) {
+        GStateStack cur_st, prev_st;
+        gstate_stack_init(&cur_st);
+        gstate_stack_init(&prev_st);
+        for (uint32_t i = 0u; i < cmds_len && !out_list->full_repaint; ++i) {
+            const GStateEntry *ta_pre = gstate_stack_top(&cur_st);
+            const GStateEntry *tb_pre = gstate_stack_top(&prev_st);
+            bool cmd_diff = !cmd_equal_deep(
+                &cmds[i], segs, segs_len, text, text_len,
+                &prev_cmds[i], prev_segs, prev_segs_len, prev_text, prev_text_len
+            );
+            bool st_diff = (cur_st.depth != prev_st.depth) || !gstate_visual_equal(ta_pre, tb_pre);
+
+            if (cmd_diff || (st_diff && (is_draw_op(cmds[i].op) || is_draw_op(prev_cmds[i].op)))) {
+                if (cmd_diff && (cmds[i].op == BLOOD_DRAW_SAVE || cmds[i].op == BLOOD_DRAW_RESTORE
+                                 || prev_cmds[i].op == BLOOD_DRAW_SAVE || prev_cmds[i].op == BLOOD_DRAW_RESTORE)) {
+                    dirty_list_set_full(out_list, full);
+                    break;
+                }
+                dirty_list_add_cmd(out_list, &cmds[i], segs, segs_len, ta_pre, full);
+                dirty_list_add_cmd(out_list, &prev_cmds[i], prev_segs, prev_segs_len, tb_pre, full);
+            }
+            gstate_stack_step(&cur_st, &cmds[i]);
+            gstate_stack_step(&prev_st, &prev_cmds[i]);
+        }
+        dirty_list_finalize(out_list, full);
+        return;
+    }
+
+    /* Different command counts: prefix + suffix skip with bounded lookahead resync
+     * so simultaneous disjoint edits + insertions (e.g. hover outline + header badge)
+     * produce disjoint tight dirty rects instead of a single giant union! */
+    uint32_t min_len = cmds_len < prev_cmds_len ? cmds_len : prev_cmds_len;
+    uint32_t pref = 0u;
+    while (pref < min_len && cmd_equal_deep(
+        &cmds[pref], segs, segs_len, text, text_len,
+        &prev_cmds[pref], prev_segs, prev_segs_len, prev_text, prev_text_len)) {
+        pref++;
+    }
+    uint32_t suff = 0u;
+    while (suff < (min_len - pref) && cmd_equal_deep(
+        &cmds[cmds_len - 1u - suff], segs, segs_len, text, text_len,
+        &prev_cmds[prev_cmds_len - 1u - suff], prev_segs, prev_segs_len, prev_text, prev_text_len)) {
+        suff++;
+    }
+
+    GStateStack cur_st, prev_st;
+    gstate_stack_init(&cur_st);
+    gstate_stack_init(&prev_st);
+    for (uint32_t i = 0u; i < pref; ++i) {
+        gstate_stack_step(&cur_st, &cmds[i]);
+        gstate_stack_step(&prev_st, &prev_cmds[i]);
+    }
+
+    uint32_t end_a = cmds_len - suff;
+    uint32_t end_b = prev_cmds_len - suff;
+    uint32_t ia = pref;
+    uint32_t ib = pref;
+
+    while ((ia < end_a || ib < end_b) && !out_list->full_repaint) {
+        if (ia < end_a && ib < end_b
+            && cur_st.depth == prev_st.depth
+            && gstate_visual_equal(gstate_stack_top(&cur_st), gstate_stack_top(&prev_st))
+            && cmd_equal_deep(
+                &cmds[ia], segs, segs_len, text, text_len,
+                &prev_cmds[ib], prev_segs, prev_segs_len, prev_text, prev_text_len)) {
+            gstate_stack_step(&cur_st, &cmds[ia]);
+            gstate_stack_step(&prev_st, &prev_cmds[ib]);
+            ia++;
+            ib++;
+            continue;
+        }
+
+        /* Try small lookahead resync for localized insertion in `cmds` or deletion from `prev_cmds`. */
+        uint32_t found_a = 0u;
+        uint32_t found_b = 0u;
+        if (ia < end_a && ib < end_b) {
+            uint32_t max_k = BLOOD_DIFF_RESYNC_WIN;
+            for (uint32_t k = 1u; k <= max_k; ++k) {
+                if (ia + k < end_a && cmd_equal_deep(
+                        &cmds[ia + k], segs, segs_len, text, text_len,
+                        &prev_cmds[ib], prev_segs, prev_segs_len, prev_text, prev_text_len)) {
+                    found_a = k;
+                    break;
+                }
+                if (ib + k < end_b && cmd_equal_deep(
+                        &cmds[ia], segs, segs_len, text, text_len,
+                        &prev_cmds[ib + k], prev_segs, prev_segs_len, prev_text, prev_text_len)) {
+                    found_b = k;
+                    break;
+                }
+            }
+        }
+
+        if (found_a > 0u) {
+            for (uint32_t k = 0u; k < found_a && !out_list->full_repaint; ++k) {
+                dirty_list_add_cmd(out_list, &cmds[ia], segs, segs_len, gstate_stack_top(&cur_st), full);
+                gstate_stack_step(&cur_st, &cmds[ia]);
+                ia++;
+            }
+        } else if (found_b > 0u) {
+            for (uint32_t k = 0u; k < found_b && !out_list->full_repaint; ++k) {
+                dirty_list_add_cmd(out_list, &prev_cmds[ib], prev_segs, prev_segs_len, gstate_stack_top(&prev_st), full);
+                gstate_stack_step(&prev_st, &prev_cmds[ib]);
+                ib++;
+            }
+        } else if (ia < end_a && ib < end_b) {
+            dirty_list_add_cmd(out_list, &cmds[ia], segs, segs_len, gstate_stack_top(&cur_st), full);
+            dirty_list_add_cmd(out_list, &prev_cmds[ib], prev_segs, prev_segs_len, gstate_stack_top(&prev_st), full);
+            gstate_stack_step(&cur_st, &cmds[ia]);
+            gstate_stack_step(&prev_st, &prev_cmds[ib]);
+            ia++;
+            ib++;
+        } else if (ia < end_a) {
+            dirty_list_add_cmd(out_list, &cmds[ia], segs, segs_len, gstate_stack_top(&cur_st), full);
+            gstate_stack_step(&cur_st, &cmds[ia]);
+            ia++;
+        } else {
+            dirty_list_add_cmd(out_list, &prev_cmds[ib], prev_segs, prev_segs_len, gstate_stack_top(&prev_st), full);
+            gstate_stack_step(&prev_st, &prev_cmds[ib]);
+            ib++;
+        }
+    }
+
+    if (!out_list->full_repaint
+        && (cur_st.depth != prev_st.depth
+            || !gstate_visual_equal(gstate_stack_top(&cur_st), gstate_stack_top(&prev_st)))) {
+        dirty_list_set_full(out_list, full);
+    }
+    dirty_list_finalize(out_list, full);
+}
+
 float blood_mac_surface_update(
     BloodMacRetinaSurface *s,
     BloodMacCanvasCtx     *r,
@@ -808,105 +1468,40 @@ float blood_mac_surface_update(
     const uint8_t         *text, uint32_t text_len
 ) {
     if (!s || !r || !s->ctx) return 0.0f;
-    CGRect full = CGRectMake(0.0, 0.0, s->logical_w, s->logical_h);
-    CGRect dirty = CGRectNull;
 
-    if (!s->has_prev) {
-        dirty = full;
-    } else if (cmds_len == s->prev_cmds_len) {
-        ShadowStack cur_sh, prev_sh;
-        shadow_stack_init(&cur_sh);
-        shadow_stack_init(&prev_sh);
-        for (uint32_t i = 0; i < cmds_len; ++i) {
-            shadow_stack_step(&cur_sh, &cmds[i]);
-            shadow_stack_step(&prev_sh, &s->prev_cmds[i]);
-            ShadowState sa = shadow_stack_top(&cur_sh);
-            ShadowState sb = shadow_stack_top(&prev_sh);
-            bool cmd_diff = !cmd_equal_deep(&cmds[i], segs, segs_len, text, text_len,
-                                            &s->prev_cmds[i], s->prev_segs, s->prev_segs_len, s->prev_text, s->prev_text_len);
-            bool sh_diff = !shadow_state_equal(sa, sb);
-            if (cmd_diff || (sh_diff && (is_draw_op(cmds[i].op) || is_draw_op(s->prev_cmds[i].op)))) {
-                if (is_draw_op(cmds[i].op)) {
-                    CGRect ba = expand_bounds_for_shadow(cmd_bounds(&cmds[i], segs, segs_len), sa);
-                    dirty = CGRectUnion(dirty, ba);
-                } else if (cmds[i].op == BLOOD_DRAW_CLIP_RRECT || cmds[i].op == BLOOD_DRAW_SAVE || cmds[i].op == BLOOD_DRAW_RESTORE) {
-                    dirty = full;
-                    break;
-                }
-                if (is_draw_op(s->prev_cmds[i].op)) {
-                    CGRect bb = expand_bounds_for_shadow(cmd_bounds(&s->prev_cmds[i], s->prev_segs, s->prev_segs_len), sb);
-                    dirty = CGRectUnion(dirty, bb);
-                } else if (s->prev_cmds[i].op == BLOOD_DRAW_CLIP_RRECT || s->prev_cmds[i].op == BLOOD_DRAW_SAVE || s->prev_cmds[i].op == BLOOD_DRAW_RESTORE) {
-                    dirty = full;
-                    break;
-                }
-            }
-        }
-    } else {
-        /* Shadow-aware prefix + suffix diff so inserting/removing a hover outline or LED glow
-         * only repaints that widget and its shadow halo! */
-        uint32_t min_len = cmds_len < s->prev_cmds_len ? cmds_len : s->prev_cmds_len;
-        uint32_t pref = 0u;
-        while (pref < min_len && cmd_equal_deep(
-            &cmds[pref], segs, segs_len, text, text_len,
-            &s->prev_cmds[pref], s->prev_segs, s->prev_segs_len, s->prev_text, s->prev_text_len)) {
-            pref++;
-        }
-        uint32_t suff = 0u;
-        while (suff < (min_len - pref) && cmd_equal_deep(
-            &cmds[cmds_len - 1u - suff], segs, segs_len, text, text_len,
-            &s->prev_cmds[s->prev_cmds_len - 1u - suff], s->prev_segs, s->prev_segs_len, s->prev_text, s->prev_text_len)) {
-            suff++;
-        }
-        ShadowStack cur_sh, prev_sh;
-        shadow_stack_init(&cur_sh);
-        shadow_stack_init(&prev_sh);
-        for (uint32_t i = 0; i < pref; ++i) {
-            shadow_stack_step(&cur_sh, &cmds[i]);
-            shadow_stack_step(&prev_sh, &s->prev_cmds[i]);
-        }
-        for (uint32_t i = pref; i < cmds_len - suff; ++i) {
-            shadow_stack_step(&cur_sh, &cmds[i]);
-            if (is_draw_op(cmds[i].op)) {
-                CGRect b = expand_bounds_for_shadow(cmd_bounds(&cmds[i], segs, segs_len), shadow_stack_top(&cur_sh));
-                dirty = CGRectUnion(dirty, b);
-            } else if (cmds[i].op == BLOOD_DRAW_CLIP_RRECT) {
-                dirty = CGRectUnion(dirty, CGRectMake(cmds[i].x, cmds[i].y, cmds[i].w, cmds[i].h));
-            }
-        }
-        for (uint32_t i = pref; i < s->prev_cmds_len - suff; ++i) {
-            shadow_stack_step(&prev_sh, &s->prev_cmds[i]);
-            if (is_draw_op(s->prev_cmds[i].op)) {
-                CGRect b = expand_bounds_for_shadow(cmd_bounds(&s->prev_cmds[i], s->prev_segs, s->prev_segs_len), shadow_stack_top(&prev_sh));
-                dirty = CGRectUnion(dirty, b);
-            } else if (s->prev_cmds[i].op == BLOOD_DRAW_CLIP_RRECT) {
-                dirty = CGRectUnion(dirty, CGRectMake(s->prev_cmds[i].x, s->prev_cmds[i].y, s->prev_cmds[i].w, s->prev_cmds[i].h));
-            }
-        }
-        /* If an active shadow or gstate stack depth differs entering the shared suffix, repaint full. */
-        if (cur_sh.depth != prev_sh.depth || !shadow_state_equal(shadow_stack_top(&cur_sh), shadow_stack_top(&prev_sh))) {
-            dirty = full;
-        }
-    }
+    BloodDirtyRectList dirty;
+    blood_mac_compute_dirty_rects(
+        s->has_prev ? s->prev_cmds : NULL, s->has_prev ? s->prev_cmds_len : 0u,
+        s->has_prev ? s->prev_segs : NULL, s->has_prev ? s->prev_segs_len : 0u,
+        s->has_prev ? s->prev_text : NULL, s->has_prev ? s->prev_text_len : 0u,
+        cmds, cmds_len,
+        segs, segs_len,
+        text, text_len,
+        s->logical_w, s->logical_h,
+        &dirty
+    );
 
-    if (CGRectIsNull(dirty) || CGRectIsEmpty(dirty)) {
-        save_prev_stream(s, cmds, cmds_len, segs, segs_len, text, text_len);
-        return 0.0f;
-    }
-
-    dirty = CGRectIntersection(CGRectIntegral(CGRectInset(dirty, -4.0, -4.0)), full);
-    if (CGRectIsEmpty(dirty)) {
+    if (dirty.count == 0u) {
         save_prev_stream(s, cmds, cmds_len, segs, segs_len, text, text_len);
         return 0.0f;
     }
 
     CGContextSaveGState(s->ctx);
-    CGContextClipToRect(s->ctx, dirty);
-    blood_mac_canvas_draw(r, s->ctx, &dirty, cmds, cmds_len, segs, segs_len, text, text_len);
+    CGContextClipToRects(s->ctx, dirty.rects, (size_t)dirty.count);
+    blood_mac_canvas_draw_rects(
+        r, s->ctx,
+        dirty.full_repaint ? NULL : dirty.rects,
+        dirty.full_repaint ? 0u : dirty.count,
+        cmds, cmds_len, segs, segs_len, text, text_len
+    );
     CGContextRestoreGState(s->ctx);
 
+    double total_area = 0.0;
+    for (uint32_t i = 0u; i < dirty.count; ++i) {
+        total_area += (double)dirty.rects[i].size.width * (double)dirty.rects[i].size.height;
+    }
     save_prev_stream(s, cmds, cmds_len, segs, segs_len, text, text_len);
-    return (float)(dirty.size.width * dirty.size.height);
+    return (float)total_area;
 }
 
 CGImageRef blood_mac_surface_create_image(BloodMacRetinaSurface *s) {

@@ -101,6 +101,53 @@ pub fn ParamSpec.linear(
     }
 }
 
+/// Convenience builder for discrete integer stepped parameters (`scale: .Stepped`, `decimals: 0`).
+pub fn ParamSpec.stepped(
+    id: u32,
+    symbol: str,
+    name: str,
+    group: str,
+    min: f64,
+    max: f64,
+    default_plain: f64,
+    unit: UnitKind,
+) -> ParamSpec
+    requires id <= MAX_HOST_PARAM_ID
+{
+    let d = std.f64.round(blood_dsp_core.math.clamp_f64(default_plain, min, max))
+    let default_clean = if d == 0.0 { 0.0 } else { d }
+    ParamSpec {
+        id
+        symbol: symbol.clone()
+        name: name.clone()
+        group: group.clone()
+        min
+        max
+        default_plain: default_clean
+        scale: .Stepped
+        unit
+        custom_unit: ""
+        scope: .Sound
+        modulatable: false
+        is_bypass: false
+        display_scale: 1.0
+        decimals: 0u8
+        flags: FLAG_AUTOMATABLE
+        poly_mod_slot: -1i16
+        version_added: 1u16
+        enum_labels: Vec.new<str>()
+    }
+}
+
+pub fn ParamSpec.is_discrete(spec: ParamSpec) -> bool {
+    match spec.scale {
+        .Stepped => true
+        .Toggle => true
+        .Enum { .. } => true
+        _ => false
+    }
+}
+
 pub fn ParamSpec.bypass(id: u32, symbol: str, name: str) -> ParamSpec
     requires id <= MAX_HOST_PARAM_ID
 {
@@ -139,61 +186,91 @@ pub struct RemoteControlPage {
     pub is_for_preset: bool
 }
 
+/// Clamps `plain` to the parameter's legal range and snaps discrete scales
+/// (`.Stepped`, `.Toggle`, `.Enum`) to their exact integer step (canonicalizing `-0.0` -> `+0.0`).
+pub fn snap_plain(spec: ParamSpec, plain: f64) -> f64 {
+    let snapped = match spec.scale {
+        .Stepped => {
+            let clamped = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+            blood_dsp_core.math.clamp_f64(std.f64.round(clamped), spec.min, spec.max)
+        }
+        .Toggle => {
+            let clamped = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+            if clamped >= 0.5 { 1.0 } else { 0.0 }
+        }
+        .Enum { count } => {
+            if count <= 1u32 {
+                0.0
+            } else {
+                let hi = (count - 1u32).to_f64()
+                let clamped = blood_dsp_core.math.clamp_f64(plain, 0.0, hi)
+                blood_dsp_core.math.clamp_f64(std.f64.round(clamped), 0.0, hi)
+            }
+        }
+        _ => blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    }
+    if snapped == 0.0 { 0.0 } else { snapped }
+}
+
 /// Bijective plain -> normalized `[0.0, 1.0]` conversion across all 7 scaling curves.
 pub fn normalize_plain(spec: ParamSpec, plain: f64) -> f64 {
-    let clamped = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
-    let span = spec.max - spec.min
-    if !(span > 0.0) { return 0.0 }
+    let clamped = snap_plain(spec, plain)
     match spec.scale {
-        .Linear => blood_dsp_core.math.clamp_f64((clamped - spec.min) / span, 0.0, 1.0)
-        .Logarithmic => {
-            if !(spec.min > 0.0) { return (clamped - spec.min) / span }
-            let ratio = spec.max / spec.min
-            let norm = std.f64.ln(clamped / spec.min) / std.f64.ln(ratio)
-            blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
-        }
-        .Power { exponent } => {
-            let lin = blood_dsp_core.math.clamp_f64((clamped - spec.min) / span, 0.0, 1.0)
-            if !(exponent > 0.0) { return lin }
-            blood_dsp_core.math.clamp_f64(std.f64.pow(lin, 1.0 / exponent), 0.0, 1.0)
-        }
-        .ExpOctaves { octaves } => {
-            if !(spec.min > 0.0) || !(octaves > 0.0) { return (clamped - spec.min) / span }
-            let norm = std.f64.log2(clamped / spec.min) / octaves
-            blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
-        }
-        .Stepped => {
-            let rounded = std.f64.round(clamped)
-            blood_dsp_core.math.clamp_f64((rounded - spec.min) / span, 0.0, 1.0)
-        }
         .Toggle => if clamped >= 0.5 { 1.0 } else { 0.0 }
         .Enum { count } => {
             if count <= 1u32 { return 0.0 }
-            let idx = std.f64.round(clamped)
-            blood_dsp_core.math.clamp_f64(idx / (count - 1u32).to_f64(), 0.0, 1.0)
+            blood_dsp_core.math.clamp_f64(clamped / (count - 1u32).to_f64(), 0.0, 1.0)
+        }
+        _ => {
+            let span = spec.max - spec.min
+            if !(span > 0.0) { return 0.0 }
+            match spec.scale {
+                .Linear => blood_dsp_core.math.clamp_f64((clamped - spec.min) / span, 0.0, 1.0)
+                .Logarithmic => {
+                    if !(spec.min > 0.0) { return (clamped - spec.min) / span }
+                    let ratio = spec.max / spec.min
+                    let norm = std.f64.ln(clamped / spec.min) / std.f64.ln(ratio)
+                    blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
+                }
+                .Power { exponent } => {
+                    let lin = blood_dsp_core.math.clamp_f64((clamped - spec.min) / span, 0.0, 1.0)
+                    if !(exponent > 0.0) { return lin }
+                    blood_dsp_core.math.clamp_f64(std.f64.pow(lin, 1.0 / exponent), 0.0, 1.0)
+                }
+                .ExpOctaves { octaves } => {
+                    if !(spec.min > 0.0) || !(octaves > 0.0) { return (clamped - spec.min) / span }
+                    let norm = std.f64.log2(clamped / spec.min) / octaves
+                    blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
+                }
+                .Stepped => blood_dsp_core.math.clamp_f64((clamped - spec.min) / span, 0.0, 1.0)
+                _ => 0.0
+            }
         }
     }
 }
 
 /// Bijective normalized `[0.0, 1.0]` -> plain physical value across all 7 scaling curves.
+/// Snaps `.Stepped`, `.Toggle`, and `.Enum` via `snap_plain` (`std.f64.round`) so discrete
+/// values round-trip bit-exactly across `ParamStore`'s normalized `f32` storage.
 pub fn denormalize_norm(spec: ParamSpec, norm: f64) -> f64 {
     let n = blood_dsp_core.math.clamp_f64(norm, 0.0, 1.0)
     let span = spec.max - spec.min
-    match spec.scale {
+    let raw = match spec.scale {
         .Linear => spec.min + span * n
         .Logarithmic => {
-            if !(spec.min > 0.0) { return spec.min + span * n }
-            spec.min * std.f64.pow(spec.max / spec.min, n)
+            if !(spec.min > 0.0) { spec.min + span * n }
+            else { spec.min * std.f64.pow(spec.max / spec.min, n) }
         }
         .Power { exponent } => spec.min + span * std.f64.pow(n, exponent)
         .ExpOctaves { octaves } => spec.min * std.f64.pow(2.0, octaves * n)
-        .Stepped => blood_dsp_core.math.clamp_f64(std.f64.round(spec.min + span * n), spec.min, spec.max)
+        .Stepped => spec.min + span * n
         .Toggle => if n >= 0.5 { 1.0 } else { 0.0 }
         .Enum { count } => {
-            if count <= 1u32 { return 0.0 }
-            blood_dsp_core.math.clamp_f64(std.f64.round(n * (count - 1u32).to_f64()), 0.0, (count - 1u32).to_f64())
+            if count <= 1u32 { 0.0 }
+            else { n * (count - 1u32).to_f64() }
         }
     }
+    snap_plain(spec, raw)
 }
 
 /// Immutable parameter registry mapping stable host `id` -> dense `slot` index in O(1)/O(N).

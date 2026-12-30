@@ -30,6 +30,17 @@ export const BLOOD_DRAW_STROKE_PATH   = 10;
 export const BLOOD_DRAW_TEXT          = 11;
 export const BLOOD_DRAW_SET_SHADOW    = 12;
 export const BLOOD_DRAW_CLEAR_SHADOW  = 13;
+export const BLOOD_DRAW_TRANSLATE     = 14;
+export const BLOOD_DRAW_ROTATE        = 15;
+export const BLOOD_DRAW_SCALE         = 16;
+export const BLOOD_DRAW_SET_OPACITY   = 17;
+export const BLOOD_DRAW_FILL_PATTERN  = 18;
+export const BLOOD_DRAW_REGISTER_FONT = 19;
+
+export const BLOOD_PATTERN_SCANLINES  = 0;
+export const BLOOD_PATTERN_DIAGONAL   = 1;
+export const BLOOD_PATTERN_DOTS       = 2;
+export const BLOOD_PATTERN_CROSSHATCH = 3;
 
 export const BLOOD_PAINT_SOLID  = 0;
 export const BLOOD_PAINT_LINEAR = 1;
@@ -52,6 +63,7 @@ export const BLOOD_PTR_MOVE         = 3;
 export const BLOOD_PTR_SCROLL       = 4;
 export const BLOOD_PTR_RIGHT_DOWN   = 5;
 export const BLOOD_PTR_DOUBLE_CLICK = 6;
+export const BLOOD_PTR_LEAVE        = 7;
 
 export const BLOOD_KEY_CHAR      = 0;
 export const BLOOD_KEY_BACKSPACE = 1;
@@ -62,6 +74,9 @@ export const BLOOD_KEY_DOWN      = 5;
 export const BLOOD_KEY_LEFT      = 6;
 export const BLOOD_KEY_RIGHT     = 7;
 export const BLOOD_KEY_TAB       = 8;
+export const BLOOD_KEY_DELETE    = 9;
+export const BLOOD_KEY_HOME      = 10;
+export const BLOOD_KEY_END       = 11;
 
 export const BLOOD_FILE_ACTION_NONE        = 0;
 export const BLOOD_FILE_ACTION_IMPORT_SYX  = 1;
@@ -85,7 +100,57 @@ const FONT_SLOTS = [
   { weight: "500", style: "",       family: "'BloodMono', 'JetBrains Mono', ui-monospace, monospace" },
   { weight: "700", style: "",       family: "'BloodMono', 'JetBrains Mono', ui-monospace, monospace" },
   { weight: "400", style: "",       family: "'BloodVT323', 'VT323', ui-monospace, monospace" },
+  { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" }, // USER_0 (11)
+  { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" }, // USER_1 (12)
+  { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" }, // USER_2 (13)
+  { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" }, // USER_3 (14)
+  { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" }, // slot 15
 ];
+
+function drawPatternRect(ctx, x, y, w, h, radius, bottomOnly, fgColor, bgColor, patternKind, spacing, lineW) {
+  if (w <= 0 || h <= 0) return;
+  const sp = Math.max(2, spacing || 4);
+  const lw = Math.max(0.5, lineW || 1);
+  ctx.save();
+  addRoundedRectPath(ctx, x, y, w, h, radius, bottomOnly);
+  if (((bgColor >>> 24) & 0xff) > 0) {
+    ctx.fillStyle = rgbaCss(bgColor);
+    ctx.fill();
+  }
+  ctx.clip();
+  ctx.strokeStyle = rgbaCss(fgColor);
+  ctx.fillStyle = rgbaCss(fgColor);
+  ctx.lineWidth = lw;
+  if (patternKind === BLOOD_PATTERN_SCANLINES) {
+    ctx.beginPath();
+    for (let py = y + sp * 0.5; py < y + h + sp; py += sp) {
+      ctx.moveTo(x, py);
+      ctx.lineTo(x + w, py);
+    }
+    ctx.stroke();
+  } else if (patternKind === BLOOD_PATTERN_DIAGONAL || patternKind === BLOOD_PATTERN_CROSSHATCH) {
+    ctx.beginPath();
+    for (let d = -h; d < w + h; d += sp) {
+      ctx.moveTo(x + d, y);
+      ctx.lineTo(x + d + h, y + h);
+      if (patternKind === BLOOD_PATTERN_CROSSHATCH) {
+        ctx.moveTo(x + d + h, y);
+        ctx.lineTo(x + d, y + h);
+      }
+    }
+    ctx.stroke();
+  } else if (patternKind === BLOOD_PATTERN_DOTS) {
+    const r = Math.max(0.5, lw * 0.5);
+    for (let py = y + sp * 0.5; py < y + h; py += sp) {
+      for (let px = x + sp * 0.5; px < x + w; px += sp) {
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+}
 
 const UTF8_DECODER = new TextDecoder("utf-8");
 const UTF8_ENCODER = new TextEncoder();
@@ -349,6 +414,35 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
           drawTextCmd(ctx, flags, color0, x, y, w, h, str);
         }
         break;
+      case BLOOD_DRAW_TRANSLATE:
+        ctx.translate(x, y);
+        break;
+      case BLOOD_DRAW_ROTATE:
+        ctx.rotate(x);
+        break;
+      case BLOOD_DRAW_SCALE:
+        ctx.scale(x, y);
+        break;
+      case BLOOD_DRAW_SET_OPACITY: {
+        const a = Math.max(0, Math.min(1, x));
+        ctx.globalAlpha = ctx.globalAlpha * a;
+        break;
+      }
+      case BLOOD_DRAW_FILL_PATTERN:
+        drawPatternRect(
+          ctx, x, y, w, h, radius, (flags & BLOOD_RRECT_BOTTOM_ONLY) !== 0,
+          color0, color1, u0, gx0, strokeW
+        );
+        break;
+      case BLOOD_DRAW_REGISTER_FONT:
+        if (textBytes && u1 > 0 && u0 + u1 <= textLen) {
+          const slot = flags & 0x0f;
+          const fam = UTF8_DECODER.decode(textBytes.subarray(u0, u0 + u1)).trim();
+          if (slot < FONT_SLOTS.length && fam) {
+            FONT_SLOTS[slot] = { weight: "400", style: "", family: `'${fam.replace(/'/g, "")}', 'BloodInter', system-ui, sans-serif` };
+          }
+        }
+        break;
       default:
         break;
     }
@@ -406,6 +500,9 @@ export class BloodCanvas2DHost {
     this._cursorPtr  = this.ex.blood_alloc(4, 4);
     this._midiPtr    = this.ex.blood_alloc(4, 1);
     this._paramValPtr = this.ex.blood_alloc(8, 8);
+    this.hasRtBlob = typeof this.ex.blood_dsp_v1_gui_set_rt_blob === "function";
+    this._rtBlobCap = 8192;
+    this._rtBlobInPtr = this.hasRtBlob ? this.ex.blood_alloc(this._rtBlobCap, 8) : 0;
     this.hasStateBytes = typeof this.ex.blood_dsp_v1_state_save_bytes === "function";
     if (this.hasStateBytes) {
       this._stateCap = 65536;
@@ -648,6 +745,25 @@ export class BloodCanvas2DHost {
     this.ex.blood_dsp_v1_gui_set_rt_status(this.sharedHandle, BigInt(statusBigInt), hitsU32 >>> 0);
   }
 
+  /**
+   * Injects a variable-length RT telemetry blob (up to 8192 bytes = 2048 floats) from AudioWorklet.
+   */
+  applyRtBlob(bytes) {
+    if (!this.hasRtBlob || !bytes) return false;
+    const src = bytes instanceof Uint8Array
+      ? bytes
+      : (ArrayBuffer.isView(bytes)
+          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : new Uint8Array(bytes));
+    const len = Math.min(src.byteLength, this._rtBlobCap);
+    if (len > 0) {
+      new Uint8Array(this.ex.memory.buffer, this._rtBlobInPtr, len).set(
+        len === src.byteLength ? src : src.subarray(0, len)
+      );
+    }
+    return this.ex.blood_dsp_v1_gui_set_rt_blob(this.sharedHandle, this._rtBlobInPtr, len) > 0;
+  }
+
   saveStateBytes() {
     if (!this.hasStateBytes) return null;
     if (this.ex.blood_dsp_v1_state_save_bytes(this.sharedHandle, this._statePtr, this._stateCap, this._stateLenPtr) <= 0) {
@@ -783,6 +899,12 @@ export class BloodCanvas2DHost {
       this._afterInteraction();
     }, sig);
 
+    c.addEventListener("pointerleave", (ev) => {
+      if (this._pointerDown) return;
+      this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_LEAVE, -1, -1, 0, this._mods(ev));
+      this.renderNow(false);
+    }, sig);
+
     c.addEventListener("contextmenu", (ev) => ev.preventDefault(), sig);
 
     c.addEventListener("wheel", (ev) => {
@@ -798,6 +920,9 @@ export class BloodCanvas2DHost {
       let kind = -1;
       let cp = 0;
       if (ev.key === "Backspace") kind = BLOOD_KEY_BACKSPACE;
+      else if (ev.key === "Delete") kind = BLOOD_KEY_DELETE;
+      else if (ev.key === "Home") kind = BLOOD_KEY_HOME;
+      else if (ev.key === "End") kind = BLOOD_KEY_END;
       else if (ev.key === "Enter") kind = BLOOD_KEY_ENTER;
       else if (ev.key === "Escape") kind = BLOOD_KEY_ESCAPE;
       else if (ev.key === "ArrowUp") kind = BLOOD_KEY_UP;

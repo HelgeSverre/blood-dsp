@@ -212,6 +212,15 @@ pub fn TripleWriter.empty<T>() -> TripleWriter<T> {
     TripleWriter<T> { pool_handles: [0u64, 0u64, 0u64], writer_slot: 0u64, sync: move sy }
 }
 
+/// Inert placeholder `TripleReader<T>` whose `try_read` always returns `false` cleanly.
+/// Allows constructing audio-side structs before attaching a real triple buffer pair.
+pub fn TripleReader.empty<T>() -> TripleReader<T> {
+    let sy = std.sync.Shared.new(TripleSync {
+        shared_idx_dirty: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    })
+    TripleReader<T> { pool_handles: [0u64, 0u64, 0u64], reader_slot: 2u64, sync: move sy }
+}
+
 /// Publishes `val` into the writer's private slot and atomically swaps with the shared slot.
 pub fn TripleWriter.publish<T: std.Portable + std.Storable>(
     mut w: TripleWriter<T>,
@@ -254,6 +263,7 @@ pub fn TripleReader.try_read<T: std.Portable + std.Storable>(
     })
     r.reader_slot = prev >> 1u64
     let h = r.pool_handles[r.reader_slot]
+    if h == 0u64 { return false }
     match std.hot.try_box_ticket(h, key) {
         .Claimed(ticket) => {
             let (lease, val) = std.hot.box_open(move ticket)
@@ -280,6 +290,393 @@ pub fn TripleWriter.destroy_off_rt<T: std.Portable + std.Storable>(move w: Tripl
             let _ = std.hot.try_box_into_inner<T>(pool_handles[i])
         }
         i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 2d. Snapshot<T>: UI -> Audio wait-free latest-value-wins channel with generation
+//     Zero heap allocs and zero drops on RT `take_if_new` / `has_update`!
+// ============================================================================
+
+/// A snapshot value paired with the monotonic generation counter assigned at publish time.
+pub struct Snapshot<T> {
+    pub value: T
+    pub generation: u64
+}
+
+pub struct SnapshotEntry<T> {
+    pub value: Option<T>
+    pub generation: u64
+}
+
+pub struct SnapshotSync {
+    priv shared_idx_dirty: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv generation: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+pub linear struct SnapshotWriter<T> {
+    pub pool_handles: [u64; 3]
+    pub writer_slot: u64
+    pub key: std.hot.BoxKey<SnapshotEntry<T>>
+    priv gen: u64
+    priv sync: std.sync.Shared<SnapshotSync>
+}
+
+pub linear struct SnapshotReader<T> {
+    pub pool_handles: [u64; 3]
+    pub reader_slot: u64
+    pub key: std.hot.BoxKey<SnapshotEntry<T>>
+    priv last_gen: u64
+    priv sync: std.sync.Shared<SnapshotSync>
+}
+
+/// Creates a wait-free UI -> audio `Snapshot<T>` channel seeded with `initial` at generation 0.
+/// `has_update` starts `false` and `take_if_new` returns `.None` until `publish` is called.
+/// Each `publish(val)` increments `generation` by 1; multiple publishes before a read coalesce
+/// so the audio thread always receives the latest snapshot with zero heap allocations.
+pub fn snapshot_channel<T: std.Portable + std.Storable>(
+    move initial: T,
+) -> (SnapshotWriter<T>, SnapshotReader<T>) {
+    let key = std.hot.box_key<SnapshotEntry<T>>()
+    let handles: [u64; 3] = [0u64, 0u64, 0u64]
+    // Slot 0 (writer): empty; Slot 1 (shared): holds initial (clean, dirty=0); Slot 2 (reader): empty.
+    handles[0] = match std.hot.try_box_new_shared_with_key(SnapshotEntry<T> { value: .None, generation: 0u64 }, key) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    handles[1] = match std.hot.try_box_new_shared_with_key(SnapshotEntry<T> { value: .Some(move initial), generation: 0u64 }, key) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    handles[2] = match std.hot.try_box_new_shared_with_key(SnapshotEntry<T> { value: .None, generation: 0u64 }, key) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    let sy = std.sync.Shared.new(SnapshotSync {
+        shared_idx_dirty: std.sync.CachePadded.new(std.sync.Atomic.new(1u64 << 1u64))
+        generation: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    })
+    let w = SnapshotWriter<T> {
+        pool_handles: handles
+        writer_slot: 0u64
+        key
+        gen: 0u64
+        sync: std.sync.Shared.share(sy)
+    }
+    let r = SnapshotReader<T> {
+        pool_handles: handles
+        reader_slot: 2u64
+        key
+        last_gen: 0u64
+        sync: move sy
+    }
+    (move w, move r)
+}
+
+/// Inert placeholder `SnapshotWriter<T>`: `publish` returns `false`, `generation` is `0`.
+pub fn SnapshotWriter.empty<T: std.Portable + std.Storable>() -> SnapshotWriter<T> {
+    let sy = std.sync.Shared.new(SnapshotSync {
+        shared_idx_dirty: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        generation: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    })
+    SnapshotWriter<T> {
+        pool_handles: [0u64, 0u64, 0u64]
+        writer_slot: 0u64
+        key: std.hot.box_key<SnapshotEntry<T>>()
+        gen: 0u64
+        sync: move sy
+    }
+}
+
+/// Inert placeholder `SnapshotReader<T>`: `has_update` is `false`, `take_if_new` returns `.None`.
+pub fn SnapshotReader.empty<T: std.Portable + std.Storable>() -> SnapshotReader<T> {
+    let sy = std.sync.Shared.new(SnapshotSync {
+        shared_idx_dirty: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        generation: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    })
+    SnapshotReader<T> {
+        pool_handles: [0u64, 0u64, 0u64]
+        reader_slot: 2u64
+        key: std.hot.box_key<SnapshotEntry<T>>()
+        last_gen: 0u64
+        sync: move sy
+    }
+}
+
+/// Publishes a new snapshot on the UI/control thread (latest-value-wins).
+/// Any unread superseded snapshot is reclaimed here on the writer thread (never on RT).
+pub fn SnapshotWriter.publish<T: std.Portable + std.Storable>(
+    mut w: SnapshotWriter<T>,
+    move val: T,
+) -> bool {
+    let h = w.pool_handles[w.writer_slot]
+    if h == 0u64 { return false }
+    let next_gen = w.gen + 1u64
+    let ok = match std.hot.try_box_ticket(h, w.key) {
+        .Claimed(ticket) => {
+            let (lease, _old) = std.hot.box_open(move ticket)
+            std.hot.box_restore(move lease, SnapshotEntry<T> { value: .Some(move val), generation: next_gen })
+            true
+        }
+        .Invalid => false
+        .Busy => false
+    }
+    if !ok { return false }
+    w.gen = next_gen
+    let next_shared = (w.writer_slot << 1u64) | 1u64
+    let prev = std.sync.Shared.with(w.sync, { s =>
+        s.generation.value.store(next_gen, std.sync.Ordering.Release)
+        s.shared_idx_dirty.value.swap(next_shared, std.sync.Ordering.AcqRel)
+    })
+    w.writer_slot = prev >> 1u64
+    true
+}
+
+/// Returns the monotonic generation counter of the last published snapshot (`0` before first publish).
+pub fn SnapshotWriter.generation<T>(w: SnapshotWriter<T>) -> u64 {
+    w.gen
+}
+
+/// Wait-free O(1) check whether a newer snapshot is waiting for the audio thread.
+pub fn SnapshotReader.has_update<T>(r: SnapshotReader<T>) -> bool {
+    if r.pool_handles[0] == 0u64 { return false }
+    let cur = std.sync.Shared.with(r.sync, { s =>
+        s.shared_idx_dirty.value.load(std.sync.Ordering.Acquire)
+    })
+    (cur & 1u64) != 0u64
+}
+
+/// Returns the generation counter of the most recent snapshot consumed by this reader (`0` initially).
+pub fn SnapshotReader.last_generation<T>(r: SnapshotReader<T>) -> u64 {
+    r.last_gen
+}
+
+/// Wait-free audio-thread take: returns `.Some(Snapshot { value, generation })` iff a newer
+/// snapshot was published since the last take; `.None` otherwise. Zero heap allocations!
+pub fn SnapshotReader.take_with_gen<T: std.Portable + std.Storable>(
+    mut r: SnapshotReader<T>,
+) -> Option<Snapshot<T>> {
+    if r.pool_handles[0] == 0u64 { return .None }
+    let cur = std.sync.Shared.with(r.sync, { s =>
+        s.shared_idx_dirty.value.load(std.sync.Ordering.Relaxed)
+    })
+    if (cur & 1u64) == 0u64 { return .None }
+    let next_shared = r.reader_slot << 1u64
+    let prev = std.sync.Shared.with(r.sync, { s =>
+        s.shared_idx_dirty.value.swap(next_shared, std.sync.Ordering.AcqRel)
+    })
+    r.reader_slot = prev >> 1u64
+    let h = r.pool_handles[r.reader_slot]
+    if h == 0u64 { return .None }
+    match std.hot.try_box_ticket(h, r.key) {
+        .Claimed(ticket) => {
+            let (lease, entry) = std.hot.box_open(move ticket)
+            let SnapshotEntry { value, generation } = move entry
+            std.hot.box_restore(move lease, SnapshotEntry<T> { value: .None, generation: 0u64 })
+            match move value {
+                .Some(v) => {
+                    r.last_gen = generation
+                    .Some(Snapshot<T> { value: move v, generation })
+                }
+                .None => .None
+            }
+        }
+        .Invalid => .None
+        .Busy => .None
+    }
+}
+
+/// Wait-free audio-thread take: returns `.Some(val)` iff a newer snapshot was published, else `.None`.
+/// Zero heap allocations and zero drops on the audio thread!
+pub fn SnapshotReader.take_if_new<T: std.Portable + std.Storable>(
+    mut r: SnapshotReader<T>,
+) -> Option<T> {
+    match r.take_with_gen() {
+        .Some(snap) => {
+            let Snapshot { value, generation: _ } = move snap
+            .Some(move value)
+        }
+        .None => .None
+    }
+}
+
+pub fn SnapshotReader.close_off_rt<T>(move r: SnapshotReader<T>) {
+    let SnapshotReader { pool_handles: _, reader_slot: _, key: _, last_gen: _, sync } = move r
+    sync.release()
+}
+
+pub fn SnapshotWriter.destroy_off_rt<T: std.Portable + std.Storable>(move w: SnapshotWriter<T>) {
+    let SnapshotWriter { pool_handles, writer_slot: _, key: _, gen: _, sync } = move w
+    sync.release()
+    let i = 0u64
+    while i < 3u64 {
+        if pool_handles[i] != 0u64 {
+            let _ = std.hot.try_box_into_inner<SnapshotEntry<T>>(pool_handles[i])
+        }
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 2e. TraceRing: Fixed-capacity multi-channel atomic min/max decimated scope ring
+//     Atomic loads/stores only, zero mutexes, zero heap allocs on RT push/commit!
+// ============================================================================
+
+/// Multi-channel lock-free decimated min/max scope/trace ring buffer.
+/// Every cell packs `(min_f32, max_f32)` into one atomic `u64` word (zero torn reads),
+/// and per-channel write cursors publish via `Release` / `Acquire` ordering.
+/// All methods take an immutable `TraceRing` so it can be shared directly via `std.sync.Shared<TraceRing>`.
+pub struct TraceRing {
+    priv n_channels: u32
+    priv cap: u32
+    priv dec: u32
+    priv cells: Vec<std.sync.Atomic<u64>>
+    priv write_pos: Vec<std.sync.Atomic<u64>>
+    priv acc_min: Vec<std.sync.Atomic<u32>>
+    priv acc_max: Vec<std.sync.Atomic<u32>>
+    priv acc_count: Vec<std.sync.Atomic<u32>>
+}
+
+/// Allocates a multi-channel atomic trace ring off-RT.
+/// `channels`, `capacity`, and `decimation` are clamped to `>= 1`.
+pub fn TraceRing.new(channels: u32, capacity: u32, decimation: u32) -> TraceRing {
+    let ch = if channels > 0u32 { channels } else { 1u32 }
+    let cap = if capacity > 0u32 { capacity } else { 1u32 }
+    let dec = if decimation > 0u32 { decimation } else { 1u32 }
+    let ch_u = ch.to_u64()
+    let cap_u = cap.to_u64()
+    TraceRing {
+        n_channels: ch
+        cap
+        dec
+        cells: std.Vec.zeroed_atomic_u64(ch_u * cap_u)
+        write_pos: std.Vec.zeroed_atomic_u64(ch_u)
+        acc_min: std.Vec.zeroed_atomic_u32(ch_u)
+        acc_max: std.Vec.zeroed_atomic_u32(ch_u)
+        acc_count: std.Vec.zeroed_atomic_u32(ch_u)
+    }
+}
+
+pub fn TraceRing.channels(tr: TraceRing) -> u32 { tr.n_channels }
+pub fn TraceRing.capacity(tr: TraceRing) -> u32 { tr.cap }
+pub fn TraceRing.decimation(tr: TraceRing) -> u32 { tr.dec }
+
+/// Returns the total number of committed `(min, max)` cells written to channel `ch`.
+pub fn TraceRing.write_pos(tr: TraceRing, ch: u32) -> u64 {
+    if ch >= tr.n_channels { return 0u64 }
+    tr.write_pos[ch.to_u64()].load(std.sync.Ordering.Acquire)
+}
+
+priv fn sanitize_trace_f32(v: f32) -> f32 {
+    if v == v && (v - v) == 0.0f32 { v } else { 0.0f32 }
+}
+
+/// Audio-side explicit commit: writes one atomic `(min_v, max_v)` cell for channel `ch`
+/// and publishes the incremented write cursor via `Ordering.Release`. Zero heap allocs!
+pub fn TraceRing.commit(tr: TraceRing, ch: u32, min_v: f32, max_v: f32) {
+    if ch >= tr.n_channels { return }
+    let a = sanitize_trace_f32(min_v)
+    let b = sanitize_trace_f32(max_v)
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let ch_u = ch.to_u64()
+    let cap_u = tr.cap.to_u64()
+    let wpos = tr.write_pos[ch_u].load(std.sync.Ordering.Relaxed)
+    let slot = wpos % cap_u
+    let word = lo.to_bits().to_u64() | (hi.to_bits().to_u64() << 32u64)
+    tr.cells[ch_u * cap_u + slot].store(word, std.sync.Ordering.Relaxed)
+    tr.acc_count[ch_u].store(0u32, std.sync.Ordering.Relaxed)
+    tr.write_pos[ch_u].store(wpos + 1u64, std.sync.Ordering.Release)
+}
+
+/// Audio-side per-sample push: accumulates `(min, max)` across `decimation` samples on channel `ch`,
+/// committing an atomic `(min, max)` cell and advancing the write cursor via `Release` once full.
+/// Zero heap allocations and zero mutexes!
+pub fn TraceRing.push_sample(tr: TraceRing, ch: u32, val: f32) {
+    if ch >= tr.n_channels { return }
+    let v = sanitize_trace_f32(val)
+    if tr.dec <= 1u32 {
+        tr.commit(ch, v, v)
+        return
+    }
+    let ch_u = ch.to_u64()
+    let cnt = tr.acc_count[ch_u].load(std.sync.Ordering.Relaxed)
+    let lo = v
+    let hi = v
+    if cnt > 0u32 {
+        let prev_lo = std.f32.from_bits(tr.acc_min[ch_u].load(std.sync.Ordering.Relaxed))
+        let prev_hi = std.f32.from_bits(tr.acc_max[ch_u].load(std.sync.Ordering.Relaxed))
+        if prev_lo < lo { lo = prev_lo }
+        if prev_hi > hi { hi = prev_hi }
+    }
+    let next_cnt = cnt + 1u32
+    if next_cnt >= tr.dec {
+        tr.commit(ch, lo, hi)
+    } else {
+        tr.acc_min[ch_u].store(lo.to_bits(), std.sync.Ordering.Relaxed)
+        tr.acc_max[ch_u].store(hi.to_bits(), std.sync.Ordering.Relaxed)
+        tr.acc_count[ch_u].store(next_cnt, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// UI-side window read: copies up to `count` of the latest committed `(min, max)` cells for
+/// channel `ch` in chronological order (oldest -> newest) into `out_min` and `out_max`.
+/// Clears `out_min`/`out_max` first and returns the exact number of cells written (`<= count`).
+pub fn TraceRing.read_window(
+    tr: TraceRing,
+    ch: u32,
+    count: u32,
+    mut out_min: Vec<f32>,
+    mut out_max: Vec<f32>,
+) -> u32 {
+    out_min.clear()
+    out_max.clear()
+    if ch >= tr.n_channels || count == 0u32 || tr.cap == 0u32 { return 0u32 }
+    let ch_u = ch.to_u64()
+    let cap_u = tr.cap.to_u64()
+    let wpos = tr.write_pos[ch_u].load(std.sync.Ordering.Acquire)
+    let avail = if wpos < cap_u { wpos } else { cap_u }
+    let req = count.to_u64()
+    let n = if req < avail { req } else { avail }
+    if n == 0u64 { return 0u32 }
+    let start = wpos - n
+    let base = ch_u * cap_u
+    let i = 0u64
+    while i < n {
+        let idx = (start + i) % cap_u
+        let word = tr.cells[base + idx].load(std.sync.Ordering.Relaxed)
+        let lo = std.f32.from_bits((word & 0xFFFF_FFFFu64).to_u32())
+        let hi = std.f32.from_bits((word >> 32u64).to_u32())
+        out_min.push(lo)
+        out_max.push(hi)
+        i = i + 1u64
+    }
+    n.to_u32()
+}
+
+/// Clears one channel's cells, write cursor, and partial decimation accumulator via atomic stores.
+pub fn TraceRing.clear_channel(tr: TraceRing, ch: u32) {
+    if ch >= tr.n_channels { return }
+    let ch_u = ch.to_u64()
+    let cap_u = tr.cap.to_u64()
+    tr.write_pos[ch_u].store(0u64, std.sync.Ordering.Release)
+    tr.acc_count[ch_u].store(0u32, std.sync.Ordering.Relaxed)
+    tr.acc_min[ch_u].store(0u32, std.sync.Ordering.Relaxed)
+    tr.acc_max[ch_u].store(0u32, std.sync.Ordering.Relaxed)
+    let base = ch_u * cap_u
+    let i = 0u64
+    while i < cap_u {
+        tr.cells[base + i].store(0u64, std.sync.Ordering.Relaxed)
+        i = i + 1u64
+    }
+}
+
+/// Clears all channels via atomic stores.
+pub fn TraceRing.clear_all(tr: TraceRing) {
+    let ch = 0u32
+    while ch < tr.n_channels {
+        tr.clear_channel(ch)
+        ch = ch + 1u32
     }
 }
 

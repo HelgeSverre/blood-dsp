@@ -1,0 +1,373 @@
+namespace blood_dsp_test.measure_tests
+
+priv const SR: f64 = 48000.0
+priv const TAU: f64 = blood_dsp_test.measure.TAU
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn make_sine(freq_hz: f64, amp: f64, sr: f64, n: u64) -> Vec<f32> {
+    let buf = Vec.with_capacity<f32>(n)
+    let w = TAU * freq_hz / sr
+    let i = 0u64
+    while i < n {
+        buf.push((amp * std.f64.sin(w * i.to_f64())).to_f32())
+        i = i + 1u64
+    }
+    buf
+}
+
+priv struct ScopeProbeErr {}
+
+priv fn half_gain(x: f32) -> f32 {
+    x * 0.5f32
+}
+
+// Simple 1-pole TPT low-pass filter whose exact magnitude at `cutoff_hz` is 1/sqrt(2) (-3.0103 dB).
+priv struct OnePoleLp {
+    pub g_norm: f64
+    pub state: f64
+}
+
+priv fn OnePoleLp.new(cutoff_hz: f64, sr: f64) -> OnePoleLp {
+    let g = std.f64.tan(blood_dsp_test.measure.PI * cutoff_hz / sr)
+    OnePoleLp { g_norm: g / (1.0 + g), state: 0.0 }
+}
+
+priv fn OnePoleLp.tick(mut f: OnePoleLp, x: f32) -> f32 {
+    let v = (x.to_f64() - f.state) * f.g_norm
+    let y = v + f.state
+    f.state = y + v
+    y.to_f32()
+}
+
+test "goertzel_mag_and_db_accurate_on_sine_and_off_tone_rejection" {
+    let s1 = make_sine(1000.0, 1.0, SR, 4800u64)
+    let mag1 = blood_dsp_test.measure.goertzel_mag(s1.view_of(), 1000.0, SR)
+    let db1 = blood_dsp_test.measure.goertzel_db(s1.view_of(), 1000.0, SR)
+    assert approx(mag1, 1.0, 1.0e-5)
+    assert approx(db1, 0.0, 1.0e-4)
+
+    // Half amplitude -> 0.5 linear / -6.0206 dB
+    let s_half = make_sine(440.0, 0.5, SR, 4800u64)
+    let mag_half = blood_dsp_test.measure.goertzel_mag(s_half.view_of(), 440.0, SR)
+    let db_half = blood_dsp_test.measure.goertzel_db(s_half.view_of(), 440.0, SR)
+    assert approx(mag_half, 0.5, 1.0e-5)
+    assert approx(db_half, -6.0206, 0.002)
+
+    // Off-frequency rejection on orthogonal bin (1000 Hz signal measured at 2000 Hz)
+    let off_mag = blood_dsp_test.measure.goertzel_mag(s1.view_of(), 2000.0, SR)
+    assert off_mag < 1.0e-5
+
+    // Non-integer bin frequency (437.5 Hz over 4800 samples = 43.75 cycles)
+    let s_nonint = make_sine(437.5, 0.8, SR, 9600u64)
+    let mag_nonint = blood_dsp_test.measure.goertzel_mag(s_nonint.view_of(), 437.5, SR)
+    assert approx(mag_nonint, 0.8, 0.005)
+
+    // Empty slice / silent signal edge cases
+    let empty: [f32; 0] = []
+    assert blood_dsp_test.measure.goertzel_mag(empty, 1000.0, SR) == 0.0
+    assert blood_dsp_test.measure.goertzel_db(empty, 1000.0, SR) == blood_dsp_test.measure.DB_FLOOR
+}
+
+test "gain_at_freq_one_pole_lp_cutoff_minus_3_01_db_and_plain_fn" {
+    // 1. Plain stateless function: 0.5x gain -> -6.0206 dB
+    let (lin_h, db_h) = blood_dsp_test.measure.gain_at_freq(1000.0, SR, 0u32, 4800u32, half_gain)
+    assert approx(lin_h, 0.5, 1.0e-5)
+    assert approx(db_h, -6.0206, 0.002)
+
+    // 2. 1-pole TPT low-pass at cutoff 1000 Hz -> exact -3.0103 dB (1/sqrt(2))
+    let lp_fc = OnePoleLp.new(1000.0, SR)
+    let (lin_fc, db_fc) = blood_dsp_test.measure.gain_at_freq(
+        1000.0,
+        SR,
+        2400u32,
+        4800u32,
+        { x => lp_fc.tick(x) },
+    )
+    assert approx(lin_fc, 0.70710678, 0.002)
+    assert approx(db_fc, -3.0103, 0.02)
+
+    // 3. Passband (50 Hz << 1000 Hz) near 0 dB
+    let lp_lo = OnePoleLp.new(1000.0, SR)
+    let (_, db_lo) = blood_dsp_test.measure.gain_at_freq(
+        50.0,
+        SR,
+        4800u32,
+        9600u32,
+        { x => lp_lo.tick(x) },
+    )
+    assert approx(db_lo, 0.0, 0.05)
+
+    // 4. Stopband (10 kHz >> 1000 Hz): attenuated strongly (< -18 dB)
+    let lp_hi = OnePoleLp.new(1000.0, SR)
+    let (_, db_hi) = blood_dsp_test.measure.gain_at_freq(
+        10000.0,
+        SR,
+        2400u32,
+        4800u32,
+        { x => lp_hi.tick(x) },
+    )
+    assert db_hi < -18.0
+
+    // 5. Also verify against blood_dsp_core.filters.CytomicSvf Butterworth LP at cutoff
+    let svf = blood_dsp_core.filters.CytomicSvf.new(SR)
+    svf.set_params(.LowPass, 1000.0, 0.70710678, 0.0)
+    let (_, svf_db) = blood_dsp_test.measure.gain_at_freq(
+        1000.0,
+        SR,
+        2400u32,
+        4800u32,
+        { x => svf.tick(x) },
+    )
+    assert approx(svf_db, -3.0103, 0.03)
+}
+
+test "peak_freq_zcr_and_fft_accuracy_across_on_bin_and_off_bin_tones" {
+    // 440 Hz (off-bin for power-of-2 FFTs)
+    let s440 = make_sine(440.0, 1.0, SR, 4800u64)
+    let f_zcr_440 = blood_dsp_test.measure.peak_freq_zcr(s440.view_of(), SR)
+    let f_fft_440 = blood_dsp_test.measure.peak_freq_fft(s440.view_of(), SR)
+    assert approx(f_zcr_440, 440.0, 0.05)
+    assert approx(f_fft_440, 440.0, 0.25)
+
+    // 1337.25 Hz (arbitrary fractional frequency)
+    let s1337 = make_sine(1337.25, 0.75, SR, 4096u64)
+    let f_zcr_1337 = blood_dsp_test.measure.peak_freq_zcr(s1337.view_of(), SR)
+    let f_fft_1337 = blood_dsp_test.measure.peak_freq_fft(s1337.view_of(), SR)
+    assert approx(f_zcr_1337, 1337.25, 0.1)
+    assert approx(f_fft_1337, 1337.25, 0.5)
+
+    // Verify FFT peak estimator ignores a large DC offset
+    let s_dc = Vec.with_capacity<f32>(4096u64)
+    let i = 0u64
+    while i < 4096u64 {
+        s_dc.push((0.5 + 0.25 * std.f64.sin(TAU * 880.0 * i.to_f64() / SR)).to_f32())
+        i = i + 1u64
+    }
+    let f_fft_dc = blood_dsp_test.measure.peak_freq_fft(s_dc.view_of(), SR)
+    assert approx(f_fft_dc, 880.0, 0.5)
+}
+
+test "measure_rms_peak_dc_and_estimate_t60_on_exponential_decay" {
+    // 1. Unit sine + 0.25 DC offset over exact cycles
+    let n = 4800u64
+    let buf = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let v = 0.25 + 0.5 * std.f64.sin(TAU * 500.0 * i.to_f64() / SR)
+        buf.push(v.to_f32())
+        i = i + 1u64
+    }
+    assert approx(blood_dsp_test.measure.measure_dc(buf.view_of()), 0.25, 1.0e-5)
+    assert approx(blood_dsp_test.measure.measure_peak(buf.view_of()), 0.75, 1.0e-3)
+    // RMS of (dc + A*sin) = sqrt(dc^2 + A^2/2) = sqrt(0.0625 + 0.125) = sqrt(0.1875) = 0.4330127
+    assert approx(blood_dsp_test.measure.measure_rms(buf.view_of()), 0.4330127, 1.0e-4)
+
+    // 2. Pure exponential decay with exact T60 = 0.50 s (tau = T60 / ln(1000))
+    let target_t60 = 0.50
+    let tau = target_t60 / std.f64.ln(1000.0)
+    let dec_n = 36000u64 // 0.75 s
+    let dec = Vec.with_capacity<f32>(dec_n)
+    let k = 0u64
+    while k < dec_n {
+        let t = k.to_f64() / SR
+        dec.push(std.f64.exp(-t / tau).to_f32())
+        k = k + 1u64
+    }
+    let est_pure = blood_dsp_test.measure.estimate_t60_seconds(dec.view_of(), SR)
+    assert approx(est_pure, target_t60, 0.005)
+
+    // 3. Modulated decaying sinusoid (with 20 ms silent pre-delay) with exact T60 = 0.80 s
+    let target_t60_b = 0.80
+    let tau_b = target_t60_b / std.f64.ln(1000.0)
+    let pre = 960u64 // 20 ms silent lead-in
+    let tot = pre + 48000u64
+    let mod_dec = Vec.with_capacity<f32>(tot)
+    let m = 0u64
+    while m < tot {
+        if m < pre {
+            mod_dec.push(0.0f32)
+        } else {
+            let t = (m - pre).to_f64() / SR
+            let env = std.f64.exp(-t / tau_b)
+            mod_dec.push((env * std.f64.sin(TAU * 440.0 * t)).to_f32())
+        }
+        m = m + 1u64
+    }
+    let est_mod = blood_dsp_test.measure.estimate_t60_seconds(mod_dec.view_of(), SR)
+    assert approx(est_mod, target_t60_b, 0.02)
+
+    // 4. Steady non-decaying sine -> 0.0
+    let steady = make_sine(440.0, 1.0, SR, 4800u64)
+    assert blood_dsp_test.measure.estimate_t60_seconds(steady.view_of(), SR) == 0.0
+}
+
+test "measure_thd_and_alias_pure_sine_vs_bandlimited_vs_hard_clipped" {
+    // Use f0 = 1337 Hz (non-divisor of 48000 Hz) so aliased harmonics land on non-harmonic bins!
+    let f0 = 1337.0
+    let n = 4096u64
+
+    // 1. Pure sine -> both THD and alias below -90 dB
+    let pure = make_sine(f0, 1.0, SR, n)
+    let (thd_pure, alias_pure) = blood_dsp_test.measure.measure_thd_and_alias(pure.view_of(), f0, SR)
+    assert thd_pure < -90.0
+    assert alias_pure < -90.0
+
+    // 2. Bandlimited tone: fundamental + 0.25 * 3rd harmonic -> exact THD = -12.04 dB, alias < -90 dB
+    let bandlim = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let ph = TAU * f0 * i.to_f64() / SR
+        bandlim.push((std.f64.sin(ph) + 0.25 * std.f64.sin(3.0 * ph)).to_f32())
+        i = i + 1u64
+    }
+    let (thd_bl, alias_bl) = blood_dsp_test.measure.measure_thd_and_alias(bandlim.view_of(), f0, SR)
+    assert approx(thd_bl, -12.0412, 0.15)
+    assert alias_bl < -85.0
+
+    // 3. Hard-clipped sine (drive 4x -> clamp [-1, 1]) -> strong harmonics AND strong non-harmonic aliasing
+    let clipped = Vec.with_capacity<f32>(n)
+    let j = 0u64
+    while j < n {
+        let ph = TAU * f0 * j.to_f64() / SR
+        let x = blood_dsp_core.math.clamp_f64(4.0 * std.f64.sin(ph), -1.0, 1.0)
+        clipped.push(x.to_f32())
+        j = j + 1u64
+    }
+    let (thd_clip, alias_clip) = blood_dsp_test.measure.measure_thd_and_alias(clipped.view_of(), f0, SR)
+    assert thd_clip > -20.0
+    assert alias_clip > -60.0
+    assert thd_clip > thd_pure + 60.0
+    assert alias_clip > alias_pure + 30.0
+}
+
+test "clock_driver_and_edge_tally_count_pulses_duty_and_period" {
+    let clk = blood_dsp_test.measure.ClockDriver.new(100u32, 0.25, 5u32)
+    let tally = blood_dsp_test.measure.EdgeTally.new(0.5f32)
+
+    let high_samples = 0u64
+    let i = 0u32
+    while i < 650u32 {
+        let v = clk.tick()
+        if v >= 0.5f32 { high_samples = high_samples + 1u64 }
+        tally.feed(v)
+        i = i + 1u32
+    }
+
+    assert clk.is_done()
+    assert tally.rising_count == 5u64
+    assert tally.falling_count == 5u64
+    assert tally.last_period_samples == 100u64
+    // 5 pulses * 25 high samples per pulse = 125 high samples
+    assert high_samples == 125u64
+
+    // Schmitt-trigger hysteresis ignores bounce between low (1.0 V) and high (2.0 V)
+    let schmitt = blood_dsp_test.measure.EdgeTally.with_hysteresis(1.0f32, 2.0f32)
+    let seq: [f32; 8] = [0.0f32, 1.5f32, 2.5f32, 1.5f32, 2.5f32, 0.5f32, 2.5f32, 0.0f32]
+    let s = 0u64
+    while s < 8u64 {
+        schmitt.feed(seq[s])
+        s = s + 1u64
+    }
+    assert schmitt.rising_count == 2u64
+    assert schmitt.falling_count == 2u64
+    assert schmitt.last_period_samples == 4u64
+}
+
+test "denormal_helpers_injection_software_ftz_and_hardware_ftz_scope" {
+    // 1. Subnormal detection & creation
+    let d32 = blood_dsp_test.measure.denormal_f32()
+    assert blood_dsp_test.measure.is_subnormal_f32(d32)
+    assert blood_dsp_test.measure.is_subnormal_f32(-d32)
+    assert blood_dsp_test.measure.is_subnormal_f32(1.0e-40f32)
+    assert !blood_dsp_test.measure.is_subnormal_f32(0.0f32)
+    assert !blood_dsp_test.measure.is_subnormal_f32(-0.0f32)
+    assert !blood_dsp_test.measure.is_subnormal_f32(1.0f32)
+    assert !blood_dsp_test.measure.is_subnormal_f32(std.f32.MIN_POSITIVE)
+    assert !blood_dsp_test.measure.is_subnormal_f32(std.f32.INFINITY)
+    assert !blood_dsp_test.measure.is_subnormal_f32(std.f32.NAN)
+
+    let d64 = blood_dsp_test.measure.denormal_f64()
+    assert blood_dsp_test.measure.is_subnormal_f64(d64)
+    assert !blood_dsp_test.measure.is_subnormal_f64(0.0)
+    assert !blood_dsp_test.measure.is_subnormal_f64(std.f64.MIN_POSITIVE)
+
+    // 2. Algorithmic flush & software ftz_step_f32
+    assert blood_dsp_test.measure.flush_subnormal_f32(d32) == 0.0f32
+    assert blood_dsp_test.measure.flush_subnormal_f32(0.25f32) == 0.25f32
+    assert blood_dsp_test.measure.flush_subnormal_f64(d64) == 0.0
+    assert blood_dsp_test.measure.ftz_step_f32(d32, { x => x }) == 0.0f32
+    assert blood_dsp_test.measure.ftz_step_f32(std.f32.MIN_POSITIVE, { x => x * 0.25f32 }) == 0.0f32
+
+    // 3. inject_denormals fills buffer with IEEE-754 subnormals
+    let buf = Vec.filled<f32>(32u64, 0.0f32)
+    blood_dsp_test.measure.inject_denormals(mut buf)
+    assert blood_dsp_test.measure.count_subnormals_f32(buf.view_of()) == 32u64
+
+    // 4. Hardware FTZ/DAZ scope (FPCR.FZ on ARM64 / MXCSR FTZ+DAZ on x86_64)
+    provide { blood_dsp_test.measure.FtzHw } {
+        let raw_before = blood_dsp_test.measure.FtzHw.read_raw()
+        let sub_outside = blood_dsp_test.measure.FtzHw.add_f32(d32, 0.0f32)
+        // Unless the host already forced FTZ, outside scope preserves subnormals
+        if !blood_dsp_test.measure.FtzHw.is_enabled() {
+            assert blood_dsp_test.measure.is_subnormal_f32(sub_outside)
+        }
+
+        let inside_flushed = blood_dsp_test.measure.with_ftz_scope { =>
+            assert blood_dsp_test.measure.FtzHw.is_enabled()
+            // Under hardware FTZ/DAZ, adding 0.0 to a subnormal flushes it to 0.0 in hardware!
+            let y = blood_dsp_test.measure.FtzHw.add_f32(d32, 0.0f32)
+            assert y == 0.0f32
+            assert !blood_dsp_test.measure.is_subnormal_f32(y)
+
+            // Feed injected denormals through a CytomicSvf under hardware FTZ -> finite & 0 subnormals
+            let svf = blood_dsp_core.filters.CytomicSvf.new(SR)
+            svf.set_params(.LowPass, 1000.0, 0.7071, 0.0)
+            let out = Vec.with_capacity<f32>(buf.len())
+            let idx = 0u64
+            while idx < buf.len() {
+                let sample = svf.tick(buf[idx])
+                assert std.f32.is_finite(sample)
+                out.push(sample)
+                idx = idx + 1u64
+            }
+            assert blood_dsp_test.measure.count_subnormals_f32(out.view_of()) == 0u64
+            y
+        }
+        assert inside_flushed == 0.0f32
+
+        // FP control register is restored identically after exiting the scope
+        let raw_after = blood_dsp_test.measure.FtzHw.read_raw()
+        assert raw_after == raw_before
+
+        // Even when the scoped closure fails with an error, `defer` restores FP mode
+        let err_res = try {
+            blood_dsp_test.measure.with_ftz_scope { =>
+                assert blood_dsp_test.measure.FtzHw.is_enabled()
+                fail ScopeProbeErr {}
+                0i32
+            }?
+        }
+        assert err_res is .Err(_)
+        assert blood_dsp_test.measure.FtzHw.read_raw() == raw_before
+    }
+}
+
+test "release_mode_diagnostic_printing_emits_to_stderr_via_stdio" {
+    // 1. Capture Stdio to assert exact diagnostic formatting even under `blood test --release`
+    provide { std.sys.Stdio.Capture } {
+        blood_dsp_test.measure.diag_line("measure smoke")
+        blood_dsp_test.measure.diag_value("cutoff_db", -3.01)
+        blood_dsp_test.measure.diag_value_db("gain", 0.5, -6.02)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("measure smoke")
+        assert err.contains("[diag] cutoff_db = -3.01")
+        assert err.contains("[diag] gain = 0.5 (-6.02 dB)")
+    }
+    // 2. Live SystemStdio emission (visible with `blood test --release --show-output`, unlike `dbg()`)
+    provide { std.sys.SystemStdio } {
+        blood_dsp_test.measure.diag_value("release_diag_ok", 1.0)
+    }
+}

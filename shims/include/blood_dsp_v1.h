@@ -60,6 +60,9 @@ enum {
     BLOOD_RENDER_OFFLINE  = 1u,
 };
 
+/* Maximum byte length of the optional variable-length RT -> GUI telemetry blob (2048 f32 slots). */
+#define BLOOD_RT_BLOB_MAX_BYTES 8192u
+
 typedef struct BloodInstanceHandlesV1 {
     uint64_t shared_handle;
     uint64_t audio_handle;
@@ -230,6 +233,25 @@ extern uint32_t blood_dsp_v1_latency_samples(uint64_t shared_handle);
 extern uint32_t blood_dsp_v1_tail_samples(uint64_t shared_handle);
 extern int32_t  blood_dsp_v1_state_save(uint64_t shared_handle, const BloodStreamV1 *stream, uint32_t context);
 extern int32_t  blood_dsp_v1_state_load(const BloodInstanceHandlesV1 *handles, const BloodStreamV1 *stream, uint32_t context);
+
+/*
+ * Optional RT -> GUI telemetry exports (used by split-memory hosts such as Web AudioWorklet).
+ *
+ * 1. Fixed 64-bit status + 32-bit hit-mask channel (legacy / lightweight plugins):
+ *      - blood_dsp_v1_gui_get_rt_status writes packed status/hits; returns > 0 on success.
+ *      - blood_dsp_v1_gui_set_rt_status injects status/hits into the GUI-side shared handle.
+ *
+ * 2. Variable-length RT telemetry blob channel (up to BLOOD_RT_BLOB_MAX_BYTES = 8192 bytes,
+ *    i.e. 2048 f32 slots covering 256+ display slots, meters, scopes, and transport):
+ *      - blood_dsp_v1_gui_get_rt_blob copies up to `cap` bytes into `out_buf`, writes the
+ *        byte length into `*out_len`, and returns > 0 when valid (0 if unavailable, < 0 error).
+ *      - blood_dsp_v1_gui_set_rt_blob injects `len` bytes from `in_buf` into the GUI-side
+ *        shared handle and returns > 0 on success.
+ */
+extern int32_t  blood_dsp_v1_gui_get_rt_status(uint64_t shared_handle, uint64_t *out_status, uint32_t *out_hits);
+extern int32_t  blood_dsp_v1_gui_set_rt_status(uint64_t shared_handle, uint64_t status, uint32_t hits);
+extern int32_t  blood_dsp_v1_gui_get_rt_blob(uint64_t shared_handle, uint8_t *out_buf, uint32_t cap, uint32_t *out_len);
+extern int32_t  blood_dsp_v1_gui_set_rt_blob(uint64_t shared_handle, const uint8_t *in_buf, uint32_t len);
 
 #endif /* !BLOOD_DSP_V1_TYPES_ONLY */
 

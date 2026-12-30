@@ -479,9 +479,20 @@ static void imp_gui_updateTrackingAreas(id self, SEL _cmd) {
         g->tracking_area = nil;
     }
     NSTrackingAreaOptions opts =
-        NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+        NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited
+        | NSTrackingActiveAlways | NSTrackingInVisibleRect;
     g->tracking_area = [[NSTrackingArea alloc] initWithRect:v.bounds options:opts owner:v userInfo:nil];
     [v addTrackingArea:g->tracking_area];
+}
+
+static void imp_gui_mouseExited(id self, SEL _cmd, NSEvent *ev) {
+    (void)_cmd;
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return;
+    gui_shared_lock(g);
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_LEAVE, -1.0f, -1.0f, 0.0f, gui_mods_from_event(ev));
+    gui_shared_unlock(g);
+    gui_render_frame(g);
 }
 
 static bool gui_try_context_menu(BloodClapGuiMac *g, NSView *v, NSEvent *ev) {
@@ -633,7 +644,10 @@ static bool gui_dispatch_key_event(BloodClapGuiMac *g, NSEvent *ev) {
     uint32_t kind = BLOOD_KEY_CHAR;
     uint32_t cp = 0u;
     switch (ev.keyCode) {
-        case 51: case 117: kind = BLOOD_KEY_BACKSPACE; break;
+        case 51:           kind = BLOOD_KEY_BACKSPACE; break;
+        case 117:          kind = BLOOD_KEY_DELETE; break;
+        case 115:          kind = BLOOD_KEY_HOME; break;
+        case 119:          kind = BLOOD_KEY_END; break;
         case 36: case 76:  kind = BLOOD_KEY_ENTER; break;
         case 53:           kind = BLOOD_KEY_ESCAPE; break;
         case 126:          kind = BLOOD_KEY_UP; break;
@@ -662,12 +676,12 @@ static bool gui_dispatch_key_event(BloodClapGuiMac *g, NSEvent *ev) {
     }
     if (!has_key) return false;
 
-    /* With Cmd held, only offer Undo/Redo shortcuts (Cmd+Z / Cmd+Shift+Z / Cmd+Y) to plugin UI;
-     * let all other Cmd shortcuts (Cmd+Q, Cmd+S, Cmd+W, etc.) pass straight through to the host! */
+    /* With Cmd held, only offer Undo/Redo/Select-All shortcuts (Cmd+Z / Cmd+Shift+Z / Cmd+Y / Cmd+A)
+     * to plugin UI; let all other Cmd shortcuts (Cmd+Q, Cmd+S, Cmd+W, etc.) pass straight through to the host! */
     if (has_cmd) {
-        bool is_undo_redo = (kind == BLOOD_KEY_CHAR)
-            && (cp == 'z' || cp == 'Z' || cp == 'y' || cp == 'Y');
-        if (!is_undo_redo) return false;
+        bool is_plugin_cmd = (kind == BLOOD_KEY_CHAR)
+            && (cp == 'z' || cp == 'Z' || cp == 'y' || cp == 'Y' || cp == 'a' || cp == 'A');
+        if (!is_plugin_cmd) return false;
     }
 
     gui_shared_lock(g);
@@ -741,6 +755,7 @@ static void ensure_gui_classes(void) {
             class_addMethod(vc, @selector(mouseDown:), (IMP)imp_gui_mouseDown, "v@:@");
             class_addMethod(vc, @selector(rightMouseDown:), (IMP)imp_gui_rightMouseDown, "v@:@");
             class_addMethod(vc, @selector(mouseMoved:), (IMP)imp_gui_mouseMoved, "v@:@");
+            class_addMethod(vc, @selector(mouseExited:), (IMP)imp_gui_mouseExited, "v@:@");
             class_addMethod(vc, @selector(mouseDragged:), (IMP)imp_gui_mouseDragged, "v@:@");
             class_addMethod(vc, @selector(mouseUp:), (IMP)imp_gui_mouseUp, "v@:@");
             class_addMethod(vc, @selector(scrollWheel:), (IMP)imp_gui_scrollWheel, "v@:@");

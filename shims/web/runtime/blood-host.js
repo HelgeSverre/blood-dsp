@@ -16,7 +16,100 @@ const BLOOD_EVT_MIDI1       = 10;
 
 const SAB_RING_MASK = 255;
 const SAB_ENTRY_I32 = 8;
-const SAB_BYTES = (2 + 256 * SAB_ENTRY_I32) * 4;
+export const SAB_EVENT_BYTES = (2 + 256 * SAB_ENTRY_I32) * 4;            // 8200 bytes (8-byte aligned)
+export const SAB_RT_BLOB_MAX_BYTES = 8192;                                // 2048 floats
+export const SAB_RT_BLOB_OFFSET = SAB_EVENT_BYTES;                        // 8200 bytes
+export const SAB_RT_BLOB_SEQ_I32 = SAB_RT_BLOB_OFFSET >>> 2;              // i32[2050]
+export const SAB_RT_BLOB_LEN_I32 = SAB_RT_BLOB_SEQ_I32 + 1;               // i32[2051]
+export const SAB_RT_BLOB_DATA_OFFSET = SAB_RT_BLOB_OFFSET + 8;            // 8208 bytes (16-byte aligned)
+export const SAB_TOTAL_BYTES = SAB_RT_BLOB_DATA_OFFSET + SAB_RT_BLOB_MAX_BYTES; // 16400 bytes
+
+const _sabBlobScratch = new Uint8Array(new ArrayBuffer(SAB_RT_BLOB_MAX_BYTES));
+
+export function createBloodSab() {
+  return new SharedArrayBuffer(SAB_TOTAL_BYTES);
+}
+
+/**
+ * Interprets an RT telemetry blob `Uint8Array` as a `Float32Array` view (zero-copy when 4-byte aligned).
+ */
+export function rtBlobAsFloat32(bytes) {
+  if (!bytes || bytes.byteLength < 4) return null;
+  const count = bytes.byteLength >>> 2;
+  if ((bytes.byteOffset & 3) === 0) {
+    return new Float32Array(bytes.buffer, bytes.byteOffset, count);
+  }
+  const aligned = new Uint8Array(count * 4);
+  aligned.set(bytes.subarray(0, count * 4));
+  return new Float32Array(aligned.buffer);
+}
+
+/**
+ * Lock-free seqlock writer for the SAB `rtBlob` region (odd seq before write, even seq after).
+ */
+export function writeSabRtBlob(sab, bytes) {
+  if (!sab || sab.byteLength < SAB_TOTAL_BYTES) return false;
+  const i32 = new Int32Array(sab);
+  const dst = new Uint8Array(sab, SAB_RT_BLOB_DATA_OFFSET, SAB_RT_BLOB_MAX_BYTES);
+  const src = bytes
+    ? (bytes instanceof Uint8Array
+        ? bytes
+        : (ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : new Uint8Array(bytes)))
+    : null;
+  const len = src ? Math.min(src.byteLength, SAB_RT_BLOB_MAX_BYTES) : 0;
+  const prev = Atomics.load(i32, SAB_RT_BLOB_SEQ_I32);
+  const seqOdd = ((prev & 1) ? prev : (prev + 1)) | 1;
+  Atomics.store(i32, SAB_RT_BLOB_SEQ_I32, seqOdd);
+  Atomics.store(i32, SAB_RT_BLOB_LEN_I32, len);
+  if (len > 0) {
+    dst.set(len === src.byteLength ? src : src.subarray(0, len), 0);
+  }
+  let seqEven = (seqOdd + 1) | 0;
+  if (seqEven === 0) seqEven = 2;
+  Atomics.store(i32, SAB_RT_BLOB_SEQ_I32, seqEven);
+  return true;
+}
+
+/**
+ * Internal seqlock reader returning `{ ok, seq, bytes }`. Retries if the sequence counter is odd or
+ * changes during copy so partial/torn payloads are never returned.
+ */
+function readSabRtBlobWithSeq(sabI32, sabBlobU8, outBuf, maxRetries) {
+  const scratch = (outBuf && outBuf.byteLength >= SAB_RT_BLOB_MAX_BYTES) ? outBuf : _sabBlobScratch;
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const s1 = Atomics.load(sabI32, SAB_RT_BLOB_SEQ_I32);
+    if (s1 === 0) return { ok: true, seq: 0, bytes: null };
+    if ((s1 & 1) !== 0) continue;
+    const len = Atomics.load(sabI32, SAB_RT_BLOB_LEN_I32);
+    if (len < 0 || len > SAB_RT_BLOB_MAX_BYTES) continue;
+    if (len > 0) {
+      scratch.set(sabBlobU8.subarray(0, len), 0);
+    }
+    const s2 = Atomics.load(sabI32, SAB_RT_BLOB_SEQ_I32);
+    if (s1 === s2) {
+      if (len === 0) return { ok: true, seq: s2, bytes: null };
+      if (outBuf && outBuf.byteLength >= len) {
+        if (scratch !== outBuf) outBuf.set(scratch.subarray(0, len), 0);
+        return { ok: true, seq: s2, bytes: outBuf.subarray(0, len) };
+      }
+      return { ok: true, seq: s2, bytes: scratch.slice(0, len) };
+    }
+  }
+  return { ok: false, seq: 0, bytes: null };
+}
+
+/**
+ * Torn-free seqlock reader for the SAB `rtBlob` region. Returns a `Uint8Array` (or `null` if
+ * never written, zero-length, or writer held lock across all retries).
+ */
+export function readSabRtBlob(sab, outBuf = null, maxRetries = 8) {
+  if (!sab || sab.byteLength < SAB_TOTAL_BYTES) return null;
+  const i32 = new Int32Array(sab);
+  const blobU8 = new Uint8Array(sab, SAB_RT_BLOB_DATA_OFFSET, SAB_RT_BLOB_MAX_BYTES);
+  return readSabRtBlobWithSeq(i32, blobU8, outBuf, maxRetries).bytes;
+}
 
 export async function compileBloodWasm(wasmUrl) {
   const resp = await fetch(wasmUrl);
@@ -51,9 +144,12 @@ export async function createBloodPluginNode(audioCtx, config) {
   ]);
 
   const useSab = !forceMessagePort && canUseSabTransport();
-  const sabEventBuf = useSab ? new SharedArrayBuffer(SAB_BYTES) : null;
+  const sabEventBuf = useSab ? createBloodSab() : null;
   const sabI32 = sabEventBuf ? new Int32Array(sabEventBuf) : null;
   const sabF64 = sabEventBuf ? new Float64Array(sabEventBuf) : null;
+  const sabBlobU8 = sabEventBuf
+    ? new Uint8Array(sabEventBuf, SAB_RT_BLOB_DATA_OFFSET, SAB_RT_BLOB_MAX_BYTES)
+    : null;
 
   // Mandatory Web Audio 0->0 rule: MIDI-only plugins use a connected 1-ch silent dummy output
   // so the AudioWorklet clock runs without throwing NotSupportedError!
@@ -103,6 +199,76 @@ export async function createBloodPluginNode(audioCtx, config) {
   const midiListeners = new Set();
   const faultListeners = new Set();
   const rtStatusListeners = new Set();
+  const rtBlobListeners = new Set();
+
+  let latestRtBlob = null;
+  let latestRtBlobDirty = false;
+  let lastSabBlobSeq = 0;
+  let sabPollTimer = 0;
+  let sabPollIsRaf = false;
+  let disposed = false;
+
+  function pollRtBlob() {
+    if (disposed) return null;
+    if (sabI32 && sabBlobU8) {
+      const curSeq = Atomics.load(sabI32, SAB_RT_BLOB_SEQ_I32);
+      if (curSeq === 0 || curSeq === lastSabBlobSeq || (curSeq & 1) !== 0) {
+        return null;
+      }
+      const res = readSabRtBlobWithSeq(sabI32, sabBlobU8, null, 8);
+      if (res.ok && res.seq !== 0 && res.seq !== lastSabBlobSeq) {
+        lastSabBlobSeq = res.seq;
+        latestRtBlob = res.bytes;
+        if (res.bytes) {
+          for (const fn of rtBlobListeners) fn(res.bytes);
+        }
+        return res.bytes;
+      }
+      return null;
+    }
+    if (latestRtBlobDirty) {
+      latestRtBlobDirty = false;
+      return latestRtBlob;
+    }
+    return null;
+  }
+
+  function stopSabBlobPoller() {
+    if (!sabPollTimer) return;
+    if (sabPollIsRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(sabPollTimer);
+    } else {
+      clearInterval(sabPollTimer);
+    }
+    sabPollTimer = 0;
+    sabPollIsRaf = false;
+  }
+
+  function ensureSabBlobPoller() {
+    if (disposed || !sabI32 || !sabBlobU8 || sabPollTimer || rtBlobListeners.size === 0) return;
+    if (typeof requestAnimationFrame === "function") {
+      sabPollIsRaf = true;
+      const step = () => {
+        if (disposed || rtBlobListeners.size === 0) {
+          sabPollTimer = 0;
+          sabPollIsRaf = false;
+          return;
+        }
+        pollRtBlob();
+        sabPollTimer = requestAnimationFrame(step);
+      };
+      sabPollTimer = requestAnimationFrame(step);
+    } else {
+      sabPollIsRaf = false;
+      sabPollTimer = setInterval(() => {
+        if (disposed || rtBlobListeners.size === 0) {
+          stopSabBlobPoller();
+          return;
+        }
+        pollRtBlob();
+      }, 16);
+    }
+  }
 
   const readyPromise = new Promise((resolve) => {
     node.port.onmessage = (e) => {
@@ -113,11 +279,36 @@ export async function createBloodPluginNode(audioCtx, config) {
         for (const fn of midiListeners) fn(msg.events);
       } else if (msg.type === "rtStatus") {
         for (const fn of rtStatusListeners) fn(msg.status, msg.hits);
+      } else if (msg.type === "rtBlob") {
+        const bytes = msg.data instanceof Uint8Array
+          ? msg.data
+          : (msg.data ? new Uint8Array(msg.data) : null);
+        if (bytes && bytes.byteLength > 0) {
+          latestRtBlob = bytes;
+          latestRtBlobDirty = true;
+          for (const fn of rtBlobListeners) fn(bytes);
+        } else {
+          latestRtBlob = null;
+          latestRtBlobDirty = false;
+        }
       } else if (msg.type === "fault") {
         for (const fn of faultListeners) fn(msg);
       }
     };
   });
+
+  function getRtBlob(outBuf = null) {
+    if (sabI32 && sabBlobU8) {
+      const res = readSabRtBlobWithSeq(sabI32, sabBlobU8, outBuf, 8);
+      return res.ok ? res.bytes : null;
+    }
+    if (!latestRtBlob) return null;
+    if (outBuf && outBuf.byteLength >= latestRtBlob.byteLength) {
+      outBuf.set(latestRtBlob, 0);
+      return outBuf.subarray(0, latestRtBlob.byteLength);
+    }
+    return latestRtBlob;
+  }
 
   return {
     node,
@@ -156,10 +347,19 @@ export async function createBloodPluginNode(audioCtx, config) {
     loadState(bytes) {
       node.port.postMessage({ type: "loadState", bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) });
     },
+    getRtBlob,
+    getRtBlobF32() {
+      return rtBlobAsFloat32(getRtBlob());
+    },
+    pollRtBlob,
     dispose() {
+      disposed = true;
+      stopSabBlobPoller();
       midiListeners.clear();
       faultListeners.clear();
       rtStatusListeners.clear();
+      rtBlobListeners.clear();
+      latestRtBlob = null;
       try { node.port.postMessage({ type: "dispose" }); } catch {}
       try { node.port.onmessage = null; } catch {}
       try { node.disconnect(); } catch {}
@@ -168,6 +368,14 @@ export async function createBloodPluginNode(audioCtx, config) {
     onRtStatus(fn) {
       rtStatusListeners.add(fn);
       return () => rtStatusListeners.delete(fn);
+    },
+    onRtBlob(fn) {
+      rtBlobListeners.add(fn);
+      ensureSabBlobPoller();
+      return () => {
+        rtBlobListeners.delete(fn);
+        if (rtBlobListeners.size === 0) stopSabBlobPoller();
+      };
     },
     onMidiOut(fn) {
       midiListeners.add(fn);

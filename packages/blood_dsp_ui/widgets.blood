@@ -501,3 +501,394 @@ pub fn draw_active_part_strip(
         p = p + 1u64
     }
 }
+
+// ============================================================================
+// Issue #7 — Reusable TextFieldState & Canvas2D `draw_text_field`
+// ============================================================================
+
+/// Reusable single-line editable text-field state (`caps: []`) with caret,
+/// selection anchor, Shift+Arrow / Shift+Home/End selection, Ctrl/Cmd+A select-all,
+/// Backspace/Delete, and UTF-8 / printable ASCII insertion.
+pub struct TextFieldState {
+    pub bytes: Vec<u8>
+    pub caret: u64
+    pub sel_anchor: i64
+    pub focused: bool
+    pub max_len: u64
+    pub submitted: bool
+    pub cancelled: bool
+}
+
+pub fn TextFieldState.new(initial: str, max_len: u64) -> TextFieldState {
+    let cap = if max_len > 0u64 { max_len } else { 64u64 }
+    let buf = Vec.with_capacity<u8>(cap)
+    let src: [u8] = initial
+    let limit = if max_len > 0u64 && src.len() > max_len { max_len } else { src.len() }
+    let i = 0u64
+    while i < limit {
+        buf.push(src[i])
+        i = i + 1u64
+    }
+    let caret = buf.len()
+    TextFieldState {
+        bytes: move buf
+        caret
+        sel_anchor: -1i64
+        focused: false
+        max_len
+        submitted: false
+        cancelled: false
+    }
+}
+
+priv fn bytes_slice_to_str(src: Vec<u8>, lo: u64, hi: u64) -> str {
+    let end = if hi > src.len() { src.len() } else { hi }
+    let start = if lo > end { end } else { lo }
+    let n = end - start
+    if n == 0u64 { return "" }
+    let tmp = Vec.with_capacity<u8>(n)
+    let i = start
+    while i < end {
+        tmp.push(src[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8(tmp) ?? ""
+}
+
+pub fn TextFieldState.text(tf: TextFieldState) -> str {
+    bytes_slice_to_str(tf.bytes, 0u64, tf.bytes.len())
+}
+
+pub fn TextFieldState.set_text(mut tf: TextFieldState, s: str) {
+    tf.bytes.clear()
+    let src: [u8] = s
+    let limit = if tf.max_len > 0u64 && src.len() > tf.max_len { tf.max_len } else { src.len() }
+    let i = 0u64
+    while i < limit {
+        tf.bytes.push(src[i])
+        i = i + 1u64
+    }
+    tf.caret = tf.bytes.len()
+    tf.sel_anchor = -1i64
+    tf.submitted = false
+    tf.cancelled = false
+}
+
+pub fn TextFieldState.focus(mut tf: TextFieldState, select_all: bool) {
+    tf.focused = true
+    tf.submitted = false
+    tf.cancelled = false
+    if select_all && tf.bytes.len() > 0u64 {
+        tf.sel_anchor = 0i64
+        tf.caret = tf.bytes.len()
+    } else {
+        tf.sel_anchor = -1i64
+    }
+}
+
+pub fn TextFieldState.blur(mut tf: TextFieldState) {
+    tf.focused = false
+    tf.sel_anchor = -1i64
+}
+
+pub fn TextFieldState.has_selection(tf: TextFieldState) -> bool {
+    tf.sel_anchor >= 0i64 && tf.sel_anchor.to_u64() != tf.caret
+}
+
+pub fn TextFieldState.selection_range(tf: TextFieldState) -> (u64, u64) {
+    let n = tf.bytes.len()
+    let c = if tf.caret > n { n } else { tf.caret }
+    if tf.sel_anchor < 0i64 {
+        return (c, c)
+    }
+    let a_raw = tf.sel_anchor.to_u64()
+    let a = if a_raw > n { n } else { a_raw }
+    if a <= c { (a, c) } else { (c, a) }
+}
+
+pub fn TextFieldState.clear_selection(mut tf: TextFieldState) {
+    tf.sel_anchor = -1i64
+}
+
+pub fn TextFieldState.select_all(mut tf: TextFieldState) {
+    tf.sel_anchor = 0i64
+    tf.caret = tf.bytes.len()
+}
+
+priv fn prev_utf8_boundary(bs: Vec<u8>, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let p = if pos > bs.len() { bs.len() } else { pos } - 1u64
+    while p > 0u64 && (bs[p] & 0xC0u8) == 0x80u8 {
+        p = p - 1u64
+    }
+    p
+}
+
+priv fn next_utf8_boundary(bs: Vec<u8>, pos: u64) -> u64 {
+    let n = bs.len()
+    if pos >= n { return n }
+    let p = pos + 1u64
+    while p < n && (bs[p] & 0xC0u8) == 0x80u8 {
+        p = p + 1u64
+    }
+    p
+}
+
+priv fn remove_byte_range(mut tf: TextFieldState, lo: u64, hi: u64) {
+    let n = tf.bytes.len()
+    if lo >= hi || lo >= n { return }
+    let end = if hi > n { n } else { hi }
+    let out = Vec.with_capacity<u8>(n - (end - lo))
+    let i = 0u64
+    while i < lo {
+        out.push(tf.bytes[i])
+        i = i + 1u64
+    }
+    let j = end
+    while j < n {
+        out.push(tf.bytes[j])
+        j = j + 1u64
+    }
+    tf.bytes = move out
+    tf.caret = lo
+    tf.sel_anchor = -1i64
+}
+
+priv fn insert_utf8_bytes(mut tf: TextFieldState, src: [u8; 4], src_len: u64) -> bool {
+    if src_len == 0u64 { return false }
+    if tf.has_selection() {
+        let _ = tf.delete_selection()
+    }
+    let n = tf.bytes.len()
+    if tf.max_len > 0u64 && n + src_len > tf.max_len {
+        return false
+    }
+    let pos = if tf.caret > n { n } else { tf.caret }
+    let out = Vec.with_capacity<u8>(n + src_len)
+    let i = 0u64
+    while i < pos {
+        out.push(tf.bytes[i])
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < src_len {
+        out.push(src[k])
+        k = k + 1u64
+    }
+    while i < n {
+        out.push(tf.bytes[i])
+        i = i + 1u64
+    }
+    tf.bytes = move out
+    tf.caret = pos + src_len
+    tf.sel_anchor = -1i64
+    tf.submitted = false
+    tf.cancelled = false
+    true
+}
+
+pub fn TextFieldState.delete_selection(mut tf: TextFieldState) -> bool {
+    if !tf.has_selection() { return false }
+    let (lo, hi) = tf.selection_range()
+    remove_byte_range(mut tf, lo, hi)
+    true
+}
+
+pub fn TextFieldState.insert_byte(mut tf: TextFieldState, b: u8) -> bool {
+    let arr: [u8; 4] = [b, 0u8, 0u8, 0u8]
+    insert_utf8_bytes(mut tf, arr, 1u64)
+}
+
+/// Handles a Blood DSP keyboard event (`KEY_*` kind + Unicode/ASCII `codepoint` + `MOD_*` flags).
+/// Returns `true` if the event was consumed by this text field.
+pub fn TextFieldState.handle_key(mut tf: TextFieldState, kind: u32, codepoint: u32, mods: u32) -> bool {
+    if !tf.focused { return false }
+    let shift = (mods & blood_dsp_ui.scene.MOD_SHIFT) != 0u32
+    let cmd_or_ctrl = (mods & (blood_dsp_ui.scene.MOD_CTRL | blood_dsp_ui.scene.MOD_CMD)) != 0u32
+
+    if kind == blood_dsp_ui.canvas.KEY_ESCAPE {
+        tf.focused = false
+        tf.sel_anchor = -1i64
+        tf.cancelled = true
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_ENTER {
+        tf.focused = false
+        tf.sel_anchor = -1i64
+        tf.submitted = true
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_LEFT {
+        if shift {
+            if tf.sel_anchor < 0i64 { tf.sel_anchor = tf.caret.to_i64() }
+            tf.caret = prev_utf8_boundary(tf.bytes, tf.caret)
+        } else if tf.has_selection() {
+            let (lo, _hi) = tf.selection_range()
+            tf.caret = lo
+            tf.sel_anchor = -1i64
+        } else {
+            tf.caret = prev_utf8_boundary(tf.bytes, tf.caret)
+            tf.sel_anchor = -1i64
+        }
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_RIGHT {
+        if shift {
+            if tf.sel_anchor < 0i64 { tf.sel_anchor = tf.caret.to_i64() }
+            tf.caret = next_utf8_boundary(tf.bytes, tf.caret)
+        } else if tf.has_selection() {
+            let (_lo, hi) = tf.selection_range()
+            tf.caret = hi
+            tf.sel_anchor = -1i64
+        } else {
+            tf.caret = next_utf8_boundary(tf.bytes, tf.caret)
+            tf.sel_anchor = -1i64
+        }
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_HOME {
+        if shift {
+            if tf.sel_anchor < 0i64 { tf.sel_anchor = tf.caret.to_i64() }
+            tf.caret = 0u64
+        } else {
+            tf.caret = 0u64
+            tf.sel_anchor = -1i64
+        }
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_END {
+        if shift {
+            if tf.sel_anchor < 0i64 { tf.sel_anchor = tf.caret.to_i64() }
+            tf.caret = tf.bytes.len()
+        } else {
+            tf.caret = tf.bytes.len()
+            tf.sel_anchor = -1i64
+        }
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_BACKSPACE {
+        if tf.has_selection() {
+            let _ = tf.delete_selection()
+        } else if tf.caret > 0u64 {
+            let prev = prev_utf8_boundary(tf.bytes, tf.caret)
+            remove_byte_range(mut tf, prev, tf.caret)
+        }
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_DELETE {
+        if tf.has_selection() {
+            let _ = tf.delete_selection()
+        } else if tf.caret < tf.bytes.len() {
+            let next = next_utf8_boundary(tf.bytes, tf.caret)
+            remove_byte_range(mut tf, tf.caret, next)
+        }
+        return true
+    }
+    if kind == blood_dsp_ui.canvas.KEY_CHAR {
+        if cmd_or_ctrl {
+            // Ctrl/Cmd+A: select all
+            if codepoint == 97u32 || codepoint == 65u32 {
+                tf.select_all()
+                return true
+            }
+            return false
+        }
+        if codepoint >= 32u32 && codepoint <= 126u32 {
+            let _ = tf.insert_byte(codepoint.to_u8())
+            return true
+        }
+        if codepoint >= 0x80u32 && codepoint <= 0x10FFFFu32 && (codepoint < 0xD800u32 || codepoint > 0xDFFFu32) {
+            let buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            let len: u64 = if codepoint <= 0x7FFu32 {
+                buf[0] = (0xC0u32 | (codepoint >> 6u32)).to_u8()
+                buf[1] = (0x80u32 | (codepoint & 0x3Fu32)).to_u8()
+                2u64
+            } else if codepoint <= 0xFFFFu32 {
+                buf[0] = (0xE0u32 | (codepoint >> 12u32)).to_u8()
+                buf[1] = (0x80u32 | ((codepoint >> 6u32) & 0x3Fu32)).to_u8()
+                buf[2] = (0x80u32 | (codepoint & 0x3Fu32)).to_u8()
+                3u64
+            } else {
+                buf[0] = (0xF0u32 | (codepoint >> 18u32)).to_u8()
+                buf[1] = (0x80u32 | ((codepoint >> 12u32) & 0x3Fu32)).to_u8()
+                buf[2] = (0x80u32 | ((codepoint >> 6u32) & 0x3Fu32)).to_u8()
+                buf[3] = (0x80u32 | (codepoint & 0x3Fu32)).to_u8()
+                4u64
+            }
+            let _ = insert_utf8_bytes(mut tf, buf, len)
+            return true
+        }
+    }
+    false
+}
+
+/// Draws a single-line editable text field onto `Canvas2D` with clipped viewport,
+/// selection highlight, placeholder text, focus ring, and `measure_text`-aligned caret.
+pub fn draw_text_field(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    r: blood_dsp_ui.scene.Rect,
+    tf: TextFieldState,
+    placeholder: str,
+    font_size: f32,
+    font_slot: u32,
+    theme: blood_dsp_ui.scene.ThemePalette,
+    show_caret: bool,
+) {
+    let bg = if tf.focused { theme.surface } else { theme.bg }
+    let border = if tf.focused { theme.focus_ring } else { theme.panel_border }
+    let bw = if tf.focused { 1.5f32 } else { 1.0f32 }
+
+    c.fill_rrect(r, bg, 4.0f32)
+    c.stroke_rrect(r, border, 4.0f32, bw)
+
+    c.push_state()
+    c.clip_rrect(r.inset(2.0f32), 3.0f32)
+
+    let pad_x = 6.0f32
+    let text_x = r.x + pad_x
+    let text_y = r.cy()
+    let inner_w = r.w - pad_x * 2.0f32
+
+    if tf.bytes.len() == 0u64 {
+        if placeholder.len() > 0u64 {
+            c.text(
+                text_x, text_y, placeholder, font_size, theme.text_muted,
+                font_slot, blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.0f32,
+            )
+        }
+        if tf.focused && show_caret {
+            c.line(text_x, r.y + 4.0f32, text_x, r.bottom() - 4.0f32, theme.focus_ring, 1.5f32)
+        }
+    } else {
+        let prefix = bytes_slice_to_str(tf.bytes, 0u64, tf.caret)
+        let caret_rel = blood_dsp_ui.canvas.measure_text(prefix, font_size, font_slot, 0.0f32)
+        let max_vis = if inner_w > 4.0f32 { inner_w - 2.0f32 } else { 2.0f32 }
+        let scroll_x = if caret_rel > max_vis { caret_rel - max_vis } else { 0.0f32 }
+        let draw_x = text_x - scroll_x
+
+        if tf.focused && tf.has_selection() {
+            let (lo, hi) = tf.selection_range()
+            let pre_lo = bytes_slice_to_str(tf.bytes, 0u64, lo)
+            let pre_hi = bytes_slice_to_str(tf.bytes, 0u64, hi)
+            let x0 = blood_dsp_ui.canvas.measure_text(pre_lo, font_size, font_slot, 0.0f32)
+            let x1 = blood_dsp_ui.canvas.measure_text(pre_hi, font_size, font_slot, 0.0f32)
+            if x1 > x0 {
+                let sel_rect = blood_dsp_ui.scene.Rect.new(draw_x + x0, r.y + 3.0f32, x1 - x0, r.h - 6.0f32)
+                c.fill_rrect(sel_rect, blood_dsp_ui.canvas.fade(theme.accent_secondary, 0.35f32), 2.0f32)
+            }
+        }
+
+        let full = tf.text()
+        c.text(
+            draw_x, text_y, full, font_size, theme.text,
+            font_slot, blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.0f32,
+        )
+
+        if tf.focused && show_caret {
+            let cx = draw_x + caret_rel
+            c.line(cx, r.y + 4.0f32, cx, r.bottom() - 4.0f32, theme.focus_ring, 1.5f32)
+        }
+    }
+
+    c.pop_state()
+}

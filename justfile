@@ -203,11 +203,6 @@ awakth *args: _standalone-awakth
 jt4000 *args: _standalone-jt4000
     output/blood_dsp_jt4000_editor_standalone "$@"
 
-# Build and launch the TB-303 Acid Bass Synth standalone app
-[group('run')]
-threeohthree *args:
-    output/blood_dsp_threeohthree_standalone "$@"
-
 # Build and launch the Reverberb pop-art Morphing Plate Reverb standalone app (with live preview signal)
 [group('run')]
 reverberb *args: _standalone-reverberb

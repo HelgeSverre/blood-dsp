@@ -382,3 +382,386 @@ test "undo_stack_redo_truncation_and_max_depth_eviction" {
     bounded.clear()
     assert bounded.len() == 0u64 && !bounded.can_redo()
 }
+
+test "params_and_blob_roundtrip_skip_ids_and_determinism" {
+    let store = blood_dsp_params.store.ParamStore.new(6u64)
+    store.set_normalized_from(0u64, 0.25f32, .PluginUi)
+    store.set_normalized_from(1u64, 0.99f32, .PluginUi) // skipped (e.g. transport run)
+    store.set_normalized_from(2u64, -0.0f32, .PluginUi) // negative zero -> canonicalized +0.0
+    store.set_normalized_from(3u64, 0.5f32, .PluginUi)
+    store.set_normalized_from(4u64, 0.88f32, .PluginUi) // skipped
+    store.set_normalized_from(5u64, 0.75f32, .PluginUi)
+
+    let skip_ids: [u32; 2] = [1u32, 4u32]
+    let blob: [u8; 8] = [0x52u8, 0x41u8, 0x43u8, 0x4Bu8, 0x00u8, 0xFFu8, 0x10u8, 0x7Fu8]
+
+    let p1 = blood_dsp_params.state.encode_params_and_blob(store, 6u32, skip_ids, blob)
+    assert blood_dsp_params.state.is_bdpb_payload(p1.view_of())
+
+    // Mutate skipped slots to completely different values -> encoded bytes MUST be byte-for-byte identical!
+    store.set_normalized_from(1u64, 0.11f32, .HardwarePanel)
+    store.set_normalized_from(4u64, 0.22f32, .HardwarePanel)
+    let p2 = blood_dsp_params.state.encode_params_and_blob(store, 6u32, skip_ids, blob)
+    assert blood_dsp_params.state.bytes_eq(p1.view_of(), p2.view_of())
+
+    // Decode & apply into fresh store with sentinel defaults + extra_skip_ids = [3]
+    let dst = blood_dsp_params.store.ParamStore.new(6u64)
+    let i = 0u64
+    while i < 6u64 {
+        dst.set_normalized_from(i, 0.42f32, .PluginUi)
+        i = i + 1u64
+    }
+    let extra_skips: [u32; 1] = [3u32]
+    match blood_dsp_params.state.decode_params_and_blob(p1.view_of()) {
+        .Some(dec) => {
+            assert dec.flags == blood_dsp_params.state.BDPB_FLAG_NORMALIZED
+            assert dec.param_count == 6u32
+            assert dec.values.len() == 6u64
+            assert dec.values[2].to_bits() == 0u32 // -0.0 canonicalized to +0.0
+            assert dec.is_skipped(1u32) && dec.is_skipped(4u32) && !dec.is_skipped(0u32)
+            assert blood_dsp_params.state.bytes_eq(dec.blob.view_of(), blob)
+
+            blood_dsp_params.state.apply_params_to_store(dec, dst, 6u32, extra_skips)
+            let (v0, s0) = dst.get_normalized_and_source(0u64)
+            assert v0 == 0.25f32 && s0 == blood_dsp_params.store.ParamSource.StateRestore
+            assert dst.get_normalized(1u64) == 0.42f32 // saved skip_id respected
+            assert dst.get_normalized(2u64).to_bits() == 0u32
+            assert dst.get_normalized(3u64) == 0.42f32 // caller extra_skip_id respected
+            assert dst.get_normalized(4u64) == 0.42f32 // saved skip_id respected
+            assert dst.get_normalized(5u64) == 0.75f32
+        }
+        .None => assert false
+    }
+
+    // Plain f32 encoding (`flags = 1`) + `-0.0` canonicalization + `apply_plain_params_to_store`
+    let plains: [f32; 4] = [30.0f32, 1.0f32, -0.0f32, -12.0f32]
+    let p_skip: [u32; 1] = [1u32]
+    let plain_pay = blood_dsp_params.state.encode_plain_params_and_blob(plains, p_skip, blob)
+    match blood_dsp_params.state.decode_params_and_blob(plain_pay.view_of()) {
+        .Some(dec) => {
+            assert dec.flags == blood_dsp_params.state.BDPB_FLAG_PLAIN
+            assert dec.is_plain()
+            assert dec.values[0] == 30.0f32
+            assert dec.values[1] == 0.0f32 // skipped slot zeroed deterministically
+            assert dec.values[2].to_bits() == 0u32 // -0.0 -> +0.0
+            assert dec.values[3] == -12.0f32
+            assert blood_dsp_params.state.bytes_eq(dec.blob.view_of(), blob)
+
+            let specs = Vec.with_capacity<blood_dsp_params.spec.ParamSpec>(4u64)
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(0u32, "p0", "P0", "Main", 0.0, 100.0, 0.0, .None))
+            specs.push(blood_dsp_params.spec.ParamSpec.bypass(1u32, "p1", "P1"))
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(2u32, "p2", "P2", "Main", -24.0, 24.0, 5.0, .Semitones))
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(3u32, "p3", "P3", "Main", -24.0, 24.0, 0.0, .Semitones))
+            let tbl = blood_dsp_params.spec.ParamTable.new(move specs)
+            let pstore = blood_dsp_params.store.ParamStore.new(4u64)
+            pstore.set_plain(tbl.specs[1], 0.0, .PluginUi)
+            let no_extra: [u32; 0] = []
+            blood_dsp_params.state.apply_plain_params_to_store(dec, pstore, tbl, no_extra)
+            assert pstore.get_plain(tbl.specs[0]) == 30.0
+            assert pstore.get_plain(tbl.specs[1]) == 0.0 // skipped
+            assert pstore.get_plain(tbl.specs[2]) == 0.0
+            assert pstore.get_plain(tbl.specs[3]) == -12.0
+        }
+        .None => assert false
+    }
+
+    // Convenience `"BDSP"` CRC32 frame wrappers
+    let frame = blood_dsp_params.state.encode_params_and_blob_frame(7u32, store, 6u32, skip_ids, blob)
+    assert blood_dsp_params.state.is_bdsp_frame(frame.view_of())
+    match blood_dsp_params.state.decode_params_and_blob_frame(7u32, frame.view_of()) {
+        .Some(dec) => {
+            assert dec.param_count == 6u32
+            assert dec.values[0] == 0.25f32
+            assert blood_dsp_params.state.bytes_eq(dec.blob.view_of(), blob)
+        }
+        .None => assert false
+    }
+    // Wrong schema version rejected
+    match blood_dsp_params.state.decode_params_and_blob_frame(8u32, frame.view_of()) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Corrupted byte fails CRC32 atomically
+    frame[20] = frame[20] ^ 0x55u8
+    match blood_dsp_params.state.decode_params_and_blob_frame(7u32, frame.view_of()) {
+        .Some(_) => assert false
+        .None => {}
+    }
+
+    // Valid BDSP frame with non-BDPB inner payload rejected cleanly
+    let non_bdpb: [u8] = "not_a_bdpb_payload_at_all"
+    let raw_frame = blood_dsp_params.state.encode_bdsp_frame(7u32, non_bdpb)
+    assert blood_dsp_params.state.decode_params_and_blob_frame(7u32, raw_frame.view_of()).is_none()
+
+    // Empty params (0) and empty blob (0) round-trip cleanly
+    let no_skips0: [u32; 0] = []
+    let empty_blob: [u8; 0] = []
+    let empty_pay = blood_dsp_params.state.encode_params_and_blob(store, 0u32, no_skips0, empty_blob)
+    assert empty_pay.len() == 20u64
+    match blood_dsp_params.state.decode_params_and_blob(empty_pay.view_of()) {
+        .Some(dec0) => assert dec0.param_count == 0u32 && dec0.values.len() == 0u64 && dec0.blob.len() == 0u64
+        .None => assert false
+    }
+}
+
+test "params_and_blob_param_count_tolerance" {
+    let no_skips: [u32; 0] = []
+
+    // 1. Saved param_count (4) < current param_count (8): restores 0..4, leaves 4..8 at defaults
+    let old_store = blood_dsp_params.store.ParamStore.new(4u64)
+    old_store.set_normalized_from(0u64, 0.1f32, .PluginUi)
+    old_store.set_normalized_from(1u64, 0.2f32, .PluginUi)
+    old_store.set_normalized_from(2u64, 0.3f32, .PluginUi)
+    old_store.set_normalized_from(3u64, 0.4f32, .PluginUi)
+    let old_blob: [u8] = "patch_v1_4params"
+    let old_skips: [u32; 1] = [1u32]
+    let old_payload = blood_dsp_params.state.encode_params_and_blob(old_store, 4u32, old_skips, old_blob)
+
+    let new_store = blood_dsp_params.store.ParamStore.new(8u64)
+    let j = 0u64
+    while j < 8u64 {
+        new_store.set_normalized_from(j, (0.80 + j.to_f64() * 0.02).to_f32(), .PluginUi)
+        j = j + 1u64
+    }
+    match blood_dsp_params.state.decode_params_and_blob(old_payload.view_of()) {
+        .Some(dec) => {
+            blood_dsp_params.state.apply_params_to_store(dec, new_store, 8u32, no_skips)
+            assert new_store.get_normalized(0u64) == 0.1f32
+            assert new_store.get_normalized(1u64) == 0.82f32 // skipped -> kept default
+            assert new_store.get_normalized(2u64) == 0.3f32
+            assert new_store.get_normalized(3u64) == 0.4f32
+            // New params 4..8 untouched at defaults!
+            assert new_store.get_normalized(4u64) == 0.88f32
+            assert new_store.get_normalized(5u64) == 0.90f32
+            assert new_store.get_normalized(6u64) == 0.92f32
+            assert new_store.get_normalized(7u64) == 0.94f32
+            assert blood_dsp_params.state.bytes_eq(dec.blob.view_of(), old_blob)
+        }
+        .None => assert false
+    }
+
+    // 2. Saved param_count (12) > current param_count (5): restores 0..5 AND extracts exact blob!
+    let big_store = blood_dsp_params.store.ParamStore.new(12u64)
+    let k = 0u64
+    while k < 12u64 {
+        big_store.set_normalized_from(k, (k.to_f64() / 12.0).to_f32(), .PluginUi)
+        k = k + 1u64
+    }
+    let big_blob: [u8] = "future_patch_blob_with_extra_params_trailing"
+    let big_skips: [u32; 1] = [2u32]
+    let big_payload = blood_dsp_params.state.encode_params_and_blob(big_store, 12u32, big_skips, big_blob)
+
+    let small_store = blood_dsp_params.store.ParamStore.new(5u64)
+    let m = 0u64
+    while m < 5u64 {
+        small_store.set_normalized_from(m, 0.77f32, .PluginUi)
+        m = m + 1u64
+    }
+    let extra_skips: [u32; 1] = [4u32]
+    match blood_dsp_params.state.decode_params_and_blob(big_payload.view_of()) {
+        .Some(dec) => {
+            assert dec.param_count == 12u32
+            assert blood_dsp_params.state.bytes_eq(dec.blob.view_of(), big_blob)
+            blood_dsp_params.state.apply_params_to_store(dec, small_store, 5u32, extra_skips)
+            assert small_store.get_normalized(0u64) == 0.0f32
+            assert std.f64.abs(small_store.get_normalized(1u64).to_f64() - (1.0 / 12.0)) < 1.0e-6
+            assert small_store.get_normalized(2u64) == 0.77f32 // saved skip_id
+            assert std.f64.abs(small_store.get_normalized(3u64).to_f64() - (3.0 / 12.0)) < 1.0e-6
+            assert small_store.get_normalized(4u64) == 0.77f32 // extra skip_id
+        }
+        .None => assert false
+    }
+}
+
+test "params_and_blob_atomic_corruption_rejection" {
+    let src = blood_dsp_params.store.ParamStore.new(3u64)
+    src.set_normalized_from(0u64, 0.25f32, .PluginUi)
+    src.set_normalized_from(1u64, 0.50f32, .PluginUi)
+    src.set_normalized_from(2u64, 0.75f32, .PluginUi)
+    let no_skips: [u32; 0] = []
+    let blob: [u8] = "opaque"
+    let good = blood_dsp_params.state.encode_params_and_blob(src, 3u32, no_skips, blob)
+
+    // 1. Empty / short
+    let empty: [u8; 0] = []
+    assert blood_dsp_params.state.decode_params_and_blob(empty).is_none()
+    assert blood_dsp_params.state.decode_params_and_blob(good.view_of()[0u64..12u64]).is_none()
+
+    // 2. Bad magic
+    let bad_magic = Vec.with_capacity<u8>(good.len())
+    let i = 0u64; while i < good.len() { bad_magic.push(good[i]); i = i + 1u64 }
+    bad_magic[0] = 0x58u8 // 'X'
+    assert blood_dsp_params.state.decode_params_and_blob(bad_magic.view_of()).is_none()
+
+    // 3. Unknown flags
+    let bad_flags = Vec.with_capacity<u8>(good.len())
+    i = 0u64; while i < good.len() { bad_flags.push(good[i]); i = i + 1u64 }
+    bad_flags[4] = 9u8
+    assert blood_dsp_params.state.decode_params_and_blob(bad_flags.view_of()).is_none()
+
+    // 4. Bogus huge param_count (0xFF00_0000)
+    let bad_count = Vec.with_capacity<u8>(good.len())
+    i = 0u64; while i < good.len() { bad_count.push(good[i]); i = i + 1u64 }
+    bad_count[11] = 0xFFu8
+    assert blood_dsp_params.state.decode_params_and_blob(bad_count.view_of()).is_none()
+
+    // 5. Truncated payload (missing last byte of blob) & trailing garbage byte
+    assert blood_dsp_params.state.decode_params_and_blob(good.view_of()[0u64..(good.len() - 1u64)]).is_none()
+    let extra_tail = Vec.with_capacity<u8>(good.len() + 1u64)
+    i = 0u64; while i < good.len() { extra_tail.push(good[i]); i = i + 1u64 }
+    extra_tail.push(0xAAu8)
+    assert blood_dsp_params.state.decode_params_and_blob(extra_tail.view_of()).is_none()
+
+    // 6. Quiet NaN (0x7FC0_0000), Signaling NaN (0x7F80_0001), +Inf (0x7F80_0000), -Inf (0xFF80_0000)
+    // Values start at offset 16 (since skip_count == 0); slot 1 is at offset 20..24.
+    let bad_vals: [u32; 4] = [0x7FC0_0000u32, 0x7F80_0001u32, 0x7F80_0000u32, 0xFF80_0000u32]
+    let bi = 0u64
+    while bi < 4u64 {
+        let bits = bad_vals[bi]
+        let corrupt = Vec.with_capacity<u8>(good.len())
+        i = 0u64; while i < good.len() { corrupt.push(good[i]); i = i + 1u64 }
+        corrupt[20] = (bits & 0xFFu32).to_u8()
+        corrupt[21] = ((bits >> 8u32) & 0xFFu32).to_u8()
+        corrupt[22] = ((bits >> 16u32) & 0xFFu32).to_u8()
+        corrupt[23] = ((bits >> 24u32) & 0xFFu32).to_u8()
+        assert blood_dsp_params.state.decode_params_and_blob(corrupt.view_of()).is_none()
+        bi = bi + 1u64
+    }
+}
+
+test "stepped_param_exact_roundtrip_204_bank" {
+    // 204-param bank testing exact stepped/toggle/enum round-trip over ParamStore normalized f32!
+    let bank_size = 204u32
+    let store = blood_dsp_params.store.ParamStore.new(bank_size.to_u64())
+    let specs = Vec.with_capacity<blood_dsp_params.spec.ParamSpec>(bank_size.to_u64())
+
+    let id = 0u32
+    while id < bank_size {
+        let kind = id % 6u32
+        if kind == 0u32 {
+            // 0..127 (MIDI CC range, includes 30!)
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(id, "cc", "CC", "Bank", 0.0, 127.0, 64.0, .None))
+        } else if kind == 1u32 {
+            // 0..100 (classic 30 -> 30.000002 trap without snapping!)
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(id, "pct", "Pct", "Bank", 0.0, 100.0, 30.0, .Percent))
+        } else if kind == 2u32 {
+            // Negative symmetric range -24..+24
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(id, "semi", "Semi", "Bank", -24.0, 24.0, 0.0, .Semitones))
+        } else if kind == 3u32 {
+            // Asymmetric negative range -24..+23 (tests -0.0 canonicalization at 0.0!)
+            specs.push(blood_dsp_params.spec.ParamSpec.stepped(id, "asym", "Asym", "Bank", -24.0, 23.0, 0.0, .Semitones))
+        } else if kind == 4u32 {
+            // Toggle 0..1
+            specs.push(blood_dsp_params.spec.ParamSpec.bypass(id, "tog", "Toggle"))
+        } else {
+            // Enum 0..7 (8 modes)
+            specs.push(blood_dsp_params.spec.ParamSpec {
+                id, symbol: "mode", name: "Mode", group: "Bank",
+                min: 0.0, max: 7.0, default_plain: 2.0,
+                scale: .Enum { count: 8u32 }, unit: .None, custom_unit: "",
+                scope: .Sound, modulatable: false, is_bypass: false,
+                display_scale: 1.0, decimals: 0u8, flags: blood_dsp_params.spec.FLAG_AUTOMATABLE,
+                poly_mod_slot: -1i16, version_added: 1u16, enum_labels: Vec.new<str>()
+            })
+        }
+        id = id + 1u32
+    }
+
+    // 1. Exhaustive every-integer sweep on representative specs of every kind
+    // 0..127
+    let v = 0i32
+    while v <= 127i32 {
+        let expected = v.to_f64()
+        store.set_plain(specs[0], expected, .PluginUi)
+        let out = store.get_plain(specs[0])
+        assert std.f64.abs(out - expected) == 0.0
+        v = v + 1i32
+    }
+    // 0..100 (explicitly checks 30.0 -> NEVER 30.000002!)
+    v = 0i32
+    while v <= 100i32 {
+        let expected = v.to_f64()
+        store.set_plain(specs[1], expected, .DawAutomation)
+        let out = store.get_plain(specs[1])
+        assert std.f64.abs(out - expected) == 0.0
+        v = v + 1i32
+    }
+    // -24..+24
+    v = -24i32
+    while v <= 24i32 {
+        let expected = v.to_f64()
+        store.set_plain(specs[2], expected, .PluginUi)
+        let out = store.get_plain(specs[2])
+        assert std.f64.abs(out - expected) == 0.0
+        if v == 0i32 { assert out.to_bits() == 0u64 }
+        v = v + 1i32
+    }
+    // -24..+23 (asymmetric zero check: +0.0 bit-exact, NEVER -0.0!)
+    v = -24i32
+    while v <= 23i32 {
+        let expected = v.to_f64()
+        store.set_plain(specs[3], expected, .PluginUi)
+        let out = store.get_plain(specs[3])
+        assert std.f64.abs(out - expected) == 0.0
+        if v == 0i32 { assert out.to_bits() == 0u64 }
+        v = v + 1i32
+    }
+    // Toggle 0, 1
+    store.set_plain(specs[4], 0.0, .PluginUi)
+    assert std.f64.abs(store.get_plain(specs[4]) - 0.0) == 0.0
+    store.set_plain(specs[4], 1.0, .PluginUi)
+    assert std.f64.abs(store.get_plain(specs[4]) - 1.0) == 0.0
+    // Enum 0..7
+    v = 0i32
+    while v <= 7i32 {
+        let expected = v.to_f64()
+        store.set_plain(specs[5], expected, .PluginUi)
+        let out = store.get_plain(specs[5])
+        assert std.f64.abs(out - expected) == 0.0
+        v = v + 1i32
+    }
+
+    // 2. Full 204-param simultaneous bank write + read-back verification (including `30`!)
+    let expected_bank = Vec.with_capacity<f64>(bank_size.to_u64())
+    let idx = 0u64
+    while idx < bank_size.to_u64() {
+        let sp = specs[idx]
+        let kind = idx % 6u64
+        let target = if kind == 0u64 {
+            ((idx * 17u64 + 30u64) % 128u64).to_f64()
+        } else if kind == 1u64 {
+            if idx == 1u64 || idx == 7u64 { 30.0 } else { ((idx * 13u64 + 30u64) % 101u64).to_f64() }
+        } else if kind == 2u64 {
+            (((idx * 7u64) % 49u64).to_i64() - 24i64).to_f64()
+        } else if kind == 3u64 {
+            (((idx * 5u64) % 48u64).to_i64() - 24i64).to_f64()
+        } else if kind == 4u64 {
+            if (idx & 1u64) == 0u64 { 1.0 } else { 0.0 }
+        } else {
+            (idx % 8u64).to_f64()
+        }
+        expected_bank.push(target)
+        store.set_plain(sp, target, .StateRestore)
+        idx = idx + 1u64
+    }
+
+    idx = 0u64
+    while idx < bank_size.to_u64() {
+        let out = store.get_plain(specs[idx])
+        let exp = expected_bank[idx]
+        assert std.f64.abs(out - exp) == 0.0
+        if exp == 0.0 { assert out.to_bits() == 0u64 }
+        idx = idx + 1u64
+    }
+
+    // 3. Direct `snap_plain` + `parse_plain_bytes` snapping checks
+    assert blood_dsp_params.spec.snap_plain(specs[1], 29.6) == 30.0
+    assert blood_dsp_params.spec.snap_plain(specs[1], -5.0) == 0.0
+    assert blood_dsp_params.spec.snap_plain(specs[1], 999.0) == 100.0
+    assert blood_dsp_params.spec.snap_plain(specs[2], -0.2).to_bits() == 0u64
+    assert blood_dsp_params.spec.snap_plain(specs[4], 0.49) == 0.0
+    assert blood_dsp_params.spec.snap_plain(specs[4], 0.50) == 1.0
+    assert blood_dsp_params.spec.snap_plain(specs[5], 6.7) == 7.0
+    let raw_frac: [u8] = "30.4"
+    assert blood_dsp_params.format.parse_plain_bytes(specs[1], raw_frac) == .Some(30.0)
+}

@@ -18,7 +18,8 @@
 struct BloodWinCanvasCtx {
     ID2D1Factory      *d2d_factory;
     IDWriteFactory    *dwrite_factory;
-    IDWriteTextFormat *base_formats[11];
+    IDWriteTextFormat *base_formats[BLOOD_FONT_MAX_SLOTS];
+    std::wstring       user_fonts[BLOOD_FONT_MAX_SLOTS];
 };
 
 static inline D2D1_COLOR_F unpack_d2d_color(uint32_t c) {
@@ -31,6 +32,7 @@ static inline D2D1_COLOR_F unpack_d2d_color(uint32_t c) {
 }
 
 static void font_spec_for_slot(
+    const BloodWinCanvasCtx *ctx,
     uint32_t slot,
     const wchar_t **out_family,
     DWRITE_FONT_WEIGHT *out_weight,
@@ -39,6 +41,10 @@ static void font_spec_for_slot(
     *out_family = L"Segoe UI";
     *out_weight = DWRITE_FONT_WEIGHT_REGULAR;
     *out_style  = DWRITE_FONT_STYLE_NORMAL;
+    if (ctx && slot >= BLOOD_FONT_USER_0 && slot < BLOOD_FONT_MAX_SLOTS && !ctx->user_fonts[slot].empty()) {
+        *out_family = ctx->user_fonts[slot].c_str();
+        return;
+    }
     switch (slot) {
         case BLOOD_FONT_REGULAR:
             *out_family = L"Segoe UI";
@@ -89,7 +95,11 @@ static void font_spec_for_slot(
 
 BloodWinCanvasCtx *blood_win_canvas_create(void) {
     BloodWinCanvasCtx *ctx = new BloodWinCanvasCtx();
-    std::memset(ctx, 0, sizeof(*ctx));
+    ctx->d2d_factory = nullptr;
+    ctx->dwrite_factory = nullptr;
+    for (uint32_t i = 0u; i < BLOOD_FONT_MAX_SLOTS; ++i) {
+        ctx->base_formats[i] = nullptr;
+    }
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &ctx->d2d_factory);
     DWriteCreateFactory(
         DWRITE_FACTORY_TYPE_SHARED,
@@ -101,7 +111,7 @@ BloodWinCanvasCtx *blood_win_canvas_create(void) {
 
 void blood_win_canvas_destroy(BloodWinCanvasCtx *ctx) {
     if (!ctx) return;
-    for (int i = 0; i < 11; ++i) {
+    for (uint32_t i = 0u; i < BLOOD_FONT_MAX_SLOTS; ++i) {
         if (ctx->base_formats[i]) {
             ctx->base_formats[i]->Release();
             ctx->base_formats[i] = nullptr;
@@ -282,14 +292,19 @@ void blood_win_canvas_draw(
 
     struct State {
         bool has_clip;
+        bool has_opacity;
         bool shadow_on;
         uint32_t shadow_col;
         float shadow_dx;
         float shadow_dy;
         float shadow_blur;
+        D2D1::Matrix3x2F transform;
     };
+    D2D1_MATRIX_3X2_F base_transform;
+    rt->GetTransform(&base_transform);
     std::vector<State> stack;
-    State cur = { false, false, 0u, 0.0f, 0.0f, 0.0f };
+    State cur = { false, false, false, 0u, 0.0f, 0.0f, 0.0f, D2D1::Matrix3x2F::Identity() };
+    cur.transform = *reinterpret_cast<const D2D1::Matrix3x2F *>(&base_transform);
 
     for (uint32_t i = 0u; i < cmds_len; ++i) {
         const BloodDrawCmdV1 &c = cmds[i];
@@ -297,14 +312,123 @@ void blood_win_canvas_draw(
             case BLOOD_DRAW_SAVE:
                 stack.push_back(cur);
                 cur.has_clip = false;
+                cur.has_opacity = false;
                 break;
             case BLOOD_DRAW_RESTORE:
+                if (cur.has_opacity) rt->PopLayer();
                 if (cur.has_clip) rt->PopLayer();
                 if (!stack.empty()) {
                     cur = stack.back();
                     stack.pop_back();
+                    rt->SetTransform(cur.transform);
                 }
                 break;
+            case BLOOD_DRAW_TRANSLATE:
+                cur.transform = D2D1::Matrix3x2F::Translation(c.x, c.y) * cur.transform;
+                rt->SetTransform(cur.transform);
+                break;
+            case BLOOD_DRAW_ROTATE:
+                cur.transform = D2D1::Matrix3x2F::Rotation(c.x * 57.2957795f) * cur.transform;
+                rt->SetTransform(cur.transform);
+                break;
+            case BLOOD_DRAW_SCALE:
+                cur.transform = D2D1::Matrix3x2F::Scale(c.x, c.y) * cur.transform;
+                rt->SetTransform(cur.transform);
+                break;
+            case BLOOD_DRAW_SET_OPACITY: {
+                if (cur.has_opacity) {
+                    rt->PopLayer();
+                    cur.has_opacity = false;
+                }
+                float alpha = c.x;
+                if (alpha < 0.0f) alpha = 0.0f;
+                if (alpha > 1.0f) alpha = 1.0f;
+                if (alpha < 0.999f) {
+                    rt->PushLayer(
+                        D2D1::LayerParameters(
+                            D2D1::InfiniteRect(),
+                            nullptr,
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            D2D1::IdentityMatrix(),
+                            alpha
+                        ),
+                        nullptr
+                    );
+                    cur.has_opacity = true;
+                }
+                break;
+            }
+            case BLOOD_DRAW_REGISTER_FONT: {
+                uint32_t slot = c.flags & 0x0Fu;
+                if (slot >= BLOOD_FONT_USER_0 && slot < BLOOD_FONT_MAX_SLOTS
+                    && text && c.u1 > 0u && c.u0 + c.u1 <= text_len) {
+                    int wlen = MultiByteToWideChar(
+                        CP_UTF8, 0, reinterpret_cast<const char *>(text + c.u0), (int)c.u1, nullptr, 0
+                    );
+                    if (wlen > 0) {
+                        std::wstring ws((size_t)wlen, L'\0');
+                        MultiByteToWideChar(
+                            CP_UTF8, 0, reinterpret_cast<const char *>(text + c.u0), (int)c.u1, &ws[0], wlen
+                        );
+                        AddFontResourceExW(ws.c_str(), FR_PRIVATE, nullptr);
+                        ctx->user_fonts[slot] = ws;
+                    }
+                }
+                break;
+            }
+            case BLOOD_DRAW_FILL_PATTERN: {
+                if (c.w <= 0.0f || c.h <= 0.0f) break;
+                ID2D1RoundedRectangleGeometry *rg = nullptr;
+                D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                    D2D1::RectF(c.x, c.y, c.x + c.w, c.y + c.h), c.radius, c.radius
+                );
+                if (SUCCEEDED(ctx->d2d_factory->CreateRoundedRectangleGeometry(rr, &rg)) && rg) {
+                    rt->PushLayer(D2D1::LayerParameters(D2D1::RectF(c.x, c.y, c.x + c.w, c.y + c.h), rg), nullptr);
+                    if (((c.color1 >> 24u) & 0xFFu) > 0u) {
+                        ID2D1SolidColorBrush *bgbr = nullptr;
+                        if (SUCCEEDED(rt->CreateSolidColorBrush(unpack_d2d_color(c.color1), &bgbr)) && bgbr) {
+                            rt->FillRectangle(D2D1::RectF(c.x, c.y, c.x + c.w, c.y + c.h), bgbr);
+                            bgbr->Release();
+                        }
+                    }
+                    if (((c.color0 >> 24u) & 0xFFu) > 0u) {
+                        ID2D1SolidColorBrush *fgbr = nullptr;
+                        if (SUCCEEDED(rt->CreateSolidColorBrush(unpack_d2d_color(c.color0), &fgbr)) && fgbr) {
+                            float sp = (c.gx0 >= 2.0f) ? c.gx0 : 4.0f;
+                            float lw = (c.stroke_w > 0.05f) ? c.stroke_w : 1.0f;
+                            if (c.u0 == BLOOD_PATTERN_SCANLINES) {
+                                for (float py = c.y + sp * 0.5f; py < c.y + c.h; py += sp) {
+                                    rt->DrawLine(D2D1::Point2F(c.x, py), D2D1::Point2F(c.x + c.w, py), fgbr, lw);
+                                }
+                            } else if (c.u0 == BLOOD_PATTERN_DIAGONAL || c.u0 == BLOOD_PATTERN_CROSSHATCH) {
+                                for (float d = -c.h; d < c.w + c.h; d += sp) {
+                                    rt->DrawLine(D2D1::Point2F(c.x + d, c.y + c.h),
+                                                 D2D1::Point2F(c.x + d + c.h, c.y), fgbr, lw);
+                                }
+                                if (c.u0 == BLOOD_PATTERN_CROSSHATCH) {
+                                    for (float d = -c.h; d < c.w + c.h; d += sp) {
+                                        rt->DrawLine(D2D1::Point2F(c.x + d, c.y),
+                                                     D2D1::Point2F(c.x + d + c.h, c.y + c.h), fgbr, lw);
+                                    }
+                                }
+                            } else if (c.u0 == BLOOD_PATTERN_DOTS) {
+                                float dr = sp * 0.16f;
+                                if (dr < 0.75f) dr = 0.75f;
+                                if (dr > 2.0f)  dr = 2.0f;
+                                for (float py = c.y + sp * 0.5f; py < c.y + c.h; py += sp) {
+                                    for (float px = c.x + sp * 0.5f; px < c.x + c.w; px += sp) {
+                                        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), dr, dr), fgbr);
+                                    }
+                                }
+                            }
+                            fgbr->Release();
+                        }
+                    }
+                    rt->PopLayer();
+                    rg->Release();
+                }
+                break;
+            }
             case BLOOD_DRAW_SET_SHADOW:
                 cur.shadow_on   = (((c.color0 >> 24u) & 0xFFu) > 0u);
                 cur.shadow_col  = c.color0;
@@ -462,7 +586,7 @@ void blood_win_canvas_draw(
                 const wchar_t *fam = L"Segoe UI";
                 DWRITE_FONT_WEIGHT wt = DWRITE_FONT_WEIGHT_REGULAR;
                 DWRITE_FONT_STYLE st = DWRITE_FONT_STYLE_NORMAL;
-                font_spec_for_slot(slot, &fam, &wt, &st);
+                font_spec_for_slot(ctx, slot, &fam, &wt, &st);
 
                 IDWriteTextFormat *fmt = nullptr;
                 float font_sz = (c.w > 1.0f) ? c.w : 12.0f;
@@ -498,11 +622,14 @@ void blood_win_canvas_draw(
     }
 
     while (!stack.empty()) {
+        if (cur.has_opacity) rt->PopLayer();
         if (cur.has_clip) rt->PopLayer();
         cur = stack.back();
         stack.pop_back();
     }
+    if (cur.has_opacity) rt->PopLayer();
     if (cur.has_clip) rt->PopLayer();
+    rt->SetTransform(base_transform);
 }
 
 #endif /* _WIN32 */

@@ -21,8 +21,15 @@
  * CLI flags:
  *   --snapshot <path.png>      Render headless PNG (1x or 2x with --scale 2) and exit
  *   --scale <f>                Snapshot scale factor (default 2.0 for Retina)
- *   --click <x> <y>            Simulate a left-click in sequence (repeatable, up to 16 clicks!)
+ *   --click <x> <y> | <x,y>    Simulate a left-click in sequence (unlimited actions)
+ *   --drag <x0,y0,x1,y1>       Simulate pointer down -> 8 drag steps -> pointer up (or 4 space args)
+ *   --scroll <x,y,dy>          Simulate scroll wheel delta at (x, y) (or 3 space args)
+ *   --hover <x,y>              Simulate pointer move/hover at (x, y) (or 2 space args)
+ *   --leave                    Simulate pointer leave (PTR_LEAVE = 7) at (-1, -1)
  *   --key <name>               Simulate a key press in sequence (enter/escape/backspace/up/down/left/right/tab/space/chars)
+ *   --type <text>              Type literal ASCII/UTF-8 text as sequential GUI key events
+ *   --note <midi,vel>          Queue MIDI note event (vel > 0: Note On, vel == 0: Note Off; or 2 space args)
+ *   --audio <ms>               Pump offline 48 kHz audio (128-sample blocks) with queued MIDI / FX test signal
  *   --bench                    Measure UI build & Retina render frame latency
  */
 
@@ -1138,59 +1145,486 @@ static int semitone_for_keycode(unsigned short kc) {
 
 @end
 
-#define CLI_MAX_ACTIONS 32
+static const uint32_t STANDALONE_PTR_LEAVE = 7u;
+
+#define CLI_OFFLINE_BLOCK 128u
 
 typedef enum CliActionKind {
-    CLI_ACT_CLICK = 0,
-    CLI_ACT_KEY   = 1,
+    CLI_ACT_CLICK  = 0,
+    CLI_ACT_DRAG   = 1,
+    CLI_ACT_SCROLL = 2,
+    CLI_ACT_HOVER  = 3,
+    CLI_ACT_LEAVE  = 4,
+    CLI_ACT_KEY    = 5,
+    CLI_ACT_TYPE   = 6,
+    CLI_ACT_NOTE   = 7,
+    CLI_ACT_AUDIO  = 8,
 } CliActionKind;
 
 typedef struct CliAction {
     CliActionKind kind;
     float         x;
     float         y;
-    const char   *key_name;
+    float         x1;
+    float         y1;
+    float         delta;
+    float         ms;
+    int           midi_note;
+    int           midi_vel;
+    const char   *text;
 } CliAction;
 
-static void replay_cli_action(uint64_t shared_handle, const CliAction *act) {
-    if (!act) return;
-    if (act->kind == CLI_ACT_CLICK) {
-        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_MOVE, act->x, act->y, 0.0f, 0u);
-        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, act->x, act->y, 0.0f, 0u);
-        blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP,   act->x, act->y, 0.0f, 0u);
-    } else if (act->kind == CLI_ACT_KEY) {
-#ifdef BLOOD_UI_KEY_INPUT
-        const char *name = act->key_name;
-        if (!name || !name[0]) return;
-        if (strcasecmp(name, "enter") == 0 || strcasecmp(name, "return") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ENTER, 0u, 0u);
-        } else if (strcasecmp(name, "escape") == 0 || strcasecmp(name, "esc") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ESCAPE, 0u, 0u);
-        } else if (strcasecmp(name, "backspace") == 0 || strcasecmp(name, "bs") == 0 || strcasecmp(name, "delete") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_BACKSPACE, 0u, 0u);
-        } else if (strcasecmp(name, "up") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_UP, 0u, 0u);
-        } else if (strcasecmp(name, "down") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_DOWN, 0u, 0u);
-        } else if (strcasecmp(name, "left") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_LEFT, 0u, 0u);
-        } else if (strcasecmp(name, "right") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_RIGHT, 0u, 0u);
-        } else if (strcasecmp(name, "tab") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_TAB, 0u, 0u);
-        } else if (strcasecmp(name, "space") == 0) {
-            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, (uint32_t)' ', 0u);
-        } else {
-            for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
-                if (*p >= 32u && *p <= 126u) {
-                    blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, (uint32_t)*p, 0u);
-                }
+typedef struct CliActionList {
+    CliAction *items;
+    size_t     count;
+    size_t     cap;
+} CliActionList;
+
+static bool cli_actions_push(CliActionList *list, CliAction act) {
+    if (!list) return false;
+    if (list->count >= list->cap) {
+        size_t next_cap = (list->cap == 0u) ? 64u : (list->cap * 2u);
+        CliAction *grown = (CliAction *)realloc(list->items, next_cap * sizeof(CliAction));
+        if (!grown) return false;
+        list->items = grown;
+        list->cap = next_cap;
+    }
+    list->items[list->count++] = act;
+    return true;
+}
+
+static void cli_actions_free(CliActionList *list) {
+    if (!list) return;
+    free(list->items);
+    list->items = NULL;
+    list->count = 0u;
+    list->cap = 0u;
+}
+
+/* Parses `count` float values from CLI args starting at argv[*idx + 1], accepting
+ * either space-separated args ("10 20 30 40"), comma-separated ("10,20,30,40"),
+ * or mixed ("10,20 30,40"). Advances *idx to the last consumed argv entry. */
+static bool parse_cli_floats(int argc, const char **argv, int *idx, int count, float *out) {
+    int j = *idx;
+    int got = 0;
+    while (got < count) {
+        if (j + 1 >= argc) return false;
+        j++;
+        const char *p = argv[j];
+        if (!p || !*p) return false;
+        while (*p) {
+            if (got >= count) return false;
+            char *end = NULL;
+            float v = strtof(p, &end);
+            if (end == p) return false;
+            out[got++] = v;
+            if (*end == ',') {
+                p = end + 1;
+                if (!*p) return false;
+            } else if (*end == '\0') {
+                p = end;
+            } else {
+                return false;
             }
         }
-#else
-        (void)shared_handle;
-#endif
     }
+    *idx = j;
+    return true;
+}
+
+typedef struct CliMidiMsg {
+    uint8_t status;
+    uint8_t d1;
+    uint8_t d2;
+    uint8_t pad;
+} CliMidiMsg;
+
+typedef struct CliOfflineAudio {
+    BloodInstanceHandlesV1 handles;
+    bool                   activated;
+    CliMidiMsg            *midi_queue;
+    size_t                 midi_count;
+    size_t                 midi_cap;
+    int64_t                sample_pos;
+    double                 song_beats;
+    double                 song_seconds;
+    double                 phase[4];
+    float                  env;
+    uint32_t               step_samples;
+} CliOfflineAudio;
+
+static void cli_offline_init(CliOfflineAudio *oa, BloodInstanceHandlesV1 handles, bool already_activated) {
+    memset(oa, 0, sizeof(*oa));
+    oa->handles = handles;
+    oa->activated = already_activated;
+}
+
+static void cli_offline_destroy(CliOfflineAudio *oa) {
+    if (!oa) return;
+    free(oa->midi_queue);
+    oa->midi_queue = NULL;
+    oa->midi_count = 0u;
+    oa->midi_cap = 0u;
+}
+
+static void cli_offline_queue_midi(CliOfflineAudio *oa, uint8_t status, uint8_t d1, uint8_t d2) {
+    if (!oa) return;
+    if (oa->midi_count >= oa->midi_cap) {
+        size_t next_cap = (oa->midi_cap == 0u) ? 64u : (oa->midi_cap * 2u);
+        CliMidiMsg *grown = (CliMidiMsg *)realloc(oa->midi_queue, next_cap * sizeof(CliMidiMsg));
+        if (!grown) return;
+        oa->midi_queue = grown;
+        oa->midi_cap = next_cap;
+    }
+    oa->midi_queue[oa->midi_count].status = status;
+    oa->midi_queue[oa->midi_count].d1 = d1;
+    oa->midi_queue[oa->midi_count].d2 = d2;
+    oa->midi_queue[oa->midi_count].pad = 0u;
+    oa->midi_count++;
+}
+
+static void cli_offline_drain_gui_midi(CliOfflineAudio *oa) {
+    if (!oa) return;
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
+    uint8_t st = 0u, d1 = 0u, d2 = 0u;
+    while (blood_dsp_v1_gui_pop_midi(oa->handles.shared_handle, &st, &d1, &d2) > 0) {
+        cli_offline_queue_midi(oa, st, d1, d2);
+    }
+#endif
+}
+
+static bool cli_offline_ensure_activated(CliOfflineAudio *oa) {
+    if (!oa) return false;
+    if (oa->activated) return true;
+    BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_AUDIO_OUT };
+    if (blood_dsp_v1_activate(&oa->handles, 48000.0, 1u, CLI_OFFLINE_BLOCK, &layout) != BLOOD_OK) {
+        fprintf(stderr, "[WARN] Offline audio activate failed\n");
+        return false;
+    }
+    oa->activated = true;
+    return true;
+}
+
+static void cli_offline_pump_ms(CliOfflineAudio *oa, float ms) {
+    if (!oa || ms <= 0.0f) return;
+    if (!cli_offline_ensure_activated(oa)) return;
+    cli_offline_drain_gui_midi(oa);
+
+    uint64_t total_samples = (uint64_t)ceil((double)ms * 48.0);
+    if (total_samples == 0u) return;
+
+    BloodEventV1 stack_evs[64];
+    BloodEventV1 *in_evs = stack_evs;
+    uint32_t ev_cnt = (uint32_t)oa->midi_count;
+    if (ev_cnt > 64u) {
+        in_evs = (BloodEventV1 *)calloc(ev_cnt, sizeof(BloodEventV1));
+        if (!in_evs) {
+            in_evs = stack_evs;
+            ev_cnt = 64u;
+        }
+    }
+    for (uint32_t i = 0u; i < ev_cnt; ++i) {
+        CliMidiMsg m = oa->midi_queue[i];
+        memset(&in_evs[i], 0, sizeof(BloodEventV1));
+        in_evs[i].kind = BLOOD_EVT_MIDI1;
+        in_evs[i].sample_offset = 0u;
+        in_evs[i].note_id = -1;
+        in_evs[i].channel = (int16_t)(m.status & 0x0Fu);
+        in_evs[i].midi_bytes[0] = m.status;
+        in_evs[i].midi_bytes[1] = m.d1;
+        in_evs[i].midi_bytes[2] = m.d2;
+    }
+    oa->midi_count = 0u;
+
+    float in_l[CLI_OFFLINE_BLOCK];
+    float in_r[CLI_OFFLINE_BLOCK];
+    float sc_l[CLI_OFFLINE_BLOCK];
+    float sc_r[CLI_OFFLINE_BLOCK];
+    float out_l[CLI_OFFLINE_BLOCK];
+    float out_r[CLI_OFFLINE_BLOCK];
+
+    const uint32_t in_bus_cnt = (BLOOD_STANDALONE_AUDIO_IN >= 4u) ? 2u : ((BLOOD_STANDALONE_AUDIO_IN > 0u) ? 1u : 0u);
+    const uint32_t out_bus_cnt = (BLOOD_STANDALONE_AUDIO_OUT > 0u) ? 1u : 0u;
+
+    BloodInF32ChanV1 in_chs0[2] = { { in_l }, { in_r } };
+    BloodInF32ChanV1 in_chs1[2] = { { sc_l }, { sc_r } };
+    BloodAudioBusPtrsV1 in_buses[2] = {
+        { in_chs0, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+        { in_chs1, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+    };
+    BloodOutF32ChanV1 out_chs[2] = { { out_l }, { out_r } };
+    BloodAudioBusPtrsV1 out_bus = { NULL, out_chs, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
+
+#ifdef BLOOD_STANDALONE_AUDIO
+    BloodFtzGuard ftz = blood_ftz_enter();
+#endif
+
+    uint64_t done = 0u;
+    while (done < total_samples) {
+        uint32_t chunk = (total_samples - done > (uint64_t)CLI_OFFLINE_BLOCK)
+            ? CLI_OFFLINE_BLOCK
+            : (uint32_t)(total_samples - done);
+
+        memset(out_l, 0, sizeof(out_l));
+        memset(out_r, 0, sizeof(out_r));
+
+        /* For audio effects (AUDIO_IN > 0), feed a clean stereo test impulse + harmonic chord
+         * so level meters, oscilloscopes, and STFT spectral displays light up in headless PNGs. */
+        if (BLOOD_STANDALONE_AUDIO_IN > 0u) {
+            static const double kChordHz[4] = { 220.0, 277.1826, 329.6276, 440.0 };
+            for (uint32_t i = 0u; i < chunk; ++i) {
+                if ((oa->step_samples % 6000u) == 0u) {
+                    oa->env = 0.65f;
+                }
+                float impulse = (oa->step_samples == 0u) ? 0.5f : 0.0f;
+                oa->step_samples++;
+                float sum_l = impulse;
+                float sum_r = impulse;
+                for (int v = 0; v < 4; ++v) {
+                    oa->phase[v] += kChordHz[v] / 48000.0;
+                    if (oa->phase[v] >= 1.0) oa->phase[v] -= 1.0;
+                    float saw = (float)(2.0 * oa->phase[v] - 1.0);
+                    float sine = (float)sin(oa->phase[v] * 6.283185307179586);
+                    float sig = (0.55f * saw + 0.45f * sine) * 0.25f * oa->env;
+                    sum_l += sig * ((v & 1) ? 0.85f : 1.0f);
+                    sum_r += sig * ((v & 1) ? 1.0f : 0.85f);
+                }
+                in_l[i] = sum_l;
+                in_r[i] = sum_r;
+                sc_l[i] = sum_l;
+                sc_r[i] = sum_r;
+                oa->env *= 0.99985f;
+            }
+        }
+
+        BloodEventV1 out_evs[64];
+        uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
+
+        BloodTransportV1 tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.flags = (1u << 0) | (1u << 1) | (1u << 4);
+        tr.tempo_bpm = 120.0;
+        tr.song_pos_beats = oa->song_beats;
+        tr.song_pos_seconds = oa->song_seconds;
+        tr.tsig_num = 4u;
+        tr.tsig_denom = 4u;
+
+        BloodProcessV1 bp;
+        memset(&bp, 0, sizeof(bp));
+        bp.steady_time = oa->sample_pos;
+        bp.frames_count = chunk;
+        bp.transport = &tr;
+        bp.audio_input_count = in_bus_cnt;
+        bp.audio_output_count = out_bus_cnt;
+        bp.audio_inputs = (in_bus_cnt > 0u) ? in_buses : NULL;
+        bp.audio_outputs = (out_bus_cnt > 0u) ? &out_bus : NULL;
+        if (done == 0u && ev_cnt > 0u) {
+            bp.in_events = in_evs;
+            bp.in_event_count = ev_cnt;
+        }
+        bp.out_event_cap = 64u;
+        bp.out_events = out_evs;
+        bp.out_event_count = &out_ev;
+        bp.out_sysex_used = &out_sx;
+        bp.out_dropped_events = &out_drop;
+
+        int32_t rc = blood_dsp_v1_process(oa->handles.audio_handle, &bp);
+        if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc == BLOOD_TRAP_OR_FAULT) {
+            blood_dsp_v1_unstrand_after_trap(oa->handles.audio_handle);
+            break;
+        }
+
+        oa->sample_pos += (int64_t)chunk;
+        oa->song_seconds += (double)chunk / 48000.0;
+        oa->song_beats += ((double)chunk / 48000.0) * (120.0 / 60.0);
+        done += (uint64_t)chunk;
+    }
+
+#ifdef BLOOD_STANDALONE_AUDIO
+    blood_ftz_leave(ftz);
+#endif
+
+    if (in_evs != stack_evs) {
+        free(in_evs);
+    }
+}
+
+static void dispatch_cli_type_text(uint64_t shared_handle, const char *text) {
+#ifdef BLOOD_UI_KEY_INPUT
+    if (!text) return;
+    const uint8_t *p = (const uint8_t *)text;
+    while (*p) {
+        uint32_t cp = 0u;
+        if (*p < 0x80u) {
+            cp = (uint32_t)(*p++);
+        } else if ((*p & 0xE0u) == 0xC0u && p[1]) {
+            cp = ((uint32_t)(p[0] & 0x1Fu) << 6u) | (uint32_t)(p[1] & 0x3Fu);
+            p += 2;
+        } else if ((*p & 0xF0u) == 0xE0u && p[1] && p[2]) {
+            cp = ((uint32_t)(p[0] & 0x0Fu) << 12u)
+               | ((uint32_t)(p[1] & 0x3Fu) << 6u)
+               |  (uint32_t)(p[2] & 0x3Fu);
+            p += 3;
+        } else if ((*p & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+            cp = ((uint32_t)(p[0] & 0x07u) << 18u)
+               | ((uint32_t)(p[1] & 0x3Fu) << 12u)
+               | ((uint32_t)(p[2] & 0x3Fu) << 6u)
+               |  (uint32_t)(p[3] & 0x3Fu);
+            p += 4;
+        } else {
+            cp = (uint32_t)(*p++);
+        }
+        if (cp == '\n' || cp == '\r') {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ENTER, 0u, 0u);
+        } else if (cp == '\t') {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_TAB, 0u, 0u);
+        } else if (cp == '\b' || cp == 0x7Fu) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_BACKSPACE, 0u, 0u);
+        } else if (cp >= 32u) {
+            blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, cp, 0u);
+        }
+    }
+#else
+    (void)shared_handle;
+    (void)text;
+#endif
+}
+
+static void replay_cli_action(uint64_t shared_handle, CliOfflineAudio *offline, const CliAction *act) {
+    if (!act) return;
+    switch (act->kind) {
+        case CLI_ACT_CLICK:
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_MOVE, act->x, act->y, 0.0f, 0u);
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, act->x, act->y, 0.0f, 0u);
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP,   act->x, act->y, 0.0f, 0u);
+            cli_offline_drain_gui_midi(offline);
+            break;
+
+        case CLI_ACT_DRAG: {
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, act->x, act->y, 0.0f, 0u);
+            for (int step = 1; step <= 8; ++step) {
+                float t = (float)step / 8.0f;
+                float ix = act->x + (act->x1 - act->x) * t;
+                float iy = act->y + (act->y1 - act->y) * t;
+                blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DRAG, ix, iy, 0.0f, 0u);
+            }
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP, act->x1, act->y1, 0.0f, 0u);
+            cli_offline_drain_gui_midi(offline);
+            break;
+        }
+
+        case CLI_ACT_SCROLL:
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_SCROLL, act->x, act->y, act->delta, 0u);
+            cli_offline_drain_gui_midi(offline);
+            break;
+
+        case CLI_ACT_HOVER:
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_MOVE, act->x, act->y, 0.0f, 0u);
+            break;
+
+        case CLI_ACT_LEAVE:
+            blood_dsp_v1_gui_pointer(shared_handle, STANDALONE_PTR_LEAVE, -1.0f, -1.0f, 0.0f, 0u);
+            break;
+
+        case CLI_ACT_KEY: {
+#ifdef BLOOD_UI_KEY_INPUT
+            const char *name = act->text;
+            if (!name || !name[0]) break;
+            if (strcasecmp(name, "enter") == 0 || strcasecmp(name, "return") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ENTER, 0u, 0u);
+            } else if (strcasecmp(name, "escape") == 0 || strcasecmp(name, "esc") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_ESCAPE, 0u, 0u);
+            } else if (strcasecmp(name, "backspace") == 0 || strcasecmp(name, "bs") == 0 || strcasecmp(name, "delete") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_BACKSPACE, 0u, 0u);
+            } else if (strcasecmp(name, "up") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_UP, 0u, 0u);
+            } else if (strcasecmp(name, "down") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_DOWN, 0u, 0u);
+            } else if (strcasecmp(name, "left") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_LEFT, 0u, 0u);
+            } else if (strcasecmp(name, "right") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_RIGHT, 0u, 0u);
+            } else if (strcasecmp(name, "tab") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_TAB, 0u, 0u);
+            } else if (strcasecmp(name, "space") == 0) {
+                blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, (uint32_t)' ', 0u);
+            } else {
+                for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+                    if (*p >= 32u && *p <= 126u) {
+                        blood_dsp_v1_gui_key(shared_handle, BLOOD_KEY_CHAR, (uint32_t)*p, 0u);
+                    }
+                }
+            }
+            cli_offline_drain_gui_midi(offline);
+#else
+            (void)shared_handle;
+#endif
+            break;
+        }
+
+        case CLI_ACT_TYPE:
+            dispatch_cli_type_text(shared_handle, act->text);
+            cli_offline_drain_gui_midi(offline);
+            break;
+
+        case CLI_ACT_NOTE: {
+            int n = act->midi_note;
+            int v = act->midi_vel;
+            if (n < 0) n = 0;
+            if (n > 127) n = 127;
+            if (v < 0) v = 0;
+            if (v > 127) v = 127;
+            uint8_t status = (v > 0) ? 0x90u : 0x80u;
+            cli_offline_queue_midi(offline, status, (uint8_t)n, (uint8_t)v);
+            break;
+        }
+
+        case CLI_ACT_AUDIO:
+            cli_offline_pump_ms(offline, act->ms);
+            break;
+    }
+}
+
+static void replay_cli_actions_with_layout(
+    uint64_t               shared_handle,
+    CliOfflineAudio       *offline,
+    uint32_t               w,
+    uint32_t               h,
+    const CliActionList   *actions
+) {
+    if (!actions || actions->count == 0u) return;
+#ifdef BLOOD_UI_CANVAS
+    BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
+    BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
+    uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
+    uint32_t clen = 0u, slen = 0u, tlen = 0u, cur = 0u;
+    (void)w;
+    (void)h;
+    if (cmds && segs && text) {
+        blood_dsp_v1_gui_build_canvas(
+            shared_handle, cmds, CANVAS_MAX_CMDS, &clen, segs, CANVAS_MAX_SEGS, &slen, text, CANVAS_MAX_TEXT, &tlen, &cur
+        );
+        for (size_t i = 0u; i < actions->count; ++i) {
+            replay_cli_action(shared_handle, offline, &actions->items[i]);
+            blood_dsp_v1_gui_build_canvas(
+                shared_handle, cmds, CANVAS_MAX_CMDS, &clen, segs, CANVAS_MAX_SEGS, &slen, text, CANVAS_MAX_TEXT, &tlen, &cur
+            );
+        }
+    }
+    free(cmds);
+    free(segs);
+    free(text);
+#else
+    uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    if (px) {
+        blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f);
+        for (size_t i = 0u; i < actions->count; ++i) {
+            replay_cli_action(shared_handle, offline, &actions->items[i]);
+            blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f);
+        }
+        free(px);
+    }
+#endif
 }
 
 static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
@@ -1255,13 +1689,13 @@ static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
 }
 
 static int write_png_snapshot(
-    const char      *path,
-    uint64_t         shared_handle,
-    uint32_t         w,
-    uint32_t         h,
-    float            scale,
-    const CliAction *actions,
-    int              action_count
+    const char          *path,
+    uint64_t             shared_handle,
+    CliOfflineAudio     *offline,
+    uint32_t             w,
+    uint32_t             h,
+    float                scale,
+    const CliActionList *actions
 ) {
 #ifdef BLOOD_UI_CANVAS
     BloodMacCanvasCtx *r = blood_mac_canvas_create();
@@ -1270,12 +1704,13 @@ static int write_png_snapshot(
     uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
     uint32_t clen = 0, slen = 0, tlen = 0, cur = 0;
 
-    /* Initial build populates hit-test rects before any sequential --click / --key actions! */
+    /* Initial build populates hit-test rects before any sequential CLI actions! */
     int32_t rc = blood_dsp_v1_gui_build_canvas(
         shared_handle, cmds, CANVAS_MAX_CMDS, &clen, segs, CANVAS_MAX_SEGS, &slen, text, CANVAS_MAX_TEXT, &tlen, &cur
     );
-    for (int i = 0; i < action_count && rc >= 0; ++i) {
-        replay_cli_action(shared_handle, &actions[i]);
+    const size_t n_act = actions ? actions->count : 0u;
+    for (size_t i = 0u; i < n_act && rc >= 0; ++i) {
+        replay_cli_action(shared_handle, offline, &actions->items[i]);
         uint32_t tc = 0, ts = 0, tt = 0;
         rc = blood_dsp_v1_gui_build_canvas(
             shared_handle, cmds, CANVAS_MAX_CMDS, &tc, segs, CANVAS_MAX_SEGS, &ts, text, CANVAS_MAX_TEXT, &tt, &cur
@@ -1302,8 +1737,9 @@ static int write_png_snapshot(
         free(px);
         return 1;
     }
-    for (int i = 0; i < action_count; ++i) {
-        replay_cli_action(shared_handle, &actions[i]);
+    const size_t n_act = actions ? actions->count : 0u;
+    for (size_t i = 0u; i < n_act; ++i) {
+        replay_cli_action(shared_handle, offline, &actions->items[i]);
         if (blood_dsp_v1_gui_render_bgra(shared_handle, px, w, h, 1.0f) < 0) {
             free(px);
             return 1;
@@ -1338,39 +1774,129 @@ int main(int argc, const char **argv) {
             fprintf(stderr, "ERROR: blood_dsp_v1_create(%u) failed\n", (unsigned)BLOOD_STANDALONE_PLUGIN_INDEX);
             return 1;
         }
-        BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_AUDIO_OUT };
-        blood_dsp_v1_activate(&handles, 48000.0, 1u, 2048u, &layout);
-
-        uint32_t w = 1200u, h = 744u;
-        blood_dsp_v1_gui_size(handles.shared_handle, &w, &h);
 
         float snap_scale = 2.0f;
         const char *snap_path = NULL;
         bool do_bench = false;
-        CliAction actions[CLI_MAX_ACTIONS];
-        int action_count = 0;
+        CliActionList actions = { NULL, 0u, 0u };
 
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
                 snap_scale = strtof(argv[++i], NULL);
-            } else if (strcmp(argv[i], "--click") == 0 && i + 2 < argc) {
-                float cx = strtof(argv[++i], NULL);
-                float cy = strtof(argv[++i], NULL);
-                if (action_count < CLI_MAX_ACTIONS) {
-                    actions[action_count].kind = CLI_ACT_CLICK;
-                    actions[action_count].x = cx;
-                    actions[action_count].y = cy;
-                    actions[action_count].key_name = NULL;
-                    action_count++;
+            } else if (strcmp(argv[i], "--click") == 0) {
+                float v[2] = { 0.0f, 0.0f };
+                if (parse_cli_floats(argc, argv, &i, 2, v)) {
+                    CliAction a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = CLI_ACT_CLICK;
+                    a.x = v[0];
+                    a.y = v[1];
+                    cli_actions_push(&actions, a);
+                } else {
+                    fprintf(stderr, "ERROR: --click requires <x> <y> or <x,y>\n");
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
                 }
+            } else if (strcmp(argv[i], "--drag") == 0) {
+                float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                if (parse_cli_floats(argc, argv, &i, 4, v)) {
+                    CliAction a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = CLI_ACT_DRAG;
+                    a.x = v[0];
+                    a.y = v[1];
+                    a.x1 = v[2];
+                    a.y1 = v[3];
+                    cli_actions_push(&actions, a);
+                } else {
+                    fprintf(stderr, "ERROR: --drag requires <x0,y0,x1,y1> or 4 args\n");
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--scroll") == 0) {
+                float v[3] = { 0.0f, 0.0f, 0.0f };
+                if (parse_cli_floats(argc, argv, &i, 3, v)) {
+                    CliAction a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = CLI_ACT_SCROLL;
+                    a.x = v[0];
+                    a.y = v[1];
+                    a.delta = v[2];
+                    cli_actions_push(&actions, a);
+                } else {
+                    fprintf(stderr, "ERROR: --scroll requires <x,y,dy> or 3 args\n");
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--hover") == 0) {
+                float v[2] = { 0.0f, 0.0f };
+                if (parse_cli_floats(argc, argv, &i, 2, v)) {
+                    CliAction a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = CLI_ACT_HOVER;
+                    a.x = v[0];
+                    a.y = v[1];
+                    cli_actions_push(&actions, a);
+                } else {
+                    fprintf(stderr, "ERROR: --hover requires <x,y> or 2 args\n");
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--leave") == 0) {
+                CliAction a;
+                memset(&a, 0, sizeof(a));
+                a.kind = CLI_ACT_LEAVE;
+                cli_actions_push(&actions, a);
             } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
-                const char *kn = argv[++i];
-                if (action_count < CLI_MAX_ACTIONS) {
-                    actions[action_count].kind = CLI_ACT_KEY;
-                    actions[action_count].x = 0.0f;
-                    actions[action_count].y = 0.0f;
-                    actions[action_count].key_name = kn;
-                    action_count++;
+                CliAction a;
+                memset(&a, 0, sizeof(a));
+                a.kind = CLI_ACT_KEY;
+                a.text = argv[++i];
+                cli_actions_push(&actions, a);
+            } else if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) {
+                CliAction a;
+                memset(&a, 0, sizeof(a));
+                a.kind = CLI_ACT_TYPE;
+                a.text = argv[++i];
+                cli_actions_push(&actions, a);
+            } else if (strcmp(argv[i], "--note") == 0) {
+                float v[2] = { 0.0f, 0.0f };
+                if (parse_cli_floats(argc, argv, &i, 2, v)) {
+                    CliAction a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = CLI_ACT_NOTE;
+                    a.midi_note = (int)lroundf(v[0]);
+                    a.midi_vel = (int)lroundf(v[1]);
+                    cli_actions_push(&actions, a);
+                } else {
+                    fprintf(stderr, "ERROR: --note requires <midi_note,vel> or 2 args\n");
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--audio") == 0) {
+                float v[1] = { 0.0f };
+                if (parse_cli_floats(argc, argv, &i, 1, v)) {
+                    CliAction a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = CLI_ACT_AUDIO;
+                    a.ms = v[0];
+                    cli_actions_push(&actions, a);
+                } else {
+                    fprintf(stderr, "ERROR: --audio requires <ms>\n");
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
                 }
             } else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
                 snap_path = argv[++i];
@@ -1379,27 +1905,40 @@ int main(int argc, const char **argv) {
             }
         }
 
+        const bool is_headless = (snap_path != NULL || do_bench);
+        BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_AUDIO_OUT };
+        const uint32_t max_frames = is_headless ? CLI_OFFLINE_BLOCK : 2048u;
+        bool activated = (blood_dsp_v1_activate(&handles, 48000.0, 1u, max_frames, &layout) == BLOOD_OK);
+
+        uint32_t w = 1200u, h = 744u;
+        blood_dsp_v1_gui_size(handles.shared_handle, &w, &h);
+
+        CliOfflineAudio offline;
+        cli_offline_init(&offline, handles, activated);
+
         if (do_bench) {
-            for (int i = 0; i < action_count; ++i) {
-                replay_cli_action(handles.shared_handle, &actions[i]);
-            }
+            replay_cli_actions_with_layout(handles.shared_handle, &offline, w, h, &actions);
             int rc = run_gui_bench(handles.shared_handle, w, h);
+            cli_offline_destroy(&offline);
+            cli_actions_free(&actions);
             blood_dsp_v1_deactivate(&handles);
             blood_dsp_v1_destroy(&handles);
             blood_dsp_v1_module_deinit();
             return rc;
         }
         if (snap_path) {
-            int rc = write_png_snapshot(snap_path, handles.shared_handle, w, h, snap_scale, actions, action_count);
+            int rc = write_png_snapshot(snap_path, handles.shared_handle, &offline, w, h, snap_scale, &actions);
+            cli_offline_destroy(&offline);
+            cli_actions_free(&actions);
             blood_dsp_v1_deactivate(&handles);
             blood_dsp_v1_destroy(&handles);
             blood_dsp_v1_module_deinit();
             return rc;
         }
 
-        for (int i = 0; i < action_count; ++i) {
-            replay_cli_action(handles.shared_handle, &actions[i]);
-        }
+        replay_cli_actions_with_layout(handles.shared_handle, &offline, w, h, &actions);
+        cli_offline_destroy(&offline);
+        cli_actions_free(&actions);
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
