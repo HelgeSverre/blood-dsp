@@ -865,17 +865,88 @@ def run_self_test() -> int:
     return 0
 
 
+def _collect_target_packages(target_paths: list[str]) -> list[Path]:
+    """Resolve user-supplied package directories (or workspace dirs containing package.blood)."""
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for raw in target_paths:
+        p = Path(raw).resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Path not found: {raw}")
+        if p.is_file():
+            p = p.parent
+        if (p / "package.blood").is_file():
+            if p not in seen:
+                seen.add(p)
+                resolved.append(p)
+        else:
+            found = sorted(m.parent for m in p.rglob("package.blood"))
+            if found:
+                for d in found:
+                    if d not in seen:
+                        seen.add(d)
+                        resolved.append(d)
+            elif p not in seen:
+                seen.add(p)
+                resolved.append(p)
+    return resolved
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if "--self-test" in args:
         return run_self_test()
 
+    target_args = [a for a in args if not a.startswith("-")]
     errors: list[str] = []
 
     # Pre-scan struct definitions across pure packages so cross-file DelayLine fields resolve.
     local_fields: dict[tuple[str, str], dict[str, str]] = {}
     global_fields: dict[str, dict[str, str]] = {}
-    pure_files: list[tuple[Path, str]] = []
+    pure_files: list[tuple[Path, str, str]] = []
+
+    if target_args:
+        try:
+            target_pkgs = _collect_target_packages(target_args)
+        except FileNotFoundError as exc:
+            print(f"lint-rt FAILED: {exc}", file=sys.stderr)
+            return 2
+
+        cwd = Path.cwd().resolve()
+
+        def _display(p: Path) -> str:
+            try:
+                return str(p.relative_to(cwd))
+            except ValueError:
+                return str(p)
+
+        for pkg_dir in target_pkgs:
+            manifest = pkg_dir / "package.blood"
+            if manifest.exists():
+                text = manifest.read_text()
+                if not re.search(r"\bcaps\s*:\s*\[\s*\]", text):
+                    errors.append(f"{_display(manifest)}: pure DSP package MUST explicitly declare `caps: []`")
+                if re.search(r"\bffi\s*:", text):
+                    errors.append(f"{_display(manifest)}: pure DSP package MUST NOT declare `ffi:`")
+            for bf in sorted(pkg_dir.rglob("*.blood")):
+                if bf.name == "package.blood" or bf.name.endswith("_tests.blood"):
+                    continue
+                rel = _display(bf)
+                src = bf.read_text()
+                collect_struct_fields(src, rel, local_fields, global_fields)
+                pure_files.append((bf, rel, src))
+
+        for bf, rel, src in pure_files:
+            errors.extend(check_pure_source(src, rel, local_fields, global_fields, check_workspace_rules=True))
+
+        if errors:
+            print("lint-rt FAILED:", file=sys.stderr)
+            for e in errors:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+
+        print(f"lint-rt OK: audited {len(target_pkgs)} package(s), {len(pure_files)} Blood source file(s) (0 violations)")
+        return 0
 
     for pkg_dir in PURE_PACKAGES:
         manifest = pkg_dir / "package.blood"
@@ -894,11 +965,10 @@ def main(argv: list[str] | None = None) -> int:
             rel = str(bf.relative_to(ROOT))
             src = bf.read_text()
             collect_struct_fields(src, rel, local_fields, global_fields)
-            pure_files.append((bf, src))
+            pure_files.append((bf, rel, src))
 
     # 1. Pure package rules + RT allocation checks
-    for bf, src in pure_files:
-        rel = str(bf.relative_to(ROOT))
+    for bf, rel, src in pure_files:
         errors.extend(check_pure_source(src, rel, local_fields, global_fields))
 
     # 2. Workspace-wide Blood 0.0.26 RT traps

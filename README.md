@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/MIDI-1.0%20%7C%20MPE%20%7C%202.0%20UMP%20%7C%20SysEx-dc1f3a?style=flat" alt="MIDI 1.0, MPE, MIDI 2.0 UMP, SysEx">
 </p>
 
-[Examples](#example-plugins) · [Quick Start](#quick-start) · [Formats](#supported-formats) · [Architecture](#architecture--packages) · [Documentation](#documentation) · [Comparisons](#framework-comparison) · [Development](#development)
+[Examples](#example-plugins) · [Quick Start](#quick-start) · [Formats](#supported-formats) · [Packages](#architecture--packages) · [Documentation](#documentation) · [Comparisons](#framework-comparison) · [Contributing](#framework-development)
 
 </div>
 
@@ -31,7 +31,7 @@
 
 ## Example Plugins
 
-All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and in the browser with zero WASM imports (`just web-demo`).
+All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and in the browser with zero WASM imports.
 
 <table>
   <tr>
@@ -92,7 +92,7 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
 ## Highlights
 
 - **One pure-Blood codebase, 9 targets:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
-- **4-layer real-time safety:** Empty `needs {}` effects ban I/O, clocks, tasks, and `Unsafe` at compile time; `linear` assets + `ReaperCap` prevent audio-thread frees; `@budget(max_heap_allocs: 0)` catches accidental allocations; `tools/lint_rt.py` and outer C-shim FTZ/DAZ (`blood_rt_guard.h`) close remaining holes.
+- **4-layer real-time safety:** Empty `needs {}` effects ban I/O, clocks, tasks, and `Unsafe` at compile time; `linear` assets + `ReaperCap` prevent audio-thread frees; `@budget(max_heap_allocs: 0)` catches accidental allocations; `blood-dsp lint-rt` and outer C-shim FTZ/DAZ (`blood_rt_guard.h`) close remaining holes.
 - **Hardware-accelerated native & browser UIs:** Pure-Blood `Canvas2D` vector streams render identically via **macOS Metal GPU** (default `CAMetalLayer` w/ automatic CoreGraphics fallback — `1` draw call, `16×–37×` faster than CG), **iOS UIKit/CoreGraphics**, **Windows Direct2D**, **Linux X11/Cairo/Pango**, and **HTML5 Canvas2D**, with native macOS **`NSAccessibility`** and **Web ARIA** built in.
 - **MIDI 1.0, MPE, MIDI 2.0 UMP & SysEx Hardware Editors:** Unified RT-safe `blood_dsp_midi` codecs plus off-RT `service MidiHardware` (`blood_dsp_hw` + `pkg/bsqlite` WAL `blood_dsp_hw_librarian`) for DIN-paced hardware synth editors testable without cables.
 - **Zero-import WebAssembly:** Compiles directly with `blood build --target wasm32-unknown` (zero Emscripten or WASI-SDK), supporting lock-free `SharedArrayBuffer` seqlocks (`8 KB rt-blob` live telemetry) with automatic `MessagePort` fallback.
@@ -100,74 +100,37 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
 
 ---
 
-## Supported Formats
-
-| Target | Platforms | Artifact | GUI & Accessibility | Verification |
-| :--- | :--- | :--- | :--- | :--- |
-| **CLAP 1.2** | macOS, Linux, Windows | `.clap` | Metal / CG / Direct2D / Cairo + `NSAccessibility` + `CLAP_EXT_CONTEXT_MENU` / zoom (`0.6×–1.6×`) / `TUNING` / `THREAD_POOL` | `clap-validator`, Bitwig, FL Studio |
-| **VST3 3.8.1+** | macOS, Linux, Windows | `.vst3` + `moduleinfo.json` | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 VST3 (`IPlugView` gestures/zoom, `IMidiMapping2`) | `pluginval` L10, Ableton Live 12 |
-| **Audio Unit v2** | macOS | `.component` (`sandboxSafe`) | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 AUv2 (`AUCocoaUIBase`, UMP, `0→12` multi-out, `4→2` sidechain) | `auval -strict`, `pluginval` L10 |
-| **Audio Unit v3** | macOS & **iOS/iPadOS** (`arm64`) | `.appex` + host `.app` | AppKit `AUViewController` (macOS) & UIKit touch/Retina `BloodAuv3View_iOS` (`iPhoneOS26.2.sdk`) | `auval -oop -strict`, iOS Simulator |
-| **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI` | `sord_validate`, `lv2lint -Ewarn` |
-| **Standalone** | macOS (Linux/Win CMake) | Native app + CLI | CoreAudio (`os_workgroup_join`), CoreMIDI, headless `--snapshot`/`--bench`/`--drag`/`--note`/`--audio` | Automated PNG & bench suite |
-| **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + 9-tab Chromium Playwright |
-| **WAM 2.0** | WAM 2.0 hosts | Zero-GC `BloodWamProcessor` + `descriptor.json` | Canvas2D + WebAudio worklet | Node syntax & WAM metadata checks |
-| **WCLAP32** | Web & `wclap-bridge` | `.wclap.wasm` (0 imports) | Reuses `clap_entry_shim.c` via `wasm-ld` | Freestanding `wasm32` build |
-
----
-
 ## Quick Start
 
-### 1. Run the Portfolio Locally
+### 1. Install the `blood-dsp` CLI & SDK
+
+Requires **[Blood `0.0.26`](https://github.com/anomalyco/blood)**, **Clang 22** (or Clang 18+ on Linux; avoid Clang 23.1.1), and **`wasm-ld`** (`lld`). No repository clone required:
 
 ```sh
-# Check toolchain (Blood 0.0.26, Clang 22, wasm-ld, validators)
-python3 tools/blood_dsp_cli.py doctor
-
-# Lint RT safety, typecheck, and run all 580 release + @budget(0) tests
-just lint && just check && just test
-
-# Build all 9 bundles (CLAP, VST3, AUv2, LV2, Standalone) + Web (WAM 2.0, WCLAP32)
-just build && just build-web
-
-# Install all 9 bundles into ~/Library/Audio/Plug-Ins/
-just install
-
-# Launch any 2x Retina Metal GPU standalone app
-just bloody        # Bloody circulation wavetable synth
-just rack          # Rack 38-module modular synthesizer sandbox
-just awakth        # Awakth 189-param dual-layer supersaw poly-synth
-just jt4000        # Behringer JT-4000 Micro editor & librarian
-just nineohnine    # NineOhNine TR-909 rhythm composer
-just reverberb     # Reverberb morphing plate reverb
-just spectral      # Spectral Afterimage STFT freeze/warp
-just pathogen-fx   # Pathogen | FX 7-unit multi-FX
-just pathogen-arp  # Pathogen | ARP 64-pattern arpeggiator
-
-# Or run all 9 zero-import WASM GUIs in your browser (WebAudio SAB + WebMIDI + ARIA)
-just web-demo
+curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh
+blood-dsp doctor
 ```
 
-### 2. Scaffold & Bundle Your Own Zero-FFI Plugin
+### 2. Scaffold, Check & Bundle Your Plugin
 
 ```sh
-# Scaffold a pure caps: [] plugin (archetypes: fx | synth | midi-fx)
-python3 tools/blood_dsp_cli.py new blood-drive --archetype fx --dir /tmp/my-plugins
+# Scaffold a pure caps: [] plugin (archetypes: fx | synth | midi-fx | hw-editor)
+blood-dsp new blood-drive --archetype fx
+cd blood_drive
 
-# Bundle signed native + web formats (auto-generates FFI entry crate)
-python3 tools/blood_dsp_cli.py bundle /tmp/my-plugins/blood_drive \
-  --formats direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone \
-  --out-dir /tmp/out
+# Resolve & pin Blood DSP packages, typecheck, and lint real-time safety
+blood pkg lock && blood check
+blood-dsp lint-rt .
 
-# Run the portfolio audio benchmark or cross-compile iOS arm64 AUv3
-python3 tools/blood_dsp_cli.py bench --markdown docs/reports/audio-benchmark.md
-python3 tools/blood_dsp_cli.py auv3 --ios --name Bloody --slug bloody \
-  --rt-prefix bloodbdy --manifest examples/bloody/plugin.json --subtype Bldy
+# Bundle native & web plugin formats (auto-synthesizes the FFI boundary)
+blood-dsp bundle . --out-dir dist
 ```
 
-### 3. Use Blood DSP Packages in an External Project
+On macOS this produces signed `BloodDrive.clap`, `BloodDrive.vst3`, `BloodDrive.component` (AUv2), `BloodDrive.lv2`, `BloodDrive_standalone`, `wasm/`, `wam2/`, and `wclap/BloodDrive.wclap.wasm`. On Linux it defaults to `clap,lv2,wasm,wam2,wclap`.
 
-All 12 packages under `packages/` can be consumed directly via Blood's Git subfolder dependency support (`blood pkg lock` resolves transitive workspace deps and pins BLAKE3 hashes in `package.lock`):
+### 3. Or Add Packages Directly to Any Blood Project
+
+All 12 packages under `packages/` can be consumed directly via Blood's Git subfolder dependencies (`blood pkg lock` resolves transitive workspace deps and pins BLAKE3 hashes in `package.lock`):
 
 ```blood
 // package.blood
@@ -180,7 +143,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                branch: "main"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -188,7 +151,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                branch: "main"
                 path: "packages/blood_dsp_params"
             }
         }
@@ -227,7 +190,23 @@ pub fn BloodDriveAudio.process_stereo(a: BloodDriveAudio, in_l: f32, in_r: f32) 
 }
 ```
 
-See the **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** for the full walkthrough, `plugin.json` schema, and Canvas2D UI guide.
+See the **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** for the full walkthrough, `plugin.json` schema, Canvas2D UI guide, and iOS AUv3 cross-compilation.
+
+---
+
+## Supported Formats
+
+| Target | Platforms | Artifact | GUI & Accessibility | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| **CLAP 1.2** | macOS, Linux, Windows | `.clap` | Metal / CG / Direct2D / Cairo + `NSAccessibility` + `CLAP_EXT_CONTEXT_MENU` / zoom (`0.6×–1.6×`) / `TUNING` / `THREAD_POOL` | `clap-validator`, Bitwig, FL Studio |
+| **VST3 3.8.1+** | macOS, Linux, Windows | `.vst3` + `moduleinfo.json` | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 VST3 (`IPlugView` gestures/zoom, `IMidiMapping2`) | `pluginval` L10, Ableton Live 12 |
+| **Audio Unit v2** | macOS | `.component` (`sandboxSafe`) | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 AUv2 (`AUCocoaUIBase`, UMP, `0→12` multi-out, `4→2` sidechain) | `auval -strict`, `pluginval` L10 |
+| **Audio Unit v3** | macOS & **iOS/iPadOS** (`arm64`) | `.appex` + host `.app` | AppKit `AUViewController` (macOS) & UIKit touch/Retina `BloodAuv3View_iOS` (`iphoneos` & Simulator) | `auval -oop -strict`, iPad & iPhone |
+| **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI` | `sord_validate`, `lv2lint -Ewarn` |
+| **Standalone** | macOS (Linux/Win CMake) | Native app + CLI | CoreAudio (`os_workgroup_join`), CoreMIDI, headless `--snapshot`/`--bench`/`--drag`/`--note`/`--audio` | Automated PNG & bench suite |
+| **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + 9-tab Chromium |
+| **WAM 2.0** | WAM 2.0 hosts | Zero-GC `BloodWamProcessor` + `descriptor.json` | Canvas2D + WebAudio worklet | Node syntax & WAM metadata checks |
+| **WCLAP32** | Web & `wclap-bridge` | `.wclap.wasm` (0 imports) | Reuses `clap_entry_shim.c` via `wasm-ld` | Freestanding `wasm32` build |
 
 ---
 
@@ -266,11 +245,14 @@ flowchart LR
 
 ## Documentation
 
-- **[Documentation Index](docs/README.md)**
+### For Plugin Authors
+- **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** — Installing the CLI, consuming `.Git` packages, scaffolding zero-FFI plugins, `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 builds.
+- **[API Reference](docs/api-reference.md)** — Source-verified reference for all 12 Blood packages, 4 C-ABI headers, Web JS runtime modules, and `blood-dsp` CLI commands.
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
-- **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** — Scaffolding zero-FFI plugins, `plugin.json` manifest reference, Canvas2D GUIs, testing/benchmarking, `.Git` package consumption, and macOS/iOS packaging.
-- **[API Reference](docs/api-reference.md)** — Source-verified reference for all 12 Blood packages, 4 C-ABI headers, Web JS modules, and all 18 `blood-dsp` CLI subcommands.
-- **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Automated 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across all 10 plugins.
+
+### For Framework Contributors & Reference Portfolio
+- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the 584-test suite, building/installing the 9 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
+- **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across all 10 reference plugins.
 
 ---
 
@@ -299,17 +281,11 @@ flowchart LR
 
 ---
 
-## Development
+## Framework Development
 
-```sh
-just lint              # Static RT-safety lint (18 pure packages)
-just check             # Full 31-package workspace typecheck
-just test              # 580 release unit + @budget(0) tests
-just validate          # clap-validator, pluginval L10, auval -strict, sord_validate, lv2lint
-just package dmg       # Build macOS .dmg / .pkg / .tar.gz release installers (36 bundles each)
-```
+Want to contribute to Blood DSP itself, build the 9 reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just bloody`, `just web-demo`, `just validate`).
 
-For curious readers interested in the original pre-build architecture exploration and primary-source format/MIDI/Blood probes, see the archived [Master Architecture Plan](docs/plans/00-blood-dsp-master-plan.md) and [Research Archive](docs/research/README.md).
+For historical pre-build architecture design documents and primary-source format/MIDI/Blood probes, see the archived [Master Architecture Plan](docs/plans/00-blood-dsp-master-plan.md) and [Research Archive](docs/research/README.md).
 
 ---
 

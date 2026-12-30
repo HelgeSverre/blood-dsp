@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -28,7 +29,19 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD_BENCH_DIR = ROOT / "build" / "bench"
 CORE_DIR = ROOT / "build" / "core"
 SHIMS_INC = ROOT / "shims" / "include"
-DEFAULT_CC = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm@22/bin/clang")
+
+
+def _default_cc() -> str:
+    env_cc = os.environ.get("BLOOD_CC", "").strip()
+    if env_cc:
+        return env_cc
+    for cand in ("/opt/homebrew/opt/llvm@22/bin/clang", "/usr/local/opt/llvm@22/bin/clang"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("clang-22") or shutil.which("clang") or "clang"
+
+
+DEFAULT_CC = _default_cc()
 
 SAMPLE_RATE = 48000
 BLOCK_SIZE = 128

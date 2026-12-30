@@ -1,44 +1,77 @@
 # Plugin Authoring & Distribution Guide
 
-This guide walks through building, testing, validating, and distributing an audio plugin with Blood DSP, as well as consuming Blood DSP packages from an external Blood repository.
+This guide covers building, testing, linting, and bundling your own audio plugin with **Blood DSP** — without cloning the Blood DSP repository.
 
-## 1. Prerequisites
-
-Blood DSP targets **Blood `0.0.26`** and **Clang 22** (or Clang 23.1.8+; avoid Clang 23.1.1 due to an upstream loop-vectorization miscompile).
-
-Verify your environment with the built-in preflight check:
-
-```sh
-python3 tools/blood_dsp_cli.py doctor
-```
-
-Required tools for full native + web builds:
-- `blood` (`0.0.26`), `BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang`
-- `wasm-ld` (for `wasm32-unknown` / WAM 2.0 / WCLAP32)
-- `cmake`, `ninja`, `python3`, `node` (v18+ / v22)
-- Optional validators: `clap-validator`, `pluginval`, `auval` (macOS), `sord_validate`, `lv2lint`
+*(Looking to contribute to Blood DSP itself or build the 9 reference plugins? See the **[Framework Development Guide](framework-development.md)** instead.)*
 
 ---
 
-## 2. Scaffold a Zero-FFI Plugin
+## 1. Prerequisites & Installation
 
-Use `blood-dsp new` to generate a self-contained, strictly pure (`caps: []`) plugin package with zero FFI boilerplate:
+Blood DSP targets **[Blood `0.0.26`](https://github.com/anomalyco/blood)** and **Clang 22** (or Clang 23.1.8+; on Linux, system Clang 18+ works for native C shims; avoid **Clang 23.1.1** due to an upstream LLVM loop-vectorization miscompile).
+
+### Platform Toolchain Dependencies
+
+**macOS (Homebrew):**
+```sh
+brew install llvm@22 lld lv2 sord node
+export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang
+```
+
+**Linux (Ubuntu 24.04 / Debian):**
+```sh
+sudo apt-get update && sudo apt-get install -y \
+  clang lld pkg-config python3 nodejs \
+  libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
+```
+
+*(Optional format validators: `clap-validator`, `pluginval`, `lv2lint`, plus macOS `auval` included with Xcode Command Line Tools.)*
+
+### Install the `blood-dsp` CLI & SDK
+
+Install the `blood-dsp` CLI, C/ObjC/JS format shims, and SDK packages into `~/.blood-dsp` with a launcher in `~/.local/bin/blood-dsp`:
 
 ```sh
-python3 tools/blood_dsp_cli.py new blood-drive \
-  --archetype fx \
-  --dir /tmp/my-plugins
+curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh
+```
+
+*(Ensure `~/.local/bin` is on your `PATH`, or pass `--bin-dir` / `--prefix` / `--version <tag>`. Uninstall anytime with `sh ~/.blood-dsp/sdk/scripts/install.sh --uninstall`.)*
+
+Verify your environment:
+
+```sh
+blood-dsp doctor
+```
+
+---
+
+## 2. Create a Zero-FFI Plugin
+
+Use `blood-dsp new` to scaffold a standalone, strictly pure (`caps: []`) plugin with zero hand-written FFI:
+
+```sh
+blood-dsp new blood-drive --archetype fx
+cd blood_drive
 ```
 
 Available archetypes:
-- `fx` — `2→2` stereo audio effect (`aufx` / `AudioEffect`)
-- `synth` — `0→2` polyphonic/monophonic instrument (`aumu` / `Instrument|Synth`)
-- `midi-fx` — `0→0` sample-accurate MIDI note effect (`aumi` / `MIDI`)
+- `fx` — `2→2` stereo audio effect (`aufx` / `Fx|Tools`)
+- `synth` — `0→2` synthesizer (`aumu` / `Instrument|Synth`)
+- `midi-fx` — `0→0` sample-accurate MIDI note effect (`aumi` / `note-effect`)
+- `hw-editor` — `0→2` hardware synth editor with MIDI CC/SysEx output + audio preview (`aumu`)
 
-This creates three files:
-- `package.blood` — pure `caps: []` manifest depending on `blood_dsp_core` and `blood_dsp_params`
+`blood-dsp new` creates three files:
+- `package.blood` — pure `caps: []` manifest with `.Git` dependencies on Blood DSP packages (pass `--sdk-tag <tag>` to pin a release tag)
 - `plugin.json` — single source of truth for plugin metadata, bus layout, parameters, and format IDs
 - `<slug>.blood` — pure Blood `Shared`/`Audio` structs and RT-safe DSP functions
+
+Lock dependencies, typecheck, and run the Layer-4 static RT-safety linter:
+
+```sh
+blood pkg lock
+blood check
+blood-dsp lint-rt .
+```
 
 ### Anatomy of a Pure Blood Plugin
 
@@ -87,13 +120,13 @@ pub fn create_pair() -> (BloodDriveShared, BloodDriveAudio) {
     let st = std.sync.Shared.new(move store)
     let sh = BloodDriveShared { store: std.sync.Shared.share(st) }
     let au = BloodDriveAudio {
-        store: .Some(move st),
-        last_gen: 0u64,
-        sample_rate: 48000.0,
-        drive: 2.5f32,
-        mix: 1.0f32,
-        scratch_l: Vec.filled<f32>(4096u64, 0.0f32),
-        scratch_r: Vec.filled<f32>(4096u64, 0.0f32),
+        store: .Some(move st)
+        last_gen: 0u64
+        sample_rate: 48000.0
+        drive: 2.5f32
+        mix: 1.0f32
+        scratch_l: Vec.filled<f32>(4096u64, 0.0f32)
+        scratch_r: Vec.filled<f32>(4096u64, 0.0f32)
     }
     (move sh, move au)
 }
@@ -109,13 +142,91 @@ pub fn BloodDriveAudio.process_stereo(a: BloodDriveAudio, in_l: f32, in_r: f32) 
 }
 ```
 
-When you run `blood-dsp bundle`, `tools/gen_entry_blood.py` automatically detects your `Shared`/`Audio` types, `create_pair`, `prepare`, `reset`, `set_param`, `process_stereo` (or `render_stereo` / `process_sample`), `note_on`/`note_off`, optional `encode_state_payload`/`decode_state_payload`, and optional GUI hooks, and generates a temporary `<slug>_entry` package with all `@export("blood_dsp_v1_*")` symbols.
+When you run `blood-dsp bundle`, the CLI inspects your `plugin.json` and pure Blood types (`create_pair`, `prepare`, `reset`, `set_param`, `process_stereo` / `render_stereo` / `process_sample`, `note_on`/`note_off`, optional `encode_state_payload`/`decode_state_payload`, and optional GUI hooks) and synthesizes a temporary C-ABI entry crate exporting all `blood_dsp_v1_*` symbols. Pass `--emit-entry` to `blood-dsp new` only if you want to customize the FFI entry file yourself.
 
 ---
 
-## 3. Configuring `plugin.json`
+## 3. Using Blood DSP Packages in an Existing Blood Project
 
-`plugin.json` drives C profile header generation (`build/gen/<slug>_profile.h`), LV2 Turtle (`manifest.ttl`, `<slug>.ttl`), VST3 `moduleinfo.json`, AUv2/AUv3 `Info.plist`, WAM 2.0 `descriptor.json`, and Web ARIA metadata (`tools/gen_plugin_meta.py`):
+If you only want Blood DSP's pure Blood libraries (DSP primitives, filters, synth voice manager, MIDI/MPE/UMP/SysEx codecs, parameters, or Canvas2D UI) inside your own Blood project, add `.Git` dependencies directly in `package.blood` — the `blood-dsp` CLI is completely optional until you want to bundle DAW plugins:
+
+```blood
+// your-plugin/package.blood
+Package {
+    name: "my_synth"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep {
+            name: "blood_dsp_core"
+            source: .Git {
+                url: "https://github.com/HelgeSverre/blood-dsp.git"
+                branch: "main"
+                path: "packages/blood_dsp_core"
+            }
+        }
+        Dep {
+            name: "blood_dsp_params"
+            source: .Git {
+                url: "https://github.com/HelgeSverre/blood-dsp.git"
+                branch: "main"
+                path: "packages/blood_dsp_params"
+            }
+        }
+        Dep {
+            name: "blood_dsp_synth"
+            source: .Git {
+                url: "https://github.com/HelgeSverre/blood-dsp.git"
+                branch: "main"
+                path: "packages/blood_dsp_synth"
+            }
+        }
+        Dep {
+            name: "blood_dsp_ui"
+            source: .Git {
+                url: "https://github.com/HelgeSverre/blood-dsp.git"
+                branch: "main"
+                path: "packages/blood_dsp_ui"
+            }
+        }
+    ]
+}
+```
+
+Resolve and pin BLAKE3 hashes in `package.lock`, then check and test:
+
+```sh
+blood pkg lock
+blood check
+blood test --release
+```
+
+> **Strict direct dependencies:** Blood `0.0.26` requires declaring every package whose namespace you reference directly in `deps` (e.g., if your code calls both `blood_dsp_core.*` and `blood_dsp_params.*`, list both). Transitive dependencies (such as Blood's first-party `audio` package) are fetched and locked automatically by `blood pkg lock`.
+>
+> **Using `blood_dsp_test` from a `caps: []` package:** `blood_dsp_test` declares `caps: [.Stdio]` + `ffi` (for hardware FTZ test scopes). Add `test_caps: [.Stdio]` to your `Package` and place `blood_dsp_test` in `test_deps` with `caps: [.Stdio], allow_ffi: true`:
+> ```blood
+> test_caps: [.Stdio]
+> test_deps: [
+>     Dep {
+>         name: "blood_dsp_test"
+>         source: .Git {
+>             url: "https://github.com/HelgeSverre/blood-dsp.git"
+>             branch: "main"
+>             path: "packages/blood_dsp_test"
+>         }
+>         caps: [.Stdio]
+>         allow_ffi: true
+>     }
+> ]
+> ```
+>
+> **Using `blood_dsp_hw_librarian`:** Unlike the 10 strictly `caps: []` runtime packages, `blood_dsp_hw_librarian` declares `caps: [.Clock, .Env, .Fs, .Stdio]` for desktop `pkg/bsqlite` WAL patch storage.
+
+---
+
+## 4. Configuring `plugin.json`
+
+`plugin.json` drives C profile header generation, LV2 Turtle (`manifest.ttl`, `<slug>.ttl`), VST3 `moduleinfo.json`, AUv2/AUv3 `Info.plist`, WAM 2.0 `descriptor.json`, and Web ARIA metadata:
 
 ```json
 {
@@ -148,152 +259,92 @@ When you run `blood-dsp bundle`, `tools/gen_entry_blood.py` automatically detect
 }
 ```
 
-### Advanced Manifest Features
-- **Multi-plugin suites:** Replace top-level `id`/`params` with a `"plugins": [ ... ]` array (see `examples/pathogen_suite_entry/plugin.json`) to bundle multiple instruments/effects in one binary.
-- **External / generated parameter tables:** Set `"params_include": "params.json"` or `"params_generator": "python3 tools/gen_rack_tables.py"` and verify drift with `python3 tools/gen_plugin_meta.py --manifest <path> --check`.
+### Advanced Manifest Options
+- **Multi-plugin suites:** Replace top-level `id`/`params` with `"plugins": [ ... ]` to bundle multiple instruments/effects in one binary.
 - **Stepped / discrete / bypass parameters:** Add `"stepped": true`, `"scale": "log" | "power" | "stepped" | "toggle" | "enum"`, `"is_bypass": true`, or `"presets": [...]` for CLAP preset discovery.
-- **Apple FourCC rule:** `auv2_manufacturer` must be 4 ASCII characters with at least one uppercase letter.
+- **Apple FourCC rule:** `auv2_manufacturer` and `auv2_subt` must be 4 ASCII characters with at least one uppercase letter.
 
 ---
 
-## 4. Adding a Tier-2 `Canvas2D` GUI
+## 5. Adding a Tier-2 `Canvas2D` GUI
 
 To give your plugin a 2× Retina GUI across macOS (Metal GPU default, CoreGraphics fallback), iOS AUv3, Windows (Direct2D), Linux (Cairo/Pango), and Web (HTML5 Canvas2D):
 
-1. Depend on `blood_dsp_ui` in `package.blood`.
+1. Add `blood_dsp_ui` to `deps` in `package.blood`.
 2. Build draw commands inside a pure function using `blood_dsp_ui.canvas.Canvas2D` (rounded rects, gradients, circles, arcs, Bezier paths, shadows, transforms, opacity layers, tiled patterns, embedded OFL fonts, `measure_text`) and widgets in `blood_dsp_ui.widgets` (`draw_panel`, `draw_rotary_knob`, `draw_slider`, `draw_peak_meter`, `draw_piano_keybed`, `TextFieldState`, etc.).
 3. Handle pointer events (`PTR_DOWN`, `PTR_DRAG`, `PTR_UP`, `PTR_MOVE`, `PTR_SCROLL`, `PTR_RIGHT_DOWN`, `PTR_DOUBLE_CLICK`, `PTR_LEAVE`) and optional keyboard events (`KEY_CHAR`, `KEY_TAB`, `KEY_ESCAPE`, etc.).
 4. Use `blood_dsp_params.undo.UndoStack` for gesture-coalesced `Cmd+Z` / `Cmd+Shift+Z` undo/redo and `blood_dsp_params.state.encode_params_and_blob` / `decode_params_and_blob` (`"BDPB"`) for count-tolerant state recall.
-5. For real-time scopes, meters, or step highlights in split-memory hosts (such as Web `AudioWorklet`), export `blood_dsp_v1_gui_get_rt_blob` / `blood_dsp_v1_gui_set_rt_blob` (up to `BLOOD_RT_BLOB_MAX_BYTES = 8192` bytes, see `examples/rack/rack.blood`).
-
-See `examples/bloody/ui.blood`, `examples/awakth/ui.blood`, and `examples/rack/ui.blood` for complete reference GUIs.
+5. For real-time scopes, meters, or step highlights in split-memory hosts (such as Web `AudioWorklet`), export `blood_dsp_v1_gui_get_rt_blob` / `blood_dsp_v1_gui_set_rt_blob` (up to `BLOOD_RT_BLOB_MAX_BYTES = 8192` bytes).
+6. Pass `--has-gui` to `blood-dsp bundle` (or set `"has_gui": true` in `plugin.json`).
 
 ---
 
-## 5. Bundle, Test, Benchmark & Validate
+## 6. Bundle, Test & Validate Your Plugin
 
-### Bundle All Formats in One Command
+### Bundle All Target Formats
 
 ```sh
-python3 tools/blood_dsp_cli.py bundle /tmp/my-plugins/blood_drive \
-  --formats direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone \
-  --out-dir /tmp/out
+# macOS default: clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone
+# Linux default: clap,lv2,wasm,wam2,wclap
+blood-dsp bundle . --out-dir dist
 ```
 
-Or build the full 9-bundle workspace portfolio:
+Select specific formats with `--formats`:
 
 ```sh
-just build && just build-web
-just install
+# Native desktop formats only (macOS)
+blood-dsp bundle . --formats clap,direct-vst3,direct-auv2,lv2,standalone --out-dir dist
+
+# Web formats only (macOS or Linux)
+blood-dsp bundle . --formats wasm,wam2,wclap --out-dir dist
 ```
 
-### Real-Time Safety, Unit Tests & Audio Benchmarks
+### Real-Time Safety, Unit Tests & Sanitizers
 
 ```sh
-# Static RT-safety lint across all pure packages
-python3 tools/lint_rt.py --self-test && python3 tools/lint_rt.py
+# Static RT-safety lint on your plugin package
+blood-dsp lint-rt .
 
 # Release unit + @budget(max_heap_allocs: 0) tests
-BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang blood test --release
+blood-dsp test
 
-# Sanitizers & VM fuzzer
-just sanitizers
-just fuzz 5s
-
-# Reproducible LUFS / True-Peak / DC / T60 / 16-voice CPU benchmark
-python3 tools/blood_dsp_cli.py bench --markdown docs/reports/audio-benchmark.md
+# Run AddressSanitizer, ThreadSanitizer, and UBSan on your plugin tests
+blood-dsp test --sanitizers
 ```
 
-### Headless UI Verification & Benchmarking
+### Headless Standalone Verification (macOS)
 
-Every standalone Canvas2D binary supports deterministic headless CLI replay (useful in CI and screenshot regression checks):
+Every standalone Canvas2D binary built by `blood-dsp bundle` supports deterministic headless CLI replay (useful in CI and visual regression checks):
 
 ```sh
 # Render a 2x Retina Metal GPU screenshot after a MIDI note + 350 ms offline DSP
-output/blood_dsp_bloody_standalone --note 60,110 --audio 350 --snapshot /tmp/bloody.png
+./dist/BloodDrive_standalone --note 60,110 --audio 350 --snapshot /tmp/blood_drive.png
 
 # Benchmark Metal GPU vs CoreGraphics fallback
-output/blood_dsp_rack_standalone --bench
-BLOOD_UI_BACKEND=cg output/blood_dsp_rack_standalone --bench
-
-# Capture screenshots for all 9 GUI plugins
-python3 tools/blood_dsp_cli.py screenshots --out /tmp/shots
+./dist/BloodDrive_standalone --bench
+BLOOD_UI_BACKEND=cg ./dist/BloodDrive_standalone --bench
 ```
 
-### Multi-Format Validation
+### Format Validation
+
+Validate your generated bundles directly with industry-standard host conformance validators:
 
 ```sh
-# Validate CLAP, VST3 (pluginval L10), AUv2 (auval -strict), and LV2 (sord_validate + lv2lint)
-just validate
-
-# Cross-compile real iOS/iPadOS arm64 AUv3 (.appex + host .app)
-python3 tools/blood_dsp_cli.py auv3 --ios \
-  --name Bloody --slug bloody --rt-prefix bloodbdy \
-  --manifest examples/bloody/plugin.json --subtype Bldy
-
-# Build macOS release installers (.tar.gz, .pkg, .dmg)
-python3 tools/blood_dsp_cli.py package --installer pkg --out-dir output/dist
-python3 tools/blood_dsp_cli.py package --installer dmg --out-dir output/dist
+clap-validator validate dist/BloodDrive.clap
+pluginval --strictness-level 10 --validate-in-process dist/BloodDrive.vst3
+sord_validate /usr/lib/lv2/*/*.ttl dist/BloodDrive.lv2/*.ttl   # or $(brew --prefix lv2)/lib/lv2/*/*.ttl on macOS
 ```
 
----
-
-## 6. Distributing & Consuming Blood DSP Packages
-
-Blood `0.0.26` distributes external libraries via **Git repository dependencies** pinned by tag/rev and BLAKE3-verified in `package.lock` (there is no separate central third-party package registry yet; `.Blood` is reserved for Blood's first-party stdlib packages).
-
-All 12 framework packages under `packages/` have clean `version: "0.1.0"` manifests with zero local `.Path` runtime dependencies, so external Blood projects can depend on any subset directly from a tagged Git release:
-
-```blood
-// your-plugin/package.blood
-Package {
-    name: "my_synth"
-    version: "0.1.0"
-    caps: []
-    deps: [
-        Dep {
-            name: "blood_dsp_core"
-            source: .Git {
-                url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
-                path: "packages/blood_dsp_core"
-            }
-        }
-        Dep {
-            name: "blood_dsp_params"
-            source: .Git {
-                url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
-                path: "packages/blood_dsp_params"
-            }
-        }
-        Dep {
-            name: "blood_dsp_synth"
-            source: .Git {
-                url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
-                path: "packages/blood_dsp_synth"
-            }
-        }
-        Dep {
-            name: "blood_dsp_ui"
-            source: .Git {
-                url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
-                path: "packages/blood_dsp_ui"
-            }
-        }
-    ]
-}
-```
-
-Then resolve, lock (generating `package.lock` with BLAKE3 hashes for all transitive workspace dependencies including Blood's `pkg/audio`), and check:
+### iOS / iPadOS `arm64` AUv3 Cross-Compilation (macOS + Xcode)
 
 ```sh
-blood pkg lock
-BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang blood check
+blood-dsp auv3 --ios \
+  --name BloodDrive --slug blood_drive \
+  --rt-prefix bloodbdrv \
+  --manifest ./plugin.json \
+  --subtype BDrv \
+  --sdk iphoneos \
+  --out-dir dist/ios
 ```
 
-> **Note on Blood strict direct dependencies:** Blood `0.0.26` requires listing every package whose namespace you reference directly in your own `deps` list (for example, if your code calls both `blood_dsp_core.filters.*` and `blood_dsp_params.spec.*`, declare `Dep` entries for both). Transitive dependencies (such as `audio` from `blood_dsp_core`) are fetched and locked automatically by `blood pkg lock`.
->
-> **Note on `blood_dsp_hw_librarian` and `blood_dsp_test`:** Unlike the 10 strictly `caps: []` runtime packages, `blood_dsp_hw_librarian` declares `caps: [.Clock, .Env, .Fs, .Stdio]` (for `bsqlite`) and `blood_dsp_test` declares `caps: [.Stdio]` + `ffi` (for `ftz_guard.c`). To use `blood_dsp_test` from a `caps: []` plugin package, add `test_caps: [.Stdio]` and put it in `test_deps` with `caps: [.Stdio], allow_ffi: true`.
+Pass `--sdk iphonesimulator` to build an interactive iPad/iPhone Simulator `.app` + `.appex` host bundle.

@@ -11,7 +11,11 @@ if [ ! -d "$CW_DIR/.git" ]; then
     exit 1
 fi
 
-SERIES_HASH="$(cat "$PATCH_DIR"/*.patch | shasum -a 256 | awk '{print $1}')"
+if command -v shasum >/dev/null 2>&1; then
+    SERIES_HASH="$(cat "$PATCH_DIR"/*.patch | shasum -a 256 | awk '{print $1}')"
+else
+    SERIES_HASH="$(cat "$PATCH_DIR"/*.patch | sha256sum | awk '{print $1}')"
+fi
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$SERIES_HASH" ] && ! git -C "$CW_DIR" diff --quiet; then
     echo "[OK] Patch series up to date ($(ls -1 "$PATCH_DIR"/*.patch | wc -l | tr -d ' ') patches)"
     exit 0

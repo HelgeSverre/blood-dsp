@@ -7,7 +7,17 @@
 # plus optional iOS Safari `--max-memory=<bytes>`.
 set -euo pipefail
 
-WASM_LD_BIN="${BLOOD_WASM_LD_REAL:-/opt/homebrew/bin/wasm-ld}"
+if [[ -n "${BLOOD_WASM_LD_REAL:-}" ]]; then
+  WASM_LD_BIN="$BLOOD_WASM_LD_REAL"
+elif command -v wasm-ld >/dev/null 2>&1; then
+  WASM_LD_BIN="$(command -v wasm-ld)"
+elif [[ -x "/opt/homebrew/bin/wasm-ld" ]]; then
+  WASM_LD_BIN="/opt/homebrew/bin/wasm-ld"
+elif [[ -x "/opt/homebrew/opt/lld/bin/wasm-ld" ]]; then
+  WASM_LD_BIN="/opt/homebrew/opt/lld/bin/wasm-ld"
+else
+  WASM_LD_BIN="wasm-ld"
+fi
 EXTRA_ARGS=(
   --export=clap_entry
   --export=malloc

@@ -66,13 +66,17 @@ static FourCharCode blood_fourcc_from_str(const char *s) {
     titleLbl.text = [NSString stringWithFormat:@"%s · iOS AUv3", BLOOD_AUV3_HOST_NAME];
     titleLbl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightBold];
     titleLbl.textColor = [UIColor colorWithRed:0.95 green:0.95 blue:0.97 alpha:1.0];
+    [titleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [titleLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [bar addSubview:titleLbl];
 
     _statusLabel = [[UILabel alloc] init];
     _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _statusLabel.text = @"Loading AUv3 extension…";
-    _statusLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightMedium];
+    _statusLabel.text = @"Loading AUv3…";
+    _statusLabel.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightMedium];
     _statusLabel.textColor = [UIColor colorWithRed:0.65 green:0.68 blue:0.75 alpha:1.0];
+    [_statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [_statusLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [bar addSubview:_statusLabel];
 
     UIButtonConfiguration *btnCfg = [UIButtonConfiguration filledButtonConfiguration];
@@ -80,9 +84,11 @@ static FourCharCode blood_fourcc_from_str(const char *s) {
     btnCfg.baseBackgroundColor = [UIColor colorWithRed:0.86 green:0.12 blue:0.23 alpha:1.0];
     btnCfg.baseForegroundColor = [UIColor whiteColor];
     btnCfg.cornerStyle = UIButtonConfigurationCornerStyleSmall;
-    btnCfg.contentInsets = NSDirectionalEdgeInsetsMake(5.0, 12.0, 5.0, 12.0);
+    btnCfg.contentInsets = NSDirectionalEdgeInsetsMake(5.0, 10.0, 5.0, 10.0);
     _auditionBtn = [UIButton buttonWithConfiguration:btnCfg primaryAction:nil];
     _auditionBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_auditionBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_auditionBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [_auditionBtn addTarget:self action:@selector(onChordDown:) forControlEvents:UIControlEventTouchDown];
     [_auditionBtn addTarget:self action:@selector(onChordUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     _auditionBtn.enabled = NO;
@@ -181,7 +187,7 @@ static FourCharCode blood_fourcc_from_str(const char *s) {
     BOOL started = [_engine startAndReturnError:&startErr];
     NSUInteger pcount = _avUnit.AUAudioUnit.parameterTree.allParameters.count;
     if (started) {
-        _statusLabel.text = [NSString stringWithFormat:@"Live · 48 kHz · %lu params · Out-of-Process AUv3", (unsigned long)pcount];
+        _statusLabel.text = [NSString stringWithFormat:@"Live · 48 kHz · %lu params", (unsigned long)pcount];
         _auditionBtn.enabled = YES;
     } else {
         _statusLabel.text = [NSString stringWithFormat:@"Audio start err: %@", startErr.localizedDescription ?: @"unknown"];

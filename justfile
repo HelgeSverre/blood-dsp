@@ -4,10 +4,10 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
-blood_cc      := env_var_or_default("BLOOD_CC", "/opt/homebrew/opt/llvm@22/bin/clang")
-wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld")
-lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
-pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
+blood_cc      := env_var_or_default("BLOOD_CC", `if [ -x /opt/homebrew/opt/llvm@22/bin/clang ]; then echo /opt/homebrew/opt/llvm@22/bin/clang; elif [ -x /usr/local/opt/llvm@22/bin/clang ]; then echo /usr/local/opt/llvm@22/bin/clang; else command -v clang-22 || command -v clang || echo clang; fi`)
+wasm_ld       := env_var_or_default("BLOOD_WASM_LD", `command -v wasm-ld || ([ -x /opt/homebrew/bin/wasm-ld ] && echo /opt/homebrew/bin/wasm-ld) || ([ -x /opt/homebrew/opt/lld/bin/wasm-ld ] && echo /opt/homebrew/opt/lld/bin/wasm-ld) || echo wasm-ld`)
+lv2lint_bin   := env_var_or_default("LV2LINT", `command -v lv2lint || ([ -x "$HOME/.local/bin/lv2lint" ] && echo "$HOME/.local/bin/lv2lint") || echo lv2lint`)
+pluginval_bin := env_var_or_default("PLUGINVAL", `command -v pluginval || echo /Applications/pluginval.app/Contents/MacOS/pluginval`)
 
 bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack"
 

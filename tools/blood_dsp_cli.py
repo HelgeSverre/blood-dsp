@@ -7,24 +7,24 @@ turnkey external bundling, standalone/web preview, headless Retina screenshots,
 multi-format validation, local DAW installation, and release packaging for ANY
 Blood DSP plugin:
   blood-dsp doctor [--json]
-  blood-dsp new <name> --archetype <fx|synth|midi-fx|hw-editor> --dir <path> [--emit-entry]
+  blood-dsp new <name> --archetype <fx|synth|midi-fx|hw-editor> [--dir <path>] [--sdk-tag <tag>|--workspace-deps] [--emit-entry]
   blood-dsp bundle <manifest-or-dir> [--entry-pkg <pkg>] [--auto-entry] [--rt-prefix <pfx>] \\
-                   [--name <Name>] [--formats <direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone>] \\
+                   [--name <Name>] [--formats <clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone>] \\
                    [--out-dir <dir>] [--has-gui] [--subtype <4cc>]
-  blood-dsp lint-rt
+  blood-dsp lint-rt [paths...] [--self-test]
   blood-dsp check
   blood-dsp test [--filter <expr>] [--sanitizers]
-  blood-dsp build [--web]
-  blood-dsp install | uninstall
-  blood-dsp preview <plugin> | --web [--port 8787]
-  blood-dsp screenshots [--out-dir probes] [--scale 2]
-  blood-dsp validate
-  blood-dsp bench [--plugin <name>] [--markdown <path>] [--json]
+  blood-dsp gen-meta --manifest <plugin.json> [--emit-c-header ...] [--emit-lv2 ...] [--emit-wam2 ...]
   blood-dsp auv3 [--ios [--sdk iphoneos|iphonesimulator] [--min-ios 17.4] [--pkg <pkg>]] \\
                  --name <Name> --slug <slug> --rt-prefix <pfx> [--core <lib.a>] --manifest <plugin.json> [--no-canvas]
   blood-dsp direct-auv2 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json>
   blood-dsp direct-vst3 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json> [--has-gui]
-  blood-dsp gen-meta --manifest <plugin.json> [--emit-c-header ...] [--emit-lv2 ...] [--emit-wam2 ...]
+  blood-dsp build [--web]                 # framework repo portfolio
+  blood-dsp install | uninstall           # framework repo portfolio
+  blood-dsp preview <plugin> | --web      # framework repo portfolio
+  blood-dsp screenshots [--out-dir ...]   # framework repo portfolio
+  blood-dsp validate                      # framework repo portfolio
+  blood-dsp bench [--plugin <name>]       # framework repo portfolio
   blood-dsp package --installer <tarball|pkg|dmg> [--out-dir ...]
 """
 
@@ -48,9 +48,37 @@ if str(TOOLS_DIR) not in sys.path:
 import gen_entry_blood  # noqa: E402
 
 REQUIRED_BLOOD_VERSION = "0.0.26"
-DEFAULT_BLOOD_CC = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm@22/bin/clang")
-DEFAULT_WASM_LD = os.environ.get("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld")
+DEFAULT_SDK_GIT_URL = "https://github.com/HelgeSverre/blood-dsp.git"
+DEFAULT_SDK_BRANCH = "main"
+
+
+def _default_blood_cc() -> str:
+    env_cc = os.environ.get("BLOOD_CC", "").strip()
+    if env_cc:
+        return env_cc
+    for cand in ("/opt/homebrew/opt/llvm@22/bin/clang", "/usr/local/opt/llvm@22/bin/clang"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("clang-22") or shutil.which("clang") or "clang"
+
+
+def _default_wasm_ld() -> str:
+    env_ld = os.environ.get("BLOOD_WASM_LD", "").strip()
+    if env_ld:
+        return env_ld
+    found = shutil.which("wasm-ld")
+    if found:
+        return found
+    for cand in ("/opt/homebrew/bin/wasm-ld", "/opt/homebrew/opt/lld/bin/wasm-ld", "/usr/local/bin/wasm-ld"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "wasm-ld"
+
+
+DEFAULT_BLOOD_CC = _default_blood_cc()
+DEFAULT_WASM_LD = _default_wasm_ld()
 VALID_BUNDLE_FORMATS = (
+    "clap",
     "direct-vst3",
     "direct-auv2",
     "lv2",
@@ -58,6 +86,11 @@ VALID_BUNDLE_FORMATS = (
     "wam2",
     "wclap",
     "standalone",
+)
+DEFAULT_BUNDLE_FORMATS = (
+    "clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone"
+    if platform.system() == "Darwin"
+    else "clap,lv2,wasm,wam2,wclap"
 )
 
 
@@ -92,17 +125,73 @@ def _run_checked(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | 
 
 
 def _find_lv2_include_dir() -> str:
+    if platform.system() == "Darwin":
+        try:
+            pfx = subprocess.check_output(["brew", "--prefix", "lv2"], text=True, stderr=subprocess.DEVNULL).strip()
+            cand = Path(pfx) / "include"
+            if cand.is_dir():
+                return str(cand)
+        except Exception:
+            pass
     try:
-        pfx = subprocess.check_output(["brew", "--prefix", "lv2"], text=True, stderr=subprocess.DEVNULL).strip()
-        cand = Path(pfx) / "include"
-        if cand.is_dir():
-            return str(cand)
+        cflags = subprocess.check_output(["pkg-config", "--cflags-only-I", "lv2"], text=True, stderr=subprocess.DEVNULL).strip()
+        for tok in cflags.split():
+            if tok.startswith("-I"):
+                cand = Path(tok[2:])
+                if (cand / "lv2").is_dir():
+                    return str(cand)
     except Exception:
         pass
-    for cand in (Path("/opt/homebrew/opt/lv2/include"), Path("/usr/local/opt/lv2/include"), Path("/usr/include")):
+    for cand in (
+        Path("/opt/homebrew/opt/lv2/include"),
+        Path("/usr/local/opt/lv2/include"),
+        Path("/usr/include"),
+        Path("/usr/local/include"),
+    ):
         if (cand / "lv2").is_dir():
             return str(cand)
-    raise RuntimeError("LV2 headers not found (install via `brew install lv2`)")
+    hint = "brew install lv2" if platform.system() == "Darwin" else "sudo apt-get install lv2-dev"
+    raise RuntimeError(f"LV2 headers not found (install via `{hint}`)")
+
+
+def _rewrite_staged_sdk_deps(package_blood_path: Path, sdk_pkg_names: set[str]) -> None:
+    """In an isolated build staging copy, point SDK `blood_dsp_*` deps at the staged workspace members."""
+    if not package_blood_path.is_file():
+        return
+    text = package_blood_path.read_text(encoding="utf-8")
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    pat = re.compile(r"\bDep\s*\{")
+    while i < n:
+        m = pat.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i : m.start()])
+        depth = 0
+        j = m.end() - 1
+        while j < n:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        block = text[m.start() : j]
+        m_name = re.search(r'\bname\s*:\s*"([^"]+)"', block)
+        if m_name and m_name.group(1) in sdk_pkg_names and re.search(r"\bsource\s*:", block):
+            cleaned = re.sub(r"\s*source\s*:\s*\.(?:Git|Path)\s*\{[^}]*\}", "", block, flags=re.DOTALL)
+            cleaned = re.sub(r"\n\s*\n", "\n", cleaned)
+            out.append(cleaned)
+        else:
+            out.append(block)
+        i = j
+    rewritten = "".join(out)
+    if rewritten != text:
+        package_blood_path.write_text(rewritten, encoding="utf-8")
 
 
 def _staticlib_has_symbol(lib_path: Path, symbol_substr: str) -> bool:
@@ -298,6 +387,7 @@ def _stage_isolated_workspace(
         src_dir, _ = candidates[pname]
         dst_dir = user_root / pname
         shutil.copytree(src_dir, dst_dir)
+        _rewrite_staged_sdk_deps(dst_dir / "package.blood", sdk_pkg_names)
         user_members.append(f"user_pkgs/{pname}")
 
     all_members = sdk_members + user_members
@@ -343,12 +433,23 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         print("ERROR: --formats must specify at least one format.", file=sys.stderr)
         return 2
 
+    is_macos = platform.system() == "Darwin"
+    if not is_macos:
+        macos_only = [f for f in formats if f in ("direct-auv2", "direct-vst3", "standalone")]
+        if macos_only:
+            print(
+                f"ERROR: Format(s) {', '.join(macos_only)} currently require macOS in `blood-dsp bundle`. "
+                "On Linux, use `--formats clap,lv2,wasm,wam2,wclap` (or CMake in `shims/clap_wrapper` for VST3).",
+                file=sys.stderr,
+            )
+            return 2
+
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     env = _tool_env()
     blood_cc = env["BLOOD_CC"]
 
-    need_native_core = any(f in formats for f in ("direct-vst3", "direct-auv2", "lv2", "standalone"))
+    need_native_core = any(f in formats for f in ("clap", "direct-vst3", "direct-auv2", "lv2", "standalone"))
     need_wasm_core = any(f in formats for f in ("wasm", "wam2"))
     need_blood_ws = (need_native_core and not args.core) or need_wasm_core or ("wclap" in formats)
     produced: list[Path] = []
@@ -399,7 +500,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                     env=env,
                 )
 
-        if any(f in formats for f in ("direct-vst3", "direct-auv2", "lv2")):
+        if any(f in formats for f in ("clap", "direct-vst3", "direct-auv2", "lv2")):
             _run_checked(
                 [
                     sys.executable, str(REPO_ROOT / "tools" / "gen_plugin_meta.py"),
@@ -427,6 +528,105 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             )
             if "wasm" in formats:
                 produced.append(wasm_file)
+
+        if "clap" in formats:
+            assert core_lib is not None
+            fonts_hdr = work / "blood_default_fonts.h"
+            if use_gui:
+                _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env)
+            if is_macos:
+                clap_bundle = out_dir / f"{name}.clap"
+                macos_dir = clap_bundle / "Contents" / "MacOS"
+                res_dir = clap_bundle / "Contents" / "Resources"
+                macos_dir.mkdir(parents=True, exist_ok=True)
+                res_dir.mkdir(parents=True, exist_ok=True)
+                (clap_bundle / "Contents" / "PkgInfo").write_text("BNDL????", encoding="utf-8")
+                ver = str(raw_manifest.get("version", p0.get("version", "0.1.0")))
+                bid = str(p0.get("id", f"com.example.{slug}"))
+                (clap_bundle / "Contents" / "Info.plist").write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                    '<plist version="1.0"><dict>\n'
+                    f'  <key>CFBundleDevelopmentRegion</key><string>English</string>\n'
+                    f'  <key>CFBundleExecutable</key><string>{name}</string>\n'
+                    f'  <key>CFBundleIdentifier</key><string>{bid}.clap</string>\n'
+                    f'  <key>CFBundleName</key><string>{name}</string>\n'
+                    f'  <key>CFBundlePackageType</key><string>BNDL</string>\n'
+                    f'  <key>CFBundleShortVersionString</key><string>{ver}</string>\n'
+                    f'  <key>CFBundleVersion</key><string>{ver}</string>\n'
+                    '</dict></plist>\n',
+                    encoding="utf-8",
+                )
+                clap_bin = macos_dir / name
+                if use_gui:
+                    key_def = "-DBLOOD_UI_KEY_INPUT=1" if _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key") else "-DBLOOD_UI_NO_KEY=1"
+                    cmd = [
+                        blood_cc, "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+                        f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-DBLOOD_CLAP_HAS_CANVAS_GUI=1",
+                        "-DBLOOD_UI_METAL=1",
+                        key_def,
+                        "-bundle",
+                        "-I", str(work),
+                        "-I", str(REPO_ROOT / "shims" / "vendor" / "clap" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "ui_native"),
+                        "-I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        str(REPO_ROOT / "shims" / "clap_entry" / "clap_entry_shim.c"),
+                        str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_macos.m"),
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_macos.m"),
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_metal.m"),
+                        str(core_lib),
+                        "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "CoreText",
+                        "-framework", "Metal", "-framework", "QuartzCore", "-framework", "ImageIO",
+                        "-lpthread", "-lm",
+                        "-Wl,-exported_symbol,_clap_entry",
+                        "-o", str(clap_bin),
+                    ]
+                else:
+                    cmd = [
+                        blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-bundle",
+                        "-I", str(REPO_ROOT / "shims" / "vendor" / "clap" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        str(REPO_ROOT / "shims" / "clap_entry" / "clap_entry_shim.c"),
+                        str(core_lib),
+                        "-lpthread", "-lm",
+                        "-Wl,-exported_symbol,_clap_entry",
+                        "-o", str(clap_bin),
+                    ]
+                _run_checked(cmd, env=env)
+                _run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(clap_bundle)], env=env)
+                produced.append(clap_bundle)
+            else:
+                clap_so = out_dir / f"{name}.clap"
+                cmd = [
+                    blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                    f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                    f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                    "-I", str(REPO_ROOT / "shims" / "vendor" / "clap" / "include"),
+                    "-I", str(REPO_ROOT / "shims" / "include"),
+                    "-I", str(REPO_ROOT / "shims" / "clap_entry"),
+                    str(REPO_ROOT / "shims" / "clap_entry" / "clap_entry_shim.c"),
+                ]
+                extra_libs = ["-lpthread", "-lm", "-ldl"]
+                if use_gui:
+                    gui_cflags = subprocess.check_output(["pkg-config", "--cflags", "x11", "cairo", "pangocairo"], text=True).split()
+                    gui_libs = subprocess.check_output(["pkg-config", "--libs", "x11", "cairo", "pangocairo"], text=True).split()
+                    cmd.extend(["-DBLOOD_CLAP_HAS_CANVAS_GUI=1", "-I", str(work), "-I", str(REPO_ROOT / "shims" / "ui_native"), *gui_cflags])
+                    cmd.extend([
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_linux.c"),
+                        str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_linux.c"),
+                    ])
+                    extra_libs = [*gui_libs, *extra_libs]
+                cmd.extend([str(core_lib), *extra_libs, "-o", str(clap_so)])
+                _run_checked(cmd, env=env)
+                produced.append(clap_so)
 
         if "direct-vst3" in formats:
             assert core_lib is not None
@@ -467,8 +667,9 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             assert core_lib is not None
             lv2_bundle = out_dir / f"{name}.lv2"
             lv2_bundle.mkdir(parents=True, exist_ok=True)
-            dylib_name = f"{slug}.dylib"
-            ui_dylib_name = f"{slug}_ui.dylib" if use_gui else None
+            ext = "dylib" if is_macos else "so"
+            dylib_name = f"{slug}.{ext}"
+            ui_dylib_name = f"{slug}_ui.dylib" if (use_gui and is_macos) else None
 
             gen_cmd = [
                 sys.executable, str(REPO_ROOT / "tools" / "gen_plugin_meta.py"),
@@ -482,25 +683,42 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
             lv2_inc = _find_lv2_include_dir()
             dsp_out = lv2_bundle / dylib_name
-            _run_checked(
-                [
-                    blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                    f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
-                    f"-DBLOOD_RT_PREFIX={rt_prefix}",
-                    "-dynamiclib",
-                    "-I", lv2_inc,
-                    "-I", str(REPO_ROOT / "shims" / "include"),
-                    str(REPO_ROOT / "shims" / "lv2" / "lv2_adapter.c"),
-                    str(core_lib),
-                    "-Wl,-exported_symbol,_lv2_descriptor",
-                    "-o", str(dsp_out),
-                ],
-                env=env,
-            )
-            _run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(dsp_out)], env=env)
+            if is_macos:
+                _run_checked(
+                    [
+                        blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-dynamiclib",
+                        "-I", lv2_inc,
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        str(REPO_ROOT / "shims" / "lv2" / "lv2_adapter.c"),
+                        str(core_lib),
+                        "-Wl,-exported_symbol,_lv2_descriptor",
+                        "-o", str(dsp_out),
+                    ],
+                    env=env,
+                )
+                _run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(dsp_out)], env=env)
+            else:
+                _run_checked(
+                    [
+                        blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-shared", "-fPIC",
+                        f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-I", lv2_inc,
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        str(REPO_ROOT / "shims" / "lv2" / "lv2_adapter.c"),
+                        str(core_lib),
+                        "-lpthread", "-lm", "-ldl",
+                        "-o", str(dsp_out),
+                    ],
+                    env=env,
+                )
 
-            if use_gui and ui_dylib_name:
-                fonts_hdr = REPO_ROOT / "build" / "gen" / "blood_default_fonts.h"
+            if use_gui and is_macos and ui_dylib_name:
+                fonts_hdr = work / "blood_default_fonts.h"
                 _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env)
                 key_def = "-DBLOOD_UI_KEY_INPUT=1" if _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key") else "-DBLOOD_UI_NO_KEY=1"
                 ui_out = lv2_bundle / ui_dylib_name
@@ -513,7 +731,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                         key_def,
                         "-dynamiclib",
                         "-I", lv2_inc,
-                        "-I", str(REPO_ROOT / "build" / "gen"),
+                        "-I", str(work),
                         "-I", str(REPO_ROOT / "shims" / "include"),
                         "-I", str(REPO_ROOT / "shims" / "ui_native"),
                         "-I", str(REPO_ROOT / "shims" / "clap_entry"),
@@ -568,11 +786,20 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
         if "standalone" in formats:
             assert core_lib is not None
-            if not (REPO_ROOT / "build" / "deps" / "miniaudio").is_dir():
-                _run_checked(["bash", str(REPO_ROOT / "scripts" / "fetch_deps.sh")], env=env)
+            miniaudio_dir = REPO_ROOT / "build" / "deps" / "miniaudio"
+            if not (miniaudio_dir / "miniaudio.h").is_file():
+                miniaudio_dir.mkdir(parents=True, exist_ok=True)
+                _run_checked(
+                    [
+                        "curl", "-fsSL",
+                        "https://raw.githubusercontent.com/mackron/miniaudio/0.11.21/miniaudio.h",
+                        "-o", str(miniaudio_dir / "miniaudio.h"),
+                    ],
+                    env=env,
+                )
             exe_out = out_dir / f"{name}_standalone"
             if use_gui:
-                fonts_hdr = REPO_ROOT / "build" / "gen" / "blood_default_fonts.h"
+                fonts_hdr = work / "blood_default_fonts.h"
                 _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env)
                 in_ch = sum(int(b.get("channels", 2)) for b in p0.get("in_buses", []))
                 out_ch = sum(int(b.get("channels", 2)) for b in p0.get("out_buses", []))
@@ -590,8 +817,8 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                 if _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key"):
                     cmd.append("-DBLOOD_UI_KEY_INPUT=1")
                 cmd.extend([
-                    "-I", str(REPO_ROOT / "build" / "gen"),
-                    "-I", str(REPO_ROOT / "build" / "deps" / "miniaudio"),
+                    "-I", str(work),
+                    "-I", str(miniaudio_dir),
                     "-I", str(REPO_ROOT / "shims" / "include"),
                     "-I", str(REPO_ROOT / "shims" / "ui_native"),
                     str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_macos.m"),
@@ -611,7 +838,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                     [
                         blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         f"-DBLOOD_RT_PREFIX={rt_prefix}",
-                        "-I", str(REPO_ROOT / "build" / "deps" / "miniaudio"),
+                        "-I", str(miniaudio_dir),
                         "-I", str(REPO_ROOT / "shims" / "include"),
                         str(REPO_ROOT / "shims" / "standalone" / "standalone_main.c"),
                         str(core_lib),
@@ -1348,15 +1575,33 @@ def cmd_new(args: argparse.Namespace) -> int:
     manifest_path = out / "plugin.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
+    dep_names = ["blood_dsp_core", "blood_dsp_params"]
+    if args.archetype in ("midi-fx", "hw-editor"):
+        dep_names.append("blood_dsp_midi")
+
+    if args.workspace_deps:
+        dep_lines = "\n".join(f'        Dep {{ name: "{d}" }}' for d in dep_names)
+    else:
+        ref_field = f'tag: "{args.sdk_tag}"' if args.sdk_tag else f'branch: "{args.sdk_branch}"'
+        dep_lines = "\n".join(
+            f'        Dep {{\n'
+            f'            name: "{d}"\n'
+            f'            source: .Git {{\n'
+            f'                url: "{args.sdk_url}"\n'
+            f'                {ref_field}\n'
+            f'                path: "packages/{d}"\n'
+            f'            }}\n'
+            f'        }}'
+            for d in dep_names
+        )
+
     (out / "package.blood").write_text(
         f'Package {{\n'
         f'    name: "{slug}"\n'
         f'    version: "0.1.0"\n'
         f'    caps: []\n'
         f'    deps: [\n'
-        f'        Dep {{ name: "blood_dsp_core" }}\n'
-        f'        Dep {{ name: "blood_dsp_params" }}\n'
-        f'        Dep {{ name: "blood_dsp_midi" }}\n'
+        f'{dep_lines}\n'
         f'    ]\n'
         f'}}\n',
         encoding="utf-8",
@@ -1377,10 +1622,12 @@ def cmd_new(args: argparse.Namespace) -> int:
             f"and custom C-ABI entry at {entry_out}"
         )
     else:
-        print(
-            f"[OK] Scaffolded zero-FFI {args.archetype} plugin '{title}' at {out} "
-            f"(pure caps: [], 3 files; bundle directly with `blood-dsp bundle {out}`)"
-        )
+        print(f"[OK] Scaffolded zero-FFI {args.archetype} plugin '{title}' at {out} (pure caps: [], 3 files)")
+        print("Next steps:")
+        if not args.workspace_deps:
+            print(f"  cd {out} && blood pkg lock && blood check")
+        print(f"  blood-dsp lint-rt {out}")
+        print(f"  blood-dsp bundle {out} --out-dir dist")
     return 0
 
 
@@ -1428,17 +1675,18 @@ def _macos_version_str() -> str:
 def _run_doctor_checks() -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
     home = Path.home()
+    is_macos = platform.system() == "Darwin"
     mac_ver = _macos_version_str()
 
     # 1. blood (required 0.0.26)
-    blood_path = _find_binary(["blood", home / ".blood" / "bin" / "blood"])
+    blood_path = _find_binary(["blood", home / ".blood" / "bin" / "blood", home / ".local" / "bin" / "blood"])
     if not blood_path:
         checks.append({
             "name": "blood",
             "status": "FAIL",
             "path": "",
             "version": "",
-            "detail": f"not found; install Blood {REQUIRED_BLOOD_VERSION}",
+            "detail": f"not found; install Blood {REQUIRED_BLOOD_VERSION} (https://github.com/anomalyco/blood)",
         })
     else:
         rc, out = _probe_cmd_output([blood_path, "--version"])
@@ -1459,46 +1707,55 @@ def _run_doctor_checks() -> list[dict[str, str]]:
             "detail": detail,
         })
 
-    # 2. BLOOD_CC (Clang 22 /opt/homebrew/opt/llvm@22/bin/clang; WARN on Clang 23)
+    # 2. BLOOD_CC (Clang 22 / 23.1.8+; avoid Clang 23.1.1 loop-vectorization miscompile)
     env_cc = os.environ.get("BLOOD_CC", "").strip()
     cc_path = _find_binary([
         env_cc if env_cc else None,
-        "/opt/homebrew/opt/llvm@22/bin/clang",
-        "/usr/local/opt/llvm@22/bin/clang",
+        "/opt/homebrew/opt/llvm@22/bin/clang" if is_macos else None,
+        "/usr/local/opt/llvm@22/bin/clang" if is_macos else None,
+        "clang-22",
         "clang",
     ])
+    cc_install_hint = (
+        "install via `brew install llvm@22` and export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang"
+        if is_macos
+        else "install via `sudo apt-get install clang` (Clang 18+ or Clang 22; avoid 23.1.1)"
+    )
     if not cc_path:
         checks.append({
             "name": "BLOOD_CC",
             "status": "FAIL",
             "path": env_cc,
             "version": "",
-            "detail": "clang not found; install via `brew install llvm@22` and export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang",
+            "detail": f"clang not found; {cc_install_hint}",
         })
     else:
         rc, out = _probe_cmd_output([cc_path, "--version"])
         first = out.splitlines()[0] if out else ""
         m_cl = re.search(r"clang version (\d+)\.(\d+)\.(\d+)", first, re.IGNORECASE)
         major = int(m_cl.group(1)) if m_cl else 0
+        ver_tuple = (int(m_cl.group(1)), int(m_cl.group(2)), int(m_cl.group(3))) if m_cl else (0, 0, 0)
         is_apple = "apple clang" in first.lower()
         if rc != 0:
             status, detail = "FAIL", f"failed to execute compiler: {first}"
+        elif ver_tuple == (23, 1, 1):
+            status = "FAIL"
+            detail = "Clang 23.1.1 has a known Blood 0.0.26 loop-vectorization miscompile; use Clang 22 or 23.1.8+"
         elif is_apple:
             status = "WARN"
-            detail = "Apple Clang detected; prefer Homebrew Clang 22 (/opt/homebrew/opt/llvm@22/bin/clang)"
-        elif major == 22:
+            detail = "Apple Clang detected; install Homebrew Clang 22 (`brew install llvm@22`)"
+        elif major == 22 or ver_tuple >= (23, 1, 8):
             status = "PASS"
-            detail = (
-                "Clang 22 verified via BLOOD_CC"
-                if env_cc
-                else "Clang 22 verified (default /opt/homebrew/opt/llvm@22/bin/clang)"
-            )
+            detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} verified" + (" via BLOOD_CC" if env_cc else "")
+        elif not is_macos and major >= 18 and major < 23:
+            status = "PASS"
+            detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} verified (Linux system Clang)"
         elif major >= 23:
             status = "WARN"
-            detail = f"Clang {major} detected (known Blood 0.0.26 incompatibility risk); prefer Clang 22 (/opt/homebrew/opt/llvm@22/bin/clang)"
+            detail = f"Clang {ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]} detected; prefer Clang 22 or 23.1.8+"
         else:
             status = "WARN"
-            detail = f"Clang {major or 'unknown'} detected; prefer Clang 22 (/opt/homebrew/opt/llvm@22/bin/clang)"
+            detail = f"Clang {major or 'unknown'} detected; {cc_install_hint}"
         checks.append({
             "name": "BLOOD_CC",
             "status": status,
@@ -1511,17 +1768,18 @@ def _run_doctor_checks() -> list[dict[str, str]]:
     wasm_ld_path = _find_binary([
         os.environ.get("BLOOD_WASM_LD"),
         "wasm-ld",
-        "/opt/homebrew/bin/wasm-ld",
-        "/opt/homebrew/opt/lld/bin/wasm-ld",
+        "/opt/homebrew/bin/wasm-ld" if is_macos else None,
+        "/opt/homebrew/opt/lld/bin/wasm-ld" if is_macos else None,
         "/usr/local/bin/wasm-ld",
     ])
+    wasm_hint = "install via `brew install lld`" if is_macos else "install via `sudo apt-get install lld`"
     if not wasm_ld_path:
         checks.append({
             "name": "wasm-ld",
             "status": "FAIL",
             "path": "",
             "version": "",
-            "detail": "missing; install via `brew install lld` (required for wasm/wam2/wclap)",
+            "detail": f"missing; {wasm_hint} (required for wasm/wam2/wclap)",
         })
     else:
         rc, out = _probe_cmd_output([wasm_ld_path, "--version"])
@@ -1564,16 +1822,24 @@ def _run_doctor_checks() -> list[dict[str, str]]:
         })
 
     # 4. cmake
-    _check_simple("cmake", ["cmake"], ["--version"], "WARN", "missing; install via `brew install cmake`", "ready for CMake / clap-wrapper builds")
+    _check_simple(
+        "cmake", ["cmake"], ["--version"], "WARN",
+        "missing; install via `brew install cmake`" if is_macos else "missing; install via `sudo apt-get install cmake`",
+        "ready for CMake / clap-wrapper builds",
+    )
     # 5. ninja
-    _check_simple("ninja", ["ninja"], ["--version"], "WARN", "missing; install via `brew install ninja`", "ready for Ninja builds")
+    _check_simple(
+        "ninja", ["ninja"], ["--version"], "WARN",
+        "missing; install via `brew install ninja`" if is_macos else "missing; install via `sudo apt-get install ninja-build`",
+        "ready for Ninja builds",
+    )
     # 6. clap-validator
     _check_simple(
         "clap-validator",
         ["clap-validator", home / ".local" / "bin" / "clap-validator"],
         ["--version"],
         "WARN",
-        "missing; install clap-validator for CLAP validation",
+        "optional; install clap-validator for CLAP host conformance validation",
         "ready for CLAP strict validation",
     )
     # 7. pluginval
@@ -1582,101 +1848,126 @@ def _run_doctor_checks() -> list[dict[str, str]]:
         [
             os.environ.get("PLUGINVAL"),
             "pluginval",
-            "/Applications/pluginval.app/Contents/MacOS/pluginval",
-            home / "Applications" / "pluginval.app" / "Contents" / "MacOS" / "pluginval",
+            "/Applications/pluginval.app/Contents/MacOS/pluginval" if is_macos else None,
+            (home / "Applications" / "pluginval.app" / "Contents" / "MacOS" / "pluginval") if is_macos else None,
         ],
         ["--version"],
         "WARN",
-        "missing; install pluginval into /Applications/pluginval.app for VST3/AU validation",
+        "optional; install pluginval for VST3/AU strictness-10 validation",
         "ready for VST3/AU strictness-10 validation",
     )
 
-    # 8. auval
-    auval_path = _find_binary(["auval", "/usr/bin/auval"])
-    if not auval_path:
+    # 8. auval (macOS only)
+    if not is_macos:
         checks.append({
             "name": "auval",
-            "status": "WARN",
+            "status": "SKIP",
             "path": "",
             "version": "",
-            "detail": "missing (macOS Audio Unit validation tool)",
+            "detail": "macOS only (Audio Unit validation not required on Linux)",
         })
     else:
-        _, out = _probe_cmd_output([auval_path, "-h"])
-        m_av = re.search(r"Version:\s*([0-9.]+)", out)
-        ver = f"AU Validation Tool {m_av.group(1)}" if m_av else f"auval ({mac_ver})"
-        checks.append({
-            "name": "auval",
-            "status": "PASS",
-            "path": auval_path,
-            "version": ver,
-            "detail": "ready for AUv2 `-strict` validation",
-        })
+        auval_path = _find_binary(["auval", "/usr/bin/auval"])
+        if not auval_path:
+            checks.append({
+                "name": "auval",
+                "status": "WARN",
+                "path": "",
+                "version": "",
+                "detail": "missing (macOS Audio Unit validation tool)",
+            })
+        else:
+            _, out = _probe_cmd_output([auval_path, "-h"])
+            m_av = re.search(r"Version:\s*([0-9.]+)", out)
+            ver = f"AU Validation Tool {m_av.group(1)}" if m_av else f"auval ({mac_ver})"
+            checks.append({
+                "name": "auval",
+                "status": "PASS",
+                "path": auval_path,
+                "version": ver,
+                "detail": "ready for AUv2 `-strict` validation",
+            })
 
     # 9. sord_validate
     _check_simple(
         "sord_validate",
-        ["sord_validate", "/opt/homebrew/bin/sord_validate"],
+        ["sord_validate", "/opt/homebrew/bin/sord_validate" if is_macos else None],
         ["-v"],
         "WARN",
-        "missing; install via `brew install sord lv2`",
+        "missing; install via `brew install sord lv2`" if is_macos else "missing; install via `sudo apt-get install sordi lv2-dev`",
         "ready for LV2 RDF/Turtle schema validation",
     )
 
     # 10. lv2lint
     _check_simple(
         "lv2lint",
-        [os.environ.get("LV2LINT"), "lv2lint", home / ".local" / "bin" / "lv2lint", "/opt/homebrew/bin/lv2lint"],
+        [os.environ.get("LV2LINT"), "lv2lint", home / ".local" / "bin" / "lv2lint", "/opt/homebrew/bin/lv2lint" if is_macos else None],
         ["-v"],
         "WARN",
-        "missing; install lv2lint for LV2 runtime/spec linting",
+        "optional; install lv2lint for LV2 runtime/spec linting",
         "ready for LV2 runtime linting",
     )
 
     # 11. node
-    _check_simple("node", ["node"], ["--version"], "WARN", "missing; install Node.js for Web/WAM2/WCLAP testing", "ready for WAM 2.0 / WCLAP32 tests")
+    _check_simple(
+        "node", ["node"], ["--version"], "WARN",
+        "missing; install Node.js (`brew install node`)" if is_macos else "missing; install Node.js (`sudo apt-get install nodejs`)",
+        "ready for WAM 2.0 / WCLAP32 / Web runtime checks",
+    )
 
-    # 12. codesign
-    codesign_path = _find_binary(["codesign", "/usr/bin/codesign"])
-    checks.append({
-        "name": "codesign",
-        "status": "PASS" if codesign_path else ("FAIL" if platform.system() == "Darwin" else "WARN"),
-        "path": codesign_path or "",
-        "version": mac_ver if codesign_path else "",
-        "detail": "ready for ad-hoc / Developer ID bundle signing" if codesign_path else "missing (macOS code signing tool)",
-    })
-
-    # 13. pkgbuild
-    pkgbuild_path = _find_binary(["pkgbuild", "/usr/bin/pkgbuild"])
-    checks.append({
-        "name": "pkgbuild",
-        "status": "PASS" if pkgbuild_path else "WARN",
-        "path": pkgbuild_path or "",
-        "version": mac_ver if pkgbuild_path else "",
-        "detail": "ready for macOS .pkg installer packaging" if pkgbuild_path else "missing (macOS .pkg installer builder)",
-    })
-
-    # 14. hdiutil
-    hdiutil_path = _find_binary(["hdiutil", "/usr/bin/hdiutil"])
-    if not hdiutil_path:
-        checks.append({
-            "name": "hdiutil",
-            "status": "WARN",
-            "path": "",
-            "version": "",
-            "detail": "missing (macOS .dmg disk image builder)",
-        })
+    # 12–14. macOS signing & installer tools
+    if not is_macos:
+        for tool_name, desc in (
+            ("codesign", "macOS only (bundle code signing)"),
+            ("pkgbuild", "macOS only (.pkg installer builder)"),
+            ("hdiutil", "macOS only (.dmg disk image builder)"),
+        ):
+            checks.append({
+                "name": tool_name,
+                "status": "SKIP",
+                "path": "",
+                "version": "",
+                "detail": desc,
+            })
     else:
-        rc, out = _probe_cmd_output([hdiutil_path, "info"])
-        m_fw = re.search(r"framework\s*:\s*(\S+)", out)
-        ver = f"framework {m_fw.group(1)}" if m_fw else mac_ver
+        codesign_path = _find_binary(["codesign", "/usr/bin/codesign"])
         checks.append({
-            "name": "hdiutil",
-            "status": "PASS" if rc == 0 else "WARN",
-            "path": hdiutil_path,
-            "version": ver,
-            "detail": "ready for macOS .dmg packaging" if rc == 0 else f"probe returned exit {rc}",
+            "name": "codesign",
+            "status": "PASS" if codesign_path else "FAIL",
+            "path": codesign_path or "",
+            "version": mac_ver if codesign_path else "",
+            "detail": "ready for ad-hoc / Developer ID bundle signing" if codesign_path else "missing (macOS code signing tool)",
         })
+
+        pkgbuild_path = _find_binary(["pkgbuild", "/usr/bin/pkgbuild"])
+        checks.append({
+            "name": "pkgbuild",
+            "status": "PASS" if pkgbuild_path else "WARN",
+            "path": pkgbuild_path or "",
+            "version": mac_ver if pkgbuild_path else "",
+            "detail": "ready for macOS .pkg installer packaging" if pkgbuild_path else "missing (macOS .pkg installer builder)",
+        })
+
+        hdiutil_path = _find_binary(["hdiutil", "/usr/bin/hdiutil"])
+        if not hdiutil_path:
+            checks.append({
+                "name": "hdiutil",
+                "status": "WARN",
+                "path": "",
+                "version": "",
+                "detail": "missing (macOS .dmg disk image builder)",
+            })
+        else:
+            rc, out = _probe_cmd_output([hdiutil_path, "info"])
+            m_fw = re.search(r"framework\s*:\s*(\S+)", out)
+            ver = f"framework {m_fw.group(1)}" if m_fw else mac_ver
+            checks.append({
+                "name": "hdiutil",
+                "status": "PASS" if rc == 0 else "WARN",
+                "path": hdiutil_path,
+                "version": ver,
+                "detail": "ready for macOS .dmg packaging" if rc == 0 else f"probe returned exit {rc}",
+            })
 
     return checks
 
@@ -1685,12 +1976,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks = _run_doctor_checks()
     n_pass = sum(1 for c in checks if c["status"] == "PASS")
     n_warn = sum(1 for c in checks if c["status"] == "WARN")
+    n_skip = sum(1 for c in checks if c["status"] == "SKIP")
     n_fail = sum(1 for c in checks if c["status"] == "FAIL")
 
     if args.json:
         payload = {
             "ok": n_fail == 0,
-            "summary": {"pass": n_pass, "warn": n_warn, "fail": n_fail},
+            "summary": {"pass": n_pass, "warn": n_warn, "skip": n_skip, "fail": n_fail},
             "checks": checks,
         }
         print(json.dumps(payload, indent=2))
@@ -1701,14 +1993,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     for c in checks:
         st = c["status"]
         nm = c["name"].ljust(16)
-        ver = c["version"] or "(not found)"
+        ver = c["version"] or ("(skipped)" if st == "SKIP" else "(not found)")
         path = c["path"] or "-"
         print(f"[{st:<4}] {nm} {ver}")
         print(f"       path:   {path}")
         if c["detail"]:
             print(f"       detail: {c['detail']}")
     print("=" * 78)
-    print(f"Summary: {n_pass} PASS, {n_warn} WARN, {n_fail} FAIL")
+    skip_str = f", {n_skip} SKIP" if n_skip else ""
+    print(f"Summary: {n_pass} PASS, {n_warn} WARN{skip_str}, {n_fail} FAIL")
     return 0 if n_fail == 0 else 1
 
 
@@ -1784,8 +2077,15 @@ def cmd_auv3(args: argparse.Namespace, rest: list[str]) -> int:
     return subprocess.call(cmd, env=_tool_env())
 
 
-def run_blood(subargs: list[str]) -> int:
-    return subprocess.call(["blood", *subargs], cwd=REPO_ROOT, env=_tool_env())
+def run_blood(subargs: list[str], cwd: Path | None = None) -> int:
+    return subprocess.call(["blood", *subargs], cwd=cwd or REPO_ROOT, env=_tool_env())
+
+
+def _project_cwd() -> Path:
+    cwd = Path.cwd().resolve()
+    if (cwd / "package.blood").is_file() or (cwd / "workspace.blood").is_file():
+        return cwd
+    return REPO_ROOT
 
 
 def run_just(*recipes: str) -> int:
@@ -1806,6 +2106,14 @@ def main() -> int:
     p_new.add_argument("--dir", default=".")
     p_new.add_argument("--vendor", default="Example Audio")
     p_new.add_argument("--url", default="https://example.com")
+    p_new.add_argument("--sdk-url", default=DEFAULT_SDK_GIT_URL, help="Git URL for Blood DSP packages")
+    p_new.add_argument("--sdk-branch", default=DEFAULT_SDK_BRANCH, help="Git branch for Blood DSP packages (default: main)")
+    p_new.add_argument("--sdk-tag", default="", help="Pin Blood DSP packages to a specific Git tag (e.g. v0.1.0)")
+    p_new.add_argument(
+        "--workspace-deps",
+        action="store_true",
+        help="Emit bare workspace Dep entries instead of .Git sources (for plugins inside the blood-dsp repo)",
+    )
     p_new.add_argument(
         "--emit-entry",
         action="store_true",
@@ -1829,42 +2137,42 @@ def main() -> int:
     p_bun.add_argument("--slug", default="", help="Output binary/artifact slug (default: from plugin.json id)")
     p_bun.add_argument(
         "--formats",
-        default="direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone",
-        help="Comma-separated formats: direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone",
+        default=DEFAULT_BUNDLE_FORMATS,
+        help="Comma-separated formats: clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone",
     )
     p_bun.add_argument("--out-dir", default="output/bundle", help="Output directory for generated bundles")
-    p_bun.add_argument("--has-gui", action="store_true", help="Include macOS 2x Retina Canvas2D GUI in VST3/LV2/Standalone")
+    p_bun.add_argument("--has-gui", action="store_true", help="Include 2x Retina Canvas2D GUI in CLAP/VST3/LV2/Standalone")
     p_bun.add_argument("--subtype", default="", help="Optional 4-char AUv2 subtype override for direct-auv2")
     p_bun.add_argument("--core", default="", help="Optional prebuilt native staticlib (.a) to reuse")
     p_bun.set_defaults(func=cmd_bundle)
 
-    sub.add_parser("lint-rt", help="Run static RT-safety linter on pure DSP packages")
-    sub.add_parser("check", help="Type-check the Blood workspace")
+    sub.add_parser("lint-rt", add_help=False, help="Run static RT-safety linter on your plugin path(s) or framework packages")
+    sub.add_parser("check", help="Type-check the current Blood plugin/workspace (or framework repo)")
 
-    p_test = sub.add_parser("test", help="Run release unit + @budget(0) tests (or --sanitizers)")
+    p_test = sub.add_parser("test", help="Run release unit + @budget(0) tests in current project (or framework repo)")
     p_test.add_argument("-k", "--filter", default="", help="Optional test name filter")
     p_test.add_argument("--sanitizers", action="store_true", help="Run ASan, TSan, and UBSan passes")
 
-    p_build = sub.add_parser("build", help="Build native plugin bundles (and optional Web WAM2/WCLAP32)")
+    p_build = sub.add_parser("build", help="[repo] Build all framework reference plugin bundles (and optional Web targets)")
     p_build.add_argument("--web", action="store_true", help="Also build WAM 2.0 and zero-import WCLAP32 bundles")
 
-    sub.add_parser("install", help="Install all built CLAP/VST3/AUv2/LV2 bundles to ~/Library/Audio/Plug-Ins/")
-    sub.add_parser("uninstall", help="Uninstall Blood DSP bundles from ~/Library/Audio/Plug-Ins/")
+    sub.add_parser("install", help="[repo] Install built reference bundles to ~/Library/Audio/Plug-Ins/")
+    sub.add_parser("uninstall", help="[repo] Uninstall reference bundles from ~/Library/Audio/Plug-Ins/")
 
-    p_prev = sub.add_parser("preview", help="Launch standalone GUI preview or browser Web Demo (--web)")
+    p_prev = sub.add_parser("preview", help="[repo] Launch a reference standalone GUI or browser Web Demo (--web)")
     p_prev.add_argument("plugin", nargs="?", default="bloody", help="Plugin recipe (bloody, awakth, nineohnine, rack, ...)")
     p_prev.add_argument("--web", action="store_true", help="Serve the interactive Web Demo")
     p_prev.add_argument("--port", default="8787", help="Port for --web server")
 
-    p_ss = sub.add_parser("screenshots", help="Capture headless 2x Retina PNG snapshots for all GUI plugins")
-    p_ss.add_argument("--out-dir", default="probes", help="Output directory for PNG snapshots")
+    p_ss = sub.add_parser("screenshots", help="[repo] Capture headless 2x Retina PNG snapshots for all reference GUI plugins")
+    p_ss.add_argument("--out-dir", "--out", dest="out_dir", default="probes", help="Output directory for PNG snapshots")
     p_ss.add_argument("--scale", default="2", help="Retina scale factor (default 2)")
 
-    sub.add_parser("validate", help="Run clap-validator, pluginval, auval, sord_validate, and lv2lint")
+    sub.add_parser("validate", help="[repo] Run clap-validator, pluginval, auval, sord_validate, and lv2lint")
 
     p_bench = sub.add_parser(
         "bench",
-        help="Run portfolio audio quality, LUFS, headroom & CPU benchmark suite (tools/audio_bench.py)",
+        help="[repo] Run portfolio audio quality, LUFS, headroom & CPU benchmark suite (tools/audio_bench.py)",
     )
     p_bench.add_argument("--plugin", help="Run only one named plugin (case-insensitive, e.g. gain, awakth, bloody)")
     p_bench.add_argument("--markdown", metavar="PATH", help="Write Markdown benchmark report to PATH")
@@ -1898,7 +2206,7 @@ def main() -> int:
     sub.add_parser("direct-auv2", add_help=False, help="Build Phase-2 zero-C++ Direct C11 AUv2 component")
     sub.add_parser("direct-vst3", add_help=False, help="Build Phase-2 zero-C++ Direct C11 VST3 bundle")
     sub.add_parser("gen-meta", add_help=False, help="Generate C profile header, LV2 TTLs, or WAM 2.0 bundle")
-    sub.add_parser("package", add_help=False, help="Package staged plugins into tarball/pkg/dmg")
+    sub.add_parser("package", add_help=False, help="[repo] Package staged plugins into tarball/pkg/dmg")
 
     args, rest = ap.parse_known_args()
     if args.cmd in ("doctor", "new", "bundle", "bench"):
@@ -1906,16 +2214,23 @@ def main() -> int:
             ap.error(f"unrecognized arguments: {' '.join(rest)}")
         return args.func(args)
     if args.cmd == "lint-rt":
-        return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "lint_rt.py")])
+        return subprocess.call([sys.executable, str(REPO_ROOT / "tools" / "lint_rt.py"), *rest])
     if args.cmd == "check":
-        return run_blood(["check"])
+        return run_blood(["check"], cwd=_project_cwd())
     if args.cmd == "test":
         if args.sanitizers:
+            proj = _project_cwd()
+            if proj != REPO_ROOT:
+                for flag in ("--asan", "--tsan", "--ubsan"):
+                    rc = run_blood(["test", flag], cwd=proj)
+                    if rc != 0:
+                        return rc
+                return 0
             return run_just("sanitizers")
         cmd = ["test", "--release"]
         if args.filter:
             cmd.extend(["-k", args.filter])
-        return run_blood(cmd)
+        return run_blood(cmd, cwd=_project_cwd())
     if args.cmd == "build":
         rc = run_just("build")
         if rc == 0 and args.web:

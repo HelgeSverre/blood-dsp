@@ -151,23 +151,32 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
 
 ## 4. `blood-dsp` CLI (`tools/blood_dsp_cli.py`)
 
-Run via `python3 tools/blood_dsp_cli.py <command> [options]`:
+Installed globally via `scripts/install.sh` as `blood-dsp` (or invoked directly as `python3 tools/blood_dsp_cli.py <command>` inside a framework checkout).
+
+### Plugin Author Commands (No Repo Clone Required)
 
 | Command | Purpose |
 | :--- | :--- |
-| `doctor` | Checks Blood `0.0.26`, Clang 22, `wasm-ld`, CMake, Ninja, validators (`clap-validator`, `pluginval`, `auval`, `sord_validate`, `lv2lint`), Node, and packaging tools. |
-| `new <name>` | Scaffolds a zero-FFI pure-Blood plugin (`--archetype fx\|synth\|midi-fx`, `--dir`). |
-| `bundle <path>` | Auto-generates FFI entry crate (if needed) and builds signed bundles (`--formats clap,vst3,auv2,direct-vst3,direct-auv2,lv2,standalone,wasm,wam2,wclap`, `--has-gui`, `--out-dir`). |
-| `lint-rt` | Runs the static RT-safety linter (`tools/lint_rt.py`, supports `--self-test`). |
-| `check` | Runs `blood check` across the workspace. |
-| `test` | Runs release unit + `@budget(0)` tests (or `--sanitizers` for ASan/TSan/UBSan). |
-| `bench` | Runs `tools/audio_bench.py` (`--plugin`, `--markdown`, `--json`). |
-| `build` | Builds all workspace native bundles (and optional web targets). |
-| `install` / `uninstall` | Installs/removes all 9 workspace bundles in `~/Library/Audio/Plug-Ins/`. |
-| `preview` | Launches a standalone GUI app or serves the 9-plugin WebAssembly playground (`--web --port 8787`). |
-| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 GUI plugins. |
-| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint`. |
+| `doctor [--json]` | Checks Blood `0.0.26`, Clang (`BLOOD_CC`), `wasm-ld`, CMake, Ninja, validators (`clap-validator`, `pluginval`, `auval`, `sord_validate`, `lv2lint`), Node, and platform packaging tools (OS-aware on macOS and Linux). |
+| `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`). |
+| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,lv2,wasm,wam2,wclap` on Linux. |
+| `lint-rt [paths...]` | Runs the Layer-4 static RT-safety linter on the given plugin path(s) (or all framework packages when omitted; supports `--self-test`). |
+| `check` | Runs `blood check` in the current Blood plugin/workspace (or framework repo). |
+| `test` | Runs `blood test --release` in the current Blood plugin/workspace (`-k`/`--filter`, or `--sanitizers` for ASan/TSan/UBSan). |
+| `gen-meta` | Runs `tools/gen_plugin_meta.py` to emit C profile headers, LV2 `.ttl` files, CLAP presets, or WAM 2.0 bundles (`--check` for drift detection). |
 | `auv3` | Builds signed macOS AUv3 `.appex` + host `.app`, or real **iOS/iPadOS `arm64` AUv3** with `--ios` (`--sdk iphoneos\|iphonesimulator`, `--min-ios 17.4`, `--no-canvas`). |
 | `direct-vst3` / `direct-auv2` | Builds Phase-2 zero-C++ Direct C11 VST3 or AUv2 bundles (`--has-gui`). |
-| `gen-meta` | Runs `tools/gen_plugin_meta.py` to emit C profile headers, LV2 `.ttl` files, CLAP presets, or WAM 2.0 bundles (`--check` for drift detection). |
-| `package` | Packages staged bundles into macOS release installers (`--installer tarball\|pkg\|dmg`). |
+
+### Framework Repo & Reference Portfolio Commands
+
+Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](framework-development.md)):
+
+| Command | Purpose |
+| :--- | :--- |
+| `build [--web]` | Builds all 9 reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
+| `install` / `uninstall` | Installs/removes all 9 reference bundles in `~/Library/Audio/Plug-Ins/`. |
+| `preview` | Launches a reference standalone GUI app or serves the 9-plugin WebAssembly playground (`--web --port 8787`). |
+| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 reference GUI plugins (`--out-dir`, `--scale`). |
+| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 9 reference bundles. |
+| `bench` | Runs `tools/audio_bench.py` (`--plugin`, `--markdown`, `--json`). |
+| `package` | Packages staged reference bundles into macOS release installers (`--installer tarball\|pkg\|dmg`, `--out-dir`). |

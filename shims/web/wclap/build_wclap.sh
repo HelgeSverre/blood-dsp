@@ -14,7 +14,15 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm@22/bin/clang}"
+if [[ -z "${BLOOD_CC:-}" ]]; then
+  if [[ -x "/opt/homebrew/opt/llvm@22/bin/clang" ]]; then
+    BLOOD_CC="/opt/homebrew/opt/llvm@22/bin/clang"
+  elif [[ -x "/usr/local/opt/llvm@22/bin/clang" ]]; then
+    BLOOD_CC="/usr/local/opt/llvm@22/bin/clang"
+  else
+    BLOOD_CC="$(command -v clang-22 || command -v clang || echo clang)"
+  fi
+fi
 WASM_LD_WRAPPER="$REPO_ROOT/shims/web/wclap/wasm_ld_wclap.sh"
 chmod +x "$WASM_LD_WRAPPER"
 
