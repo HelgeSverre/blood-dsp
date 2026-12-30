@@ -155,7 +155,7 @@ pub fn BloodDriveAudio.process_stereo(a: BloodDriveAudio, in_l: f32, in_r: f32) 
 }
 ```
 
-When you run `blood-dsp bundle`, the CLI inspects your `plugin.json` and pure Blood types (`create_pair`, `prepare`, `reset`, `set_param`, `process_stereo` / `render_stereo` / `process_sample`, `note_on`/`note_off`, optional `encode_state_payload`/`decode_state_payload`, and optional GUI hooks) and synthesizes a temporary C-ABI entry crate exporting all `blood_dsp_v1_*` symbols. Pass `--emit-entry` to `blood-dsp new` only if you want to customize the FFI entry file yourself.
+When you run `blood-dsp bundle`, the CLI inspects your `plugin.json` and pure Blood types (`create_pair`, `prepare`, `reset`, `set_param`, `process_stereo` / `process_stereo_sc` / `render_stereo` / `process_sample`, `note_on`/`note_off`, optional `encode_state_payload`/`decode_state_payload`, and optional GUI hooks including `gui_file`) and synthesizes a temporary C-ABI entry crate exporting all `blood_dsp_v1_*` symbols. Pass `--emit-entry` to `blood-dsp new` only if you want to customize the FFI entry file yourself.
 
 ---
 
@@ -275,6 +275,7 @@ blood test --release
 ### Advanced Manifest Options
 - **Multi-plugin suites:** Replace top-level `id`/`params` with `"plugins": [ ... ]` to bundle multiple instruments/effects in one binary.
 - **Stepped / discrete / bypass parameters:** Add `"stepped": true`, `"scale": "log" | "power" | "stepped" | "toggle" | "enum"`, `"is_bypass": true`, or `"presets": [...]` for CLAP preset discovery.
+- **Sidechain bus and file input:** a second `in_buses` entry with `"is_sidechain": true`, and `"file_types": ["wav"]`; see section 5.
 - **Apple FourCC rule:** `auv2_manufacturer` and `auv2_subt` must be 4 ASCII characters with at least one uppercase letter.
 
 ---
@@ -324,6 +325,92 @@ c.restore()
 - **Fonts:** embedded font assets load on macOS, iOS and Windows (Windows 10 1703 or later). On Linux and web a `register_font` name is still a font family name.
 
 `examples/reverberb` is a full editor built this way.
+
+### Sidechain input
+
+An effect reads a second input bus by declaring it in `plugin.json` and defining `process_stereo_sc` on its audio struct:
+
+```json
+"in_buses": [
+  { "id": 0, "symbol": "main",      "name": "Main Input", "channels": 2 },
+  { "id": 1, "symbol": "sidechain", "name": "Sidechain",  "channels": 2, "is_sidechain": true, "is_optional": true }
+]
+```
+
+```blood
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DuckerAudio.process_stereo_sc(mut a: DuckerAudio, in_l: f32, in_r: f32, sc_l: f32, sc_r: f32) -> (f32, f32) {
+    let key = std.f32.max(std.f32.abs(sc_l), std.f32.abs(sc_r))
+    // ...
+}
+```
+
+- `blood-dsp gen-entry` calls `process_stereo_sc` instead of `process_stereo` when the manifest has a second input bus that is flagged `"is_sidechain": true` (or whose symbol is `sc` or contains `sidechain`).
+- The key is `0.0` on both channels whenever the host leaves the bus unconnected, sends no channels, or does not offer the bus at all. A mono key is copied to both channels.
+- Keep `process_stereo` as well if the plugin should also build without the sidechain bus; without the bus in the manifest the entry calls `process_stereo`.
+- The standalone hosts and the web playground feed one stereo input, so the key is silent there unless the host passes a second bus (the macOS standalone does when the plugin has four input channels).
+
+### Receiving a file
+
+A plugin takes a file (a sample, an impulse response, a preset in its own format) through two optional hooks on its shared struct and one manifest field:
+
+```json
+"file_types": ["wav", "wave"]
+```
+
+```blood
+/// Called with the whole file. Return false to refuse it (wrong format, too long, ...).
+pub fn SamplerShared.gui_file(mut s: SamplerShared, name: str, bytes: [u8]) -> bool {
+    let rate = std.sync.Shared.with(s.rate, { r => std.f64.from_bits(r.load(std.sync.Ordering.Relaxed)) })
+    match blood_dsp_core.audiofile.decode_wav_at(bytes, rate, MAX_FRAMES) {
+        .Some(audio) => {
+            let blood_dsp_core.audiofile.StereoAudio { sample_rate: _, source_channels: _, left, right } = move audio
+            s.clip_tx.publish(Clip { left: move left, right: move right })
+        }
+        .None => false
+    }
+}
+
+/// Return true once when the editor wants the host's open dialog (for example after a LOAD button).
+pub fn SamplerShared.gui_take_file_request(mut s: SamplerShared) -> bool {
+    let want = s.want_dialog
+    s.want_dialog = false
+    want
+}
+```
+
+What the hosts do with them:
+
+| Host | Drop | Open dialog on request | Command line |
+| :--- | :--- | :--- | :--- |
+| macOS (standalone, CLAP, VST3, AUv2, LV2 UI) | `NSDraggingDestination` on the editor view | `NSOpenPanel` sheet | `--file <path>` |
+| Windows (standalone, CLAP, VST3, LV2 UI) | `IDropTarget` on the editor HWND, `WM_DROPFILES` fallback | `IFileOpenDialog` | `--file <path>` |
+| Linux (standalone, CLAP, VST3, LV2 UI) | XDND 5 (`text/uri-list`) | `zenity`, `qarma` or `kdialog` as a helper process | `--file <path>` |
+| Web (`BloodCanvas2DHost`) | `drop` on the canvas | `<input type="file">` | `host.deliverFile(name, bytes)` |
+
+Rules for the hooks:
+
+- **`gui_file` runs on the editor thread, never on the audio thread.** Decode there, then hand the result to the audio side through a lock-free channel such as `blood_dsp_core.rt_sync.snapshot_channel` (publish in `gui_file`, `take_if_new` in `process`).
+- **On the web the hook runs twice, in two WASM instances that share no memory:** once in the editor instance (so it can draw a waveform) and once in the audio instance (`node.sendFile(name, bytes)`, which the playground calls from `onFile`). Do not depend on editor state inside `gui_file`; store the editor's view of the file and publish the decoded audio in the same call, and both instances do the right thing.
+- A file is at most `BLOOD_FILE_MAX_BYTES` (256 MiB). The hosts check the extension against `file_types` before they read the file; `"*"` accepts everything.
+- Without `file_types` nothing is compiled into the native hosts, and plugins that do not define `gui_file` export nothing new.
+- The hooks are generated by `blood-dsp gen-entry` as `blood_dsp_v1_gui_file` and `blood_dsp_v1_gui_take_file_request`. A hand-written entry exports them itself (see `shims/include/blood_dsp_ui_v1.h`).
+
+`blood_dsp_core.audiofile` decodes WAV without allocation surprises: PCM 8/16/24/32-bit, float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`, mono or the first two channels of more, capped at the frame count you pass. `decode_wav_at(bytes, sample_rate, max_frames)` also resamples to the session rate with a windowed-sinc filter. Malformed input returns `.None`.
+
+On Linux the open dialog needs `zenity`, `qarma` or `kdialog` on `PATH`. No toolkit is loaded into the host process: a helper process is started with `fork`/`exec` and read through a pipe from the editor's tick.
+
+`examples/file_probe` is a small effect that uses all of this: it plays a dropped WAV over its input and ducks it with the sidechain.
+
+**Testing without a mouse.** These environment variables work in every native host:
+
+| Variable | Effect |
+| :--- | :--- |
+| `BLOOD_FILE_LOG=1` | One line on stderr per delivery: `[blood-file] via=<cli\|drop\|dialog> name="..." bytes=N result=<accepted\|rejected\|bad-type\|unreadable\|too-large>` |
+| `BLOOD_FILE_DIALOG_RESULT=<path>` | An open-dialog request is answered with this path and no dialog is shown |
+| `BLOOD_FILE_DIALOG_CMD=<command>` | Linux: run this instead of `zenity`/`kdialog`; it prints the chosen path |
+
+`scripts/verify/linux/run.sh` builds the Linux standalone of `examples/file_probe` in Docker and checks `--file`, synthesized XDND drops (`scripts/verify/linux/xdnd_send.c`) and the dialog under Xvfb. `scripts/verify/windows/verify.ps1` does the same on Windows with the standalone's `--drop`, `--ole-drop` and `--click` test actions.
 
 ---
 
@@ -386,6 +473,8 @@ Every standalone Canvas2D binary built by `blood-dsp bundle` supports determinis
 ./dist/BloodDrive_standalone --bench
 BLOOD_UI_BACKEND=cg ./dist/BloodDrive_standalone --bench
 ```
+
+`--file <path>` hands a file to a plugin with `file_types` on all three desktop platforms (the Linux standalone also takes `--snapshot`, and the Windows standalone `--click x,y`, `--drop <path>` and `--ole-drop <path>`).
 
 ### iOS / iPadOS `arm64` AUv3 Cross-Compilation (macOS + Xcode)
 
