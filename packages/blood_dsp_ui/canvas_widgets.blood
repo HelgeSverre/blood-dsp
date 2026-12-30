@@ -37,6 +37,10 @@ pub const HIT_AB_COPY: u32       = 13u32
 pub const HIT_VARY: u32          = 14u32
 pub const HIT_PIANO_KEY: u32     = 15u32
 pub const HIT_CUSTOM: u32        = 16u32
+pub const HIT_MENU_PANEL: u32    = 17u32
+pub const HIT_CUSTOM_DRAG: u32   = 18u32
+/// Base constant for plugin-defined custom hit target kinds (`>= 64`) that never collide with built-ins.
+pub const HIT_CUSTOM_BASE: u32   = 64u32
 
 // ============================================================================
 // Palette & Presets
@@ -235,6 +239,22 @@ pub struct UiMidiMsg {
     pub d2: u8
 }
 
+/// Visual-agnostic interaction state returned by headless `WidgetContext.*_control` binders.
+/// Bespoke plugin UIs read `hovered` / `active` / `focused` / `norm` to render custom Canvas2D artwork
+/// while reusing 100% of `WidgetContext`'s hit-testing, drag, fine-drag, scroll, reset, popup, and
+/// keyboard-accessibility engine.
+@derive(Copy, Eq)
+pub struct ControlState {
+    pub hovered: bool
+    pub active: bool
+    pub focused: bool
+    pub norm: f32
+}
+
+pub fn ControlState.is_on(s: ControlState) -> bool {
+    s.norm >= 0.5f32
+}
+
 @derive(Copy)
 pub struct UiAction {
     pub kind: u32
@@ -247,6 +267,10 @@ pub struct UiAction {
     pub midi_status: u8
     pub midi_d1: u8
     pub midi_d2: u8
+    pub drag_dx: f32
+    pub drag_dy: f32
+    pub rel_x: f32
+    pub rel_y: f32
     pub cursor: u32
     pub dirty: bool
 }
@@ -263,6 +287,10 @@ pub fn UiAction.none() -> UiAction {
         midi_status: 0u8
         midi_d1: 0u8
         midi_d2: 0u8
+        drag_dx: 0.0f32
+        drag_dy: 0.0f32
+        rel_x: 0.0f32
+        rel_y: 0.0f32
         cursor: blood_dsp_ui.canvas.CURSOR_ARROW
         dirty: false
     }
@@ -494,6 +522,18 @@ pub struct WidgetContext {
     pub focused_id: i32
     pub hits: Vec<HitTarget>
     pub dirty: bool
+    /// Vertical pixels for full 0..1 rotary knob travel (default `160.0`).
+    pub knob_drag_px: f32
+    /// Shift fine-drag precision divisor (default `10.0`).
+    pub knob_fine_mult: f32
+    /// Normalized scroll-wheel step per notch (default `0.025`).
+    pub scroll_step: f32
+    /// Normalized Shift+scroll-wheel step per notch (default `0.005`).
+    pub scroll_fine_step: f32
+    /// Normalized arrow-key step (default `0.05`).
+    pub key_step: f32
+    /// Normalized Shift+arrow-key step (default `0.01`).
+    pub key_fine_step: f32
     priv drag_last_x: f32
     priv drag_last_y: f32
     priv drag_accum_norm: f32
@@ -522,6 +562,12 @@ pub fn WidgetContext.new() -> WidgetContext {
         focused_id: -1i32
         hits: Vec.with_capacity<HitTarget>(128u64)
         dirty: true
+        knob_drag_px: 160.0f32
+        knob_fine_mult: 10.0f32
+        scroll_step: 0.025f32
+        scroll_fine_step: 0.005f32
+        key_step: 0.05f32
+        key_fine_step: 0.01f32
         drag_last_x: 0.0f32
         drag_last_y: 0.0f32
         drag_accum_norm: 0.0f32
@@ -628,6 +674,291 @@ pub fn WidgetContext.is_active(ctx: WidgetContext, kind: u32, id: i32) -> bool {
     ctx.active_kind == kind && ctx.active_id == id
 }
 
+/// Returns the active or hover cursor constant (`blood_dsp_ui.canvas.CURSOR_*`) for the current frame.
+pub fn WidgetContext.cursor(ctx: WidgetContext) -> u32 {
+    cursor_for_hit_kind(if ctx.active_kind != HIT_NONE { ctx.active_kind } else { ctx.hover_kind })
+}
+
+/// Opens a popup/dropdown menu anchored at `anchor`.
+pub fn WidgetContext.open_menu(mut ctx: WidgetContext, menu_id: i32, anchor: blood_dsp_ui.scene.Rect) {
+    ctx.open_menu_id = menu_id
+    ctx.open_menu_anchor = anchor
+    ctx.dirty = true
+}
+
+/// Closes any currently open popup/dropdown menu.
+pub fn WidgetContext.close_menu(mut ctx: WidgetContext) {
+    if ctx.open_menu_id >= 0i32 {
+        ctx.open_menu_id = -1i32
+        ctx.dirty = true
+    }
+}
+
+/// Returns `true` if `menu_id` is currently open.
+pub fn WidgetContext.is_menu_open(ctx: WidgetContext, menu_id: i32) -> bool {
+    ctx.open_menu_id == menu_id
+}
+
+/// Starts a custom continuous drag capture for a plugin-defined hit kind (`>= HIT_CUSTOM_BASE` or `HIT_CUSTOM_DRAG`).
+pub fn WidgetContext.begin_custom_drag(
+    mut ctx: WidgetContext,
+    kind: u32,
+    id: i32,
+    opt: i32,
+    r: blood_dsp_ui.scene.Rect,
+    x: f32,
+    y: f32,
+) {
+    ctx.active_kind = kind
+    ctx.active_id = id
+    ctx.active_opt = opt
+    ctx.drag_rect = r
+    ctx.drag_start_x = x
+    ctx.drag_start_y = y
+    ctx.drag_last_x = x
+    ctx.drag_last_y = y
+    ctx.dirty = true
+}
+
+// ============================================================================
+// Headless Interaction Binders (Zero Drawing — For Bespoke Custom Canvas2D UIs)
+// ============================================================================
+
+/// Headless rotary knob binder: registers `HIT_KNOB` and returns `(hovered, active, focused, norm)`.
+pub fn WidgetContext.knob_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_id: u32,
+    r: blood_dsp_ui.scene.Rect,
+    bipolar: bool,
+    tooltip: str,
+) -> ControlState {
+    let opt = if bipolar { 1i32 } else { 0i32 }
+    let pid_i = param_id.to_i32()
+    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_KNOB, pid_i, opt)
+        active: ctx.is_active(HIT_KNOB, pid_i)
+        focused: ctx.focused_id == pid_i
+        norm
+    }
+    ctx.register_hit(r, HIT_KNOB, pid_i, opt, tooltip)
+    st
+}
+
+/// Headless horizontal slider binder: registers `HIT_SLIDER_H` and returns `ControlState`.
+pub fn WidgetContext.slider_h_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_id: u32,
+    r: blood_dsp_ui.scene.Rect,
+    bipolar: bool,
+    tooltip: str,
+) -> ControlState {
+    let opt = if bipolar { 1i32 } else { 0i32 }
+    let pid_i = param_id.to_i32()
+    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_SLIDER_H, pid_i, opt)
+        active: ctx.is_active(HIT_SLIDER_H, pid_i)
+        focused: ctx.focused_id == pid_i
+        norm
+    }
+    ctx.register_hit(r, HIT_SLIDER_H, pid_i, opt, tooltip)
+    st
+}
+
+/// Headless vertical fader binder: registers `HIT_SLIDER_V` and returns `ControlState`.
+pub fn WidgetContext.slider_v_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_id: u32,
+    r: blood_dsp_ui.scene.Rect,
+    bipolar: bool,
+    tooltip: str,
+) -> ControlState {
+    let opt = if bipolar { 1i32 } else { 0i32 }
+    let pid_i = param_id.to_i32()
+    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_SLIDER_V, pid_i, opt)
+        active: ctx.is_active(HIT_SLIDER_V, pid_i)
+        focused: ctx.focused_id == pid_i
+        norm
+    }
+    ctx.register_hit(r, HIT_SLIDER_V, pid_i, opt, tooltip)
+    st
+}
+
+/// Headless latching toggle binder backed by `ParamStore` (`st.is_on()` when `norm >= 0.5`).
+pub fn WidgetContext.toggle_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_id: u32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> ControlState {
+    let pid_i = param_id.to_i32()
+    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_TOGGLE, pid_i, 0i32)
+        active: norm >= 0.5f32
+        focused: ctx.focused_id == pid_i
+        norm
+    }
+    ctx.register_hit(r, HIT_TOGGLE, pid_i, 0i32, tooltip)
+    st
+}
+
+/// Headless discrete/segmented option binder (`opt` = `0..N-1`; `active` when `opt` is selected).
+pub fn WidgetContext.pill_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_id: u32,
+    opt: i32,
+    total_opts: u32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> ControlState {
+    let pid_i = param_id.to_i32()
+    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
+    let sel_idx = if total_opts <= 1u32 {
+        0i32
+    } else {
+        std.f32.round(norm * (total_opts - 1u32).to_f32()).to_i32()
+    }
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_PILL, pid_i, opt)
+        active: sel_idx == opt
+        focused: ctx.focused_id == pid_i
+        norm
+    }
+    ctx.register_hit(r, HIT_PILL, pid_i, opt, tooltip)
+    st
+}
+
+/// Headless momentary action button binder (`HIT_BUTTON`).
+pub fn WidgetContext.button_control(
+    mut ctx: WidgetContext,
+    action_id: i32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> ControlState {
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_BUTTON, action_id, 0i32)
+        active: ctx.is_active(HIT_BUTTON, action_id)
+        focused: false
+        norm: 0.0f32
+    }
+    ctx.register_hit(r, HIT_BUTTON, action_id, 0i32, tooltip)
+    st
+}
+
+/// Headless dropdown trigger binder (`active` is `true` while `ctx.open_menu_id == menu_id`).
+pub fn WidgetContext.dropdown_control(
+    mut ctx: WidgetContext,
+    menu_id: i32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> ControlState {
+    let open = ctx.open_menu_id == menu_id
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_DROPDOWN, menu_id, 0i32)
+        active: open
+        focused: false
+        norm: if open { 1.0f32 } else { 0.0f32 }
+    }
+    ctx.register_hit(r, HIT_DROPDOWN, menu_id, 0i32, tooltip)
+    st
+}
+
+/// Headless dropdown item binder (`HIT_DROPDOWN_ITEM`, returns `hovered` and `active == selected`).
+pub fn WidgetContext.dropdown_item_control(
+    mut ctx: WidgetContext,
+    menu_id: i32,
+    opt: i32,
+    selected: bool,
+    r: blood_dsp_ui.scene.Rect,
+) -> ControlState {
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_DROPDOWN_ITEM, menu_id, opt)
+        active: selected
+        focused: false
+        norm: if selected { 1.0f32 } else { 0.0f32 }
+    }
+    ctx.register_hit(r, HIT_DROPDOWN_ITEM, menu_id, opt, "")
+    st
+}
+
+/// Registers a non-dismissing popup surface (`HIT_MENU_PANEL`) so clicking inside the popup
+/// (or on any interactive control registered after it) keeps `ctx.open_menu_id` open.
+pub fn WidgetContext.menu_panel_control(
+    mut ctx: WidgetContext,
+    menu_id: i32,
+    r: blood_dsp_ui.scene.Rect,
+) {
+    ctx.register_hit(r, HIT_MENU_PANEL, menu_id, 0i32, "")
+}
+
+/// Headless piano key binder (register white keys first, then black keys for reverse-z priority).
+pub fn WidgetContext.piano_key_control(
+    mut ctx: WidgetContext,
+    midi_note: u8,
+    is_black: bool,
+    r: blood_dsp_ui.scene.Rect,
+    kb: PianoKeybedState,
+) -> ControlState {
+    let opt = if is_black { 1i32 } else { 0i32 }
+    let id = midi_note.to_i32()
+    let on = kb.is_note_active(midi_note)
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_PIANO_KEY, id, opt)
+        active: on
+        focused: false
+        norm: if on { 1.0f32 } else { 0.0f32 }
+    }
+    ctx.register_hit(r, HIT_PIANO_KEY, id, opt, "")
+    st
+}
+
+/// Headless custom clickable hit binder (use `kind >= HIT_CUSTOM_BASE` or `HIT_CUSTOM`).
+pub fn WidgetContext.custom_control(
+    mut ctx: WidgetContext,
+    kind: u32,
+    id: i32,
+    opt: i32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> ControlState {
+    let st = ControlState {
+        hovered: ctx.is_hovered(kind, id, opt)
+        active: ctx.active_kind == kind && ctx.active_id == id && ctx.active_opt == opt
+        focused: false
+        norm: 0.0f32
+    }
+    ctx.register_hit(r, kind, id, opt, tooltip)
+    st
+}
+
+/// Headless custom continuous drag binder (`HIT_CUSTOM_DRAG`, e.g. XY pad, vial, pitch lane, wheel).
+/// Emits `UiAction` with `drag_dx`/`drag_dy` and clamped `rel_x`/`rel_y` in `[0, 1]` on down/drag/up.
+pub fn WidgetContext.custom_drag_control(
+    mut ctx: WidgetContext,
+    id: i32,
+    opt: i32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> ControlState {
+    let st = ControlState {
+        hovered: ctx.is_hovered(HIT_CUSTOM_DRAG, id, opt)
+        active: ctx.active_kind == HIT_CUSTOM_DRAG && ctx.active_id == id && ctx.active_opt == opt
+        focused: false
+        norm: 0.0f32
+    }
+    ctx.register_hit(r, HIT_CUSTOM_DRAG, id, opt, tooltip)
+    st
+}
+
 priv fn read_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, param_id: u32) -> f32 {
     std.sync.Shared.with(store, { st => st.get_normalized(param_id.to_u64()) })
 }
@@ -650,10 +981,45 @@ priv fn cursor_for_hit_kind(kind: u32) -> u32 {
     if kind == HIT_SLIDER_H {
         return blood_dsp_ui.canvas.CURSOR_LEFT_RIGHT
     }
+    if kind == HIT_CUSTOM_DRAG {
+        return blood_dsp_ui.canvas.CURSOR_CROSSHAIR
+    }
+    if kind == HIT_MENU_PANEL {
+        return blood_dsp_ui.canvas.CURSOR_ARROW
+    }
     if kind != HIT_NONE {
         return blood_dsp_ui.canvas.CURSOR_HAND
     }
     blood_dsp_ui.canvas.CURSOR_ARROW
+}
+
+priv fn hit_rel_xy(r: blood_dsp_ui.scene.Rect, x: f32, y: f32) -> (f32, f32) {
+    let rx = if r.w > 0.0f32 { blood_dsp_core.math.clamp_f32((x - r.x) / r.w, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let ry = if r.h > 0.0f32 { blood_dsp_core.math.clamp_f32((y - r.y) / r.h, 0.0f32, 1.0f32) } else { 0.0f32 }
+    (rx, ry)
+}
+
+/// Returns `true` when the topmost hit at `(x, y)` sits above a `HIT_MENU_PANEL` (child control inside a popup).
+priv fn hit_is_inside_open_panel(ctx: WidgetContext, x: f32, y: f32) -> bool {
+    let top_idx: i64 = -1i64
+    let i = ctx.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ctx.hits[i].box.contains(x, y) {
+            top_idx = i.to_i64()
+            break
+        }
+    }
+    if top_idx <= 0i64 { return false }
+    let j = 0u64
+    while j < top_idx.to_u64() {
+        let h = ctx.hits[j]
+        if h.kind == HIT_MENU_PANEL && h.box.contains(x, y) {
+            return true
+        }
+        j = j + 1u64
+    }
+    false
 }
 
 priv fn pill_max_opt(ctx: WidgetContext, param_id: i32) -> i32 {
@@ -757,6 +1123,11 @@ pub fn WidgetContext.handle_pointer(
             if (ctx.active_kind == HIT_KNOB || ctx.active_kind == HIT_SLIDER_H || ctx.active_kind == HIT_SLIDER_V) && ctx.active_id >= 0i32 {
                 act.gesture_end = true
                 act.value = read_norm(store, ctx.active_id.to_u32()).to_f64()
+            } else if ctx.active_kind == HIT_CUSTOM_DRAG || ctx.active_kind >= HIT_CUSTOM_BASE {
+                let (rx, ry) = hit_rel_xy(ctx.drag_rect, x, y)
+                act.gesture_end = true
+                act.rel_x = rx
+                act.rel_y = ry
             }
             ctx.active_kind = HIT_NONE
             ctx.active_id = -1i32
@@ -774,7 +1145,9 @@ pub fn WidgetContext.handle_pointer(
         if ctx.active_kind == HIT_KNOB && ctx.active_id >= 0i32 {
             let dy = ctx.drag_last_y - y
             ctx.drag_last_y = y
-            let sens = if fine { 1600.0f32 } else { 160.0f32 }
+            let base_px = if ctx.knob_drag_px > 1.0f32 { ctx.knob_drag_px } else { 160.0f32 }
+            let fmult = if ctx.knob_fine_mult > 1.0f32 { ctx.knob_fine_mult } else { 10.0f32 }
+            let sens = if fine { base_px * fmult } else { base_px }
             let next_v = blood_dsp_core.math.clamp_f32(ctx.drag_accum_norm + dy / sens, 0.0f32, 1.0f32)
             ctx.drag_accum_norm = next_v
             write_norm(store, ctx.active_id.to_u32(), next_v)
@@ -789,9 +1162,10 @@ pub fn WidgetContext.handle_pointer(
         }
         if ctx.active_kind == HIT_SLIDER_H && ctx.active_id >= 0i32 {
             let span = if ctx.drag_rect.w > 4.0f32 { ctx.drag_rect.w } else { 120.0f32 }
+            let fmult = if ctx.knob_fine_mult > 1.0f32 { ctx.knob_fine_mult } else { 10.0f32 }
             let next_v = if fine {
                 let dx = x - ctx.drag_last_x
-                blood_dsp_core.math.clamp_f32(ctx.drag_accum_norm + dx / (span * 10.0f32), 0.0f32, 1.0f32)
+                blood_dsp_core.math.clamp_f32(ctx.drag_accum_norm + dx / (span * fmult), 0.0f32, 1.0f32)
             } else {
                 blood_dsp_core.math.clamp_f32((x - ctx.drag_rect.x) / span, 0.0f32, 1.0f32)
             }
@@ -809,9 +1183,10 @@ pub fn WidgetContext.handle_pointer(
         }
         if ctx.active_kind == HIT_SLIDER_V && ctx.active_id >= 0i32 {
             let span = if ctx.drag_rect.h > 4.0f32 { ctx.drag_rect.h } else { 120.0f32 }
+            let fmult = if ctx.knob_fine_mult > 1.0f32 { ctx.knob_fine_mult } else { 10.0f32 }
             let next_v = if fine {
                 let dy = ctx.drag_last_y - y
-                blood_dsp_core.math.clamp_f32(ctx.drag_accum_norm + dy / (span * 10.0f32), 0.0f32, 1.0f32)
+                blood_dsp_core.math.clamp_f32(ctx.drag_accum_norm + dy / (span * fmult), 0.0f32, 1.0f32)
             } else {
                 blood_dsp_core.math.clamp_f32(1.0f32 - (y - ctx.drag_rect.y) / span, 0.0f32, 1.0f32)
             }
@@ -824,6 +1199,24 @@ pub fn WidgetContext.handle_pointer(
             act.opt = ctx.active_opt
             act.value = next_v.to_f64()
             act.cursor = blood_dsp_ui.canvas.CURSOR_UP_DOWN
+            act.dirty = true
+            return act
+        }
+        if ctx.active_kind == HIT_CUSTOM_DRAG || ctx.active_kind >= HIT_CUSTOM_BASE {
+            let dx = x - ctx.drag_last_x
+            let dy = y - ctx.drag_last_y
+            ctx.drag_last_x = x
+            ctx.drag_last_y = y
+            let (rx, ry) = hit_rel_xy(ctx.drag_rect, x, y)
+            ctx.dirty = true
+            act.kind = ctx.active_kind
+            act.id = ctx.active_id
+            act.opt = ctx.active_opt
+            act.drag_dx = dx
+            act.drag_dy = dy
+            act.rel_x = rx
+            act.rel_y = ry
+            act.cursor = cursor_for_hit_kind(ctx.active_kind)
             act.dirty = true
             return act
         }
@@ -865,7 +1258,7 @@ pub fn WidgetContext.handle_pointer(
                 act.cursor = cursor_for_hit_kind(h.kind)
                 if (h.kind == HIT_KNOB || h.kind == HIT_SLIDER_H || h.kind == HIT_SLIDER_V) && h.id >= 0i32 && delta != 0.0f32 {
                     let dir = if delta > 0.0f32 { 1.0f32 } else { -1.0f32 }
-                    let step = if fine { 0.005f32 } else { 0.025f32 }
+                    let step = if fine { ctx.scroll_fine_step } else { ctx.scroll_step }
                     let pid = h.id.to_u32()
                     let cur = read_norm(store, pid)
                     let next_v = blood_dsp_core.math.clamp_f32(cur + dir * step, 0.0f32, 1.0f32)
@@ -930,9 +1323,15 @@ pub fn WidgetContext.handle_pointer(
     let hit_opt = ctx.hit_test(x, y)
 
     // If a dropdown menu is currently open, intercept clicks for item selection or outside dismissal.
-    if ctx.open_menu_id >= 0i32 {
+    if ctx.open_menu_id >= 0i32 && !hit_is_inside_open_panel(ctx, x, y) {
         match hit_opt {
             .Some(h) => {
+                if h.kind == HIT_MENU_PANEL {
+                    act.kind = HIT_MENU_PANEL
+                    act.id = h.id
+                    act.cursor = blood_dsp_ui.canvas.CURSOR_ARROW
+                    return act
+                }
                 if h.kind == HIT_DROPDOWN_ITEM {
                     ctx.open_menu_id = -1i32
                     ctx.dirty = true
@@ -1139,11 +1538,28 @@ pub fn WidgetContext.handle_pointer(
                 return act
             }
 
+            if h.kind == HIT_CUSTOM_DRAG {
+                ctx.begin_custom_drag(HIT_CUSTOM_DRAG, h.id, h.opt, h.box, x, y)
+                let (rx, ry) = hit_rel_xy(h.box, x, y)
+                act.kind = HIT_CUSTOM_DRAG
+                act.id = h.id
+                act.opt = h.opt
+                act.rel_x = rx
+                act.rel_y = ry
+                act.triggered = true
+                act.gesture_begin = true
+                act.dirty = true
+                return act
+            }
+
             // Momentary buttons, preset bar actions, A/B compare, vary, custom hits.
+            let (rx, ry) = hit_rel_xy(h.box, x, y)
             ctx.dirty = true
             act.kind = h.kind
             act.id = h.id
             act.opt = h.opt
+            act.rel_x = rx
+            act.rel_y = ry
             act.triggered = true
             act.dirty = true
             act
@@ -1326,7 +1742,7 @@ pub fn WidgetContext.handle_key(
                 return act
             }
         }
-        let step = if shift { 0.01f32 } else { 0.05f32 }
+        let step = if shift { ctx.key_fine_step } else { ctx.key_step }
         let cur = read_norm(store, pid)
         let nv = blood_dsp_core.math.clamp_f32(cur + dir * step, 0.0f32, 1.0f32)
         write_norm(store, pid, nv)
@@ -1530,12 +1946,11 @@ pub fn knob(
     pal: WidgetPalette,
 ) {
     if r.w <= 0.0f32 || r.h <= 0.0f32 { return }
-    let opt = if bipolar { 1i32 } else { 0i32 }
-    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
-    let pid_i = param_id.to_i32()
-    let hov = ctx.is_hovered(HIT_KNOB, pid_i, opt)
-    let act = ctx.is_active(HIT_KNOB, pid_i)
-    let foc = ctx.focused_id == pid_i
+    let st = ctx.knob_control(store, param_id, r, bipolar, tooltip)
+    let norm = st.norm
+    let hov = st.hovered
+    let act = st.active
+    let foc = st.focused
 
     let top_h = if label.len() > 0u64 { 14.0f32 } else { 2.0f32 }
     let bot_h = if value_str.len() > 0u64 { 14.0f32 } else { 2.0f32 }
@@ -1646,8 +2061,6 @@ pub fn knob(
             0.0f32,
         )
     }
-
-    ctx.register_hit(r, HIT_KNOB, pid_i, opt, tooltip)
 }
 
 /// Draws an interactive horizontal slider with track groove, unipolar/bipolar fill, thumb, and labels.
@@ -1664,12 +2077,11 @@ pub fn slider_h(
     pal: WidgetPalette,
 ) {
     if r.w <= 0.0f32 || r.h <= 0.0f32 { return }
-    let opt = if bipolar { 1i32 } else { 0i32 }
-    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
-    let pid_i = param_id.to_i32()
-    let hov = ctx.is_hovered(HIT_SLIDER_H, pid_i, opt)
-    let act = ctx.is_active(HIT_SLIDER_H, pid_i)
-    let foc = ctx.focused_id == pid_i
+    let st = ctx.slider_h_control(store, param_id, r, bipolar, tooltip)
+    let norm = st.norm
+    let hov = st.hovered
+    let act = st.active
+    let foc = st.focused
 
     let has_hdr = (label.len() > 0u64 || value_str.len() > 0u64) && r.h >= 28.0f32
     let track_r = if has_hdr {
@@ -1740,8 +2152,6 @@ pub fn slider_h(
     let thumb_r = blood_dsp_ui.layout.rect(tx, track_r.cy() - thumb_h * 0.5f32, thumb_w, thumb_h)
     c.fill_rrect_vgrad(thumb_r, pal.knob_cap_top, pal.knob_cap_bot, 3.5f32)
     c.stroke_rrect(thumb_r, if act { pal.accent } else if hov { pal.border_hover } else { pal.knob_rim }, 3.5f32, 1.1f32)
-
-    ctx.register_hit(r, HIT_SLIDER_H, pid_i, opt, tooltip)
 }
 
 /// Draws an interactive vertical fader with track slot, scale ticks, fill bar, and sculpted cap.
@@ -1758,12 +2168,11 @@ pub fn slider_v(
     pal: WidgetPalette,
 ) {
     if r.w <= 0.0f32 || r.h <= 0.0f32 { return }
-    let opt = if bipolar { 1i32 } else { 0i32 }
-    let norm = blood_dsp_core.math.clamp_f32(read_norm(store, param_id), 0.0f32, 1.0f32)
-    let pid_i = param_id.to_i32()
-    let hov = ctx.is_hovered(HIT_SLIDER_V, pid_i, opt)
-    let act = ctx.is_active(HIT_SLIDER_V, pid_i)
-    let foc = ctx.focused_id == pid_i
+    let st = ctx.slider_v_control(store, param_id, r, bipolar, tooltip)
+    let norm = st.norm
+    let hov = st.hovered
+    let act = st.active
+    let foc = st.focused
 
     let top_h = if label.len() > 0u64 { 14.0f32 } else { 2.0f32 }
     let bot_h = if value_str.len() > 0u64 { 14.0f32 } else { 2.0f32 }
@@ -1843,8 +2252,6 @@ pub fn slider_v(
             0.0f32,
         )
     }
-
-    ctx.register_hit(r, HIT_SLIDER_V, pid_i, opt, tooltip)
 }
 
 /// Draws an interactive latching toggle button backed by a normalized `ParamStore` slot (`>= 0.5`).
@@ -1859,10 +2266,10 @@ pub fn toggle_button(
     pal: WidgetPalette,
 ) {
     if r.w <= 0.0f32 || r.h <= 0.0f32 { return }
-    let pid_i = param_id.to_i32()
-    let on = read_norm(store, param_id) >= 0.5f32
-    let hov = ctx.is_hovered(HIT_TOGGLE, pid_i, 0i32)
-    let foc = ctx.focused_id == pid_i
+    let st = ctx.toggle_control(store, param_id, r, tooltip)
+    let on = st.is_on()
+    let hov = st.hovered
+    let foc = st.focused
 
     let fill = if on { pal.accent } else if hov { pal.surface_hover } else { pal.surface }
     let bdr = if foc { pal.focus_ring } else if on { pal.accent } else if hov { pal.border_hover } else { pal.border }
@@ -1893,8 +2300,6 @@ pub fn toggle_button(
         blood_dsp_ui.canvas.VALIGN_MIDDLE,
         0.4f32,
     )
-
-    ctx.register_hit(r, HIT_TOGGLE, pid_i, 0i32, tooltip)
 }
 
 /// Draws a momentary action button emitting `HIT_BUTTON` with `action_id`.
@@ -1909,7 +2314,8 @@ pub fn action_button(
     pal: WidgetPalette,
 ) {
     if r.w <= 0.0f32 || r.h <= 0.0f32 { return }
-    let hov = ctx.is_hovered(HIT_BUTTON, action_id, 0i32)
+    let st = ctx.button_control(action_id, r, tooltip)
+    let hov = st.hovered
     let fill_top = if accent { pal.accent } else if hov { pal.surface_hover } else { pal.surface }
     let fill_bot = if accent {
         blood_dsp_ui.canvas.fade(pal.accent, 0.85f32)
@@ -1934,7 +2340,6 @@ pub fn action_button(
         blood_dsp_ui.canvas.VALIGN_MIDDLE,
         0.4f32,
     )
-    ctx.register_hit(r, HIT_BUTTON, action_id, 0i32, tooltip)
 }
 
 /// Draws a segmented multi-option pill selector synced with an enum/discrete `ParamStore` slot.
@@ -1964,8 +2369,9 @@ pub fn pill_selector(
     while i < n {
         let cell = blood_dsp_ui.layout.hstack_cell(inner, n, i, 2.0f32)
         let opt_i = i.to_i32()
-        let selected = opt_i == sel_idx
-        let hov = ctx.is_hovered(HIT_PILL, pid_i, opt_i)
+        let st = ctx.pill_control(store, param_id, opt_i, n, cell, tooltip)
+        let selected = st.active
+        let hov = st.hovered
         if selected {
             c.fill_rrect(cell, pal.accent, 4.0f32)
         } else if hov {
@@ -1982,7 +2388,6 @@ pub fn pill_selector(
             blood_dsp_ui.canvas.VALIGN_MIDDLE,
             0.3f32,
         )
-        ctx.register_hit(cell, HIT_PILL, pid_i, opt_i, tooltip)
         i = i + 1u32
     }
 }
@@ -1998,8 +2403,9 @@ pub fn dropdown_trigger(
     pal: WidgetPalette,
 ) {
     if r.w <= 0.0f32 || r.h <= 0.0f32 { return }
-    let open = ctx.open_menu_id == menu_id
-    let hov = ctx.is_hovered(HIT_DROPDOWN, menu_id, 0i32)
+    let st = ctx.dropdown_control(menu_id, r, tooltip)
+    let open = st.active
+    let hov = st.hovered
     c.fill_rrect(r, if hov || open { pal.surface_hover } else { pal.surface }, 5.0f32)
     c.stroke_rrect(
         r,
@@ -2019,7 +2425,6 @@ pub fn dropdown_trigger(
         0.0f32,
     )
     draw_chevron(mut c, r.right() - 12.0f32, r.cy(), 3.8f32, open, pal.text_muted)
-    ctx.register_hit(r, HIT_DROPDOWN, menu_id, 0i32, tooltip)
 }
 
 /// Draws an anchored floating dropdown menu overlay when `ctx.open_menu_id == menu_id`.
@@ -2066,8 +2471,9 @@ pub fn dropdown_overlay(
             menu_r.w - 8.0f32,
             row_h,
         )
-        let hov = ctx.is_hovered(HIT_DROPDOWN_ITEM, menu_id, opt_i)
-        let sel = opt_i == selected_idx
+        let st = ctx.dropdown_item_control(menu_id, opt_i, opt_i == selected_idx, row)
+        let hov = st.hovered
+        let sel = st.active
         if hov {
             c.fill_rrect(row, pal.accent, 4.0f32)
         } else if sel {
@@ -2087,7 +2493,6 @@ pub fn dropdown_overlay(
             blood_dsp_ui.canvas.VALIGN_MIDDLE,
             0.0f32,
         )
-        ctx.register_hit(row, HIT_DROPDOWN_ITEM, menu_id, opt_i, "")
         i = i + 1u64
     }
 }
@@ -2299,8 +2704,9 @@ pub fn piano_keybed(
         let midi = kb.base_midi.to_u32() + oct * 12u32 + white_offs[deg].to_u32()
         if midi < 128u32 {
             let kr = blood_dsp_ui.layout.rect(r.x + wi.to_f32() * kw, r.y, max_f32(kw - 1.0f32, 1.0f32), r.h)
-            let is_on = kb.is_note_active(midi.to_u8())
-            let is_hov = ctx.is_hovered(HIT_PIANO_KEY, midi.to_i32(), 0i32)
+            let st = ctx.piano_key_control(midi.to_u8(), false, kr, kb)
+            let is_on = st.active
+            let is_hov = st.hovered
             let top_col = if is_on { pal.key_active } else { pal.key_white }
             let bot_col = if is_on { pal.key_active } else if is_hov { pal.key_white } else { pal.key_white_bot }
             c.fill_rrect_vgrad(kr, top_col, bot_col, 2.5f32)
@@ -2318,7 +2724,6 @@ pub fn piano_keybed(
                     0.0f32,
                 )
             }
-            ctx.register_hit(kr, HIT_PIANO_KEY, midi.to_i32(), 0i32, "")
         }
         wi = wi + 1u32
     }
@@ -2336,8 +2741,9 @@ pub fn piano_keybed(
             if midi < 128u32 {
                 let bx = r.x + (o * 7u32 + black_slots[bi]).to_f32() * kw + kw - bw * 0.5f32
                 let kr = blood_dsp_ui.layout.rect(bx, r.y, bw, bh)
-                let is_on = kb.is_note_active(midi.to_u8())
-                let is_hov = ctx.is_hovered(HIT_PIANO_KEY, midi.to_i32(), 1i32)
+                let st = ctx.piano_key_control(midi.to_u8(), true, kr, kb)
+                let is_on = st.active
+                let is_hov = st.hovered
                 c.fill_rrect_offset_shadow(kr, 0.0f32, 2.0f32, pal.shadow, 2.0f32)
                 c.fill_rrect_vgrad(
                     kr,
@@ -2346,7 +2752,6 @@ pub fn piano_keybed(
                     2.0f32,
                 )
                 c.stroke_rrect(kr, pal.knob_rim, 2.0f32, 0.9f32)
-                ctx.register_hit(kr, HIT_PIANO_KEY, midi.to_i32(), 1i32, "")
             }
             bi = bi + 1u64
         }
