@@ -37,14 +37,15 @@ ROOT = Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "design" / "rack"
 CATALOGUE = DESIGN / "rack_catalogue.json"
 MOCKUP = DESIGN / "ClassicRack.dc.html"
-SPECS = [DESIGN / "modules-core.md", DESIGN / "modules-extended.md", DESIGN / "modules-additions.md"]
+SPECS = [DESIGN / "modules-core.md", DESIGN / "modules-extended.md", DESIGN / "modules-additions.md",
+         DESIGN / "modules-additions-2.md"]
 OUT_DIR = ROOT / "examples" / "rack"
 MOD_DIR = OUT_DIR / "modules"
 
 # Engine capacity limits (fixed-size arrays in `engine.blood`; array lengths must be literals).
 MAX_MODS = 64
 MAX_INS = 192
-MAX_OUTS = 128
+MAX_OUTS = 192
 MAX_MOD_CTL = 16
 MAX_MOD_IN = 8
 MAX_MOD_OUT = 8
@@ -62,8 +63,10 @@ CTL_PARAM_BASE = 2
 #   ar  three channels (SAW, PULSE, TRI): the UI picks the one feeding the oldest cable
 #   mh  four stacked traces (OUT 1..4)
 #   ve, ox, ti, mu, sq  draw a computed picture, not a recorded waveform
-#   vm, eu  draw text or dots from display() only
-TRACE_CHANNELS = {"ar": 3, "mh": 4, "ve": 0, "ox": 0, "ti": 0, "mu": 0, "sq": 0, "vm": 0, "eu": 0}
+#   vm, eu, sr, ca  draw text, dots or bars from display() only
+#   lz      X and Z for the phase plot
+TRACE_CHANNELS = {"ar": 3, "mh": 4, "ve": 0, "ox": 0, "ti": 0, "mu": 0, "sq": 0, "vm": 0, "eu": 0,
+                  "sr": 0, "ca": 0, "lz": 2}
 
 KIND_KNOB, KIND_STEPPED, KIND_SELECTOR, KIND_STEPPER, KIND_TOGGLE = 0, 1, 2, 3, 4
 KIND_NAMES = ["knob", "stepped knob", "selector", "stepper", "toggle"]

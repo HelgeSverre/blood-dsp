@@ -30,7 +30,7 @@ Contents
 |---|---|
 | fs | Host sample rate in Hz. Supported range 44 100 to 192 000 Hz. |
 | Sample | One engine step. Every mounted module is evaluated exactly once per sample. |
-| Module type | One of the 47 module designs (type id `pu`, `ar`, ...; section 13.3). |
+| Module type | One of the 55 module designs (type id `pu`, `ar`, ...; section 13.3). |
 | Module instance | A mounted module. Version 1 allows **one instance per module type**, so the instance id equals the type id. |
 | Jack | An input or output socket. Addressed as `moduleId.jackId`, for example `ar.saw`. |
 | Cable | A directed mono connection from one output jack to one input jack. |
@@ -682,7 +682,7 @@ Plugs and the pending stub use the same colours.
 
 ### 13.3 Module type ids
 
-All 47 types, in catalogue order. The first 14 are specified in `modules-core.md`, the next 24 in `modules-extended.md`, the last 9 in `modules-additions.md`. "Default" marks the types mounted in the default rack.
+All 55 types, in catalogue order. The first 14 are specified in `modules-core.md`, the next 24 in `modules-extended.md`, the next 9 in `modules-additions.md`, the last 8 in `modules-additions-2.md`. "Default" marks the types mounted in the default rack.
 
 | # | Type id | Module (blood / classic) | HP | Category | Default | Specified in |
 |---|---|---|---|---|---|---|
@@ -733,8 +733,16 @@ All 47 types, in catalogue order. The first 14 are specified in `modules-core.md
 | 45 | `ft` | LUNGS / TWIN | 2 | FILTERS |  | `modules-additions.md` |
 | 46 | `ff` | THROAT / FORM | 2 | FILTERS |  | `modules-additions.md` |
 | 47 | `fr` | RUST / RASP | 2 | FILTERS |  | `modules-additions.md` |
+| 48 | `sl` | CALLUS / LAG | 4 | UTILITIES |  | `modules-additions-2.md` |
+| 49 | `bg` | ALLELE / COIN | 4 | SEQUENCE & RANDOM |  | `modules-additions-2.md` |
+| 50 | `sr` | GULLET / SHIFT REG | 8 | SEQUENCE & RANDOM |  | `modules-additions-2.md` |
+| 51 | `fq` | VERTIGO / FREQ SHIFT | 8 | EFFECTS |  | `modules-additions-2.md` |
+| 52 | `lz` | SEIZURE / CHAOS | 12 | SOURCES |  | `modules-additions-2.md` |
+| 53 | `ca` | CULTURE / CELLS | 12 | SEQUENCE & RANDOM |  | `modules-additions-2.md` |
+| 54 | `ek` | LIFELINE / EKG | 12 | SOURCES |  | `modules-additions-2.md` |
+| 55 | `bb` | SPLATTER / BOUNCE | 8 | ENVELOPES & LFOS |  | `modules-additions-2.md` |
 
-Total width of all 47 types: 462 HP; the rack holds 200 HP, and the default rack uses 180 HP.
+Total width of all 55 types: 530 HP; the rack holds 200 HP, and the default rack uses 180 HP.
 
 ### 13.4 Categories
 
@@ -871,7 +879,7 @@ Opening always clears the search text and selects the category ALL. The picker i
 | Element | Position inside the dialog | Content |
 |---|---|---|
 | Title | 20, 14 | "ADD MODULE" |
-| Info line | 172, 20 | With a target gap that still exists: "INTO ROW <row + 1> · <gap hp> HP FREE THERE". Otherwise: "INTO THE FIRST GAP THAT FITS". Followed in both cases by " · <cards shown> OF 47". |
+| Info line | 172, 20 | With a target gap that still exists: "INTO ROW <row + 1> · <gap hp> HP FREE THERE". Otherwise: "INTO THE FIRST GAP THAT FITS". Followed in both cases by " · <cards shown> OF 55". |
 | Search field | 560, 12, 400 × 30 | Placeholder "SEARCH NAME, TYPE OR TAG"; accessible name "Search modules" |
 | CLOSE | 990, 12, width 88 | Closes the picker |
 | Category chips | y 60, height 24, first at x 20, 6 px apart; chip width = round(6.3 · label length + 20) px | ALL, SOURCES, FILTERS, AMPS & MIXERS, ENVELOPES & LFOS, SEQUENCE & RANDOM, CLOCK & LOGIC, UTILITIES, EFFECTS, I/O. Exactly one is selected. |

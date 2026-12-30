@@ -1,0 +1,88 @@
+// DISPLAY mod=sr: d0=s_1, volts held by stage 1 (the newest sample); d1=s_2; d2=s_3; d3=s_4 (the oldest sample); each is the unclipped voltage of that stage, the same value as output 1..4 before the ±12 V limit; trace0=none (the module has no trace channel); text T1=none; T2=none (four vertical bars, stage 1 at the left, each drawn from the centre line: up for positive, down for negative, ±5 V = full height, larger values are clipped)
+namespace example.rack.mod_sr
+
+// SHIFT REG (GULLET) · analog shift register
+// Samples a voltage on each clock and passes older samples down four outputs.
+//
+// Spec: docs/design/rack/modules-additions-2.md § GULLET (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_sr_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  none
+//   inputs    io.v[..] volts, io.patched(i)
+//     SR_IN_IN      sr.in      IN       cv
+//     SR_IN_CLK     sr.clk     CLOCK    clock
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     SR_OUT_O1     sr.o1      1        cv
+//     SR_OUT_O2     sr.o2      2        cv
+//     SR_OUT_O3     sr.o3      3        cv
+//     SR_OUT_O4     sr.o4      4        cv
+//
+// Both clock sources are tracked in every sample, whichever one is in use: the Schmitt state of
+// CLOCK (an unpatched jack is low) and the level of the internal clock. Patching or unpatching
+// CLOCK therefore shifts only when the newly selected source has a rising edge in that sample.
+
+priv const IN: u64 = example.rack.tables.SR_IN_IN
+priv const IN_CLK: u64 = example.rack.tables.SR_IN_CLK
+priv const OUT_1: u64 = example.rack.tables.SR_OUT_O1
+priv const OUT_2: u64 = example.rack.tables.SR_OUT_O2
+priv const OUT_3: u64 = example.rack.tables.SR_OUT_O3
+priv const OUT_4: u64 = example.rack.tables.SR_OUT_O4
+
+pub struct State {
+    pub fs: f64
+    /// Stages s_1 … s_4, volts.
+    pub st: [f64; 4]
+    pub clk: example.rack.dsp.Schmitt
+    /// Internal clock level G of the previous sample.
+    pub g_prev: bool
+    /// xorshift32, stream 0: one draw per clock while IN is unpatched.
+    pub rng: example.rack.dsp.Rng
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        st: [0.0; 4]
+        clk: example.rack.dsp.Schmitt.new()
+        g_prev: false
+        rng: example.rack.dsp.Rng.for_module("sr", 1u32, 0u32)
+    }
+}
+
+/// Initial state of the spec: all stages 0 V, clocks low, generator re-seeded from the patch seed. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    s.st = [0.0; 4]
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.g_prev = false
+    s.rng = example.rack.dsp.Rng.for_module("sr", seed, 0u32)
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Clock edge E: CLOCK if patched, else sixteenth notes of the transport
+    let ext = io.patched(IN_CLK)
+    let ck = s.clk.update(if ext { io.v[IN_CLK].to_f64() } else { 0.0 })
+    let g = io.run && io.phi16 < 0.5
+    let e = if ext { ck } else { g && !s.g_prev }
+    s.g_prev = g
+    // 2. Shift; rnd() is drawn only when IN is unpatched
+    if e {
+        s.st[3] = s.st[2]
+        s.st[2] = s.st[1]
+        s.st[1] = s.st[0]
+        s.st[0] = if io.patched(IN) { io.v[IN].to_f64() } else { 10.0 * s.rng.rnd() - 5.0 }
+    }
+    // 3. Outputs
+    io.o[OUT_1] = s.st[0].to_f32()
+    io.o[OUT_2] = s.st[1].to_f32()
+    io.o[OUT_3] = s.st[2].to_f32()
+    io.o[OUT_4] = s.st[3].to_f32()
+}
+
+/// Display state for the UI: [s_1, s_2, s_3, s_4] in volts. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.st[0].to_f32(), s.st[1].to_f32(), s.st[2].to_f32(), s.st[3].to_f32()]
+}

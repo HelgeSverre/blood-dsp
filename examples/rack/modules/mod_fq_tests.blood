@@ -1,0 +1,485 @@
+namespace example.rack.mod_fq_tests
+
+// FREQ SHIFT (VERTIGO) against docs/design/rack/modules-additions-2.md § VERTIGO.
+//
+// The spec's step 4 has the sign of the Q term the wrong way round (Q leads I with the given
+// chains); the module uses up = I · c + Q · s. The sideband tests below are what decides it:
+// UP must move a sine UP for f_s > 0.
+
+priv const FQ: u64 = example.rack.tables.M_FQ
+priv const SHIFT: u64 = example.rack.tables.FQ_K_SHIFT
+priv const FB: u64 = example.rack.tables.FQ_K_FB
+priv const MIX: u64 = example.rack.tables.FQ_K_MIX
+priv const IN: u64 = example.rack.tables.FQ_IN_IN
+priv const CV: u64 = example.rack.tables.FQ_IN_CV
+priv const UP: u64 = example.rack.tables.FQ_OUT_UP
+priv const DOWN: u64 = example.rack.tables.FQ_OUT_DOWN
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f64, b: f64, rel: f64) -> bool {
+    std.f64.abs(a - b) <= rel * std.f64.abs(b)
+}
+
+priv fn db(a: f64, b: f64) -> f64 {
+    20.0 * std.f64.log10(a / b)
+}
+
+/// SHIFT knob, FDBK, MIX set; IN patched; CV patched with `cv` volts.
+priv fn io_with(shift: f32, cv: f32, fb: f32, mix: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(FQ)
+    example.rack.testkit.set_k(mut io, FQ, SHIFT, shift)
+    example.rack.testkit.set_k(mut io, FQ, FB, fb)
+    example.rack.testkit.set_k(mut io, FQ, MIX, mix)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CV, cv)
+    io
+}
+
+/// One second of output `which` for a sine of `amp` volts at `freq` Hz, after one second of settling.
+/// One second at an integer sample rate makes every whole-hertz frequency an exact DFT bin.
+priv fn capture(mut io: example.rack.engine.Io, which: u64, freq: f64, amp: f64, fs: f64) -> Vec<f32> {
+    let s = example.rack.mod_fq.State.new(fs)
+    let n = fs.to_u64()
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let w = example.rack.dsp.TAU * freq / fs
+    let i = 0u64
+    while i < 2u64 * n {
+        io.v[IN] = (amp * std.f64.sin(w * i.to_f64())).to_f32()
+        s.step(mut io)
+        if i >= n { xs[i - n] = io.o[which] }
+        i = i + 1u64
+    }
+    xs
+}
+
+/// Amplitudes at `f_a` and `f_b` Hz in output `which`: 5 V sine at `f_in`, FDBK 0, MIX 100.
+priv fn pair(shift: f32, cv: f32, which: u64, f_in: f64, f_a: f64, f_b: f64) -> (f64, f64) {
+    let io = io_with(shift, cv, 0.0f32, 100.0f32)
+    let xs = capture(mut io, which, f_in, 5.0, FS)
+    (example.rack.testkit.tone_amplitude(xs.view_of(), f_a, FS), example.rack.testkit.tone_amplitude(xs.view_of(), f_b, FS))
+}
+
+/// Checks one output: `want` Hz carries the 5 V sine (± 0.5 %) and `image` Hz is at least
+/// `min_db` below it. Returns the measured suppression in dB.
+priv fn check_sideband(shift: f32, cv: f32, which: u64, f_in: f64, want: f64, image: f64, min_db: f64) -> f64 {
+    let (a, b) = pair(shift, cv, which, f_in, want, image)
+    assert near(a, 5.0, 0.005)
+    let d = db(a, b)
+    assert d >= min_db
+    d
+}
+
+/// The four all-pass sections of one chain, written out from the spec:
+/// y[n] = c² · (x[n] + y[n − 2]) − x[n − 2]. `st` holds x[n−1], x[n−2], y[n−1], y[n−2] per section.
+priv fn ref_chain(mut st: [f64; 16], c: [f64; 4], x: f64) -> f64 {
+    let v = x
+    let i = 0u64
+    while i < 4u64 {
+        let b = 4u64 * i
+        let y = c[i] * c[i] * (v + st[b + 3u64]) - st[b + 1u64]
+        st[b + 1u64] = st[b]
+        st[b] = v
+        st[b + 3u64] = st[b + 2u64]
+        st[b + 2u64] = y
+        v = y
+        i = i + 1u64
+    }
+    v
+}
+
+priv const C_I: [f64; 4] = [0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737]
+priv const C_Q: [f64; 4] = [0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278]
+
+// ── SHIFT mapping ─────────────────────────────────────────────────────────
+
+test "fq_shift_mapping_is_1000_k_cubed_plus_100_hz_per_volt_clamped_to_4000" {
+    assert near(example.rack.mod_fq.shift_hz(10.0, 0.0), 8.0, 1.0e-12)          // default: +8 Hz
+    assert near(example.rack.mod_fq.shift_hz(50.0, 0.0), 1000.0, 1.0e-12)
+    assert near(example.rack.mod_fq.shift_hz(-50.0, 0.0), -1000.0, 1.0e-12)
+    assert near(example.rack.mod_fq.shift_hz(25.0, 0.0), 125.0, 1.0e-12)
+    assert near(example.rack.mod_fq.shift_hz(-25.0, 0.0), -125.0, 1.0e-12)      // k · |k|² keeps the sign
+    assert example.rack.mod_fq.shift_hz(0.0, 0.0) == 0.0
+    assert near(example.rack.mod_fq.shift_hz(0.0, 2.5), 250.0, 1.0e-12)         // 100 Hz per volt
+    assert near(example.rack.mod_fq.shift_hz(0.0, -1.0), -100.0, 1.0e-12)       // through zero
+    assert example.rack.mod_fq.shift_hz(50.0, -10.0) == 0.0                     // knob and CV add: 1000 − 1000
+    assert near(example.rack.mod_fq.shift_hz(50.0, 10.0), 2000.0, 1.0e-12)
+    assert example.rack.mod_fq.shift_hz(50.0, 40.0) == 4000.0                   // 5000 → clamp
+    assert example.rack.mod_fq.shift_hz(-50.0, -40.0) == -4000.0
+}
+
+test "fq_default_shift_is_plus_8_hz" {
+    // SHIFT 10 (default), no CV: 1000 Hz → UP 1008 Hz, DOWN 992 Hz
+    let io = example.rack.testkit.default_io(FQ)
+    assert io.k[SHIFT] == 10.0f32 && io.k[FB] == 0.0f32 && io.k[MIX] == 100.0f32
+    let _ = check_sideband(10.0f32, 0.0f32, UP, 1000.0, 1008.0, 992.0, 40.0)
+    let _ = check_sideband(10.0f32, 0.0f32, DOWN, 1000.0, 992.0, 1008.0, 40.0)
+}
+
+test "fq_shift_knob_at_50_moves_3_khz_up_to_4_khz_and_down_to_2_khz" {
+    let _ = check_sideband(50.0f32, 0.0f32, UP, 3000.0, 4000.0, 2000.0, 40.0)
+    let _ = check_sideband(50.0f32, 0.0f32, DOWN, 3000.0, 2000.0, 4000.0, 40.0)
+}
+
+test "fq_shift_is_clamped_to_4000_hz" {
+    // SHIFT 50 (1000 Hz) + 40 V CV (4000 Hz) = 5000 Hz → 4000 Hz: 6 kHz lands on 10 kHz, not on 11 kHz
+    let (a, b) = pair(50.0f32, 40.0f32, UP, 6000.0, 10000.0, 11000.0)
+    assert near(a, 5.0, 0.005)
+    assert b < 0.01
+    let (c, d) = pair(-50.0f32, -40.0f32, UP, 6000.0, 2000.0, 1000.0)
+    assert near(c, 5.0, 0.005)
+    assert d < 0.01
+}
+
+// ── Steps 2 – 4: the single-sideband shift, measured ──────────────────────
+
+test "fq_1_khz_up_is_at_f_plus_fs_and_the_image_is_40_db_down" {
+    // f_s = +250 Hz (2.5 V at CV): UP = 1250 Hz, image 750 Hz
+    let d = check_sideband(0.0f32, 2.5f32, UP, 1000.0, 1250.0, 750.0, 40.0)
+    // the Hilbert pair gives 48.9 dB at 1 kHz
+    assert d > 47.0 && d < 51.0
+}
+
+test "fq_1_khz_down_is_at_f_minus_fs_and_the_image_is_40_db_down" {
+    let d = check_sideband(0.0f32, 2.5f32, DOWN, 1000.0, 750.0, 1250.0, 40.0)
+    assert d > 47.0 && d < 51.0
+}
+
+test "fq_100_hz_input_up_and_down_images_are_40_db_down" {
+    // f_s = +50 Hz: UP = 150 Hz (image 50 Hz), DOWN = 50 Hz (image 150 Hz)
+    let u = check_sideband(0.0f32, 0.5f32, UP, 100.0, 150.0, 50.0, 40.0)
+    let d = check_sideband(0.0f32, 0.5f32, DOWN, 100.0, 50.0, 150.0, 40.0)
+    assert u > 50.0 && d > 50.0
+}
+
+test "fq_15_khz_input_up_and_down_images_are_40_db_down" {
+    // f_s = +1000 Hz (SHIFT 50): UP = 16 kHz (image 14 kHz), DOWN = 14 kHz (image 16 kHz)
+    let u = check_sideband(50.0f32, 0.0f32, UP, 15000.0, 16000.0, 14000.0, 40.0)
+    let d = check_sideband(50.0f32, 0.0f32, DOWN, 15000.0, 14000.0, 16000.0, 40.0)
+    assert u > 43.0 && u < 46.0 && d > 43.0 && d < 46.0
+}
+
+test "fq_negative_shift_swaps_the_directions" {
+    // f_s = −250 Hz: UP moves down to 750 Hz, DOWN moves up to 1250 Hz
+    let _ = check_sideband(0.0f32, -2.5f32, UP, 1000.0, 750.0, 1250.0, 40.0)
+    let _ = check_sideband(0.0f32, -2.5f32, DOWN, 1000.0, 1250.0, 750.0, 40.0)
+    // the knob alone: SHIFT −50 = −1000 Hz
+    let _ = check_sideband(-50.0f32, 0.0f32, UP, 3000.0, 2000.0, 4000.0, 40.0)
+    let _ = check_sideband(-50.0f32, 0.0f32, DOWN, 3000.0, 4000.0, 2000.0, 40.0)
+    // knob and CV add: +1000 Hz − 750 Hz = +250 Hz
+    let _ = check_sideband(50.0f32, -7.5f32, UP, 1000.0, 1250.0, 750.0, 40.0)
+}
+
+test "fq_image_is_40_db_down_at_both_band_edges_and_across_the_band" {
+    // 0.002 · fs = 96 Hz, f_s = +48 Hz
+    let lo_u = check_sideband(0.0f32, 0.48f32, UP, 96.0, 144.0, 48.0, 40.0)
+    let lo_d = check_sideband(0.0f32, 0.48f32, DOWN, 96.0, 48.0, 144.0, 40.0)
+    assert lo_u > 40.0 && lo_d > 40.0
+    // 0.498 · fs = 23904 Hz, f_s = −1000 Hz on UP and +1000 Hz on DOWN: wanted 22904 Hz,
+    // image 24904 Hz, which aliases to 23096 Hz
+    let _ = check_sideband(-50.0f32, 0.0f32, UP, 23904.0, 22904.0, 23096.0, 40.0)
+    let _ = check_sideband(50.0f32, 0.0f32, DOWN, 23904.0, 22904.0, 23096.0, 40.0)
+    // a sweep through the band with f_s = +100 Hz; 1805 Hz = 0.0376 · fs is the worst point of the pair (44.3 dB)
+    let fr: [f64; 9] = [200.0, 500.0, 1805.0, 4000.0, 7000.0, 10000.0, 12000.0, 19000.0, 22000.0]
+    let worst = 1000.0
+    let i = 0u64
+    while i < 9u64 {
+        let u = check_sideband(0.0f32, 1.0f32, UP, fr[i], fr[i] + 100.0, fr[i] - 100.0, 40.0)
+        let d = check_sideband(0.0f32, 1.0f32, DOWN, fr[i], fr[i] - 100.0, fr[i] + 100.0, 40.0)
+        if u < worst { worst = u }
+        if d < worst { worst = d }
+        i = i + 1u64
+    }
+    assert worst > 43.5 && worst < 46.0
+}
+
+test "fq_shift_is_in_hertz_at_every_sample_rate" {
+    let rates: [f64; 3] = [44100.0, 48000.0, 96000.0]
+    let r = 0u64
+    while r < 3u64 {
+        let io = io_with(0.0f32, 2.5f32, 0.0f32, 100.0f32)
+        let xs = capture(mut io, UP, 1000.0, 5.0, rates[r])
+        let a = example.rack.testkit.tone_amplitude(xs.view_of(), 1250.0, rates[r])
+        let b = example.rack.testkit.tone_amplitude(xs.view_of(), 750.0, rates[r])
+        assert near(a, 5.0, 0.005)
+        assert db(a, b) >= 40.0
+        r = r + 1u64
+    }
+}
+
+// ── Step 2: the chains ────────────────────────────────────────────────────
+
+test "fq_zero_shift_up_is_chain_i_delayed_by_one_sample" {
+    // f_s = 0: θ stays 0, c = 1, s = 0, so UP = DOWN = I. An impulse shows chain I and its extra sample of delay.
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = io_with(0.0f32, 0.0f32, 0.0f32, 100.0f32)
+    let st: [f64; 16] = [0.0; 16]
+    let prev = 0.0
+    let energy = 0.0
+    let i = 0u64
+    while i < 20000u64 {
+        let x = if i == 0u64 { 1.0 } else { 0.0 }
+        io.v[IN] = x.to_f32()
+        s.step(mut io)
+        // the module's sample n is the reference chain's sample n − 1
+        assert example.rack.testkit.approx(io.o[UP].to_f64(), prev, 1.0e-6)
+        assert io.o[DOWN] == io.o[UP]
+        prev = ref_chain(mut st, C_I, x)
+        energy = energy + prev * prev
+        i = i + 1u64
+    }
+    assert s.theta == 0.0
+    // an all-pass chain passes all of the impulse's energy
+    assert near(energy, 1.0, 1.0e-6)
+}
+
+test "fq_quadrature_chain_matches_the_spec_sections" {
+    // I and Q are recovered from the outputs: UP + DOWN = 2 · I · c, UP − DOWN = 2 · Q · s (module sign).
+    // f_s = +4000 Hz (the largest shift): θ advances by 1/12 per sample.
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = io_with(0.0f32, 40.0f32, 0.0f32, 100.0f32)
+    let si: [f64; 16] = [0.0; 16]
+    let sq: [f64; 16] = [0.0; 16]
+    let i_prev = 0.0
+    let rng = example.rack.dsp.Rng.new(7u32)
+    let theta = 0.0
+    let i = 0u64
+    while i < 5000u64 {
+        let x = (5.0 * rng.rnd2()).to_f32()
+        io.v[IN] = x
+        s.step(mut io)
+        let q = ref_chain(mut sq, C_Q, x.to_f64())
+        theta = example.rack.dsp.frac(theta + 4000.0 / FS)
+        let c = std.f64.cos(example.rack.dsp.TAU * theta)
+        let sn = std.f64.sin(example.rack.dsp.TAU * theta)
+        assert example.rack.testkit.approx(io.o[UP].to_f64(), i_prev * c + q * sn, 2.0e-5)
+        assert example.rack.testkit.approx(io.o[DOWN].to_f64(), i_prev * c - q * sn, 2.0e-5)
+        i_prev = ref_chain(mut si, C_I, x.to_f64())
+        i = i + 1u64
+    }
+}
+
+// ── Step 3: the carrier phase ─────────────────────────────────────────────
+
+test "fq_carrier_phase_stays_in_0_to_1_for_both_signs" {
+    let cvs: [f32; 4] = [40.0f32, -40.0f32, 0.08f32, -0.08f32]
+    let k = 0u64
+    while k < 4u64 {
+        let s = example.rack.mod_fq.State.new(FS)
+        let io = io_with(0.0f32, cvs[k], 0.0f32, 100.0f32)
+        let i = 0u64
+        while i < 20000u64 {
+            s.step(mut io)
+            assert s.theta >= 0.0 && s.theta < 1.0
+            i = i + 1u64
+        }
+        k = k + 1u64
+    }
+    // −100 Hz for one sample from θ = 0: θ = 1 − 100 / 48000
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = io_with(0.0f32, -1.0f32, 0.0f32, 100.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.theta, 1.0 - 100.0 / 48000.0, 1.0e-12)
+}
+
+// ── Step 1: feedback ──────────────────────────────────────────────────────
+
+test "fq_feedback_shifts_the_shifted_signal_again_with_gain_0_9_u" {
+    // 0.1 V sine (sat is linear there), f_s = +250 Hz, FDBK 50: g = 0.45.
+    // UP holds f + f_s at A, f + 2 f_s at g · A, f + 3 f_s at g² · A.
+    let io = io_with(0.0f32, 2.5f32, 50.0f32, 100.0f32)
+    let xs = capture(mut io, UP, 1000.0, 0.1, FS)
+    let a1 = example.rack.testkit.tone_amplitude(xs.view_of(), 1250.0, FS)
+    let a2 = example.rack.testkit.tone_amplitude(xs.view_of(), 1500.0, FS)
+    let a3 = example.rack.testkit.tone_amplitude(xs.view_of(), 1750.0, FS)
+    assert near(a1, 0.1, 0.01)
+    assert near(a2, 0.045, 0.01)
+    assert near(a3, 0.02025, 0.01)
+    // FDBK 0: nothing at f + 2 f_s
+    let io0 = io_with(0.0f32, 2.5f32, 0.0f32, 100.0f32)
+    let ys = capture(mut io0, UP, 1000.0, 0.1, FS)
+    assert example.rack.testkit.tone_amplitude(ys.view_of(), 1500.0, FS) < 1.0e-5
+    // FDBK 100: g = 0.9
+    let io1 = io_with(0.0f32, 2.5f32, 100.0f32, 100.0f32)
+    let zs = capture(mut io1, UP, 1000.0, 0.1, FS)
+    let b1 = example.rack.testkit.tone_amplitude(zs.view_of(), 1250.0, FS)
+    let b2 = example.rack.testkit.tone_amplitude(zs.view_of(), 1500.0, FS)
+    assert near(b2 / b1, 0.9, 0.01)
+}
+
+test "fq_feedback_passes_through_sat_8" {
+    // 5 V sine, FDBK 100, f_s = +250 Hz: the fed-back part is 0.9 · 8 · tanh(up / 8), less than 0.9 · up
+    let io = io_with(0.0f32, 2.5f32, 100.0f32, 100.0f32)
+    let xs = capture(mut io, UP, 1000.0, 5.0, FS)
+    let a1 = example.rack.testkit.tone_amplitude(xs.view_of(), 1250.0, FS)
+    let a2 = example.rack.testkit.tone_amplitude(xs.view_of(), 1500.0, FS)
+    assert a2 / a1 < 0.85
+    assert a2 / a1 > 0.3
+}
+
+/// 2 s of a 12 V square wave (the largest input the rack carries) at 220 Hz, then 6 s of silence,
+/// with f_s = 100 · `cv` Hz. Returns (largest |output| of the whole run, largest |UP| of the last 0.1 s).
+priv fn drive_then_silence(cv: f32, fb: f32) -> (f32, f32) {
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = io_with(0.0f32, cv, fb, 100.0f32)
+    let top = 0.0f32
+    let tail = 0.0f32
+    let i = 0u64
+    while i < 384000u64 {
+        io.v[IN] = if i >= 96000u64 { 0.0f32 } else if (i / 109u64) % 2u64 == 0u64 { 12.0f32 } else { -12.0f32 }
+        s.step(mut io)
+        assert example.rack.testkit.is_finite(io.o[UP]) && example.rack.testkit.is_finite(io.o[DOWN])
+        let a = std.f32.abs(io.o[UP])
+        let b = std.f32.abs(io.o[DOWN])
+        if a > top { top = a }
+        if b > top { top = b }
+        if i >= 379200u64 && a > tail { tail = a }
+        i = i + 1u64
+    }
+    (top, tail)
+}
+
+priv const LOOP_CVS: [f32; 8] = [0.0f32, 0.08f32, -0.08f32, 2.5f32, -2.5f32, -10.0f32, 40.0f32, -40.0f32]
+
+test "fq_feedback_100_stays_bounded" {
+    // FDBK 100, shifts 0, ±8, ±250, −1000, ±4000 Hz. Measured peak: 27 … 38.3 V (before the engine's ±12 V limit).
+    // The loop does not always die away: at f_s = ±250 Hz it keeps ringing at 2.67 V peak with no
+    // input (fs / 2 and fs / 2 − 250 Hz for +250, 0 Hz and 250 Hz for −250), because the two
+    // sidebands coincide at 0 Hz and at fs / 2 and add up to a gain of up to √2 there. sat keeps
+    // it bounded, which is all the spec promises.
+    let top = 0.0f32
+    let k = 0u64
+    while k < 8u64 {
+        let (t, tail) = drive_then_silence(LOOP_CVS[k], 100.0f32)
+        if t > top { top = t }
+        // with no input the loop holds at most a few volts
+        assert tail < 8.0f32
+        k = k + 1u64
+    }
+    assert top > 12.0f32
+    assert top < 60.0f32
+}
+
+test "fq_feedback_up_to_75_always_dies_away" {
+    // |up|² ≤ I² + Q², so one pass has a gain of at most √2; with g = 0.675 the loop gain is below 0.955
+    let k = 0u64
+    while k < 8u64 {
+        let (t, tail) = drive_then_silence(LOOP_CVS[k], 75.0f32)
+        assert t < 60.0f32
+        assert tail < 1.0e-6f32
+        k = k + 1u64
+    }
+}
+
+// ── Step 5: MIX ───────────────────────────────────────────────────────────
+
+test "fq_mix_0_is_the_input_itself" {
+    // also with shift and feedback running
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = io_with(50.0f32, 3.0f32, 100.0f32, 0.0f32)
+    let w = example.rack.dsp.TAU * 1000.0 / FS
+    let i = 0u64
+    while i < 48000u64 {
+        let x = (5.0 * std.f64.sin(w * i.to_f64())).to_f32()
+        io.v[IN] = x
+        s.step(mut io)
+        assert io.o[UP] == x && io.o[DOWN] == x
+        i = i + 1u64
+    }
+}
+
+test "fq_mix_50_is_half_input_and_half_shifted" {
+    let io = io_with(0.0f32, 2.5f32, 0.0f32, 50.0f32)
+    let xs = capture(mut io, UP, 1000.0, 5.0, FS)
+    assert near(example.rack.testkit.tone_amplitude(xs.view_of(), 1000.0, FS), 2.5, 0.005)
+    assert near(example.rack.testkit.tone_amplitude(xs.view_of(), 1250.0, FS), 2.5, 0.005)
+    let io2 = io_with(0.0f32, 2.5f32, 0.0f32, 25.0f32)
+    let ys = capture(mut io2, DOWN, 1000.0, 5.0, FS)
+    assert near(example.rack.testkit.tone_amplitude(ys.view_of(), 1000.0, FS), 3.75, 0.005)
+    assert near(example.rack.testkit.tone_amplitude(ys.view_of(), 750.0, FS), 1.25, 0.005)
+}
+
+// ── Edge cases ────────────────────────────────────────────────────────────
+
+test "fq_zero_shift_gives_the_input_with_changed_phases_not_the_input" {
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = io_with(0.0f32, 0.0f32, 0.0f32, 100.0f32)
+    let n = 48000u64
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let w = example.rack.dsp.TAU * 1000.0 / FS
+    let diff = 0.0f32
+    let i = 0u64
+    while i < 2u64 * n {
+        let x = (5.0 * std.f64.sin(w * i.to_f64())).to_f32()
+        io.v[IN] = x
+        s.step(mut io)
+        assert io.o[UP] == io.o[DOWN]
+        if i >= n {
+            xs[i - n] = io.o[UP]
+            let d = std.f32.abs(io.o[UP] - x)
+            if d > diff { diff = d }
+        }
+        i = i + 1u64
+    }
+    // same frequency, same level …
+    assert near(example.rack.testkit.tone_amplitude(xs.view_of(), 1000.0, FS), 5.0, 0.001)
+    // … but not the same samples
+    assert diff > 1.0f32
+}
+
+test "fq_frequencies_shifted_below_zero_fold_back_up" {
+    // 100 Hz − 300 Hz = −200 Hz → 200 Hz, on UP with f_s < 0 and on DOWN with f_s > 0
+    let (a, _) = pair(0.0f32, -3.0f32, UP, 100.0, 200.0, 400.0)
+    assert near(a, 5.0, 0.005)
+    let (b, _) = pair(0.0f32, 3.0f32, DOWN, 100.0, 200.0, 400.0)
+    assert near(b, 5.0, 0.005)
+}
+
+test "fq_frequencies_shifted_above_nyquist_alias" {
+    // 23000 Hz + 1500 Hz = 24500 Hz → 48000 − 24500 = 23500 Hz; no band-limiting
+    let (a, _) = pair(0.0f32, 15.0f32, UP, 23000.0, 23500.0, 21500.0)
+    assert near(a, 5.0, 0.005)
+}
+
+test "fq_silence_in_gives_silence_out_and_unpatched_inputs_are_0_v" {
+    let s = example.rack.mod_fq.State.new(FS)
+    let io = example.rack.testkit.default_io(FQ)
+    example.rack.testkit.set_k(mut io, FQ, FB, 100.0f32)
+    let i = 0u64
+    while i < 5000u64 {
+        s.step(mut io)
+        assert io.o[UP] == 0.0f32 && io.o[DOWN] == 0.0f32
+        i = i + 1u64
+    }
+    // CV unpatched = 0 V: SHIFT 10 alone advances θ by 8 / 48000 per sample
+    assert example.rack.testkit.approx(s.theta, 5000.0 * 8.0 / 48000.0, 1.0e-9)
+    assert s.display()[0] == 0.0f32 && s.display()[1] == 0.0f32 && s.display()[2] == 0.0f32 && s.display()[3] == 0.0f32
+}
+
+test "fq_reset_clears_the_chains_the_phase_and_the_feedback" {
+    let a = example.rack.mod_fq.State.new(FS)
+    let b = example.rack.mod_fq.State.new(FS)
+    let io = io_with(30.0f32, 1.0f32, 80.0f32, 100.0f32)
+    let rng = example.rack.dsp.Rng.new(3u32)
+    let i = 0u64
+    while i < 10000u64 {
+        io.v[IN] = (5.0 * rng.rnd2()).to_f32()
+        a.step(mut io)
+        i = i + 1u64
+    }
+    assert a.theta != 0.0 && a.up_prev != 0.0
+    a.reset(99u32)
+    assert a.theta == 0.0 && a.up_prev == 0.0
+    // after the reset `a` is sample-identical to the fresh `b`
+    let io_a = io_with(30.0f32, 1.0f32, 80.0f32, 100.0f32)
+    let io_b = io_with(30.0f32, 1.0f32, 80.0f32, 100.0f32)
+    i = 0u64
+    while i < 10000u64 {
+        let x = (5.0 * rng.rnd2()).to_f32()
+        io_a.v[IN] = x
+        io_b.v[IN] = x
+        a.step(mut io_a)
+        b.step(mut io_b)
+        assert io_a.o[UP] == io_b.o[UP] && io_a.o[DOWN] == io_b.o[DOWN]
+        i = i + 1u64
+    }
+}

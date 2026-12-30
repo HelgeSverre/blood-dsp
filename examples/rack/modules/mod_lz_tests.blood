@@ -1,0 +1,561 @@
+namespace example.rack.mod_lz_tests
+
+// CHAOS (SEIZURE) against docs/design/rack/modules-additions-2.md § SEIZURE.
+//
+// Measured numbers (48 kHz, RATE 100 with +5 V at RATE CV: v = 960 /s, dt = 0.02, 5000 time units,
+// module outputs in volts before the engine's ±12 V limit):
+//
+//   CHAOS / SHAPE      X               Y               Z                LOBE switches   LOBE high
+//     0 /  73 (dflt)   -4.96 … +5.07   -5.02 … +5.18    -6.85 …  +5.57   2974            49.2 %
+//   100 /  73          -7.37 … +7.24   -8.66 … +8.42   -11.27 …  +9.90   4867            49.9 %
+//   100 / 100          -7.63 … +7.69   -9.16 … +9.28   -12.06 … +10.20   5830            50.4 %
+//   100 /   0          -5.99 … +6.12   -6.51 … +6.72    -8.63 …  +8.07   3393            49.8 %
+//     0 /   0          -4.22 … +4.32   -4.06 … +4.18    -5.49 …  +4.98   2859            50.1 %
+//     0 / 100          -5.16 … +5.13   -5.20 … +5.18    -6.77 …  +5.33   3209            48.8 %
+//
+// With a fine step (dt = 0.0005) the extremes move by up to 0.6 V (CHAOS 100 / SHAPE 0:
+// X -6.73 … +6.44, Y -7.70 … +7.23, Z -10.24 … +9.63), so the windows asserted below are ±0.6 V.
+// One loop around a lobe (time between two maxima of z, dt = 0.001): 0.72 time units at the
+// defaults, 0.50 at CHAOS 100, 1.03 at SHAPE 0, 0.47 at CHAOS 100 / SHAPE 100.
+
+priv const LZ: u64 = example.rack.tables.M_LZ
+priv const RATE: u64 = example.rack.tables.LZ_K_RATE
+priv const CHAOS: u64 = example.rack.tables.LZ_K_CHAOS
+priv const SHAPE: u64 = example.rack.tables.LZ_K_SHAPE
+priv const RATECV: u64 = example.rack.tables.LZ_IN_RATECV
+priv const RST: u64 = example.rack.tables.LZ_IN_RST
+priv const X: u64 = example.rack.tables.LZ_OUT_X
+priv const Y: u64 = example.rack.tables.LZ_OUT_Y
+priv const Z: u64 = example.rack.tables.LZ_OUT_Z
+priv const LOBE: u64 = example.rack.tables.LZ_OUT_LOBE
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn within(a: f32, lo: f64, hi: f64) -> bool {
+    a.to_f64() >= lo && a.to_f64() <= hi
+}
+
+/// Controls set, nothing patched.
+priv fn io_with(rate: f32, chaos: f32, shape: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(LZ)
+    example.rack.testkit.set_k(mut io, LZ, RATE, rate)
+    example.rack.testkit.set_k(mut io, LZ, CHAOS, chaos)
+    example.rack.testkit.set_k(mut io, LZ, SHAPE, shape)
+    io
+}
+
+/// The highest speed: RATE 100 and +5 V at RATE CV, limited to 0.02 · fs (dt = 0.02).
+priv fn io_fastest(chaos: f32, shape: f32) -> example.rack.engine.Io {
+    let io = io_with(100.0f32, chaos, shape)
+    example.rack.testkit.patch_in(mut io, RATECV, 5.0f32)
+    io
+}
+
+/// What a long run looked like.
+priv struct Stats {
+    mn: [f32; 3]
+    mx: [f32; 3]
+    /// Changes of LOBE, in the whole run and in its last tenth.
+    switches: u64
+    switches_late: u64
+    /// Samples with LOBE high.
+    lobe_high: u64
+    /// Range of X in the last twentieth of the run.
+    late_x_min: f32
+    late_x_max: f32
+    /// Every sample was finite, LOBE was 0 or +10 V and equal to gate(X > 0), the traces were X and Z.
+    ok: bool
+}
+
+priv fn run_stats(mut s: example.rack.mod_lz.State, mut io: example.rack.engine.Io, n: u64) -> Stats {
+    let st = Stats {
+        mn: [1.0e9f32; 3]
+        mx: [-1.0e9f32; 3]
+        switches: 0u64
+        switches_late: 0u64
+        lobe_high: 0u64
+        late_x_min: 1.0e9f32
+        late_x_max: -1.0e9f32
+        ok: true
+    }
+    let prev = -1.0f32
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        let k = 0u64
+        while k < 3u64 {
+            let o = io.o[k]
+            if !example.rack.testkit.is_finite(o) { st.ok = false }
+            if o < st.mn[k] { st.mn[k] = o }
+            if o > st.mx[k] { st.mx[k] = o }
+            k = k + 1u64
+        }
+        let lobe = io.o[LOBE]
+        if lobe != (if io.o[X] > 0.0f32 { 10.0f32 } else { 0.0f32 }) { st.ok = false }
+        if io.trace[0] != io.o[X] || io.trace[1] != io.o[Z] { st.ok = false }
+        if prev >= 0.0f32 && lobe != prev {
+            st.switches = st.switches + 1u64
+            if i >= n - n / 10u64 { st.switches_late = st.switches_late + 1u64 }
+        }
+        prev = lobe
+        if lobe == 10.0f32 { st.lobe_high = st.lobe_high + 1u64 }
+        if i >= n - n / 20u64 {
+            if io.o[X] < st.late_x_min { st.late_x_min = io.o[X] }
+            if io.o[X] > st.late_x_max { st.late_x_max = io.o[X] }
+        }
+        i = i + 1u64
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------------------------
+// rk4 (step 2)
+// ---------------------------------------------------------------------------------------------
+
+test "lz_rk4_follows_the_lorenz_equations_with_sigma_10" {
+    // at (2, 5, 7) with ρ = 30, β = 2: dx = 10 · (5 − 2) = 30, dy = 2 · (30 − 7) − 5 = 41, dz = 2 · 5 − 2 · 7 = −4
+    let dt = 1.0e-7
+    let (x, y, z) = example.rack.mod_lz.rk4(2.0, 5.0, 7.0, 30.0, 2.0, dt)
+    assert example.rack.testkit.approx((x - 2.0) / dt, 30.0, 1.0e-3)
+    assert example.rack.testkit.approx((y - 5.0) / dt, 41.0, 1.0e-3)
+    assert example.rack.testkit.approx((z - 7.0) / dt, -4.0, 1.0e-3)
+    // at the start point (1, 1, ρ − 1): dx = 0, dy = 0, dz = 1 − β · (ρ − 1) = 1 − 2 · 29 = −57
+    let (sx, sy, sz) = example.rack.mod_lz.rk4(1.0, 1.0, 29.0, 30.0, 2.0, dt)
+    assert example.rack.testkit.approx((sx - 1.0) / dt, 0.0, 1.0e-3)
+    assert example.rack.testkit.approx((sy - 1.0) / dt, 0.0, 1.0e-3)
+    assert example.rack.testkit.approx((sz - 29.0) / dt, -57.0, 1.0e-3)
+    // dt = 0 changes nothing
+    let (a, b, c) = example.rack.mod_lz.rk4(2.0, 5.0, 7.0, 30.0, 2.0, 0.0)
+    assert a == 2.0 && b == 5.0 && c == 7.0
+}
+
+test "lz_rk4_keeps_the_fixed_points_and_the_origin" {
+    // C± = (±q, ±q, ρ − 1) with q = sqrt(β · (ρ − 1)): all three derivatives are 0
+    let rho = 30.0
+    let beta = 8.0 / 3.0
+    let q = std.f64.sqrt(beta * (rho - 1.0))
+    let (x, y, z) = example.rack.mod_lz.rk4(q, q, rho - 1.0, rho, beta, 0.02)
+    assert example.rack.testkit.approx(x, q, 1.0e-9) && example.rack.testkit.approx(y, q, 1.0e-9) && example.rack.testkit.approx(z, rho - 1.0, 1.0e-9)
+    let (x2, y2, z2) = example.rack.mod_lz.rk4(-q, -q, rho - 1.0, rho, beta, 0.02)
+    assert example.rack.testkit.approx(x2, -q, 1.0e-9) && example.rack.testkit.approx(y2, -q, 1.0e-9) && example.rack.testkit.approx(z2, rho - 1.0, 1.0e-9)
+    let (x3, y3, z3) = example.rack.mod_lz.rk4(0.0, 0.0, 0.0, rho, beta, 0.02)
+    assert x3 == 0.0 && y3 == 0.0 && z3 == 0.0
+}
+
+/// x after one time unit from (1, 1, 29) at ρ = 30, β = 8/3 in `n` steps.
+priv fn x_after_one_unit(n: u64) -> f64 {
+    let x = 1.0
+    let y = 1.0
+    let z = 29.0
+    let i = 0u64
+    while i < n {
+        let (a, b, c) = example.rack.mod_lz.rk4(x, y, z, 30.0, 8.0 / 3.0, 1.0 / n.to_f64())
+        x = a
+        y = b
+        z = c
+        i = i + 1u64
+    }
+    x
+}
+
+test "lz_rk4_is_fourth_order" {
+    // halving the step divides the error by 2^4 to 2^5 (measured 28 and 22)
+    let exact = x_after_one_unit(6400u64)
+    let e1 = std.f64.abs(x_after_one_unit(100u64) - exact)
+    let e2 = std.f64.abs(x_after_one_unit(200u64) - exact)
+    let e3 = std.f64.abs(x_after_one_unit(400u64) - exact)
+    assert e1 > 0.0 && e2 > 0.0 && e3 > 0.0
+    assert e1 / e2 > 10.0 && e1 / e2 < 40.0
+    assert e2 / e3 > 10.0 && e2 / e3 < 40.0
+    assert e1 < 1.0e-3
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------------------------
+
+test "lz_rate_maps_to_0_02_times_25000_to_the_u_and_chaos_to_rho" {
+    let s = example.rack.mod_lz.State.new(FS)
+    // before audio has run: the catalogue defaults, the start point
+    let d0 = s.display()
+    assert near(d0[0], 0.25, 1.0e-6) && near(d0[1], 0.0, 1.0e-6)
+    assert near(d0[2], 0.6923, 0.001)                               // 0.02 · 25000^0.35
+    assert d0[3] == 30.0f32
+    let io = io_with(0.0f32, 0.0f32, 73.0f32)
+    s.step(mut io)
+    assert near(s.display()[2], 0.02, 1.0e-7)
+    assert near(s.display()[3], 30.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, LZ, RATE, 100.0f32)
+    example.rack.testkit.set_k(mut io, LZ, CHAOS, 100.0f32)
+    s.step(mut io)
+    assert near(s.display()[2], 500.0, 0.001)
+    assert near(s.display()[3], 56.0, 1.0e-5)
+    example.rack.testkit.set_k(mut io, LZ, RATE, 50.0f32)
+    example.rack.testkit.set_k(mut io, LZ, CHAOS, 50.0f32)
+    s.step(mut io)
+    assert near(s.display()[2], 0.02 * std.f64.sqrt(25000.0), 1.0e-4)   // 3.162
+    assert near(s.display()[3], 43.0, 1.0e-5)
+    assert example.rack.testkit.approx(example.rack.mod_lz.beta_of(0.0), 1.2, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_lz.beta_of(1.0), 3.2, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_lz.beta_of(0.73), 2.66, 1.0e-12)   // ≈ 8/3
+}
+
+test "lz_rate_cv_doubles_the_speed_per_volt_and_the_speed_is_limited_to_dt_0_02" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_with(50.0f32, 0.0f32, 73.0f32)
+    let v0 = 0.02 * std.f64.sqrt(25000.0)
+    example.rack.testkit.patch_in(mut io, RATECV, 1.0f32)
+    s.step(mut io)
+    assert near(s.display()[2], 2.0 * v0, 1.0e-4)
+    io.v[RATECV] = 3.0f32
+    s.step(mut io)
+    assert near(s.display()[2], 8.0 * v0, 1.0e-3)
+    io.v[RATECV] = -2.0f32
+    s.step(mut io)
+    assert near(s.display()[2], 0.25 * v0, 1.0e-4)
+    // the limit 0.02 · fs: RATE 100 (500 /s) and +1 V would be 1000 /s
+    example.rack.testkit.set_k(mut io, LZ, RATE, 100.0f32)
+    io.v[RATECV] = 1.0f32
+    s.step(mut io)
+    assert near(s.display()[2], 960.0, 1.0e-3)
+    io.v[RATECV] = 5.0f32
+    s.step(mut io)
+    assert near(s.display()[2], 960.0, 1.0e-3)
+    // the limit follows the sample rate, so dt stays 0.02
+    let s44 = example.rack.mod_lz.State.new(44100.0)
+    s44.step(mut io)
+    assert near(s44.display()[2], 882.0, 1.0e-3)
+    let s96 = example.rack.mod_lz.State.new(96000.0)
+    s96.step(mut io)
+    assert near(s96.display()[2], 1920.0, 1.0e-3)
+}
+
+test "lz_one_volt_at_rate_cv_covers_the_same_orbit_in_half_the_samples" {
+    // RATE 50: 3.16 time units per second. 20000 samples with +1 V = 40000 samples without = 2.6 time units.
+    let a = example.rack.mod_lz.State.new(FS)
+    let b = example.rack.mod_lz.State.new(FS)
+    let ioa = io_with(50.0f32, 0.0f32, 73.0f32)
+    let iob = io_with(50.0f32, 0.0f32, 73.0f32)
+    example.rack.testkit.patch_in(mut iob, RATECV, 1.0f32)
+    let moved = 0.0f32
+    let i = 0u64
+    while i < 20000u64 {
+        a.step(mut ioa)
+        a.step(mut ioa)
+        b.step(mut iob)
+        if i % 500u64 == 0u64 {
+            assert near(ioa.o[X], iob.o[X].to_f64(), 1.0e-4)
+            assert near(ioa.o[Y], iob.o[Y].to_f64(), 1.0e-4)
+            assert near(ioa.o[Z], iob.o[Z].to_f64(), 1.0e-4)
+        }
+        let dx = std.f32.abs(iob.o[X] - 0.25f32)
+        if dx > moved { moved = dx }
+        i = i + 1u64
+    }
+    assert moved > 2.0f32                                           // the orbit did travel
+    // −1 V: half the speed
+    let c = example.rack.mod_lz.State.new(FS)
+    let ioc = io_with(50.0f32, 0.0f32, 73.0f32)
+    example.rack.testkit.patch_in(mut ioc, RATECV, -1.0f32)
+    let d = example.rack.mod_lz.State.new(FS)
+    let iod = io_with(50.0f32, 0.0f32, 73.0f32)
+    i = 0u64
+    while i < 10000u64 {
+        c.step(mut ioc)
+        c.step(mut ioc)
+        d.step(mut iod)
+        i = i + 1u64
+    }
+    assert near(ioc.o[X], iod.o[X].to_f64(), 1.0e-4) && near(ioc.o[Z], iod.o[Z].to_f64(), 1.0e-4)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Algorithm steps 1, 2 and 4
+// ---------------------------------------------------------------------------------------------
+
+test "lz_first_sample_is_one_rk4_step_from_the_start_point_with_that_samples_rho" {
+    let s = example.rack.mod_lz.State.new(FS)
+    s.reset(1u32)
+    // CHAOS 100: ρ = 56, start point (1, 1, 55); SHAPE 0: β = 1.2; RATE 100: v = 500, dt = 500 / 48000
+    let io = io_with(100.0f32, 100.0f32, 0.0f32)
+    s.step(mut io)
+    let (x, y, z) = example.rack.mod_lz.rk4(1.0, 1.0, 55.0, 56.0, 1.2, 500.0 / FS)
+    assert near(io.o[X], 0.25 * x, 1.0e-5)
+    assert near(io.o[Y], 0.18 * y, 1.0e-5)
+    assert near(io.o[Z], 0.25 * (z - 55.0), 1.0e-5)
+    assert io.o[LOBE] == 10.0f32
+    assert io.trace[0] == io.o[X] && io.trace[1] == io.o[Z]
+    // z falls first: dz = 1 − 1.2 · 55 = −65 per time unit
+    assert io.o[Z] < -0.1f32
+    // the second sample continues from there
+    s.step(mut io)
+    let (x2, y2, z2) = example.rack.mod_lz.rk4(x, y, z, 56.0, 1.2, 500.0 / FS)
+    assert near(io.o[X], 0.25 * x2, 1.0e-5) && near(io.o[Y], 0.18 * y2, 1.0e-5) && near(io.o[Z], 0.25 * (z2 - 55.0), 1.0e-5)
+    let d = s.display()
+    assert d[0] == io.o[X] && d[1] == io.o[Z]
+}
+
+test "lz_outputs_are_scaled_copies_of_the_state_and_lobe_is_the_sign_of_x" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_fastest(0.0f32, 73.0f32)
+    let high = 0u64
+    let low = 0u64
+    let i = 0u64
+    while i < 20000u64 {
+        s.step(mut io)
+        assert near(io.o[X], 0.25 * s.x, 1.0e-5)
+        assert near(io.o[Y], 0.18 * s.y, 1.0e-5)
+        assert near(io.o[Z], 0.25 * (s.z - 29.0), 1.0e-5)
+        assert io.o[LOBE] == (if s.x > 0.0 { 10.0f32 } else { 0.0f32 })
+        assert io.trace[0] == io.o[X] && io.trace[1] == io.o[Z]
+        if io.o[LOBE] == 10.0f32 { high = high + 1u64 } else { low = low + 1u64 }
+        i = i + 1u64
+    }
+    assert high > 4000u64 && low > 4000u64
+}
+
+test "lz_reset_edge_puts_the_system_back_at_its_start_point" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_with(80.0f32, 30.0f32, 73.0f32)
+    example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+    s.step(mut io)
+    let first = [io.o[X], io.o[Y], io.o[Z]]
+    let i = 0u64
+    while i < 30000u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert std.f32.abs(io.o[X] - first[0]) > 0.05f32 || std.f32.abs(io.o[Z] - first[2]) > 0.05f32
+    // the rising edge: this sample is again the first step from the start point
+    io.v[RST] = 10.0f32
+    s.step(mut io)
+    assert io.o[X] == first[0] && io.o[Y] == first[1] && io.o[Z] == first[2]
+    // held high: no further reset
+    s.step(mut io)
+    assert io.o[Z] != first[2]
+    // 1.5 V is inside the hysteresis band, 2.5 V is an edge again after a low
+    io.v[RST] = 0.0f32
+    s.step(mut io)
+    io.v[RST] = 1.5f32
+    s.step(mut io)
+    assert io.o[Z] != first[2]
+    io.v[RST] = 2.5f32
+    s.step(mut io)
+    assert io.o[X] == first[0] && io.o[Y] == first[1] && io.o[Z] == first[2]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 3
+// ---------------------------------------------------------------------------------------------
+
+test "lz_a_state_that_left_the_attractor_goes_back_to_the_start_point" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_with(0.0f32, 0.0f32, 73.0f32)
+    s.step(mut io)
+    // |x| > 1000
+    s.x = 5000.0
+    s.y = 5000.0
+    s.step(mut io)
+    assert s.x == 1.0 && s.y == 1.0 && s.z == 29.0
+    assert near(io.o[X], 0.25, 1.0e-6) && near(io.o[Y], 0.18, 1.0e-6) && near(io.o[Z], 0.0, 1.0e-6)
+    s.x = -5000.0
+    s.step(mut io)
+    assert s.x == 1.0 && s.y == 1.0 && s.z == 29.0
+    // not finite
+    let zero = 0.0
+    s.z = zero / zero
+    s.step(mut io)
+    assert s.x == 1.0 && s.y == 1.0 && s.z == 29.0
+    s.y = 1.0 / zero
+    s.step(mut io)
+    assert s.x == 1.0 && s.y == 1.0 && s.z == 29.0
+    // a NaN at RATE CV makes dt NaN: every sample ends at the start point, the outputs stay finite
+    example.rack.testkit.patch_in(mut io, RATECV, (zero / zero).to_f32())
+    let i = 0u64
+    while i < 100u64 {
+        s.step(mut io)
+        assert near(io.o[X], 0.25, 1.0e-6) && near(io.o[Y], 0.18, 1.0e-6) && near(io.o[Z], 0.0, 1.0e-6)
+        i = i + 1u64
+    }
+    // and the orbit starts again when the CV is back
+    io.v[RATECV] = 0.0f32
+    example.rack.testkit.set_k(mut io, LZ, RATE, 100.0f32)
+    i = 0u64
+    while i < 2000u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert example.rack.testkit.is_finite(io.o[X]) && std.f32.abs(io.o[Z]) > 0.01f32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output ranges (measured, see the table at the top)
+// ---------------------------------------------------------------------------------------------
+
+test "lz_range_at_chaos_0_and_default_shape_is_x_5_y_5_z_minus_7_to_plus_5_5_volts" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_fastest(0.0f32, 73.0f32)
+    let st = run_stats(mut s, mut io, 250000u64)                    // 5000 time units
+    assert st.ok
+    assert within(st.mn[0], -5.6, -4.5) && within(st.mx[0], 4.5, 5.6)        // measured −4.96 … +5.07
+    assert within(st.mn[1], -5.7, -4.5) && within(st.mx[1], 4.5, 5.7)        // measured −5.02 … +5.18
+    assert within(st.mn[2], -7.4, -6.2) && within(st.mx[2], 5.0, 6.1)        // measured −6.85 … +5.57
+}
+
+test "lz_range_at_chaos_100_shape_100_is_x_7_7_y_9_3_z_minus_12_to_plus_10_volts" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_fastest(100.0f32, 100.0f32)
+    let st = run_stats(mut s, mut io, 250000u64)
+    assert st.ok
+    assert within(st.mn[0], -8.3, -7.1) && within(st.mx[0], 7.1, 8.3)        // measured −7.63 … +7.69
+    assert within(st.mn[1], -9.9, -8.6) && within(st.mx[1], 8.6, 9.9)        // measured −9.16 … +9.28
+    assert within(st.mn[2], -12.8, -11.4) && within(st.mx[2], 9.6, 10.9)     // measured −12.06 … +10.20
+}
+
+test "lz_range_at_chaos_100_shape_0_is_x_6_y_6_7_z_minus_8_6_to_plus_8_volts" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_fastest(100.0f32, 0.0f32)
+    let st = run_stats(mut s, mut io, 250000u64)
+    assert st.ok
+    assert within(st.mn[0], -7.0, -5.4) && within(st.mx[0], 5.4, 7.0)        // measured −5.99 … +6.12
+    assert within(st.mn[1], -8.0, -5.9) && within(st.mx[1], 5.9, 8.0)        // measured −6.51 … +6.72
+    assert within(st.mn[2], -10.6, -8.0) && within(st.mx[2], 7.4, 10.0)      // measured −8.63 … +8.07
+}
+
+test "lz_range_at_chaos_100_and_default_shape" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_fastest(100.0f32, 73.0f32)
+    let st = run_stats(mut s, mut io, 250000u64)
+    assert st.ok
+    assert within(st.mn[0], -8.0, -6.8) && within(st.mx[0], 6.8, 8.0)        // measured −7.37 … +7.24
+    assert within(st.mn[1], -9.4, -8.0) && within(st.mx[1], 8.0, 9.4)        // measured −8.66 … +8.42
+    assert within(st.mn[2], -12.3, -10.7) && within(st.mx[2], 9.4, 10.6)     // measured −11.27 … +9.90
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edge cases
+// ---------------------------------------------------------------------------------------------
+
+/// The orbit is still moving at the end of `n` samples at dt = 0.02 and has used both lobes.
+priv fn keeps_moving(chaos: f32, shape: f32, n: u64) -> bool {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = io_fastest(chaos, shape)
+    let st = run_stats(mut s, mut io, n)
+    let high = st.lobe_high.to_f64() / n.to_f64()
+    // finite, inside ±13 V (far from the |x| > 1000 net), X still swings over both lobes in the
+    // last twentieth of the run, LOBE still switches in the last tenth, both lobes get 40 … 60 %
+    st.ok && st.mn[0] > -9.0f32 && st.mx[0] < 9.0f32 && st.mn[1] > -11.0f32 && st.mx[1] < 11.0f32 && st.mn[2] > -13.0f32 && st.mx[2] < 12.0f32 && st.late_x_min < -3.0f32 && st.late_x_max > 3.0f32 && st.switches_late > 100u64 && st.switches > 1000u64 && high > 0.4 && high < 0.6
+}
+
+test "lz_orbit_keeps_moving_and_visits_both_lobes_at_all_four_corners_at_the_highest_speed" {
+    // 150000 samples at dt = 0.02 = 3000 time units per corner
+    assert keeps_moving(0.0f32, 0.0f32, 150000u64)
+    assert keeps_moving(0.0f32, 100.0f32, 150000u64)
+    assert keeps_moving(100.0f32, 0.0f32, 150000u64)
+    assert keeps_moving(100.0f32, 100.0f32, 150000u64)
+    assert keeps_moving(0.0f32, 73.0f32, 150000u64)
+    assert keeps_moving(50.0f32, 50.0f32, 150000u64)
+}
+
+/// The same check on `rk4` alone with a fine step: `units` time units at step `dt`.
+priv fn keeps_moving_fine(chaos_u: f64, shape_u: f64, dt: f64, units: f64) -> bool {
+    let rho = example.rack.mod_lz.rho_of(chaos_u)
+    let beta = example.rack.mod_lz.beta_of(shape_u)
+    let x = 1.0
+    let y = 1.0
+    let z = rho - 1.0
+    let n = (units / dt).to_u64()
+    let late_min = 1.0e9
+    let late_max = -1.0e9
+    let late_switches = 0u64
+    let pos = 0u64
+    let ok = true
+    let i = 0u64
+    while i < n {
+        let was = x > 0.0
+        let (a, b, c) = example.rack.mod_lz.rk4(x, y, z, rho, beta, dt)
+        x = a
+        y = b
+        z = c
+        if !(std.f64.abs(x) < 40.0) || !(std.f64.abs(y) < 60.0) || !(z > -1.0 && z < 110.0) { ok = false }
+        if x > 0.0 { pos = pos + 1u64 }
+        if i >= n - n / 10u64 {
+            if (x > 0.0) != was { late_switches = late_switches + 1u64 }
+            if x < late_min { late_min = x }
+            if x > late_max { late_max = x }
+        }
+        i = i + 1u64
+    }
+    let frac = pos.to_f64() / n.to_f64()
+    ok && late_min < -12.0 && late_max > 12.0 && late_switches > 100u64 && frac > 0.4 && frac < 0.6
+}
+
+test "lz_orbit_keeps_moving_at_all_four_corners_with_a_fine_step" {
+    // 2000 time units at dt = 0.002 (the step of RATE 81 at 48 kHz)
+    assert keeps_moving_fine(0.0, 0.0, 0.002, 2000.0)
+    assert keeps_moving_fine(0.0, 1.0, 0.002, 2000.0)
+    assert keeps_moving_fine(1.0, 0.0, 0.002, 2000.0)
+    assert keeps_moving_fine(1.0, 1.0, 0.002, 2000.0)
+}
+
+test "lz_two_resets_give_the_same_orbit_and_the_patch_seed_does_not_matter" {
+    let a = example.rack.mod_lz.State.new(FS)
+    let b = example.rack.mod_lz.State.new(FS)
+    let ioa = io_fastest(40.0f32, 60.0f32)
+    let iob = io_fastest(40.0f32, 60.0f32)
+    a.reset(1u32)
+    b.reset(987654321u32)
+    let i = 0u64
+    while i < 50000u64 {
+        a.step(mut ioa)
+        b.step(mut iob)
+        assert ioa.o[X] == iob.o[X] && ioa.o[Y] == iob.o[Y] && ioa.o[Z] == iob.o[Z] && ioa.o[LOBE] == iob.o[LOBE]
+        i = i + 1u64
+    }
+    // a is reset again (b keeps running, 1000 time units ahead): a repeats its own first run bit for bit
+    let c = example.rack.mod_lz.State.new(FS)
+    let ioc = io_fastest(40.0f32, 60.0f32)
+    a.reset(77u32)
+    i = 0u64
+    while i < 50000u64 {
+        a.step(mut ioa)
+        c.step(mut ioc)
+        assert ioa.o[X] == ioc.o[X] && ioa.o[Y] == ioc.o[Y] && ioa.o[Z] == ioc.o[Z]
+        i = i + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_lz.State, mut io: example.rack.engine.Io, n: u64) -> bool {
+    let rng = example.rack.dsp.Rng.new(4242u32)
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[RATECV] = (20.0 * rng.rnd2()).to_f32()
+        io.v[RST] = if rng.rnd() < 0.001 { 10.0f32 } else { 0.0f32 }
+        if i % 1000u64 == 0u64 {
+            example.rack.testkit.set_k(mut io, LZ, RATE, (100.0 * rng.rnd()).to_f32())
+            example.rack.testkit.set_k(mut io, LZ, CHAOS, (100.0 * rng.rnd()).to_f32())
+            example.rack.testkit.set_k(mut io, LZ, SHAPE, (100.0 * rng.rnd()).to_f32())
+        }
+        s.step(mut io)
+        let k = 0u64
+        while k < 3u64 {
+            if !example.rack.testkit.is_finite(io.o[k]) || std.f32.abs(io.o[k]) > 14.0f32 { ok = false }
+            k = k + 1u64
+        }
+        if io.o[LOBE] != 0.0f32 && io.o[LOBE] != 10.0f32 { ok = false }
+        i = i + 1u64
+    }
+    ok
+}
+
+test "lz_extreme_inputs_stay_in_range_without_allocating" {
+    let s = example.rack.mod_lz.State.new(FS)
+    let io = example.rack.testkit.default_io(LZ)
+    io.in_mask = 0x3u32
+    assert run_budget0(mut s, mut io, 400000u64)
+}

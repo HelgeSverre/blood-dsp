@@ -1,0 +1,116 @@
+// DISPLAY mod=sl: none
+namespace example.rack.mod_sl
+
+// LAG (CALLUS) · slew limiter
+// Limits how fast a voltage rises and falls.
+//
+// Spec: docs/design/rack/modules-additions-2.md § CALLUS (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_sl_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     SL_K_RISE     sl.rise    knob          0 .. 100         default 30
+//     SL_K_FALL     sl.fall    knob          0 .. 100         default 30
+//   inputs    io.v[..] volts, io.patched(i)
+//     SL_IN_IN      sl.in      IN       cv
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     SL_OUT_OUT    sl.out     OUT      cv
+//     SL_OUT_MOVE   sl.move    MOVE     gate
+//
+// The per-sample step 10 / (T · fs) with T = 0.001 · 10^(4 · u) is recomputed when u changes,
+// not every sample; the result is identical.
+
+priv const K_RISE: u64 = example.rack.tables.SL_K_RISE
+priv const K_FALL: u64 = example.rack.tables.SL_K_FALL
+priv const IN: u64 = example.rack.tables.SL_IN_IN
+priv const OUT: u64 = example.rack.tables.SL_OUT_OUT
+priv const MOVE: u64 = example.rack.tables.SL_OUT_MOVE
+
+/// 4 · ln(10).
+priv const LN_1E4: f64 = 9.210340371976184
+/// MOVE is high while |x − y| is above this, volts.
+pub const MOVE_EPS: f64 = 0.001
+
+/// Time for a 10 V change: T = 0.001 · 10^(4 · u) s (1 ms … 10 s).
+pub fn slew_time(u: f64) -> f64 {
+    0.001 * std.f64.exp(LN_1E4 * u)
+}
+
+/// Largest change per sample for the knob position u: 10 / (T · fs) volts.
+pub fn slew_step(u: f64, fs: f64) -> f64 {
+    10.0 / (slew_time(u) * fs)
+}
+
+pub struct State {
+    pub fs: f64
+    /// Output voltage y.
+    pub y: f64
+    // Caches: u of each knob and the step that belongs to it
+    key_r: f32
+    step_r: f64
+    key_f: f32
+    step_f: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        y: 0.0
+        key_r: -1.0f32
+        step_r: 0.0
+        key_f: -1.0f32
+        step_f: 0.0
+    }
+}
+
+/// Initial state of the spec: y = 0 V. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.y = 0.0
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Input
+    let x = io.v[IN].to_f64()
+    let y = s.y
+    if x > y {
+        // 2. Rise: not limited at K = 0
+        if io.k[K_RISE] <= 0.0f32 {
+            y = x
+        } else {
+            let u = io.u[K_RISE]
+            if u != s.key_r {
+                s.key_r = u
+                s.step_r = slew_step(u.to_f64(), s.fs)
+            }
+            y = y + s.step_r
+            if y > x { y = x }
+        }
+    } else if x < y {
+        // 3. Fall: not limited at K = 0
+        if io.k[K_FALL] <= 0.0f32 {
+            y = x
+        } else {
+            let u = io.u[K_FALL]
+            if u != s.key_f {
+                s.key_f = u
+                s.step_f = slew_step(u.to_f64(), s.fs)
+            }
+            y = y - s.step_f
+            if y < x { y = x }
+        }
+    }
+    s.y = y
+    // 4. Outputs; MOVE is evaluated after y was updated
+    io.o[OUT] = y.to_f32()
+    io.o[MOVE] = example.rack.dsp.gate_v(std.f64.abs(x - y) > MOVE_EPS).to_f32()
+}
+
+/// No display.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

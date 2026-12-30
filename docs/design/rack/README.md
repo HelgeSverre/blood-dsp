@@ -9,7 +9,8 @@ A VCV-Rack-style modular synth sandbox, 1440 × 860, in two skins that share one
 | `modules-core.md` | Shared DSP definitions S1–S10 and one spec per core module (14). |
 | `modules-extended.md` | Shared definitions X1–X8 and one spec per extended module (24). |
 | `modules-additions.md` | One spec per module added after the mock-ups (9): MULT 2X4, METER, COMPARE, MUTES, EUCLID and the 2 HP filters COMB, TWIN, FORM, RASP. |
-| `rack_catalogue.json` | All 47 module types as data: names per skin, category, HP, controls, inputs, outputs. The first 38 were generated from the mock-up; the last 9 carry their panel layout here (`xy`, `cell`) because the mock-ups do not draw them. |
+| `modules-additions-2.md` | One spec per module of the second added set (8): LAG, COIN, SHIFT REG, FREQ SHIFT, CHAOS, CELLS, EKG, BOUNCE. |
+| `rack_catalogue.json` | All 55 module types as data: names per skin, category, HP, controls, inputs, outputs. The first 38 were generated from the mock-up; the last 17 carry their panel layout here (`xy`, `cell`) because the mock-ups do not draw them. |
 | `BloodyRack.dc.html` | UI mock-up, blood skin. |
 | `ClassicRack.dc.html` | UI mock-up, realistic skin. Differs from the blood file in three lines (title, default skin prop, `SKIN` constant). |
 | `preview-BloodyRack.png`, `preview-ClassicRack.png`, `preview-picker.png` | Static renders of the default rack in each skin and of the module picker. |

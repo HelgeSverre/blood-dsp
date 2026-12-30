@@ -1,0 +1,157 @@
+// DISPLAY mod=fq: none
+namespace example.rack.mod_fq
+
+// FREQ SHIFT (VERTIGO) · frequency shifter
+// Moves every frequency up or down by the same number of hertz.
+//
+// Spec: docs/design/rack/modules-additions-2.md § VERTIGO (implemented in full, with one
+// correction: the sign of the Q term in step 4 is swapped, see below).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_fq_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     FQ_K_SHIFT    fq.shift   knob          -50 .. 50        default 10
+//     FQ_K_FB       fq.fb      knob          0 .. 100         default 0
+//     FQ_K_MIX      fq.mix     knob          0 .. 100         default 100
+//   inputs    io.v[..] volts, io.patched(i)
+//     FQ_IN_IN      fq.in      IN       audio
+//     FQ_IN_CV      fq.cv      CV       cv
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     FQ_OUT_UP     fq.up      UP       audio
+//     FQ_OUT_DOWN   fq.down    DOWN     audio
+//
+// SIGN OF STEP 4. The spec text says "Q lags I by 90°" and up = I · c − Q · s. Measured (and from
+// the transfer functions of the two chains) Q LEADS I by 90° with the given coefficients: for
+// I = cos(φ), Q = −sin(φ), so I · c − Q · s = cos(φ − θ), which moves a sine DOWN. This file uses
+//     up = I · c + Q · s        dn = I · c − Q · s
+// so that UP moves a sine at f to f + f_s for f_s > 0 (mod_fq_tests.blood measures it).
+
+priv const K_SHIFT: u64 = example.rack.tables.FQ_K_SHIFT
+priv const K_FB: u64 = example.rack.tables.FQ_K_FB
+priv const K_MIX: u64 = example.rack.tables.FQ_K_MIX
+priv const IN: u64 = example.rack.tables.FQ_IN_IN
+priv const IN_CV: u64 = example.rack.tables.FQ_IN_CV
+priv const OUT_UP: u64 = example.rack.tables.FQ_OUT_UP
+priv const OUT_DOWN: u64 = example.rack.tables.FQ_OUT_DOWN
+
+/// Largest shift in either direction, Hz.
+pub const SHIFT_MAX_HZ: f64 = 4000.0
+/// Ceiling of the feedback path, volts.
+pub const FB_SAT_V: f64 = 8.0
+
+/// c² of the four sections of chain I (c = 0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737).
+priv const A_I: [f64; 4] = [
+    0.6923878 * 0.6923878,
+    0.9360654322959 * 0.9360654322959,
+    0.9882295226860 * 0.9882295226860,
+    0.9987488452737 * 0.9987488452737
+]
+/// c² of the four sections of chain Q (c = 0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278).
+priv const A_Q: [f64; 4] = [
+    0.4021921162426 * 0.4021921162426,
+    0.8561710882420 * 0.8561710882420,
+    0.9722909545651 * 0.9722909545651,
+    0.9952884791278 * 0.9952884791278
+]
+
+/// Four all-pass sections in series: y[n] = c² · (x[n] + y[n − 2]) − x[n − 2].
+@derive(Copy)
+pub struct Chain {
+    x1: [f64; 4]
+    x2: [f64; 4]
+    y1: [f64; 4]
+    y2: [f64; 4]
+}
+
+pub fn Chain.new() -> Chain {
+    Chain { x1: [0.0; 4], x2: [0.0; 4], y1: [0.0; 4], y2: [0.0; 4] }
+}
+
+/// One sample through the four sections with the squared coefficients `a`.
+pub fn Chain.step(mut ch: Chain, x: f64, a: [f64; 4]) -> f64 {
+    let v = x
+    let i = 0u64
+    while i < 4u64 {
+        let y = a[i] * (v + ch.y2[i]) - ch.x2[i]
+        ch.x2[i] = ch.x1[i]
+        ch.x1[i] = v
+        ch.y2[i] = ch.y1[i]
+        ch.y1[i] = y
+        v = y
+        i = i + 1u64
+    }
+    v
+}
+
+/// f_s = clamp(1000 · k · |k|² + 100 · V(cv), −4000, 4000) Hz with k = K(shift) / 50.
+pub fn shift_hz(k_shift: f64, cv: f64) -> f64 {
+    let k = k_shift / 50.0
+    example.rack.dsp.clamp(1000.0 * k * k * k + 100.0 * cv, -SHIFT_MAX_HZ, SHIFT_MAX_HZ)
+}
+
+pub struct State {
+    pub fs: f64
+    ci: Chain
+    cq: Chain
+    /// Output of chain I of the previous sample (the one sample of delay after the chain).
+    i_z: f64
+    /// Carrier phase θ in [0, 1).
+    pub theta: f64
+    /// Shifted value `up` of the previous sample.
+    pub up_prev: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        ci: Chain.new()
+        cq: Chain.new()
+        i_z: 0.0
+        theta: 0.0
+        up_prev: 0.0
+    }
+}
+
+/// Initial state of the spec: both chains cleared, θ = 0, up_prev = 0. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.ci = Chain.new()
+    s.cq = Chain.new()
+    s.i_z = 0.0
+    s.theta = 0.0
+    s.up_prev = 0.0
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let g = 0.9 * example.rack.dsp.clamp(io.u[K_FB].to_f64(), 0.0, 1.0)
+    let m = example.rack.dsp.clamp(io.u[K_MIX].to_f64(), 0.0, 1.0)
+    let f_s = shift_hz(io.k[K_SHIFT].to_f64(), io.v[IN_CV].to_f64())
+    // 1. Input plus feedback
+    let vin = io.v[IN].to_f64()
+    let x = vin + g * example.rack.dsp.sat(s.up_prev, FB_SAT_V)
+    // 2. I (chain, then one sample of delay) and Q
+    let i_sig = s.i_z
+    s.i_z = s.ci.step(x, A_I)
+    let q_sig = s.cq.step(x, A_Q)
+    // 3. Carrier
+    s.theta = example.rack.dsp.frac(s.theta + f_s / s.fs)
+    let ph = example.rack.dsp.TAU * s.theta
+    let c = std.f64.cos(ph)
+    let sn = std.f64.sin(ph)
+    // 4. Single-sideband products (Q leads I by 90°: see the header for the sign)
+    let up = i_sig * c + q_sig * sn
+    let dn = i_sig * c - q_sig * sn
+    // 5. Feedback tap and outputs
+    s.up_prev = up
+    io.o[OUT_UP] = ((1.0 - m) * vin + m * up).to_f32()
+    io.o[OUT_DOWN] = ((1.0 - m) * vin + m * dn).to_f32()
+}
+
+/// No display.
+pub fn State.display(s: State) -> [f32; 4] {
+    let _ = s.fs
+    [0.0f32; 4]
+}

@@ -1,0 +1,163 @@
+// DISPLAY mod=ek: d0=60 * f, the set rate in beats per minute after V/OCT and the clamp 0.05 Hz..fs / 8 (f = d0 / 60 Hz; the irregularity of ARRHY is not included); d1=b, amplitude of the running beat: 1, or 0 for a dropped beat; d2=1 while FLAT is high, else 0; d3=0 (not used); trace0=O(ek.out), volts, draw -2..+6 over a window of 2.5 / f seconds clamped to 0.02..4 s (colour slot 0; before audio has run: 2.5 beats of 5 * example.rack.mod_ek.wave(phi, ws, 0) with ws = 2^(2 * u(WIDTH) - 1)); text T1="<round(d0)> BPM" for f < 20 Hz, else "<round(f)> HZ"; T2="FLAT" while d2 = 1, else "SKIP" while d1 = 0, else empty
+namespace example.rack.mod_ek
+
+// EKG (LIFELINE) · heartbeat oscillator
+// The trace of a heart monitor as an LFO or an oscillator.
+//
+// Spec: docs/design/rack/modules-additions-2.md § LIFELINE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_ek_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     EK_K_RATE     ek.rate    knob          0 .. 100         default 10
+//     EK_K_WIDTH    ek.width   knob          0 .. 100         default 50
+//     EK_K_ARR      ek.arr     knob          0 .. 100         default 0
+//   inputs    io.v[..] volts, io.patched(i)
+//     EK_IN_VOCT    ek.voct    V/OCT    pitch
+//     EK_IN_SYNC    ek.sync    SYNC     gate
+//     EK_IN_FLAT    ek.flat    FLAT     gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     EK_OUT_OUT    ek.out     OUT      audio
+//     EK_OUT_BEAT   ek.beat    BEAT     gate
+//     EK_OUT_PHASE  ek.phase   PHASE    cv
+//   traces    io.trace[0..1] (the signal the display draws, one value per sample)
+
+priv const RATE: u64 = example.rack.tables.EK_K_RATE
+priv const WIDTH: u64 = example.rack.tables.EK_K_WIDTH
+priv const ARR: u64 = example.rack.tables.EK_K_ARR
+priv const VOCT: u64 = example.rack.tables.EK_IN_VOCT
+priv const SYNC: u64 = example.rack.tables.EK_IN_SYNC
+priv const FLAT: u64 = example.rack.tables.EK_IN_FLAT
+
+/// One bell curve of the wave: a · exp(−0.5 · (d / s)²) with d = φ − c wrapped into −0.5 … +0.5
+/// and s = max(ws · σ, σ_min).
+priv fn bell(phi: f64, c: f64, sigma: f64, a: f64, ws: f64, sigma_min: f64) -> f64 {
+    let d0 = phi - c
+    let d = d0 - std.f64.floor(d0 + 0.5)
+    let s0 = ws * sigma
+    let s = if s0 > sigma_min { s0 } else { sigma_min }
+    let q = d / s
+    a * std.f64.exp(-0.5 * q * q)
+}
+
+/// w(φ): the heartbeat wave over the beat phase φ in [0, 1), the sum of the five bell curves
+/// P, Q, R, S and T of the spec. `ws` is the width factor (0.5 … 2), `sigma_min` the smallest
+/// width a bell may have. Pure; exported for the display's preview.
+pub fn wave(phi: f64, ws: f64, sigma_min: f64) -> f64 {
+    bell(phi, 0.18, 0.025, 0.15, ws, sigma_min) + bell(phi, 0.335, 0.008, -0.12, ws, sigma_min) + bell(phi, 0.36, 0.011, 1.0, ws, sigma_min) + bell(phi, 0.385, 0.009, -0.25, ws, sigma_min) + bell(phi, 0.58, 0.045, 0.30, ws, sigma_min)
+}
+
+/// f = clamp(0.5 · 2^(11 · u + cv), 0.05, fs / 8) Hz.
+pub fn rate_hz(u: f64, cv: f64, fs: f64) -> f64 {
+    example.rack.dsp.clamp(0.5 * std.f64.exp2(11.0 * u + cv), 0.05, fs / 8.0)
+}
+
+pub struct State {
+    pub fs: f64
+    pub rng: example.rack.dsp.Rng
+    /// Beat phase φ in [0, 1).
+    pub phi: f64
+    /// Period factor mf of the running beat.
+    pub mf: f64
+    /// Amplitude b of the running beat: 1, or 0 for a dropped beat.
+    pub b: f64
+    pub sync: example.rack.dsp.Schmitt
+    pub flat: example.rack.dsp.Schmitt
+    /// Set rate f of the last sample, Hz (display).
+    pub f: f64
+    // f and ws are recomputed only when their inputs move.
+    rate_u: f32
+    rate_cv: f32
+    width_u: f32
+    ws: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    // the catalogue defaults until the first sample: RATE 10, WIDTH 50
+    State {
+        fs: sample_rate
+        rng: example.rack.dsp.Rng.for_module("ek", 1u32, 0u32)
+        phi: 0.0
+        mf: 1.0
+        b: 1.0
+        sync: example.rack.dsp.Schmitt.new()
+        flat: example.rack.dsp.Schmitt.new()
+        f: rate_hz(0.1, 0.0, sample_rate)
+        rate_u: -1.0f32
+        rate_cv: 0.0f32
+        width_u: -1.0f32
+        ws: 1.0
+    }
+}
+
+/// Initial state of the spec: φ = 0, mf = 1, b = 1, Schmitt states low; the generator is
+/// re-seeded from the patch seed (stream 0). RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    s.rng = example.rack.dsp.Rng.for_module("ek", seed, 0u32)
+    s.phi = 0.0
+    s.mf = 1.0
+    s.b = 1.0
+    s.sync = example.rack.dsp.Schmitt.new()
+    s.flat = example.rack.dsp.Schmitt.new()
+}
+
+/// "New beat": r1 = rnd2(), r2 = rnd(), both always drawn; mf = 1 + 0.4 · a · r1; b = 0 if r2 < 0.12 · a.
+priv fn State.new_beat(mut s: State, a: f64) {
+    let r1 = s.rng.rnd2()
+    let r2 = s.rng.rnd()
+    s.mf = 1.0 + 0.4 * a * r1
+    s.b = if r2 < 0.12 * a { 0.0 } else { 1.0 }
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let u = io.u[RATE]
+    let cv = io.v[VOCT]
+    if u != s.rate_u || cv != s.rate_cv {
+        s.rate_u = u
+        s.rate_cv = cv
+        s.f = rate_hz(u.to_f64(), cv.to_f64(), s.fs)
+    }
+    let wu = io.u[WIDTH]
+    if wu != s.width_u {
+        s.width_u = wu
+        s.ws = std.f64.exp2(2.0 * wu.to_f64() - 1.0)
+    }
+    let a = io.u[ARR].to_f64()
+    let _ = s.flat.update(io.v[FLAT].to_f64())
+    let sy = s.sync.update(io.v[SYNC].to_f64())
+    // 1. FLAT: no beats, the phase holds; a SYNC edge is consumed and ignored
+    if s.flat.h {
+        io.o[example.rack.tables.EK_OUT_OUT] = 0.0f32
+        io.o[example.rack.tables.EK_OUT_BEAT] = 0.0f32
+        io.o[example.rack.tables.EK_OUT_PHASE] = (10.0 * s.phi).to_f32()
+        io.trace[0] = 0.0f32
+        return
+    }
+    // 2. SYNC starts a new beat at once
+    if sy {
+        s.phi = 0.0
+        s.new_beat(a)
+    }
+    // 3. Phase at the beat rate f / mf
+    let d = s.f / (s.mf * s.fs)
+    s.phi = s.phi + d
+    if s.phi >= 1.0 {
+        s.phi = s.phi - std.f64.floor(s.phi)
+        s.new_beat(a)
+    }
+    // 4. Outputs; σ_min keeps every bell at least 1.5 samples wide
+    let out = (5.0 * s.b * wave(s.phi, s.ws, 1.5 * d)).to_f32()
+    let beat = s.b == 1.0 && s.phi >= 0.32 && s.phi < 0.40
+    io.o[example.rack.tables.EK_OUT_OUT] = out
+    io.o[example.rack.tables.EK_OUT_BEAT] = example.rack.dsp.gate_v(beat).to_f32()
+    io.o[example.rack.tables.EK_OUT_PHASE] = (10.0 * s.phi).to_f32()
+    io.trace[0] = out
+}
+
+/// Display state for the UI: [60 · f, b, flat as 0 / 1, 0]. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [(60.0 * s.f).to_f32(), s.b.to_f32(), if s.flat.h { 1.0f32 } else { 0.0f32 }, 0.0f32]
+}

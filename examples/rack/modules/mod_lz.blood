@@ -1,0 +1,177 @@
+// DISPLAY mod=lz: d0=O(lz.x) = 0.25 * x of the current point, volts; d1=O(lz.z) = 0.25 * (z - (rho - 1)) of the current point, volts; d2=v, the speed in time units per second after the RATE CV and the limit 0.02 * fs (0.02..500 on the knob); d3=rho, 30..56; trace0=O(lz.x), volts, the horizontal axis, draw ±6.2 * sqrt(q) with q = (rho - 1) / 29; trace1=O(lz.z), volts, the vertical axis, draw -7.3 * q..+6 * q (one line of Z against X over the most recent 6 / v seconds clamped to 0.02..5 s, a dot at the current point d0 / d1, colour slot 0; before audio has run: 400 steps of example.rack.mod_lz.rk4 with dt = 0.015 from (1, 1, rho - 1) with the knob values); text T1="R <d3 with one decimal>"; T2="<d2> /S" with two decimals below 10 and none above
+namespace example.rack.mod_lz
+
+// CHAOS (SEIZURE) · lorenz attractor
+// Three related voltages that orbit two points and never repeat.
+//
+// Spec: docs/design/rack/modules-additions-2.md § SEIZURE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_lz_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     LZ_K_RATE     lz.rate    knob          0 .. 100         default 35
+//     LZ_K_CHAOS    lz.chaos   knob          0 .. 100         default 0
+//     LZ_K_SHAPE    lz.shape   knob          0 .. 100         default 73
+//   inputs    io.v[..] volts, io.patched(i)
+//     LZ_IN_RATECV  lz.ratecv  RATE     pitch
+//     LZ_IN_RST     lz.rst     RESET    gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     LZ_OUT_X      lz.x       X        cv
+//     LZ_OUT_Y      lz.y       Y        cv
+//     LZ_OUT_Z      lz.z       Z        cv
+//     LZ_OUT_LOBE   lz.lobe    LOBE     gate
+//   traces    io.trace[0..2] (the signal the display draws, one value per sample)
+
+priv const RATE: u64 = example.rack.tables.LZ_K_RATE
+priv const CHAOS: u64 = example.rack.tables.LZ_K_CHAOS
+priv const SHAPE: u64 = example.rack.tables.LZ_K_SHAPE
+priv const RATECV: u64 = example.rack.tables.LZ_IN_RATECV
+priv const RST: u64 = example.rack.tables.LZ_IN_RST
+
+/// σ of the Lorenz system.
+pub const SIGMA: f64 = 10.0
+/// Largest step length dt of the integration, time units.
+pub const DT_MAX: f64 = 0.02
+
+priv fn finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+/// One classic fourth-order Runge–Kutta step of length `dt` of the Lorenz system with σ = 10:
+/// dx/dt = σ · (y − x), dy/dt = x · (ρ − z) − y, dz/dt = x · y − β · z. Returns the new (x, y, z).
+/// Pure; exported for the display's preview.
+pub fn rk4(x: f64, y: f64, z: f64, rho: f64, beta: f64, dt: f64) -> (f64, f64, f64) {
+    let h = 0.5 * dt
+    let ax = SIGMA * (y - x)
+    let ay = x * (rho - z) - y
+    let az = x * y - beta * z
+    let x2 = x + h * ax
+    let y2 = y + h * ay
+    let z2 = z + h * az
+    let bx = SIGMA * (y2 - x2)
+    let by = x2 * (rho - z2) - y2
+    let bz = x2 * y2 - beta * z2
+    let x3 = x + h * bx
+    let y3 = y + h * by
+    let z3 = z + h * bz
+    let cx = SIGMA * (y3 - x3)
+    let cy = x3 * (rho - z3) - y3
+    let cz = x3 * y3 - beta * z3
+    let x4 = x + dt * cx
+    let y4 = y + dt * cy
+    let z4 = z + dt * cz
+    let dx = SIGMA * (y4 - x4)
+    let dy = x4 * (rho - z4) - y4
+    let dz = x4 * y4 - beta * z4
+    let w = dt / 6.0
+    (x + w * (ax + 2.0 * bx + 2.0 * cx + dx), y + w * (ay + 2.0 * by + 2.0 * cy + dy), z + w * (az + 2.0 * bz + 2.0 * cz + dz))
+}
+
+/// ρ = 30 + 26 · u(CHAOS).
+pub fn rho_of(u: f64) -> f64 {
+    30.0 + 26.0 * u
+}
+
+/// β = 1.2 + 2.0 · u(SHAPE).
+pub fn beta_of(u: f64) -> f64 {
+    1.2 + 2.0 * u
+}
+
+/// Speed v = min(0.02 · 25000^u · 2^cv, 0.02 · fs), time units per second.
+pub fn speed_of(u: f64, cv: f64, fs: f64) -> f64 {
+    let v = 0.02 * std.f64.pow(25000.0, u) * std.f64.exp2(cv)
+    let cap = DT_MAX * fs
+    if v > cap { cap } else { v }
+}
+
+pub struct State {
+    pub fs: f64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// Speed v and ρ of the last sample (display).
+    pub v: f64
+    pub rho: f64
+    /// The next sample is the first one after a reset.
+    pub first: bool
+    pub rst: example.rack.dsp.Schmitt
+    // v is recomputed only when RATE or the RATE CV moves.
+    rate_u: f32
+    rate_cv: f32
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    // the catalogue defaults until the first sample: RATE 35, CHAOS 0 → start point (1, 1, 29)
+    State {
+        fs: sample_rate
+        x: 1.0
+        y: 1.0
+        z: 29.0
+        v: speed_of(0.35, 0.0, sample_rate)
+        rho: 30.0
+        first: true
+        rst: example.rack.dsp.Schmitt.new()
+        rate_u: -1.0f32
+        rate_cv: 0.0f32
+    }
+}
+
+/// Initial state of the spec: the orbit restarts at the start point on the next sample.
+/// The module has no random generator, so the orbit does not depend on `seed`. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.x = 1.0
+    s.y = 1.0
+    s.z = s.rho - 1.0
+    s.first = true
+    s.rst = example.rack.dsp.Schmitt.new()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let rho = rho_of(io.u[CHAOS].to_f64())
+    let beta = beta_of(io.u[SHAPE].to_f64())
+    let u = io.u[RATE]
+    let cv = io.v[RATECV]
+    if u != s.rate_u || cv != s.rate_cv {
+        s.rate_u = u
+        s.rate_cv = cv
+        s.v = speed_of(u.to_f64(), cv.to_f64(), s.fs)
+    }
+    s.rho = rho
+    // 1. Start point (1, 1, ρ − 1) on the first sample after a reset and on a RESET edge
+    let rs = s.rst.update(io.v[RST].to_f64())
+    if s.first || rs {
+        s.first = false
+        s.x = 1.0
+        s.y = 1.0
+        s.z = rho - 1.0
+    }
+    // 2. One RK4 step of dt = v / fs
+    let (nx, ny, nz) = rk4(s.x, s.y, s.z, rho, beta, s.v / s.fs)
+    s.x = nx
+    s.y = ny
+    s.z = nz
+    // 3. Safety net: back to the start point when the state left the attractor for good
+    if !finite(s.x) || !finite(s.y) || !finite(s.z) || std.f64.abs(s.x) > 1000.0 {
+        s.x = 1.0
+        s.y = 1.0
+        s.z = rho - 1.0
+    }
+    // 4. Outputs
+    let ox = (0.25 * s.x).to_f32()
+    let oz = (0.25 * (s.z - (rho - 1.0))).to_f32()
+    io.o[example.rack.tables.LZ_OUT_X] = ox
+    io.o[example.rack.tables.LZ_OUT_Y] = (0.18 * s.y).to_f32()
+    io.o[example.rack.tables.LZ_OUT_Z] = oz
+    io.o[example.rack.tables.LZ_OUT_LOBE] = example.rack.dsp.gate_v(s.x > 0.0).to_f32()
+    io.trace[0] = ox
+    io.trace[1] = oz
+}
+
+/// Display state for the UI: [O(lz.x), O(lz.z), v, ρ]. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [(0.25 * s.x).to_f32(), (0.25 * (s.z - (s.rho - 1.0))).to_f32(), s.v.to_f32(), s.rho.to_f32()]
+}

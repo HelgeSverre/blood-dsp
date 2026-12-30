@@ -1,0 +1,381 @@
+namespace example.rack.mod_sr_tests
+
+// SHIFT REG (GULLET) against docs/design/rack/modules-additions-2.md § GULLET.
+
+priv const SR: u64 = example.rack.tables.M_SR
+priv const IN: u64 = example.rack.tables.SR_IN_IN
+priv const CLK: u64 = example.rack.tables.SR_IN_CLK
+priv const O1: u64 = example.rack.tables.SR_OUT_O1
+priv const O2: u64 = example.rack.tables.SR_OUT_O2
+priv const O3: u64 = example.rack.tables.SR_OUT_O3
+priv const O4: u64 = example.rack.tables.SR_OUT_O4
+
+/// IN and CLOCK patched, both at 0 V.
+priv fn patched_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(SR)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    io
+}
+
+/// CLOCK patched (low), IN unpatched.
+priv fn clock_only_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(SR)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    io
+}
+
+/// One external clock pulse: 3 samples high, 4 samples low.
+priv fn clock(mut s: example.rack.mod_sr.State, mut io: example.rack.engine.Io) {
+    let i = 0u64
+    while i < 7u64 {
+        io.v[CLK] = if i < 3u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+priv fn outs_are(io: example.rack.engine.Io, a: f32, b: f32, c: f32, d: f32) -> bool {
+    io.o[O1] == a && io.o[O2] == b && io.o[O3] == c && io.o[O4] == d
+}
+
+/// `n` samples of the internal clock with `spp` samples per sixteenth, starting at transport sample `i0`.
+priv fn run_internal(mut s: example.rack.mod_sr.State, mut io: example.rack.engine.Io, i0: u64, n: u64, spp: u64) {
+    let i = 0u64
+    while i < n {
+        io.phi16 = ((i0 + i) % spp).to_f64() / spp.to_f64()
+        io.tick = (i0 + i) / spp
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+test "sr_all_stages_are_0_v_before_the_first_clock" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    io.v[IN] = 3.0f32
+    let i = 0u64
+    while i < 500u64 {
+        s.step(mut io)
+        assert outs_are(io, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}
+
+test "sr_step_2_each_clock_samples_in_into_stage_1_and_moves_the_older_samples_down" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    let v: [f32; 7] = [1.0f32, -2.5f32, 4.0f32, 0.25f32, -11.0f32, 12.0f32, 7.0f32]
+    let i = 0u64
+    while i < 7u64 {
+        io.v[IN] = v[i]
+        clock(mut s, mut io)
+        let a = v[i]
+        let b = if i >= 1u64 { v[i - 1u64] } else { 0.0f32 }
+        let c = if i >= 2u64 { v[i - 2u64] } else { 0.0f32 }
+        let d = if i >= 3u64 { v[i - 3u64] } else { 0.0f32 }
+        // 3. O(sr.o<n>) = s_n
+        assert outs_are(io, a, b, c, d)
+        // display() = [s_1, s_2, s_3, s_4]
+        let disp = s.display()
+        assert disp[0] == a && disp[1] == b && disp[2] == c && disp[3] == d
+        i = i + 1u64
+    }
+}
+
+test "sr_outputs_hold_between_clocks_whatever_in_does" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    io.v[IN] = 2.0f32
+    clock(mut s, mut io)
+    io.v[IN] = -3.0f32
+    clock(mut s, mut io)
+    let rng = example.rack.dsp.Rng.new(9u32)
+    let i = 0u64
+    while i < 5000u64 {
+        io.v[IN] = (12.0 * rng.rnd2()).to_f32()
+        s.step(mut io)
+        assert outs_are(io, -3.0f32, 2.0f32, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+}
+
+test "sr_the_input_is_sampled_in_the_same_sample_as_the_clock_edge" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    // IN is 1 V before the edge, 6 V in the sample of the edge and 9 V right after it
+    io.v[IN] = 1.0f32
+    s.step(mut io)
+    io.v[IN] = 6.0f32
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    // the output shows the new sample in that same sample
+    assert outs_are(io, 6.0f32, 0.0f32, 0.0f32, 0.0f32)
+    io.v[IN] = 9.0f32
+    s.step(mut io)
+    assert outs_are(io, 6.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+test "sr_step_1_clock_uses_the_schmitt_thresholds_and_shifts_once_per_rising_edge" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    io.v[IN] = 1.0f32
+    // 1.9 V: no edge
+    io.v[CLK] = 1.9f32
+    s.step(mut io)
+    assert outs_are(io, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // 2.1 V: edge
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert outs_are(io, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // held high, and dipping to 1.1 V and back: no further shift
+    io.v[IN] = 2.0f32
+    let i = 0u64
+    while i < 1000u64 {
+        io.v[CLK] = if i % 2u64 == 0u64 { 1.1f32 } else { 10.0f32 }
+        s.step(mut io)
+        assert outs_are(io, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    // below 1 V and up again: the second shift
+    io.v[CLK] = 0.9f32
+    s.step(mut io)
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert outs_are(io, 2.0f32, 1.0f32, 0.0f32, 0.0f32)
+}
+
+test "sr_in_unpatched_each_clock_loads_10_rnd_minus_5_v_of_stream_0" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = clock_only_io()
+    // a stray voltage on the unpatched jack is ignored
+    io.v[IN] = 11.0f32
+    let r = example.rack.dsp.Rng.for_module("sr", 1u32, 0u32)
+    let h: [f64; 4] = [0.0; 4]
+    let lo = 100.0
+    let hi = -100.0
+    let sum = 0.0
+    let n = 4000u64
+    let i = 0u64
+    while i < n {
+        clock(mut s, mut io)
+        h[3] = h[2]
+        h[2] = h[1]
+        h[1] = h[0]
+        h[0] = 10.0 * r.rnd() - 5.0
+        assert example.rack.testkit.approx(io.o[O1].to_f64(), h[0], 1.0e-6)
+        assert example.rack.testkit.approx(io.o[O2].to_f64(), h[1], 1.0e-6)
+        assert example.rack.testkit.approx(io.o[O3].to_f64(), h[2], 1.0e-6)
+        assert example.rack.testkit.approx(io.o[O4].to_f64(), h[3], 1.0e-6)
+        if h[0] < lo { lo = h[0] }
+        if h[0] > hi { hi = h[0] }
+        sum = sum + h[0]
+        i = i + 1u64
+    }
+    // uniform in [−5, +5) V
+    assert lo >= -5.0 && lo < -4.95
+    assert hi < 5.0 && hi > 4.95
+    assert std.f64.abs(sum / n.to_f64()) < 0.2
+}
+
+test "sr_rnd_is_drawn_only_when_in_is_unpatched" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    let r = example.rack.dsp.Rng.for_module("sr", 1u32, 0u32)
+    // 50 clocks with IN patched draw nothing
+    io.v[IN] = 1.0f32
+    let i = 0u64
+    while i < 50u64 {
+        clock(mut s, mut io)
+        i = i + 1u64
+    }
+    assert s.rng.x == r.x
+    // IN unpatched: the first random voltage is the first value of the stream
+    io.in_mask = io.in_mask & ~(1u32 << IN.to_u32())
+    clock(mut s, mut io)
+    let first = 10.0 * r.rnd() - 5.0
+    assert example.rack.testkit.approx(io.o[O1].to_f64(), first, 1.0e-6)
+    assert io.o[O2] == 1.0f32
+    // samples without a clock edge draw nothing either
+    i = 0u64
+    while i < 1000u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert s.rng.x == r.x
+}
+
+test "sr_clock_unpatched_the_internal_clock_shifts_once_per_sixteenth" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SR)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    io.run = true
+    // 100 samples per sixteenth; IN = number of the sixteenth + 1
+    let i = 0u64
+    while i < 800u64 {
+        let step = i / 100u64
+        io.v[IN] = (step + 1u64).to_f32()
+        io.phi16 = (i % 100u64).to_f64() / 100.0
+        s.step(mut io)
+        // the edge is the first sample of each sixteenth (G goes high at phi16 = 0)
+        let n = (step + 1u64).to_f32()
+        assert io.o[O1] == n
+        assert io.o[O2] == (if step >= 1u64 { n - 1.0f32 } else { 0.0f32 })
+        assert io.o[O3] == (if step >= 2u64 { n - 2.0f32 } else { 0.0f32 })
+        assert io.o[O4] == (if step >= 3u64 { n - 3.0f32 } else { 0.0f32 })
+        i = i + 1u64
+    }
+}
+
+test "sr_internal_clock_level_is_run_and_phi16_below_one_half" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SR)
+    example.rack.testkit.patch_in(mut io, IN, 1.0f32)
+    // the transport starts in the second half of a sixteenth: G is low, nothing shifts
+    io.run = true
+    run_internal(mut s, mut io, 50u64, 50u64, 100u64)
+    assert outs_are(io, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // the next sixteenth begins: one shift
+    io.v[IN] = 2.0f32
+    run_internal(mut s, mut io, 100u64, 1u64, 100u64)
+    assert outs_are(io, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // stopped in the first half and started again in the same half: G was low while stopped, so that is a new edge
+    run_internal(mut s, mut io, 101u64, 9u64, 100u64)
+    io.run = false
+    run_internal(mut s, mut io, 110u64, 5u64, 100u64)
+    assert outs_are(io, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    io.run = true
+    io.v[IN] = 3.0f32
+    run_internal(mut s, mut io, 115u64, 1u64, 100u64)
+    assert outs_are(io, 3.0f32, 2.0f32, 0.0f32, 0.0f32)
+    // the rest of that half and the low half: nothing
+    run_internal(mut s, mut io, 116u64, 84u64, 100u64)
+    assert outs_are(io, 3.0f32, 2.0f32, 0.0f32, 0.0f32)
+}
+
+test "sr_internal_clock_and_in_unpatched_makes_four_related_random_voltages" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SR)
+    io.run = true
+    let r = example.rack.dsp.Rng.for_module("sr", 1u32, 0u32)
+    let h: [f64; 4] = [0.0; 4]
+    let i = 0u64
+    while i < 3200u64 {
+        if i % 100u64 == 0u64 {
+            h[3] = h[2]
+            h[2] = h[1]
+            h[1] = h[0]
+            h[0] = 10.0 * r.rnd() - 5.0
+        }
+        io.phi16 = (i % 100u64).to_f64() / 100.0
+        s.step(mut io)
+        assert example.rack.testkit.approx(io.o[O1].to_f64(), h[0], 1.0e-6)
+        assert example.rack.testkit.approx(io.o[O2].to_f64(), h[1], 1.0e-6)
+        assert example.rack.testkit.approx(io.o[O3].to_f64(), h[2], 1.0e-6)
+        assert example.rack.testkit.approx(io.o[O4].to_f64(), h[3], 1.0e-6)
+        i = i + 1u64
+    }
+}
+
+test "sr_clock_patched_the_internal_clock_is_ignored" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    io.v[IN] = 4.0f32
+    io.run = true
+    // 20 sixteenths of the transport with CLOCK patched and low: no shift
+    run_internal(mut s, mut io, 0u64, 2000u64, 100u64)
+    assert outs_are(io, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // the external clock shifts, in the low half of a sixteenth too
+    io.phi16 = 0.75
+    clock(mut s, mut io)
+    assert outs_are(io, 4.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+test "sr_unpatching_clock_shifts_only_on_a_real_edge_of_the_internal_clock" {
+    // CLOCK patched while the transport is in the high half of a sixteenth, then unpatched in that
+    // same half: the internal level was already high, so there is no edge until the next sixteenth.
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    io.v[IN] = 4.0f32
+    io.run = true
+    run_internal(mut s, mut io, 0u64, 10u64, 100u64)
+    io.in_mask = io.in_mask & ~(1u32 << CLK.to_u32())
+    run_internal(mut s, mut io, 10u64, 90u64, 100u64)
+    assert outs_are(io, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    run_internal(mut s, mut io, 100u64, 1u64, 100u64)
+    assert outs_are(io, 4.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // a cable that is high when it is plugged in is a rising edge (an unpatched jack is low)
+    io.v[IN] = 5.0f32
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    run_internal(mut s, mut io, 101u64, 1u64, 100u64)
+    assert outs_are(io, 5.0f32, 4.0f32, 0.0f32, 0.0f32)
+}
+
+test "sr_transport_stopped_and_clock_unpatched_the_stages_hold" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    let v: [f32; 4] = [1.5f32, -2.0f32, 3.25f32, -4.0f32]
+    let i = 0u64
+    while i < 4u64 {
+        io.v[IN] = v[i]
+        clock(mut s, mut io)
+        i = i + 1u64
+    }
+    assert outs_are(io, -4.0f32, 3.25f32, -2.0f32, 1.5f32)
+    // CLOCK unpatched, transport stopped: phi16 may move, nothing shifts
+    io.in_mask = io.in_mask & ~(1u32 << CLK.to_u32())
+    io.v[CLK] = 10.0f32
+    io.run = false
+    io.v[IN] = 9.0f32
+    run_internal(mut s, mut io, 0u64, 5000u64, 100u64)
+    assert outs_are(io, -4.0f32, 3.25f32, -2.0f32, 1.5f32)
+    let d = s.display()
+    assert d[0] == -4.0f32 && d[1] == 3.25f32 && d[2] == -2.0f32 && d[3] == 1.5f32
+}
+
+test "sr_reset_clears_the_stages_and_restarts_the_random_sequence" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = clock_only_io()
+    let seeds: [u32; 2] = [1u32, 77u32]
+    let firsts: [f32; 2] = [0.0f32; 2]
+    let k = 0u64
+    while k < 2u64 {
+        let run = 0u64
+        while run < 2u64 {
+            s.reset(seeds[k])
+            let d = s.display()
+            assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+            let r = example.rack.dsp.Rng.for_module("sr", seeds[k], 0u32)
+            let w: [f64; 4] = [0.0; 4]
+            let i = 0u64
+            while i < 4u64 {
+                w[3u64 - i] = 10.0 * r.rnd() - 5.0
+                clock(mut s, mut io)
+                i = i + 1u64
+            }
+            // after four clocks stage 4 holds the first value, stage 1 the fourth
+            assert example.rack.testkit.approx(io.o[O4].to_f64(), w[3], 1.0e-6)
+            assert example.rack.testkit.approx(io.o[O3].to_f64(), w[2], 1.0e-6)
+            assert example.rack.testkit.approx(io.o[O2].to_f64(), w[1], 1.0e-6)
+            assert example.rack.testkit.approx(io.o[O1].to_f64(), w[0], 1.0e-6)
+            firsts[k] = io.o[O4]
+            run = run + 1u64
+        }
+        k = k + 1u64
+    }
+    assert firsts[0] != firsts[1]
+}
+
+test "sr_reset_clears_the_clock_states" {
+    let s = example.rack.mod_sr.State.new(48000.0)
+    let io = patched_io()
+    io.v[IN] = 1.0f32
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    assert s.clk.h
+    s.reset(1u32)
+    assert !s.clk.h && !s.g_prev
+    assert s.rng.x == example.rack.dsp.Rng.for_module("sr", 1u32, 0u32).x
+}

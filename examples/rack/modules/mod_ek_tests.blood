@@ -1,0 +1,801 @@
+namespace example.rack.mod_ek_tests
+
+// EKG (LIFELINE) against docs/design/rack/modules-additions-2.md § LIFELINE.
+//
+// Measured numbers (48 kHz unless noted):
+//   w at WIDTH 50 (ws = 1): maximum 0.99391 at φ = 0.35986 (R, pulled down and to the left by S),
+//     minimum −0.19729 at φ = 0.38807, mean 0.062766. OUT: −0.986 … +4.970 V, mean 0.3138 V.
+//   w at WIDTH 0 (ws = 0.5): maximum 1.00000 at 0.36000, minimum −0.24997, mean 0.031383.
+//   w at WIDTH 100 (ws = 2): maximum 0.88708 at 0.35862, no negative part, mean 0.125532.
+//   BEAT is high for 8.00 % of a beat.
+//   ARRHY 0, RATE 60 (48.503 Hz, 989.63 samples): every beat 989 or 990 samples, none dropped.
+//   ARRHY 100, RATE 60, 5000 beats, seed 1: beat length 0.601 … 1.401 of the set period,
+//     mean 1.004, 598 dropped (11.96 %), mean of OUT 0.276 V.
+//   ARRHY 50: 0.800 … 1.200, 290 dropped (5.8 %).
+//   1000 Hz (σ_min = 0.03125): maximum of w 0.7345 at φ = 0.3574; T stays 0.30.
+//   RATE 100 (1024 Hz): OUT −0.057 … +3.652 V, mean 0.482 V; fundamental 0.641 V,
+//     the aliases of harmonics 24 and 25 (23424 Hz, 22400 Hz) are 8.7 µV and 2.9 µV (−97 dB).
+//   6000 Hz (fs / 8, σ_min = 0.1875): OUT +0.74 … +4.41 V, mean 2.52 V: no baseline is left.
+
+priv const EK: u64 = example.rack.tables.M_EK
+priv const RATE: u64 = example.rack.tables.EK_K_RATE
+priv const WIDTH: u64 = example.rack.tables.EK_K_WIDTH
+priv const ARR: u64 = example.rack.tables.EK_K_ARR
+priv const VOCT: u64 = example.rack.tables.EK_IN_VOCT
+priv const SYNC: u64 = example.rack.tables.EK_IN_SYNC
+priv const FLAT: u64 = example.rack.tables.EK_IN_FLAT
+priv const OUT: u64 = example.rack.tables.EK_OUT_OUT
+priv const BEAT: u64 = example.rack.tables.EK_OUT_BEAT
+priv const PHASE: u64 = example.rack.tables.EK_OUT_PHASE
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn io_with(rate: f32, width: f32, arr: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(EK)
+    example.rack.testkit.set_k(mut io, EK, RATE, rate)
+    example.rack.testkit.set_k(mut io, EK, WIDTH, width)
+    example.rack.testkit.set_k(mut io, EK, ARR, arr)
+    io
+}
+
+/// One bell of the spec's table, written out independently of the module.
+priv fn bell(phi: f64, c: f64, s: f64, a: f64) -> f64 {
+    let d = phi - c
+    a * std.f64.exp(-0.5 * (d / s) * (d / s))
+}
+
+/// (maximum, its phase, minimum, its phase, mean) of w over one beat, 200000 points.
+priv fn scan(ws: f64, sigma_min: f64) -> (f64, f64, f64, f64, f64) {
+    let n = 200000u64
+    let mx = -9.0
+    let amx = 0.0
+    let mn = 9.0
+    let amn = 0.0
+    let sum = 0.0
+    let i = 0u64
+    while i < n {
+        let ph = i.to_f64() / n.to_f64()
+        let w = example.rack.mod_ek.wave(ph, ws, sigma_min)
+        sum = sum + w
+        if w > mx {
+            mx = w
+            amx = ph
+        }
+        if w < mn {
+            mn = w
+            amn = ph
+        }
+        i = i + 1u64
+    }
+    (mx, amx, mn, amn, sum / n.to_f64())
+}
+
+// ---------------------------------------------------------------------------------------------
+// wave
+// ---------------------------------------------------------------------------------------------
+
+test "ek_wave_is_the_sum_of_the_five_bells_of_the_table" {
+    // away from the wrap the bells can be summed without wrapping the distance
+    let i = 0u64
+    while i < 81u64 {
+        let ph = 0.1 + 0.01 * i.to_f64()
+        let want = bell(ph, 0.18, 0.025, 0.15) + bell(ph, 0.335, 0.008, -0.12) + bell(ph, 0.36, 0.011, 1.0) + bell(ph, 0.385, 0.009, -0.25) + bell(ph, 0.58, 0.045, 0.30)
+        assert example.rack.testkit.approx(example.rack.mod_ek.wave(ph, 1.0, 0.0), want, 1.0e-9)
+        // ws scales every width
+        let want2 = bell(ph, 0.18, 0.05, 0.15) + bell(ph, 0.335, 0.016, -0.12) + bell(ph, 0.36, 0.022, 1.0) + bell(ph, 0.385, 0.018, -0.25) + bell(ph, 0.58, 0.09, 0.30)
+        assert example.rack.testkit.approx(example.rack.mod_ek.wave(ph, 2.0, 0.0), want2, 1.0e-6)
+        i = i + 1u64
+    }
+    // the centres of the wide waves: P = 0.15, T = 0.30
+    assert example.rack.testkit.approx(example.rack.mod_ek.wave(0.18, 1.0, 0.0), 0.15, 1.0e-6)
+    assert example.rack.testkit.approx(example.rack.mod_ek.wave(0.58, 1.0, 0.0), 0.30, 1.0e-5)
+    // the baseline between the waves is 0
+    assert std.f64.abs(example.rack.mod_ek.wave(0.0, 1.0, 0.0)) < 1.0e-9
+    assert std.f64.abs(example.rack.mod_ek.wave(0.27, 1.0, 0.0)) < 1.0e-3
+    assert std.f64.abs(example.rack.mod_ek.wave(0.85, 1.0, 0.0)) < 1.0e-6
+}
+
+test "ek_wave_r_peak_is_0_994_at_phase_0_3599" {
+    // at the centre of R: 1 − 0.12 · exp(−0.5 · (0.025 / 0.008)²) − 0.25 · exp(−0.5 · (0.025 / 0.009)²)
+    //                   = 1 − 0.12 · 0.00758 − 0.25 · 0.02111 = 0.99381
+    assert example.rack.testkit.approx(example.rack.mod_ek.wave(0.36, 1.0, 0.0), 0.99381, 2.0e-5)
+    let (mx, amx, mn, amn, mean) = scan(1.0, 0.0)
+    assert example.rack.testkit.approx(mx, 0.99391, 2.0e-5)
+    assert example.rack.testkit.approx(amx, 0.35986, 2.0e-5)
+    // the S wave: −0.25 lifted by the flank of R
+    assert example.rack.testkit.approx(mn, -0.19729, 2.0e-5)
+    assert example.rack.testkit.approx(amn, 0.38807, 2.0e-5)
+    let _ = mean
+    // WIDTH 0: the bells no longer overlap, R reaches 1 and S −0.25
+    let (mx0, amx0, mn0, amn0, mean0) = scan(0.5, 0.0)
+    assert example.rack.testkit.approx(mx0, 1.0, 1.0e-6) && example.rack.testkit.approx(amx0, 0.36, 2.0e-5)
+    assert example.rack.testkit.approx(mn0, -0.24997, 2.0e-5) && example.rack.testkit.approx(amn0, 0.385, 2.0e-5)
+    let _ = mean0
+    // WIDTH 100: Q and S eat into R and vanish as dips
+    let (mx2, amx2, mn2, amn2, mean2) = scan(2.0, 0.0)
+    assert example.rack.testkit.approx(mx2, 0.88708, 2.0e-5) && example.rack.testkit.approx(amx2, 0.35862, 2.0e-5)
+    assert mn2 > 0.0 && mn2 < 1.0e-3
+    let _ = amn2
+    let _ = mean2
+}
+
+test "ek_wave_mean_is_0_0628_at_width_50_and_scales_with_the_width" {
+    // ∫ of a bell = A · s · sqrt(2π): sqrt(2π) · (0.15·0.025 − 0.12·0.008 + 1·0.011 − 0.25·0.009 + 0.30·0.045) = 2.50663 · 0.02504
+    let area = std.f64.sqrt(example.rack.dsp.TAU) * (0.15 * 0.025 - 0.12 * 0.008 + 1.0 * 0.011 - 0.25 * 0.009 + 0.30 * 0.045)
+    assert example.rack.testkit.approx(area, 0.062766, 1.0e-6)
+    let (mx, amx, mn, amn, mean) = scan(1.0, 0.0)
+    assert example.rack.testkit.approx(mean, 0.062766, 1.0e-6)
+    let (mx0, amx0, mn0, amn0, mean0) = scan(0.5, 0.0)
+    assert example.rack.testkit.approx(mean0, 0.031383, 1.0e-6)
+    let (mx2, amx2, mn2, amn2, mean2) = scan(2.0, 0.0)
+    assert example.rack.testkit.approx(mean2, 0.125532, 1.0e-6)
+    let _ = mx + amx + mn + amn + mx0 + amx0 + mn0 + amn0 + mx2 + amx2 + mn2 + amn2
+}
+
+test "ek_wave_wraps_the_distance_so_the_beat_is_periodic" {
+    let phs = [0.0f64, 0.05, 0.36, 0.58, 0.9, 0.999]
+    let k = 0u64
+    while k < 6u64 {
+        let w = example.rack.mod_ek.wave(phs[k], 2.0, 0.2)
+        assert example.rack.testkit.approx(example.rack.mod_ek.wave(phs[k] + 1.0, 2.0, 0.2), w, 1.0e-12)
+        assert example.rack.testkit.approx(example.rack.mod_ek.wave(phs[k] - 1.0, 2.0, 0.2), w, 1.0e-12)
+        k = k + 1u64
+    }
+    // with wide bells the tail of T reaches over the wrap: w(0) is its two neighbours' tails, continuous
+    let a = example.rack.mod_ek.wave(0.999999, 1.0, 0.1875)
+    let b = example.rack.mod_ek.wave(0.0, 1.0, 0.1875)
+    assert std.f64.abs(a - b) < 1.0e-5
+    assert b > 0.2                                                  // measured 0.2226: no baseline at fs / 8
+    // a bell alone: T (σ = 0.2) seen from φ = 0.08 is 0.5 away, on either side
+    let far = example.rack.mod_ek.wave(0.08, 1.0, 0.2)
+    assert far > 0.30 * std.f64.exp(-0.5 * 2.5 * 2.5)
+}
+
+test "ek_wave_sigma_min_widens_the_narrow_bells_only" {
+    // σ_min = 0.03125 (1 kHz at 48 kHz): P, Q, R, S get 0.03125, T keeps 0.045
+    let ph = 0.36
+    let s = 0.03125
+    let want = bell(ph, 0.18, s, 0.15) + bell(ph, 0.335, s, -0.12) + bell(ph, 0.36, s, 1.0) + bell(ph, 0.385, s, -0.25) + bell(ph, 0.58, 0.045, 0.30)
+    assert example.rack.testkit.approx(example.rack.mod_ek.wave(ph, 1.0, s), want, 1.0e-12)
+    // = 1 − 0.37 · exp(−0.5 · 0.8²) = 1 − 0.37 · 0.72615 = 0.7313
+    assert example.rack.testkit.approx(want, 0.7313, 2.0e-4)
+    let (mx, amx, mn, amn, mean) = scan(1.0, s)
+    assert example.rack.testkit.approx(mx, 0.73447, 2.0e-5) && example.rack.testkit.approx(amx, 0.3574, 1.0e-4)
+    // the spike is lower, T is not: 0.734 against 0.300 (0.994 against 0.300 at low rates)
+    assert example.rack.testkit.approx(example.rack.mod_ek.wave(0.58, 1.0, s), 0.30, 1.0e-6)
+    // the mean grows, because the positive R gains more area than Q and S: 0.0949
+    assert example.rack.testkit.approx(mean, 0.09494, 2.0e-5)
+    let _ = mn + amn
+    // a σ_min below every width changes nothing
+    assert example.rack.mod_ek.wave(0.37, 1.0, 0.003) == example.rack.mod_ek.wave(0.37, 1.0, 0.0)
+    // ws = 2: Q (0.016) is below 0.02, the others are not
+    let want2 = bell(0.34, 0.18, 0.05, 0.15) + bell(0.34, 0.335, 0.02, -0.12) + bell(0.34, 0.36, 0.022, 1.0) + bell(0.34, 0.385, 0.02, -0.25) + bell(0.34, 0.58, 0.09, 0.30)
+    assert example.rack.testkit.approx(example.rack.mod_ek.wave(0.34, 2.0, 0.02), want2, 1.0e-12)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------------------------
+
+test "ek_rate_maps_to_half_a_hertz_times_2_to_the_11_u_and_the_display_shows_bpm" {
+    let s = example.rack.mod_ek.State.new(FS)
+    // before audio has run: the default RATE 10 = 0.5 · 2^1.1 = 1.0718 Hz = 64.3 BPM, b = 1, not flat
+    let d0 = s.display()
+    assert near(d0[0], 64.306, 0.01) && d0[1] == 1.0f32 && d0[2] == 0.0f32 && d0[3] == 0.0f32
+    let io = io_with(0.0f32, 50.0f32, 0.0f32)
+    s.step(mut io)
+    assert near(s.display()[0], 30.0, 1.0e-4)                       // 0.5 Hz
+    example.rack.testkit.set_k(mut io, EK, RATE, 100.0f32)
+    s.step(mut io)
+    assert near(s.display()[0], 61440.0, 0.01)                      // 1024 Hz
+    example.rack.testkit.set_k(mut io, EK, RATE, 10.0f32)
+    s.step(mut io)
+    assert near(s.display()[0], 64.306, 0.01)
+    assert example.rack.testkit.approx(example.rack.mod_ek.rate_hz(0.1, 0.0, FS), 1.07177, 1.0e-5)
+}
+
+test "ek_v_oct_tracks_one_volt_per_octave_and_the_rate_is_clamped" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(50.0f32, 50.0f32, 0.0f32)                      // 0.5 · 2^5.5 = 22.627 Hz
+    let f0 = 0.5 * std.f64.exp2(5.5)
+    s.step(mut io)
+    assert near(s.display()[0], 60.0 * f0, 0.01)
+    let volts = [-5.0f32, -2.0f32, -1.0f32, 1.0f32, 2.0f32, 4.0f32]
+    let k = 0u64
+    while k < 6u64 {
+        io.v[VOCT] = volts[k]
+        s.step(mut io)
+        let want = 60.0 * f0 * std.f64.exp2(volts[k].to_f64())
+        assert near(s.display()[0], want, want * 1.0e-6)
+        k = k + 1u64
+    }
+    // upper limit fs / 8: RATE 100 with +5 V would be 32768 Hz
+    example.rack.testkit.set_k(mut io, EK, RATE, 100.0f32)
+    io.v[VOCT] = 5.0f32
+    s.step(mut io)
+    assert near(s.display()[0], 60.0 * 6000.0, 0.5)
+    let s44 = example.rack.mod_ek.State.new(44100.0)
+    s44.step(mut io)
+    assert near(s44.display()[0], 60.0 * 5512.5, 0.5)
+    // lower limit 0.05 Hz: RATE 0 with −5 V would be 0.0156 Hz
+    example.rack.testkit.set_k(mut io, EK, RATE, 0.0f32)
+    io.v[VOCT] = -5.0f32
+    s.step(mut io)
+    assert near(s.display()[0], 3.0, 1.0e-5)
+}
+
+/// Samples from one wrap of PHASE to the next, measured over `beats` beats.
+/// Returns (shortest, longest, total samples of the measured beats).
+priv fn beat_lengths(mut s: example.rack.mod_ek.State, mut io: example.rack.engine.Io, beats: u64) -> (u64, u64, u64) {
+    let shortest = 1000000000u64
+    let longest = 0u64
+    let total = 0u64
+    let len = 0u64
+    let seen = 0u64
+    let prev = io.o[PHASE]
+    while seen <= beats {
+        s.step(mut io)
+        len = len + 1u64
+        if io.o[PHASE] < prev {
+            if seen > 0u64 {
+                if len < shortest { shortest = len }
+                if len > longest { longest = len }
+                total = total + len
+            }
+            seen = seen + 1u64
+            len = 0u64
+        }
+        prev = io.o[PHASE]
+    }
+    (shortest, longest, total)
+}
+
+test "ek_v_oct_halves_and_doubles_the_measured_period" {
+    // RATE 60: f = 0.5 · 2^6.6 = 48.503 Hz, 989.63 samples per beat
+    let per = FS / (0.5 * std.f64.exp2(6.6000001))
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    let (a, b, total) = beat_lengths(mut s, mut io, 200u64)
+    assert example.rack.testkit.approx(total.to_f64() / 200.0, per, 0.01)
+    assert a == 989u64 && b == 990u64
+    io.v[VOCT] = 1.0f32
+    let (a1, b1, total1) = beat_lengths(mut s, mut io, 200u64)
+    assert example.rack.testkit.approx(total1.to_f64() / 200.0, per / 2.0, 0.01)
+    assert a1 == 494u64 && b1 == 495u64
+    io.v[VOCT] = -1.0f32
+    let (a2, b2, total2) = beat_lengths(mut s, mut io, 200u64)
+    assert example.rack.testkit.approx(total2.to_f64() / 200.0, per * 2.0, 0.02)
+    assert a2 == 1979u64 && b2 == 1980u64
+    io.v[VOCT] = 3.0f32
+    let (a3, b3, total3) = beat_lengths(mut s, mut io, 400u64)
+    assert example.rack.testkit.approx(total3.to_f64() / 400.0, per / 8.0, 0.01)
+    let _ = a3 + b3
+}
+
+test "ek_width_maps_to_a_factor_of_0_5_to_2" {
+    // OUT follows 5 · w(φ, ws): the extremes over whole beats identify ws
+    let widths = [0.0f32, 50.0f32, 100.0f32]
+    let peaks = [5.0f64, 4.9695, 4.4354]                               // 5 · 1.00000, 5 · 0.99391, 5 · 0.88708
+    let lows = [-1.2498f64, -0.9865, 0.0]                              // 5 · −0.24997, 5 · −0.19729, baseline
+    let k = 0u64
+    while k < 3u64 {
+        let s = example.rack.mod_ek.State.new(FS)
+        let io = io_with(40.0f32, widths[k], 0.0f32)                // 10.56 Hz, 4547 samples per beat
+        let mx = -99.0f32
+        let mn = 99.0f32
+        let i = 0u64
+        while i < 20000u64 {
+            s.step(mut io)
+            if io.o[OUT] > mx { mx = io.o[OUT] }
+            if io.o[OUT] < mn { mn = io.o[OUT] }
+            i = i + 1u64
+        }
+        assert near(mx, peaks[k], 2.0e-3)
+        assert near(mn, lows[k], 2.0e-3)
+        k = k + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Algorithm
+// ---------------------------------------------------------------------------------------------
+
+test "ek_out_is_5_w_of_the_phase_and_phase_is_10_phi" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    let f = 0.5 * std.f64.exp2(11.0 * io.u[RATE].to_f64())
+    let phi = 0.0
+    let mx = -99.0f32
+    let at = 0.0
+    let i = 0u64
+    while i < 5000u64 {
+        s.step(mut io)
+        // step 3: the phase advances by f / fs before the outputs are written
+        phi = phi + f / FS
+        if phi >= 1.0 { phi = phi - 1.0 }
+        assert example.rack.testkit.approx(s.phi, phi, 1.0e-9)
+        assert near(io.o[PHASE], 10.0 * phi, 1.0e-5)
+        assert io.o[PHASE] >= 0.0f32 && io.o[PHASE] < 10.0f32
+        assert near(io.o[OUT], 5.0 * example.rack.mod_ek.wave(phi, 1.0, 1.5 * f / FS), 1.0e-5)
+        assert io.trace[0] == io.o[OUT]
+        if io.o[OUT] > mx {
+            mx = io.o[OUT]
+            at = phi
+        }
+        i = i + 1u64
+    }
+    // the R spike: +4.97 V at φ = 0.360 (the grid of 990 samples per beat is 0.001 wide)
+    assert near(mx, 4.9695, 2.0e-3)
+    assert example.rack.testkit.approx(at, 0.35986, 1.0e-3)
+}
+
+test "ek_beat_is_high_from_phase_0_32_to_0_40_once_per_beat" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    let high = 0u64
+    let rises = 0u64
+    let wraps = 0u64
+    let peak_in_beat = true
+    let prev = 0.0f32
+    let prev_ph = 0.0f32
+    let n = 989631u64                                               // 1000 beats of 989.63 samples
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        let want = s.phi >= 0.32 && s.phi < 0.40
+        assert io.o[BEAT] == (if want { 10.0f32 } else { 0.0f32 })
+        if io.o[BEAT] == 10.0f32 { high = high + 1u64 }
+        if io.o[BEAT] == 10.0f32 && prev == 0.0f32 { rises = rises + 1u64 }
+        if io.o[PHASE] < prev_ph { wraps = wraps + 1u64 }
+        // the whole spike above +1 V lies inside the gate
+        if io.o[OUT] > 1.0f32 && s.phi < 0.45 && io.o[BEAT] != 10.0f32 { peak_in_beat = false }
+        prev = io.o[BEAT]
+        prev_ph = io.o[PHASE]
+        i = i + 1u64
+    }
+    assert rises == 1000u64 && wraps == 1000u64
+    assert example.rack.testkit.approx(high.to_f64() / n.to_f64(), 0.08, 1.0e-4)
+    assert peak_in_beat
+}
+
+test "ek_arrhy_0_every_beat_has_the_set_length_and_none_is_dropped" {
+    let s = example.rack.mod_ek.State.new(FS)
+    s.reset(3u32)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    let per = FS / s.f
+    let r = example.rack.dsp.Rng.for_module("ek", 3u32, 0u32)
+    let beats = 0u64
+    let prev_ph = 0.0f32
+    let start = 0u64
+    let i = 0u64
+    while beats < 2000u64 {
+        s.step(mut io)
+        if i == 0u64 { per = FS / s.f }
+        assert s.b == 1.0 && s.mf == 1.0
+        if io.o[PHASE] < prev_ph {
+            // a new beat: the generator is drawn twice even though ARRHY is 0
+            let _ = r.rnd2()
+            let _ = r.rnd()
+            assert s.rng.x == r.x
+            let len = i - start
+            if beats > 0u64 { assert len == 989u64 || len == 990u64 }
+            start = i
+            beats = beats + 1u64
+        }
+        prev_ph = io.o[PHASE]
+        i = i + 1u64
+    }
+    // 2000 beats took 2000 · 989.63 samples
+    assert example.rack.testkit.approx((i - 1u64).to_f64(), 2000.0 * per, 1.5)
+    assert example.rack.testkit.approx(per, 989.63, 0.01)
+    // the default RATE 10: 44785.6 samples (1.0718 Hz)
+    let s2 = example.rack.mod_ek.State.new(FS)
+    let io2 = io_with(10.0f32, 50.0f32, 0.0f32)
+    let (a, b, total) = beat_lengths(mut s2, mut io2, 4u64)
+    assert a >= 44785u64 && b <= 44786u64
+    assert example.rack.testkit.approx(total.to_f64() / 4.0, 44785.58, 0.3)
+}
+
+test "ek_arrhy_100_beats_are_0_6_to_1_4_periods_long_and_12_percent_are_dropped" {
+    let s = example.rack.mod_ek.State.new(FS)
+    s.reset(1u32)
+    let io = io_with(60.0f32, 50.0f32, 100.0f32)
+    s.step(mut io)
+    let per = FS / s.f
+    let r = example.rack.dsp.Rng.for_module("ek", 1u32, 0u32)
+    let beats = 0u64
+    let dropped = 0u64
+    let shortest = 9.0
+    let longest = 0.0
+    let sum = 0.0
+    let below = 0u64
+    let above = 0u64
+    let prev_ph = io.o[PHASE]
+    let len = 1u64
+    let mf = 1.0
+    let b = 1.0f64
+    let n = 5000u64
+    while beats < n {
+        s.step(mut io)
+        if io.o[PHASE] < prev_ph {
+            // the beat that just ended was mf periods long
+            if beats > 0u64 {
+                let ratio = len.to_f64() / per
+                // the phase left over from the beat before counts at the new rate: up to 1.4 / 0.6 samples
+                assert std.f64.abs(len.to_f64() - mf * per) < 2.5
+                if ratio < shortest { shortest = ratio }
+                if ratio > longest { longest = ratio }
+                if ratio < 0.8 { below = below + 1u64 }
+                if ratio > 1.2 { above = above + 1u64 }
+                sum = sum + ratio
+            }
+            // "new beat": r1 = rnd2() sets the length, r2 = rnd() drops the beat
+            mf = 1.0 + 0.4 * r.rnd2()
+            b = if r.rnd() < 0.12 { 0.0f64 } else { 1.0f64 }
+            assert example.rack.testkit.approx(s.mf, mf, 1.0e-12) && s.b == b
+            if b == 0.0 { dropped = dropped + 1u64 }
+            beats = beats + 1u64
+            len = 0u64
+        }
+        // a dropped beat: OUT stays at 0 V and BEAT stays low; the display shows b
+        if s.b == 0.0 {
+            assert io.o[OUT] == 0.0f32 && io.o[BEAT] == 0.0f32 && io.trace[0] == 0.0f32
+            assert s.display()[1] == 0.0f32
+        } else {
+            assert io.o[BEAT] == (if s.phi >= 0.32 && s.phi < 0.40 { 10.0f32 } else { 0.0f32 })
+        }
+        prev_ph = io.o[PHASE]
+        len = len + 1u64
+    }
+    // measured with seed 1: 0.601 … 1.401, mean 1.004, 598 of 5000 dropped
+    assert shortest >= 0.598 && shortest < 0.62
+    assert longest > 1.38 && longest <= 1.402
+    assert example.rack.testkit.approx(sum / (n - 1u64).to_f64(), 1.0, 0.02)
+    // uniform: a quarter of the beats in each outer quarter of the range
+    assert below > 1100u64 && below < 1400u64 && above > 1100u64 && above < 1400u64
+    // 12 % ± 4 σ (σ = 0.46 %)
+    let frac = dropped.to_f64() / n.to_f64()
+    assert frac > 0.10 && frac < 0.14
+    // the set rate on the display does not move with the irregularity
+    assert near(s.display()[0], 60.0 * FS / per, 0.01)
+}
+
+test "ek_arrhy_50_halves_the_spread_and_the_drop_rate" {
+    let s = example.rack.mod_ek.State.new(FS)
+    s.reset(1u32)
+    let io = io_with(70.0f32, 50.0f32, 50.0f32)                     // 103.97 Hz, 461.7 samples
+    s.step(mut io)
+    let per = FS / s.f
+    let dropped = 0u64
+    let beats = 0u64
+    let shortest = 9.0
+    let longest = 0.0
+    let prev_ph = io.o[PHASE]
+    let len = 1u64
+    while beats < 5000u64 {
+        s.step(mut io)
+        if io.o[PHASE] < prev_ph {
+            if beats > 0u64 {
+                let ratio = len.to_f64() / per
+                if ratio < shortest { shortest = ratio }
+                if ratio > longest { longest = ratio }
+            }
+            if s.b == 0.0 { dropped = dropped + 1u64 }
+            beats = beats + 1u64
+            len = 0u64
+        }
+        prev_ph = io.o[PHASE]
+        len = len + 1u64
+    }
+    assert shortest >= 0.795 && shortest < 0.82 && longest > 1.18 && longest <= 1.205
+    let frac = dropped.to_f64() / 5000.0
+    assert frac > 0.045 && frac < 0.075                             // 6 % ± 4 σ
+}
+
+test "ek_the_patch_seed_selects_the_irregular_rhythm" {
+    let a = example.rack.mod_ek.State.new(FS)
+    let b = example.rack.mod_ek.State.new(FS)
+    let c = example.rack.mod_ek.State.new(FS)
+    a.reset(11u32)
+    b.reset(11u32)
+    c.reset(12u32)
+    let ioa = io_with(90.0f32, 50.0f32, 100.0f32)
+    let iob = io_with(90.0f32, 50.0f32, 100.0f32)
+    let ioc = io_with(90.0f32, 50.0f32, 100.0f32)
+    let differs = false
+    let i = 0u64
+    while i < 50000u64 {
+        a.step(mut ioa)
+        b.step(mut iob)
+        c.step(mut ioc)
+        assert ioa.o[OUT] == iob.o[OUT] && ioa.o[PHASE] == iob.o[PHASE] && ioa.o[BEAT] == iob.o[BEAT]
+        if ioa.o[PHASE] != ioc.o[PHASE] { differs = true }
+        i = i + 1u64
+    }
+    assert differs
+    // a reset restores φ = 0, mf = 1, b = 1 and the generator
+    let last = ioa.o[PHASE]
+    a.reset(11u32)
+    assert a.phi == 0.0 && a.mf == 1.0 && a.b == 1.0
+    i = 0u64
+    while i < 50000u64 {
+        a.step(mut ioa)
+        i = i + 1u64
+    }
+    assert ioa.o[PHASE] == last
+}
+
+test "ek_flat_stops_the_heart_holds_the_phase_and_resumes_where_it_was" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    example.rack.testkit.patch_in(mut io, FLAT, 0.0f32)
+    // stop inside the QRS spike: 350 samples = φ 0.354
+    let i = 0u64
+    while i < 350u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert io.o[OUT] > 3.0f32 && io.o[BEAT] == 10.0f32
+    let held = io.o[PHASE]
+    let phi = s.phi
+    let x = s.rng.x
+    io.v[FLAT] = 10.0f32
+    i = 0u64
+    while i < 20000u64 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32 && io.o[BEAT] == 0.0f32 && io.trace[0] == 0.0f32
+        assert io.o[PHASE] == held
+        i = i + 1u64
+    }
+    assert s.phi == phi && s.rng.x == x                             // no beats, no draws
+    assert s.display()[2] == 1.0f32
+    // 1.5 V is inside the hysteresis band: still flat
+    io.v[FLAT] = 1.5f32
+    s.step(mut io)
+    assert io.o[OUT] == 0.0f32 && s.display()[2] == 1.0f32
+    // released: the beat goes on from the held phase
+    io.v[FLAT] = 0.0f32
+    s.step(mut io)
+    assert s.display()[2] == 0.0f32
+    assert example.rack.testkit.approx(s.phi, phi + s.f / FS, 1.0e-12)
+    assert io.o[OUT] > 3.0f32 && io.o[BEAT] == 10.0f32
+}
+
+test "ek_sync_edge_starts_a_new_beat_at_once" {
+    let s = example.rack.mod_ek.State.new(FS)
+    s.reset(5u32)
+    let io = io_with(60.0f32, 50.0f32, 100.0f32)
+    example.rack.testkit.patch_in(mut io, SYNC, 0.0f32)
+    let r = example.rack.dsp.Rng.for_module("ek", 5u32, 0u32)
+    let i = 0u64
+    while i < 500u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert s.phi > 0.4 && s.rng.x == r.x                            // still in the first beat, nothing drawn
+    io.v[SYNC] = 10.0f32
+    s.step(mut io)
+    // φ ← 0, a new beat (two draws), then the phase advances by one sample of that beat
+    let mf = 1.0 + 0.4 * r.rnd2()
+    let b = if r.rnd() < 0.12 { 0.0 } else { 1.0 }
+    assert s.rng.x == r.x
+    assert example.rack.testkit.approx(s.mf, mf, 1.0e-12) && s.b == b
+    assert example.rack.testkit.approx(s.phi, s.f / (mf * FS), 1.0e-12)
+    assert near(io.o[PHASE], 10.0 * s.phi, 1.0e-6)
+    // held high: no further restart
+    i = 0u64
+    while i < 300u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert s.rng.x == r.x && s.phi > 0.2
+    // a second edge after a low
+    io.v[SYNC] = 0.0f32
+    s.step(mut io)
+    io.v[SYNC] = 2.5f32
+    s.step(mut io)
+    let mf2 = 1.0 + 0.4 * r.rnd2()
+    let _ = r.rnd()
+    assert s.rng.x == r.x
+    assert example.rack.testkit.approx(s.phi, s.f / (mf2 * FS), 1.0e-12)
+}
+
+test "ek_sync_at_arrhy_0_restarts_the_wave_so_the_spike_comes_0_36_periods_later" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    example.rack.testkit.patch_in(mut io, SYNC, 0.0f32)
+    let i = 0u64
+    while i < 700u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    io.v[SYNC] = 10.0f32
+    let mx = -9.0f32
+    let at = 0u64
+    i = 0u64
+    while i < 600u64 {
+        s.step(mut io)
+        if i == 0u64 { assert io.o[PHASE] < 0.02f32 }
+        if io.o[OUT] > mx {
+            mx = io.o[OUT]
+            at = i
+        }
+        i = i + 1u64
+    }
+    // 0.35986 · 989.63 = 356.1 samples after the edge (the edge sample itself is the first of the beat)
+    assert at == 355u64 || at == 356u64
+    assert near(mx, 4.9695, 2.0e-3)
+}
+
+test "ek_sync_edge_during_flat_is_consumed_and_ignored" {
+    let s = example.rack.mod_ek.State.new(FS)
+    s.reset(5u32)
+    let io = io_with(60.0f32, 50.0f32, 100.0f32)
+    example.rack.testkit.patch_in(mut io, SYNC, 0.0f32)
+    example.rack.testkit.patch_in(mut io, FLAT, 0.0f32)
+    let i = 0u64
+    while i < 300u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    let phi = s.phi
+    let x = s.rng.x
+    io.v[FLAT] = 10.0f32
+    s.step(mut io)
+    io.v[SYNC] = 10.0f32                                            // the edge arrives while flat
+    s.step(mut io)
+    s.step(mut io)
+    assert s.phi == phi && s.rng.x == x
+    // FLAT is released while SYNC is still high: no edge is left over, the beat continues
+    io.v[FLAT] = 0.0f32
+    s.step(mut io)
+    assert s.rng.x == x
+    assert example.rack.testkit.approx(s.phi, phi + s.f / FS, 1.0e-12)
+    // FLAT and SYNC rising in the same sample: flat wins, the edge is lost
+    io.v[SYNC] = 0.0f32
+    s.step(mut io)
+    let phi2 = s.phi
+    io.v[SYNC] = 10.0f32
+    io.v[FLAT] = 10.0f32
+    s.step(mut io)
+    io.v[FLAT] = 0.0f32
+    s.step(mut io)
+    assert s.rng.x == x
+    assert example.rack.testkit.approx(s.phi, phi2 + s.f / FS, 1.0e-12)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edge cases
+// ---------------------------------------------------------------------------------------------
+
+test "ek_out_has_a_mean_of_0_31_v_at_width_50_and_no_dc_blocker" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(60.0f32, 50.0f32, 0.0f32)
+    let sum = 0.0
+    let mn = 99.0f32
+    let mx = -99.0f32
+    let n = 989631u64                                               // 1000 beats
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        sum = sum + io.o[OUT].to_f64()
+        if io.o[OUT] < mn { mn = io.o[OUT] }
+        if io.o[OUT] > mx { mx = io.o[OUT] }
+        i = i + 1u64
+    }
+    // 5 · 0.062766 = 0.3138 V
+    assert example.rack.testkit.approx(sum / n.to_f64(), 0.3138, 0.001)
+    assert near(mn, -0.9865, 2.0e-3) && near(mx, 4.9695, 2.0e-3)
+    // the baseline between T and the next P is flat at 0 V: φ = 0.85 … 1.0 of a slow beat
+    let s2 = example.rack.mod_ek.State.new(FS)
+    let io2 = io_with(10.0f32, 50.0f32, 0.0f32)
+    i = 0u64
+    while i < 44000u64 {
+        s2.step(mut io2)
+        if i > 38500u64 { assert std.f32.abs(io2.o[OUT]) < 1.0e-4f32 }
+        i = i + 1u64
+    }
+}
+
+test "ek_at_1_khz_the_bells_are_1_5_samples_wide_and_the_spike_is_lower_against_t" {
+    // f = 1000 Hz: RATE 100 (1024 Hz) and V/OCT = log2(1000 / 1024)
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(100.0f32, 50.0f32, 0.0f32)
+    io.v[VOCT] = -0.0342150f32
+    let mx = -99.0f32
+    let mn = 99.0f32
+    let sum = 0.0
+    let n = 48000u64
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        // σ_min = 1.5 · f / fs = 0.03125 of a beat = 1.5 samples
+        assert near(io.o[OUT], 5.0 * example.rack.mod_ek.wave(s.phi, 1.0, 1.5 * s.f / FS), 1.0e-5)
+        if io.o[OUT] > mx { mx = io.o[OUT] }
+        if io.o[OUT] < mn { mn = io.o[OUT] }
+        sum = sum + io.o[OUT].to_f64()
+        i = i + 1u64
+    }
+    assert near(s.display()[0], 60000.0, 0.2)
+    // the spike: 5 · 0.7345 = 3.67 V instead of 4.97 V; the T wave still reaches 1.5 V
+    assert mx > 3.60f32 && mx < 3.68f32
+    assert example.rack.testkit.approx(5.0 * example.rack.mod_ek.wave(0.58, 1.0, 1.5 * s.f / FS), 1.5, 1.0e-4)
+    // Q and S no longer cut below the baseline, the mean rises to 0.47 V
+    assert mn > -0.08f32
+    assert example.rack.testkit.approx(sum / n.to_f64(), 5.0 * 0.09494, 0.01)
+}
+
+test "ek_aliasing_at_1024_hz_is_below_minus_90_db" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(100.0f32, 50.0f32, 0.0f32)
+    let n = 48000u64
+    let buf = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        buf[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    // harmonics 24 and 25 (24576 Hz, 25600 Hz) would fold to 23424 Hz and 22400 Hz
+    let fund = example.rack.testkit.tone_amplitude(buf[..], 1024.0, FS)
+    let a24 = example.rack.testkit.tone_amplitude(buf[..], 23424.0, FS)
+    let a25 = example.rack.testkit.tone_amplitude(buf[..], 22400.0, FS)
+    assert fund > 0.6 && fund < 0.68                                // measured 0.641 V
+    assert a24 < fund * 3.2e-5 && a25 < fund * 3.2e-5               // measured 8.7 µV and 2.9 µV
+}
+
+test "ek_at_the_rate_limit_fs_over_8_the_wave_stays_finite_and_positive" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = io_with(100.0f32, 50.0f32, 0.0f32)
+    io.v[VOCT] = 5.0f32
+    let mx = -99.0f32
+    let mn = 99.0f32
+    let rises = 0u64
+    let prev = 0.0f32
+    let i = 0u64
+    while i < 48000u64 {
+        s.step(mut io)
+        if io.o[OUT] > mx { mx = io.o[OUT] }
+        if io.o[OUT] < mn { mn = io.o[OUT] }
+        if io.o[BEAT] == 10.0f32 && prev == 0.0f32 { rises = rises + 1u64 }
+        prev = io.o[BEAT]
+        i = i + 1u64
+    }
+    // 8 samples per beat, σ_min = 0.1875: measured +0.74 … +4.41 V; BEAT still fires on every beat
+    assert mn > 0.7f32 && mn < 0.8f32 && mx > 4.3f32 && mx < 4.5f32
+    assert rises == 6000u64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_ek.State, mut io: example.rack.engine.Io, n: u64) -> bool {
+    let rng = example.rack.dsp.Rng.new(4242u32)
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[VOCT] = (20.0 * rng.rnd2()).to_f32()
+        io.v[SYNC] = if rng.rnd() < 0.01 { 10.0f32 } else { 0.0f32 }
+        if i % 700u64 == 0u64 {
+            io.v[FLAT] = if rng.rnd() < 0.2 { 10.0f32 } else { 0.0f32 }
+            example.rack.testkit.set_k(mut io, EK, RATE, (100.0 * rng.rnd()).to_f32())
+            example.rack.testkit.set_k(mut io, EK, WIDTH, (100.0 * rng.rnd()).to_f32())
+            example.rack.testkit.set_k(mut io, EK, ARR, (100.0 * rng.rnd()).to_f32())
+        }
+        s.step(mut io)
+        if !example.rack.testkit.is_finite(io.o[OUT]) || io.o[OUT] < -1.5f32 || io.o[OUT] > 5.0f32 { ok = false }
+        if io.o[BEAT] != 0.0f32 && io.o[BEAT] != 10.0f32 { ok = false }
+        if !(io.o[PHASE] >= 0.0f32 && io.o[PHASE] <= 10.0f32) { ok = false }
+        if !(s.phi >= 0.0 && s.phi < 1.0) { ok = false }
+        i = i + 1u64
+    }
+    ok
+}
+
+test "ek_extreme_inputs_stay_in_range_without_allocating" {
+    let s = example.rack.mod_ek.State.new(FS)
+    let io = example.rack.testkit.default_io(EK)
+    io.in_mask = 0x7u32
+    assert run_budget0(mut s, mut io, 400000u64)
+}
