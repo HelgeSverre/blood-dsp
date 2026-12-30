@@ -146,7 +146,7 @@ BloodPlatformView *blood_view_create(
     wc.lpfnWndProc = blood_wndproc;
     wc.hInstance = v->hinst;
     wc.lpszClassName = v->cls_name;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW((ULONG_PTR)IDC_ARROW));
     if (!RegisterClassW(&wc)) { free(v); return NULL; }
 
     v->hwnd = CreateWindowExW(

@@ -375,11 +375,11 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         case WM_SETCURSOR: {
             if (LOWORD(lParam) == HTCLIENT) {
-                LPCWSTR cid = IDC_ARROW;
-                if (g->last_cursor == BLOOD_CURSOR_HAND) cid = IDC_HAND;
-                else if (g->last_cursor == BLOOD_CURSOR_UP_DOWN) cid = IDC_SIZENS;
-                else if (g->last_cursor == BLOOD_CURSOR_LEFT_RIGHT) cid = IDC_SIZEWE;
-                else if (g->last_cursor == BLOOD_CURSOR_CROSSHAIR) cid = IDC_CROSS;
+                LPCWSTR cid = MAKEINTRESOURCEW((ULONG_PTR)IDC_ARROW);
+                if (g->last_cursor == BLOOD_CURSOR_HAND) cid = MAKEINTRESOURCEW((ULONG_PTR)IDC_HAND);
+                else if (g->last_cursor == BLOOD_CURSOR_UP_DOWN) cid = MAKEINTRESOURCEW((ULONG_PTR)IDC_SIZENS);
+                else if (g->last_cursor == BLOOD_CURSOR_LEFT_RIGHT) cid = MAKEINTRESOURCEW((ULONG_PTR)IDC_SIZEWE);
+                else if (g->last_cursor == BLOOD_CURSOR_CROSSHAIR) cid = MAKEINTRESOURCEW((ULONG_PTR)IDC_CROSS);
                 SetCursor(LoadCursorW(nullptr, cid));
                 return TRUE;
             }
@@ -400,7 +400,7 @@ static void ensure_win_class(void) {
     wc.style         = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = blood_win_wndproc;
     wc.hInstance     = GetModuleHandleW(nullptr);
-    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor       = LoadCursorW(nullptr, MAKEINTRESOURCEW((ULONG_PTR)IDC_ARROW));
     wc.lpszClassName = g_win_cls_name;
     if (RegisterClassW(&wc) != 0) g_win_cls_registered = true;
 }
