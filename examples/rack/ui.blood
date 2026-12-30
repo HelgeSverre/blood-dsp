@@ -49,6 +49,8 @@ pub const HIT_GAP_ADD: u32 = 14u32      // id = row, opt = hp0 of the gap
 pub const HIT_KEY: u32 = 15u32          // id = key index 0 … 60
 pub const HIT_WHEEL: u32 = 16u32        // id = 0 pitch, 1 mod
 pub const HIT_OCTAVE: u32 = 17u32       // opt = −1 / +1
+pub const HIT_MODULE: u32 = 18u32       // id = module type: the panel face, dragged to move the module
+pub const HIT_EMPTY: u32 = 19u32
 pub const HIT_PK_BACKDROP: u32 = 20u32
 pub const HIT_PK_PANEL: u32 = 21u32
 pub const HIT_PK_CLOSE: u32 = 22u32
@@ -103,6 +105,12 @@ pub struct RackUiState {
     pub drag_id: u32
     pub drag_start_y: f32
     pub drag_start_val: f64
+    /// Module move (section 14.4), valid while `drag_kind == HIT_MODULE`: pointer x minus the
+    /// panel's left edge at the press, the target position and whether the module fits there.
+    pub move_dx: f32
+    pub move_row: u64
+    pub move_hp0: u64
+    pub move_ok: bool
     /// The hit the pointer went down on (pressed look), `HIT_NONE` after the release.
     pub down_kind: u32
     pub down_id: u32
@@ -161,6 +169,10 @@ pub fn RackUiState.new() -> RackUiState {
         drag_id: 0u32
         drag_start_y: 0.0f32
         drag_start_val: 0.0
+        move_dx: 0.0f32
+        move_row: 0u64
+        move_hp0: 0u64
+        move_ok: false
         down_kind: HIT_NONE
         down_id: 0u32
         down_opt: 0i32
@@ -445,6 +457,7 @@ priv fn render_all(
         i = i + 1u64
     }
     render_cables(mut ui, patch)
+    render_move_ghost(mut ui, patch)
     render_header(mut ui, patch, telem)
     if ui.keys_shown {
         render_keybed(mut ui, patch, telem)
@@ -531,6 +544,8 @@ priv fn cursor_for(kind: u32) -> u32 {
     if kind == HIT_KNOB || kind == HIT_HEADER_KNOB || kind == HIT_WHEEL || kind == HIT_PK_SCROLL {
         return blood_dsp_ui.canvas.CURSOR_UP_DOWN
     }
+    // a panel face shows the default cursor until it is being dragged
+    if kind == HIT_MODULE { return blood_dsp_ui.canvas.CURSOR_ARROW }
     blood_dsp_ui.canvas.CURSOR_HAND
 }
 
@@ -556,7 +571,7 @@ pub fn RackUiState.build_canvas(
     std.sync.Shared.with(traces, { tb => render_all(mut ui, patch, telem, tb) })
 
     let kind = if ui.drag_kind != HIT_NONE { ui.drag_kind } else { ui.hover.kind }
-    ui.canvas.cursor = cursor_for(kind)
+    ui.canvas.cursor = if ui.drag_kind == HIT_MODULE { blood_dsp_ui.canvas.CURSOR_HAND } else { cursor_for(kind) }
     let h = ui.canvas.content_hash()
     if h == ui.last_hash { return false }
     ui.last_hash = h
@@ -659,6 +674,33 @@ priv fn load_default_patch(
     ui.status = "DEFAULT PATCH LOADED"
 }
 
+/// EMPTY (section 9): every module ejected and every cable removed; control values are kept.
+priv fn load_empty_rack(mut ui: RackUiState, mut patch: example.rack.patch.Patch) {
+    patch.load_empty()
+    ui.pending = -1i32
+    ui.focus_kind = HIT_NONE
+    ui.status = "RACK EMPTIED · ADD MODULE TO START"
+}
+
+/// Move gesture (section 14.4): the target follows the pointer, snapped to whole HP.
+priv fn move_drag(mut ui: RackUiState, patch: example.rack.patch.Patch, x: f32, y: f32) {
+    let ty = ui.drag_id.to_u64()
+    let (row, hp0) = example.rack.layout.move_target(x - ui.move_dx, y, example.rack.tables.MOD_HP[ty].to_u64())
+    ui.move_row = row
+    ui.move_hp0 = hp0
+    ui.move_ok = patch.can_move(ty, row, hp0)
+    ui.status = if ui.move_ok { "MOVE ${module_name(ty)} · ROW ${row + 1u64} · HP ${hp0}" } else { "NO ROOM FOR ${module_name(ty)} HERE" }
+}
+
+priv fn move_drop(mut ui: RackUiState, mut patch: example.rack.patch.Patch) {
+    let ty = ui.drag_id.to_u64()
+    if ui.move_ok && patch.move_to(ty, ui.move_row, ui.move_hp0) {
+        ui.status = "${module_name(ty)} MOVED"
+    } else if ui.status.len() > 0u64 {
+        ui.status = ""
+    }
+}
+
 /// Jack gestures of section 6.3.
 priv fn click_jack(mut ui: RackUiState, mut patch: example.rack.patch.Patch, is_output: bool, index: u64) {
     if is_output {
@@ -733,6 +775,7 @@ pub fn RackUiState.handle_pointer(
     if kind == blood_dsp_ui.canvas.PTR_UP {
         if ui.drag_kind == HIT_KEY { keys_release(mut ui) }
         if ui.drag_kind == HIT_WHEEL { wheel_release(mut ui, ui.drag_id) }
+        if ui.drag_kind == HIT_MODULE { move_drop(mut ui, mut patch) }
         ui.drag_kind = HIT_NONE
         ui.down_kind = HIT_NONE
         return
@@ -751,6 +794,8 @@ pub fn RackUiState.handle_pointer(
             keys_drag(mut ui, x, y)
         } else if ui.drag_kind == HIT_PK_SCROLL {
             picker_drag_thumb(mut ui, y)
+        } else if ui.drag_kind == HIT_MODULE {
+            move_drag(mut ui, patch, x, y)
         }
         return
     }
@@ -820,6 +865,21 @@ pub fn RackUiState.handle_pointer(
     }
     if hit.kind == HIT_JACK_IN {
         click_jack(mut ui, mut patch, false, hit.id.to_u64())
+        return
+    }
+    if hit.kind == HIT_MODULE {
+        if patch.slot_of(hit.id.to_u64()) is .Some(slot) {
+            ui.drag_kind = HIT_MODULE
+            ui.drag_id = hit.id
+            ui.move_dx = x - example.rack.layout.module_origin(slot).x
+            ui.move_row = slot.row.to_u64()
+            ui.move_hp0 = slot.hp0.to_u64()
+            ui.move_ok = true
+        }
+        return
+    }
+    if hit.kind == HIT_EMPTY {
+        load_empty_rack(mut ui, mut patch)
         return
     }
     if hit.kind == HIT_EJECT {

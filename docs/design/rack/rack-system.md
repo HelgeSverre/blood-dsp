@@ -405,9 +405,10 @@ Left to right. x is the left edge in canvas pixels.
 | TEMPO (`hd.bpm`) | 784 | Knob, 40 … 200 BPM, default 96. |
 | CABLES (`hd.op`) | 876 | Knob, 20 … 100 %, default 80. Opacity of the cable layer = value / 100. Visual only. |
 | SLACK (`hd.slack`) | 968 | Knob, 0 … 200 %, default 100. slack = value / 100 in the formulas of section 6.4. Visual only. |
-| ADD MODULE | 1072, width 110 | Opens the module picker with no targeted gap (section 15). |
-| UNPLUG ALL / CANCEL CABLE | 1188, width 100 | Section 6.3. |
-| DEFAULT PATCH | 1294, width 126 | Restores the built-in default state (section 13.5): the rack returns to the default module set and positions, every control of every module type returns to its default, the default 12 cables are restored, MUTATION's register returns to its initial pattern, the transport stops, pending = null, an open picker closes, keyboard octave, wheels and held note are reset. The KEYS setting (keyboard shown or hidden) is kept. Status: "DEFAULT PATCH LOADED". |
+| ADD MODULE | 1062, width 86 | Opens the module picker with no targeted gap (section 15). |
+| UNPLUG ALL / CANCEL CABLE | 1154, width 94 | Section 6.3. |
+| EMPTY | 1254, width 56 | Ejects every module and removes every cable, to build a rack from nothing. Control values and MUTATION's register stay stored for their types (section 5.4), pending = null. The keyboard, transport and KEYS setting are untouched. Status: "RACK EMPTIED · ADD MODULE TO START". |
+| DEFAULT PATCH | 1316, width 104 | Restores the built-in default state (section 13.5): the rack returns to the default module set and positions, every control of every module type returns to its default, the default 12 cables are restored, MUTATION's register returns to its initial pattern, the transport stops, pending = null, an open picker closes, keyboard octave, wheels and held note are reset. The KEYS setting (keyboard shown or hidden) is kept. Status: "DEFAULT PATCH LOADED". |
 
 Header knobs use the same gestures as panel knobs (section 5.2); their status text uses the module name "RACK".
 
@@ -834,7 +835,14 @@ Every module can be ejected, including PULSE and DRAIN. With DRAIN ejected the h
 
 ### 14.4 Moving a module
 
-There is no move gesture in version 1. A module is repositioned by ejecting it and mounting it again into another gap; its control values survive, its cables do not.
+A module is moved by dragging the bare face of its panel (any point that is not a control, jack, display or the eject tab).
+
+1. Press: the grab offset dx = pointer x − panel left edge is stored.
+2. Drag: the target is row = the row the pointer is in (boundary midway between the two rows), hp0 = round((pointer x − dx − 20) / 14) clamped to 0 … 100 − HP. The target fits when the module would overlap no other module there; its own current place counts as free.
+3. While dragging, the target is outlined above the cables: accent fill 22 % and 2 px accent border when it fits, red (#E84848) when it does not. The module stays drawn at its old place, dimmed 35 % with a white 50 % border. Status: "MOVE <NAME> · ROW <1|2> · HP <hp0>" or "NO ROOM FOR <NAME> HERE".
+4. Release: if the target fits and differs from the current place the module takes it. Status: "<NAME> MOVED". Otherwise nothing changes.
+
+A move keeps the module's cables, control values and DSP state: nothing is reset and the audio does not click. Only the evaluation order of section 7.1 can change, because it depends on rack position.
 
 ## 15. Module picker
 
