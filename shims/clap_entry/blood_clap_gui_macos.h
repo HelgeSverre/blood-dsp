@@ -20,7 +20,14 @@ extern "C" {
 
 typedef struct BloodClapGuiMac BloodClapGuiMac;
 
+typedef enum BloodClapGuiParamEventKind {
+    BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN = 0u,
+    BLOOD_CLAP_GUI_PARAM_VALUE         = 1u,
+    BLOOD_CLAP_GUI_PARAM_GESTURE_END   = 2u,
+} BloodClapGuiParamEventKind;
+
 typedef void (*BloodClapGuiMidiFn)(void *user_data, uint8_t status, uint8_t d1, uint8_t d2);
+typedef void (*BloodClapGuiParamFn)(void *user_data, uint32_t kind, uint32_t param_id, double value);
 
 BloodClapGuiMac *blood_clap_gui_mac_create(
     uint64_t            shared_handle,
@@ -30,9 +37,23 @@ BloodClapGuiMac *blood_clap_gui_mac_create(
     void               *midi_user_data
 );
 
+BloodClapGuiMac *blood_clap_gui_mac_create_ex(
+    uint64_t             shared_handle,
+    pthread_mutex_t     *shared_mutex,
+    const char          *plugin_name,
+    BloodClapGuiMidiFn   midi_cb,
+    void                *midi_user_data,
+    const uint32_t      *param_ids,
+    uint32_t             param_count,
+    BloodClapGuiParamFn  param_cb,
+    void                *param_user_data
+);
+
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *gui);
 
 bool blood_clap_gui_mac_get_size(BloodClapGuiMac *gui, uint32_t *out_w, uint32_t *out_h);
+bool blood_clap_gui_mac_get_logical_size(BloodClapGuiMac *gui, uint32_t *out_w, uint32_t *out_h);
+bool blood_clap_gui_mac_set_size(BloodClapGuiMac *gui, uint32_t w, uint32_t h);
 bool blood_clap_gui_mac_set_parent(BloodClapGuiMac *gui, void *parent_nsview);
 bool blood_clap_gui_mac_show(BloodClapGuiMac *gui);
 bool blood_clap_gui_mac_hide(BloodClapGuiMac *gui);

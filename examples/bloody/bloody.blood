@@ -7,12 +7,22 @@ namespace example.bloody
 pub const PARAM_COUNT: u32 = example.bloody.params.PARAM_COUNT
 pub const STATE_SCHEMA_VER: u32 = example.bloody.params.STATE_SCHEMA_VER
 
+priv const BLD2_MAGIC_0: u8 = 0x42u8 // 'B'
+priv const BLD2_MAGIC_1: u8 = 0x4Cu8 // 'L'
+priv const BLD2_MAGIC_2: u8 = 0x44u8 // 'D'
+priv const BLD2_MAGIC_3: u8 = 0x32u8 // '2'
+priv const BLD2_VERSION: u32 = 1u32
+priv const MAX_STR_BYTES: u64 = 32u64
+priv const MAX_USER_PRESETS: u64 = example.bloody.ui.MAX_USER_PRESETS
+priv const MAX_TOTAL_PRESETS: u64 = example.bloody.params.FACTORY_PRESET_COUNT.to_u64() + MAX_USER_PRESETS
+
 pub linear struct BloodyShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub tail_atomic: std.sync.Shared<std.sync.Atomic<u32>>
     pub telem_key: std.hot.BoxKey<example.bloody.params.BloodyTelemetry>
     pub telem_rx: blood_dsp_core.rt_sync.TripleReader<example.bloody.params.BloodyTelemetry>
     pub last_telem: example.bloody.params.BloodyTelemetry
+    pub ui_recall: example.bloody.ui.BloodyUiRecall
     pub ui: Vec<example.bloody.ui.BloodyUiState>
 }
 
@@ -50,6 +60,7 @@ pub fn create_pair() -> (BloodyShared, BloodyAudio) {
         telem_key: key
         telem_rx: move trx
         last_telem: example.bloody.params.BloodyTelemetry.empty()
+        ui_recall: example.bloody.ui.BloodyUiRecall.default_state()
         ui: Vec.new<example.bloody.ui.BloodyUiState>()
     }
     let audio_st = BloodyAudio {
@@ -65,8 +76,9 @@ pub fn create_pair() -> (BloodyShared, BloodyAudio) {
 }
 
 pub fn BloodyShared.destroy(move s: BloodyShared) {
-    let BloodyShared { store, tail_atomic, telem_key, telem_rx, last_telem: _, ui } = move s
+    let BloodyShared { store, tail_atomic, telem_key, telem_rx, last_telem: _, ui_recall, ui } = move s
     let _ = telem_key
+    let _ = move ui_recall
     let _ = move ui
     telem_rx.close_off_rt()
     store.release()
@@ -111,34 +123,458 @@ pub fn BloodyShared.tail_samples(s: BloodyShared) -> u32 {
     std.sync.Shared.with(s.tail_atomic, { t => t.load(std.sync.Ordering.Relaxed) })
 }
 
-pub fn encode_state_payload(s: BloodyShared) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(PARAM_COUNT.to_u64() * 4u64)
-    let i = 0u32
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+priv fn canon_f32(x: f32) -> f32 {
+    if !is_finite_f32(x) { return 0.0f32 }
+    if x == 0.0f32 { return 0.0f32 }
+    x
+}
+
+priv fn clamp_param_f32(id: u32, raw: f64) -> f32 {
+    let (mn, mx, def_v, _) = example.bloody.params.param_bounds_fast(id)
+    let v = if raw == raw && (raw - raw) == 0.0 {
+        blood_dsp_core.math.clamp_f64(raw, mn, mx)
+    } else {
+        def_v
+    }
+    canon_f32(v.to_f32())
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let u = v.to_u32()
+    out.push((u & 0xFFu32).to_u8())
+    out.push(((u >> 8u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    (b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    let u: u32 = if v >= 0i32 {
+        v.to_u32()
+    } else {
+        (0x1_0000_0000i64 + v.to_i64()).to_u32()
+    }
+    push_u32_le(mut out, u)
+}
+
+priv fn read_i32_le(b: [u8], at: u64) -> i32 {
+    let u = read_u32_le(b, at)
+    if u < 0x8000_0000u32 {
+        u.to_i32()
+    } else {
+        (u.to_i64() - 0x1_0000_0000i64).to_i32()
+    }
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, canon_f32(v).to_bits())
+}
+
+priv fn read_param_f32_checked(b: [u8], at: u64, id: u32) -> Option<f64> {
+    let bits = read_u32_le(b, at)
+    let f = std.f32.from_bits(bits)
+    if !is_finite_f32(f) { return .None }
+    let v = f.to_f64()
+    let (mn, mx, _, _) = example.bloody.params.param_bounds_fast(id)
+    if !(v >= mn && v <= mx) { return .None }
+    .Some(v)
+}
+
+priv fn push_len_str(mut out: Vec<u8>, s: str, max_bytes: u64) {
+    let n = if s.len() <= max_bytes { s.len() } else { max_bytes }
+    if n < s.len() {
+        while n > 0u64 && (s.byte(n) & 0xC0u8) == 0x80u8 {
+            n = n - 1u64
+        }
+    }
+    out.push(n.to_u8())
+    let i: u64 = 0u64
+    while i < n {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn read_len_str(b: [u8], mut off: u64, max_bytes: u64) -> Option<str> {
+    if off >= b.len() { return .None }
+    let n = b[off].to_u64()
+    off = off + 1u64
+    if n > max_bytes || off + n > b.len() { return .None }
+    if n == 0u64 { return .Some("") }
+    let bs = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        bs.push(b[off + i])
+        i = i + 1u64
+    }
+    off = off + n
+    try {
+        .Some(std.text.from_utf8(bs)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn encode_state_with_recall(
+    s: BloodyShared,
+    recall: example.bloody.ui.BloodyUiRecall,
+) -> Vec<u8> {
+    let active_f32: [f32; 51] = [0.0f32; 51]
+    let i: u32 = 0u32
     while i < PARAM_COUNT {
-        let v = match s.get_param_plain(i) { .Some(x) => x.to_f32(), .None => 0.0f32 }
-        let b = v.to_bits()
-        out.push((b & 0xFFu32).to_u8())
-        out.push(((b >> 8u32) & 0xFFu32).to_u8())
-        out.push(((b >> 16u32) & 0xFFu32).to_u8())
-        out.push(((b >> 24u32) & 0xFFu32).to_u8())
+        let plain = match s.get_param_plain(i) { .Some(x) => x, .None => 0.0 }
+        active_f32[i.to_u64()] = clamp_param_f32(i, plain)
         i = i + 1u32
     }
+
+    let buf_a = recall.buf_a
+    let buf_b = recall.buf_b
+    if !recall.morph_on {
+        i = 0u32
+        while i < PARAM_COUNT {
+            let nm_store = example.bloody.params.normalize_plain_fast(i, active_f32[i.to_u64()].to_f64())
+            if recall.ab_is_b {
+                let nm_buf = example.bloody.params.normalize_plain_fast(i, buf_b[i.to_u64()])
+                if std.f32.abs(nm_store - nm_buf) > 1.0e-5f32 {
+                    buf_b[i.to_u64()] = active_f32[i.to_u64()].to_f64()
+                }
+            } else {
+                let nm_buf = example.bloody.params.normalize_plain_fast(i, buf_a[i.to_u64()])
+                if std.f32.abs(nm_store - nm_buf) > 1.0e-5f32 {
+                    buf_a[i.to_u64()] = active_f32[i.to_u64()].to_f64()
+                }
+            }
+            i = i + 1u32
+        }
+    }
+
+    let fac_n = example.bloody.params.FACTORY_PRESET_COUNT.to_u64()
+    let user_n = if recall.user_presets.len() <= MAX_USER_PRESETS {
+        recall.user_presets.len()
+    } else {
+        MAX_USER_PRESETS
+    }
+    let total_n = fac_n + user_n
+    let fav_bytes = (total_n + 7u64) / 8u64
+
+    let est_cap = 204u64 + 8u64 + 15u64 + 33u64 + 408u64 + 2u64 + fav_bytes + 2u64 + user_n * 240u64
+    let out = Vec.with_capacity<u8>(est_cap)
+
+    // Part 1: exact 51 active f32 param values (204 bytes, legacy-compatible header)
+    i = 0u32
+    while i < PARAM_COUNT {
+        push_f32_le(mut out, active_f32[i.to_u64()])
+        i = i + 1u32
+    }
+
+    // Part 2: versioned "BLD2" v1 UI & preset recall extension block
+    out.push(BLD2_MAGIC_0)
+    out.push(BLD2_MAGIC_1)
+    out.push(BLD2_MAGIC_2)
+    out.push(BLD2_MAGIC_3)
+    push_u32_le(mut out, BLD2_VERSION)
+
+    let cur_preset = if recall.cur_preset.to_u64() < total_n { recall.cur_preset } else { 0u32 }
+    push_u32_le(mut out, cur_preset)
+
+    let flags: u8 = (if recall.ab_is_b { 1u8 } else { 0u8 })
+        | (if recall.morph_on { 2u8 } else { 0u8 })
+        | (if recall.quality_eco { 4u8 } else { 0u8 })
+        | (if recall.edited { 8u8 } else { 0u8 })
+    out.push(flags)
+
+    let mpct = if recall.morph_pct < 0i32 { 0i32 } else if recall.morph_pct > 100i32 { 100i32 } else { recall.morph_pct }
+    push_i32_le(mut out, mpct)
+
+    let oct = if recall.oct_shift < -2i32 { -2i32 } else if recall.oct_shift > 3i32 { 3i32 } else { recall.oct_shift }
+    push_i32_le(mut out, oct)
+
+    let locks_mask: u32 = 0u32
+    let li: u64 = 0u64
+    while li < 10u64 {
+        if recall.locks[li] {
+            locks_mask = locks_mask | (1u32 << li.to_u32())
+        }
+        li = li + 1u64
+    }
+    push_u16_le(mut out, locks_mask.to_u16())
+
+    push_len_str(mut out, recall.preset_name, MAX_STR_BYTES)
+
+    i = 0u32
+    while i < PARAM_COUNT {
+        push_f32_le(mut out, clamp_param_f32(i, buf_a[i.to_u64()]))
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < PARAM_COUNT {
+        push_f32_le(mut out, clamp_param_f32(i, buf_b[i.to_u64()]))
+        i = i + 1u32
+    }
+
+    push_u16_le(mut out, total_n.to_u16())
+    let bi: u64 = 0u64
+    while bi < fav_bytes {
+        let byte_v: u32 = 0u32
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            let idx = bi * 8u64 + bit
+            if idx < total_n && idx < recall.favorites.len() && recall.favorites[idx] {
+                byte_v = byte_v | (1u32 << bit.to_u32())
+            }
+            bit = bit + 1u64
+        }
+        out.push(byte_v.to_u8())
+        bi = bi + 1u64
+    }
+
+    push_u16_le(mut out, user_n.to_u16())
+    let ui_idx: u64 = 0u64
+    while ui_idx < user_n {
+        let up = recall.user_presets[ui_idx]
+        push_len_str(mut out, up.name, MAX_STR_BYTES)
+        push_len_str(mut out, up.tag, MAX_STR_BYTES)
+        i = 0u32
+        while i < PARAM_COUNT {
+            push_f32_le(mut out, clamp_param_f32(i, up.values[i.to_u64()]))
+            i = i + 1u32
+        }
+        ui_idx = ui_idx + 1u64
+    }
+
     out
 }
 
-pub fn decode_state_payload(s: BloodyShared, payload: [u8]) -> bool {
-    if payload.len() < PARAM_COUNT.to_u64() * 4u64 { return false }
-    let i = 0u32
+pub fn encode_state_payload(s: BloodyShared) -> Vec<u8> {
+    if s.ui.len() > 0u64 {
+        let recall = s.ui[0].export_recall()
+        encode_state_with_recall(s, recall)
+    } else {
+        encode_state_with_recall(s, s.ui_recall)
+    }
+}
+
+priv fn apply_decoded_state(
+    mut s: BloodyShared,
+    active_vals: [f64; 51],
+    move next_recall: example.bloody.ui.BloodyUiRecall,
+) {
+    let i: u32 = 0u32
     while i < PARAM_COUNT {
-        let off = i.to_u64() * 4u64
-        let bits = payload[off].to_u32()
-            | (payload[off + 1u64].to_u32() << 8u32)
-            | (payload[off + 2u64].to_u32() << 16u32)
-            | (payload[off + 3u64].to_u32() << 24u32)
-        let _ = s.set_param_plain(i, std.f32.from_bits(bits).to_f64())
+        let norm = example.bloody.params.normalize_plain_fast(i, active_vals[i.to_u64()])
+        std.sync.Shared.with(s.store, { st => st.set_normalized_from(i.to_u64(), norm, .StateRestore) })
         i = i + 1u32
     }
+    s.ui_recall = move next_recall
+    if s.ui.len() > 0u64 {
+        s.ui[0].apply_recall(s.ui_recall, s.store)
+    }
+}
+
+pub fn decode_state_payload(mut s: BloodyShared, payload: [u8]) -> bool {
+    let base_len = PARAM_COUNT.to_u64() * 4u64
+    if payload.len() < base_len { return false }
+
+    let active_vals: [f64; 51] = [0.0; 51]
+    let i: u32 = 0u32
+    while i < PARAM_COUNT {
+        match read_param_f32_checked(payload, i.to_u64() * 4u64, i) {
+            .Some(v) => active_vals[i.to_u64()] = v
+            .None => return false
+        }
+        i = i + 1u32
+    }
+
+    // Legacy 204-byte payload (100% backward-compatible)
+    if payload.len() == base_len {
+        let next_recall = example.bloody.ui.BloodyUiRecall.default_state()
+        next_recall.buf_a = active_vals
+        next_recall.buf_b = active_vals
+        apply_decoded_state(mut s, active_vals, move next_recall)
+        return true
+    }
+
+    // Versioned "BLD2" v1 extension block (validated atomically before mutating `s`)
+    let off = base_len
+    if payload.len() < off + 23u64 { return false }
+    if payload[off] != BLD2_MAGIC_0
+        || payload[off + 1u64] != BLD2_MAGIC_1
+        || payload[off + 2u64] != BLD2_MAGIC_2
+        || payload[off + 3u64] != BLD2_MAGIC_3
+    {
+        return false
+    }
+    off = off + 4u64
+
+    let ver = read_u32_le(payload, off)
+    off = off + 4u64
+    if ver != BLD2_VERSION { return false }
+
+    let cur_preset = read_u32_le(payload, off)
+    off = off + 4u64
+
+    let flags = payload[off]
+    off = off + 1u64
+    if (flags & 0xF0u8) != 0u8 { return false }
+    let ab_is_b = (flags & 0x01u8) != 0u8
+    let morph_on = (flags & 0x02u8) != 0u8
+    let quality_eco = (flags & 0x04u8) != 0u8
+    let edited = (flags & 0x08u8) != 0u8
+
+    let morph_pct = read_i32_le(payload, off)
+    off = off + 4u64
+    if morph_pct < 0i32 || morph_pct > 100i32 { return false }
+
+    let oct_shift = read_i32_le(payload, off)
+    off = off + 4u64
+    if oct_shift < -2i32 || oct_shift > 3i32 { return false }
+
+    let locks_mask = read_u16_le(payload, off).to_u32()
+    off = off + 2u64
+    if (locks_mask & 0xFC00u32) != 0u32 { return false }
+    let locks: [bool; 10] = [false; 10]
+    let li: u64 = 0u64
+    while li < 10u64 {
+        locks[li] = (locks_mask & (1u32 << li.to_u32())) != 0u32
+        li = li + 1u64
+    }
+
+    let preset_name = match read_len_str(payload, mut off, MAX_STR_BYTES) {
+        .Some(nm) => nm
+        .None => return false
+    }
+
+    if off + base_len * 2u64 > payload.len() { return false }
+    let buf_a: [f64; 51] = [0.0; 51]
+    i = 0u32
+    while i < PARAM_COUNT {
+        match read_param_f32_checked(payload, off + i.to_u64() * 4u64, i) {
+            .Some(v) => buf_a[i.to_u64()] = v
+            .None => return false
+        }
+        i = i + 1u32
+    }
+    off = off + base_len
+
+    let buf_b: [f64; 51] = [0.0; 51]
+    i = 0u32
+    while i < PARAM_COUNT {
+        match read_param_f32_checked(payload, off + i.to_u64() * 4u64, i) {
+            .Some(v) => buf_b[i.to_u64()] = v
+            .None => return false
+        }
+        i = i + 1u32
+    }
+    off = off + base_len
+
+    if off + 2u64 > payload.len() { return false }
+    let fav_count = read_u16_le(payload, off).to_u64()
+    off = off + 2u64
+    let fac_n = example.bloody.params.FACTORY_PRESET_COUNT.to_u64()
+    if fav_count < fac_n || fav_count > MAX_TOTAL_PRESETS { return false }
+    let fav_bytes = (fav_count + 7u64) / 8u64
+    if off + fav_bytes > payload.len() { return false }
+
+    let rem_bits = fav_count % 8u64
+    if rem_bits != 0u64 {
+        let last_b = payload[off + fav_bytes - 1u64].to_u32()
+        let pad_mask = (0xFFu32 << rem_bits.to_u32()) & 0xFFu32
+        if (last_b & pad_mask) != 0u32 { return false }
+    }
+
+    let favorites = Vec.with_capacity<bool>(fav_count)
+    let fi: u64 = 0u64
+    while fi < fav_count {
+        let b_val = payload[off + (fi / 8u64)].to_u32()
+        favorites.push(((b_val >> (fi % 8u64).to_u32()) & 1u32) != 0u32)
+        fi = fi + 1u64
+    }
+    off = off + fav_bytes
+
+    if off + 2u64 > payload.len() { return false }
+    let user_n = read_u16_le(payload, off).to_u64()
+    off = off + 2u64
+    if user_n > MAX_USER_PRESETS { return false }
+    if fav_count != fac_n + user_n { return false }
+    if cur_preset.to_u64() >= fac_n + user_n { return false }
+
+    let user_presets = Vec.with_capacity<example.bloody.params.BloodyPreset>(user_n)
+    let ui_idx: u64 = 0u64
+    while ui_idx < user_n {
+        let uname = match read_len_str(payload, mut off, MAX_STR_BYTES) {
+            .Some(nm) => nm
+            .None => return false
+        }
+        let utag = match read_len_str(payload, mut off, MAX_STR_BYTES) {
+            .Some(tg) => tg
+            .None => return false
+        }
+        if off + base_len > payload.len() { return false }
+        let uvals: [f64; 51] = [0.0; 51]
+        i = 0u32
+        while i < PARAM_COUNT {
+            match read_param_f32_checked(payload, off + i.to_u64() * 4u64, i) {
+                .Some(v) => uvals[i.to_u64()] = v
+                .None => return false
+            }
+            i = i + 1u32
+        }
+        off = off + base_len
+        user_presets.push(example.bloody.params.BloodyPreset {
+            name: uname
+            tag: utag
+            is_user: true
+            values: uvals
+        })
+        ui_idx = ui_idx + 1u64
+    }
+
+    if off != payload.len() { return false }
+
+    let next_recall = example.bloody.ui.BloodyUiRecall {
+        cur_preset: cur_preset
+        preset_name: preset_name
+        ab_is_b: ab_is_b
+        morph_on: morph_on
+        morph_pct: morph_pct
+        quality_eco: quality_eco
+        edited: edited
+        oct_shift: oct_shift
+        locks: locks
+        buf_a: buf_a
+        buf_b: buf_b
+        favorites: favorites
+        user_presets: user_presets
+    }
+    apply_decoded_state(mut s, active_vals, move next_recall)
     true
+}
+
+priv fn ensure_ui(mut s: BloodyShared) {
+    if s.ui.len() == 0u64 {
+        let ui = example.bloody.ui.BloodyUiState.new()
+        ui.apply_recall(s.ui_recall, s.store)
+        s.ui.push(move ui)
+    }
 }
 
 pub fn BloodyShared.poll_telemetry(mut s: BloodyShared) -> bool {
@@ -153,7 +589,7 @@ pub fn BloodyShared.poll_telemetry(mut s: BloodyShared) -> bool {
 }
 
 pub fn BloodyShared.gui_build_canvas(mut s: BloodyShared) -> bool {
-    if s.ui.len() == 0u64 { s.ui.push(example.bloody.ui.BloodyUiState.new()) }
+    ensure_ui(mut s)
     let _ = s.poll_telemetry()
     s.ui[0].tick_anim(0.0166667f32)
     s.ui[0].build_canvas(s.store, s.last_telem)
@@ -167,7 +603,7 @@ pub fn BloodyShared.gui_pointer(
     delta: f32,
     modifiers: u32,
 ) {
-    if s.ui.len() == 0u64 { s.ui.push(example.bloody.ui.BloodyUiState.new()) }
+    ensure_ui(mut s)
     if s.ui[0].canvas.cmds.len() == 0u64 {
         let _ = s.ui[0].build_canvas(s.store, s.last_telem)
     }
@@ -180,7 +616,7 @@ pub fn BloodyShared.gui_key(
     codepoint: u32,
     modifiers: u32,
 ) -> bool {
-    if s.ui.len() == 0u64 { s.ui.push(example.bloody.ui.BloodyUiState.new()) }
+    ensure_ui(mut s)
     s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
 }
 

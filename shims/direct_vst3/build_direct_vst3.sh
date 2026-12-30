@@ -3,7 +3,8 @@
 #
 # Packages `shims/direct_vst3/direct_vst3_shim.c` + compiled Blood staticlib
 # (+ optional macOS 2x Retina `IPlugView` via `blood_clap_gui_macos.m`) into a
-# standalone `.vst3` macOS bundle with ZERO C++ and ZERO `clap-wrapper`.
+# standalone `.vst3` macOS bundle with standard VST3 3.7.5+ `moduleinfo.json`,
+# ZERO C++ and ZERO `clap-wrapper`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -31,15 +32,28 @@ while [[ $# -gt 0 ]]; do
 done
 
 BUNDLE="$OUT_DIR/${NAME}.vst3"
-mkdir -p "$REPO_ROOT/build/gen" "$BUNDLE/Contents/MacOS"
+mkdir -p "$REPO_ROOT/build/gen" "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 HDR="$REPO_ROOT/build/gen/${SLUG}_direct_vst3_profile.h"
 python3 "$REPO_ROOT/tools/gen_plugin_meta.py" --manifest "$MANIFEST" --emit-c-header "$HDR"
 
+VST3_EMAIL="$(python3 - "$MANIFEST" <<'PY'
+import json, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(m.get("email", ""))
+PY
+)"
+
 if [[ "$HAS_GUI" -eq 1 ]]; then
   python3 "$REPO_ROOT/tools/embed_fonts.py" "$REPO_ROOT/build/gen/blood_default_fonts.h"
+  KEY_FLAG="-DBLOOD_UI_NO_KEY=1"
+  if nm -g "$CORE" 2>/dev/null | grep -q "blood_dsp_v1_gui_key"; then
+    KEY_FLAG="-DBLOOD_UI_KEY_INPUT=1"
+  fi
   "$BLOOD_CC" -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
     -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" -DBLOOD_RT_PREFIX="$PFX" \
-    -DBLOOD_DIRECT_VST3_HAS_GUI=1 \
+    -DBLOOD_VST3_EMAIL="\"${VST3_EMAIL}\"" \
+    -DBLOOD_DIRECT_VST3_HAS_GUI=1 "$KEY_FLAG" \
     -I "$REPO_ROOT/build/gen" -I "$REPO_ROOT/shims/include" \
     -I "$REPO_ROOT/shims/direct_vst3" -I "$REPO_ROOT/shims/ui_native" -I "$REPO_ROOT/shims/clap_entry" \
     "$REPO_ROOT/shims/direct_vst3/direct_vst3_shim.c" \
@@ -52,6 +66,7 @@ if [[ "$HAS_GUI" -eq 1 ]]; then
 else
   "$BLOOD_CC" -std=c11 -O2 -Wall -Wextra -Werror -bundle \
     -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" -DBLOOD_RT_PREFIX="$PFX" \
+    -DBLOOD_VST3_EMAIL="\"${VST3_EMAIL}\"" \
     -I "$REPO_ROOT/shims/include" -I "$REPO_ROOT/shims/direct_vst3" \
     "$REPO_ROOT/shims/direct_vst3/direct_vst3_shim.c" "$CORE" -lpthread -lm \
     -Wl,-exported_symbol,_GetPluginFactory -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit \
@@ -59,15 +74,24 @@ else
 fi
 
 printf 'BNDL????' > "$BUNDLE/Contents/PkgInfo"
-python3 - "$MANIFEST" "$BUNDLE/Contents/Info.plist" "$NAME" <<'PY'
-import json, sys
+python3 - "$MANIFEST" "$BUNDLE/Contents/Info.plist" "$BUNDLE/Contents/Resources/moduleinfo.json" "$NAME" <<'PY'
+import hashlib, json, sys
 from pathlib import Path
-m = json.loads(Path(sys.argv[1]).read_text())
-p0 = m["plugins"][0] if "plugins" in m else m
-nm = sys.argv[3]
+
+m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+plist_path = Path(sys.argv[2])
+modinfo_path = Path(sys.argv[3])
+nm = sys.argv[4]
+
+plugins = m["plugins"] if "plugins" in m else [m]
+p0 = plugins[0]
 bid = p0["id"] + ".direct.vst3"
 ver = p0.get("version", m.get("version", "0.1.0"))
-Path(sys.argv[2]).write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+vendor = p0.get("vendor", m.get("vendor", "Blood DSP"))
+url = p0.get("url", m.get("url", ""))
+email = p0.get("email", m.get("email", ""))
+
+plist_path.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -82,8 +106,58 @@ Path(sys.argv[2]).write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 </dict>
 </plist>
 """, encoding="utf-8")
+
+def cid_hex(p: dict) -> str:
+    raw = p.get("vst3_cid")
+    if isinstance(raw, list) and len(raw) == 16:
+        b = bytes(int(x) & 0xFF for x in raw)
+    elif isinstance(raw, str) and len(raw.replace("-", "").replace(" ", "")) == 32:
+        b = bytes.fromhex(raw.replace("-", "").replace(" ", ""))
+    else:
+        b = hashlib.sha256(p["id"].encode("utf-8")).digest()[:16]
+    return b.hex().upper()
+
+classes = []
+for p in plugins:
+    feats_raw = p.get("vst3_features", "Fx")
+    sub_cats = [s.strip() for s in feats_raw.split("|") if s.strip()]
+    if not sub_cats:
+        sub_cats = ["Fx"]
+    classes.append({
+        "CID": cid_hex(p),
+        "Category": "Audio Module Class",
+        "Name": p["name"],
+        "Vendor": p.get("vendor", vendor),
+        "Version": p.get("version", ver),
+        "SDKVersion": "VST 3.8.1",
+        "Sub Categories": sub_cats,
+        "Class Flags": 0,
+        "Cardinality": 2147483647,
+        "Snapshots": [],
+    })
+
+moduleinfo = {
+    "Name": nm,
+    "Version": ver,
+    "Factory Info": {
+        "Vendor": vendor,
+        "URL": url,
+        "E-Mail": email,
+        "Flags": {
+            "Unicode": True,
+            "Classes Discardable": False,
+            "Component Non Discardable": False,
+        },
+    },
+    "Classes": classes,
+}
+rendered = json.dumps(moduleinfo, indent=2) + "\n"
+# Validate round-trip JSON before writing
+parsed = json.loads(rendered)
+assert len(parsed["Classes"]) == len(plugins), "moduleinfo.json class count mismatch"
+modinfo_path.write_text(rendered, encoding="utf-8")
 PY
 
 codesign --force --sign - --timestamp=none "$BUNDLE"
 SZ="$(stat -f%z "$BUNDLE/Contents/MacOS/${NAME}")"
-echo "[OK] Direct Pure-C11 VST3 built: $BUNDLE (${SZ} bytes, ZERO C++)"
+echo "[OK] Direct Pure-C11 VST3 built: $BUNDLE (${SZ} bytes, ZERO C++, moduleinfo.json verified)"

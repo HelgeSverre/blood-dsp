@@ -4,10 +4,11 @@
 /*
  * Blood DSP — Phase-2 Zero-C++ Pure-C11 VST3 3.8.1+ ABI Declarations
  *
- * Binary-compatible COM vtables for `IPluginFactory2`, `IComponent`,
- * `IAudioProcessor`, `IEditController`, `IPlugView`, `IBStream`,
- * `IParameterChanges`, `IEventList`, and MIDI 2.0 `IMidiMapping2` directly
- * over `blood_dsp_v1_*` — zero Steinberg C++ SDK linkage and zero `clap-wrapper`.
+ * Binary-compatible COM vtables for `IPluginFactory3`, `IComponent`,
+ * `IAudioProcessor`, `IProcessContextRequirements`, `IEditController`,
+ * `IPlugView`, `IBStream`, `IParameterChanges`, `IEventList`, and
+ * MIDI 2.0 `IMidiMapping2` directly over `blood_dsp_v1_*` — zero Steinberg
+ * C++ SDK linkage and zero `clap-wrapper`.
  */
 
 #include <stdint.h>
@@ -39,6 +40,14 @@ extern "C" {
 typedef int32_t  blood_tresult;
 typedef uint8_t  blood_tuid[16];
 typedef uint16_t blood_char16;
+
+enum {
+    BLOOD_VST3_EVT_NOTE_ON             = 0u,
+    BLOOD_VST3_EVT_NOTE_OFF            = 1u,
+    BLOOD_VST3_EVT_DATA                = 2u,
+    BLOOD_VST3_EVT_POLY_PRESSURE       = 3u,
+    BLOOD_VST3_EVT_LEGACY_MIDI_CC_OUT  = 65535u,
+};
 
 typedef struct BloodFUnknownVtbl {
     blood_tresult (BLOOD_VST3_API *queryInterface)(void *self, const blood_tuid iid, void **obj);
@@ -72,6 +81,18 @@ typedef struct BloodPClassInfo2 {
     char       sdkVersion[64];
 } BloodPClassInfo2;
 
+typedef struct BloodPClassInfoW {
+    blood_tuid   cid;
+    int32_t      cardinality;
+    char         category[32];
+    blood_char16 name[64];
+    uint32_t     classFlags;
+    char         subCategories[128];
+    blood_char16 vendor[64];
+    blood_char16 version[64];
+    blood_char16 sdkVersion[64];
+} BloodPClassInfoW;
+
 typedef struct BloodIPluginFactoryVtbl {
     BloodFUnknownVtbl base;
     blood_tresult (BLOOD_VST3_API *getFactoryInfo)(void *self, BloodPFactoryInfo *info);
@@ -79,6 +100,8 @@ typedef struct BloodIPluginFactoryVtbl {
     blood_tresult (BLOOD_VST3_API *getClassInfo)(void *self, int32_t index, BloodPClassInfo *info);
     blood_tresult (BLOOD_VST3_API *createInstance)(void *self, const char *cid, const char *iid, void **obj);
     blood_tresult (BLOOD_VST3_API *getClassInfo2)(void *self, int32_t index, BloodPClassInfo2 *info);
+    blood_tresult (BLOOD_VST3_API *getClassInfoUnicode)(void *self, int32_t index, BloodPClassInfoW *info);
+    blood_tresult (BLOOD_VST3_API *setHostContext)(void *self, void *context);
 } BloodIPluginFactoryVtbl;
 
 typedef struct BloodIBStreamVtbl {
@@ -169,6 +192,8 @@ typedef struct BloodVst3Event {
         struct { int16_t channel; int16_t pitch; float tuning; float velocity; int32_t length; int32_t noteId; } noteOn;
         struct { int16_t channel; int16_t pitch; float velocity; int32_t noteId; float tuning; } noteOff;
         struct { uint32_t size; uint32_t type; const uint8_t *bytes; } data;
+        struct { int16_t channel; int16_t pitch; float pressure; int32_t noteId; } polyPressure;
+        struct { uint8_t controlNumber; int8_t channel; int8_t value; int8_t value2; } midiCCOut;
         uint8_t pad[32];
     };
 } BloodVst3Event;
@@ -200,6 +225,32 @@ typedef struct BloodProcessSetup {
     double  sampleRate;
 } BloodProcessSetup;
 
+typedef struct BloodProcessContext {
+    uint32_t state;
+    double   sampleRate;
+    int64_t  projectTimeSamples;
+    int64_t  systemTime;
+    int64_t  continousTimeSamples;
+    double   projectTimeMusic;
+    double   barPositionMusic;
+    double   cycleStartMusic;
+    double   cycleEndMusic;
+    double   tempo;
+    int32_t  timeSigNumerator;
+    int32_t  timeSigDenominator;
+    struct {
+        uint8_t keyNote;
+        uint8_t rootNote;
+        int16_t chordMask;
+    } chord;
+    int32_t  smpteOffsetSubframes;
+    struct {
+        uint32_t framesPerSecond;
+        uint32_t flags;
+    } frameRate;
+    int32_t  samplesToNextClock;
+} BloodProcessContext;
+
 typedef struct BloodProcessData {
     int32_t                 processMode;
     int32_t                 symbolicSampleSize;
@@ -212,19 +263,56 @@ typedef struct BloodProcessData {
     BloodIParameterChanges *outputParameterChanges;
     BloodIEventList        *inputEvents;
     BloodIEventList        *outputEvents;
-    void                   *processContext;
+    BloodProcessContext    *processContext;
 } BloodProcessData;
+
+typedef struct BloodIProcessContextRequirementsVtbl {
+    BloodFUnknownVtbl base;
+    uint32_t (BLOOD_VST3_API *getProcessContextRequirements)(void *self);
+} BloodIProcessContextRequirementsVtbl;
+
+typedef struct BloodMidi2Controller {
+    uint8_t byte1;
+    uint8_t byte2;
+} BloodMidi2Controller;
+
+typedef struct BloodMidi2Assignment {
+    uint32_t             pId;
+    int32_t              busIndex;
+    uint8_t              channel;
+    BloodMidi2Controller controller;
+} BloodMidi2Assignment;
+
+typedef struct BloodMidi2AssignmentList {
+    uint32_t              count;
+    BloodMidi2Assignment *map;
+} BloodMidi2AssignmentList;
+
+typedef struct BloodMidi1Assignment {
+    uint32_t pId;
+    int32_t  busIndex;
+    uint8_t  channel;
+    int16_t  controller;
+} BloodMidi1Assignment;
+
+typedef struct BloodMidi1AssignmentList {
+    uint32_t              count;
+    BloodMidi1Assignment *map;
+} BloodMidi1AssignmentList;
 
 typedef struct BloodIMidiMapping2Vtbl {
     BloodFUnknownVtbl base;
-    blood_tresult (BLOOD_VST3_API *getNumMidi2ControllerAssignments)(void *self, int32_t direction);
+    uint32_t      (BLOOD_VST3_API *getNumMidi2ControllerAssignments)(void *self, int32_t direction);
     blood_tresult (BLOOD_VST3_API *getMidi2ControllerAssignments)(
         void *self,
-        int32_t busIndex,
-        int16_t channel,
-        uint16_t controllerNumber,
-        uint8_t isRegistered,
-        uint32_t *outParamId
+        int32_t direction,
+        const BloodMidi2AssignmentList *list
+    );
+    uint32_t      (BLOOD_VST3_API *getNumMidi1ControllerAssignments)(void *self, int32_t direction);
+    blood_tresult (BLOOD_VST3_API *getMidi1ControllerAssignments)(
+        void *self,
+        int32_t direction,
+        const BloodMidi1AssignmentList *list
     );
 } BloodIMidiMapping2Vtbl;
 

@@ -1574,6 +1574,59 @@ pub fn AwakthShared.gui_pop_midi(mut s: AwakthShared) -> Option<example.awakth.u
     s.ui[0].pop_midi()
 }
 
+/// Packs live RT telemetry (step, active voice count, stereo L/R peaks, active keybed notes)
+/// into `(status: u64, hits: u32)` for lock-free WebAudio AudioWorklet -> UI streaming.
+pub fn AwakthShared.get_rt_status(s: AwakthShared) -> (u64, u32) {
+    let cur_step = std.sync.Shared.with(s.step_atomic, { x => x.load(std.sync.Ordering.Relaxed) })
+    let cur_voices = std.sync.Shared.with(s.voices_atomic, { x => x.load(std.sync.Ordering.Relaxed) })
+    let pl = std.sync.Shared.with(s.peak_l, { p => p.take_peak() })
+    let pr = std.sync.Shared.with(s.peak_r, { p => p.take_peak() })
+    let klo = std.sync.Shared.with(s.keys_lo, { k => k.load(std.sync.Ordering.Relaxed) })
+    let khi = std.sync.Shared.with(s.keys_hi, { k => k.load(std.sync.Ordering.Relaxed) })
+
+    let step_b: u64 = if cur_step >= 0i32 && cur_step < 16i32 { cur_step.to_u64() } else { 255u64 }
+    let vcs_b: u64 = if cur_voices < 0i32 { 0u64 } else if cur_voices > 63i32 { 63u64 } else { cur_voices.to_u64() }
+    let pl_q: u64 = std.f32.round(blood_dsp_core.math.clamp_f32(pl * 16383.0f32, 0.0f32, 65535.0f32)).to_u64()
+    let pr_q: u64 = std.f32.round(blood_dsp_core.math.clamp_f32(pr * 16383.0f32, 0.0f32, 65535.0f32)).to_u64()
+
+    // Pack 48 contiguous keys starting at C3 (MIDI 48..95):
+    //   notes 48..63 -> bits 0..15 of hits
+    //   notes 64..79 -> bits 16..31 of hits
+    //   notes 80..95 -> bits 48..63 of status
+    let k_48_63: u32 = ((klo >> 48u64) & 0xFFFFu64).to_u32()
+    let k_64_79: u32 = (khi & 0xFFFFu64).to_u32()
+    let k_80_95: u64 = (khi >> 16u64) & 0xFFFFu64
+
+    let status: u64 = step_b | (vcs_b << 8u64) | (pl_q << 16u64) | (pr_q << 32u64) | (k_80_95 << 48u64)
+    let hits: u32 = k_48_63 | (k_64_79 << 16u32)
+    (status, hits)
+}
+
+/// Applies RT telemetry streamed from WebAudio AudioWorklet into UI-side atomics.
+pub fn AwakthShared.set_rt_status(s: AwakthShared, status: u64, hits: u32) {
+    let step_b = (status & 0xFFu64).to_i32()
+    let cur_step = if step_b < 16i32 { step_b } else { -1i32 }
+    let cur_voices = ((status >> 8u64) & 0x3Fu64).to_i32()
+    let pl = ((status >> 16u64) & 0xFFFFu64).to_f32() / 16383.0f32
+    let pr = ((status >> 32u64) & 0xFFFFu64).to_f32() / 16383.0f32
+    let k_48_63 = (hits & 0xFFFFu32).to_u64()
+    let k_64_79 = ((hits >> 16u32) & 0xFFFFu32).to_u64()
+    let k_80_95 = (status >> 48u64) & 0xFFFFu64
+    let klo = k_48_63 << 48u64
+    let khi = k_64_79 | (k_80_95 << 16u64)
+
+    std.sync.Shared.with(s.step_atomic, { x => x.store(cur_step, std.sync.Ordering.Relaxed) })
+    std.sync.Shared.with(s.voices_atomic, { x => x.store(cur_voices, std.sync.Ordering.Relaxed) })
+    if pl > 0.0f32 && pl <= 8.0f32 {
+        std.sync.Shared.with(s.peak_l, { p => p.update_peak(pl) })
+    }
+    if pr > 0.0f32 && pr <= 8.0f32 {
+        std.sync.Shared.with(s.peak_r, { p => p.update_peak(pr) })
+    }
+    std.sync.Shared.with(s.keys_lo, { k => k.store(klo, std.sync.Ordering.Relaxed) })
+    std.sync.Shared.with(s.keys_hi, { k => k.store(khi, std.sync.Ordering.Relaxed) })
+}
+
 /// Deterministic 1200x744 Tier-1 CPU GUI render (used in headless CI tests).
 pub fn render_ui_png(s: AwakthShared, scale: f32) -> Vec<u8> {
     let theme = blood_dsp_ui.scene.ThemePalette.for_kind(.DefaultDark)

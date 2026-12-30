@@ -115,9 +115,13 @@ static inline void blood_shim_unlock(void) { ReleaseSRWLockExclusive(&g_init_loc
 #define BLOOD_ATOMIC_INT          volatile LONG
 #define BLOOD_ATOMIC_LOAD(p)      InterlockedCompareExchange((p), 0, 0)
 #define BLOOD_ATOMIC_STORE(p, v)  InterlockedExchange((p), (LONG)(v))
+#define BLOOD_ATOMIC_XCHG_INT(p,v) InterlockedExchange((p), (LONG)(v))
 #define BLOOD_ATOMIC_UINT         volatile LONG
 #define BLOOD_ATOMIC_ULOAD(p)     ((uint32_t)InterlockedCompareExchange((p), 0, 0))
 #define BLOOD_ATOMIC_USTORE(p, v) InterlockedExchange((p), (LONG)(v))
+#define BLOOD_ATOMIC_U64          volatile LONGLONG
+#define BLOOD_ATOMIC_U64_LOAD(p)  ((uint64_t)InterlockedCompareExchange64((p), 0, 0))
+#define BLOOD_ATOMIC_U64_STORE(p,v) InterlockedExchange64((p), (LONGLONG)(v))
 #else
 #include <pthread.h>
 #include <stdatomic.h>
@@ -132,9 +136,13 @@ static inline void blood_shim_unlock(void) { pthread_mutex_unlock(&g_init_mutex)
 #define BLOOD_ATOMIC_INT          atomic_int
 #define BLOOD_ATOMIC_LOAD(p)      atomic_load_explicit((p), memory_order_acquire)
 #define BLOOD_ATOMIC_STORE(p, v)  atomic_store_explicit((p), (v), memory_order_release)
+#define BLOOD_ATOMIC_XCHG_INT(p,v) atomic_exchange_explicit((p), (v), memory_order_seq_cst)
 #define BLOOD_ATOMIC_UINT         atomic_uint
 #define BLOOD_ATOMIC_ULOAD(p)     atomic_load_explicit((p), memory_order_acquire)
 #define BLOOD_ATOMIC_USTORE(p, v) atomic_store_explicit((p), (v), memory_order_release)
+#define BLOOD_ATOMIC_U64          _Atomic uint64_t
+#define BLOOD_ATOMIC_U64_LOAD(p)  atomic_load_explicit((p), memory_order_acquire)
+#define BLOOD_ATOMIC_U64_STORE(p,v) atomic_store_explicit((p), (v), memory_order_release)
 #endif
 static void blood_cstr_copy(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0) return;
@@ -153,6 +161,29 @@ static void blood_cstr_copy(char *dst, size_t cap, const char *src) {
 #define BLOOD_SHIM_MAX_EVENTS 2048u
 #define BLOOD_SHIM_MAX_TRANSPORTS 64u
 #define BLOOD_SHIM_SYSEX_CAP 65536u
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+#define BLOOD_GUI_PARAM_RING_CAP  1024u
+#define BLOOD_GUI_PARAM_RING_MASK (BLOOD_GUI_PARAM_RING_CAP - 1u)
+
+typedef struct BloodGuiParamEvent {
+    uint32_t kind;
+    uint32_t param_id;
+    void    *cookie;
+    double   value;
+} BloodGuiParamEvent;
+
+static inline uint64_t blood_f64_to_bits(double v) {
+    uint64_t b = 0u;
+    SHIM_MEMCPY(&b, &v, sizeof(b));
+    return b;
+}
+
+static inline double blood_bits_to_f64(uint64_t b) {
+    double v = 0.0;
+    SHIM_MEMCPY(&v, &b, sizeof(v));
+    return v;
+}
+#endif
 
 /* --- C11-compatible ABI mirrors of clapwrapper/vst3.h and clapwrapper/auv2.h --- */
 static const char kClapFactoryInfoVst3Id[] = "clap.plugin-factory-info-as-vst3/0";
@@ -297,6 +328,16 @@ typedef struct BloodClapPlugin {
     uint32_t                   gui_midi_ring[64];
     BLOOD_ATOMIC_UINT          gui_midi_w;
     BLOOD_ATOMIC_UINT          gui_midi_r;
+    BloodGuiParamEvent         gui_param_ring[BLOOD_GUI_PARAM_RING_CAP];
+    BLOOD_ATOMIC_UINT          gui_param_w;
+    BLOOD_ATOMIC_UINT          gui_param_r;
+    BLOOD_ATOMIC_INT           gui_flush_pending;
+    uint32_t                  *gui_param_ids;
+    BLOOD_ATOMIC_UINT         *gui_param_gesturing;
+    BLOOD_ATOMIC_UINT         *gui_param_echo_armed;
+    BLOOD_ATOMIC_UINT         *gui_param_host_active;
+    BLOOD_ATOMIC_U64          *gui_param_last_ui_bits;
+    BLOOD_ATOMIC_U64          *gui_param_host_val_bits;
 #endif
 } BloodClapPlugin;
 
@@ -332,17 +373,127 @@ static uint32_t effective_bus_channels(const BloodClapPlugin *p, bool is_input, 
     return bus->channel_count;
 }
 
-static const BloodParamMeta *find_param_by_id(const BloodPluginProfile *pr, clap_id param_id) {
-    if (!pr || !pr->params || pr->param_count == 0u) return NULL;
+static int32_t find_param_index_by_id(const BloodPluginProfile *pr, clap_id param_id) {
+    if (!pr || !pr->params || pr->param_count == 0u) return -1;
     /* O(1) fast path for sequential IDs; O(N) fallback for arbitrary hashed 31-bit IDs */
     if (param_id < pr->param_count && pr->params[param_id].id == param_id) {
-        return &pr->params[param_id];
+        return (int32_t)param_id;
     }
     for (uint32_t i = 0u; i < pr->param_count; ++i) {
-        if (pr->params[i].id == param_id) return &pr->params[i];
+        if (pr->params[i].id == param_id) return (int32_t)i;
     }
-    return NULL;
+    return -1;
 }
+
+static const BloodParamMeta *find_param_by_id(const BloodPluginProfile *pr, clap_id param_id) {
+    int32_t idx = find_param_index_by_id(pr, param_id);
+    return (idx >= 0) ? &pr->params[idx] : NULL;
+}
+
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+static void clear_gui_param_echo_guards(BloodClapPlugin *p) {
+    if (!p || !p->profile || !p->gui_param_echo_armed) return;
+    for (uint32_t i = 0u; i < p->profile->param_count; ++i) {
+        BLOOD_ATOMIC_USTORE(&p->gui_param_echo_armed[i], 0u);
+    }
+}
+
+static bool should_filter_host_param_echo(BloodClapPlugin *p, const clap_event_header_t *hdr) {
+    if (!p || !hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || hdr->type != CLAP_EVENT_PARAM_VALUE) {
+        return false;
+    }
+    if (!p->gui_param_gesturing || !p->gui_param_echo_armed || !p->gui_param_last_ui_bits) {
+        return false;
+    }
+    const clap_event_param_value_t *pv = (const clap_event_param_value_t *)hdr;
+    int32_t idx = find_param_index_by_id(p->profile, pv->param_id);
+    if (idx < 0 || (uint32_t)idx >= p->profile->param_count) return false;
+    uint32_t u = (uint32_t)idx;
+
+    /* While user is actively dragging this parameter in UI, suppress stale host echoes */
+    if (BLOOD_ATOMIC_ULOAD(&p->gui_param_gesturing[u]) != 0u) {
+        return true;
+    }
+
+    /* Right after a UI edit, suppress host echoing back the same value (within float/norm tol) */
+    if (BLOOD_ATOMIC_ULOAD(&p->gui_param_echo_armed[u]) != 0u) {
+        double last_ui = blood_bits_to_f64(BLOOD_ATOMIC_U64_LOAD(&p->gui_param_last_ui_bits[u]));
+        const BloodParamMeta *meta = &p->profile->params[u];
+        double span = fabs(meta->max_val - meta->min_val);
+        double tol = meta->is_stepped ? 0.01 : (span > 1.0 ? span * 1.0e-5 : 1.0e-5);
+        BLOOD_ATOMIC_USTORE(&p->gui_param_echo_armed[u], 0u);
+        if (fabs(pv->value - last_ui) <= tol) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mark_host_params_active(
+    BloodClapPlugin *p,
+    const BloodEventV1 *events,
+    uint32_t count,
+    bool active
+) {
+    if (!p || !events || count == 0u || !p->gui_param_host_active || !p->gui_param_host_val_bits) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (events[i].kind != BLOOD_EVT_PARAM_VALUE) continue;
+        int32_t idx = find_param_index_by_id(p->profile, events[i].target_id);
+        if (idx < 0 || (uint32_t)idx >= p->profile->param_count) continue;
+        uint32_t u = (uint32_t)idx;
+        if (active) {
+            BLOOD_ATOMIC_U64_STORE(&p->gui_param_host_val_bits[u], blood_f64_to_bits(events[i].value));
+            BLOOD_ATOMIC_USTORE(&p->gui_param_host_active[u], 1u);
+        } else {
+            BLOOD_ATOMIC_USTORE(&p->gui_param_host_active[u], 0u);
+        }
+    }
+}
+
+static void drain_gui_param_ring(BloodClapPlugin *p, const clap_output_events_t *out) {
+    if (!p || !out || !out->try_push) return;
+    (void)BLOOD_ATOMIC_XCHG_INT(&p->gui_flush_pending, 0);
+    uint32_t r = BLOOD_ATOMIC_ULOAD(&p->gui_param_r);
+    uint32_t w = BLOOD_ATOMIC_ULOAD(&p->gui_param_w);
+    while (r != w) {
+        const BloodGuiParamEvent *ev = &p->gui_param_ring[r & BLOOD_GUI_PARAM_RING_MASK];
+        bool pushed = true;
+        if (ev->kind == BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN
+            || ev->kind == BLOOD_CLAP_GUI_PARAM_GESTURE_END) {
+            clap_event_param_gesture_t ge;
+            SHIM_MEMSET(&ge, 0, sizeof(ge));
+            ge.header.size     = sizeof(ge);
+            ge.header.time     = 0u;
+            ge.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            ge.header.type     = (ev->kind == BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN)
+                                     ? CLAP_EVENT_PARAM_GESTURE_BEGIN
+                                     : CLAP_EVENT_PARAM_GESTURE_END;
+            ge.header.flags    = CLAP_EVENT_IS_LIVE;
+            ge.param_id        = ev->param_id;
+            pushed = out->try_push(out, &ge.header);
+        } else if (ev->kind == BLOOD_CLAP_GUI_PARAM_VALUE) {
+            clap_event_param_value_t pe;
+            SHIM_MEMSET(&pe, 0, sizeof(pe));
+            pe.header.size     = sizeof(pe);
+            pe.header.time     = 0u;
+            pe.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            pe.header.type     = CLAP_EVENT_PARAM_VALUE;
+            pe.header.flags    = CLAP_EVENT_IS_LIVE;
+            pe.param_id        = ev->param_id;
+            pe.cookie          = ev->cookie;
+            pe.note_id         = -1;
+            pe.port_index      = -1;
+            pe.channel         = -1;
+            pe.key             = -1;
+            pe.value           = ev->value;
+            pushed = out->try_push(out, &pe.header);
+        }
+        if (!pushed) break;
+        ++r;
+    }
+    BLOOD_ATOMIC_USTORE(&p->gui_param_r, r);
+}
+#endif
 
 static bool CLAP_ABI ext_auv2_get_param_order(
     const clap_plugin_t *pl,
@@ -825,28 +976,43 @@ static void CLAP_ABI ext_params_flush(
     const clap_input_events_t *in,
     const clap_output_events_t *out
 ) {
-    (void)out;
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
-    if (!in) return;
-    uint32_t total = in->size(in);
-    uint32_t idx = 0u;
-    uint8_t is_active = (p->state == SHIM_ACTIVE || p->state == SHIM_PROCESSING) ? 1u : 0u;
-    blood_inst_lock(p);
-    while (idx < total) {
-        uint32_t written = 0u;
-        uint32_t tr_count = 0u;
-        BloodTransportV1 flush_tr[BLOOD_SHIM_MAX_TRANSPORTS];
-        while (idx < total && written < BLOOD_SHIM_MAX_EVENTS) {
-            const clap_event_header_t *hdr = in->get(in, idx++);
-            if (convert_one_clap_event(hdr, 0u, &p->flush_events_buf[written], flush_tr, &tr_count)) {
-                written++;
+    if (!p) return;
+    if (in) {
+        uint32_t total = in->size(in);
+        uint32_t idx = 0u;
+        uint8_t is_active = (p->state == SHIM_ACTIVE || p->state == SHIM_PROCESSING) ? 1u : 0u;
+        blood_inst_lock(p);
+        while (idx < total) {
+            uint32_t written = 0u;
+            uint32_t tr_count = 0u;
+            BloodTransportV1 flush_tr[BLOOD_SHIM_MAX_TRANSPORTS];
+            while (idx < total && written < BLOOD_SHIM_MAX_EVENTS) {
+                const clap_event_header_t *hdr = in->get(in, idx++);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+                if (should_filter_host_param_echo(p, hdr)) continue;
+#endif
+                if (convert_one_clap_event(hdr, 0u, &p->flush_events_buf[written], flush_tr, &tr_count)) {
+                    written++;
+                }
+            }
+            if (written > 0u) {
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+                mark_host_params_active(p, p->flush_events_buf, written, true);
+#endif
+                blood_dsp_v1_flush(&p->handles, is_active, p->flush_events_buf, written);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+                mark_host_params_active(p, p->flush_events_buf, written, false);
+#endif
             }
         }
-        if (written > 0u) {
-            blood_dsp_v1_flush(&p->handles, is_active, p->flush_events_buf, written);
-        }
+        blood_inst_unlock(p);
     }
-    blood_inst_unlock(p);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+    drain_gui_param_ring(p, out);
+#else
+    (void)out;
+#endif
 }
 
 static const clap_plugin_params_t kExtParams = {
@@ -906,6 +1072,9 @@ static bool CLAP_ABI ext_state_load(const clap_plugin_t *pl, const clap_istream_
     int32_t trap = SHIM_TRAP_CODE();
     blood_inst_unlock(p);
     if (trap != 0 || rc != BLOOD_OK) return false;
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+    clear_gui_param_echo_guards(p);
+#endif
     if (p->host && p->host->get_extension) {
         const clap_host_params_t *hp =
             (const clap_host_params_t *)p->host->get_extension(p->host, CLAP_EXT_PARAMS);
@@ -1121,6 +1290,9 @@ static bool CLAP_ABI ext_preset_load_from_location(
     } else {
         return false;
     }
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+    clear_gui_param_echo_guards(p);
+#endif
     if (p->host && p->host->get_extension) {
         const clap_host_params_t *hp =
             (const clap_host_params_t *)p->host->get_extension(p->host, CLAP_EXT_PARAMS);
@@ -1201,6 +1373,34 @@ static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
     int32_t rc = blood_dsp_v1_create(p->plugin_index, &handles);
     if (SHIM_TRAP_CODE() != 0 || rc != BLOOD_OK) return false;
     p->handles = handles;
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+    if (p->profile && p->profile->param_count > 0u) {
+        uint32_t n = p->profile->param_count;
+        p->gui_param_ids           = (uint32_t *)SHIM_CALLOC(n, sizeof(uint32_t));
+        p->gui_param_gesturing     = (BLOOD_ATOMIC_UINT *)SHIM_CALLOC(n, sizeof(BLOOD_ATOMIC_UINT));
+        p->gui_param_echo_armed    = (BLOOD_ATOMIC_UINT *)SHIM_CALLOC(n, sizeof(BLOOD_ATOMIC_UINT));
+        p->gui_param_host_active   = (BLOOD_ATOMIC_UINT *)SHIM_CALLOC(n, sizeof(BLOOD_ATOMIC_UINT));
+        p->gui_param_last_ui_bits  = (BLOOD_ATOMIC_U64 *)SHIM_CALLOC(n, sizeof(BLOOD_ATOMIC_U64));
+        p->gui_param_host_val_bits = (BLOOD_ATOMIC_U64 *)SHIM_CALLOC(n, sizeof(BLOOD_ATOMIC_U64));
+        if (!p->gui_param_ids || !p->gui_param_gesturing || !p->gui_param_echo_armed
+            || !p->gui_param_host_active || !p->gui_param_last_ui_bits
+            || !p->gui_param_host_val_bits) {
+            SHIM_FREE(p->gui_param_ids);           p->gui_param_ids = NULL;
+            SHIM_FREE(p->gui_param_gesturing);     p->gui_param_gesturing = NULL;
+            SHIM_FREE(p->gui_param_echo_armed);    p->gui_param_echo_armed = NULL;
+            SHIM_FREE(p->gui_param_host_active);   p->gui_param_host_active = NULL;
+            SHIM_FREE(p->gui_param_last_ui_bits);  p->gui_param_last_ui_bits = NULL;
+            SHIM_FREE(p->gui_param_host_val_bits); p->gui_param_host_val_bits = NULL;
+            blood_dsp_v1_destroy(&p->handles);
+            p->handles.shared_handle = 0;
+            p->handles.audio_handle = 0;
+            return false;
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            p->gui_param_ids[i] = p->profile->params[i].id;
+        }
+    }
+#endif
     p->state = SHIM_DEACTIVATED;
     return true;
 }
@@ -1226,6 +1426,14 @@ static void CLAP_ABI plugin_destroy(const clap_plugin_t *pl) {
         p->handles.audio_handle = 0;
         blood_inst_unlock(p);
     }
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+    SHIM_FREE(p->gui_param_ids);
+    SHIM_FREE(p->gui_param_gesturing);
+    SHIM_FREE(p->gui_param_echo_armed);
+    SHIM_FREE(p->gui_param_host_active);
+    SHIM_FREE(p->gui_param_last_ui_bits);
+    SHIM_FREE(p->gui_param_host_val_bits);
+#endif
 #ifndef __wasm__
     if (p->shared_mutex_ready) {
         BLOOD_MUTEX_DESTROY(&p->shared_mutex);
@@ -1407,6 +1615,11 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
 
     BloodFtzGuard ftz = blood_ftz_enter();
 
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+    /* Emit time=0 GUI parameter gestures/values first to keep out_events sample-sorted. */
+    drain_gui_param_ring(p, proc->out_events);
+#endif
+
     if (total_in <= BLOOD_SHIM_MAX_EVENTS) {
         uint32_t ev_count = 0u;
         uint32_t tr_count = 0u;
@@ -1430,11 +1643,20 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
 #endif
         for (uint32_t i = 0u; i < total_in && ev_count < BLOOD_SHIM_MAX_EVENTS; ++i) {
             const clap_event_header_t *hdr = proc->in_events->get(proc->in_events, i);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+            if (should_filter_host_param_echo(p, hdr)) continue;
+#endif
             if (convert_one_clap_event(hdr, 0u, &p->in_events_buf[ev_count], p->event_transports, &tr_count)) {
                 ev_count++;
             }
         }
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+        mark_host_params_active(p, p->in_events_buf, ev_count, true);
+#endif
         rc = invoke_blood_slice(p, proc, 0u, proc->frames_count, block_tr_ptr, ev_count, tr_count);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+        mark_host_params_active(p, p->in_events_buf, ev_count, false);
+#endif
     } else {
         uint32_t ev_idx = 0u;
         uint32_t slice_start = 0u;
@@ -1443,6 +1665,9 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
             uint32_t tr_count = 0u;
             while (ev_idx < total_in && ev_count < BLOOD_SHIM_MAX_EVENTS) {
                 const clap_event_header_t *hdr = proc->in_events->get(proc->in_events, ev_idx++);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+                if (should_filter_host_param_echo(p, hdr)) continue;
+#endif
                 if (convert_one_clap_event(hdr, slice_start, &p->in_events_buf[ev_count], p->event_transports, &tr_count)) {
                     ev_count++;
                 }
@@ -1453,7 +1678,13 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
                 if (next_hdr && next_hdr->time < slice_end) slice_end = next_hdr->time;
                 if (slice_end < slice_start) slice_end = slice_start;
             }
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+            mark_host_params_active(p, p->in_events_buf, ev_count, true);
+#endif
             rc = invoke_blood_slice(p, proc, slice_start, slice_end - slice_start, block_tr_ptr, ev_count, tr_count);
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+            mark_host_params_active(p, p->in_events_buf, ev_count, false);
+#endif
             slice_start = slice_end;
             if (SHIM_TRAP_CODE() != 0 || rc < 0) break;
         }
@@ -1498,6 +1729,78 @@ static void on_clap_gui_midi(void *user_data, uint8_t st, uint8_t d1, uint8_t d2
     }
 }
 
+static void on_clap_gui_param(void *user_data, uint32_t kind, uint32_t param_id, double value) {
+    BloodClapPlugin *p = (BloodClapPlugin *)user_data;
+    if (!p || !p->profile || !p->gui_param_gesturing
+        || !p->gui_param_echo_armed || !p->gui_param_last_ui_bits) {
+        return;
+    }
+    int32_t idx = find_param_index_by_id(p->profile, param_id);
+    if (idx < 0 || (uint32_t)idx >= p->profile->param_count) return;
+    uint32_t u = (uint32_t)idx;
+    const BloodParamMeta *meta = &p->profile->params[u];
+
+    uint32_t w = BLOOD_ATOMIC_ULOAD(&p->gui_param_w);
+    uint32_t r = BLOOD_ATOMIC_ULOAD(&p->gui_param_r);
+    uint32_t used = w - r;
+    uint32_t free_slots = (used < BLOOD_GUI_PARAM_RING_CAP) ? (BLOOD_GUI_PARAM_RING_CAP - used) : 0u;
+
+    if (kind == BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN) {
+        if (BLOOD_ATOMIC_ULOAD(&p->gui_param_gesturing[u]) != 0u) return;
+        if (p->gui_param_host_active && p->gui_param_host_val_bits
+            && BLOOD_ATOMIC_ULOAD(&p->gui_param_host_active[u]) != 0u) {
+            double hv = blood_bits_to_f64(BLOOD_ATOMIC_U64_LOAD(&p->gui_param_host_val_bits[u]));
+            double span = fabs(meta->max_val - meta->min_val);
+            double tol = meta->is_stepped ? 0.01 : (span > 1.0 ? span * 1.0e-5 : 1.0e-5);
+            if (isfinite(value) && fabs(value - hv) <= tol) return;
+        }
+        if (free_slots < 3u) return;
+        BLOOD_ATOMIC_USTORE(&p->gui_param_gesturing[u], 1u);
+    } else if (kind == BLOOD_CLAP_GUI_PARAM_VALUE) {
+        if (BLOOD_ATOMIC_ULOAD(&p->gui_param_gesturing[u]) == 0u) return;
+        if (!isfinite(value)) return;
+        if (value < meta->min_val) value = meta->min_val;
+        if (value > meta->max_val) value = meta->max_val;
+        BLOOD_ATOMIC_U64_STORE(&p->gui_param_last_ui_bits[u], blood_f64_to_bits(value));
+        BLOOD_ATOMIC_USTORE(&p->gui_param_echo_armed[u], 1u);
+        if (free_slots < 2u) return;
+    } else if (kind == BLOOD_CLAP_GUI_PARAM_GESTURE_END) {
+        if (BLOOD_ATOMIC_ULOAD(&p->gui_param_gesturing[u]) == 0u) return;
+        BLOOD_ATOMIC_USTORE(&p->gui_param_gesturing[u], 0u);
+        if (free_slots < 1u) return;
+    } else {
+        return;
+    }
+
+    BloodGuiParamEvent *slot = &p->gui_param_ring[w & BLOOD_GUI_PARAM_RING_MASK];
+    slot->kind     = kind;
+    slot->param_id = param_id;
+    slot->cookie   = (void *)(uintptr_t)(u + 1u);
+    slot->value    = value;
+    BLOOD_ATOMIC_USTORE(&p->gui_param_w, w + 1u);
+
+    if (BLOOD_ATOMIC_XCHG_INT(&p->gui_flush_pending, 1) == 0) {
+        if (p->host && p->host->get_extension) {
+            const clap_host_params_t *hp =
+                (const clap_host_params_t *)p->host->get_extension(p->host, CLAP_EXT_PARAMS);
+            if (hp && hp->request_flush) {
+                hp->request_flush(p->host);
+            }
+        }
+    }
+}
+
+static bool native_gui_get_logical_size(const BloodClapPlugin *p, uint32_t *out_w, uint32_t *out_h) {
+    if (!p || !p->gui || !out_w || !out_h) return false;
+#if defined(__APPLE__)
+    return blood_clap_gui_mac_get_logical_size(p->gui, out_w, out_h);
+#elif defined(_WIN32)
+    return blood_clap_gui_win_get_logical_size(p->gui, out_w, out_h);
+#elif defined(__linux__)
+    return blood_clap_gui_linux_get_logical_size(p->gui, out_w, out_h);
+#endif
+}
+
 static const char *native_gui_api_name(void) {
 #if defined(__APPLE__)
     return CLAP_WINDOW_API_COCOA;
@@ -1536,12 +1839,23 @@ static bool CLAP_ABI ext_gui_create(const clap_plugin_t *pl, const char *api, bo
 #endif
         p->gui = NULL;
     }
+    const uint32_t *pids = p->gui_param_ids;
+    uint32_t pcnt = (pids && p->profile) ? p->profile->param_count : 0u;
 #if defined(__APPLE__)
-    p->gui = blood_clap_gui_mac_create(p->handles.shared_handle, &p->shared_mutex, p->profile->name, on_clap_gui_midi, p);
+    p->gui = blood_clap_gui_mac_create_ex(
+        p->handles.shared_handle, &p->shared_mutex, p->profile->name,
+        on_clap_gui_midi, p, pids, pcnt, on_clap_gui_param, p
+    );
 #elif defined(_WIN32)
-    p->gui = blood_clap_gui_win_create(p->handles.shared_handle, &p->shared_mutex, p->profile->name, on_clap_gui_midi, p);
+    p->gui = blood_clap_gui_win_create_ex(
+        p->handles.shared_handle, &p->shared_mutex, p->profile->name,
+        on_clap_gui_midi, p, pids, pcnt, on_clap_gui_param, p
+    );
 #elif defined(__linux__)
-    p->gui = blood_clap_gui_linux_create(p->handles.shared_handle, &p->shared_mutex, p->profile->name, on_clap_gui_midi, p);
+    p->gui = blood_clap_gui_linux_create_ex(
+        p->handles.shared_handle, &p->shared_mutex, p->profile->name,
+        on_clap_gui_midi, p, pids, pcnt, on_clap_gui_param, p
+    );
 #endif
     return p->gui != NULL;
 }
@@ -1577,22 +1891,86 @@ static bool CLAP_ABI ext_gui_get_size(const clap_plugin_t *pl, uint32_t *w, uint
 }
 
 static bool CLAP_ABI ext_gui_can_resize(const clap_plugin_t *pl) {
-    (void)pl;
-    return false;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    return p != NULL;
 }
 
 static bool CLAP_ABI ext_gui_get_resize_hints(const clap_plugin_t *pl, clap_gui_resize_hints_t *hints) {
-    (void)pl; (void)hints;
-    return false;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!p || !p->gui || !hints) return false;
+    uint32_t lw = 0u, lh = 0u;
+    if (!native_gui_get_logical_size(p, &lw, &lh) || lw == 0u || lh == 0u) return false;
+    hints->can_resize_horizontally = true;
+    hints->can_resize_vertically   = true;
+    hints->preserve_aspect_ratio   = true;
+    hints->aspect_ratio_width      = lw;
+    hints->aspect_ratio_height     = lh;
+    return true;
 }
 
 static bool CLAP_ABI ext_gui_adjust_size(const clap_plugin_t *pl, uint32_t *w, uint32_t *h) {
-    return ext_gui_get_size(pl, w, h);
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!p || !p->gui || !w || !h) return false;
+    uint32_t lw = 0u, lh = 0u;
+    if (!native_gui_get_logical_size(p, &lw, &lh) || lw == 0u || lh == 0u) return false;
+
+    if (*w == 0u && *h == 0u) {
+        *w = lw;
+        *h = lh;
+        return true;
+    }
+
+    uint32_t cw = lw, ch = lh;
+    (void)ext_gui_get_size(pl, &cw, &ch);
+
+    double scale = 1.0;
+    if (*w == 0u) {
+        scale = (double)(*h) / (double)lh;
+    } else if (*h == 0u) {
+        scale = (double)(*w) / (double)lw;
+    } else {
+        double sx = (double)(*w) / (double)lw;
+        double sy = (double)(*h) / (double)lh;
+        double dx = fabs((double)(*w) - (double)cw) / (double)lw;
+        double dy = fabs((double)(*h) - (double)ch) / (double)lh;
+        if (dx > dy + 1.0e-6) {
+            scale = sx;
+        } else if (dy > dx + 1.0e-6) {
+            scale = sy;
+        } else {
+            scale = 0.5 * (sx + sy);
+        }
+    }
+
+    if (scale < 0.6) scale = 0.6;
+    if (scale > 1.6) scale = 1.6;
+
+    uint32_t min_w = (uint32_t)((double)lw * 0.6 + 0.5);
+    uint32_t max_w = (uint32_t)((double)lw * 1.6 + 0.5);
+    if (min_w < 1u) min_w = 1u;
+    if (max_w < min_w) max_w = min_w;
+
+    uint32_t nw = (uint32_t)((double)lw * scale + 0.5);
+    if (nw < min_w) nw = min_w;
+    if (nw > max_w) nw = max_w;
+    uint32_t nh = (uint32_t)((double)nw * (double)lh / (double)lw + 0.5);
+    if (nh < 1u) nh = 1u;
+
+    *w = nw;
+    *h = nh;
+    return true;
 }
 
 static bool CLAP_ABI ext_gui_set_size(const clap_plugin_t *pl, uint32_t w, uint32_t h) {
-    (void)pl; (void)w; (void)h;
-    return true;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (!p || !p->gui || w == 0u || h == 0u) return false;
+#if defined(__APPLE__)
+    return blood_clap_gui_mac_set_size(p->gui, w, h);
+#elif defined(_WIN32)
+    return blood_clap_gui_win_set_size(p->gui, w, h);
+#elif defined(__linux__)
+    return blood_clap_gui_linux_set_size(p->gui, w, h);
+#endif
 }
 
 static bool CLAP_ABI ext_gui_set_parent(const clap_plugin_t *pl, const clap_window_t *window) {

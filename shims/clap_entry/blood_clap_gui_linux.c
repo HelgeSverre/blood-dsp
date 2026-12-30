@@ -24,8 +24,19 @@ struct BloodClapGuiLinux {
     pthread_mutex_t      *shared_mutex;
     uint32_t              logical_w;
     uint32_t              logical_h;
+    atomic_uint           cur_w;
+    atomic_uint           cur_h;
+    atomic_bool           resize_pending;
     BloodClapGuiMidiFn    midi_cb;
     void                 *midi_user_data;
+    BloodClapGuiParamFn   param_cb;
+    void                 *param_user_data;
+    uint32_t             *param_ids;
+    uint32_t              param_count;
+    double               *last_param_vals;
+    double               *pre_param_vals;
+    double               *post_param_vals;
+    uint8_t              *active_gestures;
 
     Display              *dpy;
     Window                win;
@@ -74,6 +85,76 @@ static void gui_drain_midi_locked(BloodClapGuiLinux *g) {
     }
 }
 
+static void gui_snapshot_params_locked(BloodClapGuiLinux *g, double *dst) {
+    if (!g || !dst || !g->param_ids || g->param_count == 0u) return;
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        double v = g->last_param_vals ? g->last_param_vals[i] : 0.0;
+        if (blood_dsp_v1_param_get(g->shared_handle, g->param_ids[i], &v) == BLOOD_OK && isfinite(v)) {
+            dst[i] = v;
+        } else {
+            dst[i] = g->last_param_vals ? g->last_param_vals[i] : 0.0;
+        }
+    }
+}
+
+static void gui_end_all_gestures(BloodClapGuiLinux *g) {
+    if (!g || !g->active_gestures || !g->param_ids || !g->last_param_vals) return;
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        if (g->active_gestures[i]) {
+            g->active_gestures[i] = 0u;
+            if (g->param_cb) {
+                g->param_cb(
+                    g->param_user_data,
+                    BLOOD_CLAP_GUI_PARAM_GESTURE_END,
+                    g->param_ids[i],
+                    g->last_param_vals[i]
+                );
+            }
+        }
+    }
+}
+
+static void gui_emit_param_diffs(BloodClapGuiLinux *g, bool hold_gesture, uint32_t max_hold_params) {
+    if (!g || !g->param_cb || !g->param_ids || !g->pre_param_vals || !g->post_param_vals
+        || !g->last_param_vals || !g->active_gestures || g->param_count == 0u) {
+        return;
+    }
+    uint32_t changed_count = 0u;
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        if (fabs(g->post_param_vals[i] - g->pre_param_vals[i]) > 1.0e-9) changed_count++;
+    }
+    if (changed_count == 0u) {
+        for (uint32_t i = 0u; i < g->param_count; ++i) g->last_param_vals[i] = g->post_param_vals[i];
+        return;
+    }
+    bool keep_open = hold_gesture && (changed_count <= max_hold_params);
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        double nv = g->post_param_vals[i];
+        double ov = g->pre_param_vals[i];
+        g->last_param_vals[i] = nv;
+        if (fabs(nv - ov) <= 1.0e-9) continue;
+        uint32_t pid = g->param_ids[i];
+        if (g->active_gestures[i]) {
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
+        } else if (keep_open) {
+            g->active_gestures[i] = 1u;
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN, pid, nv);
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
+        } else {
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN, pid, nv);
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_GESTURE_END, pid, nv);
+        }
+    }
+}
+
+static void gui_map_x11_xy(BloodClapGuiLinux *g, int raw_x, int raw_y, float *out_x, float *out_y) {
+    uint32_t cw = atomic_load_explicit(&g->cur_w, memory_order_acquire);
+    uint32_t ch = atomic_load_explicit(&g->cur_h, memory_order_acquire);
+    *out_x = (cw > 0u) ? ((float)raw_x * (float)g->logical_w / (float)cw) : (float)raw_x;
+    *out_y = (ch > 0u) ? ((float)raw_y * (float)g->logical_h / (float)ch) : (float)raw_y;
+}
+
 static void gui_apply_cursor(BloodClapGuiLinux *g, uint32_t cur) {
     if (!g || !g->dpy || !g->win || cur == g->last_cursor) return;
     g->last_cursor = cur;
@@ -112,8 +193,16 @@ static void gui_present(BloodClapGuiLinux *g, bool force_build) {
         blood_linux_canvas_draw(g->canvas_ctx, bcr, g->cmds, g->cmds_len, g->segs, g->segs_len, g->text, g->text_len);
         cairo_destroy(bcr);
 
+        uint32_t cw = atomic_load_explicit(&g->cur_w, memory_order_acquire);
+        uint32_t ch = atomic_load_explicit(&g->cur_h, memory_order_acquire);
         cairo_t *xcr = cairo_create(g->xlib_surf);
-        cairo_set_source_surface(xcr, g->back_surf, 0.0, 0.0);
+        if (cw > 0u && ch > 0u && (cw != g->logical_w || ch != g->logical_h)) {
+            cairo_scale(xcr, (double)cw / (double)g->logical_w, (double)ch / (double)g->logical_h);
+            cairo_set_source_surface(xcr, g->back_surf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(xcr), CAIRO_FILTER_GOOD);
+        } else {
+            cairo_set_source_surface(xcr, g->back_surf, 0.0, 0.0);
+        }
         cairo_paint(xcr);
         cairo_destroy(xcr);
         XFlush(g->dpy);
@@ -127,17 +216,31 @@ static void *linux_gui_loop(void *arg) {
 
     while (atomic_load_explicit(&g->running, memory_order_acquire)) {
         bool need_paint = false;
+        if (atomic_exchange_explicit(&g->resize_pending, false, memory_order_acq_rel)) {
+            uint32_t cw = atomic_load_explicit(&g->cur_w, memory_order_acquire);
+            uint32_t ch = atomic_load_explicit(&g->cur_h, memory_order_acquire);
+            if (cw > 0u && ch > 0u && g->dpy && g->win) {
+                XResizeWindow(g->dpy, g->win, cw, ch);
+                if (g->xlib_surf) {
+                    cairo_xlib_surface_set_size(g->xlib_surf, (int)cw, (int)ch);
+                }
+                need_paint = true;
+            }
+        }
         while (XPending(g->dpy) > 0) {
             XEvent ev;
             XNextEvent(g->dpy, &ev);
             if (ev.type == Expose && ev.xexpose.count == 0) {
                 need_paint = true;
             } else if (ev.type == ButtonPress) {
-                float x = (float)ev.xbutton.x;
-                float y = (float)ev.xbutton.y;
+                float x = 0.0f, y = 0.0f;
+                gui_map_x11_xy(g, ev.xbutton.x, ev.xbutton.y, &x, &y);
                 uint32_t mods = x11_mods(ev.xbutton.state);
                 if (ev.xbutton.button == Button1) {
-                    g->dragging = true;
+                    if (g->dragging) {
+                        gui_end_all_gestures(g);
+                        g->dragging = false;
+                    }
                     Time dt = ev.xbutton.time - g->last_click_time;
                     int dx = ev.xbutton.x - g->last_click_x;
                     int dy = ev.xbutton.y - g->last_click_y;
@@ -145,44 +248,65 @@ static void *linux_gui_loop(void *arg) {
                     g->last_click_time = is_dbl ? 0 : ev.xbutton.time;
                     g->last_click_x = ev.xbutton.x;
                     g->last_click_y = ev.xbutton.y;
+                    if (!is_dbl) g->dragging = true;
                     gui_lock(g);
+                    gui_snapshot_params_locked(g, g->pre_param_vals);
                     blood_dsp_v1_gui_pointer(
                         g->shared_handle, is_dbl ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN, x, y, 0.0f, mods
                     );
+                    gui_snapshot_params_locked(g, g->post_param_vals);
                     gui_drain_midi_locked(g);
                     gui_unlock(g);
+                    gui_emit_param_diffs(g, !is_dbl, is_dbl ? 0u : 2u);
                     need_paint = true;
                 } else if (ev.xbutton.button == Button3) {
                     gui_lock(g);
+                    gui_snapshot_params_locked(g, g->pre_param_vals);
                     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, x, y, 0.0f, mods);
+                    gui_snapshot_params_locked(g, g->post_param_vals);
                     gui_drain_midi_locked(g);
                     gui_unlock(g);
+                    gui_emit_param_diffs(g, false, 0u);
                     need_paint = true;
                 } else if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
                     float delta = (ev.xbutton.button == Button4) ? 1.0f : -1.0f;
                     gui_lock(g);
+                    gui_snapshot_params_locked(g, g->pre_param_vals);
                     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_SCROLL, x, y, delta, mods);
+                    gui_snapshot_params_locked(g, g->post_param_vals);
                     gui_drain_midi_locked(g);
                     gui_unlock(g);
+                    gui_emit_param_diffs(g, false, 0u);
                     need_paint = true;
                 }
             } else if (ev.type == ButtonRelease && ev.xbutton.button == Button1) {
+                float x = 0.0f, y = 0.0f;
+                gui_map_x11_xy(g, ev.xbutton.x, ev.xbutton.y, &x, &y);
                 g->dragging = false;
                 gui_lock(g);
+                gui_snapshot_params_locked(g, g->pre_param_vals);
                 blood_dsp_v1_gui_pointer(
-                    g->shared_handle, BLOOD_PTR_UP, (float)ev.xbutton.x, (float)ev.xbutton.y, 0.0f, x11_mods(ev.xbutton.state)
+                    g->shared_handle, BLOOD_PTR_UP, x, y, 0.0f, x11_mods(ev.xbutton.state)
                 );
+                gui_snapshot_params_locked(g, g->post_param_vals);
                 gui_drain_midi_locked(g);
                 gui_unlock(g);
+                gui_emit_param_diffs(g, true, UINT32_MAX);
+                gui_end_all_gestures(g);
                 need_paint = true;
             } else if (ev.type == MotionNotify) {
+                float x = 0.0f, y = 0.0f;
+                gui_map_x11_xy(g, ev.xmotion.x, ev.xmotion.y, &x, &y);
                 uint32_t kind = g->dragging ? BLOOD_PTR_DRAG : BLOOD_PTR_MOVE;
                 gui_lock(g);
+                if (g->dragging) gui_snapshot_params_locked(g, g->pre_param_vals);
                 blood_dsp_v1_gui_pointer(
-                    g->shared_handle, kind, (float)ev.xmotion.x, (float)ev.xmotion.y, 0.0f, x11_mods(ev.xmotion.state)
+                    g->shared_handle, kind, x, y, 0.0f, x11_mods(ev.xmotion.state)
                 );
+                if (g->dragging) gui_snapshot_params_locked(g, g->post_param_vals);
                 gui_drain_midi_locked(g);
                 gui_unlock(g);
+                if (g->dragging) gui_emit_param_diffs(g, true, UINT32_MAX);
                 need_paint = true;
             }
         }
@@ -190,6 +314,7 @@ static void *linux_gui_loop(void *arg) {
         struct timespec ts = { 0, 16000000L };
         nanosleep(&ts, NULL);
     }
+    gui_end_all_gestures(g);
     return NULL;
 }
 
@@ -200,19 +325,61 @@ BloodClapGuiLinux *blood_clap_gui_linux_create(
     BloodClapGuiMidiFn  midi_cb,
     void               *midi_user_data
 ) {
+    return blood_clap_gui_linux_create_ex(
+        shared_handle, shared_mutex, plugin_name, midi_cb, midi_user_data,
+        NULL, 0u, NULL, NULL
+    );
+}
+
+BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
+    uint64_t             shared_handle,
+    pthread_mutex_t     *shared_mutex,
+    const char          *plugin_name,
+    BloodClapGuiMidiFn   midi_cb,
+    void                *midi_user_data,
+    const uint32_t      *param_ids,
+    uint32_t             param_count,
+    BloodClapGuiParamFn  param_cb,
+    void                *param_user_data
+) {
     (void)plugin_name;
     BloodClapGuiLinux *g = (BloodClapGuiLinux *)calloc(1, sizeof(BloodClapGuiLinux));
     if (!g) return NULL;
-    g->shared_handle  = shared_handle;
-    g->shared_mutex   = shared_mutex;
-    g->midi_cb        = midi_cb;
-    g->midi_user_data = midi_user_data;
-    g->logical_w      = 1040u;
-    g->logical_h      = 600u;
+    g->shared_handle   = shared_handle;
+    g->shared_mutex    = shared_mutex;
+    g->midi_cb         = midi_cb;
+    g->midi_user_data  = midi_user_data;
+    g->param_cb        = param_cb;
+    g->param_user_data = param_user_data;
+    g->logical_w       = 1040u;
+    g->logical_h       = 600u;
 
     gui_lock(g);
     blood_dsp_v1_gui_size(shared_handle, &g->logical_w, &g->logical_h);
     gui_unlock(g);
+    atomic_store_explicit(&g->cur_w, g->logical_w, memory_order_release);
+    atomic_store_explicit(&g->cur_h, g->logical_h, memory_order_release);
+    atomic_store_explicit(&g->resize_pending, false, memory_order_release);
+
+    if (param_cb && param_count > 0u) {
+        g->param_count     = param_count;
+        g->param_ids       = (uint32_t *)calloc(param_count, sizeof(uint32_t));
+        g->last_param_vals = (double *)calloc(param_count, sizeof(double));
+        g->pre_param_vals  = (double *)calloc(param_count, sizeof(double));
+        g->post_param_vals = (double *)calloc(param_count, sizeof(double));
+        g->active_gestures = (uint8_t *)calloc(param_count, sizeof(uint8_t));
+        if (g->param_ids && g->last_param_vals && g->pre_param_vals
+            && g->post_param_vals && g->active_gestures) {
+            for (uint32_t i = 0u; i < param_count; ++i) {
+                g->param_ids[i] = param_ids ? param_ids[i] : i;
+            }
+            gui_lock(g);
+            gui_snapshot_params_locked(g, g->last_param_vals);
+            gui_unlock(g);
+        } else {
+            g->param_count = 0u;
+        }
+    }
 
     g->canvas_ctx = blood_linux_canvas_create();
     g->cmds = (BloodDrawCmdV1 *)calloc(LINUX_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1));
@@ -228,11 +395,17 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
         pthread_join(g->thread, NULL);
         g->thread_started = false;
     }
+    gui_end_all_gestures(g);
     if (g->back_surf) { cairo_surface_destroy(g->back_surf); g->back_surf = NULL; }
     if (g->xlib_surf) { cairo_surface_destroy(g->xlib_surf); g->xlib_surf = NULL; }
     if (g->dpy && g->win) { XDestroyWindow(g->dpy, g->win); g->win = 0; }
     if (g->dpy) { XCloseDisplay(g->dpy); g->dpy = NULL; }
     if (g->canvas_ctx) { blood_linux_canvas_destroy(g->canvas_ctx); g->canvas_ctx = NULL; }
+    free(g->param_ids);
+    free(g->last_param_vals);
+    free(g->pre_param_vals);
+    free(g->post_param_vals);
+    free(g->active_gestures);
     free(g->cmds);
     free(g->segs);
     free(g->text);
@@ -241,8 +414,25 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
 
 bool blood_clap_gui_linux_get_size(BloodClapGuiLinux *g, uint32_t *out_w, uint32_t *out_h) {
     if (!g || !out_w || !out_h) return false;
+    uint32_t cw = atomic_load_explicit(&g->cur_w, memory_order_acquire);
+    uint32_t ch = atomic_load_explicit(&g->cur_h, memory_order_acquire);
+    *out_w = (cw > 0u) ? cw : g->logical_w;
+    *out_h = (ch > 0u) ? ch : g->logical_h;
+    return true;
+}
+
+bool blood_clap_gui_linux_get_logical_size(BloodClapGuiLinux *g, uint32_t *out_w, uint32_t *out_h) {
+    if (!g || !out_w || !out_h) return false;
     *out_w = g->logical_w;
     *out_h = g->logical_h;
+    return true;
+}
+
+bool blood_clap_gui_linux_set_size(BloodClapGuiLinux *g, uint32_t w, uint32_t h) {
+    if (!g || w == 0u || h == 0u) return false;
+    atomic_store_explicit(&g->cur_w, w, memory_order_release);
+    atomic_store_explicit(&g->cur_h, h, memory_order_release);
+    atomic_store_explicit(&g->resize_pending, true, memory_order_release);
     return true;
 }
 
@@ -262,9 +452,14 @@ bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *g, unsigned long parent_
     swa.border_pixel = 0;
     swa.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask;
 
+    uint32_t cw = atomic_load_explicit(&g->cur_w, memory_order_acquire);
+    uint32_t ch = atomic_load_explicit(&g->cur_h, memory_order_acquire);
+    if (cw == 0u) cw = g->logical_w;
+    if (ch == 0u) ch = g->logical_h;
+
     g->win = XCreateWindow(
         g->dpy, (Window)parent_x11_win,
-        0, 0, g->logical_w, g->logical_h, 0,
+        0, 0, cw, ch, 0,
         depth, InputOutput, vis,
         CWColormap | CWBorderPixel | CWEventMask, &swa
     );
@@ -275,7 +470,7 @@ bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *g, unsigned long parent_
     uint32_t info[2] = { 0u, 1u /* XEMBED_MAPPED */ };
     XChangeProperty(g->dpy, g->win, xembed_info, xembed_info, 32, PropModeReplace, (unsigned char *)info, 2);
 
-    g->xlib_surf = cairo_xlib_surface_create(g->dpy, g->win, vis, (int)g->logical_w, (int)g->logical_h);
+    g->xlib_surf = cairo_xlib_surface_create(g->dpy, g->win, vis, (int)cw, (int)ch);
     g->back_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)g->logical_w, (int)g->logical_h);
     XMapWindow(g->dpy, g->win);
     XFlush(g->dpy);

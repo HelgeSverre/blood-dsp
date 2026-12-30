@@ -3,9 +3,15 @@
  *
  * Implements Apple's `AudioComponentPlugInInterface` (`Open`/`Close`/`Lookup`)
  * directly over `blood_dsp_v1_*` with ZERO C++, ZERO `clap-wrapper`, and ZERO
- * `AudioUnitSDK`, producing ultra-compact (~260 KB) `.component` binaries with
- * native MIDI 2.0 UMP (`kMusicDeviceMIDIEventListSelect`) and full `auval -strict`
- * compliance!
+ * `AudioUnitSDK`, producing ultra-compact `.component` binaries for:
+ *   - `aufx` audio effects (e.g. Gain, Reverberb, SpectralAfterimage)
+ *   - `aumu` instruments / synthesizers (e.g. ThreeOhThree, Bloody, Awakth)
+ *   - `aumf` MIDI-controlled effects & `aumi` MIDI processors
+ *
+ * Features native MIDI 1.0 (`kMusicDeviceMIDIEventSelect`), SysEx
+ * (`kMusicDeviceSysExSelect`), and MIDI 2.0 UMP (`kMusicDeviceMIDIEventListSelect`)
+ * lock-free dispatch, host transport forwarding, full parameter string/value
+ * conversion, `ClassInfo` preset validation, and full `auval -strict` compliance.
  */
 
 #ifdef __APPLE__
@@ -28,12 +34,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define DAU_MAX_FRAMES  4096u
-#define DAU_MAX_EVENTS  256u
-#define DAU_SYSEX_CAP   16384u
-#define DAU_RING_CAP    128u
-#define DAU_RING_MASK   (DAU_RING_CAP - 1u)
+#define DAU_MAX_FRAMES         4096u
+#define DAU_MAX_EVENTS         256u
+#define DAU_SYSEX_CAP          16384u
+#define DAU_IN_SYSEX_SLOTS     16u
+#define DAU_IN_SYSEX_SLOT_MASK (DAU_IN_SYSEX_SLOTS - 1u)
+#define DAU_IN_SYSEX_SLOT_MAX  1024u
+#define DAU_RING_CAP           128u
+#define DAU_RING_MASK          (DAU_RING_CAP - 1u)
 #define DAU_MAX_PROP_LISTENERS 32u
+
+enum {
+    DAU_TR_HAS_TEMPO          = 1u << 0,
+    DAU_TR_HAS_BEATS_TIMELINE = 1u << 1,
+    DAU_TR_IS_PLAYING         = 1u << 4,
+    DAU_TR_IS_LOOP_ACTIVE     = 1u << 6,
+};
 
 typedef struct DauPropListener {
     bool                          used;
@@ -67,15 +83,27 @@ static int64_t dau_stream_write(void *ctx, const uint8_t *buf, uint64_t len) {
     return (int64_t)len;
 }
 
+static OSType dau_fourcc(const char *s, OSType fallback) {
+    if (!s || !s[0] || !s[1] || !s[2] || !s[3]) return fallback;
+    return ((OSType)(uint8_t)s[0] << 24) |
+           ((OSType)(uint8_t)s[1] << 16) |
+           ((OSType)(uint8_t)s[2] << 8)  |
+           ((OSType)(uint8_t)s[3]);
+}
+
 typedef struct DirectAu2Instance {
     AudioComponentPlugInInterface iface;
     AudioComponentInstance        comp_inst;
     AudioComponentDescription     comp_desc;
+    uint32_t                      plugin_index;
     const BloodPluginProfile     *profile;
     BloodInstanceHandlesV1        handles;
     pthread_mutex_t               shared_mutex;
 
     bool                          initialized;
+    bool                          is_music_device;
+    bool                          is_midi_device;
+    SInt32                        midi_protocol;
     double                        sample_rate;
     uint32_t                      max_frames;
     uint32_t                      in_channels;
@@ -93,11 +121,13 @@ typedef struct DirectAu2Instance {
     AURenderCallbackStruct        in_cb;
     HostCallbackInfo              host_cb;
 
-    float                        *in_bufs[2];
-    float                        *out_bufs[2];
+    float                        *in_bufs[BLOOD_SHIM_MAX_CHANNELS_PER_BUS];
+    float                        *out_bufs[BLOOD_SHIM_MAX_CHANNELS_PER_BUS];
     BloodEventV1                  in_events[DAU_MAX_EVENTS];
     BloodEventV1                  out_events[DAU_MAX_EVENTS];
     uint8_t                       out_sysex[DAU_SYSEX_CAP];
+    uint8_t                       in_sysex_slots[DAU_IN_SYSEX_SLOTS][DAU_IN_SYSEX_SLOT_MAX];
+    atomic_uint                   in_sysex_w;
 
     BloodEventV1                  midi_ring[DAU_RING_CAP];
     atomic_uint                   midi_w;
@@ -118,6 +148,7 @@ static void dau_init_asbd(AudioStreamBasicDescription *d, double sr, UInt32 ch) 
 }
 
 static const BloodParamMeta *dau_find_param(const BloodPluginProfile *pr, uint32_t id) {
+    if (!pr || !pr->params || pr->param_count == 0u) return NULL;
     if (id < pr->param_count && pr->params[id].id == id) return &pr->params[id];
     for (uint32_t i = 0u; i < pr->param_count; ++i) {
         if (pr->params[i].id == id) return &pr->params[i];
@@ -147,9 +178,15 @@ static OSStatus dau_initialize(void *self) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
     BLOOD_RT_THREAD_ENTER();
     if (au->initialized) return noErr;
-    for (uint32_t c = 0u; c < 2u; ++c) {
-        free(au->in_bufs[c]);  au->in_bufs[c]  = (float *)calloc(au->max_frames, sizeof(float));
-        free(au->out_bufs[c]); au->out_bufs[c] = (float *)calloc(au->max_frames, sizeof(float));
+    for (uint32_t c = 0u; c < au->in_channels && c < BLOOD_SHIM_MAX_CHANNELS_PER_BUS; ++c) {
+        free(au->in_bufs[c]);
+        au->in_bufs[c] = (float *)calloc(au->max_frames, sizeof(float));
+        if (!au->in_bufs[c]) return kAudioUnitErr_FailedInitialization;
+    }
+    for (uint32_t c = 0u; c < au->out_channels && c < BLOOD_SHIM_MAX_CHANNELS_PER_BUS; ++c) {
+        free(au->out_bufs[c]);
+        au->out_bufs[c] = (float *)calloc(au->max_frames, sizeof(float));
+        if (!au->out_bufs[c]) return kAudioUnitErr_FailedInitialization;
     }
     BloodChannelPairConfigV1 layout = { au->in_channels, au->out_channels };
     pthread_mutex_lock(&au->shared_mutex);
@@ -174,7 +211,8 @@ static OSStatus dau_uninitialize(void *self) {
 static OSStatus dau_reset(void *self, AudioUnitScope scope, AudioUnitElement elem) {
     (void)scope; (void)elem;
     DirectAu2Instance *au = (DirectAu2Instance *)self;
-    if (atomic_load_explicit(&au->fault_latched, memory_order_acquire) == 0) {
+    BLOOD_RT_THREAD_ENTER();
+    if (atomic_load_explicit(&au->fault_latched, memory_order_acquire) == 0 && au->handles.audio_handle) {
         blood_dsp_v1_reset(au->handles.audio_handle);
     }
     return noErr;
@@ -190,7 +228,8 @@ static OSStatus dau_get_prop_info(
     switch (id) {
         case kAudioUnitProperty_StreamFormat:
             if (scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
-            if ((scope == kAudioUnitScope_Input && au->profile->in_bus_count == 0u) || elem != 0u) return kAudioUnitErr_InvalidElement;
+            if (scope == kAudioUnitScope_Input && (au->in_channels == 0u || elem != 0u)) return kAudioUnitErr_InvalidElement;
+            if (scope == kAudioUnitScope_Output && (au->out_channels == 0u || elem != 0u)) return kAudioUnitErr_InvalidElement;
             sz = sizeof(AudioStreamBasicDescription); wr = true; break;
         case kAudioUnitProperty_ElementCount:
             sz = sizeof(UInt32); wr = false; break;
@@ -224,6 +263,7 @@ static OSStatus dau_get_prop_info(
             sz = sizeof(UInt32); wr = true; break;
         case kAudioUnitProperty_BypassEffect:
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (au->is_music_device) return kAudioUnitErr_InvalidProperty;
             sz = sizeof(UInt32); wr = true; break;
         case kAudioUnitProperty_LastRenderError:
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
@@ -233,13 +273,31 @@ static OSStatus dau_get_prop_info(
             sz = sizeof(AUChannelInfo); wr = false; break;
         case kAudioUnitProperty_MakeConnection:
             if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
+            if (au->in_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
             sz = sizeof(AudioUnitConnection); wr = true; break;
         case kAudioUnitProperty_SetRenderCallback:
             if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
+            if (au->in_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
             sz = sizeof(AURenderCallbackStruct); wr = true; break;
         case kAudioUnitProperty_HostCallbacks:
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             sz = sizeof(HostCallbackInfo); wr = true; break;
+        case kMusicDeviceProperty_InstrumentCount:
+            if (!au->is_music_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            sz = sizeof(UInt32); wr = false; break;
+        case kMusicDeviceProperty_SupportsStartStopNote:
+            if (!au->is_music_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            sz = sizeof(UInt32); wr = false; break;
+        case kAudioUnitProperty_AudioUnitMIDIProtocol:
+            if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            sz = sizeof(SInt32); wr = false; break;
+        case kAudioUnitProperty_HostMIDIProtocol:
+            if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            sz = sizeof(SInt32); wr = true; break;
         default:
             return kAudioUnitErr_InvalidProperty;
     }
@@ -258,24 +316,26 @@ static OSStatus dau_get_prop(
         case kAudioUnitProperty_StreamFormat:
             if (*ioSize < sizeof(AudioStreamBasicDescription)) return kAudioUnitErr_InvalidPropertyValue;
             if (scope == kAudioUnitScope_Input) {
-                if (au->profile->in_bus_count == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
+                if (au->in_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
                 *(AudioStreamBasicDescription *)outData = au->in_fmt;
             } else if (scope == kAudioUnitScope_Output) {
-                if (elem != 0u) return kAudioUnitErr_InvalidElement;
+                if (au->out_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
                 *(AudioStreamBasicDescription *)outData = au->out_fmt;
             } else return kAudioUnitErr_InvalidScope;
             *ioSize = sizeof(AudioStreamBasicDescription);
             return noErr;
         case kAudioUnitProperty_ElementCount: {
+            if (*ioSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
             UInt32 cnt = 0u;
             if (scope == kAudioUnitScope_Global) cnt = 1u;
-            else if (scope == kAudioUnitScope_Input) cnt = au->profile->in_bus_count > 0u ? 1u : 0u;
-            else if (scope == kAudioUnitScope_Output) cnt = au->profile->out_bus_count > 0u ? 1u : 0u;
+            else if (scope == kAudioUnitScope_Input) cnt = au->in_channels > 0u ? 1u : 0u;
+            else if (scope == kAudioUnitScope_Output) cnt = au->out_channels > 0u ? 1u : 0u;
             *(UInt32 *)outData = cnt;
             *ioSize = sizeof(UInt32);
             return noErr;
         }
         case kAudioUnitProperty_MaximumFramesPerSlice:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             *(UInt32 *)outData = au->max_frames;
             *ioSize = sizeof(UInt32);
             return noErr;
@@ -290,22 +350,29 @@ static OSStatus dau_get_prop(
             return noErr;
         }
         case kAudioUnitProperty_ParameterInfo: {
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             const BloodParamMeta *pm = dau_find_param(au->profile, elem);
             if (!pm) return kAudioUnitErr_InvalidParameter;
             AudioUnitParameterInfo *pi = (AudioUnitParameterInfo *)outData;
             memset(pi, 0, sizeof(*pi));
             snprintf(pi->name, sizeof(pi->name), "%s", pm->name ? pm->name : "Param");
             pi->cfNameString = CFStringCreateWithCString(kCFAllocatorDefault, pi->name, kCFStringEncodingUTF8);
-            pi->unit         = kAudioUnitParameterUnit_Generic;
+            pi->unit         = pm->is_stepped ? kAudioUnitParameterUnit_Indexed : kAudioUnitParameterUnit_Generic;
             pi->minValue     = (AudioUnitParameterValue)pm->min_val;
             pi->maxValue     = (AudioUnitParameterValue)pm->max_val;
             pi->defaultValue = (AudioUnitParameterValue)pm->def_val;
-            pi->flags        = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable | kAudioUnitParameterFlag_HasCFNameString | kAudioUnitParameterFlag_CFNameRelease;
+            pi->flags        = kAudioUnitParameterFlag_IsReadable
+                             | kAudioUnitParameterFlag_IsWritable
+                             | kAudioUnitParameterFlag_HasCFNameString
+                             | kAudioUnitParameterFlag_CFNameRelease;
             *ioSize = sizeof(AudioUnitParameterInfo);
             return noErr;
         }
         case kAudioUnitProperty_ParameterStringFromValue: {
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (*ioSize < sizeof(AudioUnitParameterStringFromValue)) return kAudioUnitErr_InvalidPropertyValue;
             AudioUnitParameterStringFromValue *sv = (AudioUnitParameterStringFromValue *)outData;
+            if (!dau_find_param(au->profile, sv->inParamID)) return kAudioUnitErr_InvalidParameter;
             double v = 0.0;
             if (sv->inValue) v = (double)(*sv->inValue);
             else {
@@ -316,11 +383,36 @@ static OSStatus dau_get_prop(
             uint8_t buf[64];
             memset(buf, 0, sizeof(buf));
             pthread_mutex_lock(&au->shared_mutex);
-            int32_t n = blood_dsp_v1_param_format(au->handles.shared_handle, sv->inParamID, v, buf, sizeof(buf) - 1u);
+            int32_t rc = blood_dsp_v1_param_format(au->handles.shared_handle, sv->inParamID, v, buf, sizeof(buf) - 1u);
             pthread_mutex_unlock(&au->shared_mutex);
-            if (n <= 0) snprintf((char *)buf, sizeof(buf), "%.2f", v);
+            if (rc != BLOOD_OK || buf[0] == '\0') snprintf((char *)buf, sizeof(buf), "%.2f", v);
             sv->outString = CFStringCreateWithCString(kCFAllocatorDefault, (const char *)buf, kCFStringEncodingUTF8);
             *ioSize = sizeof(AudioUnitParameterStringFromValue);
+            return noErr;
+        }
+        case kAudioUnitProperty_ParameterValueFromString: {
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (*ioSize < sizeof(AudioUnitParameterValueFromString)) return kAudioUnitErr_InvalidPropertyValue;
+            AudioUnitParameterValueFromString *vs = (AudioUnitParameterValueFromString *)outData;
+            const BloodParamMeta *pm = dau_find_param(au->profile, vs->inParamID);
+            if (!pm || !vs->inString) return kAudioUnitErr_InvalidParameter;
+            char txt[128];
+            if (!CFStringGetCString(vs->inString, txt, (CFIndex)sizeof(txt), kCFStringEncodingUTF8)) {
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            double plain = 0.0;
+            pthread_mutex_lock(&au->shared_mutex);
+            int32_t rc = blood_dsp_v1_param_parse(au->handles.shared_handle, vs->inParamID, txt, &plain);
+            pthread_mutex_unlock(&au->shared_mutex);
+            if (rc != BLOOD_OK) {
+                char *endp = NULL;
+                plain = strtod(txt, &endp);
+                if (endp == txt) return kAudioUnitErr_InvalidPropertyValue;
+            }
+            if (plain < pm->min_val) plain = pm->min_val;
+            if (plain > pm->max_val) plain = pm->max_val;
+            vs->outValue = (AudioUnitParameterValue)plain;
+            *ioSize = sizeof(AudioUnitParameterValueFromString);
             return noErr;
         }
         case kAudioUnitProperty_Latency: {
@@ -348,6 +440,7 @@ static OSStatus dau_get_prop(
             return noErr;
         case kAudioUnitProperty_BypassEffect:
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (au->is_music_device) return kAudioUnitErr_InvalidProperty;
             *(UInt32 *)outData = au->bypass;
             *ioSize = sizeof(UInt32);
             return noErr;
@@ -374,6 +467,24 @@ static OSStatus dau_get_prop(
             *ioSize = sizeof(AUChannelInfo);
             return noErr;
         }
+        case kMusicDeviceProperty_InstrumentCount:
+            if (!au->is_music_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            *(UInt32 *)outData = 0u;
+            *ioSize = sizeof(UInt32);
+            return noErr;
+        case kMusicDeviceProperty_SupportsStartStopNote:
+            if (!au->is_music_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            *(UInt32 *)outData = 0u;
+            *ioSize = sizeof(UInt32);
+            return noErr;
+        case kAudioUnitProperty_AudioUnitMIDIProtocol:
+            if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            *(SInt32 *)outData = au->midi_protocol;
+            *ioSize = sizeof(SInt32);
+            return noErr;
         case kAudioUnitProperty_ClassInfo: {
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
@@ -421,6 +532,15 @@ static OSStatus dau_get_prop(
     }
 }
 
+static bool dau_dict_check_fourcc(CFDictionaryRef dict, CFStringRef key, OSType expected) {
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    if (!v) return true;
+    if (CFGetTypeID(v) != CFNumberGetTypeID()) return false;
+    int32_t got = 0;
+    if (!CFNumberGetValue((CFNumberRef)v, kCFNumberSInt32Type, &got)) return false;
+    return (OSType)got == expected;
+}
+
 static OSStatus dau_set_prop(
     void *self, AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitElement elem,
     const void *inData, UInt32 inSize
@@ -432,19 +552,28 @@ static OSStatus dau_set_prop(
             if (inSize < sizeof(AudioStreamBasicDescription)) return kAudioUnitErr_InvalidPropertyValue;
             if (au->initialized) return kAudioUnitErr_Initialized;
             const AudioStreamBasicDescription *f = (const AudioStreamBasicDescription *)inData;
-            if (f->mFormatID != kAudioFormatLinearPCM || f->mBitsPerChannel != 32u) return kAudioUnitErr_FormatNotSupported;
-            if (f->mSampleRate > 0.0) au->sample_rate = f->mSampleRate;
+            if (f->mFormatID != kAudioFormatLinearPCM || f->mBitsPerChannel != 32u ||
+                (f->mFormatFlags & kAudioFormatFlagIsFloat) == 0u ||
+                f->mFramesPerPacket != 1u || f->mSampleRate <= 0.0) {
+                return kAudioUnitErr_FormatNotSupported;
+            }
+            if (f->mChannelsPerFrame > 1u && (f->mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0u) {
+                return kAudioUnitErr_FormatNotSupported;
+            }
+            au->sample_rate = f->mSampleRate;
             if (scope == kAudioUnitScope_Input) {
-                if (au->profile->in_bus_count == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
+                if (au->in_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
                 if (f->mChannelsPerFrame != au->in_channels) return kAudioUnitErr_FormatNotSupported;
                 au->in_fmt = *f;
             } else if (scope == kAudioUnitScope_Output) {
-                if (elem != 0u || f->mChannelsPerFrame != au->out_channels) return kAudioUnitErr_FormatNotSupported;
+                if (au->out_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
+                if (f->mChannelsPerFrame != au->out_channels) return kAudioUnitErr_FormatNotSupported;
                 au->out_fmt = *f;
             } else return kAudioUnitErr_InvalidScope;
             return noErr;
         }
         case kAudioUnitProperty_MaximumFramesPerSlice:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             if (inSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
             if (au->initialized) return kAudioUnitErr_Initialized;
             au->max_frames = *(const UInt32 *)inData;
@@ -452,13 +581,29 @@ static OSStatus dau_set_prop(
             dau_notify_prop(au, id, scope, elem);
             return noErr;
         case kAudioUnitProperty_OfflineRender:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (inSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
             au->offline_render = *(const UInt32 *)inData;
             blood_dsp_v1_set_render_mode(&au->handles, au->offline_render ? BLOOD_RENDER_OFFLINE : BLOOD_RENDER_REALTIME);
             return noErr;
         case kAudioUnitProperty_BypassEffect:
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (au->is_music_device) return kAudioUnitErr_InvalidProperty;
+            if (inSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
             au->bypass = *(const UInt32 *)inData;
             return noErr;
+        case kAudioUnitProperty_HostMIDIProtocol: {
+            if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (au->initialized) return kAudioUnitErr_Initialized;
+            if (inSize < sizeof(SInt32)) return kAudioUnitErr_InvalidPropertyValue;
+            SInt32 proto = *(const SInt32 *)inData;
+            if (proto == kMIDIProtocol_1_0 || proto == kMIDIProtocol_2_0) {
+                au->midi_protocol = proto;
+                return noErr;
+            }
+            return kAudioUnitErr_InvalidPropertyValue;
+        }
         case kAudioUnitProperty_PresentPreset: {
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             if (inSize < sizeof(AUPreset)) return kAudioUnitErr_InvalidPropertyValue;
@@ -466,38 +611,58 @@ static OSStatus dau_set_prop(
             if (au->present_preset.presetName) CFRelease(au->present_preset.presetName);
             au->present_preset.presetNumber = pr->presetNumber;
             au->present_preset.presetName = pr->presetName ? (CFStringRef)CFRetain(pr->presetName) : NULL;
+            dau_notify_prop(au, id, scope, elem);
             return noErr;
         }
         case kAudioUnitProperty_MakeConnection:
+            if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
+            if (au->in_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
             if (inSize < sizeof(AudioUnitConnection)) return kAudioUnitErr_InvalidPropertyValue;
             au->in_conn = *(const AudioUnitConnection *)inData;
             memset(&au->in_cb, 0, sizeof(au->in_cb));
             return noErr;
         case kAudioUnitProperty_SetRenderCallback:
+            if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
+            if (au->in_channels == 0u || elem != 0u) return kAudioUnitErr_InvalidElement;
             if (inSize < sizeof(AURenderCallbackStruct)) return kAudioUnitErr_InvalidPropertyValue;
             au->in_cb = *(const AURenderCallbackStruct *)inData;
             memset(&au->in_conn, 0, sizeof(au->in_conn));
             return noErr;
         case kAudioUnitProperty_HostCallbacks:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             if (inSize < sizeof(HostCallbackInfo)) return kAudioUnitErr_InvalidPropertyValue;
             au->host_cb = *(const HostCallbackInfo *)inData;
             return noErr;
         case kAudioUnitProperty_ClassInfo: {
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (inSize < sizeof(CFPropertyListRef)) return kAudioUnitErr_InvalidPropertyValue;
             CFPropertyListRef plist = *(const CFPropertyListRef *)inData;
             if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) return kAudioUnitErr_InvalidPropertyValue;
-            CFStringRef pname = (CFStringRef)CFDictionaryGetValue((CFDictionaryRef)plist, CFSTR(kAUPresetNameKey));
+            CFDictionaryRef dict = (CFDictionaryRef)plist;
+            if (!dau_dict_check_fourcc(dict, CFSTR(kAUPresetTypeKey), au->comp_desc.componentType) ||
+                !dau_dict_check_fourcc(dict, CFSTR(kAUPresetSubtypeKey), au->comp_desc.componentSubType) ||
+                !dau_dict_check_fourcc(dict, CFSTR(kAUPresetManufacturerKey), au->comp_desc.componentManufacturer)) {
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            CFStringRef pname = (CFStringRef)CFDictionaryGetValue(dict, CFSTR(kAUPresetNameKey));
             if (pname && CFGetTypeID(pname) == CFStringGetTypeID()) {
                 if (au->present_preset.presetName) CFRelease(au->present_preset.presetName);
                 au->present_preset.presetName = (CFStringRef)CFRetain(pname);
             }
-            CFDataRef blob = (CFDataRef)CFDictionaryGetValue((CFDictionaryRef)plist, CFSTR("blood-dsp-state"));
+            CFDataRef blob = (CFDataRef)CFDictionaryGetValue(dict, CFSTR("blood-dsp-state"));
             if (blob && CFGetTypeID(blob) == CFDataGetTypeID()) {
-                DauMemStream ms = { (uint8_t *)CFDataGetBytePtr(blob), (uint32_t)CFDataGetLength(blob), (uint32_t)CFDataGetLength(blob), 0u };
+                DauMemStream ms = {
+                    (uint8_t *)CFDataGetBytePtr(blob),
+                    (uint32_t)CFDataGetLength(blob),
+                    (uint32_t)CFDataGetLength(blob),
+                    0u
+                };
                 BloodStreamV1 st = { &ms, dau_stream_read, NULL };
                 pthread_mutex_lock(&au->shared_mutex);
                 blood_dsp_v1_state_load(&au->handles, &st, 0u);
                 pthread_mutex_unlock(&au->shared_mutex);
             }
+            dau_notify_prop(au, id, scope, elem);
             return noErr;
         }
         default:
@@ -535,6 +700,7 @@ static OSStatus dau_set_param(
 
 static OSStatus dau_sched_params(void *self, const AudioUnitParameterEvent *events, UInt32 count) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
+    if (!events && count > 0u) return kAudio_ParamError;
     for (UInt32 i = 0u; i < count; ++i) {
         if (events[i].eventType == kParameterEvent_Immediate) {
             dau_set_param(au, events[i].parameter, events[i].scope, events[i].element,
@@ -549,12 +715,30 @@ static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, 
     BloodEventV1 ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = BLOOD_EVT_MIDI1;
-    ev.sample_offset = offset;
+    ev.sample_offset = offset & kMusicDeviceSampleFrameMask_SampleOffset;
     ev.note_id = -1;
     ev.channel = (int16_t)(status & 0x0Fu);
-    ev.midi_bytes[0] = (uint8_t)status;
-    ev.midi_bytes[1] = (uint8_t)d1;
-    ev.midi_bytes[2] = (uint8_t)d2;
+    ev.midi_bytes[0] = (uint8_t)(status & 0xFFu);
+    ev.midi_bytes[1] = (uint8_t)(d1 & 0x7Fu);
+    ev.midi_bytes[2] = (uint8_t)(d2 & 0x7Fu);
+    dau_push_ring_event(au, &ev);
+    return noErr;
+}
+
+static OSStatus dau_midi_sysex(void *self, const UInt8 *inData, UInt32 inLength) {
+    DirectAu2Instance *au = (DirectAu2Instance *)self;
+    if (!inData && inLength > 0u) return kAudio_ParamError;
+    if (inLength == 0u) return noErr;
+    uint32_t slot = atomic_fetch_add_explicit(&au->in_sysex_w, 1u, memory_order_relaxed) & DAU_IN_SYSEX_SLOT_MASK;
+    uint32_t copy_len = (inLength > DAU_IN_SYSEX_SLOT_MAX) ? DAU_IN_SYSEX_SLOT_MAX : inLength;
+    memcpy(au->in_sysex_slots[slot], inData, copy_len);
+    BloodEventV1 ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = BLOOD_EVT_MIDI_SYSEX;
+    ev.sample_offset = 0u;
+    ev.note_id = -1;
+    ev.sysex_ptr = au->in_sysex_slots[slot];
+    ev.sysex_size = copy_len;
     dau_push_ring_event(au, &ev);
     return noErr;
 }
@@ -562,18 +746,59 @@ static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, 
 static OSStatus dau_midi_event_list(void *self, UInt32 offset, const struct MIDIEventList *evtlist) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
     if (!evtlist) return kAudio_ParamError;
+    UInt32 sample_off = offset & kMusicDeviceSampleFrameMask_SampleOffset;
     const MIDIEventPacket *pkt = &evtlist->packet[0];
     for (UInt32 i = 0u; i < evtlist->numPackets; ++i) {
         if (pkt->wordCount > 0u) {
+            uint32_t w0 = pkt->words[0];
+            uint32_t mt = (w0 >> 28) & 0x0Fu;
             BloodEventV1 ev;
             memset(&ev, 0, sizeof(ev));
-            ev.kind = BLOOD_EVT_MIDI2_UMP;
-            ev.sample_offset = offset;
+            ev.sample_offset = sample_off;
             ev.note_id = -1;
-            uint32_t wc = (pkt->wordCount > 4u) ? 4u : pkt->wordCount;
-            ev.ump_word_count = (uint16_t)wc;
-            for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = pkt->words[w];
-            dau_push_ring_event(au, &ev);
+
+            if (mt == 0x2u) {
+                /* UMP MIDI 1.0 Channel Voice -> lossless BLOOD_EVT_MIDI1 (universal across all Blood synths) */
+                ev.kind = BLOOD_EVT_MIDI1;
+                ev.channel = (int16_t)((w0 >> 16) & 0x0Fu);
+                ev.midi_bytes[0] = (uint8_t)((w0 >> 16) & 0xFFu);
+                ev.midi_bytes[1] = (uint8_t)((w0 >> 8) & 0x7Fu);
+                ev.midi_bytes[2] = (uint8_t)(w0 & 0x7Fu);
+                dau_push_ring_event(au, &ev);
+            } else if (mt == 0x4u && pkt->wordCount >= 2u) {
+                /* UMP MIDI 2.0 Channel Voice: decode NoteOn/NoteOff with full 16-bit velocity or pass raw UMP */
+                uint8_t st_hi = (uint8_t)((w0 >> 16) & 0xF0u);
+                int16_t ch    = (int16_t)((w0 >> 16) & 0x0Fu);
+                int16_t key   = (int16_t)((w0 >> 8) & 0x7Fu);
+                uint32_t w1   = pkt->words[1];
+                if (st_hi == 0x90u) {
+                    double vel = (double)((w1 >> 16) & 0xFFFFu) / 65535.0;
+                    if (vel <= 0.0) vel = 1.0 / 65535.0;
+                    ev.kind = BLOOD_EVT_NOTE_ON;
+                    ev.channel = ch;
+                    ev.key = key;
+                    ev.value = vel;
+                    dau_push_ring_event(au, &ev);
+                } else if (st_hi == 0x80u) {
+                    ev.kind = BLOOD_EVT_NOTE_OFF;
+                    ev.channel = ch;
+                    ev.key = key;
+                    ev.value = (double)((w1 >> 16) & 0xFFFFu) / 65535.0;
+                    dau_push_ring_event(au, &ev);
+                } else {
+                    ev.kind = BLOOD_EVT_MIDI2_UMP;
+                    uint32_t wc = (pkt->wordCount > 4u) ? 4u : pkt->wordCount;
+                    ev.ump_word_count = (uint16_t)wc;
+                    for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = pkt->words[w];
+                    dau_push_ring_event(au, &ev);
+                }
+            } else {
+                ev.kind = BLOOD_EVT_MIDI2_UMP;
+                uint32_t wc = (pkt->wordCount > 4u) ? 4u : pkt->wordCount;
+                ev.ump_word_count = (uint16_t)wc;
+                for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = pkt->words[w];
+                dau_push_ring_event(au, &ev);
+            }
         }
         pkt = MIDIEventPacketNext(pkt);
     }
@@ -588,11 +813,12 @@ static OSStatus dau_render(
     if (!au->initialized) return kAudioUnitErr_Uninitialized;
     if (inBusNumber != 0u || !ioData || inNumberFrames > au->max_frames) return kAudioUnitErr_TooManyFramesToProcess;
     if (inNumberFrames == 0u) return noErr;
+    BLOOD_RT_THREAD_ENTER();
 
     /* 1. Pull input audio if this is an effect */
     uint32_t in_bus_n = 0u;
     if (au->in_channels > 0u) {
-        struct { UInt32 n; AudioBuffer b[2]; } inAbl;
+        struct { UInt32 n; AudioBuffer b[BLOOD_SHIM_MAX_CHANNELS_PER_BUS]; } inAbl;
         inAbl.n = au->in_channels;
         for (UInt32 c = 0u; c < au->in_channels; ++c) {
             inAbl.b[c].mNumberChannels = 1u;
@@ -615,13 +841,15 @@ static OSStatus dau_render(
         in_bus_n = 1u;
         if (au->bypass) {
             for (UInt32 c = 0u; c < ioData->mNumberBuffers && c < au->in_channels; ++c) {
-                if (ioData->mBuffers[c].mData) memcpy(ioData->mBuffers[c].mData, au->in_bufs[c], inNumberFrames * sizeof(float));
+                if (!ioData->mBuffers[c].mData) ioData->mBuffers[c].mData = au->in_bufs[c];
+                else memcpy(ioData->mBuffers[c].mData, au->in_bufs[c], inNumberFrames * sizeof(float));
+                ioData->mBuffers[c].mDataByteSize = inNumberFrames * sizeof(float);
             }
             return noErr;
         }
     }
 
-    /* 2. Drain lock-free MIDI 1.0 / MIDI 2.0 UMP ring */
+    /* 2. Drain lock-free MIDI 1.0 / SysEx / MIDI 2.0 UMP ring */
     uint32_t ev_cnt = 0u;
     uint32_t r = atomic_load_explicit(&au->midi_r, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&au->midi_w, memory_order_acquire);
@@ -631,9 +859,44 @@ static OSStatus dau_render(
     }
     if (ev_cnt > 0u) atomic_store_explicit(&au->midi_r, r, memory_order_release);
 
-    BloodInF32ChanV1 in_chs[2] = { { au->in_bufs[0] }, { au->in_bufs[1] } };
-    BloodAudioBusPtrsV1 in_bus = { in_chs, NULL, NULL, NULL, au->in_channels, 32u, 0u, 0u, 0u };
-    BloodOutF32ChanV1 out_chs[2] = { { au->out_bufs[0] }, { au->out_bufs[1] } };
+    /* 3. Optional host transport query */
+    BloodTransportV1 tr;
+    const BloodTransportV1 *tr_ptr = NULL;
+    if (au->host_cb.beatAndTempoProc || au->host_cb.transportStateProc) {
+        memset(&tr, 0, sizeof(tr));
+        Float64 beat = 0.0, tempo = 120.0;
+        if (au->host_cb.beatAndTempoProc &&
+            au->host_cb.beatAndTempoProc(au->host_cb.hostUserData, &beat, &tempo) == noErr) {
+            if (tempo > 0.0) {
+                tr.flags |= DAU_TR_HAS_TEMPO;
+                tr.tempo_bpm = tempo;
+            }
+            tr.flags |= DAU_TR_HAS_BEATS_TIMELINE;
+            tr.song_pos_beats = beat;
+        }
+        Boolean playing = false, changed = false, cycling = false;
+        Float64 sample_in_tl = 0.0, cyc_start = 0.0, cyc_end = 0.0;
+        if (au->host_cb.transportStateProc &&
+            au->host_cb.transportStateProc(au->host_cb.hostUserData, &playing, &changed, &sample_in_tl, &cycling, &cyc_start, &cyc_end) == noErr) {
+            if (playing) tr.flags |= DAU_TR_IS_PLAYING;
+            if (cycling) {
+                tr.flags |= DAU_TR_IS_LOOP_ACTIVE;
+                tr.loop_start_beats = cyc_start;
+                tr.loop_end_beats = cyc_end;
+            }
+        }
+        tr_ptr = &tr;
+    }
+
+    BloodInF32ChanV1 in_chs[BLOOD_SHIM_MAX_CHANNELS_PER_BUS];
+    BloodOutF32ChanV1 out_chs[BLOOD_SHIM_MAX_CHANNELS_PER_BUS];
+    for (uint32_t c = 0u; c < au->in_channels && c < BLOOD_SHIM_MAX_CHANNELS_PER_BUS; ++c) {
+        in_chs[c].ptr = au->in_bufs[c];
+    }
+    for (uint32_t c = 0u; c < au->out_channels && c < BLOOD_SHIM_MAX_CHANNELS_PER_BUS; ++c) {
+        out_chs[c].ptr = au->out_bufs[c];
+    }
+    BloodAudioBusPtrsV1 in_bus  = { in_chs, NULL, NULL, NULL, au->in_channels, 32u, 0u, 0u, 0u };
     BloodAudioBusPtrsV1 out_bus = { NULL, out_chs, NULL, NULL, au->out_channels, 32u, 0u, 0u, 0u };
     uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
 
@@ -642,10 +905,11 @@ static OSStatus dau_render(
     bp.steady_time = (inTimeStamp && (inTimeStamp->mFlags & kAudioTimeStampSampleTimeValid)) ? (int64_t)inTimeStamp->mSampleTime : -1;
     bp.frames_count = inNumberFrames;
     bp.process_flags = au->offline_render ? BLOOD_PROCESS_OFFLINE : 0u;
+    bp.transport = tr_ptr;
     bp.audio_input_count = in_bus_n;
-    bp.audio_output_count = 1u;
+    bp.audio_output_count = au->out_channels > 0u ? 1u : 0u;
     bp.audio_inputs = in_bus_n ? &in_bus : NULL;
-    bp.audio_outputs = &out_bus;
+    bp.audio_outputs = au->out_channels > 0u ? &out_bus : NULL;
     bp.in_events = ev_cnt ? au->in_events : NULL;
     bp.in_event_count = ev_cnt;
     bp.out_event_cap = DAU_MAX_EVENTS;
@@ -709,29 +973,36 @@ static OSStatus dau_rem_render_notify(void *s, AURenderCallback cb, void *ud) {
     (void)s; (void)cb; (void)ud; return noErr;
 }
 
-static AudioComponentMethod dau_lookup(SInt16 selector) {
+static AudioComponentMethod dau_lookup_common(SInt16 selector) {
     switch (selector) {
-        case kAudioUnitInitializeSelect:                 return (AudioComponentMethod)dau_initialize;
-        case kAudioUnitUninitializeSelect:               return (AudioComponentMethod)dau_uninitialize;
-        case kAudioUnitGetPropertyInfoSelect:            return (AudioComponentMethod)dau_get_prop_info;
-        case kAudioUnitGetPropertySelect:                return (AudioComponentMethod)dau_get_prop;
-        case kAudioUnitSetPropertySelect:                return (AudioComponentMethod)dau_set_prop;
-        case kAudioUnitAddPropertyListenerSelect:        return (AudioComponentMethod)dau_add_prop_listener;
-        case kAudioUnitRemovePropertyListenerWithUserDataSelect: return (AudioComponentMethod)dau_rem_prop_listener;
-        case kAudioUnitAddRenderNotifySelect:            return (AudioComponentMethod)dau_add_render_notify;
-        case kAudioUnitRemoveRenderNotifySelect:         return (AudioComponentMethod)dau_rem_render_notify;
-        case kAudioUnitGetParameterSelect:               return (AudioComponentMethod)dau_get_param;
-        case kAudioUnitSetParameterSelect:               return (AudioComponentMethod)dau_set_param;
-        case kAudioUnitScheduleParametersSelect:         return (AudioComponentMethod)dau_sched_params;
-        case kAudioUnitRenderSelect:                     return (AudioComponentMethod)dau_render;
-        case kAudioUnitResetSelect:                      return (AudioComponentMethod)dau_reset;
-        case kMusicDeviceMIDIEventSelect:
-            return (kBloodPlugins[0].has_note_in && kBloodPlugins[0].auv2_type[3] != 'x')
-                ? (AudioComponentMethod)dau_midi_event : NULL;
-        case kMusicDeviceMIDIEventListSelect:
-            return (kBloodPlugins[0].has_note_in && kBloodPlugins[0].auv2_type[3] != 'x')
-                ? (AudioComponentMethod)dau_midi_event_list : NULL;
-        default:                                         return NULL;
+        case kAudioUnitInitializeSelect:                        return (AudioComponentMethod)dau_initialize;
+        case kAudioUnitUninitializeSelect:                      return (AudioComponentMethod)dau_uninitialize;
+        case kAudioUnitGetPropertyInfoSelect:                   return (AudioComponentMethod)dau_get_prop_info;
+        case kAudioUnitGetPropertySelect:                       return (AudioComponentMethod)dau_get_prop;
+        case kAudioUnitSetPropertySelect:                       return (AudioComponentMethod)dau_set_prop;
+        case kAudioUnitAddPropertyListenerSelect:               return (AudioComponentMethod)dau_add_prop_listener;
+        case kAudioUnitRemovePropertyListenerWithUserDataSelect:return (AudioComponentMethod)dau_rem_prop_listener;
+        case kAudioUnitAddRenderNotifySelect:                   return (AudioComponentMethod)dau_add_render_notify;
+        case kAudioUnitRemoveRenderNotifySelect:                return (AudioComponentMethod)dau_rem_render_notify;
+        case kAudioUnitGetParameterSelect:                      return (AudioComponentMethod)dau_get_param;
+        case kAudioUnitSetParameterSelect:                      return (AudioComponentMethod)dau_set_param;
+        case kAudioUnitScheduleParametersSelect:                return (AudioComponentMethod)dau_sched_params;
+        case kAudioUnitRenderSelect:                            return (AudioComponentMethod)dau_render;
+        case kAudioUnitResetSelect:                             return (AudioComponentMethod)dau_reset;
+        default:                                                return NULL;
+    }
+}
+
+static AudioComponentMethod dau_lookup_fx(SInt16 selector) {
+    return dau_lookup_common(selector);
+}
+
+static AudioComponentMethod dau_lookup_midi(SInt16 selector) {
+    switch (selector) {
+        case kMusicDeviceMIDIEventSelect:     return (AudioComponentMethod)dau_midi_event;
+        case kMusicDeviceMIDIEventListSelect: return (AudioComponentMethod)dau_midi_event_list;
+        case kMusicDeviceSysExSelect:         return (AudioComponentMethod)dau_midi_sysex;
+        default:                              return dau_lookup_common(selector);
     }
 }
 
@@ -740,7 +1011,7 @@ static OSStatus dau_open(void *self, AudioComponentInstance inst) {
     BLOOD_RT_THREAD_ENTER();
     au->comp_inst = inst;
     if (blood_dsp_v1_module_init() != BLOOD_OK) return kAudioUnitErr_FailedInitialization;
-    if (blood_dsp_v1_create(0u, &au->handles) != BLOOD_OK) return kAudioUnitErr_FailedInitialization;
+    if (blood_dsp_v1_create(au->plugin_index, &au->handles) != BLOOD_OK) return kAudioUnitErr_FailedInitialization;
     return noErr;
 }
 
@@ -750,10 +1021,15 @@ static OSStatus dau_close(void *self) {
     pthread_mutex_lock(&au->shared_mutex);
     if (au->handles.shared_handle || au->handles.audio_handle) {
         blood_dsp_v1_destroy(&au->handles);
+        au->handles.shared_handle = 0;
+        au->handles.audio_handle = 0;
     }
     pthread_mutex_unlock(&au->shared_mutex);
     pthread_mutex_destroy(&au->shared_mutex);
-    for (uint32_t c = 0u; c < 2u; ++c) { free(au->in_bufs[c]); free(au->out_bufs[c]); }
+    for (uint32_t c = 0u; c < BLOOD_SHIM_MAX_CHANNELS_PER_BUS; ++c) {
+        free(au->in_bufs[c]);
+        free(au->out_bufs[c]);
+    }
     if (au->present_preset.presetName) CFRelease(au->present_preset.presetName);
     blood_dsp_v1_module_deinit();
     free(au);
@@ -762,20 +1038,49 @@ static OSStatus dau_close(void *self) {
 
 __attribute__((visibility("default")))
 void *BloodDirectAuv2Factory(const AudioComponentDescription *inDesc) {
+    uint32_t pidx = 0u;
+    if (inDesc && BLOOD_PLUGIN_PROFILE_COUNT > 1u) {
+        for (uint32_t i = 0u; i < BLOOD_PLUGIN_PROFILE_COUNT; ++i) {
+            if (dau_fourcc(kBloodPlugins[i].auv2_subt, 0u) == inDesc->componentSubType) {
+                pidx = i;
+                break;
+            }
+        }
+    }
+
     DirectAu2Instance *au = (DirectAu2Instance *)calloc(1, sizeof(DirectAu2Instance));
     if (!au) return NULL;
+    au->plugin_index = pidx;
+    au->profile      = &kBloodPlugins[pidx];
+
+    if (inDesc) {
+        au->comp_desc = *inDesc;
+    } else {
+        au->comp_desc.componentType         = dau_fourcc(au->profile->auv2_type, kAudioUnitType_Effect);
+        au->comp_desc.componentSubType      = dau_fourcc(au->profile->auv2_subt, 0x476E4472u);
+        au->comp_desc.componentManufacturer = dau_fourcc(au->profile->auv2_manufacturer, 0x426C4473u);
+    }
+
+    OSType ctype = au->comp_desc.componentType;
+    au->is_music_device = (ctype == kAudioUnitType_MusicDevice);
+    au->is_midi_device  = (ctype == kAudioUnitType_MusicDevice ||
+                           ctype == kAudioUnitType_MusicEffect ||
+                           ctype == kAudioUnitType_MIDIProcessor);
+    au->midi_protocol   = kMIDIProtocol_2_0;
+
     au->iface.Open   = dau_open;
     au->iface.Close  = dau_close;
-    au->iface.Lookup = dau_lookup;
-    if (inDesc) au->comp_desc = *inDesc;
+    au->iface.Lookup = au->is_midi_device ? dau_lookup_midi : dau_lookup_fx;
+
     au->present_preset.presetNumber = -1;
-    au->profile      = &kBloodPlugins[0];
     au->sample_rate  = 48000.0;
     au->max_frames   = 1024u;
     au->in_channels  = (au->profile->in_bus_count > 0u) ? au->profile->in_buses[0].channel_count : 0u;
-    au->out_channels = (au->profile->out_bus_count > 0u) ? au->profile->out_buses[0].channel_count : 2u;
-    dau_init_asbd(&au->in_fmt, au->sample_rate, au->in_channels);
-    dau_init_asbd(&au->out_fmt, au->sample_rate, au->out_channels);
+    au->out_channels = (au->profile->out_bus_count > 0u) ? au->profile->out_buses[0].channel_count : 0u;
+    if (au->in_channels > BLOOD_SHIM_MAX_CHANNELS_PER_BUS) au->in_channels = BLOOD_SHIM_MAX_CHANNELS_PER_BUS;
+    if (au->out_channels > BLOOD_SHIM_MAX_CHANNELS_PER_BUS) au->out_channels = BLOOD_SHIM_MAX_CHANNELS_PER_BUS;
+    if (au->in_channels > 0u) dau_init_asbd(&au->in_fmt, au->sample_rate, au->in_channels);
+    if (au->out_channels > 0u) dau_init_asbd(&au->out_fmt, au->sample_rate, au->out_channels);
     pthread_mutex_init(&au->shared_mutex, NULL);
     return &au->iface;
 }

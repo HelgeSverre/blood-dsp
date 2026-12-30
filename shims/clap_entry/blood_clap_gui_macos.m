@@ -11,6 +11,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -38,8 +39,19 @@ struct BloodClapGuiMac {
     pthread_mutex_t       *shared_mutex;
     uint32_t               logical_w;
     uint32_t               logical_h;
+    uint32_t               cur_w;
+    uint32_t               cur_h;
     BloodClapGuiMidiFn     midi_cb;
     void                  *midi_user_data;
+    BloodClapGuiParamFn    param_cb;
+    void                  *param_user_data;
+    uint32_t              *param_ids;
+    uint32_t               param_count;
+    double                *last_param_vals;
+    double                *pre_param_vals;
+    double                *post_param_vals;
+    uint8_t               *active_gestures;
+    bool                   is_dragging;
 
     NSView                *view;
     id                     timer_proxy;
@@ -94,6 +106,92 @@ static uint32_t gui_mods_from_event(NSEvent *ev) {
     if (f & NSEventModifierFlagOption)  m |= 1u << 1;
     if (f & NSEventModifierFlagCommand) m |= 1u << 2;
     return m;
+}
+
+static void gui_snapshot_params_locked(BloodClapGuiMac *g, double *dst) {
+    if (!g || !dst || !g->param_ids || g->param_count == 0u) return;
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        double v = g->last_param_vals ? g->last_param_vals[i] : 0.0;
+        if (blood_dsp_v1_param_get(g->shared_handle, g->param_ids[i], &v) == BLOOD_OK && isfinite(v)) {
+            dst[i] = v;
+        } else {
+            dst[i] = g->last_param_vals ? g->last_param_vals[i] : 0.0;
+        }
+    }
+}
+
+/* Must be called with `g->shared_mutex` UNLOCKED (param_cb may trigger host request_flush). */
+static void gui_end_all_gestures(BloodClapGuiMac *g) {
+    if (!g) return;
+    if (g->active_gestures && g->param_ids && g->last_param_vals) {
+        for (uint32_t i = 0u; i < g->param_count; ++i) {
+            if (g->active_gestures[i]) {
+                g->active_gestures[i] = 0u;
+                if (g->param_cb) {
+                    g->param_cb(
+                        g->param_user_data,
+                        BLOOD_CLAP_GUI_PARAM_GESTURE_END,
+                        g->param_ids[i],
+                        g->last_param_vals[i]
+                    );
+                }
+            }
+        }
+    }
+    g->is_dragging = false;
+}
+
+/* Must be called with `g->shared_mutex` UNLOCKED. */
+static void gui_emit_param_diffs(BloodClapGuiMac *g, bool hold_gesture, uint32_t max_hold_params) {
+    if (!g || !g->param_cb || !g->param_ids || !g->pre_param_vals || !g->post_param_vals
+        || !g->last_param_vals || !g->active_gestures || g->param_count == 0u) {
+        return;
+    }
+    uint32_t changed_count = 0u;
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        if (fabs(g->post_param_vals[i] - g->pre_param_vals[i]) > 1.0e-9) {
+            changed_count++;
+        }
+    }
+    if (changed_count == 0u) {
+        for (uint32_t i = 0u; i < g->param_count; ++i) {
+            g->last_param_vals[i] = g->post_param_vals[i];
+        }
+        return;
+    }
+
+    bool keep_open = hold_gesture && (changed_count <= max_hold_params);
+    for (uint32_t i = 0u; i < g->param_count; ++i) {
+        double nv = g->post_param_vals[i];
+        double ov = g->pre_param_vals[i];
+        g->last_param_vals[i] = nv;
+        if (fabs(nv - ov) <= 1.0e-9) continue;
+
+        uint32_t pid = g->param_ids[i];
+        if (g->active_gestures[i]) {
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
+        } else if (keep_open) {
+            g->active_gestures[i] = 1u;
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN, pid, nv);
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
+        } else {
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN, pid, nv);
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
+            g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_GESTURE_END, pid, nv);
+        }
+    }
+}
+
+static NSPoint gui_map_point(BloodClapGuiMac *g, NSView *v, NSEvent *ev) {
+    NSPoint p = [v convertPoint:ev.locationInWindow fromView:nil];
+    if (!g || g->logical_w == 0u || g->logical_h == 0u) return p;
+    CGFloat cw = (v.bounds.size.width > 0.0) ? v.bounds.size.width : (CGFloat)g->cur_w;
+    CGFloat ch = (v.bounds.size.height > 0.0) ? v.bounds.size.height : (CGFloat)g->cur_h;
+    if (cw > 0.0 && ch > 0.0) {
+        p.x = p.x * ((CGFloat)g->logical_w / cw);
+        p.y = p.y * ((CGFloat)g->logical_h / ch);
+    }
+    return p;
 }
 
 static void gui_apply_cursor(BloodClapGuiMac *g, uint32_t cur) {
@@ -176,8 +274,11 @@ static void gui_tick_hw_midi(BloodClapGuiMac *g) {
         while (blood_midi_hw_mac_pop_rx_sysex(g->hw_midi, rx_buf, sizeof(rx_buf), &rx_len) > 0) {
             if (rx_len > 0u) {
                 gui_shared_lock(g);
+                gui_snapshot_params_locked(g, g->pre_param_vals);
                 blood_dsp_v1_hw_push_rx_sysex(g->shared_handle, rx_buf, rx_len);
+                gui_snapshot_params_locked(g, g->post_param_vals);
                 gui_shared_unlock(g);
+                gui_emit_param_diffs(g, false, 0u);
             }
         }
     }
@@ -228,8 +329,11 @@ static void gui_tick_hw_midi(BloodClapGuiMac *g) {
                 uint32_t syx_len = 0u;
                 if (blood_macos_open_syx_file(syx_buf, sizeof(syx_buf), &syx_len) > 0 && syx_len > 0u) {
                     gui_shared_lock(g);
+                    gui_snapshot_params_locked(g, g->pre_param_vals);
                     blood_dsp_v1_hw_apply_imported_syx(g->shared_handle, syx_buf, syx_len);
+                    gui_snapshot_params_locked(g, g->post_param_vals);
                     gui_shared_unlock(g);
+                    gui_emit_param_diffs(g, false, 0u);
                 }
             } else if (action_kind == BLOOD_FILE_ACTION_EXPORT_SYX
                        || action_kind == BLOOD_FILE_ACTION_BACKUP_BANK) {
@@ -340,7 +444,10 @@ static void imp_gui_drawRect(id self, SEL _cmd, NSRect dirty) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, 0.0, b.size.height);
         CGContextScaleCTM(ctx, 1.0, -1.0);
-        CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+        bool is_exact_1x = (g->cur_w == g->logical_w && g->cur_h == g->logical_h)
+            && (fabs(b.size.width - (CGFloat)g->logical_w) < 0.5)
+            && (fabs(b.size.height - (CGFloat)g->logical_h) < 0.5);
+        CGContextSetInterpolationQuality(ctx, is_exact_1x ? kCGInterpolationNone : kCGInterpolationHigh);
         CGContextDrawImage(ctx, b, img);
         CGContextRestoreGState(ctx);
         CGImageRelease(img);
@@ -367,13 +474,25 @@ static void imp_gui_mouseDown(id self, SEL _cmd, NSEvent *ev) {
     (void)_cmd;
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
+    if (g->is_dragging) {
+        gui_end_all_gestures(g);
+    }
     NSView *v = (NSView *)self;
     if (v.window) [v.window makeFirstResponder:v];
-    NSPoint p = [v convertPoint:ev.locationInWindow fromView:nil];
-    uint32_t kind = (ev.clickCount == 2) ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
+    NSPoint p = gui_map_point(g, v, ev);
+    bool is_dbl = (ev.clickCount == 2);
+    uint32_t kind = is_dbl ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
     gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
     blood_dsp_v1_gui_pointer(g->shared_handle, kind, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
+    if (is_dbl) {
+        gui_emit_param_diffs(g, false, 0u);
+    } else {
+        g->is_dragging = true;
+        gui_emit_param_diffs(g, true, 2u);
+    }
     gui_drain_midi(g);
     gui_render_frame(g);
 }
@@ -384,10 +503,13 @@ static void imp_gui_rightMouseDown(id self, SEL _cmd, NSEvent *ev) {
     if (!g) return;
     NSView *v = (NSView *)self;
     if (v.window) [v.window makeFirstResponder:v];
-    NSPoint p = [v convertPoint:ev.locationInWindow fromView:nil];
+    NSPoint p = gui_map_point(g, v, ev);
     gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
+    gui_emit_param_diffs(g, false, 0u);
     gui_drain_midi(g);
     gui_render_frame(g);
 }
@@ -396,7 +518,7 @@ static void imp_gui_mouseMoved(id self, SEL _cmd, NSEvent *ev) {
     (void)_cmd;
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
-    NSPoint p = [(NSView *)self convertPoint:ev.locationInWindow fromView:nil];
+    NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_MOVE, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
     gui_shared_unlock(g);
@@ -406,10 +528,14 @@ static void imp_gui_mouseDragged(id self, SEL _cmd, NSEvent *ev) {
     (void)_cmd;
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
-    NSPoint p = [(NSView *)self convertPoint:ev.locationInWindow fromView:nil];
+    NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_DRAG, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
+    g->is_dragging = true;
+    gui_emit_param_diffs(g, true, UINT32_MAX);
     gui_drain_midi(g);
     gui_render_frame(g);
 }
@@ -418,10 +544,14 @@ static void imp_gui_mouseUp(id self, SEL _cmd, NSEvent *ev) {
     (void)_cmd;
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
-    NSPoint p = [(NSView *)self convertPoint:ev.locationInWindow fromView:nil];
+    NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_UP, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
+    gui_emit_param_diffs(g, true, UINT32_MAX);
+    gui_end_all_gestures(g);
     gui_drain_midi(g);
     gui_render_frame(g);
 }
@@ -430,10 +560,13 @@ static void imp_gui_scrollWheel(id self, SEL _cmd, NSEvent *ev) {
     (void)_cmd;
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
-    NSPoint p = [(NSView *)self convertPoint:ev.locationInWindow fromView:nil];
+    NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
     blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_SCROLL, (float)p.x, (float)p.y, (float)ev.scrollingDeltaY, gui_mods_from_event(ev));
+    gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
+    gui_emit_param_diffs(g, false, 0u);
     gui_drain_midi(g);
     gui_render_frame(g);
 }
@@ -472,9 +605,14 @@ static void imp_gui_keyDown(id self, SEL _cmd, NSEvent *ev) {
         }
         if (has_key) {
             gui_shared_lock(g);
+            gui_snapshot_params_locked(g, g->pre_param_vals);
             int32_t consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, cp, gui_mods_from_event(ev));
+            if (consumed > 0) {
+                gui_snapshot_params_locked(g, g->post_param_vals);
+            }
             gui_shared_unlock(g);
             if (consumed > 0) {
+                gui_emit_param_diffs(g, false, 0u);
                 gui_drain_midi(g);
                 gui_render_frame(g);
                 return;
@@ -532,13 +670,30 @@ static void ensure_gui_classes(void) {
     pthread_mutex_unlock(&g_gui_cls_mutex);
 }
 
-/* --- Public C API called by clap_entry_shim.c --- */
+/* --- Public C API called by clap_entry_shim.c / lv2_ui_macos.m / direct_vst3_shim.c --- */
 BloodClapGuiMac *blood_clap_gui_mac_create(
     uint64_t            shared_handle,
     pthread_mutex_t    *shared_mutex,
     const char         *plugin_name,
     BloodClapGuiMidiFn  midi_cb,
     void               *midi_user_data
+) {
+    return blood_clap_gui_mac_create_ex(
+        shared_handle, shared_mutex, plugin_name, midi_cb, midi_user_data,
+        NULL, 0u, NULL, NULL
+    );
+}
+
+BloodClapGuiMac *blood_clap_gui_mac_create_ex(
+    uint64_t             shared_handle,
+    pthread_mutex_t     *shared_mutex,
+    const char          *plugin_name,
+    BloodClapGuiMidiFn   midi_cb,
+    void                *midi_user_data,
+    const uint32_t      *param_ids,
+    uint32_t             param_count,
+    BloodClapGuiParamFn  param_cb,
+    void                *param_user_data
 ) {
     (void)plugin_name;
     ensure_gui_classes();
@@ -560,9 +715,33 @@ BloodClapGuiMac *blood_clap_gui_mac_create(
     g->shared_mutex = shared_mutex;
     g->logical_w = w;
     g->logical_h = h;
+    g->cur_w = w;
+    g->cur_h = h;
     g->midi_cb = midi_cb;
     g->midi_user_data = midi_user_data;
+    g->param_cb = param_cb;
+    g->param_user_data = param_user_data;
     g->last_cursor = BLOOD_CURSOR_ARROW;
+
+    if (param_cb && param_count > 0u) {
+        g->param_count = param_count;
+        g->param_ids = (uint32_t *)calloc(param_count, sizeof(uint32_t));
+        g->last_param_vals = (double *)calloc(param_count, sizeof(double));
+        g->pre_param_vals = (double *)calloc(param_count, sizeof(double));
+        g->post_param_vals = (double *)calloc(param_count, sizeof(double));
+        g->active_gestures = (uint8_t *)calloc(param_count, sizeof(uint8_t));
+        if (!g->param_ids || !g->last_param_vals || !g->pre_param_vals
+            || !g->post_param_vals || !g->active_gestures) {
+            blood_clap_gui_mac_destroy(g);
+            return NULL;
+        }
+        for (uint32_t i = 0u; i < param_count; ++i) {
+            g->param_ids[i] = param_ids ? param_ids[i] : i;
+        }
+        gui_shared_lock(g);
+        gui_snapshot_params_locked(g, g->last_param_vals);
+        gui_shared_unlock(g);
+    }
 
     g->canvas_ctx = blood_mac_canvas_create();
     g->surface = blood_mac_surface_create(w, h, 2.0f);
@@ -595,6 +774,7 @@ BloodClapGuiMac *blood_clap_gui_mac_create(
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
     if (!g) return;
     gui_stop_timer(g);
+    gui_end_all_gestures(g);
     if (g->timer_proxy) {
         objc_setAssociatedObject(g->timer_proxy, kGuiAssocKey, nil, OBJC_ASSOCIATION_ASSIGN);
         g->timer_proxy = nil;
@@ -616,6 +796,11 @@ void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
 #endif
     if (g->surface) blood_mac_surface_destroy(g->surface);
     if (g->canvas_ctx) blood_mac_canvas_destroy(g->canvas_ctx);
+    free(g->param_ids);
+    free(g->last_param_vals);
+    free(g->pre_param_vals);
+    free(g->post_param_vals);
+    free(g->active_gestures);
     free(g->cmds);
     free(g->segs);
     free(g->text);
@@ -624,16 +809,39 @@ void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
 
 bool blood_clap_gui_mac_get_size(BloodClapGuiMac *g, uint32_t *out_w, uint32_t *out_h) {
     if (!g || !out_w || !out_h) return false;
+    *out_w = (g->cur_w > 0u) ? g->cur_w : g->logical_w;
+    *out_h = (g->cur_h > 0u) ? g->cur_h : g->logical_h;
+    return true;
+}
+
+bool blood_clap_gui_mac_get_logical_size(BloodClapGuiMac *g, uint32_t *out_w, uint32_t *out_h) {
+    if (!g || !out_w || !out_h) return false;
     *out_w = g->logical_w;
     *out_h = g->logical_h;
+    return true;
+}
+
+bool blood_clap_gui_mac_set_size(BloodClapGuiMac *g, uint32_t w, uint32_t h) {
+    if (!g || w == 0u || h == 0u) return false;
+    g->cur_w = w;
+    g->cur_h = h;
+    if (g->view) {
+        NSRect f = [g->view frame];
+        f.size.width = (CGFloat)w;
+        f.size.height = (CGFloat)h;
+        [g->view setFrame:f];
+        [g->view setNeedsDisplay:YES];
+    }
     return true;
 }
 
 bool blood_clap_gui_mac_set_parent(BloodClapGuiMac *g, void *parent_nsview) {
     if (!g || !g->view || !parent_nsview) return false;
     NSView *parent = (__bridge NSView *)parent_nsview;
+    uint32_t w = (g->cur_w > 0u) ? g->cur_w : g->logical_w;
+    uint32_t h = (g->cur_h > 0u) ? g->cur_h : g->logical_h;
     [g->view removeFromSuperview];
-    [g->view setFrame:NSMakeRect(0.0, 0.0, (CGFloat)g->logical_w, (CGFloat)g->logical_h)];
+    [g->view setFrame:NSMakeRect(0.0, 0.0, (CGFloat)w, (CGFloat)h)];
     [g->view setAutoresizingMask:NSViewNotSizable];
     [parent addSubview:g->view];
     g->attached = true;
@@ -656,6 +864,7 @@ bool blood_clap_gui_mac_hide(BloodClapGuiMac *g) {
     if (!g || !g->view) return false;
     g->visible = false;
     gui_stop_timer(g);
+    gui_end_all_gestures(g);
     [g->view setHidden:YES];
     return true;
 }
