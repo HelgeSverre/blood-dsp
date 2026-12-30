@@ -390,6 +390,22 @@ static void gui_tick_hw_midi(BloodClapGuiMac *g) {
                 gui_emit_param_diffs(g, false, 0u);
             }
         }
+        uint32_t sel_port = 0u;
+        bool has_sel = false;
+        gui_shared_lock(g);
+        has_sel = (blood_dsp_v1_hw_get_selected_port(g->shared_handle, &sel_port) > 0);
+        gui_shared_unlock(g);
+        if (has_sel) {
+            uint8_t st = 0u, d1 = 0u, d2 = 0u;
+            while (blood_midi_hw_mac_pop_rx_midi(g->hw_midi, sel_port, &st, &d1, &d2) > 0) {
+                gui_shared_lock(g);
+                gui_snapshot_params_locked(g, g->pre_param_vals);
+                blood_dsp_v1_hw_push_rx_midi(g->shared_handle, st, d1, d2);
+                gui_snapshot_params_locked(g, g->post_param_vals);
+                gui_shared_unlock(g);
+                gui_emit_param_diffs(g, false, 0u);
+            }
+        }
     }
 
     uint64_t now = mach_absolute_time();

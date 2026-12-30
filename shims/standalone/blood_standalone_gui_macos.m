@@ -37,6 +37,13 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include "blood_dsp_v1.h"
 
+#if defined(__has_include)
+#if __has_include("blood_plugin_icon.h")
+#include "blood_plugin_icon.h"
+#define BLOOD_STANDALONE_HAS_EMBEDDED_ICON 1
+#endif
+#endif
+
 #ifdef BLOOD_UI_CANVAS
 #import "blood_ui_macos.h"
 #ifdef BLOOD_UI_METAL
@@ -530,10 +537,12 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     size_t         _pixelsCap;
     CGColorSpaceRef _colorSpace;
 #endif
-#ifdef BLOOD_STANDALONE_AUDIO
-    StandaloneAudioEngine *_audio;
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
     int            _octaveBase;
     uint8_t        _heldNoteForKey[256];
+#endif
+#ifdef BLOOD_STANDALONE_AUDIO
+    StandaloneAudioEngine *_audio;
 #endif
 #ifdef BLOOD_STANDALONE_HW_MIDI
     BloodMidiHwMac *_hwMidi;
@@ -625,10 +634,12 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         _pixelsCap = 0;
         _colorSpace = CGColorSpaceCreateDeviceRGB();
 #endif
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
+        _octaveBase = 48; /* C3 */
+        memset(_heldNoteForKey, 0xFF, sizeof(_heldNoteForKey));
+#endif
 #ifdef BLOOD_STANDALONE_AUDIO
         _audio = audio;
-        _octaveBase = 48; /* C3 matches real Awakth 3-octave keybed C3..B5 */
-        memset(_heldNoteForKey, 0xFF, sizeof(_heldNoteForKey));
 #endif
 #ifdef BLOOD_STANDALONE_HW_MIDI
         _hwMidi = hwMidi;
@@ -791,6 +802,13 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         while (blood_midi_hw_mac_pop_rx_sysex(_hwMidi, rx_buf, sizeof(rx_buf), &rx_len) > 0) {
             if (rx_len > 0u) {
                 blood_dsp_v1_hw_push_rx_sysex(_sharedHandle, rx_buf, rx_len);
+            }
+        }
+        uint32_t sel_port = 0u;
+        if (blood_dsp_v1_hw_get_selected_port(_sharedHandle, &sel_port) > 0) {
+            uint8_t st = 0u, d1 = 0u, d2 = 0u;
+            while (blood_midi_hw_mac_pop_rx_midi(_hwMidi, sel_port, &st, &d1, &d2) > 0) {
+                blood_dsp_v1_hw_push_rx_midi(_sharedHandle, st, d1, d2);
             }
         }
     }
@@ -1047,7 +1065,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     [self renderFrame];
 }
 
-#ifdef BLOOD_STANDALONE_AUDIO
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
 
 static int semitone_for_keycode(unsigned short kc) {
     switch (kc) {
@@ -1072,21 +1090,35 @@ static int semitone_for_keycode(unsigned short kc) {
         default: return -1;
     }
 }
+
+- (void)emitQwertyMidiStatus:(uint8_t)st d1:(uint8_t)d1 d2:(uint8_t)d2 {
+#ifdef BLOOD_STANDALONE_AUDIO
+    if (_audio) midi_ring_push(_audio, st, d1, d2);
+#endif
+#ifdef BLOOD_STANDALONE_HW_MIDI
+    if (_hwMidi) {
+        uint32_t sel_port = 0u;
+        if (blood_dsp_v1_hw_get_selected_port(_sharedHandle, &sel_port) > 0
+            && blood_midi_hw_mac_port_is_valid_hw(_hwMidi, sel_port)) {
+            blood_midi_hw_mac_send_midi(_hwMidi, sel_port, st, d1, d2);
+        }
+    }
+#endif
+}
 #endif
 
 - (void)releaseAllQwertyNotes {
-#ifdef BLOOD_STANDALONE_AUDIO
-    if (!_audio) return;
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
     for (int k = 0; k < 256; ++k) {
         if (_heldNoteForKey[k] < 128u) {
-            midi_ring_push(_audio, 0x80u, _heldNoteForKey[k], 0u);
+            [self emitQwertyMidiStatus:0x80u d1:_heldNoteForKey[k] d2:0u];
             _heldNoteForKey[k] = 0xFFu;
         }
     }
 #endif
 }
 
-#if defined(BLOOD_UI_KEY_INPUT) || defined(BLOOD_STANDALONE_AUDIO)
+#if defined(BLOOD_UI_KEY_INPUT) || defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
 - (void)keyDown:(NSEvent *)event {
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         [super keyDown:event];
@@ -1143,7 +1175,7 @@ static int semitone_for_keycode(unsigned short kc) {
         }
     }
 #endif
-#ifdef BLOOD_STANDALONE_AUDIO
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
     if (event.isARepeat) return;
     unsigned short kc = event.keyCode;
     if (kc == 6) {
@@ -1158,26 +1190,26 @@ static int semitone_for_keycode(unsigned short kc) {
     }
     if (kc == 49) {
         [self releaseAllQwertyNotes];
-        for (uint8_t n = 0; n < 128u; ++n) midi_ring_push(_audio, 0x80u, n, 0u);
+        for (uint8_t n = 0; n < 128u; ++n) [self emitQwertyMidiStatus:0x80u d1:n d2:0u];
         return;
     }
     int semi = semitone_for_keycode(kc);
-    if (semi >= 0 && kc < 256u && _audio) {
+    if (semi >= 0 && kc < 256u) {
         int note = _octaveBase + semi;
         if (note >= 0 && note < 128 && _heldNoteForKey[kc] == 0xFFu) {
             _heldNoteForKey[kc] = (uint8_t)note;
-            midi_ring_push(_audio, 0x90u, (uint8_t)note, 110u);
+            [self emitQwertyMidiStatus:0x90u d1:(uint8_t)note d2:110u];
         }
     }
 #endif
 }
 #endif
 
-#ifdef BLOOD_STANDALONE_AUDIO
+#if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
 - (void)keyUp:(NSEvent *)event {
     unsigned short kc = event.keyCode;
-    if (kc < 256u && _heldNoteForKey[kc] < 128u && _audio) {
-        midi_ring_push(_audio, 0x80u, _heldNoteForKey[kc], 0u);
+    if (kc < 256u && _heldNoteForKey[kc] < 128u) {
+        [self emitQwertyMidiStatus:0x80u d1:_heldNoteForKey[kc] d2:0u];
         _heldNoteForKey[kc] = 0xFFu;
     }
 }
@@ -1233,6 +1265,17 @@ static int semitone_for_keycode(unsigned short kc) {
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     [self setupMenus];
+#ifdef BLOOD_STANDALONE_HAS_EMBEDDED_ICON
+    if (kBloodPluginIconPngLen > 0u) {
+        NSData *iconData = [NSData dataWithBytesNoCopy:(void *)kBloodPluginIconPng
+                                                length:(NSUInteger)kBloodPluginIconPngLen
+                                          freeWhenDone:NO];
+        NSImage *iconImg = [[NSImage alloc] initWithData:iconData];
+        if (iconImg) {
+            [NSApp setApplicationIconImage:iconImg];
+        }
+    }
+#endif
 #ifdef BLOOD_STANDALONE_AUDIO
     if (_audio) audio_engine_start(_audio, _handles);
 #endif

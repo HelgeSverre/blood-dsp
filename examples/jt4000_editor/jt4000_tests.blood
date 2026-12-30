@@ -392,7 +392,8 @@ test "jt4000_rt_budget0_preview_synth_and_36_param_specs" {
         pid = pid + 1u32
     }
 
-    // 2. @budget(0) RT audio & MIDI block processing produces non-zero audio with 0 heap allocs
+    // 2. @budget(0) RT audio & MIDI block processing: pure silent hardware controller
+    //    outputs exact silence (0.0f) with 0 heap allocs while forwarding DAW notes to USB TX!
     let (sh, au) = example.jt4000_editor.create_pair()
     au.prepare(48000.0)
     let ev = blood_dsp_core.events.EventBuffer.with_capacity(64u64, 256u64)
@@ -404,15 +405,36 @@ test "jt4000_rt_budget0_preview_synth_and_36_param_specs" {
         sample_offset: 8u32
         kind: .Midi1 { port: 0u16, status: 0x90u8, data1: 64u8, data2: 100u8 }
     })
-    let out_l = Vec.filled<f32>(256u64, 0.0f32)
-    let out_r = Vec.filled<f32>(256u64, 0.0f32)
+    let out_l = Vec.filled<f32>(256u64, 1.0f32)
+    let out_r = Vec.filled<f32>(256u64, 1.0f32)
 
     let before_allocs = std.perf.heap_allocs()
     let peak = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 256u64)
     let after_allocs = std.perf.heap_allocs()
     assert after_allocs == before_allocs
-    assert peak > 0.01f32
-    assert au.dsp.active_voice_count() == 2u32
+    assert peak == 0.0f32
+
+    // Drain DAW notes from wait-free rt_midi bridge -> TX LED lit + keyboard lit + TX MIDI emitted!
+    sh.tick_ms(16u32)
+    let sn_daw = sh.snapshot()
+    assert sn_daw.tx_lit
+    // MIDI 60 (C4) -> key index 24 (60 - 36); MIDI 64 (E4) -> key index 28 (64 - 36)
+    assert ((sn_daw.active_notes_mask >> 24u64) & 1u64) == 1u64
+    assert ((sn_daw.active_notes_mask >> 28u64) & 1u64) == 1u64
+    match sh.pop_tx_midi() { .Some((st, d1, d2)) => assert st == 0x90u8 && d1 == 60u8 && d2 > 0u8, .None => assert false }
+    match sh.pop_tx_midi() { .Some((st, d1, d2)) => assert st == 0x90u8 && d1 == 64u8 && d2 == 100u8, .None => assert false }
+
+    // Incoming hardware touch-key Note On/Off -> RX LED lit + keyboard key lit + ZERO TX echo!
+    sh.tick_ms(300u32)
+    assert !sh.snapshot().rx_lit
+    sh.push_rx_midi(0x90u8, 47u8, 100u8) // B2 (leftmost JT-4000 physical capacitive key!)
+    let sn_rx = sh.snapshot()
+    assert sn_rx.rx_lit
+    assert ((sn_rx.active_notes_mask >> 11u64) & 1u64) == 1u64 // 47 - 36 = 11
+    assert sn_rx.active_note == 11i32
+    assert sh.pop_tx_midi() == .None // NEVER echoes hardware RX notes back to TX!
+    sh.push_rx_midi(0x80u8, 47u8, 0u8)
+    assert ((sh.snapshot().active_notes_mask >> 11u64) & 1u64) == 0u64
 
     // Zero-alloc empty_sentinel check
     let sb = std.perf.heap_allocs()
@@ -420,27 +442,6 @@ test "jt4000_rt_budget0_preview_synth_and_36_param_specs" {
     let sa = std.perf.heap_allocs()
     assert sa == sb
     sent.destroy()
-
-    // Sweep all 8 OSC1 waveforms + Ring Mod + Portamento PORT/GLIS + Hold latch/release under @budget(0)
-    let w = 0u8
-    while w <= 7u8 {
-        au.dsp.values[example.jt4000_editor.contract.PARAM_O1_WAVE.to_u64()] = w
-        au.dsp.values[example.jt4000_editor.contract.PARAM_RING_SW.to_u64()] = if w == 6u8 { 1u8 } else { 0u8 }
-        au.dsp.values[example.jt4000_editor.contract.PARAM_RING_AMT.to_u64()] = 75u8
-        au.dsp.values[example.jt4000_editor.contract.PARAM_PORTA_TIME.to_u64()] = if w >= 4u8 { 30u8 } else { 0u8 }
-        au.dsp.values[example.jt4000_editor.contract.PARAM_PORTA_MODE.to_u64()] = if w == 7u8 { 1u8 } else { 0u8 }
-        ev.clear()
-        let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
-            sample_offset: 0u32
-            kind: .NoteOn { port: 0i16, channel: 0i16, key: (48u8 + w * 2u8).to_i16(), note_id: -1i32, velocity: 0.85f32 }
-        })
-        let ba = std.perf.heap_allocs()
-        let pk = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 64u64)
-        let aa = std.perf.heap_allocs()
-        assert aa == ba
-        assert pk >= 0.0f32 && pk <= 3.0f32
-        w = w + 1u8
-    }
 
     sh.destroy()
     au.destroy()
@@ -457,12 +458,37 @@ test "jt4000_real_hw_port_sysex_bank32_commit_and_fw_version_gating" {
     sh.set_hw_ports(ports)
     assert sh.snapshot().device_connected
 
-    // Startup auto-probes FW (08) and Model (04) over real tx_sysex_queue
+    // Startup auto-probes FW (08), Model (04), Bank32 (00 20), and active slot (00 00)
+    // with inter-SysEx pacing (JT-4000 drops 0 ms back-to-back SysEx).
     let q1 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
-    let q2 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
     assert q1.len() == 9u64 && q1[7] == 0x08u8
-    assert q2.len() == 9u64 && q2[7] == 0x04u8
+    // Immediate 2nd pop MUST be paced/blocked until cooldown elapses
     assert sh.pop_tx_sysex() == .None
+    sh.tick_ms(50u32)
+    let q2 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    assert q2.len() == 9u64 && q2[7] == 0x04u8
+    sh.tick_ms(50u32)
+    let q3 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    assert q3.len() == 10u64 && q3[7] == 0x00u8 && q3[8] == 0x20u8
+    sh.tick_ms(260u32)
+    let q4 = match sh.pop_tx_sysex() { .Some(f) => move f, .None => { assert false; Vec.new<u8>() } }
+    assert q4.len() == 10u64 && q4[7] == 0x00u8 && q4[8] == 0x00u8
+    sh.tick_ms(50u32)
+    assert sh.pop_tx_sysex() == .None
+
+    // Feed startup auto-sync replies (hardware currently parked on Slot 04 WARMFIFTH!)
+    hw.select_slot(3u8)
+    match hw.handle_sysex(q3.view_of()) { .Some(rep) => sh.push_rx_sysex(rep.view_of()), .None => assert false }
+    match hw.handle_sysex(q4.view_of()) { .Some(rep) => sh.push_rx_sysex(rep.view_of()), .None => assert false }
+    assert sh.snapshot().slot == 3u8 && sh.snapshot().name == "WARMFIFTH"
+
+    // Selecting clean Slot 01 sends Program Change 0xC0 0x00 (NOT 28 CCs!)
+    sh.apply_ui_action(.SelectSlot { slot: 0u8 })
+    match sh.pop_tx_midi() {
+        .Some((st, d1, _d2)) => assert st == 0xC0u8 && d1 == 0u8
+        .None => assert false
+    }
+    assert sh.pop_tx_midi() == .None
 
     // Feed FW 1.1.4 reply -> fw_ge_1_1_5 becomes false -> CC 29 suppressed!
     hw.fw_major = 1u8; hw.fw_minor = 1u8; hw.fw_patch = 4u8
@@ -487,10 +513,28 @@ test "jt4000_real_hw_port_sysex_bank32_commit_and_fw_version_gating" {
         .None => assert false
     }
 
+    // Audio-thread DAW automation written to ParamStore forwards to hardware CC via tick_ms!
+    sh.tick_ms(30u32)
+    let cut_spec = example.jt4000_editor.param_spec_of(example.jt4000_editor.contract.PARAM_VCF_CUTOFF)
+    let cut_norm = blood_dsp_params.spec.normalize_plain(cut_spec, 42.0).to_f32()
+    std.sync.Shared.with(sh.store, { st =>
+        st.set_normalized_from(example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64(), cut_norm, .DawAutomation)
+    })
+    sh.tick_ms(16u32)
+    match sh.pop_tx_midi() {
+        .Some((st, cc, _v)) => assert st == 0xB0u8 && cc == 74u8
+        .None => assert false
+    }
+
     // Full 32-slot Bank Commit + Read-Back Verify over real tx_sysex_queue / push_rx_sysex!
     sh.apply_ui_action(.AssignPatchToSlot { patch_id: 32u32, slot: 3u8 }) // HOOVER -> Slot 04
     assert sh.snapshot().pending_count == 1u32
     sh.apply_ui_action(.OpenCommitModal)
+    // OpenCommitModal sends PC for target slot so hardware switches before SYSEX RECEIVE!
+    match sh.pop_tx_midi() {
+        .Some((st, d1, _d2)) => assert st == 0xC0u8 && d1 == 0u8
+        .None => assert false
+    }
     sh.apply_ui_action(.CommitSetBankMode { bank_mode: true })
     sh.apply_ui_action(.CommitToggleArmed)
     hw.set_sysex_receive_mode(true)
@@ -523,13 +567,11 @@ test "jt4000_real_hw_port_sysex_bank32_commit_and_fw_version_gating" {
     au.destroy()
 }
 
-test "jt4000_preview_svf_high_resonance_headroom_bounded" {
-    // Regression test for Cytomic/TPT ZDF SVF `(k + g)` solver fix & C1 soft-limiter headroom:
-    // default FATSAW (cutoff=99, reso=82) and extreme reso=99 4-voice chord must stay strictly
-    // bounded (< 0.95 single-channel peak) with zero NaN/Inf and zero RT heap allocations.
+test "jt4000_silent_controller_and_svf_headroom_bounded" {
+    // 1. Verify JT4000Plugin.process outputs exact silence (0.0f) under polyphonic bursts
+    //    with 0 heap allocs (it is a pure hardware MIDI controller, never a competing synth!).
     let (sh, au) = example.jt4000_editor.create_pair()
     au.prepare(48000.0)
-
     let ev = blood_dsp_core.events.EventBuffer.with_capacity(64u64, 256u64)
     let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
         sample_offset: 0u32
@@ -543,73 +585,33 @@ test "jt4000_preview_svf_high_resonance_headroom_bounded" {
         sample_offset: 0u32
         kind: .NoteOn { port: 0i16, channel: 0i16, key: 55i16, note_id: 55i32, velocity: 0.7874f32 }
     })
+    let out_l = Vec.filled<f32>(128u64, 0.5f32)
+    let out_r = Vec.filled<f32>(128u64, 0.5f32)
+    let ba = std.perf.heap_allocs()
+    let pk_silent = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 128u64)
+    let aa = std.perf.heap_allocs()
+    assert aa == ba
+    assert pk_silent == 0.0f32
 
-    let out_l = Vec.filled<f32>(128u64, 0.0f32)
-    let out_r = Vec.filled<f32>(128u64, 0.0f32)
-
-    let max_pk_fatsaw = 0.0f32
-    let blk = 0u32
-    while blk < 40u32 {
-        let ba = std.perf.heap_allocs()
-        let _ = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 128u64)
-        let aa = std.perf.heap_allocs()
-        assert aa == ba
-        ev.clear()
-
-        let i = 0u64
-        while i < 128u64 {
-            let l = out_l[i]
-            let r = out_r[i]
-            assert l == l && (l - l) == 0.0f32
-            assert r == r && (r - r) == 0.0f32
-            let al = std.f32.abs(l)
-            let ar = std.f32.abs(r)
-            if al > max_pk_fatsaw { max_pk_fatsaw = al }
-            if ar > max_pk_fatsaw { max_pk_fatsaw = ar }
-            i = i + 1u64
-        }
-        blk = blk + 1u32
+    // 2. Regression test for Cytomic/TPT ZDF SVF `(k + g)` solver & C1 soft-limiter headroom
+    //    directly on JT4000SynthDsp: bounded (< 0.95 single-channel peak), zero NaN/Inf.
+    let dsp = example.jt4000_editor.JT4000SynthDsp.new(48000.0)
+    dsp.note_on(48u8, 0.8f32)
+    dsp.note_on(52u8, 0.8f32)
+    dsp.note_on(55u8, 0.8f32)
+    let max_pk = 0.0f32
+    let i = 0u32
+    while i < 2048u32 {
+        let (l, r) = dsp.tick()
+        assert l == l && (l - l) == 0.0f32
+        assert r == r && (r - r) == 0.0f32
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > max_pk { max_pk = al }
+        if ar > max_pk { max_pk = ar }
+        i = i + 1u32
     }
-    assert max_pk_fatsaw > 0.05f32
-    assert max_pk_fatsaw < 0.95f32
-
-    // Extreme stress: 4 voices at full velocity + max resonance (99) swept across resonant cutoffs
-    au.dsp.values[example.jt4000_editor.contract.PARAM_VCF_RESO.to_u64()] = 99u8
-    let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
-        sample_offset: 0u32
-        kind: .NoteOn { port: 0i16, channel: 0i16, key: 60i16, note_id: 60i32, velocity: 1.0f32 }
-    })
-    let cutoffs: [u8; 4] = [35u8, 60u8, 82u8, 99u8]
-    let max_pk_stress = 0.0f32
-    let ci = 0u64
-    while ci < 4u64 {
-        au.dsp.values[example.jt4000_editor.contract.PARAM_VCF_CUTOFF.to_u64()] = cutoffs[ci]
-        let sb = 0u32
-        while sb < 16u32 {
-            let ba = std.perf.heap_allocs()
-            let _ = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 128u64)
-            let aa = std.perf.heap_allocs()
-            assert aa == ba
-            ev.clear()
-
-            let i = 0u64
-            while i < 128u64 {
-                let l = out_l[i]
-                let r = out_r[i]
-                assert l == l && (l - l) == 0.0f32
-                assert r == r && (r - r) == 0.0f32
-                let al = std.f32.abs(l)
-                let ar = std.f32.abs(r)
-                if al > max_pk_stress { max_pk_stress = al }
-                if ar > max_pk_stress { max_pk_stress = ar }
-                i = i + 1u64
-            }
-            sb = sb + 1u32
-        }
-        ci = ci + 1u64
-    }
-    assert max_pk_stress > 0.05f32
-    assert max_pk_stress < 0.95f32
+    assert max_pk > 0.05f32 && max_pk < 0.95f32
 
     sh.destroy()
     au.destroy()

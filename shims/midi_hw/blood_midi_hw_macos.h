@@ -75,6 +75,17 @@ int32_t blood_midi_hw_mac_pop_rx_sysex(
     uint32_t       *out_len
 );
 
+/* Pops the oldest incoming MIDI 1.0 channel message (Note On/Off, CC, Program Change, etc.)
+ * received from the CoreMIDI source paired with `port_idx` (filtering out unrelated ports).
+ * Returns 1 if a message was popped, 0 if empty. */
+int32_t blood_midi_hw_mac_pop_rx_midi(
+    BloodMidiHwMac *hw,
+    uint32_t        port_idx,
+    uint8_t        *out_status,
+    uint8_t        *out_d1,
+    uint8_t        *out_d2
+);
+
 /* Native macOS NSOpenPanel restricted to `.syx`. Returns 1=opened, 0=cancelled, -1=error. */
 int32_t blood_macos_open_syx_file(uint8_t *dst, uint32_t cap, uint32_t *out_len);
 

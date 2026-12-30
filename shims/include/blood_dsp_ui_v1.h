@@ -268,6 +268,12 @@ extern int32_t blood_dsp_v1_hw_push_rx_sysex(
     const uint8_t *data,
     uint32_t len
 );
+extern int32_t blood_dsp_v1_hw_push_rx_midi(
+    uint64_t shared_handle,
+    uint8_t status,
+    uint8_t d1,
+    uint8_t d2
+);
 extern int32_t blood_dsp_v1_hw_pop_tx_sysex(
     uint64_t shared_handle,
     uint8_t *dst,

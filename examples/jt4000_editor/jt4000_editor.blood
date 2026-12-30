@@ -14,9 +14,14 @@ pub const FILE_ACTION_EXPORT_BANK32_SYX: u32 = 3u32
 const MAX_PREVIEW_VOICES: u64 = 4u64
 const TX_MIDI_RING_CAP: u64   = 256u64
 const TX_MIDI_RING_MASK: u64  = 255u64
-const LED_PULSE_MS: u32       = 180u32
+const LED_PULSE_MS: u32       = 220u32
 const COMMIT_SINGLE_MS: u32   = 500u32
 const COMMIT_BANK_MS: u32     = 1000u32
+const SYSEX_GAP_SHORT_MS: u32 = 45u32
+const SYSEX_GAP_SINGLE_MS: u32 = 120u32
+const SYSEX_GAP_PULL32_MS: u32 = 250u32
+const SYSEX_GAP_BANK_MS: u32  = 500u32
+const PC_SETTLE_CC_MS: u32    = 100u32
 
 // ============================================================================
 // 1. Plugin Metadata, 36 Flat ParamSpecs & Remote Controls
@@ -871,11 +876,59 @@ priv fn preview_soft_limit_f32(x: f32) -> f32 {
 }
 
 // ============================================================================
+// 3b. Wait-Free `@budget(0)` RT-to-Main MIDI Bridge (`RtMidiBridge`)
+// ============================================================================
+
+const RT_MIDI_RING_CAP: u64  = 256u64
+const RT_MIDI_RING_MASK: u64 = 255u64
+
+/// Lock-free single-producer / single-consumer ring forwarding DAW audio-thread
+/// MIDI events (`NoteOn`, `NoteOff`, `CC`, `PitchBend`) to the hardware USB TX loop
+/// with ZERO heap allocations (`@budget(0)`).
+pub struct RtMidiBridge {
+    priv buf: Vec<std.sync.Atomic<u32>>
+    priv read_idx: std.sync.Atomic<u64>
+    priv write_idx: std.sync.Atomic<u64>
+}
+
+pub fn RtMidiBridge.new() -> RtMidiBridge {
+    RtMidiBridge {
+        buf: std.Vec.zeroed_atomic_u32(RT_MIDI_RING_CAP)
+        read_idx: std.sync.Atomic.new(0u64)
+        write_idx: std.sync.Atomic.new(0u64)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn RtMidiBridge.try_push_rt(r: RtMidiBridge, st: u8, d1: u8, d2: u8) -> bool {
+    let w = r.write_idx.load(std.sync.Ordering.Relaxed)
+    let rd = r.read_idx.load(std.sync.Ordering.Acquire)
+    if (w - rd) >= RT_MIDI_RING_CAP { return false }
+    let packed: u32 = st.to_u32() | (d1.to_u32() << 8u32) | (d2.to_u32() << 16u32)
+    r.buf[w & RT_MIDI_RING_MASK].store(packed, std.sync.Ordering.Relaxed)
+    r.write_idx.store(w + 1u64, std.sync.Ordering.Release)
+    true
+}
+
+pub fn RtMidiBridge.pop_main(r: RtMidiBridge) -> Option<(u8, u8, u8)> {
+    let rd = r.read_idx.load(std.sync.Ordering.Relaxed)
+    let w = r.write_idx.load(std.sync.Ordering.Acquire)
+    if rd == w { return .None }
+    let packed = r.buf[rd & RT_MIDI_RING_MASK].load(std.sync.Ordering.Relaxed)
+    r.read_idx.store(rd + 1u64, std.sync.Ordering.Release)
+    let st = (packed & 0xFFu32).to_u8()
+    let d1 = ((packed >> 8u32) & 0xFFu32).to_u8()
+    let d2 = ((packed >> 16u32) & 0xFFu32).to_u8()
+    .Some((st, d1, d2))
+}
+
+// ============================================================================
 // 4. Shared / Audio Engine Pair, Guided Commit FSM, Host Hooks & State Codec
 // ============================================================================
 
 pub linear struct JT4000Shared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub rt_midi: std.sync.Shared<RtMidiBridge>
     pub lib: example.jt4000_editor.library.JT4000Library
     pub buf_a: example.jt4000_editor.contract.JT4000Patch
     pub buf_b: example.jt4000_editor.contract.JT4000Patch
@@ -898,6 +951,12 @@ pub linear struct JT4000Shared {
     pub octave_offset: i8
     pub active_note: i32
     pub active_notes_mask: u64
+    pub rx_notes_lo: u64
+    pub rx_notes_hi: u64
+    pub last_rx_note: i32
+    pub daw_notes_lo: u64
+    pub daw_notes_hi: u64
+    pub last_daw_note: i32
     pub audio_preview_enabled: bool
 
     // OLED & LED pulse timers
@@ -909,6 +968,10 @@ pub linear struct JT4000Shared {
     pub port_names: Vec<str>
     pub selected_port: u32
     pub hw_ports_synced: bool
+    pub hw_bank_synced: bool
+    pub auto_sync_slot: bool
+    pub shared_last_gen: u64
+    pub sysex_cooldown_ms: u32
     pub midi_channel: u8
     pub fw_major: u8
     pub fw_minor: u8
@@ -946,6 +1009,7 @@ pub linear struct JT4000Shared {
 
 pub linear struct JT4000Audio {
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub rt_midi: Option<std.sync.Shared<RtMidiBridge>>
     pub last_gen: u64
     pub dsp: JT4000SynthDsp
 }
@@ -954,6 +1018,7 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
     let store = std.sync.Shared.new(
         blood_dsp_params.store.ParamStore.new(example.jt4000_editor.contract.TOTAL_PARAM_COUNT.to_u64())
     )
+    let rt_midi = std.sync.Shared.new(RtMidiBridge.new())
     let id = 0u32
     while id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT {
         let spec = param_spec_of(id)
@@ -981,6 +1046,7 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
 
     let sh = JT4000Shared {
         store: std.sync.Shared.share(store)
+        rt_midi: std.sync.Shared.share(rt_midi)
         lib: move lib
         buf_a: fatsaw
         buf_b: fatsaw
@@ -1003,7 +1069,13 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
         octave_offset: 0i8
         active_note: -1i32
         active_notes_mask: 0u64
-        audio_preview_enabled: true
+        rx_notes_lo: 0u64
+        rx_notes_hi: 0u64
+        last_rx_note: -1i32
+        daw_notes_lo: 0u64
+        daw_notes_hi: 0u64
+        last_daw_note: -1i32
+        audio_preview_enabled: false
 
         oled_last_msg: ""
         tx_timer_ms: 0u32
@@ -1012,6 +1084,10 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
         port_names: move ports
         selected_port: 0u32
         hw_ports_synced: false
+        hw_bank_synced: false
+        auto_sync_slot: false
+        shared_last_gen: std.sync.Shared.with(store, { st => st.generation() })
+        sysex_cooldown_ms: 0u32
         midi_channel: 1u8
         fw_major: 1u8
         fw_minor: 1u8
@@ -1048,6 +1124,7 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
 
     let au = JT4000Audio {
         store: .Some(move store)
+        rt_midi: .Some(move rt_midi)
         last_gen: 0u64
         dsp: JT4000SynthDsp.new(48000.0)
     }
@@ -1057,6 +1134,7 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
 pub fn JT4000Audio.empty_sentinel() -> JT4000Audio {
     JT4000Audio {
         store: .None
+        rt_midi: .None
         last_gen: 0u64
         dsp: JT4000SynthDsp.new(48000.0)
     }
@@ -1064,12 +1142,16 @@ pub fn JT4000Audio.empty_sentinel() -> JT4000Audio {
 
 pub fn JT4000Shared.destroy(move s: JT4000Shared) {
     let JT4000Shared {
-        store, lib, buf_a: _, buf_b: _, ab_is_b: _, active_slot: _, cur_patch_id: _, edited: _,
+        store, rt_midi, lib, buf_a: _, buf_b: _, ab_is_b: _, active_slot: _, cur_patch_id: _, edited: _,
         bank_slots: _, bank_patch_ids: _, pending: _, locks: _, morph_open: _, morph_active: _,
         morph_pct: _, sidebar_tab: _, search_query, active_chip: _, mod_wheel: _, hold: _,
-        octave_offset: _, active_note: _, active_notes_mask: _, audio_preview_enabled: _,
+        octave_offset: _, active_note: _, active_notes_mask: _,
+        rx_notes_lo: _, rx_notes_hi: _, last_rx_note: _,
+        daw_notes_lo: _, daw_notes_hi: _, last_daw_note: _,
+        audio_preview_enabled: _,
         oled_last_msg, tx_timer_ms: _, rx_timer_ms: _, port_names, selected_port: _,
-        hw_ports_synced: _, midi_channel: _, fw_major: _, fw_minor: _, fw_patch: _,
+        hw_ports_synced: _, hw_bank_synced: _, auto_sync_slot: _, shared_last_gen: _,
+        sysex_cooldown_ms: _, midi_channel: _, fw_major: _, fw_minor: _, fw_patch: _,
         last_sent_patch: _, cc_pacer: _, tx_midi_st: _, tx_midi_d1: _, tx_midi_d2: _,
         tx_midi_head: _, tx_midi_tail: _, tx_midi_count: _, tx_sysex_queue, tx_sysex_head: _,
         pending_file_action: _, fake_hw, rand_rng: _, commit_open: _, commit_bank_mode: _,
@@ -1084,11 +1166,16 @@ pub fn JT4000Shared.destroy(move s: JT4000Shared) {
     let _ = move tx_sysex_queue
     let _ = move fake_hw
     let _ = move commit_status_text
+    rt_midi.release()
     store.release()
 }
 
 pub fn JT4000Audio.destroy(move a: JT4000Audio) {
-    let JT4000Audio { store, last_gen: _, dsp: _ } = move a
+    let JT4000Audio { store, rt_midi, last_gen: _, dsp: _ } = move a
+    match move rt_midi {
+        .Some(rm) => rm.release()
+        .None => {}
+    }
     match move store {
         .Some(st) => st.release()
         .None => {}
@@ -1259,9 +1346,20 @@ pub fn JT4000Shared.set_param_plain(mut s: JT4000Shared, id: u32, plain: f64) ->
         s.mod_wheel = raw & 127u8
         s.cc_pacer.enqueue(1u8, s.mod_wheel)
     } else if id == example.jt4000_editor.contract.PARAM_HOLD {
-        s.hold = raw != 0u8
+        let want = raw != 0u8
+        if want != s.hold {
+            s.hold = want
+            let ch0 = (s.midi_channel - 1u8) & 15u8
+            let hv: u8 = if want { 127u8 } else { 0u8 }
+            push_tx_midi_imm(mut s, 0xB0u8 | ch0, 64u8, hv)
+        }
     } else if id == example.jt4000_editor.contract.PARAM_ACTIVE_SLOT {
-        s.active_slot = raw & 31u8
+        let sl = raw & 31u8
+        if sl != s.active_slot {
+            s.active_slot = sl
+            let ch0 = (s.midi_channel - 1u8) & 15u8
+            push_tx_midi_imm(mut s, 0xC0u8 | ch0, sl, 0u8)
+        }
     } else if id == example.jt4000_editor.contract.PARAM_MIDI_CHANNEL {
         let ch = (raw & 15u8) + 1u8
         s.midi_channel = ch
@@ -1376,6 +1474,37 @@ pub fn JT4000Shared.snapshot(s: JT4000Shared) -> example.jt4000_editor.contract.
         status_text: s.commit_status_text.clone()
     }
 
+    // Project UI + hardware RX + DAW active MIDI notes into the visible 37-key window (`C2+oct..+36`).
+    let base_midi: i32 = 36i32 + s.octave_offset.to_i32() * 12i32
+    let combined_mask: u64 = s.active_notes_mask
+    let ext_lo: u64 = s.rx_notes_lo | s.daw_notes_lo
+    let ext_hi: u64 = s.rx_notes_hi | s.daw_notes_hi
+    if ext_lo != 0u64 || ext_hi != 0u64 {
+        let ki = 0i32
+        while ki <= 36i32 {
+            let mn = base_midi + ki
+            if mn >= 0i32 && mn < 64i32 {
+                if ((ext_lo >> mn.to_u64()) & 1u64) != 0u64 {
+                    combined_mask = combined_mask | (1u64 << ki.to_u64())
+                }
+            } else if mn >= 64i32 && mn < 128i32 {
+                if ((ext_hi >> (mn - 64i32).to_u64()) & 1u64) != 0u64 {
+                    combined_mask = combined_mask | (1u64 << ki.to_u64())
+                }
+            }
+            ki = ki + 1i32
+        }
+    }
+    let disp_note: i32 = if s.active_note >= 0i32 {
+        s.active_note
+    } else if s.last_rx_note >= base_midi && s.last_rx_note <= base_midi + 36i32 {
+        s.last_rx_note - base_midi
+    } else if s.last_daw_note >= base_midi && s.last_daw_note <= base_midi + 36i32 {
+        s.last_daw_note - base_midi
+    } else {
+        -1i32
+    }
+
     example.jt4000_editor.contract.JT4000UiSnapshot {
         values: eff.values
         mod_wheel: s.mod_wheel
@@ -1408,8 +1537,8 @@ pub fn JT4000Shared.snapshot(s: JT4000Shared) -> example.jt4000_editor.contract.
         bank_slots: move slot_views
         pending_count: pend_cnt
         octave_offset: s.octave_offset
-        active_note: s.active_note
-        active_notes_mask: s.active_notes_mask
+        active_note: disp_note
+        active_notes_mask: combined_mask
         commit: move commit_st
         audio_preview_enabled: s.audio_preview_enabled
     }
@@ -1496,10 +1625,43 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, sl.to_f64(), .PluginUi)
             let p = s.bank_slots[sl.to_u64()]
             let pid = s.bank_patch_ids[sl.to_u64()]
+            let ch0 = (s.midi_channel - 1u8) & 15u8
+            // Always send MIDI Program Change (0xC0 | ch, slot) so hardware active slot tracks UI
+            // (required for accurate single-slot SysEx commits and clean EEPROM slot switching).
+            push_tx_midi_imm(mut s, 0xC0u8 | ch0, sl, 0u8)
+            s.tx_timer_ms = LED_PULSE_MS
             if use_virtual_hw(s) {
                 s.fake_hw.select_slot(sl)
             }
-            load_patch_audition(mut s, p, pid)
+            if (s.hw_bank_synced || use_virtual_hw(s)) && !s.pending[sl.to_u64()] {
+                // Slot matches hardware EEPROM: PC already loaded the full patch (incl. Porta Mode)
+                // cleanly without dirtying the JT-4000 OLED with `*` or spamming 28 CCs.
+                s.cc_pacer.clear()
+                s.buf_a = p
+                s.buf_b = p
+                s.ab_is_b = false
+                s.cur_patch_id = pid
+                s.edited = false
+                s.morph_active = false
+                s.last_sent_patch = p
+                sync_patch_to_store(s, p, .PluginUi)
+                let sl2 = example.jt4000_editor.contract.fmt_pad2(sl.to_u32() + 1u32)
+                s.oled_last_msg = "SLOT ${sl2} LOADED"
+            } else {
+                // Pending or unsynced slot: wait for hardware PC load to settle, then hydrate via CC.
+                s.cc_pacer.clear()
+                s.cc_pacer.cooldown_ms = PC_SETTLE_CC_MS
+                s.buf_a = p
+                s.buf_b = p
+                s.ab_is_b = false
+                s.cur_patch_id = pid
+                s.edited = false
+                s.morph_active = false
+                sync_patch_to_store(s, p, .PluginUi)
+                let _ = s.cc_pacer.hydrate_patch(p, fw_ge_1_1_5_of(s))
+                s.last_sent_patch = p
+                s.oled_last_msg = "AUDITION VIA CC"
+            }
         }
         .StepSlot { delta } => {
             let next_i = (s.active_slot.to_i32() + delta.to_i32() + 32i32) % 32i32
@@ -1509,10 +1671,9 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             if idx.to_u64() < s.port_names.len() {
                 s.selected_port = idx
                 s.oled_last_msg = ""
+                s.hw_bank_synced = false
                 if !use_virtual_hw(s) {
-                    let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_fw())
-                    let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_model())
-                    s.tx_timer_ms = LED_PULSE_MS
+                    queue_hw_connect_handshake(mut s)
                 }
             }
         }
@@ -1621,7 +1782,14 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             s.morph_open = false
             s.commit_target_slot = s.active_slot
             s.commit_armed = false
-            if use_virtual_hw(s) { s.fake_hw.set_sysex_receive_mode(false) }
+            if use_virtual_hw(s) {
+                s.fake_hw.set_sysex_receive_mode(false)
+            } else if !s.commit_bank_mode {
+                // Switch hardware to target slot BEFORE the user enters SETTINGS -> SYSEX RECEIVE
+                let ch0 = (s.midi_channel - 1u8) & 15u8
+                push_tx_midi_imm(mut s, 0xC0u8 | ch0, s.commit_target_slot, 0u8)
+                s.tx_timer_ms = LED_PULSE_MS
+            }
             reset_commit_progress(mut s)
         }
         .CloseCommitModal => {
@@ -1632,12 +1800,22 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
         }
         .CommitSetBankMode { bank_mode } => {
             s.commit_bank_mode = bank_mode
+            if !bank_mode && !s.commit_armed && !use_virtual_hw(s) {
+                let ch0 = (s.midi_channel - 1u8) & 15u8
+                push_tx_midi_imm(mut s, 0xC0u8 | ch0, s.commit_target_slot, 0u8)
+                s.tx_timer_ms = LED_PULSE_MS
+            }
             reset_commit_progress(mut s)
         }
         .CommitStepSlot { delta } => {
             let next_i = (s.commit_target_slot.to_i32() + delta.to_i32() + 32i32) % 32i32
             s.commit_target_slot = next_i.to_u8()
             s.commit_bank_mode = false
+            if !s.commit_armed && !use_virtual_hw(s) {
+                let ch0 = (s.midi_channel - 1u8) & 15u8
+                push_tx_midi_imm(mut s, 0xC0u8 | ch0, s.commit_target_slot, 0u8)
+                s.tx_timer_ms = LED_PULSE_MS
+            }
             reset_commit_progress(mut s)
         }
         .CommitToggleArmed => {
@@ -1779,6 +1957,7 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
                 let note = if note_i < 0i32 { 0u8 } else if note_i > 127i32 { 127u8 } else { note_i.to_u8() }
                 let ch0 = (s.midi_channel - 1u8) & 15u8
                 push_tx_midi_imm(mut s, 0x80u8 | ch0, note, 0u8)
+                s.tx_timer_ms = LED_PULSE_MS
             }
         }
         .NoteSlide { from_key, to_key } => {
@@ -1821,8 +2000,12 @@ pub fn JT4000Shared.pop_tx_midi(mut s: JT4000Shared) -> Option<(u8, u8, u8)> {
     }
 }
 
-/// Pops next validated outbound SysEx frame (guaranteed non-`0x02`!).
+/// Pops next validated outbound SysEx frame (guaranteed non-`0x02`!) when the
+/// hardware inter-SysEx pacing cooldown has elapsed (JT-4000 drops 0 ms back-to-back SysEx).
 pub fn JT4000Shared.pop_tx_sysex(mut s: JT4000Shared) -> Option<Vec<u8>> {
+    if s.sysex_cooldown_ms > 0u32 {
+        return .None
+    }
     while s.tx_sysex_head < s.tx_sysex_queue.len() {
         let idx = s.tx_sysex_head
         s.tx_sysex_head = idx + 1u64
@@ -1838,6 +2021,17 @@ pub fn JT4000Shared.pop_tx_sysex(mut s: JT4000Shared) -> Option<Vec<u8>> {
             s.tx_sysex_head = 0u64
         }
         if example.jt4000_editor.protocol.validate_outbound_sysex(copy.view_of()) {
+            let gap = if n >= example.jt4000_editor.protocol.BANK32_FRAME_LEN {
+                SYSEX_GAP_BANK_MS
+            } else if n >= example.jt4000_editor.protocol.SINGLE_FRAME_LEN {
+                SYSEX_GAP_SINGLE_MS
+            } else if n == 10u64 && copy[7] == example.jt4000_editor.protocol.CMD_DUMP_REQ && copy[8] == 0x20u8 {
+                SYSEX_GAP_PULL32_MS
+            } else {
+                SYSEX_GAP_SHORT_MS
+            }
+            s.sysex_cooldown_ms = gap
+            s.tx_timer_ms = LED_PULSE_MS
             return .Some(move copy)
         }
     }
@@ -1846,9 +2040,9 @@ pub fn JT4000Shared.pop_tx_sysex(mut s: JT4000Shared) -> Option<Vec<u8>> {
 
 /// Processes an inbound SysEx reply (`09` FW, `05` Model, `15..17` Single, `10..12` Bank32).
 pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
-    s.rx_timer_ms = LED_PULSE_MS
     match example.jt4000_editor.protocol.parse_inbound_sysex(data) {
         .FirmwareVersion { major, minor, patch } => {
+            s.rx_timer_ms = LED_PULSE_MS
             s.fw_major = major
             s.fw_minor = minor
             s.fw_patch = patch
@@ -1856,9 +2050,12 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
             s.oled_last_msg = "FW ${fw} DETECTED"
         }
         .ModelCode { code } => {
-            s.oled_last_msg = "MODEL: ${code}"
+            s.rx_timer_ms = LED_PULSE_MS
+            let fw = example.jt4000_editor.protocol.format_fw_version(s.fw_major, s.fw_minor, s.fw_patch)
+            s.oled_last_msg = "${code}  FW ${fw}"
         }
         .SinglePreset { patch, checksum } => {
+            s.rx_timer_ms = LED_PULSE_MS
             if s.commit_awaiting_verify && !s.commit_bank_mode {
                 s.commit_awaiting_verify = false
                 if example.jt4000_editor.protocol.presets_equal_64(patch, s.commit_expected_single) {
@@ -1880,6 +2077,31 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                     s.commit_status_text = "VERIFY FAILED · CHECK SCREEN"
                     s.oled_last_msg = "VERIFY MISMATCH!"
                 }
+            } else if s.auto_sync_slot {
+                // Startup active-slot detection: match `00 00` against the 32 pulled EEPROM slots.
+                s.auto_sync_slot = false
+                let matched = s.active_slot
+                let si = 0u64
+                while si < 32u64 {
+                    if example.jt4000_editor.protocol.presets_equal_64(s.bank_slots[si], patch) {
+                        matched = si.to_u8()
+                        break
+                    }
+                    si = si + 1u64
+                }
+                s.active_slot = matched
+                sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, matched.to_f64(), .BulkSync)
+                s.bank_slots[matched.to_u64()] = patch
+                s.pending[matched.to_u64()] = false
+                s.buf_a = patch
+                s.buf_b = patch
+                s.ab_is_b = false
+                s.edited = false
+                s.morph_active = false
+                s.last_sent_patch = patch
+                s.hw_bank_synced = true
+                sync_patch_to_store(s, patch, .BulkSync)
+                s.oled_last_msg = ""
             } else {
                 let sl = s.active_slot.to_u64()
                 s.bank_slots[sl] = patch
@@ -1896,6 +2118,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
             }
         }
         .Bank32 { patches, checksum } => {
+            s.rx_timer_ms = LED_PULSE_MS
             if s.commit_awaiting_verify && s.commit_bank_mode {
                 s.commit_awaiting_verify = false
                 let all_ok = patches.len() >= 32u64
@@ -1917,6 +2140,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                         s.pending[j] = false
                         j = j + 1u64
                     }
+                    s.hw_bank_synced = true
                     s.edited = false
                     s.oled_last_msg = "VERIFIED 32 SLOTS  CS ${hx}"
                 } else {
@@ -1932,6 +2156,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                     s.pending[i] = false
                     i = i + 1u64
                 }
+                s.hw_bank_synced = true
                 let cur = s.bank_slots[s.active_slot.to_u64()]
                 s.buf_a = cur
                 s.buf_b = cur
@@ -1944,6 +2169,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
             }
         }
         .BadChecksum { cmd: _, expected: _, got: _ } => {
+            s.rx_timer_ms = LED_PULSE_MS
             if s.commit_awaiting_verify {
                 s.commit_awaiting_verify = false
                 s.commit_verify_failed = true
@@ -1953,6 +2179,25 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
         }
         .Unknown => {}
     }
+}
+
+priv fn queue_hw_connect_handshake(mut s: JT4000Shared) {
+    let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_fw())
+    let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_model())
+    // On clean launch (no unsaved DAW Total Recall edits or pending slots), auto-pull
+    // the real 32-slot EEPROM bank + active slot so the UI reflects real hardware immediately.
+    let any_pending = false
+    let pi = 0u64
+    while pi < 32u64 {
+        if s.pending[pi] { any_pending = true; break }
+        pi = pi + 1u64
+    }
+    if !s.edited && !any_pending {
+        s.auto_sync_slot = true
+        let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_pull_bank32())
+        let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_pull_single())
+    }
+    s.tx_timer_ms = LED_PULSE_MS
 }
 
 /// Replaces discovered hardware port list from OS CoreMIDI/ALSA/WinMM.
@@ -1989,17 +2234,172 @@ pub fn JT4000Shared.set_hw_ports(mut s: JT4000Shared, names: Vec<str>) {
     s.selected_port = next_sel
     s.hw_ports_synced = true
     if !same_active && !use_virtual_hw(s) {
-        let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_fw())
-        let _ = push_tx_sysex_checked(mut s, example.jt4000_editor.protocol.build_query_model())
-        s.tx_timer_ms = LED_PULSE_MS
+        s.hw_bank_synced = false
+        queue_hw_connect_handshake(mut s)
     }
 }
 
-/// Advances LED timers, CC pacer cooldown, and Guided Commit progress animation by `dt_ms`.
+/// Forwards audio-thread DAW automation writes in `ParamStore` to hardware CCs (without stealing
+/// `dirty_words` from `JT4000Audio`).
+priv fn sync_daw_automation_to_hw(mut s: JT4000Shared) {
+    let gen = std.sync.Shared.with(s.store, { st => st.generation() })
+    if gen == s.shared_last_gen { return }
+    s.shared_last_gen = gen
+
+    let base = s.effective_patch()
+    let patch_changed = false
+    let fw_ok = fw_ge_1_1_5_of(s)
+
+    let id = 0u32
+    while id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT {
+        let (norm, src) = std.sync.Shared.with(s.store, { st => st.get_normalized_and_source(id.to_u64()) })
+        if src == blood_dsp_params.store.ParamSource.DawAutomation {
+            let (lo, hi) = param_bounds_fast(id)
+            let raw = std.f64.round(lo + (hi - lo) * blood_dsp_core.math.clamp_f64(norm.to_f64(), 0.0, 1.0)).to_u8()
+            if id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                if base.values[id.to_u64()] != raw {
+                    base.values[id.to_u64()] = raw
+                    patch_changed = true
+                    if s.cc_pacer.enqueue_param(id, raw, fw_ok) {
+                        s.last_sent_patch.values[id.to_u64()] = raw
+                    }
+                }
+            } else if id == example.jt4000_editor.contract.PARAM_MOD_WHEEL {
+                let mw = raw & 127u8
+                if mw != s.mod_wheel {
+                    s.mod_wheel = mw
+                    s.cc_pacer.enqueue(1u8, mw)
+                }
+            } else if id == example.jt4000_editor.contract.PARAM_HOLD {
+                let want = raw != 0u8
+                if want != s.hold {
+                    s.hold = want
+                    let ch0 = (s.midi_channel - 1u8) & 15u8
+                    push_tx_midi_imm(mut s, 0xB0u8 | ch0, 64u8, if want { 127u8 } else { 0u8 })
+                }
+            }
+        }
+        id = id + 1u32
+    }
+    if patch_changed {
+        set_active_buf(mut s, base)
+        s.morph_active = false
+        s.edited = true
+    }
+}
+
+priv fn set_note_bit(mut lo: u64, mut hi: u64, note: u8, on: bool) {
+    let n = note & 127u8
+    if n < 64u8 {
+        let bit = 1u64 << n.to_u64()
+        if on { lo = lo | bit } else { lo = lo & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit) }
+    } else {
+        let bit = 1u64 << (n - 64u8).to_u64()
+        if on { hi = hi | bit } else { hi = hi & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit) }
+    }
+}
+
+/// Processes an incoming MIDI 1.0 channel message from the connected JT-4000 hardware
+/// (e.g., capacitive touch-key Note On/Off, Arpeggiator notes, or external CCs/PC).
+/// Pulses the RX LED and lights up pressed keys on the editor's on-screen keyboard
+/// without echoing anything back out to TX!
+pub fn JT4000Shared.push_rx_midi(mut s: JT4000Shared, status: u8, d1: u8, d2: u8) {
+    let hi = status & 0xF0u8
+    if hi < 0x80u8 || hi > 0xE0u8 { return }
+    s.rx_timer_ms = LED_PULSE_MS
+
+    let b1 = d1 & 127u8
+    let b2 = d2 & 127u8
+    if hi == 0x90u8 && b2 > 0u8 {
+        set_note_bit(mut s.rx_notes_lo, mut s.rx_notes_hi, b1, true)
+        s.last_rx_note = b1.to_i32()
+    } else if hi == 0x80u8 || (hi == 0x90u8 && b2 == 0u8) {
+        set_note_bit(mut s.rx_notes_lo, mut s.rx_notes_hi, b1, false)
+        if s.last_rx_note == b1.to_i32() {
+            s.last_rx_note = -1i32
+        }
+    } else if hi == 0xB0u8 {
+        if b1 == 120u8 || b1 == 123u8 {
+            s.rx_notes_lo = 0u64
+            s.rx_notes_hi = 0u64
+            s.last_rx_note = -1i32
+        } else if b1 == 1u8 {
+            s.mod_wheel = b2
+            sync_param_to_store(s, example.jt4000_editor.contract.PARAM_MOD_WHEEL, b2.to_f64(), .HardwarePanel)
+        } else if b1 == 64u8 {
+            s.hold = b2 >= 64u8
+            sync_param_to_store(s, example.jt4000_editor.contract.PARAM_HOLD, if s.hold { 1.0 } else { 0.0 }, .HardwarePanel)
+        } else {
+            match example.jt4000_editor.protocol.cc_to_param(b1) {
+                .Some(pid) => {
+                    if pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
+                        let raw = example.jt4000_editor.protocol.decode_cc_value(pid, b2)
+                        let base = s.effective_patch()
+                        base.values[pid.to_u64()] = raw
+                        set_active_buf(mut s, base)
+                        s.last_sent_patch.values[pid.to_u64()] = raw
+                        s.morph_active = false
+                        s.edited = true
+                        sync_param_to_store(s, pid, raw.to_f64(), .HardwarePanel)
+                    }
+                }
+                .None => {}
+            }
+        }
+    } else if hi == 0xC0u8 {
+        let sl = b1 & 31u8
+        s.active_slot = sl
+        sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, sl.to_f64(), .HardwarePanel)
+        let p = s.bank_slots[sl.to_u64()]
+        s.buf_a = p
+        s.buf_b = p
+        s.ab_is_b = false
+        s.edited = false
+        s.morph_active = false
+        s.last_sent_patch = p
+        sync_patch_to_store(s, p, .HardwarePanel)
+    }
+}
+
+/// Drains wait-free DAW audio-thread MIDI (`NoteOn`/`NoteOff`/`CC`/`PitchBend`) straight to
+/// the hardware USB TX queue, lighting TX LED and keyboard highlights.
+priv fn drain_rt_midi_to_hw(mut s: JT4000Shared) {
+    let ch0 = (s.midi_channel - 1u8) & 15u8
+    let iter = 0u32
+    while iter < 128u32 {
+        let popped = std.sync.Shared.with(s.rt_midi, { r => r.pop_main() })
+        match popped {
+            .Some((st, d1, d2)) => {
+                let hi = st & 0xF0u8
+                let remapped = hi | ch0
+                push_tx_midi_imm(mut s, remapped, d1, d2)
+                s.tx_timer_ms = LED_PULSE_MS
+                if hi == 0x90u8 && d2 > 0u8 {
+                    set_note_bit(mut s.daw_notes_lo, mut s.daw_notes_hi, d1, true)
+                    s.last_daw_note = (d1 & 127u8).to_i32()
+                } else if hi == 0x80u8 || (hi == 0x90u8 && d2 == 0u8) {
+                    set_note_bit(mut s.daw_notes_lo, mut s.daw_notes_hi, d1, false)
+                    if s.last_daw_note == (d1 & 127u8).to_i32() { s.last_daw_note = -1i32 }
+                } else if hi == 0xB0u8 && (d1 == 120u8 || d1 == 123u8) {
+                    s.daw_notes_lo = 0u64
+                    s.daw_notes_hi = 0u64
+                    s.last_daw_note = -1i32
+                }
+            }
+            .None => break
+        }
+        iter = iter + 1u32
+    }
+}
+
+/// Advances LED timers, CC/SysEx pacer cooldowns, DAW MIDI/automation forwarding, and Commit progress.
 pub fn JT4000Shared.tick_ms(mut s: JT4000Shared, dt_ms: u32) {
     if dt_ms >= s.tx_timer_ms { s.tx_timer_ms = 0u32 } else { s.tx_timer_ms = s.tx_timer_ms - dt_ms }
     if dt_ms >= s.rx_timer_ms { s.rx_timer_ms = 0u32 } else { s.rx_timer_ms = s.rx_timer_ms - dt_ms }
+    if dt_ms >= s.sysex_cooldown_ms { s.sysex_cooldown_ms = 0u32 } else { s.sysex_cooldown_ms = s.sysex_cooldown_ms - dt_ms }
     s.cc_pacer.tick_ms(dt_ms)
+    drain_rt_midi_to_hw(mut s)
+    sync_daw_automation_to_hw(mut s)
 
     if s.commit_sending {
         s.commit_elapsed_ms = s.commit_elapsed_ms + dt_ms
@@ -2371,7 +2771,9 @@ pub fn JT4000Audio.sync_from_store_rt(mut a: JT4000Audio) {
     }
 }
 
-/// Handles a single `AudioEvent` in real time (`@budget(0)` zero allocations).
+/// Handles a single `AudioEvent` in real time (`@budget(0)` zero allocations):
+/// forwards DAW MIDI notes/CCs into the wait-free `rt_midi` bridge for live USB hardware TX
+/// without generating unwanted software synth audio.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn JT4000Audio.handle_event_rt(mut a: JT4000Audio, ev: blood_dsp_core.events.AudioEvent) {
     match ev.kind {
@@ -2386,55 +2788,50 @@ pub fn JT4000Audio.handle_event_rt(mut a: JT4000Audio, ev: blood_dsp_core.events
                 a.dsp.set_hold(plain_or_norm >= 0.5)
             }
         }
-        .NoteOn { port: _, channel: _, key, note_id: _, velocity } => {
+        .NoteOn { port: _, channel, key, note_id: _, velocity } => {
             if key >= 0i16 && key <= 127i16 {
-                a.dsp.note_on(key.to_u8(), velocity)
+                let ch = (channel & 15i16).to_u8()
+                let vel = std.f32.round(blood_dsp_core.math.clamp_f32(velocity, 0.0f32, 1.0f32) * 127.0f32).to_u8()
+                let v = if vel == 0u8 { 1u8 } else { vel }
+                match a.rt_midi {
+                    .Some(rm) => { let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0x90u8 | ch, key.to_u8(), v) }) }
+                    .None => {}
+                }
             }
         }
-        .NoteOff { port: _, channel: _, key, note_id: _, velocity: _ } => {
+        .NoteOff { port: _, channel, key, note_id: _, velocity: _ } => {
             if key >= 0i16 && key <= 127i16 {
-                a.dsp.note_off(key.to_u8())
+                let ch = (channel & 15i16).to_u8()
+                match a.rt_midi {
+                    .Some(rm) => { let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0x80u8 | ch, key.to_u8(), 0u8) }) }
+                    .None => {}
+                }
             }
         }
-        .NoteChoke { port: _, channel: _, key, note_id: _ } => {
-            if key >= 0i16 && key <= 127i16 {
-                a.dsp.note_off(key.to_u8())
-            } else {
-                a.dsp.all_notes_off()
+        .NoteChoke { port: _, channel, key, note_id: _ } => {
+            let ch = (channel & 15i16).to_u8()
+            match a.rt_midi {
+                .Some(rm) => {
+                    if key >= 0i16 && key <= 127i16 {
+                        let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0x80u8 | ch, key.to_u8(), 0u8) })
+                    } else {
+                        let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0xB0u8 | ch, 123u8, 0u8) })
+                    }
+                }
+                .None => {}
             }
         }
         .Midi1 { port: _, status, data1, data2 } => {
-            let st = status & 0xF0u8
-            let d1 = data1 & 127u8
-            let d2 = data2 & 127u8
-            if st == 0x90u8 && d2 > 0u8 {
-                a.dsp.note_on(d1, d2.to_f32() / 127.0f32)
-            } else if st == 0x80u8 || (st == 0x90u8 && d2 == 0u8) {
-                a.dsp.note_off(d1)
-            } else if st == 0xB0u8 {
-                if d1 == 1u8 {
-                    a.dsp.mod_wheel = d2
-                } else if d1 == 64u8 {
-                    a.dsp.set_hold(d2 >= 64u8)
-                } else if d1 == 120u8 || d1 == 123u8 {
-                    a.dsp.all_notes_off()
-                } else {
-                    match example.jt4000_editor.protocol.cc_to_param(d1) {
-                        .Some(pid) => {
-                            if pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
-                                a.dsp.values[pid.to_u64()] = example.jt4000_editor.protocol.decode_cc_value(pid, d2)
-                            }
-                        }
-                        .None => {}
-                    }
-                }
+            match a.rt_midi {
+                .Some(rm) => { let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(status, data1 & 127u8, data2 & 127u8) }) }
+                .None => {}
             }
         }
         _ => {}
     }
 }
 
-/// Plugin facade implementing Blood DSP's 36-param hardware-editor + preview-synth interface.
+/// Plugin facade implementing Blood DSP's 36-param silent hardware MIDI controller interface.
 pub struct JT4000Plugin {}
 
 pub fn JT4000Plugin.meta() -> blood_dsp_plugin.meta.PluginMeta {
@@ -2457,7 +2854,8 @@ pub fn JT4000Plugin.remote_controls() -> blood_dsp_params.remote_controls.Remote
     build_remote_control_pages()
 }
 
-/// Zero-allocation `@budget(0)` real-time block processor for the 4-voice paraphonic preview synth.
+/// Zero-allocation `@budget(0)` real-time processor: pure silent hardware MIDI controller
+/// (outputs `0.0f` silence while forwarding all DAW MIDI/automation to the USB JT-4000).
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn JT4000Plugin.process(
     mut audio: JT4000Audio,
@@ -2469,23 +2867,19 @@ pub fn JT4000Plugin.process(
     audio.sync_from_store_rt()
     let ev_n = events.items.len()
     let ev_idx = 0u64
+    while ev_idx < ev_n {
+        audio.handle_event_rt(events.items[ev_idx])
+        ev_idx = ev_idx + 1u64
+    }
     let n_l = out_l.len()
     let n_r = out_r.len()
     let n = frames
     if n_l < n { n = n_l }
     if n_r < n { n = n_r }
-
     let i = 0u64
     while i < n {
-        while ev_idx < ev_n {
-            let ev = events.items[ev_idx]
-            if ev.sample_offset.to_u64() > i { break }
-            audio.handle_event_rt(ev)
-            ev_idx = ev_idx + 1u64
-        }
-        let (sl, sr) = audio.dsp.tick()
-        out_l[i] = sl
-        out_r[i] = sr
+        out_l[i] = 0.0f32
+        out_r[i] = 0.0f32
         i = i + 1u64
     }
     while ev_idx < ev_n {

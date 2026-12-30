@@ -18,9 +18,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BLOOD_MIDI_HW_RX_RING_CAP  16u
-#define BLOOD_MIDI_HW_RX_RING_MASK (BLOOD_MIDI_HW_RX_RING_CAP - 1u)
-#define BLOOD_MIDI_HW_NAME_CAP     128u
+#define BLOOD_MIDI_HW_RX_RING_CAP      16u
+#define BLOOD_MIDI_HW_RX_RING_MASK     (BLOOD_MIDI_HW_RX_RING_CAP - 1u)
+#define BLOOD_MIDI_HW_RX_MIDI_CAP      256u
+#define BLOOD_MIDI_HW_RX_MIDI_MASK     (BLOOD_MIDI_HW_RX_MIDI_CAP - 1u)
+#define BLOOD_MIDI_HW_NAME_CAP         128u
 
 typedef struct BloodMidiMacPort {
     MIDIEndpointRef dst;
@@ -34,6 +36,13 @@ typedef struct BloodSysexRxMsg {
     uint32_t len;
     uint8_t  data[BLOOD_MIDI_HW_MAC_MAX_SYSEX];
 } BloodSysexRxMsg;
+
+typedef struct BloodMidiRxMsg {
+    MIDIEndpointRef src;
+    uint8_t         status;
+    uint8_t         d1;
+    uint8_t         d2;
+} BloodMidiRxMsg;
 
 typedef struct BloodSysexTxReq {
     MIDISysexSendRequest req;
@@ -63,6 +72,11 @@ struct BloodMidiHwMac {
     uint32_t        rx_head;
     uint32_t        rx_tail;
     BloodSysexRxMsg rx_ring[BLOOD_MIDI_HW_RX_RING_CAP];
+
+    /* Mutex-protected incoming channel MIDI 1.0 ring (Note On/Off, CC, PC, etc.) */
+    uint32_t        rx_midi_head;
+    uint32_t        rx_midi_tail;
+    BloodMidiRxMsg  rx_midi_ring[BLOOD_MIDI_HW_RX_MIDI_CAP];
 };
 
 static bool str_contains_ci(const char *haystack, const char *needle) {
@@ -156,21 +170,53 @@ static void rx_ring_push_locked(BloodMidiHwMac *hw, const uint8_t *data, uint32_
     hw->rx_head = next;
 }
 
+static void rx_midi_ring_push_locked(
+    BloodMidiHwMac *hw,
+    MIDIEndpointRef src,
+    uint8_t         status,
+    uint8_t         d1,
+    uint8_t         d2
+) {
+    if (!hw) return;
+    uint32_t next = (hw->rx_midi_head + 1u) & BLOOD_MIDI_HW_RX_MIDI_MASK;
+    if (next == hw->rx_midi_tail) {
+        hw->rx_midi_tail = (hw->rx_midi_tail + 1u) & BLOOD_MIDI_HW_RX_MIDI_MASK;
+    }
+    BloodMidiRxMsg *slot = &hw->rx_midi_ring[hw->rx_midi_head];
+    slot->src    = src;
+    slot->status = status;
+    slot->d1     = d1;
+    slot->d2     = d2;
+    hw->rx_midi_head = next;
+}
+
+static uint32_t midi1_channel_data_bytes(uint8_t status) {
+    uint8_t hi = status & 0xF0u;
+    if (hi == 0xC0u || hi == 0xD0u) return 1u;
+    if (hi >= 0x80u && hi <= 0xE0u) return 2u;
+    return 0u;
+}
+
 static void blood_midi_read_proc(
     const MIDIPacketList *pktlist,
     void                 *readProcRefCon,
     void                 *srcConnRefCon
 ) {
-    (void)srcConnRefCon;
     BloodMidiHwMac *hw = (BloodMidiHwMac *)readProcRefCon;
     if (!hw || !pktlist) return;
+    MIDIEndpointRef src_ep = (MIDIEndpointRef)(uintptr_t)srcConnRefCon;
 
     pthread_mutex_lock(&hw->rx_lock);
     const MIDIPacket *pkt = &pktlist->packet[0];
     for (UInt32 p = 0; p < pktlist->numPackets; ++p) {
+        uint8_t  ch_status = 0u;
+        uint32_t ch_need   = 0u;
+        uint32_t ch_have   = 0u;
+        uint8_t  ch_data[2] = { 0u, 0u };
+
         for (UInt16 i = 0; i < pkt->length; ++i) {
             uint8_t b = pkt->data[i];
-            /* Single-byte System Real-Time messages (0xF8..0xFF) may interleave mid-SysEx. */
+            /* Single-byte System Real-Time messages (0xF8..0xFF) may interleave anywhere. */
             if (b >= 0xF8u) {
                 continue;
             }
@@ -179,6 +225,9 @@ static void blood_midi_read_proc(
                 hw->asm_overflow = false;
                 hw->asm_len      = 1u;
                 hw->asm_buf[0]   = 0xF0u;
+                ch_status = 0u;
+                ch_need   = 0u;
+                ch_have   = 0u;
             } else if (b == 0xF7u) {
                 if (hw->asm_active && !hw->asm_overflow && hw->asm_len < BLOOD_MIDI_HW_MAC_MAX_SYSEX) {
                     hw->asm_buf[hw->asm_len++] = 0xF7u;
@@ -187,11 +236,24 @@ static void blood_midi_read_proc(
                 hw->asm_active   = false;
                 hw->asm_overflow = false;
                 hw->asm_len      = 0u;
+                ch_status = 0u;
+                ch_need   = 0u;
+                ch_have   = 0u;
             } else if ((b & 0x80u) != 0u) {
                 /* Any other status byte aborts an incomplete SysEx stream. */
                 hw->asm_active   = false;
                 hw->asm_overflow = false;
                 hw->asm_len      = 0u;
+                uint32_t need = midi1_channel_data_bytes(b);
+                if (need > 0u) {
+                    ch_status = b;
+                    ch_need   = need;
+                    ch_have   = 0u;
+                } else {
+                    ch_status = 0u;
+                    ch_need   = 0u;
+                    ch_have   = 0u;
+                }
             } else if (hw->asm_active) {
                 if (!hw->asm_overflow) {
                     if (hw->asm_len + 1u < BLOOD_MIDI_HW_MAC_MAX_SYSEX) {
@@ -199,6 +261,15 @@ static void blood_midi_read_proc(
                     } else {
                         hw->asm_overflow = true;
                     }
+                }
+            } else if (ch_status != 0u && ch_need > 0u) {
+                ch_data[ch_have++] = b;
+                if (ch_have >= ch_need) {
+                    uint8_t d1 = ch_data[0];
+                    uint8_t d2 = (ch_need >= 2u) ? ch_data[1] : 0u;
+                    rx_midi_ring_push_locked(hw, src_ep, ch_status, d1, d2);
+                    /* Preserve running status within the same packet. */
+                    ch_have = 0u;
                 }
             }
         }
@@ -467,6 +538,47 @@ int32_t blood_midi_hw_mac_pop_rx_sysex(
     hw->rx_tail = (hw->rx_tail + 1u) & BLOOD_MIDI_HW_RX_RING_MASK;
     pthread_mutex_unlock(&hw->rx_lock);
     return rc;
+}
+
+int32_t blood_midi_hw_mac_pop_rx_midi(
+    BloodMidiHwMac *hw,
+    uint32_t        port_idx,
+    uint8_t        *out_status,
+    uint8_t        *out_d1,
+    uint8_t        *out_d2
+) {
+    if (out_status) *out_status = 0u;
+    if (out_d1)     *out_d1     = 0u;
+    if (out_d2)     *out_d2     = 0u;
+    if (!hw) return 0;
+
+    MIDIEndpointRef want_src = 0;
+    bool valid_hw = blood_midi_hw_mac_port_is_valid_hw(hw, port_idx);
+    if (valid_hw) {
+        want_src = hw->ports[port_idx].src;
+    }
+
+    pthread_mutex_lock(&hw->rx_lock);
+    int32_t found = 0;
+    while (hw->rx_midi_tail != hw->rx_midi_head) {
+        BloodMidiRxMsg m = hw->rx_midi_ring[hw->rx_midi_tail];
+        hw->rx_midi_tail = (hw->rx_midi_tail + 1u) & BLOOD_MIDI_HW_RX_MIDI_MASK;
+        if (!valid_hw) {
+            /* Drain stale events while NO DEVICE is selected. */
+            continue;
+        }
+        if (want_src != 0 && m.src != 0 && m.src != want_src) {
+            /* Ignore unrelated MIDI sources (e.g., other synths on multi-port interfaces). */
+            continue;
+        }
+        if (out_status) *out_status = m.status;
+        if (out_d1)     *out_d1     = m.d1;
+        if (out_d2)     *out_d2     = m.d2;
+        found = 1;
+        break;
+    }
+    pthread_mutex_unlock(&hw->rx_lock);
+    return found;
 }
 
 static void restrict_panel_to_syx(NSSavePanel *panel) {

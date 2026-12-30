@@ -163,8 +163,12 @@ pub fn cabi_param_format(
         return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
     }
     let spec = example.jt4000_editor.param_spec_of(param_id)
+    let fmt_val = match spec.scale {
+        .Stepped => std.f64.round(blood_dsp_core.math.clamp_f64(value, spec.min, spec.max))
+        _ => value
+    }
     let tmp = Vec.with_capacity<u8>(48u64)
-    blood_dsp_params.format.format_plain_bytes(spec, value, mut tmp)
+    blood_dsp_params.format.format_plain_bytes(spec, fmt_val, mut tmp)
     let max_w = (cap - 1u32).to_u64()
     let n = if tmp.len() < max_w { tmp.len() } else { max_w }
     provide { std.Unsafe } {
@@ -204,7 +208,7 @@ pub fn cabi_param_parse(
 pub fn cabi_latency_samples(shared_handle: u64) -> u32 { let _ = shared_handle; 0u32 }
 
 @export("blood_dsp_v1_tail_samples")
-pub fn cabi_tail_samples(shared_handle: u64) -> u32 { let _ = shared_handle; 48000u32 }
+pub fn cabi_tail_samples(shared_handle: u64) -> u32 { let _ = shared_handle; 0u32 }
 
 @export("blood_dsp_v1_state_save")
 pub fn cabi_state_save(
@@ -283,7 +287,12 @@ pub fn cabi_flush(
     }
 }
 
-priv fn handle_cabi_event_rt(mut a: example.jt4000_editor.JT4000Audio, ev: blood_dsp_cabi.abi.BloodEventV1) {
+priv fn handle_cabi_event_rt(
+    mut a: example.jt4000_editor.JT4000Audio,
+    ev: blood_dsp_cabi.abi.BloodEventV1,
+    proc: blood_dsp_cabi.abi.BloodProcessV1,
+    mut out_idx: u32,
+) needs { std.Unsafe } {
     if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE && ev.target_id < example.jt4000_editor.contract.TOTAL_PARAM_COUNT {
         let id = ev.target_id
         if id < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
@@ -303,36 +312,56 @@ priv fn handle_cabi_event_rt(mut a: example.jt4000_editor.JT4000Audio, ev: blood
             .None => {}
         }
     } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON {
+        let ch = (ev.channel & 15i16).to_u8()
         let key = (ev.key & 0x7Fi16).to_u8()
-        a.dsp.note_on(key, ev.value.to_f32())
+        let vel = std.f64.round(blood_dsp_core.math.clamp_f64(ev.value, 0.0, 1.0) * 127.0).to_u8()
+        let v = if vel == 0u8 { 1u8 } else { vel }
+        match a.rt_midi {
+            .Some(rm) => { let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0x90u8 | ch, key, v) }) }
+            .None => {}
+        }
+        if !std.ffi.MutPtr.is_null(proc.out_events) && out_idx < proc.out_event_cap {
+            std.ffi.MutPtr.write_at(proc.out_events, out_idx.to_u64(), ev)
+            out_idx = out_idx + 1u32
+        }
     } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF {
+        let ch = (ev.channel & 15i16).to_u8()
         let key = (ev.key & 0x7Fi16).to_u8()
-        a.dsp.note_off(key)
-    } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 {
-        let st = ev.midi_bytes[0] & 0xF0u8
-        let d1 = ev.midi_bytes[1] & 0x7Fu8
-        let d2 = ev.midi_bytes[2] & 0x7Fu8
-        if st == 0x90u8 && d2 > 0u8 {
-            a.dsp.note_on(d1, d2.to_f32() / 127.0f32)
-        } else if st == 0x80u8 || (st == 0x90u8 && d2 == 0u8) {
-            a.dsp.note_off(d1)
-        } else if st == 0xB0u8 {
-            if d1 == 1u8 {
-                a.dsp.mod_wheel = d2
-            } else if d1 == 64u8 {
-                a.dsp.set_hold(d2 >= 64u8)
-            } else if d1 == 120u8 || d1 == 123u8 {
-                a.dsp.all_notes_off()
-            } else {
-                match example.jt4000_editor.protocol.cc_to_param(d1) {
-                    .Some(pid) => {
-                        if pid < example.jt4000_editor.contract.PATCH_PARAM_COUNT {
-                            a.dsp.values[pid.to_u64()] = example.jt4000_editor.protocol.decode_cc_value(pid, d2)
-                        }
-                    }
-                    .None => {}
+        match a.rt_midi {
+            .Some(rm) => { let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0x80u8 | ch, key, 0u8) }) }
+            .None => {}
+        }
+        if !std.ffi.MutPtr.is_null(proc.out_events) && out_idx < proc.out_event_cap {
+            std.ffi.MutPtr.write_at(proc.out_events, out_idx.to_u64(), ev)
+            out_idx = out_idx + 1u32
+        }
+    } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_CHOKE {
+        let ch = (ev.channel & 15i16).to_u8()
+        match a.rt_midi {
+            .Some(rm) => {
+                if ev.key >= 0i16 && ev.key <= 127i16 {
+                    let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0x80u8 | ch, ev.key.to_u8(), 0u8) })
+                } else {
+                    let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(0xB0u8 | ch, 123u8, 0u8) })
                 }
             }
+            .None => {}
+        }
+        if !std.ffi.MutPtr.is_null(proc.out_events) && out_idx < proc.out_event_cap {
+            std.ffi.MutPtr.write_at(proc.out_events, out_idx.to_u64(), ev)
+            out_idx = out_idx + 1u32
+        }
+    } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 {
+        let st = ev.midi_bytes[0]
+        let d1 = ev.midi_bytes[1] & 0x7Fu8
+        let d2 = ev.midi_bytes[2] & 0x7Fu8
+        match a.rt_midi {
+            .Some(rm) => { let _ = std.sync.Shared.with(rm, { r => r.try_push_rt(st, d1, d2) }) }
+            .None => {}
+        }
+        if !std.ffi.MutPtr.is_null(proc.out_events) && out_idx < proc.out_event_cap {
+            std.ffi.MutPtr.write_at(proc.out_events, out_idx.to_u64(), ev)
+            out_idx = out_idx + 1u32
         }
     }
 }
@@ -344,43 +373,33 @@ pub fn cabi_process(audio_handle: u64, proc: blood_dsp_cabi.abi.BloodProcessV1) 
             a.sync_from_store_rt()
             let n = proc.frames_count.to_u64()
             let ev_n = proc.in_event_count.to_u64()
-            if n == 0u64 {
-                if !std.ffi.Ptr.is_null(proc.in_events) {
-                    let e = 0u64
-                    while e < ev_n { handle_cabi_event_rt(mut a, std.ffi.Ptr.read_at(proc.in_events, e)); e = e + 1u64 }
+            let out_idx = 0u32
+            if !std.ffi.Ptr.is_null(proc.in_events) {
+                let e = 0u64
+                while e < ev_n {
+                    handle_cabi_event_rt(mut a, std.ffi.Ptr.read_at(proc.in_events, e), proc, mut out_idx)
+                    e = e + 1u64
                 }
-                return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
-            }
-
-            if proc.audio_output_count == 0u32 || std.ffi.MutPtr.is_null(proc.audio_outputs) {
-                return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
-            }
-            let bus0 = std.ffi.MutPtr.read_at(proc.audio_outputs, 0u64)
-            let out_l = if bus0.channel_count > 0u32 && !std.ffi.Ptr.is_null(bus0.out_f32) {
-                std.ffi.Ptr.read_at(bus0.out_f32, 0u64).ptr
-            } else { std.ffi.MutPtr.null<f32>() }
-            let out_r = if bus0.channel_count > 1u32 && !std.ffi.Ptr.is_null(bus0.out_f32) {
-                std.ffi.Ptr.read_at(bus0.out_f32, 1u64).ptr
-            } else { std.ffi.MutPtr.null<f32>() }
-
-            let ev_idx = 0u64
-            let i = 0u64
-            while i < n {
-                if !std.ffi.Ptr.is_null(proc.in_events) {
-                    while ev_idx < ev_n {
-                        let ev = std.ffi.Ptr.read_at(proc.in_events, ev_idx)
-                        if ev.sample_offset.to_u64() > i { break }
-                        handle_cabi_event_rt(mut a, ev)
-                        ev_idx = ev_idx + 1u64
-                    }
-                }
-                let (ol, or_) = a.dsp.tick()
-                if !std.ffi.MutPtr.is_null(out_l) { std.ffi.MutPtr.write_at(out_l, i, ol) }
-                if !std.ffi.MutPtr.is_null(out_r) { std.ffi.MutPtr.write_at(out_r, i, or_) }
-                i = i + 1u64
             }
             if !std.ffi.MutPtr.is_null(proc.out_event_count) {
-                std.ffi.MutPtr.write(proc.out_event_count, 0u32)
+                std.ffi.MutPtr.write(proc.out_event_count, out_idx)
+            }
+
+            // Silent hardware MIDI controller: zero audio output bus cleanly (never plays a fake synth!).
+            if n > 0u64 && proc.audio_output_count > 0u32 && !std.ffi.MutPtr.is_null(proc.audio_outputs) {
+                let bus0 = std.ffi.MutPtr.read_at(proc.audio_outputs, 0u64)
+                let out_l = if bus0.channel_count > 0u32 && !std.ffi.Ptr.is_null(bus0.out_f32) {
+                    std.ffi.Ptr.read_at(bus0.out_f32, 0u64).ptr
+                } else { std.ffi.MutPtr.null<f32>() }
+                let out_r = if bus0.channel_count > 1u32 && !std.ffi.Ptr.is_null(bus0.out_f32) {
+                    std.ffi.Ptr.read_at(bus0.out_f32, 1u64).ptr
+                } else { std.ffi.MutPtr.null<f32>() }
+                let i = 0u64
+                while i < n {
+                    if !std.ffi.MutPtr.is_null(out_l) { std.ffi.MutPtr.write_at(out_l, i, 0.0f32) }
+                    if !std.ffi.MutPtr.is_null(out_r) { std.ffi.MutPtr.write_at(out_r, i, 0.0f32) }
+                    i = i + 1u64
+                }
             }
             blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
         }
@@ -610,6 +629,22 @@ pub fn cabi_hw_push_rx_sysex(
     }
     match std.hot.try_with_box_mut<JT4000HostBox, i32>(shared_handle, { mut b =>
         b.shared.push_rx_sysex(buf.view_of())
+        blood_dsp_cabi.abi.BLOOD_OK
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_hw_push_rx_midi")
+pub fn cabi_hw_push_rx_midi(
+    shared_handle: u64,
+    status: u8,
+    d1: u8,
+    d2: u8,
+) -> i32 {
+    match std.hot.try_with_box_mut<JT4000HostBox, i32>(shared_handle, { mut b =>
+        b.shared.push_rx_midi(status, d1, d2)
         blood_dsp_cabi.abi.BLOOD_OK
     }) {
         .Some(rc) => rc

@@ -834,6 +834,17 @@ export class BloodCanvas2DHost {
   }
 
   /**
+   * Pushes an incoming WebMIDI 1.0 channel message (Note On/Off, CC, PC) into the Blood
+   * hardware editor (`blood_dsp_v1_hw_push_rx_midi`) so RX LED & on-screen keys light up live.
+   */
+  pushRxMidi(status, d1 = 0, d2 = 0) {
+    if (!this.hasHwMidi || typeof this.ex.blood_dsp_v1_hw_push_rx_midi !== "function") return false;
+    const rc = this.ex.blood_dsp_v1_hw_push_rx_midi(this.sharedHandle, status & 0xff, d1 & 0x7f, d2 & 0x7f);
+    this._afterInteraction();
+    return rc > 0;
+  }
+
+  /**
    * Imports a `.syx` patch or bank file selected via `<input type="file">`.
    */
   importSyxBytes(bytes) {
