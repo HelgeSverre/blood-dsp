@@ -46,12 +46,14 @@ mkdir -p "$REPO_ROOT/build/gen" "$OUT_DIR/${NAME}.appex/Contents/MacOS"
 HDR="$REPO_ROOT/build/gen/${SLUG}_profile.h"
 python3 "$REPO_ROOT/tools/gen_plugin_meta.py" --manifest "$MANIFEST" --emit-c-header "$HDR"
 python3 "$REPO_ROOT/tools/embed_fonts.py" "$REPO_ROOT/build/gen/blood_default_fonts.h"
+python3 "$REPO_ROOT/tools/embed_assets.py" "$REPO_ROOT/build/gen/assets/$SLUG/blood_plugin_assets.h" "$MANIFEST"
 
 SRCS=("$REPO_ROOT/shims/auv3/BloodAuv3AudioUnit.mm")
 FLAGS=(
   -ObjC++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror
   -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\""
   -DBLOOD_RT_PREFIX="$PFX"
+  -I "$REPO_ROOT/build/gen/assets/$SLUG"
   -I "$REPO_ROOT/build/gen"
   -I "$REPO_ROOT/shims/include"
   -I "$REPO_ROOT/shims/ui_native"

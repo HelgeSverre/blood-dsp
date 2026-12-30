@@ -112,7 +112,7 @@ just rack-tables-check  # fail if out of date
 
 - `packages/` — 12 independently consumable Blood packages (`blood_dsp_core` through `blood_dsp_test`)
 - `shims/` — Thin C11 / ObjC / ObjC++ / Metal / Direct2D / Cairo / WebAssembly format adapters & headers (`shims/include/`)
-- `tools/` — `blood_dsp_cli.py`, `gen_entry_blood.py`, `gen_plugin_meta.py`, `lint_rt.py`, `audio_bench.py`, `embed_fonts.py`, `package_release.py`, `serve_web_demo.py`
+- `tools/` — `blood_dsp_cli.py`, `gen_entry_blood.py`, `gen_plugin_meta.py`, `lint_rt.py`, `audio_bench.py`, `embed_fonts.py`, `embed_assets.py`, `package_release.py`, `serve_web_demo.py`
 - `scripts/` — `install.sh` (consumer CLI/SDK installer), `fetch_deps.sh`, `apply_clap_wrapper_patches.sh`
 - `examples/` — 9 reference GUI plugins + headless `gain` utility
 - `docs/` — Living framework documentation (`architecture.md`, `plugin-authoring-guide.md`, `api-reference.md`, `framework-development.md`) plus archived pre-build `plans/` and `research/`

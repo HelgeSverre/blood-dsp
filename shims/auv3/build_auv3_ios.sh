@@ -112,6 +112,7 @@ fi
 
 HDR="$GEN_DIR/${SLUG}_profile.h"
 python3 "$REPO_ROOT/tools/gen_plugin_meta.py" --manifest "$MANIFEST" --emit-c-header "$HDR"
+python3 "$REPO_ROOT/tools/embed_assets.py" "$GEN_DIR/assets/$SLUG/blood_plugin_assets.h" "$MANIFEST"
 
 if [[ "$HAS_CANVAS" -eq 1 ]]; then
   if [[ -f "$REPO_ROOT/build/gen/blood_default_fonts.h" ]]; then
@@ -161,7 +162,9 @@ FLAGS=(
   -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\""
   -DBLOOD_RT_PREFIX="$PFX"
   ${EXTRA_DEFS[@]+"${EXTRA_DEFS[@]}"}
+  -I "$GEN_DIR/assets/$SLUG"
   -I "$GEN_DIR"
+  -I "$REPO_ROOT/shims/ui_native"
   -I "$FONTS_INC"
   -I "$REPO_ROOT/shims/include"
   -I "$REPO_ROOT/shims/auv3"

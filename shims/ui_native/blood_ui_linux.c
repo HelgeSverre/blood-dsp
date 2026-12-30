@@ -1,6 +1,8 @@
 #if defined(__linux__)
 
 #include "blood_ui_linux.h"
+#define BLOOD_PLUGIN_ASSETS_IMPLEMENTATION 1
+#include "blood_ui_assets.h"
 
 #include <pango/pangocairo.h>
 #include <math.h>
@@ -17,21 +19,122 @@
 
 struct BloodLinuxCanvasCtx {
     char user_fonts[BLOOD_FONT_MAX_SLOTS][256];
+    cairo_surface_t *images[BLOOD_IMAGE_MAX_SLOTS];
+    uint64_t         image_hash[BLOOD_IMAGE_MAX_SLOTS];
 };
-
-BloodLinuxCanvasCtx *blood_linux_canvas_create(void) {
-    return (BloodLinuxCanvasCtx *)calloc(1, sizeof(BloodLinuxCanvasCtx));
-}
-
-void blood_linux_canvas_destroy(BloodLinuxCanvasCtx *ctx) {
-    free(ctx);
-}
 
 static inline void unpack_rgba(uint32_t c, double *r, double *g, double *b, double *a) {
     *r = (double)(c & 0xFFu) / 255.0;
     *g = (double)((c >> 8u) & 0xFFu) / 255.0;
     *b = (double)((c >> 16u) & 0xFFu) / 255.0;
     *a = (double)((c >> 24u) & 0xFFu) / 255.0;
+}
+
+BloodLinuxCanvasCtx *blood_linux_canvas_create(void) {
+    return (BloodLinuxCanvasCtx *)calloc(1, sizeof(BloodLinuxCanvasCtx));
+}
+
+void blood_linux_canvas_destroy(BloodLinuxCanvasCtx *ctx) {
+    if (!ctx) return;
+    for (uint32_t i = 0u; i < BLOOD_IMAGE_MAX_SLOTS; ++i) {
+        if (ctx->images[i]) cairo_surface_destroy(ctx->images[i]);
+    }
+    free(ctx);
+}
+
+/* ---- Registered bitmap images (BLOOD_DRAW_REGISTER_IMAGE / BLOOD_DRAW_IMAGE) ---- */
+
+typedef struct BloodPngReader {
+    const uint8_t *data;
+    uint32_t       len;
+    uint32_t       pos;
+} BloodPngReader;
+
+#ifdef CAIRO_HAS_PNG_FUNCTIONS
+static cairo_status_t blood_png_read_cb(void *closure, unsigned char *out, unsigned int length) {
+    BloodPngReader *rd = (BloodPngReader *)closure;
+    if (rd->pos + length > rd->len) return CAIRO_STATUS_READ_ERROR;
+    memcpy(out, rd->data + rd->pos, length);
+    rd->pos += length;
+    return CAIRO_STATUS_SUCCESS;
+}
+#endif
+
+/* Decodes the named PNG asset once per slot. Cairo only reads PNG, so JPEG assets are skipped. */
+static void linux_register_image(BloodLinuxCanvasCtx *ctx, uint32_t slot, const uint8_t *name, uint32_t name_len) {
+    if (!ctx || !name || name_len == 0u || slot >= BLOOD_IMAGE_MAX_SLOTS) return;
+    uint64_t h = blood_ui_asset_name_hash(name, name_len);
+    if (ctx->image_hash[slot] == h) return;
+    ctx->image_hash[slot] = h;
+    if (ctx->images[slot]) {
+        cairo_surface_destroy(ctx->images[slot]);
+        ctx->images[slot] = NULL;
+    }
+#ifdef CAIRO_HAS_PNG_FUNCTIONS
+    BloodUiAssetBytes a;
+    if (!blood_ui_asset_load(name, name_len, &a)) return;
+    if (blood_ui_asset_is_png(a.data, a.len)) {
+        BloodPngReader rd = { a.data, a.len, 0u };
+        cairo_surface_t *surf = cairo_image_surface_create_from_png_stream(blood_png_read_cb, &rd);
+        if (surf && cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS) {
+            ctx->images[slot] = surf;
+        } else if (surf) {
+            cairo_surface_destroy(surf);
+        }
+    }
+    blood_ui_asset_free(&a);
+#endif
+}
+
+static void linux_draw_image(const BloodLinuxCanvasCtx *ctx, cairo_t *cr, const BloodDrawCmdV1 *c) {
+    uint32_t slot = c->flags & BLOOD_IMAGE_SLOT_MASK;
+    cairo_surface_t *img = ctx ? ctx->images[slot] : NULL;
+    if (!img || c->w == 0.0f || c->h == 0.0f) return;
+
+    /* Normalize negative sizes into a positive rect with flipped source coordinates */
+    double x = c->x, y = c->y, w = c->w, h = c->h;
+    double u0 = c->gx0, v0 = c->gy0, u1 = c->gx1, v1 = c->gy1;
+    if (w < 0.0) { x += w; w = -w; double t = u0; u0 = u1; u1 = t; }
+    if (h < 0.0) { y += h; h = -h; double t = v0; v0 = v1; v1 = t; }
+    double iw = (double)cairo_image_surface_get_width(img);
+    double ih = (double)cairo_image_surface_get_height(img);
+
+    /* Pattern matrix maps user space onto image pixels: [x, x+w] -> [u0*iw, u1*iw] */
+    cairo_pattern_t *pat = cairo_pattern_create_for_surface(img);
+    cairo_matrix_t m;
+    double sx = (u1 - u0) * iw / w;
+    double sy = (v1 - v0) * ih / h;
+    cairo_matrix_init(&m, sx, 0.0, 0.0, sy, u0 * iw - x * sx, v0 * ih - y * sy);
+    cairo_pattern_set_matrix(pat, &m);
+    cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
+    cairo_pattern_set_filter(pat, (c->flags & BLOOD_IMAGE_NEAREST) ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_GOOD);
+
+    double r, g, b, a;
+    unpack_rgba(c->color0, &r, &g, &b, &a);
+    bool coloured = (c->color0 & 0x00FFFFFFu) != 0x00FFFFFFu;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_clip(cr);
+    if (!coloured) {
+        cairo_set_source(cr, pat);
+        cairo_paint_with_alpha(cr, a);
+    } else {
+        /* Multiply tint: image x colour, then restore the image's own alpha */
+        cairo_push_group(cr);
+        cairo_set_source(cr, pat);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_MULTIPLY);
+        cairo_set_source_rgb(cr, r, g, b);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_DEST_IN);
+        cairo_set_source(cr, pat);
+        cairo_paint(cr);
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, a);
+    }
+    cairo_restore(cr);
+    cairo_pattern_destroy(pat);
 }
 
 static void add_rrect_path(cairo_t *cr, double x, double y, double w, double h, double radius, bool bottom_only) {
@@ -213,6 +316,14 @@ void blood_linux_canvas_draw(
                         ctx->user_fonts[slot][n] = '\0';
                     }
                 }
+                break;
+            case BLOOD_DRAW_REGISTER_IMAGE:
+                if (ctx && text && c->u1 > 0u && c->u0 <= text_len && c->u1 <= text_len - c->u0) {
+                    linux_register_image(ctx, c->flags & BLOOD_IMAGE_SLOT_MASK, text + c->u0, c->u1);
+                }
+                break;
+            case BLOOD_DRAW_IMAGE:
+                linux_draw_image(ctx, cr, c);
                 break;
             case BLOOD_DRAW_FILL_PATTERN:
                 if (c->w > 0.0f && c->h > 0.0f) {

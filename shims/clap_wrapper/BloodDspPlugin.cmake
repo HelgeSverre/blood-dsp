@@ -62,6 +62,16 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
         clap
         "${CORE_LIB}"
     )
+    # Plugin-embedded UI assets: `tools/embed_assets.py <gen>/assets/<slug>/blood_plugin_assets.h
+    # plugin.json`, next to `<gen>/<slug>_profile.h`. The canvas backends pick the header up
+    # through `__has_include`, so plugins without it simply embed nothing.
+    get_filename_component(BLOOD_PROFILE_DIR "${MANIFEST_HEADER}" DIRECTORY)
+    get_filename_component(BLOOD_PROFILE_NAME "${MANIFEST_HEADER}" NAME)
+    string(REGEX REPLACE "_profile\\.h$" "" BLOOD_PLUGIN_SLUG "${BLOOD_PROFILE_NAME}")
+    set(BLOOD_PLUGIN_ASSET_DIR "${BLOOD_PROFILE_DIR}/assets/${BLOOD_PLUGIN_SLUG}")
+    if (HAS_CANVAS AND EXISTS "${BLOOD_PLUGIN_ASSET_DIR}/blood_plugin_assets.h")
+        target_include_directories(${IMPL_TARGET} BEFORE PRIVATE "${BLOOD_PLUGIN_ASSET_DIR}")
+    endif()
     if (APPLE)
         target_link_libraries(${IMPL_TARGET} PUBLIC pthread m)
         if (HAS_CANVAS)
@@ -113,7 +123,7 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
         if (HAS_CANVAS)
             target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
             target_include_directories(${IMPL_TARGET} PRIVATE "${BLOOD_REPO_ROOT}/shims/ui_native")
-            target_link_libraries(${IMPL_TARGET} PUBLIC d2d1 dwrite user32 gdi32)
+            target_link_libraries(${IMPL_TARGET} PUBLIC d2d1 dwrite windowscodecs ole32 user32 gdi32)
         endif()
     elseif (UNIX)
         target_link_libraries(${IMPL_TARGET} PUBLIC pthread m dl)

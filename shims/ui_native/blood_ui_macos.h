@@ -67,6 +67,10 @@ float blood_mac_surface_update(
 /* Zero-copy CGImage view over the Retina backing surface (caller must CGImageRelease). */
 CGImageRef blood_mac_surface_create_image(BloodMacRetinaSurface *surf);
 
+/* Decodes a PNG/JPEG image asset by name (plugin-embedded asset, file path, or
+ * `$BLOOD_DSP_ASSET_DIR/<name>`). Returns NULL when missing; caller must CGImageRelease. */
+CGImageRef blood_mac_decode_image_asset(const uint8_t *name, uint32_t name_len);
+
 /* Headless PNG snapshot at arbitrary scale (1.0f = exact logical, 2.0f = 2x Retina). */
 int blood_mac_canvas_write_png(
     BloodMacCanvasCtx    *r,

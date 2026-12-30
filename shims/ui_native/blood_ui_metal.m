@@ -22,6 +22,8 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
 #include "blood_default_fonts.h"
+#include "blood_ui_assets.h"
+#include "blood_ui_macos.h" /* blood_mac_decode_image_asset */
 
 #include <math.h>
 #include <stdbool.h>
@@ -79,6 +81,7 @@ enum BloodMetalPrimKind {
     BLOOD_METAL_SHADOW_LINE         = 14u,
     BLOOD_METAL_SHADOW_ARC          = 15u,
     BLOOD_METAL_SHADOW_GLYPH        = 16u,
+    BLOOD_METAL_IMAGE_QUAD          = 17u,
 };
 
 typedef struct BloodMetalUniforms {
@@ -178,6 +181,10 @@ static const char kBloodUiMetalShaderSource[] =
     "constant uint kPrimShadowLine         = 14u;\n"
     "constant uint kPrimShadowArc          = 15u;\n"
     "constant uint kPrimShadowGlyph        = 16u;\n"
+    "constant uint kPrimImageQuad          = 17u;\n"
+    "\n"
+    "// Must match BLOOD_IMAGE_NEAREST in blood_dsp_ui_v1.h\n"
+    "constant uint kBloodImageNearest = (1u << 8u);\n"
     "\n"
     "constant float kTwoPi  = 6.28318530718f;\n"
     "constant float kPi     = 3.14159265359f;\n"
@@ -683,7 +690,10 @@ static const char kBloodUiMetalShaderSource[] =
     "    texture2d<float, access::sample> glyph_tex [[texture(0)]],\n"
     "    texture2d<float, access::sample> path_tex  [[texture(1)]],\n"
     "    texture2d<float, access::sample> layer_tex [[texture(2)]],\n"
-    "    sampler lin_sampler [[sampler(0)]]\n"
+    "    texture2d<float, access::sample> image_tex [[texture(3)]],\n"
+    "    sampler lin_sampler [[sampler(0)]],\n"
+    "    sampler mip_sampler [[sampler(1)]],\n"
+    "    sampler near_sampler [[sampler(2)]]\n"
     ") {\n"
     "    (void)u;\n"
     "    device const BloodMetalInstance &inst = instances[in.iid];\n"
@@ -781,6 +791,23 @@ static const char kBloodUiMetalShaderSource[] =
     "        float4 texel = layer_tex.sample(lin_sampler, uv); // premultiplied RGBA\n"
     "        float mult = clip_cov * inst.opacity;\n"
     "        float4 out_c = texel * mult;\n"
+    "        if (out_c.a <= 0.0005f) discard_fragment();\n"
+    "        return out_c;\n"
+    "    }\n"
+    "\n"
+    "    // Registered bitmap image (BLOOD_DRAW_IMAGE): premultiplied RGBA texel x multiply tint,\n"
+    "    // with a 1 px analytical edge so rotated sprites do not alias along the quad border.\n"
+    "    if (kind == kPrimImageQuad) {\n"
+    "        float2 rel = in.local_pos - inst.geom.xy;\n"
+    "        float2 t = rel / max(inst.geom.zw, float2(1e-5f));\n"
+    "        float2 uv = mix(inst.grad.xy, inst.grad.zw, saturate(t));\n"
+    "        float4 texel = ((inst.flags & kBloodImageNearest) != 0u)\n"
+    "            ? image_tex.sample(near_sampler, uv)\n"
+    "            : image_tex.sample(mip_sampler, uv);\n"
+    "        float2 edge_d = min(rel, inst.geom.zw - rel);\n"
+    "        float edge_cov = saturate(min(edge_d.x, edge_d.y) * px_scale + 0.5f);\n"
+    "        float4 tint = unpack_rgba8(inst.color0);\n"
+    "        float4 out_c = texel * float4(tint.rgb * tint.a, tint.a) * (clip_cov * inst.opacity * edge_cov);\n"
     "        if (out_c.a <= 0.0005f) discard_fragment();\n"
     "        return out_c;\n"
     "    }\n"
@@ -1035,6 +1062,13 @@ typedef struct MetalShelfAlloc {
     MetalShelfRow rows[BLOOD_METAL_MAX_SHELVES];
 } MetalShelfAlloc;
 
+/* Consecutive instances that sample the same registered image texture (texture slot 3).
+ * A pass slice is drawn as one call per run, so images never need their own render pass. */
+typedef struct MetalImageRun {
+    uint32_t first_inst;
+    uint32_t slot;
+} MetalImageRun;
+
 typedef struct MetalShadowState {
     bool     active;
     uint32_t color0;
@@ -1076,6 +1110,13 @@ struct BloodUiMetal {
     CFTypeRef glyph_tex;
     CFTypeRef path_tex;
     CFTypeRef layer_tex[BLOOD_METAL_LAYER_POOL_MAX];
+    CFTypeRef mip_sampler;
+    CFTypeRef near_sampler;
+    CFTypeRef image_tex[BLOOD_IMAGE_MAX_SLOTS];
+    uint64_t  image_hash[BLOOD_IMAGE_MAX_SLOTS];
+    MetalImageRun *image_runs;
+    uint32_t       image_run_count;
+    uint32_t       image_run_cap;
     CFTypeRef inst_buf;
     CFTypeRef clip_buf;
     uint32_t  inst_buf_cap;
@@ -1285,8 +1326,15 @@ static void metal_register_user_font(
 
     CGFontRef gf = NULL;
 
+    /* 0. Plugin-embedded font asset (`plugin.json` "assets") */
+    BloodUiAssetBytes emb;
+    if (blood_ui_asset_embedded(bytes, len, &emb)) {
+        gf = load_cgfont_from_bytes(emb.data, emb.len);
+    }
+
     /* 1. Try filesystem URL via CoreText */
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+    CFURLRef url = NULL;
+    if (!gf) url = CFURLCreateFromFileSystemRepresentation(
         kCFAllocatorDefault, (const UInt8 *)path_buf, (CFIndex)n, false
     );
     if (url) {
@@ -1564,13 +1612,40 @@ static void metal_encode_pass_slice(
         [enc setFragmentTexture:(__bridge id<MTLTexture>)m->path_tex  atIndex:1];
         [enc setFragmentTexture:(bound_layer_tex ? bound_layer_tex : (__bridge id<MTLTexture>)m->path_tex) atIndex:2];
         [enc setFragmentSamplerState:(__bridge id<MTLSamplerState>)m->sampler atIndex:0];
+        [enc setFragmentSamplerState:(__bridge id<MTLSamplerState>)m->mip_sampler atIndex:1];
+        [enc setFragmentSamplerState:(__bridge id<MTLSamplerState>)m->near_sampler atIndex:2];
 
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                vertexStart:0
-                vertexCount:4
-              instanceCount:count];
+        /* Split the slice at image-texture changes: one draw call per run of instances
+         * that share the texture bound to slot 3. */
+        uint32_t end_inst = start_inst + count;
+        uint32_t run_i = 0u;
+        while (run_i < m->image_run_count && m->image_runs[run_i].first_inst <= start_inst) run_i++;
+        uint32_t cur = start_inst;
+        while (cur < end_inst) {
+            uint32_t next = end_inst;
+            if (run_i < m->image_run_count && m->image_runs[run_i].first_inst < end_inst) {
+                next = m->image_runs[run_i].first_inst;
+            }
+            if (next > cur) {
+                id<MTLTexture> itex = (__bridge id<MTLTexture>)m->path_tex;
+                if (run_i > 0u) {
+                    CFTypeRef bound = m->image_tex[m->image_runs[run_i - 1u].slot];
+                    if (bound) itex = (__bridge id<MTLTexture>)bound;
+                }
+                [enc setFragmentTexture:itex atIndex:3];
+                NSUInteger off = (NSUInteger)cur * sizeof(BloodMetalInstance);
+                [enc setVertexBufferOffset:off atIndex:1];
+                [enc setFragmentBufferOffset:off atIndex:1];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                        vertexStart:0
+                        vertexCount:4
+                      instanceCount:(next - cur)];
+                m->stats.draw_calls += 1u;
+            }
+            cur = next;
+            if (run_i < m->image_run_count && m->image_runs[run_i].first_inst == cur) run_i++;
+        }
 
-        m->stats.draw_calls += 1u;
         m->stats.instances_drawn += count;
     }
 
@@ -1594,6 +1669,7 @@ static void metal_flush_and_wait_midframe(BloodUiMetal *m) {
     id<MTLCommandBuffer> next_cb = [q commandBuffer];
     m->active_cmd_buf = CFBridgingRetain(next_cb);
     m->inst_count = 0u;
+    m->image_run_count = 0u;
     for (int32_t d = 0; d <= m->pass_depth; ++d) {
         m->pass_stack[d].start_inst = 0u;
     }
@@ -2016,7 +2092,10 @@ static void metal_emit_path(
     if (maxx < minx || maxy < miny) return;
 
     bool is_stroke = (cmd->op == BLOOD_DRAW_STROKE_PATH);
-    float base_pad = is_stroke ? (cmd->stroke_w * 2.0f + 3.0f) : 2.0f;
+    /* The anti-aliasing margin is a device-pixel quantity: under a magnifying transform it
+     * shrinks in local units, so paths authored in unit space do not get oversized tiles. */
+    float ctm_mag = fmaxf(ctm_avg_scale(st->ctm), 1.0f);
+    float base_pad = is_stroke ? (cmd->stroke_w * 2.0f + 3.0f / ctm_mag) : (2.0f / ctm_mag);
     float pad_l = base_pad;
     float pad_r = base_pad;
     float pad_t = base_pad;
@@ -2036,7 +2115,9 @@ static void metal_emit_path(
     float ctm_sc = ctm_avg_scale(st->ctm);
     float eff_scale = m->scale * ctm_sc;
     if (eff_scale < m->scale) eff_scale = m->scale;
-    if (eff_scale > m->scale * 4.0f) eff_scale = m->scale * 4.0f;
+    /* Rasterize at the transformed resolution so magnified paths stay sharp. The atlas
+     * dimension clamp below bounds the tile size. */
+    if (eff_scale > m->scale * 64.0f) eff_scale = m->scale * 64.0f;
 
     float raw_w = (maxx + pad_r) - (minx - pad_l);
     float raw_h = (maxy + pad_b) - (miny - pad_t);
@@ -2286,6 +2367,141 @@ static void metal_emit_path(
 }
 
 /* ========================================================================= */
+/* Registered Bitmap Images (BLOOD_DRAW_REGISTER_IMAGE / BLOOD_DRAW_IMAGE)   */
+/* ========================================================================= */
+
+/* Decodes the named asset once into a mipmapped premultiplied RGBA8 texture for `slot`. */
+static void metal_register_image(BloodUiMetal *m, uint32_t slot, const uint8_t *name, uint32_t name_len) {
+    if (!m || !name || name_len == 0u || slot >= BLOOD_IMAGE_MAX_SLOTS) return;
+    uint64_t h = blood_ui_asset_name_hash(name, name_len);
+    if (m->image_hash[slot] == h) return;
+    m->image_hash[slot] = h;
+
+    /* Instances already queued for this slot must be drawn with the old texture first. */
+    if (m->image_tex[slot]) {
+        if (m->active_cmd_buf && m->inst_count > 0u) metal_flush_and_wait_midframe(m);
+        CFRelease(m->image_tex[slot]);
+        m->image_tex[slot] = NULL;
+    }
+
+    CGImageRef img = blood_mac_decode_image_asset(name, name_len);
+    if (!img) {
+        fprintf(stderr, "[blood_ui_metal] image asset not found or not PNG/JPEG: %.*s\n", (int)name_len, (const char *)name);
+        return;
+    }
+    size_t w = CGImageGetWidth(img), h_px = CGImageGetHeight(img);
+    if (w == 0u || h_px == 0u || w > 16384u || h_px > 16384u) {
+        CGImageRelease(img);
+        return;
+    }
+    uint8_t *pixels = (uint8_t *)calloc(w * h_px, 4u);
+    if (!pixels) {
+        CGImageRelease(img);
+        return;
+    }
+    CGContextRef bctx = CGBitmapContextCreate(
+        pixels, w, h_px, 8, w * 4u, m->srgb_cs,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    if (bctx) {
+        CGContextSetBlendMode(bctx, kCGBlendModeCopy);
+        CGContextDrawImage(bctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h_px), img);
+        CGContextRelease(bctx);
+
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)m->device;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:w
+                                                                                       height:h_px
+                                                                                    mipmapped:YES];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+
+        /* Upload through a shared staging texture, then build the mip chain on the GPU. */
+        MTLTextureDescriptor *sdesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:w
+                                                                                        height:h_px
+                                                                                     mipmapped:NO];
+        sdesc.usage = MTLTextureUsageShaderRead;
+        sdesc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> staging = [dev newTextureWithDescriptor:sdesc];
+        if (tex && staging) {
+            [staging replaceRegion:MTLRegionMake2D(0, 0, w, h_px)
+                       mipmapLevel:0
+                         withBytes:pixels
+                       bytesPerRow:w * 4u];
+            id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)m->queue;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:staging
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h_px, 1)
+                        toTexture:tex
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            if (tex.mipmapLevelCount > 1u) [blit generateMipmapsForTexture:tex];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            m->image_tex[slot] = CFBridgingRetain(tex);
+        }
+    }
+    free(pixels);
+    CGImageRelease(img);
+}
+
+static void metal_emit_image(BloodUiMetal *m, const MetalGState *st, const BloodDrawCmdV1 *c, float aa_pad) {
+    uint32_t slot = c->flags & BLOOD_IMAGE_SLOT_MASK;
+    if (!m->image_tex[slot] || c->w == 0.0f || c->h == 0.0f) return;
+
+    /* Normalize negative sizes into a positive rect with flipped source coordinates */
+    float x = c->x, y = c->y, w = c->w, h = c->h;
+    float u0 = c->gx0, v0 = c->gy0, u1 = c->gx1, v1 = c->gy1;
+    if (w < 0.0f) { x += w; w = -w; float t = u0; u0 = u1; u1 = t; }
+    if (h < 0.0f) { y += h; h = -h; float t = v0; v0 = v1; v1 = t; }
+
+    /* Start a new texture run when this image differs from the one bound to slot 3 */
+    bool new_run = (m->image_run_count == 0u) || (m->image_runs[m->image_run_count - 1u].slot != slot);
+    if (new_run) {
+        if (m->image_run_count + 1u > m->image_run_cap) {
+            uint32_t nc = m->image_run_cap ? m->image_run_cap * 2u : 64u;
+            MetalImageRun *p = (MetalImageRun *)realloc(m->image_runs, (size_t)nc * sizeof(MetalImageRun));
+            if (!p) return;
+            m->image_runs = p;
+            m->image_run_cap = nc;
+        }
+    }
+    BloodMetalInstance *inst = metal_push_inst(m, st);
+    if (!inst) return;
+    if (new_run) {
+        MetalImageRun *run = &m->image_runs[m->image_run_count++];
+        run->first_inst = m->inst_count - 1u;
+        run->slot = slot;
+    }
+
+    inst->kind    = BLOOD_METAL_IMAGE_QUAD;
+    inst->flags   = c->flags & BLOOD_IMAGE_NEAREST;
+    inst->color0  = c->color0;
+    inst->geom[0] = x;
+    inst->geom[1] = y;
+    inst->geom[2] = w;
+    inst->geom[3] = h;
+    inst->grad[0] = u0;
+    inst->grad[1] = v0;
+    inst->grad[2] = u1;
+    inst->grad[3] = v1;
+    /* Pad by the anti-aliasing margin in local units so the feathered edge is not cut off */
+    float pad = aa_pad / fmaxf(ctm_avg_scale(st->ctm), 1e-4f);
+    inst->bbox[0] = x - pad;
+    inst->bbox[1] = y - pad;
+    inst->bbox[2] = x + w + pad;
+    inst->bbox[3] = y + h + pad;
+}
+
+/* ========================================================================= */
 /* Opacity Transparency Layer Push / Pop                                     */
 /* ========================================================================= */
 
@@ -2447,6 +2663,15 @@ BloodUiMetal *blood_ui_metal_create(uint32_t logical_w, uint32_t logical_h, floa
         id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:sdesc];
         if (!sampler) return NULL;
 
+        /* Registered images: trilinear for scaled artwork, nearest for pixel art */
+        sdesc.mipFilter = MTLSamplerMipFilterLinear;
+        id<MTLSamplerState> mip_sampler = [dev newSamplerStateWithDescriptor:sdesc];
+        sdesc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+        sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+        id<MTLSamplerState> near_sampler = [dev newSamplerStateWithDescriptor:sdesc];
+        if (!mip_sampler || !near_sampler) return NULL;
+
         uint32_t pw = (uint32_t)((float)logical_w * scale + 0.5f);
         uint32_t ph = (uint32_t)((float)logical_h * scale + 0.5f);
 
@@ -2494,6 +2719,8 @@ BloodUiMetal *blood_ui_metal_create(uint32_t logical_w, uint32_t logical_h, floa
         m->prim_pso  = CFBridgingRetain(prim_pso);
         m->blit_pso  = CFBridgingRetain(blit_pso);
         m->sampler   = CFBridgingRetain(sampler);
+        m->mip_sampler  = CFBridgingRetain(mip_sampler);
+        m->near_sampler = CFBridgingRetain(near_sampler);
         m->color_tex = CFBridgingRetain(color_tex);
         m->glyph_tex = CFBridgingRetain(glyph_tex);
         m->path_tex  = CFBridgingRetain(path_tex);
@@ -2554,6 +2781,12 @@ void blood_ui_metal_destroy(BloodUiMetal *m) {
     for (uint32_t i = 0u; i < BLOOD_METAL_LAYER_POOL_MAX; ++i) {
         if (m->layer_tex[i]) CFRelease(m->layer_tex[i]);
     }
+    for (uint32_t i = 0u; i < BLOOD_IMAGE_MAX_SLOTS; ++i) {
+        if (m->image_tex[i]) CFRelease(m->image_tex[i]);
+    }
+    if (m->mip_sampler)  CFRelease(m->mip_sampler);
+    if (m->near_sampler) CFRelease(m->near_sampler);
+    free(m->image_runs);
     if (m->inst_buf)  CFRelease(m->inst_buf);
     if (m->clip_buf)  CFRelease(m->clip_buf);
     if (m->path_tex)  CFRelease(m->path_tex);
@@ -2592,6 +2825,7 @@ int32_t blood_ui_metal_render(
 
         memset(&m->stats, 0, sizeof(m->stats));
         m->inst_count = 0u;
+        m->image_run_count = 0u;
         m->clip_count = 0u;
         m->pass_depth = 0;
         memset(m->layer_used, 0, sizeof(m->layer_used));
@@ -2686,6 +2920,18 @@ int32_t blood_ui_metal_render(
                         if (c->u0 + flen > text_len) flen = text_len - c->u0;
                         metal_register_user_font(m, c->flags & 0x0Fu, text + c->u0, flen);
                     }
+                    break;
+
+                case BLOOD_DRAW_REGISTER_IMAGE:
+                    if (text && c->u1 > 0u && c->u0 < text_len) {
+                        uint32_t nlen = c->u1;
+                        if (c->u0 + nlen > text_len) nlen = text_len - c->u0;
+                        metal_register_image(m, c->flags & BLOOD_IMAGE_SLOT_MASK, text + c->u0, nlen);
+                    }
+                    break;
+
+                case BLOOD_DRAW_IMAGE:
+                    metal_emit_image(m, st, c, aa_pad);
                     break;
 
                 case BLOOD_DRAW_FILL_RRECT: {

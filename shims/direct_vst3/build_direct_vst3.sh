@@ -54,6 +54,7 @@ PY
 
 if [[ "$HAS_GUI" -eq 1 ]]; then
   python3 "$REPO_ROOT/tools/embed_fonts.py" "$REPO_ROOT/build/gen/blood_default_fonts.h"
+  python3 "$REPO_ROOT/tools/embed_assets.py" "$REPO_ROOT/build/gen/assets/$SLUG/blood_plugin_assets.h" "$MANIFEST"
   KEY_FLAG="-DBLOOD_UI_NO_KEY=1"
   if nm -g "$CORE" 2>/dev/null | grep -q "blood_dsp_v1_gui_key"; then
     KEY_FLAG="-DBLOOD_UI_KEY_INPUT=1"
@@ -62,7 +63,7 @@ if [[ "$HAS_GUI" -eq 1 ]]; then
     -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" -DBLOOD_RT_PREFIX="$PFX" \
     -DBLOOD_VST3_EMAIL="\"${VST3_EMAIL}\"" \
     -DBLOOD_DIRECT_VST3_HAS_GUI=1 -DBLOOD_UI_METAL=1 "$KEY_FLAG" \
-    -I "$REPO_ROOT/build/gen" -I "$REPO_ROOT/shims/include" \
+    -I "$REPO_ROOT/build/gen/assets/$SLUG" -I "$REPO_ROOT/build/gen" -I "$REPO_ROOT/shims/include" \
     -I "$REPO_ROOT/shims/direct_vst3" -I "$REPO_ROOT/shims/ui_native" -I "$REPO_ROOT/shims/clap_entry" \
     "$REPO_ROOT/shims/direct_vst3/direct_vst3_shim.c" \
     "$REPO_ROOT/shims/clap_entry/blood_clap_gui_macos.m" \

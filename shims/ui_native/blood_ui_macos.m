@@ -15,6 +15,8 @@
 #import "blood_ui_macos.h"
 #import <CoreText/CoreText.h>
 #include "blood_default_fonts.h"
+#define BLOOD_PLUGIN_ASSETS_IMPLEMENTATION 1
+#include "blood_ui_cg_image.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -67,6 +69,7 @@ struct BloodMacCanvasCtx {
     GradCacheEntry   grad_cache[BLOOD_GRAD_CACHE_CAP];
     uint32_t         grad_cache_count;
     CtLineCacheEntry line_cache[BLOOD_LINE_CACHE_SIZE];
+    BloodCgImageSet  images;
 };
 
 static uint64_t fnv1a_bytes(const void *p, size_t n) {
@@ -121,6 +124,7 @@ void blood_mac_canvas_destroy(BloodMacCanvasCtx *r) {
     for (uint32_t i = 0; i < BLOOD_FONT_SLOTS; ++i) {
         if (r->cg_fonts[i]) CGFontRelease(r->cg_fonts[i]);
     }
+    blood_cg_image_set_release(&r->images);
     if (r->pat_cs) CGColorSpaceRelease(r->pat_cs);
     if (r->cs) CGColorSpaceRelease(r->cs);
     free(r);
@@ -145,7 +149,14 @@ static void register_user_font(
 
     CGFontRef gf = NULL;
 
+    /* 0. Plugin-embedded font asset (`plugin.json` "assets") */
+    BloodUiAssetBytes emb;
+    if (blood_ui_asset_embedded(bytes, len, &emb)) {
+        gf = load_cgfont_from_bytes(emb.data, emb.len);
+    }
+
     /* 1. Try loading from filesystem URL via CoreText font manager */
+    if (!gf) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(
         kCFAllocatorDefault, (const UInt8 *)path_buf, (CFIndex)n, false
     );
@@ -165,6 +176,7 @@ static void register_user_font(
             CFRelease(descs);
         }
         CFRelease(url);
+    }
     }
 
     /* 2. Fallback: raw font file data provider */
@@ -216,6 +228,11 @@ static void register_user_font(
             memset(&r->line_cache[i], 0, sizeof(r->line_cache[i]));
         }
     }
+}
+
+/* Exported for the Metal backend, which uploads the decoded bitmap as a texture. */
+CGImageRef blood_mac_decode_image_asset(const uint8_t *name, uint32_t name_len) {
+    return blood_cg_decode_image_asset(name, name_len);
 }
 
 static inline void unpack_rgba(uint32_t packed, CGFloat out[4]) {
@@ -606,6 +623,8 @@ static CGRect cmd_bounds(
         case BLOOD_DRAW_FILL_RRECT:
         case BLOOD_DRAW_FILL_PATTERN:
             return CGRectMake(c->x - 1.0f, c->y - 1.0f, c->w + 2.0f, c->h + 2.0f);
+        case BLOOD_DRAW_IMAGE:
+            return CGRectInset(CGRectStandardize(CGRectMake(c->x, c->y, c->w, c->h)), -1.0, -1.0);
         case BLOOD_DRAW_STROKE_RRECT: {
             float p = c->stroke_w + 2.0f;
             return CGRectMake(c->x - p, c->y - p, c->w + 2.0f * p, c->h + 2.0f * p);
@@ -795,7 +814,8 @@ static inline void gstate_stack_step(GStateStack *st, const BloodDrawCmdV1 *c) {
 
 static inline bool is_draw_op(uint32_t op) {
     return (op >= BLOOD_DRAW_FILL_RRECT && op <= BLOOD_DRAW_TEXT)
-        || op == BLOOD_DRAW_FILL_PATTERN;
+        || op == BLOOD_DRAW_FILL_PATTERN
+        || op == BLOOD_DRAW_IMAGE;
 }
 
 static inline CGRect expand_bounds_for_shadow(CGRect b, ShadowState sh) {
@@ -949,6 +969,16 @@ static void blood_mac_canvas_draw_rects(
             case BLOOD_DRAW_FILL_PATTERN:
                 draw_fill_pattern_cmd(r, ctx, c);
                 break;
+            case BLOOD_DRAW_REGISTER_IMAGE:
+                if (text && c->u1 > 0u && c->u0 < text_len) {
+                    uint32_t len = c->u1;
+                    if (c->u0 + len > text_len) len = text_len - c->u0;
+                    blood_cg_image_register(&r->images, c->flags & BLOOD_IMAGE_SLOT_MASK, text + c->u0, len);
+                }
+                break;
+            case BLOOD_DRAW_IMAGE:
+                blood_cg_image_draw(&r->images, ctx, c);
+                break;
             case BLOOD_DRAW_STROKE_RRECT: {
                 CGFloat rgba[4];
                 unpack_rgba(c->color0, rgba);
@@ -1101,7 +1131,7 @@ static bool cmd_equal_deep(
         || a->gx0 != b->gx0 || a->gy0 != b->gy0 || a->gx1 != b->gx1 || a->gy1 != b->gy1) {
         return false;
     }
-    if (a->op == BLOOD_DRAW_TEXT || a->op == BLOOD_DRAW_REGISTER_FONT) {
+    if (a->op == BLOOD_DRAW_TEXT || a->op == BLOOD_DRAW_REGISTER_FONT || a->op == BLOOD_DRAW_REGISTER_IMAGE) {
         if (a->u0 + a->u1 > tal || b->u0 + b->u1 > tbl) return false;
         return memcmp(ta + a->u0, tb + b->u0, a->u1) == 0;
     }
@@ -1291,7 +1321,7 @@ static void dirty_list_add_cmd(
         CGRect cr = CGRectMake(c->x, c->y, c->w, c->h);
         if (st->has_transform) cr = CGRectApplyAffineTransform(cr, st->ctm);
         dirty_list_add(list, cr, full);
-    } else if (c->op == BLOOD_DRAW_REGISTER_FONT) {
+    } else if (c->op == BLOOD_DRAW_REGISTER_FONT || c->op == BLOOD_DRAW_REGISTER_IMAGE) {
         dirty_list_set_full(list, full);
     }
 }

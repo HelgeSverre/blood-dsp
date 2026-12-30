@@ -49,6 +49,10 @@ constant uint kPrimShadowStrokeCircle = 13u;
 constant uint kPrimShadowLine         = 14u;
 constant uint kPrimShadowArc          = 15u;
 constant uint kPrimShadowGlyph        = 16u;
+constant uint kPrimImageQuad          = 17u;
+
+// Must match BLOOD_IMAGE_NEAREST in blood_dsp_ui_v1.h
+constant uint kBloodImageNearest = (1u << 8u);
 
 constant float kTwoPi  = 6.28318530718f;
 constant float kPi     = 3.14159265359f;
@@ -554,7 +558,10 @@ fragment float4 blood_ui_prim_fs(
     texture2d<float, access::sample> glyph_tex [[texture(0)]],
     texture2d<float, access::sample> path_tex  [[texture(1)]],
     texture2d<float, access::sample> layer_tex [[texture(2)]],
-    sampler lin_sampler [[sampler(0)]]
+    texture2d<float, access::sample> image_tex [[texture(3)]],
+    sampler lin_sampler [[sampler(0)]],
+    sampler mip_sampler [[sampler(1)]],
+    sampler near_sampler [[sampler(2)]]
 ) {
     (void)u;
     device const BloodMetalInstance &inst = instances[in.iid];
@@ -652,6 +659,23 @@ fragment float4 blood_ui_prim_fs(
         float4 texel = layer_tex.sample(lin_sampler, uv); // premultiplied RGBA
         float mult = clip_cov * inst.opacity;
         float4 out_c = texel * mult;
+        if (out_c.a <= 0.0005f) discard_fragment();
+        return out_c;
+    }
+
+    // Registered bitmap image (BLOOD_DRAW_IMAGE): premultiplied RGBA texel x multiply tint,
+    // with a 1 px analytical edge so rotated sprites do not alias along the quad border.
+    if (kind == kPrimImageQuad) {
+        float2 rel = in.local_pos - inst.geom.xy;
+        float2 t = rel / max(inst.geom.zw, float2(1e-5f));
+        float2 uv = mix(inst.grad.xy, inst.grad.zw, saturate(t));
+        float4 texel = ((inst.flags & kBloodImageNearest) != 0u)
+            ? image_tex.sample(near_sampler, uv)
+            : image_tex.sample(mip_sampler, uv);
+        float2 edge_d = min(rel, inst.geom.zw - rel);
+        float edge_cov = saturate(min(edge_d.x, edge_d.y) * px_scale + 0.5f);
+        float4 tint = unpack_rgba8(inst.color0);
+        float4 out_c = texel * float4(tint.rgb * tint.a, tint.a) * (clip_cov * inst.opacity * edge_cov);
         if (out_c.a <= 0.0005f) discard_fragment();
         return out_c;
     }
