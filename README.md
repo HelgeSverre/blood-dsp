@@ -93,6 +93,11 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
       <strong>POST</strong><br>
       <sub>0→2 · One-voice PC-speaker synth: quantized timer pitch, arpeggio chords, 1-bit PWM digitizer, drive-mechanism drums &amp; a text-mode setup-utility editor</sub>
     </td>
+    <td align="center" width="33%">
+      <img src="assets/examples/vitriol.png" alt="Vitriol Acid Bass Line" width="300"><br>
+      <strong>Vitriol</strong><br>
+      <sub>0→2 · Acid bass line: coupled 4-pole diode ladder, overdrive, filter FM, accent-sweep capacitor, variable slide &amp; a 16-step sequencer with 24 patterns</sub>
+    </td>
   </tr>
 </table>
 

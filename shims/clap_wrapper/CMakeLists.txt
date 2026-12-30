@@ -77,6 +77,10 @@ blood_add_plugin(
     blood_post "Post" "com.helgesverre.blood-dsp.post"
     "${BLOOD_GEN_DIR}/post_profile.h" "bloodpost" "${BLOOD_REPO_ROOT}/build/core/libpost_core.a" 1 "CANVAS_KEY"
 )
+blood_add_plugin(
+    blood_vitriol "Vitriol" "com.helgesverre.blood-dsp.vitriol"
+    "${BLOOD_GEN_DIR}/vitriol_profile.h" "bloodvitr" "${BLOOD_REPO_ROOT}/build/core/libvitriol_core.a" 1 "CANVAS_KEY"
+)
 
 add_custom_target(blood_all_plugins
     DEPENDS
@@ -90,4 +94,5 @@ add_custom_target(blood_all_plugins
         blood_bloody_all
         blood_rack_all
         blood_post_all
+        blood_vitriol_all
 )

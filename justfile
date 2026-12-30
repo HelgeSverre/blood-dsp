@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", `command -v wasm-ld || ([ -
 lv2lint_bin   := env_var_or_default("LV2LINT", `command -v lv2lint || ([ -x "$HOME/.local/bin/lv2lint" ] && echo "$HOME/.local/bin/lv2lint") || echo lv2lint`)
 pluginval_bin := env_var_or_default("PLUGINVAL", `command -v pluginval || echo /Applications/pluginval.app/Contents/MacOS/pluginval`)
 
-bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack Post"
+bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack Post Vitriol"
 
 [private]
 default:
@@ -34,6 +34,7 @@ build: build-core _ensure-cli
       "Bloody:bloody:examples/bloody/plugin.json:bloody.dylib:bloodbdy:build/core/libbloody_core.a"
       "Rack:rack:examples/rack/plugin.json:rack.dylib:bloodrack:build/core/librack_core.a"
       "Post:post:examples/post/plugin.json:post.dylib:bloodpost:build/core/libpost_core.a"
+      "Vitriol:vitriol:examples/vitriol/plugin.json:vitriol.dylib:bloodvitr:build/core/libvitriol_core.a"
     )
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
@@ -72,7 +73,7 @@ build: build-core _ensure-cli
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
       if [[ "$bname" != "Gain" ]]; then
         key_def="-DBLOOD_UI_NO_KEY=1"
-        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" || "$bname" == "Post" ]]; then
+        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" || "$bname" == "Post" || "$bname" == "Vitriol" ]]; then
           key_def="-DBLOOD_UI_KEY_INPUT=1"
         fi
         "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
@@ -86,7 +87,7 @@ build: build-core _ensure-cli
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
       fi
     done
-    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-post
+    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-post _standalone-vitriol
 
 # Build the core libraries
 [group('build')]
@@ -110,6 +111,7 @@ build-core: _preflight
       "bloody_entry:bloody:bloodbdy"
       "rack_entry:rack:bloodrack"
       "post_entry:post:bloodpost"
+      "vitriol_entry:vitriol:bloodvitr"
     )
     for spec in "${core_specs[@]}"; do
       IFS=: read -r pkg name pfx <<< "$spec"
@@ -135,6 +137,7 @@ build-web: build-core _ensure-cli
       "bloody:examples/bloody/plugin.json:build/core/bloody_core.wasm:bloody_entry:bloodbdy"
       "rack:examples/rack/plugin.json:build/core/rack_core.wasm:rack_entry:bloodrack"
       "post:examples/post/plugin.json:build/core/post_core.wasm:post_entry:bloodpost"
+      "vitriol:examples/vitriol/plugin.json:build/core/vitriol_core.wasm:vitriol_entry:bloodvitr"
     )
     for spec in "${web_specs[@]}"; do
       IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
@@ -206,6 +209,11 @@ awakth *args: _standalone-awakth
 [group('run')]
 post *args: _standalone-post
     output/blood_dsp_post_standalone "$@"
+
+# Run Vitriol
+[group('run')]
+vitriol *args: _standalone-vitriol
+    output/blood_dsp_vitriol_standalone "$@"
 
 # Run the JT-4000 editor
 [group('run')]
@@ -343,7 +351,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aumu:Post"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aumu:Post" "aumu:Vitr"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -368,6 +376,7 @@ validate-lv2: build
       "Bloody:bloody.dylib:blood-dsp-bloody"
       "Rack:rack.dylib:blood-dsp-rack"
       "Post:post.dylib:blood-dsp-post"
+      "Vitriol:vitriol.dylib:blood-dsp-vitriol"
     )
     for spec in "${lv2_bins[@]}"; do
       IFS=: read -r bname dylib uris <<< "$spec"
@@ -438,6 +447,25 @@ _standalone-post: _preflight _ensure-cli
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_post_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_post_standalone
+
+[private]
+_standalone-vitriol: _preflight _ensure-cli
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/vitriol/blood_plugin_assets.h examples/vitriol/plugin.json
+    BLOOD_CC="{{blood_cc}}" blood build vitriol_entry --release --symbols --emit staticlib --rt-prefix bloodvitr -o build/core/libvitriol_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodvitr -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"Vitriol\"" \
+      -I build/gen/assets/vitriol -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libvitriol_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_vitriol_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_vitriol_standalone
 
 [private]
 _standalone-reverberb:

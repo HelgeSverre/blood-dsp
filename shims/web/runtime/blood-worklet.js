@@ -394,7 +394,9 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
           });
         }
       }
-      this.port.postMessage({ type: "midiOut", events });
+      // `frame` is the context frame this block starts at: `frame + event.offset` is the exact
+      // sample each event belongs to, so a listener can schedule it without message jitter.
+      this.port.postMessage({ type: "midiOut", events, frame: currentFrame, sampleRate });
     }
 
     if (this._playing) {

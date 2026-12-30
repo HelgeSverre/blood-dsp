@@ -59,6 +59,7 @@ just bloody        # Bloody circulation wavetable synth
 just rack          # Rack 38-module modular synthesizer sandbox
 just awakth        # Awakth 189-param dual-layer supersaw poly-synth
 just post          # POST PC-speaker synth with a text-mode setup-utility editor
+just vitriol       # Vitriol acid bass line with a 16-step sequencer
 just jt4000        # Behringer JT-4000 Micro editor & librarian
 just nineohnine    # NineOhNine TR-909 rhythm composer
 just reverberb     # Reverberb morphing plate reverb

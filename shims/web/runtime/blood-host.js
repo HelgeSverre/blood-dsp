@@ -276,7 +276,7 @@ export async function createBloodPluginNode(audioCtx, config) {
       if (!msg) return;
       if (msg.type === "ready") resolve(msg);
       else if (msg.type === "midiOut") {
-        for (const fn of midiListeners) fn(msg.events);
+        for (const fn of midiListeners) fn(msg.events, { frame: msg.frame, sampleRate: msg.sampleRate });
       } else if (msg.type === "rtStatus") {
         for (const fn of rtStatusListeners) fn(msg.status, msg.hits);
       } else if (msg.type === "rtBlob") {
