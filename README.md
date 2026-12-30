@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference bundles (10 plugins total)** with **9 full boutique 2× Retina `Canvas2D` GUIs** (`Bloody` w/ full `BLD2` state recall & user presets, redesigned `Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, out-of-process AUv3 (`auval -oop -strict`), LV2 (with pure out-of-process `ui:CocoaUI`), macOS Standalone, WAM 2.0, and zero-import WCLAP32**, with **bidirectional `UI → DAW` automation gestures (`CLAP_EVENT_PARAM_GESTURE_BEGIN/VALUE/END`)**, **proportional `CLAP_EXT_GUI` zoom (`0.6×–1.6×`)**, **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **turnkey `blood-dsp bundle <dir>`** + verified macOS `.tar.gz`/`.pkg`/`.dmg` packaging, and **Phase-2 zero-C++ Direct C11 VST3 3.8.1+ (`moduleinfo.json`, multi-bus, multi-plugin factory, outgoing MIDI, `IPlugView`, `IMidiMapping2`, `pluginval` L10) & AUv2 (`aumu`/`aufx` UMP + SysEx, `auval -strict`) shims** — backed by **91 passing tests** (`--release`, ASan, TSan, UBSan, 199k VM fuzz cases), strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint -Ewarn`), Chromium Playwright verification (`just web-demo`), and **live DAW verification in Bitwig Studio (incl. `UI → DAW` automation & `0.8×` proportional zoom), Ableton Live 12, and FL Studio 2026**.
+> **Working Implementation (Blood `0.0.26`):** Blood DSP ships **11 pure-Blood framework packages** and **9 multi-format reference bundles (10 plugins total)** with **9 full 2× Retina `Canvas2D` GUIs** (`Bloody` w/ `BLD2` state recall & coalesced `Cmd+Z` Undo/Redo, 100%-parity `Awakth`, `JT-4000 Micro`, `ThreeOhThree`, `Reverberb`, `NineOhNine`, `PathogenFx`, `PathogenArp`, and `SpectralAfterimage`), compiling to **CLAP, VST3, AUv2, out-of-process AUv3 (`auval -oop -strict`), LV2 (with pure out-of-process `ui:CocoaUI`), macOS Standalone, WAM 2.0, and zero-import WCLAP32**, with **bidirectional `UI → DAW` automation gestures**, **native `CLAP_EXT_CONTEXT_MENU`**, **proportional `0.6×–1.6×` GUI zoom**, **Windows Direct2D/DirectWrite** & **Linux X11/Cairo/Pango** native GUI backends, **zero-FFI `blood-dsp new` + auto-entry `blood-dsp bundle` + `blood-dsp doctor`** + verified macOS `.tar.gz`/`.pkg`/`.dmg` packaging, and **Phase-2 zero-C++ Direct C11 VST3 3.8.1+ (`moduleinfo.json`, multi-bus, multi-plugin factory, outgoing MIDI, `IPlugView` + `beginEdit/performEdit/endEdit` + zoom, `IMidiMapping2`, `pluginval` L10) & AUv2 (`aumu`/`aufx` UMP + SysEx + native `AUCocoaUIBase` + `AUEventListener` gestures, `auval -strict`) shims** — backed by **95 passing tests** (`--release`, ASan, TSan, UBSan, 199k VM fuzz cases), strict validator passes (`clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, `lv2lint -Ewarn`), Chromium Playwright verification (`just web-demo`), and **live DAW verification in Bitwig Studio, Ableton Live 12, and FL Studio 2026**.
 
 ---
 
@@ -98,7 +98,10 @@ just spectral      # Spectral Afterimage STFT Freeze/Warp Waterfall
 # Or launch all 9 zero-import WASM GUIs live in your browser (WebAudio + WebMIDI + .syx)
 just web-demo
 
-# Scaffold a new pure-Blood plugin (`caps: []` + C-ABI entry + plugin.json) & bundle zero-boilerplate
+# Check your toolchain & validators
+python3 tools/blood_dsp_cli.py doctor
+
+# Scaffold a zero-FFI pure-Blood (`caps: []`) plugin & bundle all 7 formats automatically
 python3 tools/blood_dsp_cli.py new blood-plate --archetype fx --dir /tmp/my-plugins
 python3 tools/blood_dsp_cli.py bundle /tmp/my-plugins/blood_plate --formats direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone --out-dir /tmp/out
 ```

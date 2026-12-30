@@ -12,11 +12,29 @@ pub struct UndoEntry {
     pub deltas: Vec<ParamDelta>
 }
 
-/// MainThread undo/redo transaction stack with gesture coalescing.
+/// MainThread undo/redo transaction stack with multi-param batches & drag gesture coalescing.
 pub struct UndoStack {
     pub entries: Vec<UndoEntry>
     pub cursor: u64
     pub max_depth: u64
+    pub gesture_active: bool
+    pub gesture_param_id: u32
+    pub gesture_start_plain: f64
+    pub gesture_cur_plain: f64
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+priv fn clone_entry(e: UndoEntry) -> UndoEntry {
+    let ds = Vec.with_capacity<ParamDelta>(e.deltas.len())
+    let j = 0u64
+    while j < e.deltas.len() {
+        ds.push(e.deltas[j])
+        j = j + 1u64
+    }
+    UndoEntry { label: e.label.clone(), deltas: move ds }
 }
 
 pub fn UndoStack.new(max_depth: u64) -> UndoStack {
@@ -25,7 +43,33 @@ pub fn UndoStack.new(max_depth: u64) -> UndoStack {
         entries: Vec.with_capacity<UndoEntry>(cap)
         cursor: 0u64
         max_depth: cap
+        gesture_active: false
+        gesture_param_id: 0u32
+        gesture_start_plain: 0.0
+        gesture_cur_plain: 0.0
     }
+}
+
+pub fn UndoStack.clear(mut u: UndoStack) {
+    u.entries.clear()
+    u.cursor = 0u64
+    u.gesture_active = false
+}
+
+pub fn UndoStack.len(u: UndoStack) -> u64 {
+    u.entries.len()
+}
+
+pub fn UndoStack.undo_depth(u: UndoStack) -> u64 {
+    u.cursor
+}
+
+pub fn UndoStack.redo_depth(u: UndoStack) -> u64 {
+    u.entries.len() - u.cursor
+}
+
+pub fn UndoStack.is_gesturing(u: UndoStack) -> bool {
+    u.gesture_active
 }
 
 pub fn UndoStack.can_undo(u: UndoStack) -> bool {
@@ -36,37 +80,88 @@ pub fn UndoStack.can_redo(u: UndoStack) -> bool {
     u.cursor < u.entries.len()
 }
 
-pub fn UndoStack.push_single(mut u: UndoStack, label: str, param_id: u32, old_plain: f64, new_plain: f64) {
-    if old_plain == new_plain { return }
+pub fn UndoStack.push_batch(mut u: UndoStack, label: str, deltas: Vec<ParamDelta>) {
+    let filtered = Vec.with_capacity<ParamDelta>(deltas.len())
+    let i = 0u64
+    while i < deltas.len() {
+        let d = deltas[i]
+        if is_finite_f64(d.old_plain) && is_finite_f64(d.new_plain) && d.old_plain != d.new_plain {
+            filtered.push(d)
+        }
+        i = i + 1u64
+    }
+    if filtered.len() == 0u64 { return }
+
     // Drop redo tail if cursor < len
     while u.entries.len() > u.cursor {
         try { let _ = u.entries.pop()? } catch { std.NotFound { .. } => {} }
     }
-    let deltas = Vec.with_capacity<ParamDelta>(1u64)
-    deltas.push(ParamDelta { param_id, old_plain, new_plain })
+
     if u.entries.len() >= u.max_depth {
         // Shift left by 1 when bounded history is full
-        let i = 1u64
+        let k = 1u64
         let kept = Vec.with_capacity<UndoEntry>(u.max_depth)
-        while i < u.entries.len() {
-            let e = u.entries[i]
-            let ds = Vec.with_capacity<ParamDelta>(e.deltas.len())
-            let j = 0u64
-            while j < e.deltas.len() {
-                ds.push(e.deltas[j])
-                j = j + 1u64
-            }
-            kept.push(UndoEntry { label: e.label.clone(), deltas: move ds })
-            i = i + 1u64
+        while k < u.entries.len() {
+            kept.push(clone_entry(u.entries[k]))
+            k = k + 1u64
         }
         u.entries = move kept
         u.cursor = u.entries.len()
     }
-    u.entries.push(UndoEntry { label: label.clone(), deltas: move deltas })
+    u.entries.push(UndoEntry { label: label.clone(), deltas: move filtered })
     u.cursor = u.entries.len()
 }
 
+pub fn UndoStack.push_single(mut u: UndoStack, label: str, param_id: u32, old_plain: f64, new_plain: f64) {
+    if !is_finite_f64(old_plain) || !is_finite_f64(new_plain) || old_plain == new_plain { return }
+    let deltas = Vec.with_capacity<ParamDelta>(1u64)
+    deltas.push(ParamDelta { param_id, old_plain, new_plain })
+    u.push_batch(label, deltas)
+}
+
+pub fn UndoStack.begin_gesture(mut u: UndoStack, param_id: u32, start_plain: f64) {
+    u.gesture_active = true
+    u.gesture_param_id = param_id
+    u.gesture_start_plain = start_plain
+    u.gesture_cur_plain = start_plain
+}
+
+pub fn UndoStack.update_gesture(mut u: UndoStack, param_id: u32, cur_plain: f64) {
+    if !u.gesture_active || u.gesture_param_id != param_id { return }
+    u.gesture_cur_plain = cur_plain
+}
+
+pub fn UndoStack.commit_gesture(mut u: UndoStack, label: str) {
+    if !u.gesture_active { return }
+    let pid = u.gesture_param_id
+    let start_v = u.gesture_start_plain
+    let cur_v = u.gesture_cur_plain
+    u.gesture_active = false
+    if !is_finite_f64(start_v) || !is_finite_f64(cur_v) || start_v == cur_v { return }
+    u.push_single(label, pid, start_v, cur_v)
+}
+
+pub fn UndoStack.cancel_gesture(mut u: UndoStack) {
+    u.gesture_active = false
+}
+
+pub fn UndoStack.undo_entry(mut u: UndoStack) -> Option<UndoEntry> {
+    u.gesture_active = false
+    if u.cursor == 0u64 { return .None }
+    u.cursor = u.cursor - 1u64
+    .Some(clone_entry(u.entries[u.cursor]))
+}
+
+pub fn UndoStack.redo_entry(mut u: UndoStack) -> Option<UndoEntry> {
+    u.gesture_active = false
+    if u.cursor >= u.entries.len() { return .None }
+    let entry = clone_entry(u.entries[u.cursor])
+    u.cursor = u.cursor + 1u64
+    .Some(move entry)
+}
+
 pub fn UndoStack.undo_last(mut u: UndoStack) -> Option<ParamDelta> {
+    u.gesture_active = false
     if u.cursor == 0u64 { return .None }
     u.cursor = u.cursor - 1u64
     let e = u.entries[u.cursor]
@@ -75,6 +170,7 @@ pub fn UndoStack.undo_last(mut u: UndoStack) -> Option<ParamDelta> {
 }
 
 pub fn UndoStack.redo_next(mut u: UndoStack) -> Option<ParamDelta> {
+    u.gesture_active = false
     if u.cursor >= u.entries.len() { return .None }
     let e = u.entries[u.cursor]
     u.cursor = u.cursor + 1u64

@@ -159,6 +159,9 @@ pub struct BloodyUiState {
     pub store_synced: bool
     pub last_pushed: [f32; 51]
     pub rand_rng: u32
+    pub undo: blood_dsp_params.undo.UndoStack
+    pub undo_toast_timer: f32
+    pub morph_drag_start: [f64; 51]
     priv hits: Vec<HitTarget>
     pub midi_queue: Vec<UiMidiEvent>
 }
@@ -222,6 +225,9 @@ pub fn BloodyUiState.new() -> BloodyUiState {
         store_synced: false
         last_pushed: [-1.0f32; 51]
         rand_rng: 0x5EED_B10Du32
+        undo: blood_dsp_params.undo.UndoStack.new(64u64)
+        undo_toast_timer: 0.0f32
+        morph_drag_start: init_vals
         hits: Vec.with_capacity<HitTarget>(260u64)
         midi_queue: Vec.with_capacity<UiMidiEvent>(32u64)
     }
@@ -272,6 +278,15 @@ pub fn BloodyUiState.tick_anim(mut ui: BloodyUiState, dt_sec: f32) {
     if ui.midi_blink_timer > 0.0f32 {
         let next_t = ui.midi_blink_timer - dt
         ui.midi_blink_timer = if next_t > 0.0f32 { next_t } else { 0.0f32 }
+    }
+    if ui.undo_toast_timer > 0.0f32 {
+        let next_ut = ui.undo_toast_timer - dt
+        if next_ut <= 0.0f32 {
+            ui.undo_toast_timer = 0.0f32
+            ui.last_status = ""
+        } else {
+            ui.undo_toast_timer = next_ut
+        }
     }
 }
 
@@ -601,6 +616,88 @@ priv fn sync_from_store(
     }
 }
 
+priv fn push_vals_batch(
+    mut ui: BloodyUiState,
+    label: str,
+    before: [f64; 51],
+    after: [f64; 51],
+) {
+    let deltas = Vec.with_capacity<blood_dsp_params.undo.ParamDelta>(51u64)
+    let i: u32 = 0u32
+    while i < example.bloody.params.PARAM_COUNT {
+        let ov = before[i.to_u64()]
+        let nv = after[i.to_u64()]
+        if std.f64.abs(nv - ov) > 1.0e-9 {
+            deltas.push(blood_dsp_params.undo.ParamDelta {
+                param_id: i
+                old_plain: ov
+                new_plain: nv
+            })
+        }
+        i = i + 1u32
+    }
+    ui.undo.push_batch(label, deltas)
+}
+
+priv fn apply_undo_deltas(
+    mut ui: BloodyUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    deltas: Vec<blood_dsp_params.undo.ParamDelta>,
+    is_redo: bool,
+) {
+    let base = effective_values(ui)
+    let i: u64 = 0u64
+    while i < deltas.len() {
+        let d = deltas[i]
+        if d.param_id < example.bloody.params.PARAM_COUNT {
+            let target = if is_redo { d.new_plain } else { d.old_plain }
+            let (mn, mx, _, _) = example.bloody.params.param_bounds_fast(d.param_id)
+            base[d.param_id.to_u64()] = blood_dsp_core.math.clamp_f64(target, mn, mx)
+        }
+        i = i + 1u64
+    }
+    let vr = base[example.bloody.params.P_VR.to_u64()]
+    let vw = base[example.bloody.params.P_VW.to_u64()]
+    if vr + vw > 100.0 {
+        base[example.bloody.params.P_VW.to_u64()] = 100.0 - vr
+    }
+    if ui.ab_is_b { ui.buf_b = base } else { ui.buf_a = base }
+    ui.morph_on = false
+    ui.edited = true
+    push_all_to_store(mut ui, store, base)
+    ui.dirty = true
+}
+
+priv fn do_undo(
+    mut ui: BloodyUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+) -> bool {
+    match ui.undo.undo_entry() {
+        .Some(entry) => {
+            apply_undo_deltas(mut ui, store, entry.deltas, false)
+            ui.last_status = "UNDO: ${entry.label}"
+            ui.undo_toast_timer = 2.0f32
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn do_redo(
+    mut ui: BloodyUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+) -> bool {
+    match ui.undo.redo_entry() {
+        .Some(entry) => {
+            apply_undo_deltas(mut ui, store, entry.deltas, true)
+            ui.last_status = "REDO: ${entry.label}"
+            ui.undo_toast_timer = 2.0f32
+            true
+        }
+        .None => false
+    }
+}
+
 priv fn set_param_ui(
     mut ui: BloodyUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
@@ -633,6 +730,7 @@ priv fn set_param_ui(
     let dname = example.bloody.params.param_display_name(id)
     let dval = example.bloody.params.format_param_value(id, base[id.to_u64()])
     ui.last_status = "${dname}: ${dval}"
+    ui.undo_toast_timer = 0.0f32
     if was_morph {
         push_all_to_store(mut ui, store, base)
     } else {
@@ -663,6 +761,7 @@ priv fn set_vial_ui(
     let wi = w.to_i32()
     let pi = p.to_i32()
     ui.last_status = "RED ${ri} WHT ${wi} PLS ${pi}"
+    ui.undo_toast_timer = 0.0f32
     if was_morph {
         push_all_to_store(mut ui, store, base)
     } else {
@@ -679,6 +778,7 @@ priv fn load_preset(
     let n = ui.presets.len().to_i32()
     if n <= 0i32 { return }
     let idx = ((idx_in % n) + n) % n
+    let before = effective_values(ui)
     let p = ui.presets[idx.to_u64()]
     ui.buf_a = p.values
     ui.buf_b = p.values
@@ -689,7 +789,9 @@ priv fn load_preset(
     ui.morph_on = false
     let bank = if p.is_user { "USER" } else { "FACTORY" }
     ui.last_status = "${p.tag} · ${bank}"
+    ui.undo_toast_timer = 0.0f32
     push_all_to_store(mut ui, store, p.values)
+    push_vals_batch(mut ui, p.name.clone(), before, p.values)
 }
 
 @overflow(wrap)
@@ -723,7 +825,8 @@ priv fn do_rand(
     mut ui: BloodyUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
 ) {
-    let o = effective_values(ui)
+    let before = effective_values(ui)
+    let o = before
     let pid: u32 = 0u32
     while pid < example.bloody.params.PARAM_COUNT {
         let md = example.bloody.params.param_module_of(pid)
@@ -745,31 +848,39 @@ priv fn do_rand(
     ui.edited = true
     let unlocked = 10u32 - count_locks(ui)
     ui.last_status = "RANDOMIZED ${unlocked}/10"
+    ui.undo_toast_timer = 0.0f32
     push_all_to_store(mut ui, store, o)
+    push_vals_batch(mut ui, "RAND", before, o)
 }
 
 priv fn do_init(
     mut ui: BloodyUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
 ) {
+    let before = effective_values(ui)
     let iv = example.bloody.params.init_patch_values()
     if ui.ab_is_b { ui.buf_b = iv } else { ui.buf_a = iv }
     ui.preset_name = "INIT"
     ui.edited = true
     ui.morph_on = false
     ui.last_status = "INIT PATCH"
+    ui.undo_toast_timer = 0.0f32
     push_all_to_store(mut ui, store, iv)
+    push_vals_batch(mut ui, "INIT", before, iv)
 }
 
 priv fn do_ab_toggle(
     mut ui: BloodyUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
 ) {
+    let before = effective_values(ui)
     ui.ab_is_b = !ui.ab_is_b
     ui.morph_on = false
     ui.last_status = if ui.ab_is_b { "COMPARE: BUFFER B" } else { "COMPARE: BUFFER A" }
+    ui.undo_toast_timer = 0.0f32
     let vals = if ui.ab_is_b { ui.buf_b } else { ui.buf_a }
     push_all_to_store(mut ui, store, vals)
+    push_vals_batch(mut ui, "A/B", before, vals)
 }
 
 priv fn do_set_morph(
@@ -781,6 +892,7 @@ priv fn do_set_morph(
     ui.morph_pct = pct
     ui.morph_on = true
     ui.last_status = "MORPH A>B: ${pct}%"
+    ui.undo_toast_timer = 0.0f32
     let vals = effective_values(ui)
     push_all_to_store(mut ui, store, vals)
 }
@@ -958,6 +1070,8 @@ pub fn BloodyUiState.apply_recall(
     ui.store_synced = true
 
     ui.last_status = ""
+    ui.undo_toast_timer = 0.0f32
+    ui.undo.clear()
     ui.morph_open = false
     ui.preset_menu_open = false
     ui.name_focused = false
@@ -2896,6 +3010,26 @@ pub fn BloodyUiState.handle_pointer(
     }
 
     if kind == blood_dsp_ui.canvas.PTR_UP {
+        if (ui.drag_kind == HIT_KNOB || ui.drag_kind == HIT_FADER) && ui.drag_id >= 0i32 {
+            let pid = ui.drag_id.to_u32()
+            ui.undo.commit_gesture(example.bloody.params.param_display_name(pid))
+        } else if ui.drag_kind == HIT_VIAL_R || ui.drag_kind == HIT_VIAL_W {
+            let cur_v = effective_values(ui)
+            let ds = Vec.with_capacity<blood_dsp_params.undo.ParamDelta>(2u64)
+            ds.push(blood_dsp_params.undo.ParamDelta {
+                param_id: example.bloody.params.P_VR
+                old_plain: ui.vial_start_r
+                new_plain: cur_v[example.bloody.params.P_VR.to_u64()]
+            })
+            ds.push(blood_dsp_params.undo.ParamDelta {
+                param_id: example.bloody.params.P_VW
+                old_plain: ui.vial_start_w
+                new_plain: cur_v[example.bloody.params.P_VW.to_u64()]
+            })
+            ui.undo.push_batch("BLOOD VIAL", ds)
+        } else if ui.drag_kind == HIT_MORPH_SLIDER {
+            push_vals_batch(mut ui, "MORPH A>B", ui.morph_drag_start, effective_values(ui))
+        }
         if ui.drag_kind == HIT_WHEEL_PB {
             ui.pb_val = 50i32
             emit_pitch_bend(mut ui, 50i32)
@@ -2938,6 +3072,7 @@ pub fn BloodyUiState.handle_pointer(
             let speed = if fine { 0.25 } else { 1.0 }
             ui.drag_accum = blood_dsp_core.math.clamp_f64(ui.drag_accum + dy * (mx - mn) / 140.0 * speed, mn, mx)
             set_param_ui(mut ui, store, pid, ui.drag_accum)
+            ui.undo.update_gesture(pid, effective_values(ui)[pid.to_u64()])
             return
         }
 
@@ -3002,21 +3137,27 @@ pub fn BloodyUiState.handle_pointer(
             let (_, _, _, stepped) = example.bloody.params.param_bounds_fast(pid)
             let inc = if stepped { step } else { step * mult }
             set_param_ui(mut ui, store, pid, cur + inc)
+            let nv = effective_values(ui)[pid.to_u64()]
+            ui.undo.push_single(example.bloody.params.param_display_name(pid), pid, cur, nv)
         } else if h.kind == HIT_VIAL_R {
-            let v = effective_values(ui)
-            let vr = v[example.bloody.params.P_VR.to_u64()]
-            let vw = v[example.bloody.params.P_VW.to_u64()]
+            let before = effective_values(ui)
+            let vr = before[example.bloody.params.P_VR.to_u64()]
+            let vw = before[example.bloody.params.P_VW.to_u64()]
             let top = vr + vw
             let nr = blood_dsp_core.math.clamp_f64(vr + step * 2.0, 0.0, top)
             set_vial_ui(mut ui, store, nr, top - nr)
+            push_vals_batch(mut ui, "BLOOD VIAL", before, effective_values(ui))
         } else if h.kind == HIT_VIAL_W {
-            let v = effective_values(ui)
-            let vr = v[example.bloody.params.P_VR.to_u64()]
-            let vw = v[example.bloody.params.P_VW.to_u64()]
+            let before = effective_values(ui)
+            let vr = before[example.bloody.params.P_VR.to_u64()]
+            let vw = before[example.bloody.params.P_VW.to_u64()]
             let nw = blood_dsp_core.math.clamp_f64(vw + step * 2.0, 0.0, 100.0 - vr)
             set_vial_ui(mut ui, store, vr, nw)
+            push_vals_batch(mut ui, "BLOOD VIAL", before, effective_values(ui))
         } else if h.kind == HIT_MORPH_SLIDER {
+            let before = effective_values(ui)
             do_set_morph(mut ui, store, ui.morph_pct + (step * 2.0).to_i32())
+            push_vals_batch(mut ui, "MORPH A>B", before, effective_values(ui))
         }
         return
     }
@@ -3027,11 +3168,21 @@ pub fn BloodyUiState.handle_pointer(
         let dh = find_hit(ui, x, y)
         if (dh.kind == HIT_KNOB || dh.kind == HIT_FADER) && dh.id >= 0i32 {
             let pid = dh.id.to_u32()
+            let before = effective_values(ui)
             set_param_ui(mut ui, store, pid, example.bloody.params.init_param_value(pid))
+            let after = effective_values(ui)
+            let lbl = example.bloody.params.param_display_name(pid)
+            if pid == example.bloody.params.P_VR || pid == example.bloody.params.P_VW {
+                push_vals_batch(mut ui, lbl, before, after)
+            } else {
+                ui.undo.push_single(lbl, pid, before[pid.to_u64()], after[pid.to_u64()])
+            }
             return
         }
         if dh.kind == HIT_VIAL_R || dh.kind == HIT_VIAL_W || dh.kind == HIT_VIAL_BODY {
+            let before = effective_values(ui)
             set_vial_ui(mut ui, store, 100.0, 0.0)
+            push_vals_batch(mut ui, "BLOOD VIAL", before, effective_values(ui))
             return
         }
         if dh.kind == HIT_WHEEL_MW {
@@ -3053,6 +3204,13 @@ pub fn BloodyUiState.handle_pointer(
     }
 
     // PTR_DOWN (and non-continuous PTR_DOUBLE_CLICK fallthrough)
+    if ui.undo.is_gesturing() {
+        if ui.drag_id >= 0i32 {
+            ui.undo.commit_gesture(example.bloody.params.param_display_name(ui.drag_id.to_u32()))
+        } else {
+            ui.undo.cancel_gesture()
+        }
+    }
     let h = find_hit(ui, x, y)
     if h.kind != HIT_NAME_BOX {
         ui.name_focused = false
@@ -3069,6 +3227,7 @@ pub fn BloodyUiState.handle_pointer(
     if h.kind == HIT_MORPH_SLIDER {
         ui.drag_kind = HIT_MORPH_SLIDER
         ui.drag_box = h.box
+        ui.morph_drag_start = effective_values(ui)
         do_set_morph(mut ui, store, morph_pct_from_x(h.box, x))
         return
     }
@@ -3080,13 +3239,15 @@ pub fn BloodyUiState.handle_pointer(
 
     if (h.kind == HIT_KNOB || h.kind == HIT_FADER) && h.id >= 0i32 {
         let pid = h.id.to_u32()
+        let start_v = effective_values(ui)[pid.to_u64()]
         ui.drag_kind = h.kind
         ui.drag_id = h.id
         ui.focused_param = h.id
         ui.drag_box = h.box
         ui.drag_start_y = y
         ui.drag_last_y = y
-        ui.drag_accum = effective_values(ui)[pid.to_u64()]
+        ui.drag_accum = start_v
+        ui.undo.begin_gesture(pid, start_v)
         return
     }
 
@@ -3110,17 +3271,27 @@ pub fn BloodyUiState.handle_pointer(
     }
 
     if h.kind == HIT_SEG && h.id >= 0i32 {
-        set_param_ui(mut ui, store, h.id.to_u32(), h.opt.to_f64())
+        let pid = h.id.to_u32()
+        let old_v = effective_values(ui)[pid.to_u64()]
+        set_param_ui(mut ui, store, pid, h.opt.to_f64())
+        let new_v = effective_values(ui)[pid.to_u64()]
+        ui.undo.push_single(example.bloody.params.param_display_name(pid), pid, old_v, new_v)
         return
     }
     if h.kind == HIT_TOGGLE && h.id >= 0i32 {
         let pid = h.id.to_u32()
         let cur = effective_values(ui)[pid.to_u64()]
         set_param_ui(mut ui, store, pid, if cur >= 0.5 { 0.0 } else { 1.0 })
+        let new_v = effective_values(ui)[pid.to_u64()]
+        ui.undo.push_single(example.bloody.params.param_display_name(pid), pid, cur, new_v)
         return
     }
     if h.kind == HIT_WT_THUMB && h.id >= 0i32 {
-        set_param_ui(mut ui, store, example.bloody.params.P_CT, h.id.to_f64())
+        let pid = example.bloody.params.P_CT
+        let old_v = effective_values(ui)[pid.to_u64()]
+        set_param_ui(mut ui, store, pid, h.id.to_f64())
+        let new_v = effective_values(ui)[pid.to_u64()]
+        ui.undo.push_single(example.bloody.params.param_display_name(pid), pid, old_v, new_v)
         return
     }
     if h.kind == HIT_LOCK && h.id >= 0i32 && h.id < 10i32 {
@@ -3179,9 +3350,13 @@ pub fn BloodyUiState.handle_pointer(
         return
     }
     if h.kind == HIT_VOICES_CHIP {
-        let vn = std.f64.round(effective_values(ui)[example.bloody.params.P_VN.to_u64()]).to_i32()
+        let pid = example.bloody.params.P_VN
+        let old_v = effective_values(ui)[pid.to_u64()]
+        let vn = std.f64.round(old_v).to_i32()
         let next_vn = if vn <= 4i32 { 8i32 } else if vn <= 8i32 { 16i32 } else { 4i32 }
-        set_param_ui(mut ui, store, example.bloody.params.P_VN, next_vn.to_f64())
+        set_param_ui(mut ui, store, pid, next_vn.to_f64())
+        let new_v = effective_values(ui)[pid.to_u64()]
+        ui.undo.push_single(example.bloody.params.param_display_name(pid), pid, old_v, new_v)
         return
     }
     if h.kind == HIT_QUALITY_CHIP {
@@ -3233,8 +3408,25 @@ pub fn BloodyUiState.handle_key(
     codepoint: u32,
     modifiers: u32,
 ) -> bool {
-    let _ = modifiers
     sync_from_store(mut ui, store)
+
+    let has_cmd_or_ctrl = (modifiers & (blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_CTRL)) != 0u32
+    let has_shift = (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32
+    if kind == blood_dsp_ui.canvas.KEY_CHAR && has_cmd_or_ctrl {
+        let is_z = codepoint == 122u32 || codepoint == 90u32 || codepoint == 26u32
+        let is_y = codepoint == 121u32 || codepoint == 89u32 || codepoint == 25u32
+        if is_z && !has_shift {
+            if ui.name_focused { ui.name_focused = false }
+            return do_undo(mut ui, store)
+        }
+        if (is_z && has_shift) || is_y {
+            if ui.name_focused { ui.name_focused = false }
+            return do_redo(mut ui, store)
+        }
+        if ui.name_focused {
+            return false
+        }
+    }
 
     if ui.name_focused {
         if kind == blood_dsp_ui.canvas.KEY_ESCAPE || kind == blood_dsp_ui.canvas.KEY_ENTER {
@@ -3278,6 +3470,8 @@ pub fn BloodyUiState.handle_key(
             let pid = ui.focused_param.to_u32()
             let cur = effective_values(ui)[pid.to_u64()]
             set_param_ui(mut ui, store, pid, cur + step)
+            let nv = effective_values(ui)[pid.to_u64()]
+            ui.undo.push_single(example.bloody.params.param_display_name(pid), pid, cur, nv)
             return true
         }
     }

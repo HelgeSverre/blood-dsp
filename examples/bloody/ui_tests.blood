@@ -868,3 +868,117 @@ test "bloody_state_corrupted_and_truncated_bld2_rejected_cleanly" {
     dst.destroy()
     dst_a.destroy()
 }
+
+test "bloody_ui_gesture_coalesced_undo_redo_cmd_z_and_preset_batch" {
+    let store = make_arterial_store()
+    let ui = example.bloody.ui.BloodyUiState.new()
+    let telem = example.bloody.params.BloodyTelemetry.empty()
+    let _ = ui.build_canvas(store, telem)
+
+    // Empty stack: Cmd+Z / Cmd+Shift+Z return false (let host handle!)
+    assert !ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD)
+    assert !ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_SHIFT)
+
+    // 1. Continuous 25-step knob drag on VESSEL DILATE (`P_FC`, starts at 62) coalesces into ONE undo entry
+    let dx = 664.0f32
+    let dy = 252.0f32
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == 62i32
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DOWN, dx, dy, 0.0f32, 0u32)
+    let step: i32 = 1i32
+    while step <= 25i32 {
+        ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DRAG, dx, dy - step.to_f32() * 1.4f32, 0.0f32, 0u32)
+        step = step + 1i32
+    }
+    assert ui.undo.len() == 0u64 // still in gesture until release
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_UP, dx, dy - 35.0f32, 0.0f32, 0u32)
+    let dragged_fc = std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32()
+    assert dragged_fc == 87i32
+    assert ui.undo.len() == 1u64
+
+    // Zero-delta drag (down + up without moving) pushes 0 entries
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DOWN, dx, dy, 0.0f32, 0u32)
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_UP, dx, dy, 0.0f32, 0u32)
+    assert ui.undo.len() == 1u64
+
+    // Double-click reset pushes 1 single entry (87 -> 100)
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DOUBLE_CLICK, dx, dy, 0.0f32, 0u32)
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == 100i32
+    assert ui.undo.len() == 2u64
+
+    // Cmd+Z undoes double-click reset (100 -> 87), marks dirty, shows "UNDO: ..." in OLED
+    ui.dirty = false
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD)
+    assert ui.dirty
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == 87i32
+    assert ui.last_status == "UNDO: VESSEL DILATE"
+    assert ui.undo_toast_timer > 0.0f32
+    assert ui.build_canvas(store, telem)
+
+    // Second Cmd+Z undoes the entire 25-step coalesced drag in ONE shot (87 -> 62)!
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD)
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == 62i32
+    assert !ui.undo.can_undo()
+
+    // Cmd+Shift+Z redoes the coalesced drag (62 -> 87) and shows "REDO: ..."
+    ui.dirty = false
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 90u32, blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_SHIFT)
+    assert ui.dirty
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == 87i32
+    assert ui.last_status == "REDO: VESSEL DILATE"
+
+    // Ctrl+Y also redoes double-click reset (87 -> 100)
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 121u32, blood_dsp_ui.scene.MOD_CTRL)
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == 100i32
+    assert !ui.undo.can_redo()
+
+    // 2. Preset switch (`NEXT` -> `CLOT BASS`) pushes a multi-param batch transaction
+    let hr_before = std.f64.round(read_plain(store, example.bloody.params.P_HR)).to_i32()
+    let fc_before = std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32()
+    let vr_before = std.f64.round(read_plain(store, example.bloody.params.P_VR)).to_i32()
+    let vm_before = std.f64.round(read_plain(store, example.bloody.params.P_VM)).to_i32()
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DOWN, 399.0f32, 54.0f32, 0.0f32, 0u32) // NEXT -> CLOT BASS
+    let hr_preset = std.f64.round(read_plain(store, example.bloody.params.P_HR)).to_i32()
+    let fc_preset = std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32()
+    let vr_preset = std.f64.round(read_plain(store, example.bloody.params.P_VR)).to_i32()
+    let vm_preset = std.f64.round(read_plain(store, example.bloody.params.P_VM)).to_i32()
+    assert fc_preset != fc_before && vm_preset != vm_before
+
+    // Ctrl+Z undoes ALL preset parameters in one atomic transaction
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CTRL)
+    assert ui.last_status == "UNDO: CLOT BASS"
+    assert std.f64.round(read_plain(store, example.bloody.params.P_HR)).to_i32() == hr_before
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == fc_before
+    assert std.f64.round(read_plain(store, example.bloody.params.P_VR)).to_i32() == vr_before
+    assert std.f64.round(read_plain(store, example.bloody.params.P_VM)).to_i32() == vm_before
+
+    // Ctrl+Shift+Z redoes ALL preset parameters in one atomic transaction
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CTRL | blood_dsp_ui.scene.MOD_SHIFT)
+    assert ui.last_status == "REDO: CLOT BASS"
+    assert std.f64.round(read_plain(store, example.bloody.params.P_HR)).to_i32() == hr_preset
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == fc_preset
+    assert std.f64.round(read_plain(store, example.bloody.params.P_VR)).to_i32() == vr_preset
+    assert std.f64.round(read_plain(store, example.bloody.params.P_VM)).to_i32() == vm_preset
+
+    // 3. INIT, RAND, and A/B all push batch undo entries cleanly
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DOWN, 928.0f32, 43.0f32, 0.0f32, 0u32) // INIT
+    assert std.f64.round(read_plain(store, example.bloody.params.P_VR)).to_i32() == 100i32
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD)
+    assert ui.last_status == "UNDO: INIT"
+    assert std.f64.round(read_plain(store, example.bloody.params.P_VR)).to_i32() == vr_preset
+
+    ui.handle_pointer(store, blood_dsp_ui.canvas.PTR_DOWN, 982.0f32, 43.0f32, 0.0f32, 0u32) // RAND
+    assert ui.handle_key(store, blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD)
+    assert ui.last_status == "UNDO: RAND"
+    assert std.f64.round(read_plain(store, example.bloody.params.P_FC)).to_i32() == fc_preset
+
+    // Toast timer clears "UNDO: ..." after ~2 seconds of tick_anim
+    let t_i: i32 = 0i32
+    while t_i < 12i32 {
+        ui.tick_anim(0.2f32)
+        t_i = t_i + 1i32
+    }
+    assert ui.undo_toast_timer == 0.0f32
+    assert ui.last_status == ""
+
+    store.release()
+}

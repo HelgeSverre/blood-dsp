@@ -17,6 +17,7 @@ MANIFEST="$REPO_ROOT/examples/gain/plugin.json"
 SUBTYPE=""
 AU_TYPE=""
 OUT_DIR="$REPO_ROOT/output/direct"
+HAS_GUI=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --subtype)   SUBTYPE="$2"; shift 2 ;;
     --type)      AU_TYPE="$2"; shift 2 ;;
     --out-dir)   OUT_DIR="$2"; shift 2 ;;
+    --has-gui)   HAS_GUI=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -37,14 +39,37 @@ mkdir -p "$REPO_ROOT/build/gen" "$BUNDLE/Contents/MacOS"
 HDR="$REPO_ROOT/build/gen/${SLUG}_direct_auv2_profile.h"
 python3 "$REPO_ROOT/tools/gen_plugin_meta.py" --manifest "$MANIFEST" --emit-c-header "$HDR"
 
-"$BLOOD_CC" -std=c11 -O2 -Wall -Wextra -Werror -bundle \
-  -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" \
-  -DBLOOD_RT_PREFIX="$PFX" \
-  -I "$REPO_ROOT/shims/include" \
-  "$REPO_ROOT/shims/direct_auv2/direct_auv2_shim.c" "$CORE" \
-  -Wl,-exported_symbol,_BloodDirectAuv2Factory \
-  -framework AudioToolbox -framework CoreFoundation -framework CoreMIDI -lpthread -lm \
-  -o "$BUNDLE/Contents/MacOS/${NAME}"
+if [[ "$HAS_GUI" -eq 1 ]]; then
+  python3 "$REPO_ROOT/tools/embed_fonts.py" "$REPO_ROOT/build/gen/blood_default_fonts.h"
+  KEY_FLAG="-DBLOOD_UI_NO_KEY=1"
+  if nm -g "$CORE" 2>/dev/null | grep -q "blood_dsp_v1_gui_key"; then
+    KEY_FLAG="-DBLOOD_UI_KEY_INPUT=1"
+  fi
+  "$BLOOD_CC" -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
+    -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" \
+    -DBLOOD_RT_PREFIX="$PFX" \
+    -DBLOOD_DIRECT_AUV2_HAS_GUI=1 "$KEY_FLAG" \
+    -I "$REPO_ROOT/build/gen" -I "$REPO_ROOT/shims/include" \
+    -I "$REPO_ROOT/shims/direct_auv2" -I "$REPO_ROOT/shims/ui_native" -I "$REPO_ROOT/shims/clap_entry" \
+    "$REPO_ROOT/shims/direct_auv2/direct_auv2_shim.c" \
+    "$REPO_ROOT/shims/direct_auv2/direct_auv2_ui_macos.m" \
+    "$REPO_ROOT/shims/clap_entry/blood_clap_gui_macos.m" \
+    "$REPO_ROOT/shims/ui_native/blood_ui_macos.m" \
+    "$CORE" \
+    -Wl,-exported_symbol,_BloodDirectAuv2Factory \
+    -framework AudioToolbox -framework CoreFoundation -framework CoreMIDI \
+    -framework Cocoa -framework CoreGraphics -framework CoreText -lpthread -lm \
+    -o "$BUNDLE/Contents/MacOS/${NAME}"
+else
+  "$BLOOD_CC" -std=c11 -O2 -Wall -Wextra -Werror -bundle \
+    -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" \
+    -DBLOOD_RT_PREFIX="$PFX" \
+    -I "$REPO_ROOT/shims/include" \
+    "$REPO_ROOT/shims/direct_auv2/direct_auv2_shim.c" "$CORE" \
+    -Wl,-exported_symbol,_BloodDirectAuv2Factory \
+    -framework AudioToolbox -framework CoreFoundation -framework CoreMIDI -lpthread -lm \
+    -o "$BUNDLE/Contents/MacOS/${NAME}"
+fi
 
 python3 - "$MANIFEST" "$BUNDLE/Contents/Info.plist" "$NAME" "$SUBTYPE" "$AU_TYPE" <<'PY'
 import json, sys

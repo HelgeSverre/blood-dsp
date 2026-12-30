@@ -27,16 +27,20 @@ struct BloodClapGuiLinux {
     atomic_uint           cur_w;
     atomic_uint           cur_h;
     atomic_bool           resize_pending;
-    BloodClapGuiMidiFn    midi_cb;
-    void                 *midi_user_data;
-    BloodClapGuiParamFn   param_cb;
-    void                 *param_user_data;
-    uint32_t             *param_ids;
-    uint32_t              param_count;
-    double               *last_param_vals;
-    double               *pre_param_vals;
-    double               *post_param_vals;
-    uint8_t              *active_gestures;
+    BloodClapGuiMidiFn        midi_cb;
+    void                     *midi_user_data;
+    BloodClapGuiParamFn       param_cb;
+    void                     *param_user_data;
+    BloodClapGuiContextMenuFn ctx_menu_cb;
+    void                     *ctx_menu_user_data;
+    uint32_t                 *param_ids;
+    uint32_t                  param_count;
+    double                   *last_param_vals;
+    double                   *pre_param_vals;
+    double                   *post_param_vals;
+    uint8_t                  *active_gestures;
+    bool                      has_last_touched_param;
+    uint32_t                  last_touched_param_id;
 
     Display              *dpy;
     Window                win;
@@ -71,9 +75,10 @@ static inline void gui_unlock(BloodClapGuiLinux *g) {
 
 static uint32_t x11_mods(unsigned int st) {
     uint32_t m = 0u;
-    if (st & ShiftMask)   m |= 1u << 0;
-    if (st & Mod1Mask)    m |= 1u << 1;
-    if (st & ControlMask) m |= 1u << 2;
+    if (st & ShiftMask)   m |= 1u << 0; /* MOD_SHIFT */
+    if (st & ControlMask) m |= 1u << 1; /* MOD_CTRL  */
+    if (st & Mod1Mask)    m |= 1u << 2; /* MOD_ALT   */
+    if (st & Mod4Mask)    m |= 1u << 3; /* MOD_CMD   */
     return m;
 }
 
@@ -128,12 +133,21 @@ static void gui_emit_param_diffs(BloodClapGuiLinux *g, bool hold_gesture, uint32
         return;
     }
     bool keep_open = hold_gesture && (changed_count <= max_hold_params);
+    bool recorded_touched = false;
+    if (changed_count > 2u) {
+        g->has_last_touched_param = false;
+    }
     for (uint32_t i = 0u; i < g->param_count; ++i) {
         double nv = g->post_param_vals[i];
         double ov = g->pre_param_vals[i];
         g->last_param_vals[i] = nv;
         if (fabs(nv - ov) <= 1.0e-9) continue;
         uint32_t pid = g->param_ids[i];
+        if (!recorded_touched && changed_count <= 2u) {
+            g->has_last_touched_param = true;
+            g->last_touched_param_id = pid;
+            recorded_touched = true;
+        }
         if (g->active_gestures[i]) {
             g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
         } else if (keep_open) {
@@ -260,14 +274,39 @@ static void *linux_gui_loop(void *arg) {
                     gui_emit_param_diffs(g, !is_dbl, is_dbl ? 0u : 2u);
                     need_paint = true;
                 } else if (ev.xbutton.button == Button3) {
-                    gui_lock(g);
-                    gui_snapshot_params_locked(g, g->pre_param_vals);
-                    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, x, y, 0.0f, mods);
-                    gui_snapshot_params_locked(g, g->post_param_vals);
-                    gui_drain_midi_locked(g);
-                    gui_unlock(g);
-                    gui_emit_param_diffs(g, false, 0u);
-                    need_paint = true;
+                    bool handled = false;
+                    if (g->ctx_menu_cb) {
+                        if (g->dragging) {
+                            g->dragging = false;
+                            gui_end_all_gestures(g);
+                        }
+                        gui_lock(g);
+                        gui_snapshot_params_locked(g, g->pre_param_vals);
+                        gui_unlock(g);
+                        handled = g->ctx_menu_cb(
+                            g->ctx_menu_user_data,
+                            g->has_last_touched_param,
+                            g->last_touched_param_id,
+                            (int32_t)ev.xbutton.x,
+                            (int32_t)ev.xbutton.y
+                        );
+                        if (handled) {
+                            gui_lock(g);
+                            gui_snapshot_params_locked(g, g->last_param_vals);
+                            gui_unlock(g);
+                            need_paint = true;
+                        }
+                    }
+                    if (!handled) {
+                        gui_lock(g);
+                        gui_snapshot_params_locked(g, g->pre_param_vals);
+                        blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, x, y, 0.0f, mods);
+                        gui_snapshot_params_locked(g, g->post_param_vals);
+                        gui_drain_midi_locked(g);
+                        gui_unlock(g);
+                        gui_emit_param_diffs(g, false, 0u);
+                        need_paint = true;
+                    }
                 } else if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
                     float delta = (ev.xbutton.button == Button4) ? 1.0f : -1.0f;
                     gui_lock(g);
@@ -386,6 +425,16 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
     g->segs = (BloodPathSegV1 *)calloc(LINUX_GUI_MAX_SEGS, sizeof(BloodPathSegV1));
     g->text = (uint8_t *)calloc(LINUX_GUI_MAX_TEXT, 1);
     return g;
+}
+
+void blood_clap_gui_linux_set_context_menu_cb(
+    BloodClapGuiLinux        *g,
+    BloodClapGuiContextMenuFn cb,
+    void                     *user_data
+) {
+    if (!g) return;
+    g->ctx_menu_cb = cb;
+    g->ctx_menu_user_data = user_data;
 }
 
 void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {

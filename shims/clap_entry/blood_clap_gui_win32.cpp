@@ -32,16 +32,20 @@ struct BloodClapGuiWin {
     uint32_t                cur_w;
     uint32_t                cur_h;
     float                   dpi_scale;
-    BloodClapGuiMidiFn      midi_cb;
-    void                   *midi_user_data;
-    BloodClapGuiParamFn     param_cb;
-    void                   *param_user_data;
-    uint32_t               *param_ids;
-    uint32_t                param_count;
-    double                 *last_param_vals;
-    double                 *pre_param_vals;
-    double                 *post_param_vals;
-    uint8_t                *active_gestures;
+    BloodClapGuiMidiFn        midi_cb;
+    void                     *midi_user_data;
+    BloodClapGuiParamFn       param_cb;
+    void                     *param_user_data;
+    BloodClapGuiContextMenuFn ctx_menu_cb;
+    void                     *ctx_menu_user_data;
+    uint32_t                 *param_ids;
+    uint32_t                  param_count;
+    double                   *last_param_vals;
+    double                   *pre_param_vals;
+    double                   *post_param_vals;
+    uint8_t                  *active_gestures;
+    bool                      has_last_touched_param;
+    uint32_t                  last_touched_param_id;
 
     HWND                    hwnd;
     BloodWinCanvasCtx      *canvas_ctx;
@@ -72,9 +76,10 @@ static inline void gui_unlock(BloodClapGuiWin *g) {
 
 static uint32_t win_mods(void) {
     uint32_t m = 0u;
-    if (GetKeyState(VK_SHIFT) & 0x8000)   m |= 1u << 0;
-    if (GetKeyState(VK_MENU) & 0x8000)    m |= 1u << 1;
-    if (GetKeyState(VK_CONTROL) & 0x8000) m |= 1u << 2;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   m |= 1u << 0; /* MOD_SHIFT */
+    if (GetKeyState(VK_CONTROL) & 0x8000) m |= 1u << 1; /* MOD_CTRL  */
+    if (GetKeyState(VK_MENU) & 0x8000)    m |= 1u << 2; /* MOD_ALT   */
+    if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) m |= 1u << 3; /* MOD_CMD */
     return m;
 }
 
@@ -131,12 +136,21 @@ static void gui_emit_param_diffs(BloodClapGuiWin *g, bool hold_gesture, uint32_t
         return;
     }
     bool keep_open = hold_gesture && (changed_count <= max_hold_params);
+    bool recorded_touched = false;
+    if (changed_count > 2u) {
+        g->has_last_touched_param = false;
+    }
     for (uint32_t i = 0u; i < g->param_count; ++i) {
         double nv = g->post_param_vals[i];
         double ov = g->pre_param_vals[i];
         g->last_param_vals[i] = nv;
         if (std::fabs(nv - ov) <= 1.0e-9) continue;
         uint32_t pid = g->param_ids[i];
+        if (!recorded_touched && changed_count <= 2u) {
+            g->has_last_touched_param = true;
+            g->last_touched_param_id = pid;
+            recorded_touched = true;
+        }
         if (g->active_gestures[i]) {
             g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
         } else if (keep_open) {
@@ -272,8 +286,32 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
             return 0;
         }
         case WM_RBUTTONDOWN: {
+            int raw_x = GET_X_LPARAM(lParam);
+            int raw_y = GET_Y_LPARAM(lParam);
+            if (g->ctx_menu_cb) {
+                if (g->dragging) {
+                    ReleaseCapture();
+                    g->dragging = false;
+                    gui_end_all_gestures(g);
+                }
+                gui_lock(g);
+                gui_snapshot_params_locked(g, g->pre_param_vals);
+                gui_unlock(g);
+                if (g->ctx_menu_cb(
+                        g->ctx_menu_user_data,
+                        g->has_last_touched_param,
+                        g->last_touched_param_id,
+                        (int32_t)raw_x,
+                        (int32_t)raw_y)) {
+                    gui_lock(g);
+                    gui_snapshot_params_locked(g, g->last_param_vals);
+                    gui_unlock(g);
+                    if (gui_rebuild_frame(g)) { InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd); }
+                    return 0;
+                }
+            }
             float x = 0.0f, y = 0.0f;
-            gui_map_client_xy(g, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), &x, &y);
+            gui_map_client_xy(g, hwnd, raw_x, raw_y, &x, &y);
             gui_lock(g);
             gui_snapshot_params_locked(g, g->pre_param_vals);
             blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, x, y, 0.0f, win_mods());
@@ -436,6 +474,16 @@ BloodClapGuiWin *blood_clap_gui_win_create_ex(
     g->segs = static_cast<BloodPathSegV1 *>(std::calloc(WIN_GUI_MAX_SEGS, sizeof(BloodPathSegV1)));
     g->text = static_cast<uint8_t *>(std::calloc(WIN_GUI_MAX_TEXT, 1));
     return g;
+}
+
+void blood_clap_gui_win_set_context_menu_cb(
+    BloodClapGuiWin          *g,
+    BloodClapGuiContextMenuFn cb,
+    void                     *user_data
+) {
+    if (!g) return;
+    g->ctx_menu_cb = cb;
+    g->ctx_menu_user_data = user_data;
 }
 
 void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {

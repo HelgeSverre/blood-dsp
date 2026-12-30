@@ -41,17 +41,21 @@ struct BloodClapGuiMac {
     uint32_t               logical_h;
     uint32_t               cur_w;
     uint32_t               cur_h;
-    BloodClapGuiMidiFn     midi_cb;
-    void                  *midi_user_data;
-    BloodClapGuiParamFn    param_cb;
-    void                  *param_user_data;
-    uint32_t              *param_ids;
-    uint32_t               param_count;
-    double                *last_param_vals;
-    double                *pre_param_vals;
-    double                *post_param_vals;
-    uint8_t               *active_gestures;
-    bool                   is_dragging;
+    BloodClapGuiMidiFn        midi_cb;
+    void                     *midi_user_data;
+    BloodClapGuiParamFn       param_cb;
+    void                     *param_user_data;
+    BloodClapGuiContextMenuFn ctx_menu_cb;
+    void                     *ctx_menu_user_data;
+    uint32_t                 *param_ids;
+    uint32_t                  param_count;
+    double                   *last_param_vals;
+    double                   *pre_param_vals;
+    double                   *post_param_vals;
+    uint8_t                  *active_gestures;
+    bool                      is_dragging;
+    bool                      has_last_touched_param;
+    uint32_t                  last_touched_param_id;
 
     NSView                *view;
     id                     timer_proxy;
@@ -102,9 +106,10 @@ static BloodClapGuiMac *gui_from_obj(id obj) {
 static uint32_t gui_mods_from_event(NSEvent *ev) {
     uint32_t m = 0u;
     NSEventModifierFlags f = ev.modifierFlags;
-    if (f & NSEventModifierFlagShift)   m |= 1u << 0;
-    if (f & NSEventModifierFlagOption)  m |= 1u << 1;
-    if (f & NSEventModifierFlagCommand) m |= 1u << 2;
+    if (f & NSEventModifierFlagShift)   m |= 1u << 0; /* MOD_SHIFT */
+    if (f & NSEventModifierFlagControl) m |= 1u << 1; /* MOD_CTRL  */
+    if (f & NSEventModifierFlagOption)  m |= 1u << 2; /* MOD_ALT   */
+    if (f & NSEventModifierFlagCommand) m |= 1u << 3; /* MOD_CMD   */
     return m;
 }
 
@@ -161,6 +166,10 @@ static void gui_emit_param_diffs(BloodClapGuiMac *g, bool hold_gesture, uint32_t
     }
 
     bool keep_open = hold_gesture && (changed_count <= max_hold_params);
+    bool recorded_touched = false;
+    if (changed_count > 2u) {
+        g->has_last_touched_param = false;
+    }
     for (uint32_t i = 0u; i < g->param_count; ++i) {
         double nv = g->post_param_vals[i];
         double ov = g->pre_param_vals[i];
@@ -168,6 +177,11 @@ static void gui_emit_param_diffs(BloodClapGuiMac *g, bool hold_gesture, uint32_t
         if (fabs(nv - ov) <= 1.0e-9) continue;
 
         uint32_t pid = g->param_ids[i];
+        if (!recorded_touched && changed_count <= 2u) {
+            g->has_last_touched_param = true;
+            g->last_touched_param_id = pid;
+            recorded_touched = true;
+        }
         if (g->active_gestures[i]) {
             g->param_cb(g->param_user_data, BLOOD_CLAP_GUI_PARAM_VALUE, pid, nv);
         } else if (keep_open) {
@@ -470,10 +484,44 @@ static void imp_gui_updateTrackingAreas(id self, SEL _cmd) {
     [v addTrackingArea:g->tracking_area];
 }
 
+static bool gui_try_context_menu(BloodClapGuiMac *g, NSView *v, NSEvent *ev) {
+    if (!g || !g->ctx_menu_cb) return false;
+    if (g->is_dragging) {
+        gui_end_all_gestures(g);
+    }
+    gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    gui_shared_unlock(g);
+
+    NSPoint vp = [v convertPoint:ev.locationInWindow fromView:nil];
+    int32_t cx = (int32_t)llround((double)vp.x);
+    int32_t cy = (int32_t)llround((double)vp.y);
+    if (!g->ctx_menu_cb(
+            g->ctx_menu_user_data,
+            g->has_last_touched_param,
+            g->last_touched_param_id,
+            cx,
+            cy)) {
+        return false;
+    }
+
+    gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->last_param_vals);
+    gui_shared_unlock(g);
+    gui_render_frame(g);
+    return true;
+}
+
+static void imp_gui_rightMouseDown(id self, SEL _cmd, NSEvent *ev);
+
 static void imp_gui_mouseDown(id self, SEL _cmd, NSEvent *ev) {
     (void)_cmd;
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
+    if ((ev.modifierFlags & NSEventModifierFlagControl) != 0) {
+        imp_gui_rightMouseDown(self, _cmd, ev);
+        return;
+    }
     if (g->is_dragging) {
         gui_end_all_gestures(g);
     }
@@ -503,6 +551,9 @@ static void imp_gui_rightMouseDown(id self, SEL _cmd, NSEvent *ev) {
     if (!g) return;
     NSView *v = (NSView *)self;
     if (v.window) [v.window makeFirstResponder:v];
+    if (gui_try_context_menu(g, v, ev)) {
+        return;
+    }
     NSPoint p = gui_map_point(g, v, ev);
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
@@ -571,58 +622,96 @@ static void imp_gui_scrollWheel(id self, SEL _cmd, NSEvent *ev) {
     gui_render_frame(g);
 }
 
-static void imp_gui_keyDown(id self, SEL _cmd, NSEvent *ev) {
 #ifdef BLOOD_UI_KEY_INPUT
-    BloodClapGuiMac *g = gui_from_obj(self);
-    if (g && !(ev.modifierFlags & NSEventModifierFlagCommand)) {
-        bool has_key = true;
-        uint32_t kind = BLOOD_KEY_CHAR;
-        uint32_t cp = 0u;
-        switch (ev.keyCode) {
-            case 51: case 117: kind = BLOOD_KEY_BACKSPACE; break;
-            case 36: case 76:  kind = BLOOD_KEY_ENTER; break;
-            case 53:           kind = BLOOD_KEY_ESCAPE; break;
-            case 126:          kind = BLOOD_KEY_UP; break;
-            case 125:          kind = BLOOD_KEY_DOWN; break;
-            case 123:          kind = BLOOD_KEY_LEFT; break;
-            case 124:          kind = BLOOD_KEY_RIGHT; break;
-            case 48:           kind = BLOOD_KEY_TAB; break;
-            default: {
-                NSString *chars = ev.characters;
-                if (chars && chars.length > 0) {
-                    unichar ch = [chars characterAtIndex:0];
-                    if (ch >= 32 && ch <= 126) {
-                        kind = BLOOD_KEY_CHAR;
-                        cp = (uint32_t)ch;
-                    } else {
-                        has_key = false;
-                    }
+static bool gui_dispatch_key_event(BloodClapGuiMac *g, NSEvent *ev) {
+    if (!g || !ev) return false;
+    NSEventModifierFlags flags = ev.modifierFlags;
+    bool has_cmd  = (flags & NSEventModifierFlagCommand) != 0;
+    bool has_ctrl = (flags & NSEventModifierFlagControl) != 0;
+
+    bool has_key = true;
+    uint32_t kind = BLOOD_KEY_CHAR;
+    uint32_t cp = 0u;
+    switch (ev.keyCode) {
+        case 51: case 117: kind = BLOOD_KEY_BACKSPACE; break;
+        case 36: case 76:  kind = BLOOD_KEY_ENTER; break;
+        case 53:           kind = BLOOD_KEY_ESCAPE; break;
+        case 126:          kind = BLOOD_KEY_UP; break;
+        case 125:          kind = BLOOD_KEY_DOWN; break;
+        case 123:          kind = BLOOD_KEY_LEFT; break;
+        case 124:          kind = BLOOD_KEY_RIGHT; break;
+        case 48:           kind = BLOOD_KEY_TAB; break;
+        default: {
+            NSString *chars = (has_cmd || has_ctrl) ? ev.charactersIgnoringModifiers : ev.characters;
+            if ((!chars || chars.length == 0) && ev.characters.length > 0) {
+                chars = ev.characters;
+            }
+            if (chars && chars.length > 0) {
+                unichar ch = [chars characterAtIndex:0];
+                if (ch >= 32 && ch <= 126) {
+                    kind = BLOOD_KEY_CHAR;
+                    cp = (uint32_t)ch;
                 } else {
                     has_key = false;
                 }
-                break;
+            } else {
+                has_key = false;
             }
+            break;
         }
-        if (has_key) {
-            gui_shared_lock(g);
-            gui_snapshot_params_locked(g, g->pre_param_vals);
-            int32_t consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, cp, gui_mods_from_event(ev));
-            if (consumed > 0) {
-                gui_snapshot_params_locked(g, g->post_param_vals);
-            }
-            gui_shared_unlock(g);
-            if (consumed > 0) {
-                gui_emit_param_diffs(g, false, 0u);
-                gui_drain_midi(g);
-                gui_render_frame(g);
-                return;
-            }
+    }
+    if (!has_key) return false;
+
+    /* With Cmd held, only offer Undo/Redo shortcuts (Cmd+Z / Cmd+Shift+Z / Cmd+Y) to plugin UI;
+     * let all other Cmd shortcuts (Cmd+Q, Cmd+S, Cmd+W, etc.) pass straight through to the host! */
+    if (has_cmd) {
+        bool is_undo_redo = (kind == BLOOD_KEY_CHAR)
+            && (cp == 'z' || cp == 'Z' || cp == 'y' || cp == 'Y');
+        if (!is_undo_redo) return false;
+    }
+
+    gui_shared_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int32_t consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, cp, gui_mods_from_event(ev));
+    if (consumed > 0) {
+        gui_snapshot_params_locked(g, g->post_param_vals);
+    }
+    gui_shared_unlock(g);
+    if (consumed > 0) {
+        gui_emit_param_diffs(g, false, 0u);
+        gui_drain_midi(g);
+        gui_render_frame(g);
+        return true;
+    }
+    return false;
+}
+#endif
+
+static void imp_gui_keyDown(id self, SEL _cmd, NSEvent *ev) {
+#ifdef BLOOD_UI_KEY_INPUT
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (gui_dispatch_key_event(g, ev)) {
+        return;
+    }
+#endif
+    /* Polite DAW responder chain: pass unhandled keys (Spacebar, empty Cmd+Z, etc.) to host! */
+    struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
+    ((void (*)(struct objc_super *, SEL, NSEvent *))objc_msgSendSuper)(&sup, _cmd, ev);
+}
+
+static BOOL imp_gui_performKeyEquivalent(id self, SEL _cmd, NSEvent *ev) {
+#ifdef BLOOD_UI_KEY_INPUT
+    BloodClapGuiMac *g = gui_from_obj(self);
+    NSView *v = (NSView *)self;
+    if (g && v.window && v.window.firstResponder == v
+        && (ev.modifierFlags & NSEventModifierFlagCommand) != 0) {
+        if (gui_dispatch_key_event(g, ev)) {
+            return YES;
         }
     }
 #endif
-    /* Polite DAW responder chain: pass unhandled keys (Spacebar, Cmd+Z, etc.) to host! */
     struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
-    ((void (*)(struct objc_super *, SEL, NSEvent *))objc_msgSendSuper)(&sup, _cmd, ev);
+    return ((BOOL (*)(struct objc_super *, SEL, NSEvent *))objc_msgSendSuper)(&sup, _cmd, ev);
 }
 
 static void imp_gui_onTick(id self, SEL _cmd, NSTimer *timer) {
@@ -656,6 +745,7 @@ static void ensure_gui_classes(void) {
             class_addMethod(vc, @selector(mouseUp:), (IMP)imp_gui_mouseUp, "v@:@");
             class_addMethod(vc, @selector(scrollWheel:), (IMP)imp_gui_scrollWheel, "v@:@");
             class_addMethod(vc, @selector(keyDown:), (IMP)imp_gui_keyDown, "v@:@");
+            class_addMethod(vc, @selector(performKeyEquivalent:), (IMP)imp_gui_performKeyEquivalent, "c@:@");
             objc_registerClassPair(vc);
             g_gui_view_cls = vc;
         }
@@ -769,6 +859,16 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
 #endif
 
     return g;
+}
+
+void blood_clap_gui_mac_set_context_menu_cb(
+    BloodClapGuiMac          *g,
+    BloodClapGuiContextMenuFn cb,
+    void                     *user_data
+) {
+    if (!g) return;
+    g->ctx_menu_cb = cb;
+    g->ctx_menu_user_data = user_data;
 }
 
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {

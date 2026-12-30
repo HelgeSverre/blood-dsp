@@ -28,6 +28,13 @@ typedef enum BloodClapGuiParamEventKind {
 
 typedef void (*BloodClapGuiMidiFn)(void *user_data, uint8_t status, uint8_t d1, uint8_t d2);
 typedef void (*BloodClapGuiParamFn)(void *user_data, uint32_t kind, uint32_t param_id, double value);
+typedef bool (*BloodClapGuiContextMenuFn)(
+    void    *user_data,
+    bool     has_param,
+    uint32_t param_id,
+    int32_t  x,
+    int32_t  y
+);
 
 BloodClapGuiMac *blood_clap_gui_mac_create(
     uint64_t            shared_handle,
@@ -47,6 +54,12 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
     uint32_t             param_count,
     BloodClapGuiParamFn  param_cb,
     void                *param_user_data
+);
+
+void blood_clap_gui_mac_set_context_menu_cb(
+    BloodClapGuiMac          *gui,
+    BloodClapGuiContextMenuFn cb,
+    void                     *user_data
 );
 
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *gui);

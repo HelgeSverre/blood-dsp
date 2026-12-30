@@ -22,6 +22,7 @@ extern "C" {
 #define BLOOD_VST3_EXPORT __declspec(dllexport)
 #define BLOOD_K_NO_INTERFACE  ((int32_t)0x80004002L)
 #define BLOOD_K_OK            ((int32_t)0x00000000L)
+#define BLOOD_K_TRUE          BLOOD_K_OK
 #define BLOOD_K_FALSE         ((int32_t)0x00000001L)
 #define BLOOD_K_INVALID_ARG   ((int32_t)0x80070057L)
 #define BLOOD_K_NOT_IMPL      ((int32_t)0x80004001L)
@@ -31,6 +32,7 @@ extern "C" {
 #define BLOOD_VST3_EXPORT __attribute__((visibility("default")))
 #define BLOOD_K_NO_INTERFACE  (-1)
 #define BLOOD_K_OK            0
+#define BLOOD_K_TRUE          BLOOD_K_OK
 #define BLOOD_K_FALSE         1
 #define BLOOD_K_INVALID_ARG   2
 #define BLOOD_K_NOT_IMPL      3
@@ -138,6 +140,18 @@ typedef struct BloodIPlugViewVtbl {
     blood_tresult (BLOOD_VST3_API *canResize)(void *self);
     blood_tresult (BLOOD_VST3_API *checkSizeConstraint)(void *self, BloodViewRect *rect);
 } BloodIPlugViewVtbl;
+
+typedef struct BloodIComponentHandlerVtbl {
+    BloodFUnknownVtbl base;
+    blood_tresult (BLOOD_VST3_API *beginEdit)(void *self, uint32_t id);
+    blood_tresult (BLOOD_VST3_API *performEdit)(void *self, uint32_t id, double valueNormalized);
+    blood_tresult (BLOOD_VST3_API *endEdit)(void *self, uint32_t id);
+    blood_tresult (BLOOD_VST3_API *restartComponent)(void *self, int32_t flags);
+} BloodIComponentHandlerVtbl;
+
+typedef struct BloodIComponentHandler {
+    const BloodIComponentHandlerVtbl *vtbl;
+} BloodIComponentHandler;
 
 typedef struct BloodBusInfo {
     int32_t      mediaType; /* 0 = Audio, 1 = Event */

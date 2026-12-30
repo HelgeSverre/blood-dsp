@@ -204,3 +204,181 @@ test "cross_format_presets_remote_controls_and_license_service" {
     }
     assert status == blood_dsp_params.preset.LicenseStatus.Licensed
 }
+
+test "undo_stack_single_and_batch_transactions" {
+    let u = blood_dsp_params.undo.UndoStack.new(16u64)
+    assert !u.can_undo() && !u.can_redo() && u.len() == 0u64
+
+    // Zero-change single edit ignored
+    u.push_single("NoOp", 1u32, 50.0, 50.0)
+    assert !u.can_undo() && u.len() == 0u64
+
+    // Single edit
+    u.push_single("Cutoff", 20u32, 62.0, 88.0)
+    assert u.can_undo() && !u.can_redo() && u.undo_depth() == 1u64 && u.redo_depth() == 0u64
+
+    // Empty and all-zero-delta batches are ignored
+    let empty_ds = Vec.new<blood_dsp_params.undo.ParamDelta>()
+    u.push_batch("Empty", empty_ds)
+    assert u.len() == 1u64
+
+    let noop_ds = Vec.with_capacity<blood_dsp_params.undo.ParamDelta>(2u64)
+    noop_ds.push(blood_dsp_params.undo.ParamDelta { param_id: 1u32, old_plain: 72.0, new_plain: 72.0 })
+    noop_ds.push(blood_dsp_params.undo.ParamDelta { param_id: 2u32, old_plain: 40.0, new_plain: 40.0 })
+    u.push_batch("AllSame", noop_ds)
+    assert u.len() == 1u64
+
+    // Multi-param batch (e.g. preset load / randomize), with one zero-change delta filtered out
+    let preset_ds = Vec.with_capacity<blood_dsp_params.undo.ParamDelta>(4u64)
+    preset_ds.push(blood_dsp_params.undo.ParamDelta { param_id: 1u32, old_plain: 72.0, new_plain: 118.0 })
+    preset_ds.push(blood_dsp_params.undo.ParamDelta { param_id: 5u32, old_plain: 62.0, new_plain: 62.0 })
+    preset_ds.push(blood_dsp_params.undo.ParamDelta { param_id: 20u32, old_plain: 88.0, new_plain: 34.0 })
+    preset_ds.push(blood_dsp_params.undo.ParamDelta { param_id: 44u32, old_plain: 1.0, new_plain: 45.0 })
+    u.push_batch("PRESET CLOT BASS", preset_ds)
+    assert u.len() == 2u64 && u.undo_depth() == 2u64
+
+    // Undo batch returns all 3 non-zero deltas + exact label
+    match u.undo_entry() {
+        .Some(e) => {
+            assert e.label == "PRESET CLOT BASS"
+            assert e.deltas.len() == 3u64
+            assert e.deltas[0].param_id == 1u32 && e.deltas[0].old_plain == 72.0 && e.deltas[0].new_plain == 118.0
+            assert e.deltas[1].param_id == 20u32 && e.deltas[1].old_plain == 88.0 && e.deltas[1].new_plain == 34.0
+            assert e.deltas[2].param_id == 44u32 && e.deltas[2].old_plain == 1.0 && e.deltas[2].new_plain == 45.0
+        }
+        .None => assert false
+    }
+    assert u.can_undo() && u.can_redo() && u.undo_depth() == 1u64 && u.redo_depth() == 1u64
+
+    // Undo single entry
+    match u.undo_entry() {
+        .Some(e) => {
+            assert e.label == "Cutoff"
+            assert e.deltas.len() == 1u64
+            assert e.deltas[0].param_id == 20u32 && e.deltas[0].old_plain == 62.0 && e.deltas[0].new_plain == 88.0
+        }
+        .None => assert false
+    }
+    assert !u.can_undo() && u.can_redo() && u.redo_depth() == 2u64
+
+    // Further undo returns .None
+    match u.undo_entry() {
+        .Some(_) => assert false
+        .None => {}
+    }
+
+    // Redo single then redo batch
+    match u.redo_entry() {
+        .Some(e) => assert e.label == "Cutoff" && e.deltas.len() == 1u64 && e.deltas[0].new_plain == 88.0
+        .None => assert false
+    }
+    match u.redo_entry() {
+        .Some(e) => assert e.label == "PRESET CLOT BASS" && e.deltas.len() == 3u64 && e.deltas[2].new_plain == 45.0
+        .None => assert false
+    }
+    assert !u.can_redo()
+    match u.redo_entry() {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "undo_stack_gesture_coalescing_zero_delta_and_cancel" {
+    let u = blood_dsp_params.undo.UndoStack.new(16u64)
+
+    // 50-step continuous drag collapses into ONE undo entry
+    u.begin_gesture(20u32, 10.0)
+    assert u.is_gesturing()
+    let step = 1i32
+    while step <= 50i32 {
+        u.update_gesture(20u32, 10.0 + step.to_f64())
+        // Mismatched param_id updates are ignored during active gesture
+        u.update_gesture(99u32, 999.0)
+        step = step + 1i32
+    }
+    assert u.len() == 0u64 // Nothing committed until release!
+    u.commit_gesture("VESSEL DILATE")
+    assert !u.is_gesturing()
+    assert u.len() == 1u64 && u.undo_depth() == 1u64
+
+    match u.undo_entry() {
+        .Some(e) => {
+            assert e.label == "VESSEL DILATE"
+            assert e.deltas.len() == 1u64
+            assert e.deltas[0].param_id == 20u32
+            assert e.deltas[0].old_plain == 10.0
+            assert e.deltas[0].new_plain == 60.0
+        }
+        .None => assert false
+    }
+
+    // Zero-delta drag (drag away and back to start) produces 0 new entries
+    let before_len = u.len()
+    let before_cur = u.undo_depth()
+    u.begin_gesture(21u32, 54.0)
+    u.update_gesture(21u32, 90.0)
+    u.update_gesture(21u32, 20.0)
+    u.update_gesture(21u32, 54.0)
+    u.commit_gesture("WALL ELASTIC")
+    assert !u.is_gesturing()
+    assert u.len() == before_len && u.undo_depth() == before_cur
+
+    // Canceled gesture produces 0 entries even if moved
+    u.begin_gesture(22u32, 45.0)
+    u.update_gesture(22u32, 80.0)
+    u.cancel_gesture()
+    assert !u.is_gesturing()
+    u.commit_gesture("BLOOD PRESSURE")
+    assert u.len() == before_len && u.undo_depth() == before_cur
+}
+
+test "undo_stack_redo_truncation_and_max_depth_eviction" {
+    // 1. Redo tail truncation on new edit
+    let u = blood_dsp_params.undo.UndoStack.new(8u64)
+    u.push_single("Step1", 0u32, 0.0, 1.0)
+    u.push_single("Step2", 0u32, 1.0, 2.0)
+    u.push_single("Step3", 0u32, 2.0, 3.0)
+    assert u.len() == 3u64 && u.undo_depth() == 3u64
+
+    let _ = u.undo_entry() // back to Step2
+    let _ = u.undo_entry() // back to Step1
+    assert u.undo_depth() == 1u64 && u.redo_depth() == 2u64
+
+    // New edit truncates Step2 & Step3 from redo tail
+    u.push_single("Branch", 0u32, 1.0, 9.0)
+    assert u.len() == 2u64 && u.undo_depth() == 2u64 && !u.can_redo()
+    match u.undo_entry() {
+        .Some(e) => assert e.label == "Branch" && e.deltas[0].new_plain == 9.0
+        .None => assert false
+    }
+    match u.undo_entry() {
+        .Some(e) => assert e.label == "Step1" && e.deltas[0].new_plain == 1.0
+        .None => assert false
+    }
+    assert !u.can_undo()
+
+    // 2. Bounded max_depth eviction (oldest entries evicted FIFO)
+    let bounded = blood_dsp_params.undo.UndoStack.new(3u64)
+    bounded.push_single("E1", 1u32, 0.0, 1.0)
+    bounded.push_single("E2", 1u32, 1.0, 2.0)
+    bounded.push_single("E3", 1u32, 2.0, 3.0)
+    bounded.push_single("E4", 1u32, 3.0, 4.0)
+    bounded.push_single("E5", 1u32, 4.0, 5.0)
+    assert bounded.len() == 3u64 && bounded.undo_depth() == 3u64
+
+    match bounded.undo_entry() {
+        .Some(e) => assert e.label == "E5" && e.deltas[0].old_plain == 4.0
+        .None => assert false
+    }
+    match bounded.undo_entry() {
+        .Some(e) => assert e.label == "E4" && e.deltas[0].old_plain == 3.0
+        .None => assert false
+    }
+    match bounded.undo_entry() {
+        .Some(e) => assert e.label == "E3" && e.deltas[0].old_plain == 2.0
+        .None => assert false
+    }
+    assert !bounded.can_undo()
+    bounded.clear()
+    assert bounded.len() == 0u64 && !bounded.can_redo()
+}

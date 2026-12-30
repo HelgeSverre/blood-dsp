@@ -131,14 +131,54 @@ static uint64_t vst3_default_arrangement(uint32_t ch) {
     }
 }
 
-static const BloodParamMeta *vst3_find_param(const BloodPluginProfile *pr, uint32_t id) {
-    if (!pr || !pr->params || pr->param_count == 0u) return NULL;
-    if (id < pr->param_count && pr->params[id].id == id) return &pr->params[id];
+static int32_t vst3_find_param_index(const BloodPluginProfile *pr, uint32_t id) {
+    if (!pr || !pr->params || pr->param_count == 0u) return -1;
+    if (id < pr->param_count && pr->params[id].id == id) return (int32_t)id;
     for (uint32_t i = 0u; i < pr->param_count; ++i) {
-        if (pr->params[i].id == id) return &pr->params[i];
+        if (pr->params[i].id == id) return (int32_t)i;
     }
-    return NULL;
+    return -1;
 }
+
+static const BloodParamMeta *vst3_find_param(const BloodPluginProfile *pr, uint32_t id) {
+    int32_t idx = vst3_find_param_index(pr, id);
+    return (idx >= 0) ? &pr->params[idx] : NULL;
+}
+
+static double vst3_norm_to_plain(const BloodParamMeta *m, double norm) {
+    if (!m) return norm;
+    if (norm < 0.0) norm = 0.0;
+    if (norm > 1.0) norm = 1.0;
+    return m->min_val + norm * (m->max_val - m->min_val);
+}
+
+static double vst3_plain_to_norm(const BloodParamMeta *m, double plain) {
+    if (!m) return plain;
+    double span = m->max_val - m->min_val;
+    double n = (span > 1e-12) ? ((plain - m->min_val) / span) : 0.0;
+    if (n < 0.0) n = 0.0;
+    if (n > 1.0) n = 1.0;
+    return n;
+}
+
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+static inline uint64_t vst3_f64_to_bits(double v) {
+    uint64_t b = 0u;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static inline double vst3_bits_to_f64(uint64_t b) {
+    double v = 0.0;
+    memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+static inline double vst3_param_tol(const BloodParamMeta *meta) {
+    double span = fabs(meta->max_val - meta->min_val);
+    return meta->is_stepped ? 0.01 : (span > 1.0 ? span * 1.0e-5 : 1.0e-5);
+}
+#endif
 
 typedef struct BloodDirectVst3 {
     const void                                 *comp_vtbl;
@@ -155,7 +195,7 @@ typedef struct BloodDirectVst3 {
     int32_t                                     process_mode;
     bool                                        initialized;
     bool                                        active;
-    void                                       *comp_handler;
+    BloodIComponentHandler                     *comp_handler;
 
     uint64_t                                    in_arr[BLOOD_SHIM_MAX_BUSES];
     uint64_t                                    out_arr[BLOOD_SHIM_MAX_BUSES];
@@ -178,6 +218,13 @@ typedef struct BloodDirectVst3 {
     uint32_t                                    gui_midi_ring[VST3_GUI_RING_CAP];
     atomic_uint                                 gui_midi_w;
     atomic_uint                                 gui_midi_r;
+    uint32_t                                   *gui_param_ids;
+    atomic_uint                                *gui_param_gesturing;
+    atomic_uint                                *gui_param_echo_armed;
+    atomic_uint                                *gui_param_ctrl_echo_armed;
+    atomic_uint                                *gui_param_host_active;
+    _Atomic uint64_t                           *gui_param_last_ui_bits;
+    _Atomic uint64_t                           *gui_param_host_val_bits;
 #endif
 } BloodDirectVst3;
 
@@ -203,10 +250,23 @@ static inline void vst3_unlock(BloodDirectVst3 *d) {
 #endif
 }
 
+static void vst3_set_handler_ref(BloodDirectVst3 *d, BloodIComponentHandler *h) {
+    if (!d || d->comp_handler == h) return;
+    if (h && h->vtbl && h->vtbl->base.addRef) {
+        h->vtbl->base.addRef(h);
+    }
+    BloodIComponentHandler *old = d->comp_handler;
+    d->comp_handler = h;
+    if (old && old->vtbl && old->vtbl->base.release) {
+        old->vtbl->base.release(old);
+    }
+}
+
 static uint32_t BLOOD_VST3_API inst_add_ref(BloodDirectVst3 *d) { return ++d->ref_count; }
 
 static uint32_t BLOOD_VST3_API inst_release(BloodDirectVst3 *d) {
     if (d->ref_count > 1u) return --d->ref_count;
+    vst3_set_handler_ref(d, NULL);
     vst3_lock(d);
     if (d->active) {
         blood_dsp_v1_deactivate(&d->handles);
@@ -218,6 +278,15 @@ static uint32_t BLOOD_VST3_API inst_release(BloodDirectVst3 *d) {
         d->handles.audio_handle = 0;
     }
     vst3_unlock(d);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    free(d->gui_param_ids);
+    free(d->gui_param_gesturing);
+    free(d->gui_param_echo_armed);
+    free(d->gui_param_ctrl_echo_armed);
+    free(d->gui_param_host_active);
+    free(d->gui_param_last_ui_bits);
+    free(d->gui_param_host_val_bits);
+#endif
 #if !defined(_WIN32)
     pthread_mutex_destroy(&d->shared_mutex);
 #endif
@@ -267,6 +336,59 @@ static int64_t vst3_ibstream_write(void *ctx, const uint8_t *buf, uint64_t len) 
 
 /* --- Optional macOS IPlugView over `blood_clap_gui_macos.m` --- */
 #if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+static void vst3_clear_gui_echo_guards(BloodDirectVst3 *d) {
+    if (!d || !d->profile) return;
+    for (uint32_t i = 0u; i < d->profile->param_count; ++i) {
+        if (d->gui_param_echo_armed) {
+            atomic_store_explicit(&d->gui_param_echo_armed[i], 0u, memory_order_release);
+        }
+        if (d->gui_param_ctrl_echo_armed) {
+            atomic_store_explicit(&d->gui_param_ctrl_echo_armed[i], 0u, memory_order_release);
+        }
+    }
+}
+
+static bool vst3_should_filter_host_param_echo(BloodDirectVst3 *d, uint32_t u, double plain, bool is_ctrl_path) {
+    if (!d || !d->profile || u >= d->profile->param_count) return false;
+    if (!d->gui_param_gesturing || !d->gui_param_last_ui_bits) return false;
+
+    /* While user is actively dragging this parameter in UI, suppress stale host echoes. */
+    if (atomic_load_explicit(&d->gui_param_gesturing[u], memory_order_acquire) != 0u) {
+        return true;
+    }
+
+    atomic_uint *armed = is_ctrl_path ? d->gui_param_ctrl_echo_armed : d->gui_param_echo_armed;
+    if (armed && atomic_load_explicit(&armed[u], memory_order_acquire) != 0u) {
+        double last_ui = vst3_bits_to_f64(atomic_load_explicit(&d->gui_param_last_ui_bits[u], memory_order_acquire));
+        atomic_store_explicit(&armed[u], 0u, memory_order_release);
+        if (fabs(plain - last_ui) <= vst3_param_tol(&d->profile->params[u])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vst3_mark_host_params_active(
+    BloodDirectVst3 *d,
+    const BloodEventV1 *events,
+    uint32_t count,
+    bool active
+) {
+    if (!d || !events || count == 0u || !d->gui_param_host_active || !d->gui_param_host_val_bits) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (events[i].kind != BLOOD_EVT_PARAM_VALUE) continue;
+        int32_t idx = vst3_find_param_index(d->profile, events[i].target_id);
+        if (idx < 0 || (uint32_t)idx >= d->profile->param_count) continue;
+        uint32_t u = (uint32_t)idx;
+        if (active) {
+            atomic_store_explicit(&d->gui_param_host_val_bits[u], vst3_f64_to_bits(events[i].value), memory_order_release);
+            atomic_store_explicit(&d->gui_param_host_active[u], 1u, memory_order_release);
+        } else {
+            atomic_store_explicit(&d->gui_param_host_active[u], 0u, memory_order_release);
+        }
+    }
+}
+
 static void vst3_gui_midi_cb(void *user_data, uint8_t status, uint8_t d1, uint8_t d2) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)user_data;
     if (!d) return;
@@ -279,11 +401,60 @@ static void vst3_gui_midi_cb(void *user_data, uint8_t status, uint8_t d1, uint8_
     }
 }
 
+static void vst3_gui_param_cb(void *user_data, uint32_t kind, uint32_t param_id, double value) {
+    BloodDirectVst3 *d = (BloodDirectVst3 *)user_data;
+    if (!d || !d->profile || !d->gui_param_gesturing || !d->gui_param_echo_armed
+        || !d->gui_param_ctrl_echo_armed || !d->gui_param_last_ui_bits) {
+        return;
+    }
+    int32_t idx = vst3_find_param_index(d->profile, param_id);
+    if (idx < 0 || (uint32_t)idx >= d->profile->param_count) return;
+    uint32_t u = (uint32_t)idx;
+    const BloodParamMeta *pm = &d->profile->params[u];
+    BloodIComponentHandler *h = d->comp_handler;
+
+    if (kind == BLOOD_CLAP_GUI_PARAM_GESTURE_BEGIN) {
+        if (atomic_load_explicit(&d->gui_param_gesturing[u], memory_order_acquire) != 0u) return;
+        if (d->gui_param_host_active && d->gui_param_host_val_bits
+            && atomic_load_explicit(&d->gui_param_host_active[u], memory_order_acquire) != 0u) {
+            double hv = vst3_bits_to_f64(atomic_load_explicit(&d->gui_param_host_val_bits[u], memory_order_acquire));
+            if (isfinite(value) && fabs(value - hv) <= vst3_param_tol(pm)) return;
+        }
+        atomic_store_explicit(&d->gui_param_gesturing[u], 1u, memory_order_release);
+        if (h && h->vtbl && h->vtbl->beginEdit) {
+            h->vtbl->beginEdit(h, param_id);
+        }
+    } else if (kind == BLOOD_CLAP_GUI_PARAM_VALUE) {
+        if (atomic_load_explicit(&d->gui_param_gesturing[u], memory_order_acquire) == 0u) return;
+        if (!isfinite(value)) return;
+        double plain = value;
+        if (plain < pm->min_val) plain = pm->min_val;
+        if (plain > pm->max_val) plain = pm->max_val;
+        atomic_store_explicit(&d->gui_param_last_ui_bits[u], vst3_f64_to_bits(plain), memory_order_release);
+        atomic_store_explicit(&d->gui_param_echo_armed[u], 1u, memory_order_release);
+        atomic_store_explicit(&d->gui_param_ctrl_echo_armed[u], 1u, memory_order_release);
+        if (h && h->vtbl && h->vtbl->performEdit) {
+            h->vtbl->performEdit(h, param_id, vst3_plain_to_norm(pm, plain));
+        }
+    } else if (kind == BLOOD_CLAP_GUI_PARAM_GESTURE_END) {
+        if (atomic_load_explicit(&d->gui_param_gesturing[u], memory_order_acquire) == 0u) return;
+        atomic_store_explicit(&d->gui_param_gesturing[u], 0u, memory_order_release);
+        if (h && h->vtbl && h->vtbl->endEdit) {
+            h->vtbl->endEdit(h, param_id);
+        }
+    }
+}
+
 typedef struct BloodDirectPlugView {
     const BloodIPlugViewVtbl *vtbl;
     uint32_t                  ref_count;
     BloodDirectVst3          *owner;
     BloodClapGuiMac          *gui;
+    void                     *frame;
+    uint32_t                  logical_w;
+    uint32_t                  logical_h;
+    uint32_t                  cur_w;
+    uint32_t                  cur_h;
 } BloodDirectPlugView;
 
 static blood_tresult BLOOD_VST3_API pv_qi(void *s, const blood_tuid iid, void **obj) {
@@ -323,17 +494,107 @@ static blood_tresult BLOOD_VST3_API pv_wheel(void *s, float d) { (void)s; (void)
 static blood_tresult BLOOD_VST3_API pv_key(void *s, blood_char16 k, int16_t kc, int16_t m) { (void)s; (void)k; (void)kc; (void)m; return BLOOD_K_FALSE; }
 static blood_tresult BLOOD_VST3_API pv_get_size(void *s, BloodViewRect *r) {
     BloodDirectPlugView *v = (BloodDirectPlugView *)s;
-    if (!r || !v->gui) return BLOOD_K_INVALID_ARG;
-    uint32_t w = 0u, h = 0u;
-    if (!blood_clap_gui_mac_get_size(v->gui, &w, &h)) return BLOOD_K_INTERNAL_ERR;
+    if (!v || !r || !v->gui) return BLOOD_K_INVALID_ARG;
+    uint32_t w = v->cur_w, h = v->cur_h;
+    if (!blood_clap_gui_mac_get_size(v->gui, &w, &h) || w == 0u || h == 0u) return BLOOD_K_INTERNAL_ERR;
+    v->cur_w = w;
+    v->cur_h = h;
     r->left = 0; r->top = 0; r->right = (int32_t)w; r->bottom = (int32_t)h;
     return BLOOD_K_OK;
 }
-static blood_tresult BLOOD_VST3_API pv_on_size(void *s, BloodViewRect *r) { (void)s; (void)r; return BLOOD_K_OK; }
+static blood_tresult BLOOD_VST3_API pv_on_size(void *s, BloodViewRect *newSize) {
+    BloodDirectPlugView *v = (BloodDirectPlugView *)s;
+    if (!v || !v->gui || !newSize) return BLOOD_K_INVALID_ARG;
+    int32_t w = newSize->right - newSize->left;
+    int32_t h = newSize->bottom - newSize->top;
+    if (w <= 0 || h <= 0) return BLOOD_K_INVALID_ARG;
+    if (!blood_clap_gui_mac_set_size(v->gui, (uint32_t)w, (uint32_t)h)) {
+        return BLOOD_K_INTERNAL_ERR;
+    }
+    v->cur_w = (uint32_t)w;
+    v->cur_h = (uint32_t)h;
+    return BLOOD_K_OK;
+}
 static blood_tresult BLOOD_VST3_API pv_focus(void *s, uint8_t st) { (void)s; (void)st; return BLOOD_K_OK; }
-static blood_tresult BLOOD_VST3_API pv_frame(void *s, void *f) { (void)s; (void)f; return BLOOD_K_OK; }
-static blood_tresult BLOOD_VST3_API pv_can_resize(void *s) { (void)s; return BLOOD_K_FALSE; }
-static blood_tresult BLOOD_VST3_API pv_check(void *s, BloodViewRect *r) { return pv_get_size(s, r); }
+static blood_tresult BLOOD_VST3_API pv_frame(void *s, void *f) {
+    BloodDirectPlugView *v = (BloodDirectPlugView *)s;
+    if (v) v->frame = f;
+    return BLOOD_K_OK;
+}
+static blood_tresult BLOOD_VST3_API pv_can_resize(void *s) {
+    BloodDirectPlugView *v = (BloodDirectPlugView *)s;
+    return (v && v->gui) ? BLOOD_K_TRUE : BLOOD_K_FALSE;
+}
+static blood_tresult BLOOD_VST3_API pv_check(void *s, BloodViewRect *rect) {
+    BloodDirectPlugView *v = (BloodDirectPlugView *)s;
+    if (!v || !v->gui || !rect) return BLOOD_K_INVALID_ARG;
+    uint32_t lw = v->logical_w, lh = v->logical_h;
+    if (lw == 0u || lh == 0u) {
+        if (!blood_clap_gui_mac_get_logical_size(v->gui, &lw, &lh) || lw == 0u || lh == 0u) {
+            return BLOOD_K_INTERNAL_ERR;
+        }
+        v->logical_w = lw;
+        v->logical_h = lh;
+    }
+
+    int32_t raw_w = rect->right - rect->left;
+    int32_t raw_h = rect->bottom - rect->top;
+    if (raw_w <= 0 && raw_h <= 0) {
+        rect->right  = rect->left + (int32_t)lw;
+        rect->bottom = rect->top  + (int32_t)lh;
+        return BLOOD_K_OK;
+    }
+
+    uint32_t min_w = (uint32_t)((double)lw * 0.6 + 0.5);
+    uint32_t max_w = (uint32_t)((double)lw * 1.6 + 0.5);
+    if (min_w < 1u) min_w = 1u;
+    if (max_w < min_w) max_w = min_w;
+
+    /* Preserve exact quantized aspect-locked rects verbatim (strict idempotency). */
+    if (raw_w > 0 && raw_h > 0 && (uint32_t)raw_w >= min_w && (uint32_t)raw_w <= max_w) {
+        uint32_t exp_h = (uint32_t)((double)(uint32_t)raw_w * (double)lh / (double)lw + 0.5);
+        if (exp_h < 1u) exp_h = 1u;
+        if ((uint32_t)raw_h == exp_h) {
+            return BLOOD_K_OK;
+        }
+    }
+
+    uint32_t cw = (v->cur_w > 0u) ? v->cur_w : lw;
+    uint32_t ch = (v->cur_h > 0u) ? v->cur_h : lh;
+    (void)blood_clap_gui_mac_get_size(v->gui, &cw, &ch);
+
+    double scale = 1.0;
+    if (raw_w <= 0) {
+        scale = (double)raw_h / (double)lh;
+    } else if (raw_h <= 0) {
+        scale = (double)raw_w / (double)lw;
+    } else {
+        double sx = (double)raw_w / (double)lw;
+        double sy = (double)raw_h / (double)lh;
+        double dx = fabs((double)raw_w - (double)cw) / (double)lw;
+        double dy = fabs((double)raw_h - (double)ch) / (double)lh;
+        if (dx > dy + 1.0e-6) {
+            scale = sx;
+        } else if (dy > dx + 1.0e-6) {
+            scale = sy;
+        } else {
+            scale = 0.5 * (sx + sy);
+        }
+    }
+
+    if (scale < 0.6) scale = 0.6;
+    if (scale > 1.6) scale = 1.6;
+
+    uint32_t nw = (uint32_t)((double)lw * scale + 0.5);
+    if (nw < min_w) nw = min_w;
+    if (nw > max_w) nw = max_w;
+    uint32_t nh = (uint32_t)((double)nw * (double)lh / (double)lw + 0.5);
+    if (nh < 1u) nh = 1u;
+
+    rect->right  = rect->left + (int32_t)nw;
+    rect->bottom = rect->top  + (int32_t)nh;
+    return BLOOD_K_OK;
+}
 
 static const BloodIPlugViewVtbl kPlugViewVtbl = {
     { pv_qi, pv_ar, pv_rl },
@@ -378,6 +639,7 @@ static blood_tresult BLOOD_VST3_API comp_init(void *s, void *ctx) {
 
 static blood_tresult BLOOD_VST3_API comp_term(void *s) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)s;
+    vst3_set_handler_ref(d, NULL);
     vst3_lock(d);
     if (d->active) { blood_dsp_v1_deactivate(&d->handles); d->active = false; }
     if (d->handles.shared_handle || d->handles.audio_handle) {
@@ -501,6 +763,9 @@ static blood_tresult BLOOD_VST3_API comp_set_active(void *s, uint8_t state) {
 static blood_tresult BLOOD_VST3_API comp_set_state(void *s, void *state) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)s;
     if (!state) return BLOOD_K_INVALID_ARG;
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    vst3_clear_gui_echo_guards(d);
+#endif
     vst3_lock(d);
     if (!d->handles.shared_handle) { vst3_unlock(d); return BLOOD_K_INVALID_ARG; }
     BloodStreamV1 bs = { state, vst3_ibstream_read, NULL };
@@ -784,22 +1049,25 @@ static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data
             BloodIParamValueQueue *q = data->inputParameterChanges->vtbl->getParameterData(data->inputParameterChanges, i);
             if (!q || !q->vtbl) continue;
             uint32_t pid = q->vtbl->getParameterId(q);
-            const BloodParamMeta *pm = vst3_find_param(d->profile, pid);
-            if (!pm) continue;
+            int32_t pidx = vst3_find_param_index(d->profile, pid);
+            if (pidx < 0) continue;
+            const BloodParamMeta *pm = &d->profile->params[pidx];
             int32_t pts = q->vtbl->getPointCount(q);
             for (int32_t pi = 0; pi < pts && ev_count < VST3_MAX_EVENTS; ++pi) {
                 int32_t off = 0;
                 double norm = 0.0;
                 if (q->vtbl->getPoint(q, pi, &off, &norm) == BLOOD_K_OK) {
-                    if (norm < 0.0) norm = 0.0;
-                    if (norm > 1.0) norm = 1.0;
+                    double plain = vst3_norm_to_plain(pm, norm);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+                    if (vst3_should_filter_host_param_echo(d, (uint32_t)pidx, plain, false)) continue;
+#endif
                     BloodEventV1 *ev = &d->in_events[ev_count++];
                     memset(ev, 0, sizeof(*ev));
                     ev->kind = BLOOD_EVT_PARAM_VALUE;
                     ev->sample_offset = (off > 0) ? (uint32_t)off : 0u;
                     ev->target_id = pid;
                     ev->note_id = -1;
-                    ev->value = pm->min_val + norm * (pm->max_val - pm->min_val);
+                    ev->value = plain;
                 }
             }
         }
@@ -870,7 +1138,13 @@ static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data
 
     if (data->numSamples <= 0) {
         if (ev_count > 0u) {
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+            vst3_mark_host_params_active(d, d->in_events, ev_count, true);
+#endif
             blood_dsp_v1_flush(&d->handles, d->active ? 1u : 0u, d->in_events, ev_count);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+            vst3_mark_host_params_active(d, d->in_events, ev_count, false);
+#endif
         }
         return BLOOD_K_OK;
     }
@@ -949,7 +1223,13 @@ static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data
     bp.out_dropped_events = &out_drop;
 
     BloodFtzGuard ftz = blood_ftz_enter();
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    vst3_mark_host_params_active(d, d->in_events, ev_count, true);
+#endif
     int32_t rc = blood_dsp_v1_process(d->handles.audio_handle, &bp);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    vst3_mark_host_params_active(d, d->in_events, ev_count, false);
+#endif
     blood_ftz_leave(ftz);
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc < 0) {
         blood_dsp_v1_unstrand_after_trap(d->handles.audio_handle);
@@ -993,7 +1273,10 @@ static blood_tresult BLOOD_VST3_API ctrl_qi(void *s, const blood_tuid iid, void 
 static uint32_t      BLOOD_VST3_API ctrl_ar(void *s) { return inst_add_ref(from_ctrl(s)); }
 static uint32_t      BLOOD_VST3_API ctrl_rl(void *s) { return inst_release(from_ctrl(s)); }
 static blood_tresult BLOOD_VST3_API ctrl_init(void *s, void *ctx) { return comp_init(from_ctrl(s), ctx); }
-static blood_tresult BLOOD_VST3_API ctrl_term(void *s) { (void)s; return BLOOD_K_OK; }
+static blood_tresult BLOOD_VST3_API ctrl_term(void *s) {
+    vst3_set_handler_ref(from_ctrl(s), NULL);
+    return BLOOD_K_OK;
+}
 static blood_tresult BLOOD_VST3_API ctrl_set_comp_state(void *s, void *st) { return comp_set_state(from_ctrl(s), st); }
 static blood_tresult BLOOD_VST3_API ctrl_set_state(void *s, void *st) { (void)s; (void)st; return BLOOD_K_OK; }
 static blood_tresult BLOOD_VST3_API ctrl_get_state(void *s, void *st) { (void)s; (void)st; return BLOOD_K_OK; }
@@ -1020,21 +1303,11 @@ static blood_tresult BLOOD_VST3_API ctrl_pinfo(void *s, int32_t idx, BloodParame
 }
 
 static double BLOOD_VST3_API ctrl_n2p(void *s, uint32_t id, double norm) {
-    const BloodParamMeta *m = vst3_find_param(from_ctrl(s)->profile, id);
-    if (!m) return norm;
-    if (norm < 0.0) norm = 0.0;
-    if (norm > 1.0) norm = 1.0;
-    return m->min_val + norm * (m->max_val - m->min_val);
+    return vst3_norm_to_plain(vst3_find_param(from_ctrl(s)->profile, id), norm);
 }
 
 static double BLOOD_VST3_API ctrl_p2n(void *s, uint32_t id, double plain) {
-    const BloodParamMeta *m = vst3_find_param(from_ctrl(s)->profile, id);
-    if (!m) return plain;
-    double span = m->max_val - m->min_val;
-    double n = (span > 1e-12) ? ((plain - m->min_val) / span) : 0.0;
-    if (n < 0.0) n = 0.0;
-    if (n > 1.0) n = 1.0;
-    return n;
+    return vst3_plain_to_norm(vst3_find_param(from_ctrl(s)->profile, id), plain);
 }
 
 static blood_tresult BLOOD_VST3_API ctrl_v2s(void *s, uint32_t id, double norm, blood_char16 *out) {
@@ -1093,17 +1366,41 @@ static double BLOOD_VST3_API ctrl_get_norm(void *s, uint32_t id) {
 
 static blood_tresult BLOOD_VST3_API ctrl_set_norm(void *s, uint32_t id, double norm) {
     BloodDirectVst3 *d = from_ctrl(s);
-    if (!vst3_find_param(d->profile, id)) return BLOOD_K_INVALID_ARG;
-    double plain = ctrl_n2p(s, id, norm);
+    int32_t idx = vst3_find_param_index(d->profile, id);
+    if (idx < 0) return BLOOD_K_INVALID_ARG;
+    double plain = vst3_norm_to_plain(&d->profile->params[idx], norm);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    uint32_t u = (uint32_t)idx;
+    if (vst3_should_filter_host_param_echo(d, u, plain, true)) {
+        return BLOOD_K_OK;
+    }
+    if (d->gui_param_host_active && d->gui_param_host_val_bits) {
+        atomic_store_explicit(&d->gui_param_host_val_bits[u], vst3_f64_to_bits(plain), memory_order_release);
+        atomic_store_explicit(&d->gui_param_host_active[u], 1u, memory_order_release);
+    }
+#endif
     vst3_lock(d);
-    if (!d->handles.shared_handle) { vst3_unlock(d); return BLOOD_K_OK; }
+    if (!d->handles.shared_handle) {
+        vst3_unlock(d);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+        if (d->gui_param_host_active) {
+            atomic_store_explicit(&d->gui_param_host_active[u], 0u, memory_order_release);
+        }
+#endif
+        return BLOOD_K_OK;
+    }
     int32_t rc = blood_dsp_v1_param_set(d->handles.shared_handle, id, plain);
     vst3_unlock(d);
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    if (d->gui_param_host_active) {
+        atomic_store_explicit(&d->gui_param_host_active[u], 0u, memory_order_release);
+    }
+#endif
     return (rc == BLOOD_OK) ? BLOOD_K_OK : BLOOD_K_INTERNAL_ERR;
 }
 
 static blood_tresult BLOOD_VST3_API ctrl_set_handler(void *s, void *handler) {
-    from_ctrl(s)->comp_handler = handler;
+    vst3_set_handler_ref(from_ctrl(s), (BloodIComponentHandler *)handler);
     return BLOOD_K_OK;
 }
 
@@ -1111,8 +1408,16 @@ static void *BLOOD_VST3_API ctrl_create_view(void *s, const char *name) {
 #if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
     BloodDirectVst3 *d = from_ctrl(s);
     if (!name || strcmp(name, "editor") != 0 || !d->handles.shared_handle) return NULL;
-    BloodClapGuiMac *gui = blood_clap_gui_mac_create(
-        d->handles.shared_handle, &d->shared_mutex, d->profile->name, vst3_gui_midi_cb, d
+    BloodClapGuiMac *gui = blood_clap_gui_mac_create_ex(
+        d->handles.shared_handle,
+        &d->shared_mutex,
+        d->profile->name,
+        vst3_gui_midi_cb,
+        d,
+        d->gui_param_ids,
+        d->gui_param_ids ? d->profile->param_count : 0u,
+        vst3_gui_param_cb,
+        d
     );
     if (!gui) return NULL;
     BloodDirectPlugView *v = (BloodDirectPlugView *)calloc(1, sizeof(BloodDirectPlugView));
@@ -1122,6 +1427,11 @@ static void *BLOOD_VST3_API ctrl_create_view(void *s, const char *name) {
     v->owner = d;
     inst_add_ref(d);
     v->gui = gui;
+    (void)blood_clap_gui_mac_get_logical_size(gui, &v->logical_w, &v->logical_h);
+    if (!blood_clap_gui_mac_get_size(gui, &v->cur_w, &v->cur_h) || v->cur_w == 0u || v->cur_h == 0u) {
+        v->cur_w = v->logical_w;
+        v->cur_h = v->logical_h;
+    }
     return v;
 #else
     (void)s; (void)name;
@@ -1306,6 +1616,27 @@ static blood_tresult BLOOD_VST3_API fac_create(void *s, const char *cid, const c
     d->event_out_active = d->profile->has_note_out;
 #if !defined(_WIN32)
     pthread_mutex_init(&d->shared_mutex, NULL);
+#endif
+#if defined(__APPLE__) && defined(BLOOD_DIRECT_VST3_HAS_GUI)
+    if (d->profile->param_count > 0u) {
+        uint32_t pc = d->profile->param_count;
+        d->gui_param_ids             = (uint32_t *)calloc(pc, sizeof(uint32_t));
+        d->gui_param_gesturing       = (atomic_uint *)calloc(pc, sizeof(atomic_uint));
+        d->gui_param_echo_armed      = (atomic_uint *)calloc(pc, sizeof(atomic_uint));
+        d->gui_param_ctrl_echo_armed = (atomic_uint *)calloc(pc, sizeof(atomic_uint));
+        d->gui_param_host_active     = (atomic_uint *)calloc(pc, sizeof(atomic_uint));
+        d->gui_param_last_ui_bits    = (_Atomic uint64_t *)calloc(pc, sizeof(_Atomic uint64_t));
+        d->gui_param_host_val_bits   = (_Atomic uint64_t *)calloc(pc, sizeof(_Atomic uint64_t));
+        if (!d->gui_param_ids || !d->gui_param_gesturing || !d->gui_param_echo_armed
+            || !d->gui_param_ctrl_echo_armed || !d->gui_param_host_active
+            || !d->gui_param_last_ui_bits || !d->gui_param_host_val_bits) {
+            inst_release(d);
+            return BLOOD_K_INTERNAL_ERR;
+        }
+        for (uint32_t i = 0u; i < pc; ++i) {
+            d->gui_param_ids[i] = d->profile->params[i].id;
+        }
+    }
 #endif
     blood_tresult r = inst_qi(d, (const uint8_t *)iid, obj);
     inst_release(d);

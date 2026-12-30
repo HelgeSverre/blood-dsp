@@ -24,6 +24,10 @@
 #include "blood_dsp_v1.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+#include <dlfcn.h>
+#include "direct_auv2_ui_bridge.h"
+#endif
 
 #include <math.h>
 #include <pthread.h>
@@ -173,6 +177,45 @@ static void dau_push_ring_event(DirectAu2Instance *au, const BloodEventV1 *ev) {
     }
 }
 
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+void *BloodDirectAuv2Factory(const AudioComponentDescription *inDesc);
+
+static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, UInt32 offset);
+
+static void dau_ui_midi_push(void *ctx, uint8_t status, uint8_t d1, uint8_t d2) {
+    DirectAu2Instance *au = (DirectAu2Instance *)ctx;
+    if (!au) return;
+    (void)dau_midi_event(au, (UInt32)status, (UInt32)d1, (UInt32)d2, 0u);
+}
+
+static CFURLRef dau_copy_bundle_url(void) {
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr((const void *)BloodDirectAuv2Factory, &dli) != 0 && dli.dli_fname) {
+        const char *marker = strstr(dli.dli_fname, "/Contents/MacOS/");
+        if (marker && marker > dli.dli_fname) {
+            size_t len = (size_t)(marker - dli.dli_fname);
+            CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+                kCFAllocatorDefault,
+                (const UInt8 *)dli.dli_fname,
+                (CFIndex)len,
+                true
+            );
+            if (url) return url;
+        }
+    }
+    char bid[256];
+    snprintf(bid, sizeof(bid), "%s.direct", kBloodPlugins[0].id ? kBloodPlugins[0].id : "com.blooddsp.plugin");
+    CFStringRef cfBid = CFStringCreateWithCString(kCFAllocatorDefault, bid, kCFStringEncodingUTF8);
+    if (cfBid) {
+        CFBundleRef bundle = CFBundleGetBundleWithIdentifier(cfBid);
+        CFRelease(cfBid);
+        if (bundle) return CFBundleCopyBundleURL(bundle);
+    }
+    return NULL;
+}
+#endif
+
 /* --- Core AudioUnit Selector Methods --- */
 static OSStatus dau_initialize(void *self) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
@@ -298,6 +341,16 @@ static OSStatus dau_get_prop_info(
             if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             sz = sizeof(SInt32); wr = true; break;
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+        case kAudioUnitProperty_CocoaUI:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (elem != 0u) return kAudioUnitErr_InvalidElement;
+            sz = sizeof(AudioUnitCocoaViewInfo); wr = false; break;
+        case kBloodDirectAuUiBridgeProp:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (elem != 0u) return kAudioUnitErr_InvalidElement;
+            sz = sizeof(BloodDirectAuUiBridge); wr = false; break;
+#endif
         default:
             return kAudioUnitErr_InvalidProperty;
     }
@@ -485,6 +538,42 @@ static OSStatus dau_get_prop(
             *(SInt32 *)outData = au->midi_protocol;
             *ioSize = sizeof(SInt32);
             return noErr;
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+        case kAudioUnitProperty_CocoaUI: {
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (elem != 0u) return kAudioUnitErr_InvalidElement;
+            if (*ioSize < sizeof(AudioUnitCocoaViewInfo)) return kAudioUnitErr_InvalidPropertyValue;
+            CFURLRef bundleUrl = dau_copy_bundle_url();
+            CFStringRef clsName = CFStringCreateWithCString(
+                kCFAllocatorDefault, BLOOD_DAU_FACTORY_CLS_NAME, kCFStringEncodingUTF8
+            );
+            if (!bundleUrl || !clsName) {
+                if (bundleUrl) CFRelease(bundleUrl);
+                if (clsName) CFRelease(clsName);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            AudioUnitCocoaViewInfo *info = (AudioUnitCocoaViewInfo *)outData;
+            info->mCocoaAUViewBundleLocation = bundleUrl;
+            info->mCocoaAUViewClass[0] = clsName;
+            *ioSize = sizeof(AudioUnitCocoaViewInfo);
+            return noErr;
+        }
+        case kBloodDirectAuUiBridgeProp: {
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (elem != 0u) return kAudioUnitErr_InvalidElement;
+            if (*ioSize < sizeof(BloodDirectAuUiBridge)) return kAudioUnitErr_InvalidPropertyValue;
+            if (!au->handles.shared_handle) return kAudioUnitErr_Uninitialized;
+            BloodDirectAuUiBridge *br = (BloodDirectAuUiBridge *)outData;
+            br->shared_handle = au->handles.shared_handle;
+            br->shared_mutex  = &au->shared_mutex;
+            br->plugin_index  = au->plugin_index;
+            br->profile       = au->profile;
+            br->midi_push_fn  = dau_ui_midi_push;
+            br->midi_push_ctx = au;
+            *ioSize = sizeof(BloodDirectAuUiBridge);
+            return noErr;
+        }
+#endif
         case kAudioUnitProperty_ClassInfo: {
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
