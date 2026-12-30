@@ -36,6 +36,12 @@ export const BLOOD_DRAW_SCALE         = 16;
 export const BLOOD_DRAW_SET_OPACITY   = 17;
 export const BLOOD_DRAW_FILL_PATTERN  = 18;
 export const BLOOD_DRAW_REGISTER_FONT = 19;
+export const BLOOD_DRAW_REGISTER_IMAGE = 20;
+export const BLOOD_DRAW_IMAGE          = 21;
+
+export const BLOOD_IMAGE_MAX_SLOTS = 64;
+export const BLOOD_IMAGE_SLOT_MASK = 0x3f;
+export const BLOOD_IMAGE_NEAREST   = 1 << 8;
 
 export const BLOOD_PATTERN_SCANLINES  = 0;
 export const BLOOD_PATTERN_DIAGONAL   = 1;
@@ -154,13 +160,19 @@ function drawPatternRect(ctx, x, y, w, h, radius, bottomOnly, fgColor, bgColor, 
 
 const UTF8_DECODER = new TextDecoder("utf-8");
 const UTF8_ENCODER = new TextEncoder();
+const RGBA_CACHE = new Map();
 
 function rgbaCss(packed) {
-  const r = packed & 0xff;
-  const g = (packed >>> 8) & 0xff;
-  const b = (packed >>> 16) & 0xff;
-  const a = ((packed >>> 24) & 0xff) / 255;
-  return `rgba(${r},${g},${b},${a.toFixed(4)})`;
+  const key = packed >>> 0;
+  let css = RGBA_CACHE.get(key);
+  if (css !== undefined) return css;
+  const r = key & 0xff;
+  const g = (key >>> 8) & 0xff;
+  const b = (key >>> 16) & 0xff;
+  const a = ((key >>> 24) & 0xff) / 255;
+  css = `rgba(${r},${g},${b},${a.toFixed(4)})`;
+  if (RGBA_CACHE.size < 1024) RGBA_CACHE.set(key, css);
+  return css;
 }
 
 function addRoundedRectPath(ctx, x, y, w, h, radius, bottomOnly) {
@@ -291,6 +303,101 @@ function drawTextCmd(ctx, flags, c0, x, y, size, tracking, str) {
     ctx.fillText(chars[i], cx, y);
     cx += widths[i] + tracking;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Registered bitmap images (BLOOD_DRAW_REGISTER_IMAGE / BLOOD_DRAW_IMAGE)
+// ---------------------------------------------------------------------------
+
+const IMAGE_SLOTS = new Array(BLOOD_IMAGE_MAX_SLOTS).fill(null);
+const IMAGE_TINT_CACHE = 4;
+let imageAssetBaseUrl = "";
+let imagesVersion = 0;
+
+/**
+ * Sets the URL that image asset names (the `"assets"` paths from `plugin.json`) are resolved
+ * against. Absolute and `data:` / `blob:` names are used as they are.
+ */
+export function setBloodAssetBaseUrl(url) {
+  imageAssetBaseUrl = url ? String(url) : "";
+}
+
+/** Increments each time an image finishes loading, so hosts know to repaint. */
+export function bloodImagesVersion() {
+  return imagesVersion;
+}
+
+function resolveAssetUrl(name) {
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(name) || !imageAssetBaseUrl) return name;
+  return imageAssetBaseUrl.replace(/\/?$/, "/") + name;
+}
+
+function registerImage(slot, name) {
+  const cur = IMAGE_SLOTS[slot];
+  if (cur && cur.name === name) return;
+  const entry = { name, img: null, tints: [] };
+  IMAGE_SLOTS[slot] = entry;
+  if (typeof Image === "undefined") return;
+  const img = new Image();
+  img.decoding = "async";
+  img.onload = () => {
+    if (IMAGE_SLOTS[slot] === entry) {
+      entry.img = img;
+      imagesVersion++;
+    }
+  };
+  img.src = resolveAssetUrl(name);
+}
+
+/** Returns the image multiplied by `rgb` (0xBBGGRR), baked into a cached offscreen canvas. */
+function tintedImage(entry, rgb) {
+  for (const t of entry.tints) {
+    if (t.rgb === rgb) return t.canvas;
+  }
+  const w = entry.img.naturalWidth, h = entry.img.naturalHeight;
+  const canvas = typeof OffscreenCanvas !== "undefined"
+    ? new OffscreenCanvas(w, h)
+    : Object.assign(document.createElement("canvas"), { width: w, height: h });
+  const tc = canvas.getContext("2d");
+  tc.drawImage(entry.img, 0, 0);
+  tc.globalCompositeOperation = "multiply";
+  tc.fillStyle = `rgb(${rgb & 0xff}, ${(rgb >>> 8) & 0xff}, ${(rgb >>> 16) & 0xff})`;
+  tc.fillRect(0, 0, w, h);
+  tc.globalCompositeOperation = "destination-in";
+  tc.drawImage(entry.img, 0, 0);
+  if (entry.tints.length >= IMAGE_TINT_CACHE) entry.tints.shift();
+  entry.tints.push({ rgb, canvas });
+  return canvas;
+}
+
+function drawImageCmd(ctx, flags, color0, x, y, w, h, u0, v0, u1, v1) {
+  const entry = IMAGE_SLOTS[flags & BLOOD_IMAGE_SLOT_MASK];
+  if (!entry || !entry.img || w === 0 || h === 0) return;
+  const iw = entry.img.naturalWidth, ih = entry.img.naturalHeight;
+  if (iw === 0 || ih === 0) return;
+
+  // Normalize negative sizes into a positive rect with flipped source coordinates
+  if (w < 0) { x += w; w = -w; [u0, u1] = [u1, u0]; }
+  if (h < 0) { y += h; h = -h; [v0, v1] = [v1, v0]; }
+  const flipX = u1 < u0, flipY = v1 < v0;
+  const su0 = Math.min(u0, u1), su1 = Math.max(u0, u1);
+  const sv0 = Math.min(v0, v1), sv1 = Math.max(v0, v1);
+
+  const rgb = color0 & 0x00ffffff;
+  const alpha = ((color0 >>> 24) & 0xff) / 255;
+  const src = rgb === 0x00ffffff ? entry.img : tintedImage(entry, rgb);
+
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.imageSmoothingEnabled = (flags & BLOOD_IMAGE_NEAREST) === 0;
+  ctx.imageSmoothingQuality = "high";
+  if (flipX || flipY) {
+    ctx.translate(x + w * 0.5, y + h * 0.5);
+    ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+    ctx.translate(-(x + w * 0.5), -(y + h * 0.5));
+  }
+  ctx.drawImage(src, su0 * iw, sv0 * ih, (su1 - su0) * iw, (sv1 - sv0) * ih, x, y, w, h);
+  ctx.restore();
 }
 
 /**
@@ -434,6 +541,15 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
           color0, color1, u0, gx0, strokeW
         );
         break;
+      case BLOOD_DRAW_REGISTER_IMAGE:
+        if (textBytes && u1 > 0 && u0 + u1 <= textLen) {
+          const name = UTF8_DECODER.decode(textBytes.subarray(u0, u0 + u1));
+          registerImage(flags & BLOOD_IMAGE_SLOT_MASK, name);
+        }
+        break;
+      case BLOOD_DRAW_IMAGE:
+        drawImageCmd(ctx, flags, color0, x, y, w, h, gx0, gy0, gx1, gy1);
+        break;
       case BLOOD_DRAW_REGISTER_FONT:
         if (textBytes && u1 > 0 && u0 + u1 <= textLen) {
           const slot = flags & 0x0f;
@@ -470,6 +586,9 @@ export class BloodCanvas2DHost {
     this._syxCap = opts.syxCap || 65536;
     this._namesCap = 4096;
     this._ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    // Base URL for `Canvas2D.register_image` asset names (the plugin.json "assets" paths)
+    if (opts.assetBaseUrl) setBloodAssetBaseUrl(opts.assetBaseUrl);
+    this._imagesVersion = bloodImagesVersion();
 
     if (typeof this.ex.__wasm_call_ctors === "function") this.ex.__wasm_call_ctors();
     if (this.ex.blood_dsp_v1_module_init() !== 1) {
@@ -532,6 +651,14 @@ export class BloodCanvas2DHost {
     this._lastDownTime = 0;
     this._lastDownX = -100;
     this._lastDownY = -100;
+    this._wheelDelta = 0;
+    this._wheelX = 0;
+    this._wheelY = 0;
+    this._wheelMods = 0;
+    this._hoverPending = false;
+    this._hoverX = 0;
+    this._hoverY = 0;
+    this._hoverMods = 0;
     this._raf = 0;
     this._lastTickMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     this.lastCmdCount = 0;
@@ -563,7 +690,7 @@ export class BloodCanvas2DHost {
   }
 
   _mods(ev) {
-    return (ev.shiftKey ? 1 : 0) | (ev.altKey ? 2 : 0) | ((ev.metaKey || ev.ctrlKey) ? 4 : 0);
+    return (ev.shiftKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.altKey ? 4 : 0) | (ev.metaKey ? 8 : 0);
   }
 
   _syncParams(silent = false) {
@@ -810,6 +937,11 @@ export class BloodCanvas2DHost {
     if (this.canvas) {
       this.canvas.style.cursor = CURSOR_CSS[cur < CURSOR_CSS.length ? cur : 0];
     }
+    // Images load asynchronously: repaint once more when one has arrived
+    if (this._imagesVersion !== bloodImagesVersion()) {
+      this._imagesVersion = bloodImagesVersion();
+      force = true;
+    }
     if (changed > 0 || force) {
       const cmdsLen = dv.getUint32(this._cmdsLenPtr, true);
       const segsLen = dv.getUint32(this._segsLenPtr, true);
@@ -829,7 +961,23 @@ export class BloodCanvas2DHost {
     return changed;
   }
 
+  _flushWheel() {
+    if (this._wheelDelta === 0) return;
+    const d = this._wheelDelta;
+    this._wheelDelta = 0;
+    this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_SCROLL, this._wheelX, this._wheelY, d, this._wheelMods);
+    this._afterInteraction();
+  }
+
+  _flushHover() {
+    if (!this._hoverPending) return;
+    this._hoverPending = false;
+    this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_MOVE, this._hoverX, this._hoverY, 0, this._hoverMods);
+  }
+
   tick(dtMs) {
+    this._flushHover();
+    this._flushWheel();
     if (typeof this.ex.blood_dsp_v1_hw_tick === "function") {
       this.ex.blood_dsp_v1_hw_tick(this.sharedHandle, dtMs);
     }
@@ -882,11 +1030,17 @@ export class BloodCanvas2DHost {
 
     c.addEventListener("pointermove", (ev) => {
       const { x, y } = this._coords(ev);
-      const kind = this._pointerDown ? BLOOD_PTR_DRAG : BLOOD_PTR_MOVE;
-      this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, kind, x, y, 0, this._mods(ev));
       if (this._pointerDown) {
+        this._hoverPending = false;
+        this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_DRAG, x, y, 0, this._mods(ev));
         this._afterInteraction();
+      } else if (this._raf) {
+        this._hoverPending = true;
+        this._hoverX = x;
+        this._hoverY = y;
+        this._hoverMods = this._mods(ev);
       } else {
+        this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_MOVE, x, y, 0, this._mods(ev));
         this.renderNow(false);
       }
     }, sig);
@@ -901,6 +1055,7 @@ export class BloodCanvas2DHost {
 
     c.addEventListener("pointerleave", (ev) => {
       if (this._pointerDown) return;
+      this._hoverPending = false;
       this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_LEAVE, -1, -1, 0, this._mods(ev));
       this.renderNow(false);
     }, sig);
@@ -909,14 +1064,38 @@ export class BloodCanvas2DHost {
 
     c.addEventListener("wheel", (ev) => {
       ev.preventDefault();
-      const { x, y } = this._coords(ev);
-      this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_SCROLL, x, y, -ev.deltaY * 0.05, this._mods(ev));
-      this._afterInteraction();
+      const r = c.getBoundingClientRect();
+      const x = r.width > 0 ? ((ev.clientX - r.left) / r.width) * this.logicalW : 0;
+      const y = r.height > 0 ? ((ev.clientY - r.top) / r.height) * this.logicalH : 0;
+      let dyPx = ev.deltaY;
+      if (ev.deltaMode === 1) dyPx *= 24;
+      else if (ev.deltaMode === 2) dyPx *= this.logicalH * 0.8;
+      const scaleY = r.height > 0 ? (this.logicalH / r.height) : 1;
+      // Match macOS NSEvent.scrollingDeltaY (1:1 logical pixels, positive = scroll up)
+      this._wheelDelta += -dyPx * scaleY;
+      this._wheelX = x;
+      this._wheelY = y;
+      this._wheelMods = this._mods(ev);
+      if (!this._raf) {
+        this._flushWheel();
+      }
     }, sig ? { passive: false, signal: this._ac.signal } : { passive: false });
 
     c.addEventListener("keydown", (ev) => {
       if (typeof this.ex.blood_dsp_v1_gui_key !== "function") return;
-      if (ev.metaKey || ev.ctrlKey) return;
+      if (ev.metaKey || ev.ctrlKey) {
+        const lower = ev.key.length === 1 ? ev.key.toLowerCase() : "";
+        if (lower !== "z" && lower !== "y") return;
+        const consumed = this.ex.blood_dsp_v1_gui_key(
+          this.sharedHandle, BLOOD_KEY_CHAR, ev.key.charCodeAt(0), this._mods(ev)
+        );
+        if (consumed > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this._afterInteraction();
+        }
+        return;
+      }
       let kind = -1;
       let cp = 0;
       if (ev.key === "Backspace") kind = BLOOD_KEY_BACKSPACE;

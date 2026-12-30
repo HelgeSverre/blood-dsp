@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to **Blood DSP** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Canvas bitmap images:** `Canvas2D.register_image(slot, name)` and `Canvas2D.draw_image(slot, rect, tint)` / `draw_image_region` (opcodes `BLOOD_DRAW_REGISTER_IMAGE = 20`, `BLOOD_DRAW_IMAGE = 21`) draw PNG/JPEG images under the current transform, clip and opacity, with a multiply tint, normalized source sub-rects and optional nearest-neighbour sampling. Implemented in the macOS Metal and CoreGraphics backends, iOS, Linux (Cairo, PNG only), Windows (Direct2D + WIC) and the web runtime.
+- **Plugin-embedded assets:** `plugin.json` takes an `"assets"` list of image and font files. `tools/embed_assets.py` compiles them into a per-plugin `blood_plugin_assets.h`, wired into `just build`, the standalone recipes, `blood-dsp bundle` and the direct VST3/AUv2/AUv3 scripts. `register_image` and `register_font` (macOS, iOS, Windows) resolve names against the embedded table first, then the file system, then `$BLOOD_DSP_ASSET_DIR`. The web runtime loads the same names relative to `assetBaseUrl`.
+- **Reverberb editor on the original artwork:** `examples/reverberb` is now a port of the original 1672 x 1008 comic editor, drawn from the original bitmap layers and three-plate `KA-DOOOOM!!` type with its Noto Sans labels.
+- **Cross-platform `blood-dsp bundle`:** Added Linux `vst3` (`.vst3/Contents/<arch>-linux/<Name>.so` + `moduleinfo.json`, optional X11/Cairo/Pango GUI) & `standalone`, and Windows `clap` (`.clap` DLL), `vst3` (`.vst3/Contents/x86_64-win/<Name>.vst3` + `moduleinfo.json`), and `standalone` (optional Direct2D/DirectWrite GUI) targets.
+- **Direct VST3 `IPlugView` GUI on Windows & Linux:** Wired `kPlatformTypeHWND` (Direct2D/DirectWrite) and `kPlatformTypeX11EmbedWindowID` (X11/Cairo/Pango) into `shims/direct_vst3/direct_vst3_shim.c`.
+- **Windows DirectWrite embedded OFL fonts:** Loaded `blood_default_fonts.h` in-memory via `IDWriteFactory5::CreateInMemoryFontFileLoader` + `IDWriteFontSetBuilder1` with automatic system-font fallback.
+- **Windows UIA & Linux AT-SPI accessibility bridges:** Added `shims/clap_entry/blood_clap_a11y_win32.h` (`WM_GETOBJECT` / `IRawElementProviderSimple` + `IRangeValueProvider` + `IToggleProvider`) and `shims/clap_entry/blood_clap_a11y_linux.h` (keyboard parameter focus + AT-SPI2/D-Bus announcements).
+- **Starter Undo/Redo shortcuts:** Wired `Cmd+Z` / `Ctrl+Z` (undo) and `Cmd+Shift+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` (redo) via `gui_key` and `UndoStack` into `blood-dsp new --gui` and its starter test suite.
+- **Redesigned WebAssembly Playground:** Upgraded `shims/web/runtime/canvas-demo.html` with studio console styling, WAI-ARIA `tablist` + `toolbar` keyboard navigation, URL deep-linking (`#plugin`), and persistent WebAudio switching.
+- **OSS repository infrastructure:** Added `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue templates, and hardened macOS/Linux/Windows CI (`/W3 /WX`, live x64 MXCSR + Direct2D WIC offscreen smoke test, consumer installer smoke checks).
+
+### Fixed
+- **Metal path sharpness under magnification:** paths drawn under a transform that scales up by more than 4x were rasterized at 4x and stretched. They now rasterize at the transformed resolution, and the anti-aliasing margin no longer inflates tiles for paths authored in unit space.
+
+## [0.1.0] — 2026-12-30
+
+### Added
+- **Pure `caps: []` Blood DSP SDK (`packages/`):**
+  - `blood_dsp_core`: Real-time primitives (`@budget(max_heap_allocs: 0)`), FTZ/DAZ denormal guard, oscillators, filters, envelopes, FFT, dynamics, stereo imaging, delay/reverb, and modular routing.
+  - `blood_dsp_params`: Lock-free `ParamStore` (with atomic `generation()` counter), `ParamSpec`, formatting/parsing, CRC-32 framed `"BDSP"` state serialization, and `UndoStack`.
+  - `blood_dsp_midi`: MIDI 1.0, MIDI 2.0 UMP, MPE, and SysEx framing/routing.
+  - `blood_dsp_ui`: Cross-platform Tier-2 `Canvas2D` retained draw stream (`BloodDrawCmdV1`), widgets, embedded OFL typography, and semantic accessibility (`blood_dsp_ui.a11y`).
+  - `blood_dsp_cabi` & `blood_dsp_test`: Trap-safe C ABI v1 boundary (`BLOOD_OK == 1`) and offline DSP/RT test harness.
+- **Zero-FFI developer CLI (`blood-dsp`) & installers:**
+  - macOS/Linux (`scripts/install.sh`) and Windows PowerShell (`scripts/install.ps1`) one-line installers.
+  - `blood-dsp new <name> --archetype <fx|synth|midi-fx|hw-editor> [--gui]` scaffolding pure `caps: []` plugins with starter unit tests and automatic ephemeral C-ABI entry synthesis (`tools/gen_entry_blood.py`).
+  - `blood-dsp bundle`, `lint-rt`, `test`, `validate`, `install`, `preview --web`, `doctor`, and `update`.
+- **Multi-format native & web deployment:** CLAP, Direct VST3 (no GPL/Steinberg SDK required), Direct AUv2, AUv3 (macOS + iOS/iPadOS), LV2, Standalone (`miniaudio`), zero-import `wasm32-unknown` (`AudioWorklet` + `SharedArrayBuffer` / `MessagePort`), WAM 2.0, and WCLAP32.
+- **9 Reference Plugins (`examples/`):** Bloody, JT-4000 Micro Hardware Editor, Awakth, NineOhNine, Reverberb, Pathogen FX, Pathogen ARP, Spectral Afterimage, and Rack.
+- **Verified across macOS, Linux (Ubuntu 24.04), and Windows (MSVC `/W3 /WX`)** including Ableton Live, Bitwig Studio, FL Studio, iOS Simulator, `clap-validator`, `pluginval` (strictness 10), `auval -strict`, and `sord_validate`.
+
+[Unreleased]: https://github.com/HelgeSverre/blood-dsp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.1.0

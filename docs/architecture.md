@@ -88,12 +88,12 @@ Plugins author UI logic once in pure `caps: []` Blood (`blood_dsp_ui`), never ca
 
 ### Tier-2 Native Vector Canvas (`blood_dsp_ui.canvas` — Active Default)
 
-1. Pure Blood emits a flat, pointer-free command stream of 72-byte `BloodDrawCmdV1` commands (20 opcodes `0..19`: save/restore, rounded-rect clip/fill/stroke incl. bottom-only corners, circles, lines, arcs, cubic/quadratic Bezier paths, shadows, 2D affine transforms, group opacity layers, tiled procedural patterns, CoreText/DirectWrite/Pango/Web text across 11 embedded SIL OFL fonts + 4 user font slots), 28-byte `BloodPathSegV1` path segments, and a UTF-8 text buffer.
+1. Pure Blood emits a flat, pointer-free command stream of 72-byte `BloodDrawCmdV1` commands (22 opcodes `0..21`: save/restore, rounded-rect clip/fill/stroke incl. bottom-only corners, circles, lines, arcs, cubic/quadratic Bezier paths, shadows, 2D affine transforms, group opacity layers, tiled procedural patterns, tinted PNG/JPEG images from plugin-embedded assets, CoreText/DirectWrite/Pango/Web text across 11 embedded SIL OFL fonts + 4 user font slots), 28-byte `BloodPathSegV1` path segments, and a UTF-8 text buffer.
 2. Platform backends replay the identical command stream at native HiDPI/Retina resolution:
    - **macOS Metal GPU (default):** `shims/ui_native/blood_ui_metal.{h,m}` + `blood_ui_shaders.metal` (`CAMetalLayer`, analytical SDF instanced shaders, 2048×2048 glyph atlas, 4096×4096 128-row best-fit shelf-packed Bezier path atlas, `1` draw call per frame: `1.12–3.35 ms` at 2× Retina). Set `BLOOD_UI_BACKEND=cg` (or nil Metal device) for automatic **CoreGraphics + CoreText** fallback (`blood_ui_macos.m`).
    - **iOS / iPadOS:** `shims/auv3/BloodAuv3View_iOS.mm` (UIKit + CoreGraphics + CoreText + touch scaling).
-   - **Windows:** `shims/ui_native/blood_ui_win32.cpp` + `shims/clap_entry/blood_clap_gui_win32.cpp` (Direct2D + DirectWrite, MSVC native).
-   - **Linux:** `shims/ui_native/blood_ui_linux.c` + `shims/clap_entry/blood_clap_gui_linux.c` (X11 + Cairo + Pango, verified under Ubuntu 24.04 Docker + UBSan).
+   - **Windows:** `shims/ui_native/blood_ui_win32.cpp` + `shims/clap_entry/blood_clap_gui_win32.cpp` + `shims/clap_entry/blood_clap_a11y_win32.h` (Direct2D + DirectWrite `IDWriteFactory5` embedded OFL fonts + UIA accessibility, MSVC `/W3 /WX` native).
+   - **Linux:** `shims/ui_native/blood_ui_linux.c` + `shims/clap_entry/blood_clap_gui_linux.c` + `shims/clap_entry/blood_clap_a11y_linux.h` (X11 + Cairo + Pango + keyboard & AT-SPI2/D-Bus accessibility, verified under Ubuntu 24.04 Docker + UBSan).
    - **Web:** `shims/web/runtime/blood-canvas2d.js` (HTML5 Canvas2D at native `devicePixelRatio` with live bidirectional `AudioWorklet` param/state/MIDI/`rt-blob` sync).
 3. All macOS views allocate unique `NSView` / `NSTimer` / `NSAccessibilityElement` classes via `objc_allocateClassPair` at load time (zero static `@implementation` classes), eliminating multi-plugin Objective-C class collisions inside DAWs.
 

@@ -6,6 +6,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 
 #include "blood_clap_gui_win32.h"
 #include "blood_dsp_v1.h"
@@ -24,9 +27,12 @@
 #define WIN_GUI_MAX_TEXT 65536u
 #define WIN_GUI_TIMER_ID 101u
 
+class BloodWinA11yRoot;
+
 struct BloodClapGuiWin {
     uint64_t                shared_handle;
     CRITICAL_SECTION       *shared_cs;
+    char                    plugin_name[128];
     uint32_t                logical_w;
     uint32_t                logical_h;
     uint32_t                cur_w;
@@ -50,6 +56,7 @@ struct BloodClapGuiWin {
     HWND                    hwnd;
     BloodWinCanvasCtx      *canvas_ctx;
     ID2D1HwndRenderTarget  *rt;
+    BloodWinA11yRoot       *a11y_root;
 
     BloodDrawCmdV1         *cmds;
     BloodPathSegV1         *segs;
@@ -201,6 +208,9 @@ static bool gui_rebuild_frame(BloodClapGuiWin *g) {
     return false;
 }
 
+/* Native Windows UI Automation (UIA) accessibility bridge */
+#include "blood_clap_a11y_win32.h"
+
 static void gui_ensure_rt(BloodClapGuiWin *g) {
     if (!g || !g->hwnd || g->rt || !g->canvas_ctx) return;
     ID2D1Factory *fac = blood_win_canvas_d2d_factory(g->canvas_ctx);
@@ -241,11 +251,30 @@ static void gui_paint(BloodClapGuiWin *g) {
     }
 }
 
+#ifdef BLOOD_UI_KEY_INPUT
+static bool gui_dispatch_key_event(BloodClapGuiWin *g, HWND hwnd, uint32_t kind, uint32_t codepoint, uint32_t mods) {
+    gui_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int32_t consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, codepoint, mods);
+    gui_snapshot_params_locked(g, g->post_param_vals);
+    gui_drain_midi_locked(g);
+    gui_unlock(g);
+    gui_emit_param_diffs(g, false, 0u);
+    if (consumed > 0) {
+        if (gui_rebuild_frame(g)) { InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd); }
+        return true;
+    }
+    return false;
+}
+#endif
+
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     BloodClapGuiWin *g = reinterpret_cast<BloodClapGuiWin *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!g) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
+        case WM_GETOBJECT:
+            return blood_win_a11y_handle_getobject(g, hwnd, wParam, lParam);
         case WM_PAINT: {
             PAINTSTRUCT ps;
             BeginPaint(hwnd, &ps);
@@ -260,6 +289,48 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_KEYDOWN: {
+            uint32_t mods = win_mods();
+#ifdef BLOOD_UI_KEY_INPUT
+            uint32_t kind = UINT32_MAX;
+            uint32_t cp = 0u;
+            switch (wParam) {
+                case VK_BACK:   kind = BLOOD_KEY_BACKSPACE; break;
+                case VK_RETURN: kind = BLOOD_KEY_ENTER; break;
+                case VK_ESCAPE: kind = BLOOD_KEY_ESCAPE; break;
+                case VK_UP:     kind = BLOOD_KEY_UP; break;
+                case VK_DOWN:   kind = BLOOD_KEY_DOWN; break;
+                case VK_LEFT:   kind = BLOOD_KEY_LEFT; break;
+                case VK_RIGHT:  kind = BLOOD_KEY_RIGHT; break;
+                case VK_TAB:    kind = BLOOD_KEY_TAB; break;
+                case VK_DELETE: kind = BLOOD_KEY_DELETE; break;
+                case VK_HOME:   kind = BLOOD_KEY_HOME; break;
+                case VK_END:    kind = BLOOD_KEY_END; break;
+                default:
+                    if ((mods & ((1u << 1) | (1u << 3))) != 0u && wParam >= 'A' && wParam <= 'Z') {
+                        kind = BLOOD_KEY_CHAR;
+                        cp = (uint32_t)((mods & 1u) ? wParam : (wParam + 32));
+                    }
+                    break;
+            }
+            if (kind != UINT32_MAX && gui_dispatch_key_event(g, hwnd, kind, cp, mods)) {
+                return 0;
+            }
+#endif
+            if (blood_win_a11y_handle_keydown(g, wParam, mods)) {
+                return 0;
+            }
+            break;
+        }
+        case WM_CHAR: {
+#ifdef BLOOD_UI_KEY_INPUT
+            uint32_t cp = (uint32_t)wParam;
+            if (cp >= 32u && cp != 127u && gui_dispatch_key_event(g, hwnd, BLOOD_KEY_CHAR, cp, win_mods())) {
+                return 0;
+            }
+#endif
+            break;
+        }
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
             if (g->dragging) {
@@ -429,12 +500,16 @@ BloodClapGuiWin *blood_clap_gui_win_create_ex(
     BloodClapGuiParamFn  param_cb,
     void                *param_user_data
 ) {
-    (void)plugin_name;
     ensure_win_class();
     BloodClapGuiWin *g = new BloodClapGuiWin();
     std::memset(g, 0, sizeof(*g));
     g->shared_handle   = shared_handle;
     g->shared_cs       = static_cast<CRITICAL_SECTION *>(shared_mutex);
+    if (plugin_name && plugin_name[0] != '\0') {
+        std::snprintf(g->plugin_name, sizeof(g->plugin_name), "%s", plugin_name);
+    } else {
+        std::snprintf(g->plugin_name, sizeof(g->plugin_name), "%s", "Blood DSP Plugin");
+    }
     g->midi_cb         = midi_cb;
     g->midi_user_data  = midi_user_data;
     g->param_cb        = param_cb;
@@ -449,7 +524,7 @@ BloodClapGuiWin *blood_clap_gui_win_create_ex(
     g->cur_w = g->logical_w;
     g->cur_h = g->logical_h;
 
-    if (param_cb && param_count > 0u) {
+    if (param_count > 0u) {
         g->param_count     = param_count;
         g->param_ids       = static_cast<uint32_t *>(std::calloc(param_count, sizeof(uint32_t)));
         g->last_param_vals = static_cast<double *>(std::calloc(param_count, sizeof(double)));
@@ -489,6 +564,11 @@ void blood_clap_gui_win_set_context_menu_cb(
 void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
     if (!g) return;
     gui_end_all_gestures(g);
+    if (g->a11y_root) {
+        g->a11y_root->Detach();
+        g->a11y_root->Release();
+        g->a11y_root = nullptr;
+    }
     if (g->hwnd) {
         KillTimer(g->hwnd, WIN_GUI_TIMER_ID);
         DestroyWindow(g->hwnd);
@@ -549,9 +629,10 @@ bool blood_clap_gui_win_set_parent(BloodClapGuiWin *g, void *parent_hwnd) {
     g->cur_w = (uint32_t)pw;
     g->cur_h = (uint32_t)ph;
 
+    std::wstring wtitle = blood_win_utf8_to_wide(g->plugin_name);
     g->hwnd = CreateWindowExW(
-        0, g_win_cls_name, L"Blood DSP",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        0, g_win_cls_name, wtitle.empty() ? L"Blood DSP" : wtitle.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
         0, 0, pw, ph,
         parent, nullptr, GetModuleHandleW(nullptr), nullptr
     );
@@ -575,6 +656,11 @@ bool blood_clap_gui_win_hide(BloodClapGuiWin *g) {
     gui_end_all_gestures(g);
     ShowWindow(g->hwnd, SW_HIDE);
     return true;
+}
+
+uint32_t blood_clap_gui_win_get_a11y_count(BloodClapGuiWin *g) {
+    BloodWinA11yRoot *root = blood_win_a11y_ensure_root(g);
+    return root ? root->ChildCount() : 0u;
 }
 
 #endif /* _WIN32 */

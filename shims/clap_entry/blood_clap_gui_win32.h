@@ -5,7 +5,8 @@
  * Blood DSP — Windows Direct2D Embedded Child-HWND GUI for CLAP / VST3
  *
  * Uses per-module uniquely named `WNDCLASSW` (`WS_CHILD`), Per-Monitor V2 DPI
- * scaling, and per-instance mutex locking around `blood_dsp_v1_gui_*`.
+ * scaling, Windows UI Automation (UIA) accessibility (`WM_GETOBJECT`), and
+ * per-instance mutex locking around `blood_dsp_v1_gui_*`.
  */
 
 #ifdef _WIN32
@@ -68,6 +69,9 @@ bool blood_clap_gui_win_set_size(BloodClapGuiWin *gui, uint32_t w, uint32_t h);
 bool blood_clap_gui_win_set_parent(BloodClapGuiWin *gui, void *parent_hwnd);
 bool blood_clap_gui_win_show(BloodClapGuiWin *gui);
 bool blood_clap_gui_win_hide(BloodClapGuiWin *gui);
+
+/* Returns the number of exposed UIA accessibility parameter controls (for diagnostics/tests). */
+uint32_t blood_clap_gui_win_get_a11y_count(BloodClapGuiWin *gui);
 
 #ifdef __cplusplus
 }

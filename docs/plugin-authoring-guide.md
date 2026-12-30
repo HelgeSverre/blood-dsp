@@ -75,8 +75,8 @@ Available archetypes:
 - `package.blood` — pure `caps: []` manifest with `.Git` dependencies on Blood DSP packages (defaults to `tag: "v0.1.0"`; override with `--sdk-tag` / `--sdk-branch`)
 - `plugin.json` — single source of truth for plugin metadata, bus layout, parameters, GUI size, and format IDs
 - `<slug>.blood` — pure Blood `Shared`/`Audio` structs and RT-safe DSP functions
-- `<slug>_tests.blood` — ready-to-run unit tests covering parameter bounds, DSP/MIDI processing, and (with `--gui`) Canvas2D rendering + drag gestures
-- `ui.blood` *(with `--gui`)* — starter Tier-2 `Canvas2D` panel with interactive rotary knobs and `UndoStack`
+- `<slug>_tests.blood` — ready-to-run unit tests covering parameter bounds, DSP/MIDI processing, and (with `--gui`) Canvas2D rendering, drag gestures, and `Cmd/Ctrl+Z` undo/redo
+- `ui.blood` *(with `--gui`)* — starter Tier-2 `Canvas2D` panel with interactive rotary knobs and `UndoStack` wired to `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` / `Ctrl+Y` (`gui_key`)
 
 Lock dependencies, run unit tests, and run the Layer-4 static RT-safety linter:
 
@@ -290,6 +290,41 @@ To give your plugin a 2× Retina GUI across macOS (Metal GPU default, CoreGraphi
 5. For real-time scopes, meters, or step highlights in split-memory hosts (such as Web `AudioWorklet`), export `blood_dsp_v1_gui_get_rt_blob` / `blood_dsp_v1_gui_set_rt_blob` (up to `BLOOD_RT_BLOB_MAX_BYTES = 8192` bytes).
 6. Pass `--has-gui` to `blood-dsp bundle` (or set `"has_gui": true` in `plugin.json`).
 
+### Images and custom fonts
+
+List bitmap artwork and fonts under `"assets"` in `plugin.json`, relative to that file. They are compiled into the plugin binary, so nothing has to ship next to it:
+
+```json
+"assets": ["assets/panel.png", "assets/knob-strip.png", "assets/label.ttf"]
+```
+
+Register each asset every frame under the name listed there, then draw it. Registration is cheap: backends decode an asset once and skip unchanged names.
+
+```blood
+c.register_image(0u32, "assets/panel.png")
+c.register_font(blood_dsp_ui.canvas.FONT_USER_0, "assets/label.ttf")
+
+// Whole image stretched into a rect; white tint leaves it unchanged
+c.draw_image(0u32, blood_dsp_ui.scene.Rect.new(0.0f32, 0.0f32, 640.0f32, 360.0f32), white)
+
+// Images follow the current transform, clip and opacity
+c.save()
+c.translate(320.0f32, 180.0f32)
+c.rotate(angle)
+c.draw_image(1u32, blood_dsp_ui.scene.Rect.new(-32.0f32, -32.0f32, 64.0f32, 64.0f32), white)
+c.restore()
+```
+
+- **Slots:** `0..IMAGE_MAX_SLOTS` (64). Formats: PNG everywhere, JPEG everywhere except Linux.
+- **Tint:** multiplies the image. Its alpha fades the image; a coloured tint over a white mask prints the mask in that colour.
+- **Sprite sheets:** `draw_image_region(slot, rect, u0, v0, u1, v1, tint, flags)` takes a normalized source rect. Pass `IMAGE_NEAREST` in `flags` for pixel art.
+- **Sizes:** the canvas does not report image dimensions, so pass the destination size you want.
+- **Web:** the runtime fetches the same names relative to `assetBaseUrl` (a `BloodCanvas2DHost` option), so serve the asset files next to the page.
+- **Lookup order:** embedded asset, then file path, then `$BLOOD_DSP_ASSET_DIR/<name>`.
+- **Fonts:** embedded font assets load on macOS, iOS and Windows (Windows 10 1703 or later). On Linux and web a `register_font` name is still a font family name.
+
+`examples/reverberb` is a full editor built this way.
+
 ---
 
 ## 6. Bundle, Test & Validate Your Plugin
@@ -297,8 +332,9 @@ To give your plugin a 2× Retina GUI across macOS (Metal GPU default, CoreGraphi
 ### Bundle All Target Formats
 
 ```sh
-# macOS default: clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone
-# Linux default: clap,lv2,wasm,wam2,wclap
+# macOS default:   clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone
+# Linux default:   clap,vst3,lv2,wasm,wam2,wclap,standalone
+# Windows default: clap,vst3,wasm,wam2,wclap,standalone
 blood-dsp bundle . --out-dir dist
 ```
 

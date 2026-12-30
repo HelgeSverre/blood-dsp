@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -106,8 +107,102 @@ VALID_BUNDLE_FORMATS = (
 DEFAULT_BUNDLE_FORMATS = (
     "clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone"
     if platform.system() == "Darwin"
-    else "clap,lv2,wasm,wam2,wclap"
+    else (
+        "clap,direct-vst3,wasm,wam2,wclap,standalone"
+        if platform.system() == "Windows"
+        else "clap,direct-vst3,lv2,wasm,wam2,wclap,standalone"
+    )
 )
+
+
+def _write_vst3_moduleinfo(manifest_path: Path, modinfo_path: Path, name: str) -> None:
+    """Emit Steinberg VST 3.7.5+ `Contents/Resources/moduleinfo.json` from plugin.json."""
+    m = json.loads(manifest_path.read_text(encoding="utf-8"))
+    plugins = m["plugins"] if "plugins" in m else [m]
+    p0 = plugins[0]
+    ver = str(p0.get("version", m.get("version", "0.1.0")))
+    vendor = str(p0.get("vendor", m.get("vendor", "Blood DSP")))
+    url = str(p0.get("url", m.get("url", "")))
+    email = str(p0.get("email", m.get("email", "")))
+
+    def _cid_hex(p: dict) -> str:
+        raw = p.get("vst3_cid")
+        if isinstance(raw, list) and len(raw) == 16:
+            b = bytes(int(x) & 0xFF for x in raw)
+        elif isinstance(raw, str) and len(raw.replace("-", "").replace(" ", "")) == 32:
+            b = bytes.fromhex(raw.replace("-", "").replace(" ", ""))
+        else:
+            b = hashlib.sha256(p["id"].encode("utf-8")).digest()[:16]
+        return b.hex().upper()
+
+    classes = []
+    for p in plugins:
+        feats_raw = str(p.get("vst3_features", "Fx"))
+        sub_cats = [s.strip() for s in feats_raw.split("|") if s.strip()] or ["Fx"]
+        classes.append({
+            "CID": _cid_hex(p),
+            "Category": "Audio Module Class",
+            "Name": p["name"],
+            "Vendor": p.get("vendor", vendor),
+            "Version": p.get("version", ver),
+            "SDKVersion": "VST 3.8.1",
+            "Sub Categories": sub_cats,
+            "Class Flags": 0,
+            "Cardinality": 2147483647,
+            "Snapshots": [],
+        })
+
+    moduleinfo = {
+        "Name": name,
+        "Version": ver,
+        "Factory Info": {
+            "Vendor": vendor,
+            "URL": url,
+            "E-Mail": email,
+            "Flags": {
+                "Unicode": True,
+                "Classes Discardable": False,
+                "Component Non Discardable": False,
+            },
+        },
+        "Classes": classes,
+    }
+    modinfo_path.parent.mkdir(parents=True, exist_ok=True)
+    modinfo_path.write_text(json.dumps(moduleinfo, indent=2) + "\n", encoding="utf-8")
+
+
+def _ensure_miniaudio(miniaudio_dir: Path) -> Path:
+    hdr = miniaudio_dir / "miniaudio.h"
+    if not hdr.is_file():
+        miniaudio_dir.mkdir(parents=True, exist_ok=True)
+        url = "https://raw.githubusercontent.com/mackron/miniaudio/0.11.21/miniaudio.h"
+        print(f"[FETCH] {url} -> {hdr}")
+        urllib.request.urlretrieve(url, str(hdr))
+    return hdr
+
+
+def _win_compiler(blood_cc: str) -> tuple[str, bool]:
+    """Return `(compiler_exe, is_msvc_syntax)` for Windows builds."""
+    for cand in (blood_cc, shutil.which("cl"), shutil.which("clang-cl"), shutil.which("clang")):
+        if not cand:
+            continue
+        found = cand if os.path.isfile(cand) else shutil.which(cand)
+        if found:
+            stem = Path(found).stem.lower()
+            return found, stem in ("cl", "clang-cl")
+    raise RuntimeError(
+        "No Windows C/C++ compiler found (run from Visual Studio Developer Prompt for `cl.exe`, "
+        "or install LLVM/Clang via `winget install LLVM.LLVM`)."
+    )
+
+
+def _vst3_arch_dir(sys_name: str) -> str:
+    mach = platform.machine().lower()
+    if sys_name == "Windows":
+        return "arm64-win" if ("arm64" in mach or "aarch64" in mach) else "x86_64-win"
+    if "aarch64" in mach or "arm64" in mach:
+        return "aarch64-linux"
+    return "x86_64-linux"
 
 
 def _cid_from_id(plugin_id: str) -> list[int]:
@@ -223,6 +318,17 @@ def _script_supports_flag(script_path: Path, flag: str) -> bool:
         return flag in script_path.read_text(encoding="utf-8")
     except Exception:
         return False
+
+
+def _embed_plugin_assets(work: Path, manifest_path: Path, env) -> None:
+    """Writes `<work>/blood_plugin_assets.h` from the manifest's `"assets"` list (empty table when absent)."""
+    script = REPO_ROOT / "tools" / "embed_assets.py"
+    if not script.is_file():
+        return
+    _run_checked(
+        [sys.executable, str(script), str(work / "blood_plugin_assets.h"), str(manifest_path)],
+        env=env,
+    )
 
 
 def _resolve_manifest(target: Path, entry_pkg: str | None) -> Path:
@@ -457,16 +563,22 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         print("ERROR: --formats must specify at least one format.", file=sys.stderr)
         return 2
 
-    is_macos = platform.system() == "Darwin"
-    if not is_macos:
-        macos_only = [f for f in formats if f in ("direct-auv2", "direct-vst3", "standalone")]
-        if macos_only:
-            print(
-                f"ERROR: Format(s) {', '.join(macos_only)} currently require macOS in `blood-dsp bundle`. "
-                "On Linux, use `--formats clap,lv2,wasm,wam2,wclap` (or CMake in `shims/clap_wrapper` for VST3).",
-                file=sys.stderr,
-            )
-            return 2
+    sys_name = platform.system()
+    is_macos = sys_name == "Darwin"
+    is_windows = sys_name == "Windows"
+    if not is_macos and "direct-auv2" in formats:
+        print(
+            "ERROR: Format 'direct-auv2' (Audio Unit) requires macOS.",
+            file=sys.stderr,
+        )
+        return 2
+    if is_windows and "lv2" in formats:
+        print(
+            "ERROR: Format 'lv2' requires macOS or Linux in `blood-dsp bundle`. "
+            "On Windows, use `--formats clap,vst3,wasm,wam2,wclap,standalone`.",
+            file=sys.stderr,
+        )
+        return 2
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -557,7 +669,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             assert core_lib is not None
             fonts_hdr = work / "blood_default_fonts.h"
             if use_gui:
-                _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env)
+                _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env); _embed_plugin_assets(work, manifest_path, env)
             if is_macos:
                 clap_bundle = out_dir / f"{name}.clap"
                 macos_dir = clap_bundle / "Contents" / "MacOS"
@@ -627,8 +739,89 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                 _run_checked(cmd, env=env)
                 _run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(clap_bundle)], env=env)
                 produced.append(clap_bundle)
+            elif is_windows:
+                win_cc, is_msvc = _win_compiler(blood_cc)
+                clap_dll = out_dir / f"{name}.clap"
+                has_key = _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+                if is_msvc:
+                    objs: list[str] = []
+                    shim_obj = work / "clap_entry_shim.obj"
+                    c_cmd = [
+                        win_cc, "/nologo", "/c", "/std:c11", "/O2", "/W3", "/WX",
+                        f'/DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"/DBLOOD_RT_PREFIX={rt_prefix}",
+                        "/I", str(REPO_ROOT / "shims" / "vendor" / "clap" / "include"),
+                        "/I", str(REPO_ROOT / "shims" / "include"),
+                        "/I", str(REPO_ROOT / "shims" / "clap_entry"),
+                    ]
+                    if use_gui:
+                        c_cmd.append("/DBLOOD_CLAP_HAS_CANVAS_GUI=1")
+                    c_cmd.extend([str(REPO_ROOT / "shims" / "clap_entry" / "clap_entry_shim.c"), f"/Fo:{shim_obj}"])
+                    _run_checked(c_cmd, env=env)
+                    objs.append(str(shim_obj))
+                    libs = ["kernel32.lib"]
+                    if use_gui:
+                        ui_obj = work / "blood_ui_win32.obj"
+                        gui_obj = work / "blood_clap_gui_win32.obj"
+                        _run_checked(
+                            [
+                                win_cc, "/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc",
+                                "/I", str(work),
+                                "/I", str(REPO_ROOT / "shims" / "include"),
+                                "/I", str(REPO_ROOT / "shims" / "ui_native"),
+                                str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_win32.cpp"),
+                                f"/Fo:{ui_obj}",
+                            ],
+                            env=env,
+                        )
+                        gui_cmd = [
+                            win_cc, "/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc",
+                            f'/DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                            f"/DBLOOD_RT_PREFIX={rt_prefix}",
+                            "/I", str(work),
+                            "/I", str(REPO_ROOT / "shims" / "include"),
+                            "/I", str(REPO_ROOT / "shims" / "ui_native"),
+                            "/I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        ]
+                        if has_key:
+                            gui_cmd.append("/DBLOOD_UI_KEY_INPUT=1")
+                        gui_cmd.extend([str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_win32.cpp"), f"/Fo:{gui_obj}"])
+                        _run_checked(gui_cmd, env=env)
+                        objs.extend([str(ui_obj), str(gui_obj)])
+                        libs.extend(["user32.lib", "gdi32.lib", "d2d1.lib", "dwrite.lib", "ole32.lib", "windowscodecs.lib"])
+                    _run_checked(
+                        [win_cc, "/nologo", "/LD", *objs, str(core_lib), *libs, f"/Fe:{clap_dll}"],
+                        env=env,
+                    )
+                else:
+                    cmd = [
+                        win_cc, "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
+                        f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-I", str(REPO_ROOT / "shims" / "vendor" / "clap" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        str(REPO_ROOT / "shims" / "clap_entry" / "clap_entry_shim.c"),
+                    ]
+                    libs = ["-lkernel32"]
+                    if use_gui:
+                        cmd.extend([
+                            "-DBLOOD_CLAP_HAS_CANVAS_GUI=1",
+                            "-I", str(work), "-I", str(REPO_ROOT / "shims" / "ui_native"),
+                        ])
+                        if has_key:
+                            cmd.append("-DBLOOD_UI_KEY_INPUT=1")
+                        cmd.extend([
+                            str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_win32.cpp"),
+                            str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_win32.cpp"),
+                        ])
+                        libs.extend(["-luser32", "-lgdi32", "-ld2d1", "-ldwrite", "-lole32", "-lwindowscodecs"])
+                    cmd.extend([str(core_lib), *libs, "-o", str(clap_dll)])
+                    _run_checked(cmd, env=env)
+                produced.append(clap_dll)
             else:
                 clap_so = out_dir / f"{name}.clap"
+                has_key = _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
                 cmd = [
                     blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                     f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
@@ -643,6 +836,8 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                     gui_cflags = subprocess.check_output(["pkg-config", "--cflags", "x11", "cairo", "pangocairo"], text=True).split()
                     gui_libs = subprocess.check_output(["pkg-config", "--libs", "x11", "cairo", "pangocairo"], text=True).split()
                     cmd.extend(["-DBLOOD_CLAP_HAS_CANVAS_GUI=1", "-I", str(work), "-I", str(REPO_ROOT / "shims" / "ui_native"), *gui_cflags])
+                    if has_key:
+                        cmd.append("-DBLOOD_UI_KEY_INPUT=1")
                     cmd.extend([
                         str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_linux.c"),
                         str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_linux.c"),
@@ -654,19 +849,150 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
         if "direct-vst3" in formats:
             assert core_lib is not None
-            cmd = [
-                "bash", str(REPO_ROOT / "shims" / "direct_vst3" / "build_direct_vst3.sh"),
-                "--name", name,
-                "--slug", slug,
-                "--rt-prefix", rt_prefix,
-                "--core", str(core_lib),
-                "--manifest", str(manifest_path),
-                "--out-dir", str(out_dir),
-            ]
-            if use_gui:
-                cmd.append("--has-gui")
-            _run_checked(cmd, env=env)
-            produced.append(out_dir / f"{name}.vst3")
+            if is_macos:
+                cmd = [
+                    "bash", str(REPO_ROOT / "shims" / "direct_vst3" / "build_direct_vst3.sh"),
+                    "--name", name,
+                    "--slug", slug,
+                    "--rt-prefix", rt_prefix,
+                    "--core", str(core_lib),
+                    "--manifest", str(manifest_path),
+                    "--out-dir", str(out_dir),
+                ]
+                if use_gui:
+                    cmd.append("--has-gui")
+                _run_checked(cmd, env=env)
+                produced.append(out_dir / f"{name}.vst3")
+            elif is_windows:
+                win_cc, is_msvc = _win_compiler(blood_cc)
+                vst3_bundle = out_dir / f"{name}.vst3"
+                arch_dir = vst3_bundle / "Contents" / _vst3_arch_dir(sys_name)
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                vst3_bin = arch_dir / f"{name}.vst3"
+                vst3_email = str(raw_manifest.get("email", p0.get("email", "")))
+                has_key = _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+                fonts_hdr = work / "blood_default_fonts.h"
+                if use_gui:
+                    _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env); _embed_plugin_assets(work, manifest_path, env)
+                if is_msvc:
+                    objs = []
+                    shim_obj = work / "direct_vst3_shim.obj"
+                    c_cmd = [
+                        win_cc, "/nologo", "/c", "/std:c11", "/O2", "/W3", "/WX",
+                        f'/DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"/DBLOOD_RT_PREFIX={rt_prefix}",
+                        f'/DBLOOD_VST3_EMAIL="{vst3_email}"',
+                        "/I", str(REPO_ROOT / "shims" / "include"),
+                        "/I", str(REPO_ROOT / "shims" / "direct_vst3"),
+                    ]
+                    if use_gui:
+                        c_cmd.extend(["/DBLOOD_DIRECT_VST3_HAS_GUI=1", "/I", str(REPO_ROOT / "shims" / "clap_entry")])
+                    c_cmd.extend([str(REPO_ROOT / "shims" / "direct_vst3" / "direct_vst3_shim.c"), f"/Fo:{shim_obj}"])
+                    _run_checked(c_cmd, env=env)
+                    objs.append(str(shim_obj))
+                    libs = ["kernel32.lib"]
+                    if use_gui:
+                        ui_obj = work / "vst3_ui_win32.obj"
+                        gui_obj = work / "vst3_gui_win32.obj"
+                        _run_checked(
+                            [
+                                win_cc, "/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc",
+                                "/I", str(work),
+                                "/I", str(REPO_ROOT / "shims" / "include"),
+                                "/I", str(REPO_ROOT / "shims" / "ui_native"),
+                                str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_win32.cpp"),
+                                f"/Fo:{ui_obj}",
+                            ],
+                            env=env,
+                        )
+                        gui_cmd = [
+                            win_cc, "/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc",
+                            f'/DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                            f"/DBLOOD_RT_PREFIX={rt_prefix}",
+                            "/I", str(work),
+                            "/I", str(REPO_ROOT / "shims" / "include"),
+                            "/I", str(REPO_ROOT / "shims" / "ui_native"),
+                            "/I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        ]
+                        if has_key:
+                            gui_cmd.append("/DBLOOD_UI_KEY_INPUT=1")
+                        gui_cmd.extend([str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_win32.cpp"), f"/Fo:{gui_obj}"])
+                        _run_checked(gui_cmd, env=env)
+                        objs.extend([str(ui_obj), str(gui_obj)])
+                        libs.extend(["user32.lib", "gdi32.lib", "d2d1.lib", "dwrite.lib", "ole32.lib", "windowscodecs.lib"])
+                    _run_checked(
+                        [win_cc, "/nologo", "/LD", *objs, str(core_lib), *libs, f"/Fe:{vst3_bin}"],
+                        env=env,
+                    )
+                else:
+                    cmd = [
+                        win_cc, "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
+                        f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        f'-DBLOOD_VST3_EMAIL="{vst3_email}"',
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "direct_vst3"),
+                        str(REPO_ROOT / "shims" / "direct_vst3" / "direct_vst3_shim.c"),
+                    ]
+                    libs = ["-lkernel32"]
+                    if use_gui:
+                        cmd.extend([
+                            "-DBLOOD_DIRECT_VST3_HAS_GUI=1",
+                            "-I", str(work),
+                            "-I", str(REPO_ROOT / "shims" / "ui_native"),
+                            "-I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        ])
+                        if has_key:
+                            cmd.append("-DBLOOD_UI_KEY_INPUT=1")
+                        cmd.extend([
+                            str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_win32.cpp"),
+                            str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_win32.cpp"),
+                        ])
+                        libs.extend(["-luser32", "-lgdi32", "-ld2d1", "-ldwrite", "-lole32", "-lwindowscodecs"])
+                    cmd.extend([str(core_lib), *libs, "-o", str(vst3_bin)])
+                    _run_checked(cmd, env=env)
+                _write_vst3_moduleinfo(manifest_path, vst3_bundle / "Contents" / "Resources" / "moduleinfo.json", name)
+                produced.append(vst3_bundle)
+            else:
+                vst3_bundle = out_dir / f"{name}.vst3"
+                arch_dir = vst3_bundle / "Contents" / _vst3_arch_dir(sys_name)
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                vst3_so = arch_dir / f"{name}.so"
+                vst3_email = str(raw_manifest.get("email", p0.get("email", "")))
+                has_key = _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+                cmd = [
+                    blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                    f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
+                    f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                    f'-DBLOOD_VST3_EMAIL="{vst3_email}"',
+                    "-I", str(REPO_ROOT / "shims" / "include"),
+                    "-I", str(REPO_ROOT / "shims" / "direct_vst3"),
+                    str(REPO_ROOT / "shims" / "direct_vst3" / "direct_vst3_shim.c"),
+                ]
+                extra_libs = ["-lpthread", "-lm", "-ldl"]
+                if use_gui:
+                    fonts_hdr = work / "blood_default_fonts.h"
+                    _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env); _embed_plugin_assets(work, manifest_path, env)
+                    gui_cflags = subprocess.check_output(["pkg-config", "--cflags", "x11", "cairo", "pangocairo"], text=True).split()
+                    gui_libs = subprocess.check_output(["pkg-config", "--libs", "x11", "cairo", "pangocairo"], text=True).split()
+                    cmd.extend([
+                        "-DBLOOD_DIRECT_VST3_HAS_GUI=1",
+                        "-I", str(work),
+                        "-I", str(REPO_ROOT / "shims" / "ui_native"),
+                        "-I", str(REPO_ROOT / "shims" / "clap_entry"),
+                        *gui_cflags,
+                    ])
+                    if has_key:
+                        cmd.append("-DBLOOD_UI_KEY_INPUT=1")
+                    cmd.extend([
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_linux.c"),
+                        str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_linux.c"),
+                    ])
+                    extra_libs = [*gui_libs, *extra_libs]
+                cmd.extend([str(core_lib), *extra_libs, "-o", str(vst3_so)])
+                _run_checked(cmd, env=env)
+                _write_vst3_moduleinfo(manifest_path, vst3_bundle / "Contents" / "Resources" / "moduleinfo.json", name)
+                produced.append(vst3_bundle)
 
         if "direct-auv2" in formats:
             assert core_lib is not None
@@ -743,7 +1069,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
             if use_gui and is_macos and ui_dylib_name:
                 fonts_hdr = work / "blood_default_fonts.h"
-                _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env)
+                _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env); _embed_plugin_assets(work, manifest_path, env)
                 key_def = "-DBLOOD_UI_KEY_INPUT=1" if _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key") else "-DBLOOD_UI_NO_KEY=1"
                 ui_out = lv2_bundle / ui_dylib_name
                 _run_checked(
@@ -811,69 +1137,109 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         if "standalone" in formats:
             assert core_lib is not None
             miniaudio_dir = REPO_ROOT / "build" / "deps" / "miniaudio"
-            if not (miniaudio_dir / "miniaudio.h").is_file():
-                miniaudio_dir.mkdir(parents=True, exist_ok=True)
-                _run_checked(
-                    [
-                        "curl", "-fsSL",
-                        "https://raw.githubusercontent.com/mackron/miniaudio/0.11.21/miniaudio.h",
-                        "-o", str(miniaudio_dir / "miniaudio.h"),
-                    ],
-                    env=env,
-                )
-            exe_out = out_dir / f"{name}_standalone"
-            if use_gui:
-                fonts_hdr = work / "blood_default_fonts.h"
-                _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env)
-                in_ch = sum(int(b.get("channels", 2)) for b in p0.get("in_buses", []))
-                out_ch = sum(int(b.get("channels", 2)) for b in p0.get("out_buses", []))
-                cmd = [
-                    blood_cc, "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
-                    f"-DBLOOD_RT_PREFIX={rt_prefix}",
-                    "-DBLOOD_UI_CANVAS=1",
-                    "-DBLOOD_UI_METAL=1",
-                    "-DBLOOD_STANDALONE_AUDIO=1",
-                    "-DBLOOD_STANDALONE_PLUGIN_INDEX=0u",
-                    f"-DBLOOD_STANDALONE_AUDIO_IN={in_ch}u",
-                    f"-DBLOOD_STANDALONE_AUDIO_OUT={out_ch}u",
-                    f'-DBLOOD_STANDALONE_TITLE="{p0["name"]}"',
-                ]
-                if _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key"):
-                    cmd.append("-DBLOOD_UI_KEY_INPUT=1")
-                cmd.extend([
-                    "-I", str(work),
-                    "-I", str(miniaudio_dir),
-                    "-I", str(REPO_ROOT / "shims" / "include"),
-                    "-I", str(REPO_ROOT / "shims" / "ui_native"),
-                    str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_macos.m"),
-                    str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_metal.m"),
-                    str(REPO_ROOT / "shims" / "standalone" / "blood_standalone_gui_macos.m"),
-                    str(core_lib),
-                    "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "CoreText",
-                    "-framework", "Metal", "-framework", "QuartzCore", "-framework", "ImageIO",
-                    "-framework", "CoreAudio", "-framework", "AudioToolbox",
-                    "-framework", "CoreMIDI", "-framework", "CoreFoundation",
-                    "-lpthread", "-lm",
-                    "-o", str(exe_out),
-                ])
-                _run_checked(cmd, env=env)
+            _ensure_miniaudio(miniaudio_dir)
+            if is_macos:
+                exe_out = out_dir / f"{name}_standalone"
+                if use_gui:
+                    fonts_hdr = work / "blood_default_fonts.h"
+                    _run_checked([sys.executable, str(REPO_ROOT / "tools" / "embed_fonts.py"), str(fonts_hdr)], env=env); _embed_plugin_assets(work, manifest_path, env)
+                    in_ch = sum(int(b.get("channels", 2)) for b in p0.get("in_buses", []))
+                    out_ch = sum(int(b.get("channels", 2)) for b in p0.get("out_buses", []))
+                    cmd = [
+                        blood_cc, "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
+                        f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-DBLOOD_UI_CANVAS=1",
+                        "-DBLOOD_UI_METAL=1",
+                        "-DBLOOD_STANDALONE_AUDIO=1",
+                        "-DBLOOD_STANDALONE_PLUGIN_INDEX=0u",
+                        f"-DBLOOD_STANDALONE_AUDIO_IN={in_ch}u",
+                        f"-DBLOOD_STANDALONE_AUDIO_OUT={out_ch}u",
+                        f'-DBLOOD_STANDALONE_TITLE="{p0["name"]}"',
+                    ]
+                    if _staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key"):
+                        cmd.append("-DBLOOD_UI_KEY_INPUT=1")
+                    cmd.extend([
+                        "-I", str(work),
+                        "-I", str(miniaudio_dir),
+                        "-I", str(REPO_ROOT / "shims" / "include"),
+                        "-I", str(REPO_ROOT / "shims" / "ui_native"),
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_macos.m"),
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_metal.m"),
+                        str(REPO_ROOT / "shims" / "standalone" / "blood_standalone_gui_macos.m"),
+                        str(core_lib),
+                        "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "CoreText",
+                        "-framework", "Metal", "-framework", "QuartzCore", "-framework", "ImageIO",
+                        "-framework", "CoreAudio", "-framework", "AudioToolbox",
+                        "-framework", "CoreMIDI", "-framework", "CoreFoundation",
+                        "-lpthread", "-lm",
+                        "-o", str(exe_out),
+                    ])
+                    _run_checked(cmd, env=env)
+                else:
+                    _run_checked(
+                        [
+                            blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                            "-I", str(miniaudio_dir),
+                            "-I", str(REPO_ROOT / "shims" / "include"),
+                            str(REPO_ROOT / "shims" / "standalone" / "standalone_main.c"),
+                            str(core_lib),
+                            "-framework", "CoreAudio", "-framework", "CoreFoundation", "-framework", "AudioToolbox",
+                            "-lpthread", "-lm",
+                            "-o", str(exe_out),
+                        ],
+                        env=env,
+                    )
+                _run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(exe_out)], env=env)
+                produced.append(exe_out)
+            elif is_windows:
+                win_cc, is_msvc = _win_compiler(blood_cc)
+                exe_out = out_dir / f"{name}_standalone.exe"
+                if is_msvc:
+                    _run_checked(
+                        [
+                            win_cc, "/nologo", "/std:c11", "/O2", "/W3",
+                            f"/DBLOOD_RT_PREFIX={rt_prefix}",
+                            "/I", str(miniaudio_dir),
+                            "/I", str(REPO_ROOT / "shims" / "include"),
+                            str(REPO_ROOT / "shims" / "standalone" / "standalone_main.c"),
+                            str(core_lib),
+                            "ole32.lib", "winmm.lib",
+                            f"/Fe:{exe_out}",
+                        ],
+                        env=env,
+                    )
+                else:
+                    _run_checked(
+                        [
+                            win_cc, "-std=c11", "-O2", "-Wall", "-Wextra",
+                            f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                            "-I", str(miniaudio_dir),
+                            "-I", str(REPO_ROOT / "shims" / "include"),
+                            str(REPO_ROOT / "shims" / "standalone" / "standalone_main.c"),
+                            str(core_lib),
+                            "-lole32", "-lwinmm",
+                            "-o", str(exe_out),
+                        ],
+                        env=env,
+                    )
+                produced.append(exe_out)
             else:
+                exe_out = out_dir / f"{name}_standalone"
                 _run_checked(
                     [
-                        blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        blood_cc, "-std=c11", "-O2", "-Wall", "-Wextra",
                         f"-DBLOOD_RT_PREFIX={rt_prefix}",
                         "-I", str(miniaudio_dir),
                         "-I", str(REPO_ROOT / "shims" / "include"),
                         str(REPO_ROOT / "shims" / "standalone" / "standalone_main.c"),
                         str(core_lib),
-                        "-framework", "CoreAudio", "-framework", "CoreFoundation", "-framework", "AudioToolbox",
-                        "-lpthread", "-lm",
+                        "-lpthread", "-lm", "-ldl",
                         "-o", str(exe_out),
                     ],
                     env=env,
                 )
-            _run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(exe_out)], env=env)
-            produced.append(exe_out)
+                produced.append(exe_out)
 
     print(f"\n[OK] Bundled '{name}' ({', '.join(formats)}) -> {out_dir}")
     for p in produced:
@@ -1711,6 +2077,56 @@ def _scaffold_gui_file(slug: str, title: str, archetype: str) -> str:
         f"        if u.hover_param != -1i32 {{ u.hover_param = -1i32; u.dirty = true }}\n"
         f"    }}\n"
         f"}}\n\n"
+        f"priv fn apply_undo_deltas(\n"
+        f"    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n"
+        f"    deltas: Vec<blood_dsp_params.undo.ParamDelta>,\n"
+        f"    redo: bool,\n"
+        f") {{\n"
+        f"    let i = 0u64\n"
+        f"    while i < deltas.len() {{\n"
+        f"        let d = deltas[i]\n"
+        f"        let spec = {slug}.param_spec_of(d.param_id)\n"
+        f"        let plain = if redo {{ d.new_plain }} else {{ d.old_plain }}\n"
+        f"        let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()\n"
+        f"        std.sync.Shared.with(store, {{ st => st.set_normalized_from(d.param_id.to_u64(), norm, .PluginUi) }})\n"
+        f"        i = i + 1u64\n"
+        f"    }}\n"
+        f"}}\n\n"
+        f"pub fn {title}UiState.handle_key(\n"
+        f"    mut u: {title}UiState,\n"
+        f"    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n"
+        f"    kind: u32,\n"
+        f"    codepoint: u32,\n"
+        f"    modifiers: u32,\n"
+        f") -> bool {{\n"
+        f"    let has_cmd_or_ctrl = (modifiers & (blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_CTRL)) != 0u32\n"
+        f"    let has_shift = (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32\n"
+        f"    if kind == blood_dsp_ui.canvas.KEY_CHAR && has_cmd_or_ctrl {{\n"
+        f"        let is_z = codepoint == 122u32 || codepoint == 90u32 || codepoint == 26u32\n"
+        f"        let is_y = codepoint == 121u32 || codepoint == 89u32 || codepoint == 25u32\n"
+        f"        if is_z && !has_shift {{\n"
+        f"            match u.undo.undo_entry() {{\n"
+        f"                .Some(entry) => {{\n"
+        f"                    apply_undo_deltas(store, entry.deltas, false)\n"
+        f"                    u.dirty = true\n"
+        f"                    return true\n"
+        f"                }}\n"
+        f"                .None => return false,\n"
+        f"            }}\n"
+        f"        }}\n"
+        f"        if (is_z && has_shift) || is_y {{\n"
+        f"            match u.undo.redo_entry() {{\n"
+        f"                .Some(entry) => {{\n"
+        f"                    apply_undo_deltas(store, entry.deltas, true)\n"
+        f"                    u.dirty = true\n"
+        f"                    return true\n"
+        f"                }}\n"
+        f"                .None => return false,\n"
+        f"            }}\n"
+        f"        }}\n"
+        f"    }}\n"
+        f"    false\n"
+        f"}}\n\n"
         f"pub fn {title}UiState.build_canvas(\n"
         f"    mut u: {title}UiState,\n"
         f"    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n"
@@ -1858,7 +2274,7 @@ def _scaffold_tests_file(archetype: str, slug: str, title: str, has_gui: bool) -
     gui_test = ""
     if has_gui:
         gui_test = (
-            f'\ntest "gui_renders_and_handles_drag" {{\n'
+            f'\ntest "gui_renders_handles_drag_and_undo_redo" {{\n'
             f"    let (sh, au) = {slug}.create_pair()\n"
             f"    assert(sh.gui_build_canvas())\n"
             f"    assert(sh.ui.len() == 1u64 && sh.ui[0].canvas.cmds.len() > 8u64)\n"
@@ -1868,7 +2284,15 @@ def _scaffold_tests_file(archetype: str, slug: str, title: str, has_gui: bool) -
             f"    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, kx, ky - 40.0f32, 0.0f32, 0u32)\n"
             f"    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, kx, ky - 40.0f32, 0.0f32, 0u32)\n"
             f"    let after = std.sync.Shared.with(sh.store, {{ st => st.get_normalized(0u64) }})\n"
-            f"    assert(after >= before)\n"
+            f"    assert(after > before)\n"
+            f"    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD))\n"
+            f"    let undone = std.sync.Shared.with(sh.store, {{ st => st.get_normalized(0u64) }})\n"
+            f"    assert(std.f32.abs(undone - before) < 0.001f32)\n"
+            f"    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_SHIFT))\n"
+            f"    let redone = std.sync.Shared.with(sh.store, {{ st => st.get_normalized(0u64) }})\n"
+            f"    assert(std.f32.abs(redone - after) < 0.001f32)\n"
+            f"    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CTRL))\n"
+            f"    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 121u32, blood_dsp_ui.scene.MOD_CTRL))\n"
             f"    assert(sh.gui_build_canvas())\n"
             f"    sh.destroy()\n"
             f"    au.destroy()\n"
@@ -1934,6 +2358,15 @@ def _wire_gui_into_dsp_src(dsp_src: str, slug: str, title: str) -> str:
         f") {{\n"
         f"    if s.ui.len() == 0u64 {{ s.ui.push({slug}.ui.{title}UiState.new()) }}\n"
         f"    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)\n"
+        f"}}\n\n"
+        f"pub fn {title}Shared.gui_key(\n"
+        f"    mut s: {title}Shared,\n"
+        f"    kind: u32,\n"
+        f"    codepoint: u32,\n"
+        f"    modifiers: u32,\n"
+        f") -> bool {{\n"
+        f"    if s.ui.len() == 0u64 {{ s.ui.push({slug}.ui.{title}UiState.new()) }}\n"
+        f"    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)\n"
         f"}}",
         1,
     )

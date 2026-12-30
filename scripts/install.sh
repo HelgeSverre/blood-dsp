@@ -78,12 +78,15 @@ trap cleanup EXIT INT TERM
 ARCHIVE="$TMP_DIR/blood-dsp.tar.gz"
 URL_TAG="https://github.com/${REPO}/archive/refs/tags/${REF}.tar.gz"
 URL_HEAD="https://github.com/${REPO}/archive/refs/heads/${REF}.tar.gz"
+URL_SHA="https://github.com/${REPO}/archive/${REF}.tar.gz"
 
 printf '[..] Downloading Blood DSP (%s @ %s)...\n' "$REPO" "$REF"
 if ! curl -fsSL "$URL_TAG" -o "$ARCHIVE" 2>/dev/null; then
-  if ! curl -fsSL "$URL_HEAD" -o "$ARCHIVE"; then
-    printf 'ERROR: failed to download Blood DSP ref `%s` from https://github.com/%s\n' "$REF" "$REPO" >&2
-    exit 1
+  if ! curl -fsSL "$URL_HEAD" -o "$ARCHIVE" 2>/dev/null; then
+    if ! curl -fsSL "$URL_SHA" -o "$ARCHIVE"; then
+      printf 'ERROR: failed to download Blood DSP ref `%s` from https://github.com/%s\n' "$REF" "$REPO" >&2
+      exit 1
+    fi
   fi
 fi
 

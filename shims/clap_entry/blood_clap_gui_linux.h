@@ -5,7 +5,8 @@
  * Blood DSP — Linux X11 + Cairo/Pango Embedded Child-Window GUI for CLAP / VST3
  *
  * Uses per-instance `Display*` (zero shared global X11 state), `_XEMBED_INFO`,
- * double-buffered Cairo rendering, and per-instance `pthread_mutex_t` locking.
+ * double-buffered Cairo rendering, AT-SPI2 / keyboard accessibility, and
+ * per-instance `pthread_mutex_t` locking.
  */
 
 #if defined(__linux__)
@@ -69,6 +70,9 @@ bool blood_clap_gui_linux_set_size(BloodClapGuiLinux *gui, uint32_t w, uint32_t 
 bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *gui, unsigned long parent_x11_win);
 bool blood_clap_gui_linux_show(BloodClapGuiLinux *gui);
 bool blood_clap_gui_linux_hide(BloodClapGuiLinux *gui);
+
+/* Returns the number of exposed AT-SPI2 / keyboard accessibility parameter controls. */
+uint32_t blood_clap_gui_linux_get_a11y_count(BloodClapGuiLinux *gui);
 
 #ifdef __cplusplus
 }

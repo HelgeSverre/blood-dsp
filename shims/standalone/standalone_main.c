@@ -9,6 +9,26 @@
  *     zero RT heap allocations, external FTZ/DAZ guard, and trap-safe fault latching.
  */
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <windows.h>
+#else
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdatomic.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_DECODING
 #define MA_NO_ENCODING
@@ -27,13 +47,11 @@
 
 #include <math.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define STANDALONE_MAX_CHUNK 4096u
 #ifndef M_PI
@@ -52,7 +70,11 @@ typedef struct StandaloneCtx {
     double                 sample_rate;
     double                 phase_l;
     double                 phase_r;
+#if defined(_WIN32)
+    volatile LONG          fault_latched;
+#else
     atomic_int             fault_latched;
+#endif
     float                  in_l[STANDALONE_MAX_CHUNK];
     float                  in_r[STANDALONE_MAX_CHUNK];
     float                  out_l[STANDALONE_MAX_CHUNK];
@@ -106,7 +128,11 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
     }
 #endif
 
+#if defined(_WIN32)
+    if (InterlockedCompareExchange(&ctx->fault_latched, 0, 0) != 0) {
+#else
     if (atomic_load_explicit(&ctx->fault_latched, memory_order_acquire) != 0) {
+#endif
         memset(out, 0, (size_t)frameCount * 2u * sizeof(float));
         return;
     }
@@ -148,7 +174,11 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
 
         int32_t rc = blood_dsp_v1_process(ctx->handles.audio_handle, &bp);
         if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc == BLOOD_TRAP_OR_FAULT) {
+#if defined(_WIN32)
+            InterlockedExchange(&ctx->fault_latched, 1);
+#else
             atomic_store_explicit(&ctx->fault_latched, 1, memory_order_release);
+#endif
             blood_dsp_v1_unstrand_after_trap(ctx->handles.audio_handle);
             memset(out + done * 2u, 0, (size_t)(frameCount - done) * 2u * sizeof(float));
             break;
@@ -415,7 +445,12 @@ int main(int argc, char **argv) {
            sample_rate, gain, bypass);
     int elapsed = 0;
     while (g_keep_running) {
-        usleep(100000);
+#if defined(_WIN32)
+        Sleep(100);
+#else
+        struct timespec ts = { 0, 100000000L };
+        nanosleep(&ts, NULL);
+#endif
         elapsed++;
         if (duration_sec >= 0 && elapsed >= duration_sec * 10) break;
     }

@@ -11,8 +11,9 @@
 **Write an audio plugin once in [Blood](https://github.com/anomalyco/blood). Ship CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2, Standalone, AudioWorklet, WAM 2.0, and WCLAP32 — with zero C++, zero OpenGL, and compile-checked real-time safety.**
 
 <p>
+  <a href="https://helgesverre.github.io/blood-dsp/"><img src="https://img.shields.io/badge/Live%20Playground-Try%20in%20Browser-dc1f3a?style=flat" alt="Try Live in Browser"></a>
   <a href="https://github.com/HelgeSverre/blood-dsp/actions/workflows/ci.yml"><img src="https://github.com/HelgeSverre/blood-dsp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a?style=flat" alt="Blood 0.0.26"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-1f2937?style=flat" alt="Blood 0.0.26"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat" alt="License: MIT"></a>
   <a href="docs/reports/audio-benchmark.md"><img src="https://img.shields.io/badge/audio%20bench-10%2F10%20PASS-16a34a?style=flat" alt="Audio Benchmark: 10/10 PASS"></a>
   <br>
@@ -24,7 +25,7 @@
   <img src="https://img.shields.io/badge/MIDI-1.0%20%7C%20MPE%20%7C%202.0%20UMP%20%7C%20SysEx-dc1f3a?style=flat" alt="MIDI 1.0, MPE, MIDI 2.0 UMP, SysEx">
 </p>
 
-[Examples](#example-plugins) · [Quick Start](#quick-start) · [Formats](#supported-formats) · [Packages](#architecture--packages) · [Documentation](#documentation) · [Comparisons](#framework-comparison) · [Contributing](#framework-development)
+**[▶ Live WebAssembly Playground](https://helgesverre.github.io/blood-dsp/)** · [Examples](#example-plugins) · [Quick Start](#quick-start) · [Formats](#supported-formats) · [Packages](#architecture--packages) · [Documentation](#documentation) · [Comparisons](#framework-comparison) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -32,57 +33,57 @@
 
 ## Example Plugins
 
-All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and in the browser with zero WASM imports.
+All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
 
 <table>
   <tr>
     <td align="center" width="33%">
-      <a href="assets/examples/bloody.png"><img src="assets/examples/bloody.png" alt="Bloody Circulation Synthesizer" width="300"></a><br>
-      <strong>Bloody</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#bloody"><img src="assets/examples/bloody.png" alt="Bloody Circulation Synthesizer" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#bloody">Bloody</a></strong><br>
       <sub>0→2 · 8-voice circulation wavetable synth, 51 params, 24 presets, BLD2 recall &amp; Cmd+Z undo</sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/examples/rack.png"><img src="assets/examples/rack.png" alt="Rack Modular Synthesizer Sandbox" width="300"></a><br>
-      <strong>Rack</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#rack"><img src="assets/examples/rack.png" alt="Rack Modular Synthesizer Sandbox" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#rack">Rack</a></strong><br>
       <sub>0→2 · 38-module Eurorack sandbox, 204 params, patch cables &amp; 8 KB live <code>rt-blob</code> telemetry</sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/examples/awakth.png"><img src="assets/examples/awakth.png" alt="Awakth Dual-Layer Supersaw Synth" width="300"></a><br>
-      <strong>Awakth</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#awakth"><img src="assets/examples/awakth.png" alt="Awakth Dual-Layer Supersaw Synth" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#awakth">Awakth</a></strong><br>
       <sub>0→2 · 16-voice dual-layer supersaw poly-synth, 189 params, 47 presets, 16-route mod matrix</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <a href="assets/examples/jt4000.png"><img src="assets/examples/jt4000.png" alt="JT-4000 Micro Hardware Editor" width="300"></a><br>
-      <strong>JT-4000 Micro</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#jt4000"><img src="assets/examples/jt4000.png" alt="JT-4000 Micro Hardware Editor" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#jt4000">JT-4000 Micro</a></strong><br>
       <sub>0→2 · Hardware synth editor, CoreMIDI/WebMIDI SysEx librarian, 32-slot bank &amp; 4-voice preview</sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/examples/nineohnine.png"><img src="assets/examples/nineohnine.png" alt="NineOhNine TR-909 Rhythm Composer" width="300"></a><br>
-      <strong>NineOhNine</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#nineohnine"><img src="assets/examples/nineohnine.png" alt="NineOhNine TR-909 Rhythm Composer" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#nineohnine">NineOhNine</a></strong><br>
       <sub>0→12 multi-out · TR-909 drum machine, 70 params, 48 patterns, SMF <code>.mid</code> export</sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/examples/reverberb.png"><img src="assets/examples/reverberb.png" alt="Reverberb Morphing Plate Reverb" width="300"></a><br>
-      <strong>Reverberb</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#reverberb"><img src="assets/examples/reverberb.png" alt="Reverberb Morphing Plate Reverb" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#reverberb">Reverberb</a></strong><br>
       <sub>2→2 · 3-bank morphing Dattorro plate reverb with freeze &amp; vector pop-art UI</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <a href="assets/examples/spectral.png"><img src="assets/examples/spectral.png" alt="Spectral Afterimage STFT Effect" width="300"></a><br>
-      <strong>Spectral Afterimage</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#spectral"><img src="assets/examples/spectral.png" alt="Spectral Afterimage STFT Effect" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#spectral">Spectral Afterimage</a></strong><br>
       <sub>1→1 / 2→2 · STFT onset capture, spectral freeze/warp &amp; real-time waterfall</sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/examples/pathogen_fx.png"><img src="assets/examples/pathogen_fx.png" alt="Pathogen FX Multi-FX" width="300"></a><br>
-      <strong>Pathogen | FX</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#pathogen_fx"><img src="assets/examples/pathogen_fx.png" alt="Pathogen FX Multi-FX" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#pathogen_fx">Pathogen | FX</a></strong><br>
       <sub>4→2 sidechain · 7-unit 46.875 kHz multi-FX (bundled as multi-plugin suite w/ ARP)</sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/examples/pathogen_arp.png"><img src="assets/examples/pathogen_arp.png" alt="Pathogen ARP MIDI Arpeggiator" width="300"></a><br>
-      <strong>Pathogen | ARP</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#pathogen_arp"><img src="assets/examples/pathogen_arp.png" alt="Pathogen ARP MIDI Arpeggiator" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#pathogen_arp">Pathogen | ARP</a></strong><br>
       <sub>0→0 MIDI FX · Sample-accurate 64-pattern arpeggiator (±0 sample timing error)</sub>
     </td>
   </tr>
@@ -94,7 +95,7 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
 
 - **One pure-Blood codebase, 9 targets:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
 - **4-layer real-time safety:** Empty `needs {}` effects ban I/O, clocks, tasks, and `Unsafe` at compile time; `linear` assets + `ReaperCap` prevent audio-thread frees; `@budget(max_heap_allocs: 0)` catches accidental allocations; `blood-dsp lint-rt` and outer C-shim FTZ/DAZ (`blood_rt_guard.h`) close remaining holes.
-- **Hardware-accelerated native & browser UIs:** Pure-Blood `Canvas2D` vector streams render identically via **macOS Metal GPU** (default `CAMetalLayer` w/ automatic CoreGraphics fallback — `1` draw call, `16×–37×` faster than CG), **iOS UIKit/CoreGraphics**, **Windows Direct2D**, **Linux X11/Cairo/Pango**, and **HTML5 Canvas2D**, with native macOS **`NSAccessibility`** and **Web ARIA** built in.
+- **Hardware-accelerated native & browser UIs:** Pure-Blood `Canvas2D` vector streams render identically via **macOS Metal GPU** (default `CAMetalLayer` w/ automatic CoreGraphics fallback — `1` draw call, `16×–37×` faster than CG), **iOS UIKit/CoreGraphics**, **Windows Direct2D + DirectWrite OFL fonts**, **Linux X11/Cairo/Pango**, and **HTML5 Canvas2D**, with native **macOS `NSAccessibility`**, **Windows UIA**, **Linux AT-SPI2**, and **Web ARIA** built in.
 - **MIDI 1.0, MPE, MIDI 2.0 UMP & SysEx Hardware Editors:** Unified RT-safe `blood_dsp_midi` codecs plus off-RT `service MidiHardware` (`blood_dsp_hw` + `pkg/bsqlite` WAL `blood_dsp_hw_librarian`) for DIN-paced hardware synth editors testable without cables.
 - **Zero-import WebAssembly:** Compiles directly with `blood build --target wasm32-unknown` (zero Emscripten or WASI-SDK), supporting lock-free `SharedArrayBuffer` seqlocks (`8 KB rt-blob` live telemetry) with automatic `MessagePort` fallback.
 - **100% MIT licensed:** Built exclusively on permissive MIT / Apache-2.0 / ISC headers and SDKs.

@@ -13,6 +13,7 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.26"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   macos:
@@ -34,10 +35,14 @@ jobs:
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Static RT-safety lint
+      - name: Static RT-safety lint & consumer CLI scaffold smoke
         run: |
           python3 tools/lint_rt.py --self-test
           python3 tools/lint_rt.py
+          for arch in fx synth midi-fx hw-editor; do
+            python3 tools/blood_dsp_cli.py new "ci_${arch//-/_}" --archetype "$arch" --gui --dir /tmp/ci_smoke
+            python3 tools/blood_dsp_cli.py lint-rt "/tmp/ci_smoke/ci_${arch//-/_}"
+          done
 
       - name: Verify C/ObjC shim syntax & generated metadata
         run: |
@@ -61,7 +66,7 @@ jobs:
           fi
 
   linux:
-    name: Linux (Ubuntu 24.04 · X11/Cairo/Pango + CLAP/VST3/LV2)
+    name: Linux (Ubuntu 24.04 · X11/Cairo/Pango + CLAP/VST3/LV2/AT-SPI)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -73,12 +78,16 @@ jobs:
             clang ninja-build cmake pkg-config python3 nodejs \
             libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
 
-      - name: Static RT-safety lint
+      - name: Static RT-safety lint & consumer CLI scaffold smoke
         run: |
           python3 tools/lint_rt.py --self-test
           python3 tools/lint_rt.py
+          for arch in fx synth midi-fx hw-editor; do
+            python3 tools/blood_dsp_cli.py new "ci_${arch//-/_}" --archetype "$arch" --gui --dir /tmp/ci_smoke
+            python3 tools/blood_dsp_cli.py lint-rt "/tmp/ci_smoke/ci_${arch//-/_}"
+          done
 
-      - name: Verify Linux shims, LV2 metadata, ABI & Cairo/Pango rendering
+      - name: Verify Linux shims, Direct VST3 GUI, AT-SPI a11y, LV2 metadata, ABI & Cairo/Pango rendering
         run: |
           python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
           for spec in \
@@ -107,7 +116,8 @@ jobs:
             -I build/gen -I shims/include -I shims/ui_native \
             -c shims/ui_native/blood_ui_linux.c -o /tmp/blood_ui_linux.o
           clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS_GUI \
-            -DBLOOD_RT_PREFIX=bloodawkt \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
+            -DBLOOD_RT_PREFIX=bloodawkt -DBLOOD_UI_KEY_INPUT=1 \
             -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
             -c shims/clap_entry/blood_clap_gui_linux.c -o /tmp/blood_clap_gui_linux.o
           clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
@@ -124,7 +134,12 @@ jobs:
             -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
             -DBLOOD_RT_PREFIX=bloodawkt \
             -I shims/include -I shims/direct_vst3 \
-            -c shims/direct_vst3/direct_vst3_shim.c -o /tmp/direct_vst3_shim.o
+            -c shims/direct_vst3/direct_vst3_shim.c -o /tmp/direct_vst3_shim_headless.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
+            -DBLOOD_RT_PREFIX=bloodawkt -DBLOOD_DIRECT_VST3_HAS_GUI=1 \
+            -I shims/include -I shims/direct_vst3 -I shims/clap_entry \
+            -c shims/direct_vst3/direct_vst3_shim.c -o /tmp/direct_vst3_shim_gui.o
           clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS_LV2 \
             -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
             -DBLOOD_RT_PREFIX=bloodawkt \
@@ -205,15 +220,25 @@ jobs:
             /tmp/cairo_smoke.c /tmp/blood_ui_linux.o -o /tmp/cairo_smoke $LIBS_GUI
           /tmp/cairo_smoke
 
-      - name: Verify JS Web runtime syntax
+      - name: Verify JS Web runtime & Playground syntax
         run: |
           for js in shims/web/runtime/*.js shims/web/wam2/*.js; do
             echo "Checking $js"
             node --input-type=module --check < "$js"
           done
+          python3 -c '
+          import re, subprocess, sys
+          s = open("shims/web/runtime/canvas-demo.html", encoding="utf-8").read()
+          m = re.search(r"<script type=\"module\">(.*?)</script>", s, re.S)
+          assert m
+          p = subprocess.run(["node", "--input-type=module", "--check"], input=m.group(1), text=True, capture_output=True)
+          if p.returncode != 0:
+              print(p.stderr, file=sys.stderr)
+              sys.exit(p.returncode)
+          '
 
   windows:
-    name: Windows (MSVC · Direct2D/DirectWrite + CLAP/VST3)
+    name: Windows (MSVC /W3 /WX · Direct2D/OFL Fonts + UIA + CLAP/VST3)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -221,17 +246,33 @@ jobs:
       - name: Setup MSVC Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Static RT-safety lint
+      - name: Static RT-safety lint & consumer CLI scaffold smoke
+        shell: pwsh
         run: |
           python tools/lint_rt.py --self-test
           python tools/lint_rt.py
+          foreach ($arch in @("fx", "synth", "midi-fx", "hw-editor")) {
+            $slug = "ci_" + ($arch -replace "-", "_")
+            python tools/blood_dsp_cli.py new $slug --archetype $arch --gui --dir "$env:TEMP\ci_smoke"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tools/blood_dsp_cli.py lint-rt "$env:TEMP\ci_smoke\$slug"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-      - name: Verify Windows Direct2D + DirectWrite GUI & CLAP shims compile under MSVC
+      - name: Verify Windows shims (/W3 /WX) & execute live MXCSR + Direct2D OFL + Direct VST3 HWND + UIA smoke binary
         shell: cmd
         run: |
-          mkdir build\gen
+          if not exist build\gen mkdir build\gen
+          python tools\embed_fonts.py build\gen\blood_default_fonts.h
           python tools\gen_plugin_meta.py --manifest examples\awakth\plugin.json --emit-c-header build\gen\awakth_profile.h
-          cl /nologo /c /std:c++17 /O2 /W3 /EHsc /I shims\include /I shims\ui_native shims\ui_native\blood_ui_win32.cpp /Fo:build\blood_ui_win32.obj
-          cl /nologo /c /std:c++17 /O2 /W3 /EHsc /DBLOOD_RT_PREFIX=bloodawkt /I shims\include /I shims\ui_native /I shims\clap_entry shims\clap_entry\blood_clap_gui_win32.cpp /Fo:build\blood_clap_gui_win32.obj
-          cl /nologo /c /std:c11 /O2 /W3 /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /DBLOOD_CLAP_HAS_CANVAS_GUI=1 /I shims\vendor\clap\include /I shims\include /I shims\clap_entry shims\clap_entry\clap_entry_shim.c /Fo:build\clap_entry_shim.obj
-          cl /nologo /c /std:c11 /O2 /W3 /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /I shims\include /I shims\direct_vst3 shims\direct_vst3\direct_vst3_shim.c /Fo:build\direct_vst3_shim.obj
+
+          cl /nologo /c /std:c++17 /O2 /W3 /WX /EHsc /I build\gen /I shims\include /I shims\ui_native shims\ui_native\blood_ui_win32.cpp /Fo:build\blood_ui_win32.obj
+          cl /nologo /c /std:c++17 /O2 /W3 /WX /EHsc /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /DBLOOD_UI_KEY_INPUT=1 /I build\gen /I shims\include /I shims\ui_native /I shims\clap_entry shims\clap_entry\blood_clap_gui_win32.cpp /Fo:build\blood_clap_gui_win32.obj
+          cl /nologo /c /std:c11 /O2 /W3 /WX /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /DBLOOD_CLAP_HAS_CANVAS_GUI=1 /I shims\vendor\clap\include /I shims\include /I shims\clap_entry shims\clap_entry\clap_entry_shim.c /Fo:build\clap_entry_shim.obj
+          cl /nologo /c /std:c11 /O2 /W3 /WX /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /I shims\include /I shims\direct_vst3 shims\direct_vst3\direct_vst3_shim.c /Fo:build\direct_vst3_shim_headless.obj
+          cl /nologo /c /std:c11 /O2 /W3 /WX /DBLOOD_PLUGIN_MANIFEST_HEADER="\"%CD%\build\gen\awakth_profile.h\"" /DBLOOD_RT_PREFIX=bloodawkt /DBLOOD_DIRECT_VST3_HAS_GUI=1 /I shims\include /I shims\direct_vst3 /I shims\clap_entry shims\direct_vst3\direct_vst3_shim.c /Fo:build\direct_vst3_shim_gui.obj
+          cl /nologo /c /std:c11 /O2 /W3 /WX /I shims\include /I shims\platform_view shims\platform_view\platform_view_win32.c /Fo:build\platform_view_win32.obj
+
+          python -c "open('build/win_smoke.cpp','w').write('''#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX\n#define _CRT_SECURE_NO_WARNINGS\n#include <windows.h>\n#include <wincodec.h>\n#include <d2d1.h>\n#include <cstdint>\n#include <cstdio>\n#include \"blood_dsp_v1.h\"\n#include \"blood_rt_guard.h\"\n#include \"blood_ui_win32.h\"\n#include \"blood_clap_gui_win32.h\"\n#include \"blood_vst3_c_abi.h\"\nextern \"C\" {\nint32_t bloodawkt_thread_enter(void){return 1;}\nvoid bloodawkt_thread_leave(void){}\nint32_t bloodawkt_last_trap_code(void){return 0;}\nconst char *bloodawkt_last_trap_msg(void){return \"\";}\nstatic double g_p[2]={0.5,1.0};\nint32_t blood_dsp_v1_module_init(void){return 1;}\nvoid blood_dsp_v1_module_deinit(void){}\nuint32_t blood_dsp_v1_plugin_count(void){return 1;}\nint32_t blood_dsp_v1_create(uint32_t,BloodInstanceHandlesV1*o){o->shared_handle=1;o->audio_handle=2;return 1;}\nint32_t blood_dsp_v1_destroy(const BloodInstanceHandlesV1*){return 1;}\nint32_t blood_dsp_v1_activate(const BloodInstanceHandlesV1*,double,uint32_t,uint32_t,const BloodChannelPairConfigV1*){return 1;}\nvoid blood_dsp_v1_deactivate(const BloodInstanceHandlesV1*){}\nint32_t blood_dsp_v1_set_render_mode(const BloodInstanceHandlesV1*,uint32_t){return 1;}\nint32_t blood_dsp_v1_reset(uint64_t){return 1;}\nint32_t blood_dsp_v1_process(uint64_t,const BloodProcessV1*){return 1;}\nint32_t blood_dsp_v1_unstrand_after_trap(uint64_t){return 1;}\nint32_t blood_dsp_v1_flush(const BloodInstanceHandlesV1*,uint8_t,const BloodEventV1*,uint32_t){return 1;}\nuint32_t blood_dsp_v1_param_count(void){return 2;}\nint32_t blood_dsp_v1_param_get(uint64_t,uint32_t id,double*out){*out=(id<2)?g_p[id]:0.0;return 1;}\nint32_t blood_dsp_v1_param_set(uint64_t,uint32_t id,double v){if(id<2)g_p[id]=v;return 1;}\nint32_t blood_dsp_v1_param_format(uint64_t,uint32_t,double v,uint8_t*b,uint32_t c){snprintf((char*)b,c,\"%.2f\",v);return 1;}\nint32_t blood_dsp_v1_param_parse(uint64_t,uint32_t,const char*,double*o){*o=0.0;return 1;}\nuint32_t blood_dsp_v1_latency_samples(uint64_t){return 0;}\nuint32_t blood_dsp_v1_tail_samples(uint64_t){return 0;}\nint32_t blood_dsp_v1_state_save(uint64_t,const BloodStreamV1*,uint32_t){return 1;}\nint32_t blood_dsp_v1_state_load(const BloodInstanceHandlesV1*,const BloodStreamV1*,uint32_t){return 1;}\nint32_t blood_dsp_v1_gui_size(uint64_t,uint32_t*w,uint32_t*h){*w=520;*h=280;return 1;}\nint32_t blood_dsp_v1_gui_pointer(uint64_t,uint32_t,float,float,float,uint32_t){return 1;}\nint32_t blood_dsp_v1_gui_key(uint64_t,uint32_t,uint32_t,uint32_t){return 0;}\nint32_t blood_dsp_v1_gui_build_canvas(uint64_t,BloodDrawCmdV1*,uint32_t,uint32_t*cl,BloodPathSegV1*,uint32_t,uint32_t*sl,uint8_t*,uint32_t,uint32_t*tl,uint32_t*cur){*cl=0;*sl=0;*tl=0;*cur=0;return 0;}\nint32_t blood_dsp_v1_gui_pop_midi(uint64_t,uint8_t*,uint8_t*,uint8_t*){return 0;}\nextern bool InitDll(void); extern bool ExitDll(void);\n}\nint main(){\n uint64_t b=blood_ftz_read_raw(); BloodFtzGuard g=blood_ftz_enter(); uint64_t in=blood_ftz_read_raw();\n volatile float tiny=1.0e-40f, half=0.5f, prod=tiny*half; blood_ftz_leave(g); uint64_t a=blood_ftz_read_raw();\n if(a!=b || (in&0x8040ULL)!=0x8040ULL || prod!=0.0f){ printf(\"FTZ FAIL\\n\"); return 1; }\n CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);\n BloodWinCanvasCtx *ctx=blood_win_canvas_create(); if(!ctx) return 2;\n uint32_t fams=blood_win_canvas_embedded_font_families(ctx);\n printf(\"Embedded OFL font families: %u\\n\", fams);\n if(fams<4u){ printf(\"OFL FONTS FAIL\\n\"); return 3; }\n IWICImagingFactory *wic=nullptr; CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic));\n IWICBitmap *bmp=nullptr; wic->CreateBitmap(128,48,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,&bmp);\n ID2D1RenderTarget *rt=nullptr; D2D1_RENDER_TARGET_PROPERTIES rp=D2D1::RenderTargetProperties();\n blood_win_canvas_d2d_factory(ctx)->CreateWicBitmapRenderTarget(bmp,&rp,&rt);\n const uint8_t txt[]=\"BLOOD DSP\";\n BloodDrawCmdV1 cmds[2]={};\n cmds[0].op=BLOOD_DRAW_FILL_RRECT; cmds[0].paint_kind=BLOOD_PAINT_LINEAR; cmds[0].color0=0xFF3C28DCu; cmds[0].color1=0xFFF07828u;\n cmds[0].x=4; cmds[0].y=4; cmds[0].w=120; cmds[0].h=40; cmds[0].radius=6; cmds[0].gx0=4; cmds[0].gy0=4; cmds[0].gx1=124; cmds[0].gy1=44;\n cmds[1].op=BLOOD_DRAW_TEXT; cmds[1].flags=BLOOD_FONT_CHAKRA_BOLD|(BLOOD_ALIGN_CENTER<<4u)|(BLOOD_VALIGN_MIDDLE<<8u);\n cmds[1].color0=0xFFFFFFFFu; cmds[1].u0=0; cmds[1].u1=9; cmds[1].x=64; cmds[1].y=24; cmds[1].w=14;\n rt->BeginDraw(); rt->Clear(D2D1::ColorF(0,0,0,0)); blood_win_canvas_draw(ctx,rt,cmds,2,nullptr,0,txt,9); rt->EndDraw();\n IWICBitmapLock *lk=nullptr; WICRect rc={0,0,128,48}; bmp->Lock(&rc,WICBitmapLockRead,&lk);\n UINT sz=0; BYTE *ptr=nullptr; lk->GetDataPointer(&sz,&ptr); uint32_t lit=0;\n for(UINT i=0;i+3<sz;i+=4) if(ptr[i]||ptr[i+1]||ptr[i+2]||ptr[i+3]) lit++;\n lk->Release(); rt->Release(); bmp->Release(); wic->Release(); blood_win_canvas_destroy(ctx);\n if(!InitDll()) return 4;\n struct Fac{const BloodIPluginFactoryVtbl*vtbl;}; Fac*fac=(Fac*)GetPluginFactory(); BloodPClassInfo ci;\n if(!fac || fac->vtbl->getClassInfo(fac,0,&ci)!=BLOOD_K_OK) return 5;\n static const blood_tuid kCompIID={0x31,0xFF,0x31,0xE8,0xD5,0xF2,0x01,0x43,0x92,0x8E,0xBB,0xEE,0x25,0x69,0x78,0x02};\n static const blood_tuid kCtrlIID={0xE3,0xBB,0xD7,0xDC,0x42,0x77,0x8D,0x44,0xA8,0x74,0xAA,0xCC,0x97,0x9C,0x75,0x9E};\n void *cr=nullptr,*er=nullptr; if(fac->vtbl->createInstance(fac,(const char*)ci.cid,(const char*)kCompIID,&cr)!=BLOOD_K_OK) return 6;\n struct CM{BloodFUnknownVtbl b;blood_tresult(__stdcall*init)(void*,void*);blood_tresult(__stdcall*term)(void*);}; struct CO{const CM*v;};\n CO*co=(CO*)cr; if(co->v->init(co,nullptr)!=BLOOD_K_OK) return 7;\n if(co->v->b.queryInterface(co,kCtrlIID,&er)!=BLOOD_K_OK) return 8;\n struct EM{BloodFUnknownVtbl b;void*f[14];void*(__stdcall*cv)(void*,const char*);}; struct EO{const EM*v;};\n struct VO{const BloodIPlugViewVtbl*v;}; EO*eo=(EO*)er; VO*vo=(VO*)eo->v->cv(eo,\"editor\");\n BloodViewRect vr={}; if(!vo || vo->v->isPlatformTypeSupported(vo,\"HWND\")!=BLOOD_K_OK || vo->v->getSize(vo,&vr)!=BLOOD_K_OK || vr.right!=520 || vr.bottom!=280) return 9;\n vo->v->b.release(vo); eo->v->b.release(eo); co->v->term(co); co->v->b.release(co); ExitDll();\n uint32_t pids[2]={0,1}; BloodClapGuiWin *gui=blood_clap_gui_win_create_ex(1,nullptr,\"Awakth\",nullptr,nullptr,pids,2,nullptr,nullptr);\n uint32_t ac=blood_clap_gui_win_get_a11y_count(gui); blood_clap_gui_win_destroy(gui); CoUninitialize();\n printf(\"MXCSR OK · Direct2D WIC lit=%u/6144 · Direct VST3 HWND=%dx%d · UIA controls=%u\\n\", lit, vr.right, vr.bottom, ac);\n return (lit>1000u && ac==2u) ? 0 : 10;\n}\n''')"
+          cl /nologo /std:c++17 /O2 /W3 /EHsc /I shims\include /I shims\ui_native /I shims\clap_entry /I shims\direct_vst3 build\win_smoke.cpp build\blood_ui_win32.obj build\blood_clap_gui_win32.obj build\direct_vst3_shim_gui.obj user32.lib gdi32.lib d2d1.lib dwrite.lib ole32.lib windowscodecs.lib /Fe:build\win_smoke.exe
+          build\win_smoke.exe

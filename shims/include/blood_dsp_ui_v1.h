@@ -38,8 +38,24 @@ enum BloodDrawOpV1 {
     BLOOD_DRAW_SCALE         = 16u, /* x=sx, y=sy */
     BLOOD_DRAW_SET_OPACITY   = 17u, /* x=alpha in [0, 1] (group opacity within save/restore) */
     BLOOD_DRAW_FILL_PATTERN  = 18u, /* x,y,w,h,radius, color0=fg, color1=bg, u0=pattern_kind, gx0=spacing, stroke_w=line_w */
-    BLOOD_DRAW_REGISTER_FONT = 19u, /* flags=slot (BLOOD_FONT_USER_0..3), u0=text_off, u1=text_len (path or font name) */
+    BLOOD_DRAW_REGISTER_FONT = 19u, /* flags=slot (BLOOD_FONT_USER_0..3), u0=text_off, u1=text_len (asset name, path or font name) */
+    /* v1.2 backwards-compatible extensions: bitmap images */
+    BLOOD_DRAW_REGISTER_IMAGE = 20u, /* flags=slot (0..BLOOD_IMAGE_MAX_SLOTS-1), u0=text_off, u1=text_len (asset name or path, PNG/JPEG) */
+    BLOOD_DRAW_IMAGE          = 21u, /* flags=slot | BLOOD_IMAGE_NEAREST, x,y,w,h=dest rect, color0=multiply tint RGBA,
+                                        gx0,gy0,gx1,gy1=normalized source rect (u0,v0,u1,v1) */
 };
+
+#define BLOOD_IMAGE_MAX_SLOTS  64u
+#define BLOOD_IMAGE_SLOT_MASK  0x3Fu
+#define BLOOD_IMAGE_NEAREST    (1u << 8) /* nearest-neighbour sampling */
+
+/* Plugin-embedded binary asset (image, font), generated into `blood_plugin_assets.h` by
+ * `tools/embed_assets.py` from the `"assets"` list of the plugin's `plugin.json`. */
+typedef struct BloodEmbeddedAssetV1 {
+    const char    *name;
+    const uint8_t *data;
+    uint32_t       len;
+} BloodEmbeddedAssetV1;
 
 /* Aliases for state-stack push/pop (identical to SAVE/RESTORE) */
 #define BLOOD_DRAW_PUSH_STATE BLOOD_DRAW_SAVE

@@ -10,10 +10,13 @@
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <X11/cursorfont.h>
+#include <X11/keysym.h>
 #include <cairo/cairo-xlib.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -26,6 +29,7 @@
 struct BloodClapGuiLinux {
     uint64_t              shared_handle;
     pthread_mutex_t      *shared_mutex;
+    char                  plugin_name[128];
     uint32_t              logical_w;
     uint32_t              logical_h;
     atomic_uint           cur_w;
@@ -51,6 +55,7 @@ struct BloodClapGuiLinux {
     cairo_surface_t      *xlib_surf;
     cairo_surface_t      *back_surf;
     BloodLinuxCanvasCtx  *canvas_ctx;
+    void                 *a11y_opaque;
 
     BloodDrawCmdV1       *cmds;
     BloodPathSegV1       *segs;
@@ -76,6 +81,9 @@ static inline void gui_lock(BloodClapGuiLinux *g) {
 static inline void gui_unlock(BloodClapGuiLinux *g) {
     if (g && g->shared_mutex) pthread_mutex_unlock(g->shared_mutex);
 }
+
+/* Native Linux AT-SPI2 & keyboard accessibility bridge */
+#include "blood_clap_a11y_linux.h"
 
 static uint32_t x11_mods(unsigned int st) {
     uint32_t m = 0u;
@@ -250,6 +258,52 @@ static void *linux_gui_loop(void *arg) {
             XNextEvent(g->dpy, &ev);
             if (ev.type == Expose && ev.xexpose.count == 0) {
                 need_paint = true;
+            } else if (ev.type == KeyPress) {
+                char kbuf[16] = {0};
+                KeySym ks = NoSymbol;
+                int klen = XLookupString(&ev.xkey, kbuf, (int)sizeof(kbuf) - 1, &ks, NULL);
+                uint32_t mods = x11_mods(ev.xkey.state);
+                bool consumed = false;
+#ifdef BLOOD_UI_KEY_INPUT
+                uint32_t kind = UINT32_MAX;
+                uint32_t cp = 0u;
+                if (ks == XK_BackSpace) kind = BLOOD_KEY_BACKSPACE;
+                else if (ks == XK_Return || ks == XK_KP_Enter) kind = BLOOD_KEY_ENTER;
+                else if (ks == XK_Escape) kind = BLOOD_KEY_ESCAPE;
+                else if (ks == XK_Up) kind = BLOOD_KEY_UP;
+                else if (ks == XK_Down) kind = BLOOD_KEY_DOWN;
+                else if (ks == XK_Left) kind = BLOOD_KEY_LEFT;
+                else if (ks == XK_Right) kind = BLOOD_KEY_RIGHT;
+                else if (ks == XK_Tab || ks == XK_ISO_Left_Tab) kind = BLOOD_KEY_TAB;
+                else if (ks == XK_Delete) kind = BLOOD_KEY_DELETE;
+                else if (ks == XK_Home) kind = BLOOD_KEY_HOME;
+                else if (ks == XK_End) kind = BLOOD_KEY_END;
+                else if ((mods & ((1u << 1) | (1u << 3))) != 0u && ks >= XK_a && ks <= XK_z) {
+                    kind = BLOOD_KEY_CHAR;
+                    cp = (uint32_t)ks;
+                } else if ((mods & ((1u << 1) | (1u << 3))) != 0u && ks >= XK_A && ks <= XK_Z) {
+                    kind = BLOOD_KEY_CHAR;
+                    cp = (uint32_t)ks;
+                } else if (klen == 1 && (unsigned char)kbuf[0] >= 32u && (unsigned char)kbuf[0] < 127u) {
+                    kind = BLOOD_KEY_CHAR;
+                    cp = (uint32_t)(unsigned char)kbuf[0];
+                }
+                if (kind != UINT32_MAX) {
+                    gui_lock(g);
+                    gui_snapshot_params_locked(g, g->pre_param_vals);
+                    consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, cp, mods) > 0;
+                    gui_snapshot_params_locked(g, g->post_param_vals);
+                    gui_drain_midi_locked(g);
+                    gui_unlock(g);
+                    gui_emit_param_diffs(g, false, 0u);
+                    if (consumed) need_paint = true;
+                }
+#else
+                (void)klen;
+#endif
+                if (!consumed && blood_linux_a11y_handle_key(g, ks, mods)) {
+                    need_paint = true;
+                }
             } else if (ev.type == ButtonPress) {
                 float x = 0.0f, y = 0.0f;
                 gui_map_x11_xy(g, ev.xbutton.x, ev.xbutton.y, &x, &y);
@@ -385,11 +439,15 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
     BloodClapGuiParamFn  param_cb,
     void                *param_user_data
 ) {
-    (void)plugin_name;
     BloodClapGuiLinux *g = (BloodClapGuiLinux *)calloc(1, sizeof(BloodClapGuiLinux));
     if (!g) return NULL;
     g->shared_handle   = shared_handle;
     g->shared_mutex    = shared_mutex;
+    if (plugin_name && plugin_name[0] != '\0') {
+        snprintf(g->plugin_name, sizeof(g->plugin_name), "%s", plugin_name);
+    } else {
+        snprintf(g->plugin_name, sizeof(g->plugin_name), "%s", "Blood DSP Plugin");
+    }
     g->midi_cb         = midi_cb;
     g->midi_user_data  = midi_user_data;
     g->param_cb        = param_cb;
@@ -404,7 +462,7 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
     atomic_store_explicit(&g->cur_h, g->logical_h, memory_order_release);
     atomic_store_explicit(&g->resize_pending, false, memory_order_release);
 
-    if (param_cb && param_count > 0u) {
+    if (param_count > 0u) {
         g->param_count     = param_count;
         g->param_ids       = (uint32_t *)calloc(param_count, sizeof(uint32_t));
         g->last_param_vals = (double *)calloc(param_count, sizeof(double));
@@ -424,6 +482,7 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
         }
     }
 
+    blood_linux_a11y_init(g);
     g->canvas_ctx = blood_linux_canvas_create();
     g->cmds = (BloodDrawCmdV1 *)calloc(LINUX_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1));
     g->segs = (BloodPathSegV1 *)calloc(LINUX_GUI_MAX_SEGS, sizeof(BloodPathSegV1));
@@ -449,6 +508,7 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
         g->thread_started = false;
     }
     gui_end_all_gestures(g);
+    blood_linux_a11y_destroy(g);
     if (g->back_surf) { cairo_surface_destroy(g->back_surf); g->back_surf = NULL; }
     if (g->xlib_surf) { cairo_surface_destroy(g->xlib_surf); g->xlib_surf = NULL; }
     if (g->dpy && g->win) { XDestroyWindow(g->dpy, g->win); g->win = 0; }
@@ -518,11 +578,18 @@ bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *g, unsigned long parent_
     );
     if (!g->win) return false;
 
-    /* Set _XEMBED_INFO so X11 DAW hosts map and focus our child window cleanly.
-     * XChangeProperty(format=32) requires `long`/`unsigned long` elements on LP64. */
+    /* Set _XEMBED_INFO and UTF-8 accessible window title (_NET_WM_NAME / WM_NAME). */
     Atom xembed_info = XInternAtom(g->dpy, "_XEMBED_INFO", False);
     unsigned long info[2] = { 0ul, 1ul /* XEMBED_MAPPED */ };
     XChangeProperty(g->dpy, g->win, xembed_info, xembed_info, 32, PropModeReplace, (unsigned char *)info, 2);
+
+    Atom net_wm_name = XInternAtom(g->dpy, "_NET_WM_NAME", False);
+    Atom utf8_str = XInternAtom(g->dpy, "UTF8_STRING", False);
+    XChangeProperty(
+        g->dpy, g->win, net_wm_name, utf8_str, 8, PropModeReplace,
+        (const unsigned char *)g->plugin_name, (int)strlen(g->plugin_name)
+    );
+    XStoreName(g->dpy, g->win, g->plugin_name);
 
     g->xlib_surf = cairo_xlib_surface_create(g->dpy, g->win, vis, (int)cw, (int)ch);
     g->back_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)g->logical_w, (int)g->logical_h);
@@ -548,6 +615,10 @@ bool blood_clap_gui_linux_hide(BloodClapGuiLinux *g) {
     XUnmapWindow(g->dpy, g->win);
     XFlush(g->dpy);
     return true;
+}
+
+uint32_t blood_clap_gui_linux_get_a11y_count(BloodClapGuiLinux *g) {
+    return blood_linux_a11y_count(g);
 }
 
 #endif /* __linux__ */

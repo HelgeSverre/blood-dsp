@@ -50,10 +50,11 @@ try {
     $zipPath = Join-Path $tmpDir "blood-dsp.zip"
     $urlTag  = "https://github.com/$Repo/archive/refs/tags/$Version.zip"
     $urlHead = "https://github.com/$Repo/archive/refs/heads/$Version.zip"
+    $urlSha  = "https://github.com/$Repo/archive/$Version.zip"
 
     Write-Host "[..] Downloading Blood DSP ($Repo @ $Version)..."
     $downloaded = $false
-    foreach ($u in @($urlTag, $urlHead)) {
+    foreach ($u in @($urlTag, $urlHead, $urlSha)) {
         try {
             Invoke-WebRequest -Uri $u -OutFile $zipPath -UseBasicParsing
             $downloaded = $true
