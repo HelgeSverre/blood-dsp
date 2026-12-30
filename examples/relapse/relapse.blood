@@ -1,0 +1,744 @@
+namespace relapse
+
+// Relapse: a three-head tape echo (2->2 effect, pure Blood, `caps: []`).
+//
+// One loop of tape passes a record head and then three playback heads. A head's delay is its
+// distance from the record head divided by the tape speed, so Speed scales all three and moving
+// a head (or the speed) glides the pitch, as on a machine.
+//   - Wow (0.4 Hz) and flutter (7 Hz and 11.3 Hz) are speed errors. The delay each head sees is
+//     the nominal time minus the speed error integrated over the tape's trip to that head.
+//   - What is recorded is the input plus feedback from the summed heads. It goes through the
+//     tape's saturation (unity gain for small signals, so Feedback is the loop gain), a tone
+//     low-pass and an optional 120 Hz low cut. Each pass darkens and compresses a repeat.
+//   - Age narrows the bandwidth further, adds hiss to the recording and makes the playback
+//     level waver.
+//   - Freeze stops recording. The heads then read the last loop of tape round and round; Speed
+//     still changes how fast it passes, and with it the pitch.
+//   - Host sync snaps each head's time to the nearest note division of the host tempo.
+// The tape is mono. In PING mode heads 1 and 3 play left and head 2 plays right.
+
+pub const PARAM_SPEED: u32    = 0u32
+pub const PARAM_FEEDBACK: u32 = 1u32
+pub const PARAM_WOW: u32      = 2u32
+pub const PARAM_FLUTTER: u32  = 3u32
+pub const PARAM_DRIVE: u32    = 4u32
+pub const PARAM_AGE: u32      = 5u32
+pub const PARAM_TONE: u32     = 6u32
+pub const PARAM_MIX: u32      = 7u32
+pub const PARAM_SYNC: u32     = 8u32
+pub const PARAM_STEREO: u32   = 9u32
+pub const PARAM_INPUT: u32    = 10u32
+pub const PARAM_LOW_CUT: u32  = 11u32
+pub const PARAM_FREEZE: u32   = 12u32
+pub const PARAM_HEAD1_POS: u32 = 13u32
+pub const PARAM_HEAD2_POS: u32 = 14u32
+pub const PARAM_HEAD3_POS: u32 = 15u32
+pub const PARAM_HEAD1_ON: u32 = 16u32
+pub const PARAM_HEAD2_ON: u32 = 17u32
+pub const PARAM_HEAD3_ON: u32 = 18u32
+pub const PARAM_COUNT: u32    = 19u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+pub const HEAD_COUNT: u64 = 3u64
+/// Tape between the record head and a playback head at position 1.
+pub const HEAD_SPAN_CM: f64 = 9.5
+/// The whole loop of tape; Freeze repeats this much.
+pub const LOOP_CM: f64 = 28.5
+/// Heads cannot sit on the record head.
+pub const HEAD_MIN_POS: f64 = 0.04
+pub const WOW_HZ: f64 = 0.4
+pub const FLUTTER_HZ: f64 = 7.0
+pub const FLUTTER2_HZ: f64 = 11.3
+/// Peak speed error at full Wow and full Flutter.
+pub const WOW_DEPTH: f64 = 0.012
+pub const FLUTTER_DEPTH: f64 = 0.003
+pub const MAX_FEEDBACK: f64 = 1.25
+pub const MAX_DELAY_S: f64 = 5.9
+pub const TAIL_CAP_S: f64 = 60.0
+pub const DIV_COUNT: u32 = 11u32
+
+const TWO_PI: f64 = 6.283185307179586
+const CTL_INTERVAL: u32 = 32u32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let n = blood_dsp_params.spec.UnitKind.None
+    if id == PARAM_SPEED { return blood_dsp_params.spec.ParamSpec.linear(0u32, "speed", "Tape Speed", "Tape", 0.0, 1.0, 0.6666666666666666, n) }
+    if id == PARAM_FEEDBACK { return blood_dsp_params.spec.ParamSpec.linear(1u32, "feedback", "Feedback", "Tape", 0.0, 1.0, 0.4, n) }
+    if id == PARAM_WOW { return blood_dsp_params.spec.ParamSpec.linear(2u32, "wow", "Wow", "Transport", 0.0, 1.0, 0.18, n) }
+    if id == PARAM_FLUTTER { return blood_dsp_params.spec.ParamSpec.linear(3u32, "flutter", "Flutter", "Transport", 0.0, 1.0, 0.1, n) }
+    if id == PARAM_DRIVE { return blood_dsp_params.spec.ParamSpec.linear(4u32, "drive", "Drive", "Tape", 0.0, 1.0, 0.25, n) }
+    if id == PARAM_AGE { return blood_dsp_params.spec.ParamSpec.linear(5u32, "age", "Age", "Tape", 0.0, 1.0, 0.3, n) }
+    if id == PARAM_TONE { return blood_dsp_params.spec.ParamSpec.linear(6u32, "tone", "Tone", "Tape", 0.0, 1.0, 0.6, n) }
+    if id == PARAM_MIX { return blood_dsp_params.spec.ParamSpec.linear(7u32, "mix", "Mix", "Output", 0.0, 1.0, 0.4, n) }
+    if id == PARAM_SYNC { return blood_dsp_params.spec.ParamSpec.stepped(8u32, "sync", "Host Sync", "Transport", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_STEREO { return blood_dsp_params.spec.ParamSpec.stepped(9u32, "stereo", "Ping-Pong", "Output", 0.0, 1.0, 1.0, n) }
+    if id == PARAM_INPUT { return blood_dsp_params.spec.ParamSpec.stepped(10u32, "input", "Hot Input", "Tape", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_LOW_CUT { return blood_dsp_params.spec.ParamSpec.stepped(11u32, "low_cut", "Low Cut", "Tape", 0.0, 1.0, 1.0, n) }
+    if id == PARAM_FREEZE { return blood_dsp_params.spec.ParamSpec.stepped(12u32, "freeze", "Freeze", "Transport", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_HEAD1_POS { return blood_dsp_params.spec.ParamSpec.linear(13u32, "head1_pos", "Head 1 Position", "Heads", 0.0, 1.0, 0.25, n) }
+    if id == PARAM_HEAD2_POS { return blood_dsp_params.spec.ParamSpec.linear(14u32, "head2_pos", "Head 2 Position", "Heads", 0.0, 1.0, 0.5, n) }
+    if id == PARAM_HEAD3_POS { return blood_dsp_params.spec.ParamSpec.linear(15u32, "head3_pos", "Head 3 Position", "Heads", 0.0, 1.0, 0.875, n) }
+    if id == PARAM_HEAD1_ON { return blood_dsp_params.spec.ParamSpec.stepped(16u32, "head1_on", "Head 1 On", "Heads", 0.0, 1.0, 1.0, n) }
+    if id == PARAM_HEAD2_ON { return blood_dsp_params.spec.ParamSpec.stepped(17u32, "head2_on", "Head 2 On", "Heads", 0.0, 1.0, 1.0, n) }
+    blood_dsp_params.spec.ParamSpec.stepped(18u32, "head3_on", "Head 3 On", "Heads", 0.0, 1.0, 0.0, n)
+}
+
+// ============================================================================
+// Control laws (pure; the editor and the tests read the same numbers)
+// ============================================================================
+
+/// Tape speed in cm/s: 4.75 at 0, 19 at two thirds, 38 at 1.
+pub fn speed_cms(x: f64) -> f64 { 4.75 * std.f64.exp(blood_dsp_core.math.clamp_f64(x, 0.0, 1.0) * std.f64.ln(8.0)) }
+/// A head's time when free-running: its distance from the record head over the tape speed.
+pub fn head_seconds_free(pos: f64, speed_x: f64) -> f64 {
+    let p = blood_dsp_core.math.clamp_f64(pos, HEAD_MIN_POS, 1.0)
+    HEAD_SPAN_CM * p / speed_cms(speed_x)
+}
+/// How long the whole loop takes to pass a point.
+pub fn loop_seconds(speed_x: f64) -> f64 { LOOP_CM / speed_cms(speed_x) }
+pub fn feedback_gain(x: f64) -> f64 { MAX_FEEDBACK * blood_dsp_core.math.clamp_f64(x, 0.0, 1.0) }
+/// Record level into the tape: 0 to +24 dB.
+pub fn drive_gain(x: f64) -> f64 { std.f64.exp(blood_dsp_core.math.clamp_f64(x, 0.0, 1.0) * std.f64.ln(15.848931924611133)) }
+/// Tone dial to the loop's low-pass corner, 500 Hz to 12 kHz, before Age narrows it.
+pub fn tone_hz(x: f64) -> f64 { 500.0 * std.f64.exp(blood_dsp_core.math.clamp_f64(x, 0.0, 1.0) * std.f64.ln(24.0)) }
+pub fn loop_cutoff_hz(tone: f64, age: f64) -> f64 { tone_hz(tone) * (1.0 - 0.6 * blood_dsp_core.math.clamp_f64(age, 0.0, 1.0)) }
+
+/// Note divisions for host sync, in beats (quarter notes), shortest first.
+pub fn division_beats(i: u32) -> f64 {
+    if i == 0u32 { return 0.125 }
+    if i == 1u32 { return 0.16666666666666666 }
+    if i == 2u32 { return 0.25 }
+    if i == 3u32 { return 0.3333333333333333 }
+    if i == 4u32 { return 0.375 }
+    if i == 5u32 { return 0.5 }
+    if i == 6u32 { return 0.6666666666666666 }
+    if i == 7u32 { return 0.75 }
+    if i == 8u32 { return 1.0 }
+    if i == 9u32 { return 1.5 }
+    2.0
+}
+
+pub fn division_name(i: u32) -> str {
+    if i == 0u32 { return "1/32" }
+    if i == 1u32 { return "1/16T" }
+    if i == 2u32 { return "1/16" }
+    if i == 3u32 { return "1/8T" }
+    if i == 4u32 { return "1/16." }
+    if i == 5u32 { return "1/8" }
+    if i == 6u32 { return "1/4T" }
+    if i == 7u32 { return "1/8." }
+    if i == 8u32 { return "1/4" }
+    if i == 9u32 { return "1/4." }
+    "1/2"
+}
+
+/// The division nearest to `beats`, compared as a ratio so short and long notes snap alike.
+pub fn nearest_division(beats: f64) -> u32 {
+    let b = if beats > 0.001 { beats } else { 0.001 }
+    let best = 0u32
+    let best_err: f64 = 1.0e9
+    let i = 0u32
+    while i < DIV_COUNT {
+        let e = std.f64.abs(std.f64.ln(b / division_beats(i)))
+        if e < best_err { best_err = e; best = i }
+        i = i + 1u32
+    }
+    best
+}
+
+/// A head's time in seconds, snapped to a note division when synced.
+pub fn head_seconds(pos: f64, speed_x: f64, synced: bool, tempo_bpm: f64) -> f64 {
+    let free = head_seconds_free(pos, speed_x)
+    if !synced { return free }
+    let tempo = if tempo_bpm > 1.0 { tempo_bpm } else { 120.0 }
+    let t = division_beats(nearest_division(free * tempo / 60.0)) * 60.0 / tempo
+    if t > MAX_DELAY_S { MAX_DELAY_S } else { t }
+}
+
+/// The time for the echoes to fall 60 dB below the first one, plus the longest head time.
+pub fn tail_seconds(longest_head_s: f64, loop_gain: f64, frozen: bool) -> f64 {
+    if frozen || loop_gain >= 0.995 { return TAIL_CAP_S }
+    if longest_head_s <= 0.0 { return 0.0 }
+    if loop_gain < 0.02 { return longest_head_s }
+    let repeats = std.f64.ln(0.001) / std.f64.ln(loop_gain)
+    let t = longest_head_s * (1.0 + repeats)
+    if t > TAIL_CAP_S { TAIL_CAP_S } else { t }
+}
+
+// ============================================================================
+// Status word (audio -> editor), packed so it also crosses a split-memory host
+// ============================================================================
+//   bits 0-5, 6-11, 12-17  head 1-3 level     bits 18-25  speed error (128 = none)
+//   bit 26  frozen     bits 27-35  host tempo - 20     bits 36-41  output peak
+
+pub fn status_head_level(st: u64, head: u64) -> f32 { ((st >> (head * 6u64)) & 63u64).to_f32() / 63.0f32 }
+/// The live speed error, -1..1 of the most wow and flutter can add up to. A word that was
+/// never written (all zero) reads as no error and 120 BPM.
+pub fn status_speed_error(st: u64) -> f32 {
+    let raw = (st >> 18u64) & 255u64
+    if raw == 0u64 { 0.0f32 } else { (raw.to_f32() - 128.0f32) / 127.0f32 }
+}
+pub fn status_frozen(st: u64) -> bool { ((st >> 26u64) & 1u64) != 0u64 }
+pub fn status_tempo(st: u64) -> f64 {
+    if st == 0u64 { 120.0 } else { ((st >> 27u64) & 511u64).to_f64() + 20.0 }
+}
+pub fn status_peak(st: u64) -> f32 { ((st >> 36u64) & 63u64).to_f32() / 63.0f32 }
+
+// ============================================================================
+// Shared / Audio pair
+// ============================================================================
+
+pub linear struct RelapseShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    pub tail_samples: std.sync.Shared<std.sync.Atomic<u32>>
+    pub ui: Vec<relapse.ui.RelapseUiState>
+}
+
+/// Everything the transport owns except the tape itself. Plain data.
+pub struct Deck {
+    pub sample_rate: f64
+    pub pv: [f64; 19]
+    pub host_tempo: f64
+
+    // Tape
+    pub write: u64
+    pub frozen: bool
+    pub fz_len: f64           // samples of tape in the frozen loop
+    pub fz_pos: f64           // how far the frozen loop has turned
+    pub fz_speed: f64         // tape speed when it was frozen, cm/s
+
+    // Heads
+    pub d_target: [f64; 3]    // delay in samples
+    pub d_now: [f64; 3]
+    pub g_target: [f64; 3]
+    pub g_now: [f64; 3]
+    pub level: [f32; 3]
+
+    // Speed errors
+    pub ph_wow: f64
+    pub ph_fl: f64
+    pub ph_fl2: f64
+    pub w_wow: f64            // radians per sample
+    pub w_fl: f64
+    pub w_fl2: f64
+    pub a_wow: f64
+    pub a_fl: f64
+    pub speed_err: f64
+
+    // Record path
+    pub lp1: f64
+    pub lp2: f64
+    pub hp: f64
+    pub k_lp: f64
+    pub k_hp: f64
+    pub low_cut: bool
+    pub drive: f64
+    pub in_gain: f64
+    pub fb: f64
+    pub rate: f64             // frozen-loop speed relative to the speed it was frozen at
+    pub hiss: f64
+    pub waver_amt: f64
+    pub waver: f64            // slow level instability, 0..1
+    pub waver_target: f64
+    pub rng: u32
+
+    // Output
+    pub mix_now: f64
+    pub makeup: f64
+    pub ping: bool
+    pub k_slew: f64
+    pub k_gain: f64
+    pub peak: f32
+    pub ctl_count: u32
+    pub status_count: u32
+}
+
+pub linear struct RelapseAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub tail: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub last_gen: u64
+    pub d: Deck
+    pub tape: Vec<f32>
+}
+
+pub fn Deck.new() -> Deck {
+    let d = Deck {
+        sample_rate: 48000.0
+        pv: [0.0; 19]
+        host_tempo: 120.0
+        write: 0u64
+        frozen: false
+        fz_len: 48000.0
+        fz_pos: 0.0
+        fz_speed: 19.0
+        d_target: [4800.0; 3]
+        d_now: [4800.0; 3]
+        g_target: [0.0; 3]
+        g_now: [0.0; 3]
+        level: [0.0f32; 3]
+        ph_wow: 0.0
+        ph_fl: 0.0
+        ph_fl2: 0.0
+        w_wow: 0.0
+        w_fl: 0.0
+        w_fl2: 0.0
+        a_wow: 0.0
+        a_fl: 0.0
+        speed_err: 0.0
+        lp1: 0.0
+        lp2: 0.0
+        hp: 0.0
+        k_lp: 0.5
+        k_hp: 0.01
+        low_cut: true
+        drive: 1.0
+        in_gain: 1.0
+        fb: 0.5
+        rate: 1.0
+        hiss: 0.0
+        waver_amt: 0.0
+        waver: 0.0
+        waver_target: 0.0
+        rng: 0x2F6E2B1u32
+        mix_now: 0.4
+        makeup: 1.0
+        ping: true
+        k_slew: 0.001
+        k_gain: 0.01
+        peak: 0.0f32
+        ctl_count: 0u32
+        status_count: 0u32
+    }
+    let i = 0u32
+    while i < PARAM_COUNT {
+        d.pv[i.to_u64()] = param_spec_of(i).default_plain
+        i = i + 1u32
+    }
+    d
+}
+
+pub fn create_pair() -> (RelapseShared, RelapseAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        store.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let tail = std.sync.Shared.new(std.sync.Atomic.new(0u32))
+    let sh = RelapseShared {
+        store: std.sync.Shared.share(st)
+        status: std.sync.Shared.share(status)
+        tail_samples: std.sync.Shared.share(tail)
+        ui: Vec.new<relapse.ui.RelapseUiState>()
+    }
+    let au = RelapseAudio {
+        store: .Some(move st)
+        status: .Some(move status)
+        tail: .Some(move tail)
+        last_gen: 0u64
+        d: Deck.new()
+        tape: Vec.new<f32>()
+    }
+    au.prepare(48000.0, 512u32)
+    (move sh, move au)
+}
+
+pub fn RelapseAudio.empty_sentinel() -> RelapseAudio {
+    RelapseAudio { store: .None, status: .None, tail: .None, last_gen: 0u64, d: Deck.new(), tape: Vec.new<f32>() }
+}
+
+pub fn RelapseShared.destroy(move s: RelapseShared) {
+    let RelapseShared { store, status, tail_samples, ui } = move s
+    store.release()
+    status.release()
+    tail_samples.release()
+    let _ = move ui
+}
+
+pub fn RelapseAudio.destroy(move a: RelapseAudio) {
+    let RelapseAudio { store, status, tail, last_gen: _, d: _, tape } = move a
+    let _ = move tape
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move status { .Some(s) => s.release(), .None => {} }
+    match move tail { .Some(s) => s.release(), .None => {} }
+}
+
+// ============================================================================
+// Setup
+// ============================================================================
+
+pub fn RelapseAudio.prepare(mut a: RelapseAudio, sample_rate: f64, _max_block: u32) {
+    a.d.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    // The slowest speed puts six seconds of tape in the loop.
+    let cap = std.f64.ceil(a.d.sample_rate * 6.25).to_u64() + 16u64
+    if a.tape.len() != cap { a.tape = Vec.filled<f32>(cap, 0.0f32) }
+    a.d.w_wow = TWO_PI * WOW_HZ / a.d.sample_rate
+    a.d.w_fl = TWO_PI * FLUTTER_HZ / a.d.sample_rate
+    a.d.w_fl2 = TWO_PI * FLUTTER2_HZ / a.d.sample_rate
+    a.d.k_slew = 1.0 - std.f64.exp(-1.0 / (0.08 * a.d.sample_rate))
+    a.d.k_gain = 1.0 - std.f64.exp(-1.0 / (0.008 * a.d.sample_rate))
+    a.reset()
+}
+
+pub fn RelapseAudio.reset(mut a: RelapseAudio) {
+    let i = 0u64
+    while i < a.tape.len() { a.tape[i] = 0.0f32; i = i + 1u64 }
+    a.d.write = 0u64
+    a.d.frozen = false
+    a.d.fz_pos = 0.0
+    a.d.ph_wow = 0.0
+    a.d.ph_fl = 0.0
+    a.d.ph_fl2 = 0.0
+    a.d.speed_err = 0.0
+    a.d.lp1 = 0.0
+    a.d.lp2 = 0.0
+    a.d.hp = 0.0
+    a.d.waver = 0.0
+    a.d.waver_target = 0.0
+    a.d.peak = 0.0f32
+    a.d.ctl_count = 0u32
+    a.d.update()
+    let h = 0u64
+    while h < HEAD_COUNT {
+        a.d.d_now[h] = a.d.d_target[h]
+        a.d.g_now[h] = a.d.g_target[h]
+        a.d.level[h] = 0.0f32
+        h = h + 1u64
+    }
+    a.d.mix_now = a.d.pv[PARAM_MIX.to_u64()]
+    a.publish_tail()
+}
+
+/// Turns the dial positions into head times, filter corners and gains.
+pub fn Deck.update(mut d: Deck) {
+    let sr = d.sample_rate
+    let speed_x = d.pv[PARAM_SPEED.to_u64()]
+    let synced = d.pv[PARAM_SYNC.to_u64()] >= 0.5
+    let h = 0u64
+    while h < HEAD_COUNT {
+        let t = head_seconds(d.pv[PARAM_HEAD1_POS.to_u64() + h], speed_x, synced, d.host_tempo)
+        let samples = t * sr
+        d.d_target[h] = if samples < 4.0 { 4.0 } else { samples }
+        d.g_target[h] = if d.pv[PARAM_HEAD1_ON.to_u64() + h] >= 0.5 { 1.0 } else { 0.0 }
+        h = h + 1u64
+    }
+    d.a_wow = WOW_DEPTH * d.pv[PARAM_WOW.to_u64()]
+    d.a_fl = FLUTTER_DEPTH * d.pv[PARAM_FLUTTER.to_u64()]
+    let age = d.pv[PARAM_AGE.to_u64()]
+    let fc = loop_cutoff_hz(d.pv[PARAM_TONE.to_u64()], age)
+    let fc_lim = if fc < 0.45 * sr { fc } else { 0.45 * sr }
+    d.k_lp = 1.0 - std.f64.exp(-TWO_PI * fc_lim / sr)
+    d.k_hp = 1.0 - std.f64.exp(-TWO_PI * 120.0 / sr)
+    d.low_cut = d.pv[PARAM_LOW_CUT.to_u64()] >= 0.5
+    d.drive = drive_gain(d.pv[PARAM_DRIVE.to_u64()])
+    d.makeup = std.f64.sqrt(d.drive)
+    let in_gain: f64 = if d.pv[PARAM_INPUT.to_u64()] >= 0.5 { 4.0 } else { 1.0 }
+    d.in_gain = in_gain
+    d.fb = feedback_gain(d.pv[PARAM_FEEDBACK.to_u64()])
+    d.hiss = 0.0012 * age * age
+    d.waver_amt = 0.3 * age
+    d.ping = d.pv[PARAM_STEREO.to_u64()] >= 0.5
+    d.rate = speed_cms(speed_x) / d.fz_speed
+}
+
+pub fn RelapseAudio.set_param(mut a: RelapseAudio, id: u32, plain: f64) {
+    if id >= PARAM_COUNT { return }
+    let spec = param_spec_of(id)
+    a.d.pv[id.to_u64()] = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    a.d.update()
+    a.publish_tail()
+}
+
+/// Host transport, once per block. Tempo matters only when synced.
+pub fn RelapseAudio.set_transport(mut a: RelapseAudio, tempo_bpm: f64, _playing: bool, _song_pos_beats: f64) {
+    let t = if tempo_bpm > 1.0 { tempo_bpm } else { 120.0 }
+    if std.f64.abs(t - a.d.host_tempo) > 0.0001 {
+        a.d.host_tempo = t
+        a.d.update()
+        a.publish_tail()
+    }
+}
+
+/// The longest enabled head time, in seconds.
+pub fn Deck.longest_head_seconds(d: Deck) -> f64 {
+    let top: f64 = 0.0
+    let h = 0u64
+    while h < HEAD_COUNT {
+        if d.g_target[h] > 0.5 {
+            let t = d.d_target[h] / d.sample_rate
+            if t > top { top = t }
+        }
+        h = h + 1u64
+    }
+    top
+}
+
+priv fn RelapseAudio.publish_tail(mut a: RelapseAudio) {
+    let frozen = a.d.pv[PARAM_FREEZE.to_u64()] >= 0.5
+    let secs = tail_seconds(a.d.longest_head_seconds(), a.d.fb, frozen)
+    let n = std.f64.round(secs * a.d.sample_rate)
+    let v = if n < 0.0 { 0u32 } else if n > 4000000000.0 { 4000000000u32 } else { n.to_u32() }
+    match a.tail {
+        .Some(t) => { std.sync.Shared.with(t, { x => x.store(v, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+// ============================================================================
+// Tape
+// ============================================================================
+
+/// Four-point Hermite read at `pos`, a fractional index into the tape (already in range).
+priv fn RelapseAudio.read(a: RelapseAudio, pos: f64) -> f64 {
+    let n = a.tape.len()
+    let i0 = pos.to_u64() % n
+    let f = pos - std.f64.floor(pos)
+    let im = if i0 > 0u64 { i0 - 1u64 } else { n - 1u64 }
+    let i1 = if i0 + 1u64 < n { i0 + 1u64 } else { 0u64 }
+    let i2 = if i1 + 1u64 < n { i1 + 1u64 } else { 0u64 }
+    let ym = a.tape[im].to_f64()
+    let y0 = a.tape[i0].to_f64()
+    let y1 = a.tape[i1].to_f64()
+    let y2 = a.tape[i2].to_f64()
+    let c1 = 0.5 * (y1 - ym)
+    let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    ((c3 * f + c2) * f + c1) * f + y0
+}
+
+/// What a head `delay` samples downstream of the record head is reading now.
+priv fn RelapseAudio.head_read(a: RelapseAudio, delay: f64) -> f64 {
+    let n = a.tape.len().to_f64()
+    let w = a.d.write.to_f64()
+    let pos: f64 = 0.0
+    if a.d.frozen {
+        // The loop is the last `fz_len` samples written; it turns under the heads.
+        let len = a.d.fz_len
+        let off = len - delay + a.d.fz_pos
+        let wrapped = off - std.f64.floor(off / len) * len
+        pos = w - len + wrapped
+    } else {
+        let dmax = n - 8.0
+        let dl = if delay < 3.0 { 3.0 } else if delay > dmax { dmax } else { delay }
+        pos = w - dl
+    }
+    if pos < 0.0 { pos = pos + n }
+    a.read(pos)
+}
+
+/// Stops recording and joins the end of the loop to its start without a step.
+priv fn RelapseAudio.enter_freeze(mut a: RelapseAudio) {
+    let n = a.tape.len()
+    let speed = speed_cms(a.d.pv[PARAM_SPEED.to_u64()])
+    let want = std.f64.round(LOOP_CM / speed * a.d.sample_rate)
+    let max_len = (n - 1100u64).to_f64()
+    let len = if want < 2048.0 { 2048.0 } else if want > max_len { max_len } else { want }
+    a.d.fz_len = len
+    a.d.fz_pos = 0.0
+    a.d.fz_speed = speed
+    a.d.rate = 1.0
+    a.d.frozen = true
+    let len_u = len.to_u64()
+    let fade = 512u64
+    let i = 0u64
+    while i < fade {
+        let end = (a.d.write + n + n - 1u64 - i) % n
+        let pre = (a.d.write + n + n - 1u64 - i - len_u) % n
+        let t = i.to_f32() / fade.to_f32()
+        a.tape[end] = a.tape[end] * t + a.tape[pre] * (1.0f32 - t)
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn Deck.noise(mut d: Deck) -> f64 {
+    d.rng = d.rng * 1664525u32 + 1013904223u32
+    ((d.rng >> 8u32).to_f64() / 8388608.0) - 1.0
+}
+
+/// Slow work: freeze edges, the level waver, and the status word.
+priv fn RelapseAudio.control(mut a: RelapseAudio) {
+    let want = a.d.pv[PARAM_FREEZE.to_u64()] >= 0.5
+    if want && !a.d.frozen {
+        a.enter_freeze()
+    } else if !want && a.d.frozen {
+        a.d.frozen = false
+        a.d.update()
+    }
+    // A new random level every 60 ms or so, approached slowly: worn tape loses contact.
+    let r = a.d.noise()
+    if ((a.d.rng >> 20u32) & 63u32) == 0u32 {
+        a.d.waver_target = if r > 0.0 { r } else { 0.0 }
+    }
+    a.d.waver = a.d.waver + 0.02 * (a.d.waver_target - a.d.waver)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn RelapseAudio.process_stereo(mut a: RelapseAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    if a.d.ctl_count == 0u32 {
+        a.control()
+        a.d.ctl_count = CTL_INTERVAL
+    }
+    a.d.ctl_count = a.d.ctl_count - 1u32
+
+    // Speed errors: wow, and two flutter components so the flutter is not a pure tone.
+    let pw = a.d.ph_wow + a.d.w_wow
+    a.d.ph_wow = if pw > TWO_PI { pw - TWO_PI } else { pw }
+    let pf = a.d.ph_fl + a.d.w_fl
+    a.d.ph_fl = if pf > TWO_PI { pf - TWO_PI } else { pf }
+    let pf2 = a.d.ph_fl2 + a.d.w_fl2
+    a.d.ph_fl2 = if pf2 > TWO_PI { pf2 - TWO_PI } else { pf2 }
+    let cw = std.f64.cos(a.d.ph_wow)
+    let cf = std.f64.cos(a.d.ph_fl)
+    let cf2 = std.f64.cos(a.d.ph_fl2)
+    let a_wow = a.d.a_wow
+    let a_fl = a.d.a_fl
+    let a_fl2 = a.d.a_fl * 0.5
+    a.d.speed_err = a_wow * std.f64.sin(a.d.ph_wow) + a_fl * std.f64.sin(a.d.ph_fl) + a_fl2 * std.f64.sin(a.d.ph_fl2)
+
+    // Heads.
+    let waver = 1.0 - a.d.waver_amt * a.d.waver
+    let sum: f64 = 0.0
+    let wet_l: f64 = 0.0
+    let wet_r: f64 = 0.0
+    let active: f64 = 0.0
+    let h = 0u64
+    while h < HEAD_COUNT {
+        // A moved head (or a new speed) glides, never faster than half speed either way, so
+        // the pitch bends between half and one and a half times and nothing clicks.
+        let step = a.d.k_slew * (a.d.d_target[h] - a.d.d_now[h])
+        a.d.d_now[h] = a.d.d_now[h] + (if step > 0.5 { 0.5 } else if step < -0.5 { -0.5 } else { step })
+        a.d.g_now[h] = a.d.g_now[h] + a.d.k_gain * (a.d.g_target[h] - a.d.g_now[h])
+        let g = a.d.g_now[h]
+        if g > 0.00001 {
+            let d0 = a.d.d_now[h]
+            // The speed error integrated over the tape's trip from the record head to here.
+            let trip = (a_wow / a.d.w_wow) * (std.f64.cos(a.d.ph_wow - a.d.w_wow * d0) - cw)
+                + (a_fl / a.d.w_fl) * (std.f64.cos(a.d.ph_fl - a.d.w_fl * d0) - cf)
+                + (a_fl2 / a.d.w_fl2) * (std.f64.cos(a.d.ph_fl2 - a.d.w_fl2 * d0) - cf2)
+            let y = a.head_read(d0 - trip) * g * waver
+            sum = sum + y
+            active = active + g
+            if a.d.ping && h == 1u64 {
+                wet_r = wet_r + y
+            } else if a.d.ping {
+                wet_l = wet_l + y
+            } else {
+                wet_l = wet_l + y
+                wet_r = wet_r + y
+            }
+            let ay = std.f64.abs(y).to_f32()
+            if ay > a.d.level[h] { a.d.level[h] = ay }
+        }
+        h = h + 1u64
+    }
+
+    // Record: input plus feedback, through the tape.
+    if a.d.frozen {
+        a.d.fz_pos = a.d.fz_pos + a.d.rate * (1.0 + a.d.speed_err)
+        if a.d.fz_pos >= a.d.fz_len { a.d.fz_pos = a.d.fz_pos - a.d.fz_len }
+    } else {
+        let norm = if active > 1.0 { 1.0 / active } else { 1.0 }
+        let x = 0.5 * (in_l.to_f64() + in_r.to_f64()) * a.d.in_gain + a.d.fb * sum * norm + a.d.hiss * a.d.noise()
+        let sat = std.f64.tanh(x * a.d.drive) / a.d.drive
+        a.d.lp1 = blood_dsp_core.math.flush_denormal_f64(a.d.lp1 + a.d.k_lp * (sat - a.d.lp1))
+        a.d.lp2 = blood_dsp_core.math.flush_denormal_f64(a.d.lp2 + a.d.k_lp * (a.d.lp1 - a.d.lp2))
+        let rec = a.d.lp2
+        if a.d.low_cut {
+            a.d.hp = blood_dsp_core.math.flush_denormal_f64(a.d.hp + a.d.k_hp * (rec - a.d.hp))
+            rec = rec - a.d.hp
+        }
+        a.tape[a.d.write] = rec.to_f32()
+        a.d.write = a.d.write + 1u64
+        if a.d.write >= a.tape.len() { a.d.write = 0u64 }
+    }
+
+    // Output.
+    a.d.mix_now = a.d.mix_now + a.d.k_gain * (a.d.pv[PARAM_MIX.to_u64()] - a.d.mix_now)
+    let mix = a.d.mix_now
+    let yl = in_l.to_f64() * (1.0 - mix) + wet_l * a.d.makeup * mix
+    let yr = in_r.to_f64() * (1.0 - mix) + wet_r * a.d.makeup * mix
+    let ol = blood_dsp_core.math.safe_output_f64(yl, 4.0)
+    let o_r = blood_dsp_core.math.safe_output_f64(yr, 4.0)
+    let pk = std.f32.abs(ol)
+    if pk > a.d.peak { a.d.peak = pk }
+
+    a.d.status_count = a.d.status_count + 1u32
+    if a.d.status_count >= 256u32 {
+        a.d.status_count = 0u32
+        a.publish_status()
+    }
+    (ol, o_r)
+}
+
+priv fn six(x: f32) -> u64 {
+    let c = blood_dsp_core.math.clamp_f32(x, 0.0f32, 1.0f32)
+    std.f32.round(c * 63.0f32).to_u64()
+}
+
+priv fn RelapseAudio.publish_status(mut a: RelapseAudio) {
+    let total = WOW_DEPTH + 1.5 * FLUTTER_DEPTH
+    let err = blood_dsp_core.math.clamp_f64(a.d.speed_err / total, -1.0, 1.0)
+    let err_raw = std.f64.round(128.0 + 127.0 * err).to_u64() & 255u64
+    let err_u = if err_raw == 0u64 { 1u64 } else { err_raw }
+    let tempo = blood_dsp_core.math.clamp_f64(std.f64.round(a.d.host_tempo), 20.0, 531.0)
+    let st = six(a.d.level[0])
+        | (six(a.d.level[1]) << 6u64)
+        | (six(a.d.level[2]) << 12u64)
+        | (err_u << 18u64)
+        | ((if a.d.frozen { 1u64 } else { 0u64 }) << 26u64)
+        | (((tempo - 20.0).to_u64() & 511u64) << 27u64)
+        | (six(a.d.peak) << 36u64)
+    match a.status {
+        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+    a.d.level[0] = a.d.level[0] * 0.6f32
+    a.d.level[1] = a.d.level[1] * 0.6f32
+    a.d.level[2] = a.d.level[2] * 0.6f32
+    a.d.peak = 0.0f32
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn RelapseShared.get_param_plain(s: RelapseShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn RelapseShared.gui_build_canvas(mut s: RelapseShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(relapse.ui.RelapseUiState.new()) }
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, st)
+}
+
+pub fn RelapseShared.gui_pointer(mut s: RelapseShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { s.ui.push(relapse.ui.RelapseUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn RelapseShared.gui_key(mut s: RelapseShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(relapse.ui.RelapseUiState.new()) }
+    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+}
+
+/// Packs the RT status word for hosts where audio and editor do not share memory.
+pub fn RelapseShared.pack_rt_status(s: RelapseShared) -> (u64, u32) {
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    (st, (st & 0xFFFFFFFFu64).to_u32())
+}
+
+pub fn RelapseShared.apply_rt_status(s: RelapseShared, status: u64) {
+    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
+}

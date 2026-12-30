@@ -1,0 +1,635 @@
+namespace relapse.ui
+
+// The Relapse editor (pure Blood, `caps: []`): the tape path is the interface.
+//
+//   - A loop of tape runs round two reels, past a record head and three playback heads.
+//     Drag a head along the tape to set its time; click it to switch it on or off.
+//     The scale under the tape reads the time at the current speed.
+//   - The splice mark and the reels move at tape speed; the tension arm follows the live
+//     speed error (wow and flutter); each head lights with its level.
+//   - Eight dials, four two-way switches and Freeze. Dials: drag up and down (Shift for fine),
+//     scroll, double-click for the default. Space toggles Freeze.
+
+pub const GUI_W: u32 = 960u32
+pub const GUI_H: u32 = 600u32
+
+pub const HIT_NONE: u32    = 0u32
+pub const HIT_KNOB: u32    = 1u32
+pub const HIT_SEGMENT: u32 = 2u32   // id = param * 8 + value
+pub const HIT_HEAD: u32    = 3u32
+pub const HIT_FREEZE: u32  = 4u32
+
+const OX: f32 = 30.0f32
+const OY: f32 = 84.0f32
+/// The record head's x, and the pixels of tape between it and a head at position 1.
+pub const REC_X: f32 = 273.0f32
+pub const SPAN_PX: f32 = 450.0f32
+const PI: f32 = 3.1415927f32
+
+@derive(Copy)
+pub struct HitTarget {
+    pub box: blood_dsp_ui.scene.Rect
+    pub kind: u32
+    pub id: i32
+}
+
+pub struct RelapseUiState {
+    pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub hits: Vec<HitTarget>
+    pub drag_kind: u32
+    pub drag_id: i32
+    pub drag_start: f32
+    pub drag_start_norm: f32
+    pub drag_moved: bool
+    pub hover_kind: u32
+    pub hover_id: i32
+    pub focus_head: i32
+    pub frame: u32
+    pub tape_px: f32
+    pub last_hash: u64
+}
+
+pub fn RelapseUiState.new() -> RelapseUiState {
+    RelapseUiState {
+        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        hits: Vec.with_capacity<HitTarget>(48u64)
+        drag_kind: HIT_NONE
+        drag_id: -1i32
+        drag_start: 0.0f32
+        drag_start_norm: 0.0f32
+        drag_moved: false
+        hover_kind: HIT_NONE
+        hover_id: -1i32
+        focus_head: 1i32
+        frame: 0u32
+        tape_px: 0.0f32
+        last_hash: 0u64
+    }
+}
+
+// ============================================================================
+// Palette: cream silkscreen on dark teal, orange tape
+// ============================================================================
+
+priv fn c_panel() -> blood_dsp_ui.scene.Color  { blood_dsp_ui.scene.Color.rgb(18u8, 57u8, 58u8) }
+priv fn c_well() -> blood_dsp_ui.scene.Color   { blood_dsp_ui.scene.Color.rgb(12u8, 42u8, 43u8) }
+priv fn c_grid() -> blood_dsp_ui.scene.Color   { blood_dsp_ui.scene.Color.rgb(30u8, 80u8, 82u8) }
+priv fn c_cream() -> blood_dsp_ui.scene.Color  { blood_dsp_ui.scene.Color.rgb(241u8, 230u8, 204u8) }
+priv fn c_soft() -> blood_dsp_ui.scene.Color   { blood_dsp_ui.scene.Color.rgb(201u8, 214u8, 200u8) }
+priv fn c_ring() -> blood_dsp_ui.scene.Color   { blood_dsp_ui.scene.Color.rgb(111u8, 160u8, 155u8) }
+priv fn c_tape() -> blood_dsp_ui.scene.Color   { blood_dsp_ui.scene.Color.rgb(242u8, 106u8, 27u8) }
+priv fn c_tape_dk() -> blood_dsp_ui.scene.Color { blood_dsp_ui.scene.Color.rgb(122u8, 47u8, 8u8) }
+priv fn c_ink() -> blood_dsp_ui.scene.Color    { blood_dsp_ui.scene.Color.rgb(26u8, 18u8, 6u8) }
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect {
+    blood_dsp_ui.scene.Rect.new(x, y, w, h)
+}
+
+// ============================================================================
+// Text helpers
+// ============================================================================
+
+priv fn int_str(v: i32) -> str {
+    let bs = Vec.with_capacity<u8>(12u64)
+    let n = v
+    if n < 0i32 { bs.push(45u8); n = -n }
+    let d = Vec.with_capacity<u8>(10u64)
+    if n == 0i32 { d.push(48u8) } else {
+        while n > 0i32 { d.push((48i32 + (n % 10i32)).to_u8()); n = n / 10i32 }
+    }
+    let i = d.len()
+    while i > 0u64 { i = i - 1u64; bs.push(d[i]) }
+    std.text.from_utf8(bs) ?? "0"
+}
+
+priv fn tenths_str(val: f64) -> str {
+    let scaled = std.f64.round(val * 10.0).to_i32()
+    let neg = scaled < 0i32
+    let mag = if neg { -scaled } else { scaled }
+    let w = int_str(mag / 10i32)
+    let f = int_str(mag % 10i32)
+    if neg { "-${w}.${f}" } else { "${w}.${f}" }
+}
+
+priv fn hundredths_str(val: f64) -> str {
+    let scaled = std.f64.round(val * 100.0).to_i32()
+    let w = int_str(scaled / 100i32)
+    let a = int_str((scaled % 100i32) / 10i32)
+    let b = int_str(scaled % 10i32)
+    "${w}.${a}${b}"
+}
+
+/// Milliseconds below one second, seconds with two decimals from there.
+pub fn time_str(seconds: f64) -> str {
+    if seconds >= 0.9995 {
+        let t = hundredths_str(seconds)
+        return "${t} s"
+    }
+    let t = int_str(std.f64.round(seconds * 1000.0).to_i32())
+    "${t} ms"
+}
+
+priv fn pct_str(x: f64) -> str {
+    let t = int_str(std.f64.round(x * 100.0).to_i32())
+    "${t}%"
+}
+
+priv fn value_text(pid: u32, plain: f64) -> str {
+    if pid == relapse.PARAM_SPEED {
+        let t = tenths_str(relapse.speed_cms(plain))
+        return "${t} cm/s"
+    }
+    if pid == relapse.PARAM_FEEDBACK { return pct_str(relapse.feedback_gain(plain)) }
+    if pid == relapse.PARAM_DRIVE {
+        let t = tenths_str(24.0 * plain)
+        return "+${t} dB"
+    }
+    if pid == relapse.PARAM_TONE {
+        let hz = relapse.tone_hz(plain)
+        if hz >= 1000.0 {
+            let t = tenths_str(hz / 1000.0)
+            return "${t} kHz"
+        }
+        let t = int_str(std.f64.round(hz).to_i32())
+        return "${t} Hz"
+    }
+    pct_str(plain)
+}
+
+// ============================================================================
+// Parameter access
+// ============================================================================
+
+priv fn get_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32) -> f32 {
+    blood_dsp_core.math.clamp_f32(std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) }), 0.0f32, 1.0f32)
+}
+
+priv fn get_plain(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32) -> f64 {
+    let spec = relapse.param_spec_of(pid)
+    blood_dsp_params.spec.denormalize_norm(spec, get_norm(store, pid).to_f64())
+}
+
+priv fn set_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32, norm: f32) {
+    let n = blood_dsp_core.math.clamp_f32(norm, 0.0f32, 1.0f32)
+    std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), n, .PluginUi) })
+}
+
+priv fn set_plain(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32, plain: f64) {
+    let spec = relapse.param_spec_of(pid)
+    set_norm(store, pid, blood_dsp_params.spec.normalize_plain(spec, plain).to_f32())
+}
+
+priv fn is_on(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32) -> bool {
+    get_plain(store, pid) >= 0.5
+}
+
+priv fn toggle(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32) {
+    set_plain(store, pid, if is_on(store, pid) { 0.0 } else { 1.0 })
+}
+
+/// Where a head sits on screen for a position parameter of 0..1.
+pub fn head_x(pos: f64) -> f32 {
+    let p = blood_dsp_core.math.clamp_f64(pos, relapse.HEAD_MIN_POS, 1.0)
+    REC_X + SPAN_PX * p.to_f32()
+}
+
+// ============================================================================
+// Widgets
+// ============================================================================
+
+priv fn add_hit(mut ui: RelapseUiState, box: blood_dsp_ui.scene.Rect, kind: u32, id: i32) {
+    ui.hits.push(HitTarget { box, kind, id })
+}
+
+priv fn hit_at(ui: RelapseUiState, x: f32, y: f32) -> HitTarget {
+    let i = ui.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ui.hits[i].box.contains(x, y) { return ui.hits[i] }
+    }
+    HitTarget { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), kind: HIT_NONE, id: -1i32 }
+}
+
+priv fn label(mut ui: RelapseUiState, x: f32, y: f32, txt: str, size: f32, color: blood_dsp_ui.scene.Color, align: u32) {
+    ui.canvas.text(x, y, txt, size, color, blood_dsp_ui.canvas.FONT_CHAKRA_BOLD, align, blood_dsp_ui.canvas.VALIGN_MIDDLE, 1.6f32)
+}
+
+priv fn mono(mut ui: RelapseUiState, x: f32, y: f32, txt: str, size: f32, color: blood_dsp_ui.scene.Color, align: u32) {
+    ui.canvas.text(x, y, txt, size, color, blood_dsp_ui.canvas.FONT_JBMONO_BOLD, align, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.0f32)
+}
+
+/// A chicken-head dial: a cream disc with a pointed nose, inside a dashed scale ring.
+priv fn draw_knob(
+    mut ui: RelapseUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    pid: u32,
+    cx: f32,
+    name: str,
+    hot: bool,
+) {
+    let cy = 462.0f32
+    let norm = get_norm(store, pid)
+    let active = (ui.drag_kind == HIT_KNOB && ui.drag_id == pid.to_i32()) || (ui.hover_kind == HIT_KNOB && ui.hover_id == pid.to_i32())
+    label(mut ui, cx, 406.0f32, name, 13.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_CENTER)
+    ui.canvas.stroke_circle_dashed(cx, cy, 39.0f32, if active { c_cream() } else { c_ring() }, 2.0f32, 5.0f32, 4.0f32, 0.0f32)
+    ui.canvas.fill_circle(cx, cy + 2.0f32, 25.0f32, blood_dsp_ui.scene.Color.rgba(0u8, 0u8, 0u8, 70u8))
+    ui.canvas.fill_circle(cx, cy, 25.0f32, c_cream())
+    // Nose: from 7 o'clock to 5 o'clock.
+    let a = (-0.75f32 + 1.5f32 * norm) * PI
+    let sa = std.f32.sin(a)
+    let ca = std.f32.cos(a)
+    // Unit vector of the nose (up at a = 0) and its normal.
+    let ux = sa
+    let uy = -ca
+    let nx = ca
+    let ny = sa
+    ui.canvas.begin_path()
+    ui.canvas.move_to(cx + ux * 36.0f32, cy + uy * 36.0f32)
+    ui.canvas.line_to(cx + ux * 16.0f32 + nx * 13.0f32, cy + uy * 16.0f32 + ny * 13.0f32)
+    ui.canvas.line_to(cx + ux * 16.0f32 - nx * 13.0f32, cy + uy * 16.0f32 - ny * 13.0f32)
+    ui.canvas.close_path()
+    ui.canvas.fill_path_solid(c_cream())
+    ui.canvas.line_round(cx + ux * 6.0f32, cy + uy * 6.0f32, cx + ux * 29.0f32, cy + uy * 29.0f32, if hot { c_tape() } else { c_panel() }, 3.5f32)
+    ui.canvas.fill_circle(cx, cy, 4.0f32, if hot { c_tape() } else { c_panel() })
+    mono(mut ui, cx, 520.0f32, value_text(pid, get_plain(store, pid)), 11.5f32, c_cream(), blood_dsp_ui.canvas.ALIGN_CENTER)
+    add_hit(mut ui, rect(cx - 40.0f32, cy - 40.0f32, 80.0f32, 80.0f32), HIT_KNOB, pid.to_i32())
+}
+
+priv fn draw_switch(
+    mut ui: RelapseUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    pid: u32,
+    y: f32,
+    name: str,
+    l0: str,
+    l1: str,
+) {
+    let cur = if is_on(store, pid) { 1i32 } else { 0i32 }
+    label(mut ui, 752.0f32, y + 13.0f32, name, 13.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_LEFT)
+    let x = 834.0f32
+    let seg = 48.0f32
+    ui.canvas.fill_rrect(rect(x, y, seg * 2.0f32, 26.0f32), c_panel(), 6.0f32)
+    let i = 0i32
+    while i < 2i32 {
+        let sx = x + seg * i.to_f32()
+        let on = cur == i
+        if on { ui.canvas.fill_rrect(rect(sx + 2.0f32, y + 2.0f32, seg - 4.0f32, 22.0f32), c_cream(), 4.0f32) }
+        mono(mut ui, sx + seg * 0.5f32, y + 13.5f32, if i == 0i32 { l0 } else { l1 }, 11.0f32, if on { c_panel() } else { c_cream() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+        add_hit(mut ui, rect(sx, y, seg, 26.0f32), HIT_SEGMENT, (pid * 8u32).to_i32() + i)
+        i = i + 1i32
+    }
+    ui.canvas.stroke_rrect(rect(x, y, seg * 2.0f32, 26.0f32), c_cream(), 6.0f32, 1.5f32)
+}
+
+/// A point on the tape `s` pixels along the loop from the start of the top run, and the
+/// outward normal there. The loop is a stadium: two 590 px runs joined by 85 px half circles.
+priv fn tape_point(s: f32) -> (f32, f32, f32, f32) {
+    let run = 590.0f32
+    let r = 85.0f32
+    let arc = PI * r
+    let total = 2.0f32 * run + 2.0f32 * arc
+    let t = s - std.f32.floor(s / total) * total
+    let x0 = OX + 155.0f32
+    let top = OY + 62.0f32
+    if t < run { return (x0 + t, top, 0.0f32, -1.0f32) }
+    if t < run + arc {
+        let a = (t - run) / r - 0.5f32 * PI
+        return (x0 + run + r * std.f32.cos(a), top + r + r * std.f32.sin(a), std.f32.cos(a), std.f32.sin(a))
+    }
+    if t < 2.0f32 * run + arc { return (x0 + run - (t - run - arc), top + 2.0f32 * r, 0.0f32, 1.0f32) }
+    let a = (t - 2.0f32 * run - arc) / r + 0.5f32 * PI
+    (x0 + r * std.f32.cos(a), top + r + r * std.f32.sin(a), std.f32.cos(a), std.f32.sin(a))
+}
+
+priv fn draw_reel(mut ui: RelapseUiState, cx: f32, cy: f32, angle: f32) {
+    ui.canvas.fill_circle(cx, cy, 54.0f32, c_well())
+    ui.canvas.stroke_circle(cx, cy, 54.0f32, c_cream(), 2.0f32)
+    ui.canvas.stroke_circle(cx, cy, 14.0f32, c_cream(), 2.0f32)
+    let k = 0u32
+    while k < 3u32 {
+        let a = angle + k.to_f32() * 2.0943951f32
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        ui.canvas.line(cx + ca * 14.0f32, cy + sa * 14.0f32, cx + ca * 54.0f32, cy + sa * 54.0f32, c_cream(), 2.0f32)
+        k = k + 1u32
+    }
+}
+
+priv fn draw_header(mut ui: RelapseUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, status: u64) {
+    ui.canvas.text(30.0f32, 46.0f32, "RELAPSE", 40.0f32, c_tape(), blood_dsp_ui.canvas.FONT_CHAKRA_BOLD,
+        blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 6.0f32)
+    // Stencil bridges: thin gaps cut through the lettering.
+    let w = ui.canvas.measure_text("RELAPSE", 40.0f32, blood_dsp_ui.canvas.FONT_CHAKRA_BOLD, 6.0f32)
+    ui.canvas.fill_rrect(rect(30.0f32, 44.0f32, w, 2.5f32), c_panel(), 0.0f32)
+    label(mut ui, 46.0f32 + w, 49.0f32, "THREE-HEAD TAPE ECHO", 15.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_LEFT)
+
+    let synced = is_on(store, relapse.PARAM_SYNC)
+    let tempo = relapse.status_tempo(status)
+    let loop_s = relapse.loop_seconds(get_plain(store, relapse.PARAM_SPEED))
+    let t_loop = time_str(loop_s)
+    let right = "LOOP ${t_loop}"
+    ui.canvas.stroke_rrect(rect(812.0f32, 32.0f32, 118.0f32, 28.0f32), c_cream(), 4.0f32, 1.5f32)
+    mono(mut ui, 871.0f32, 46.5f32, right, 12.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_CENTER)
+    let bpm = int_str(std.f64.round(tempo).to_i32())
+    ui.canvas.stroke_rrect(rect(702.0f32, 32.0f32, 100.0f32, 28.0f32), if synced { c_cream() } else { c_ring() }, 4.0f32, 1.5f32)
+    mono(mut ui, 752.0f32, 46.5f32, if synced { "${bpm} BPM" } else { "FREE RUN" }, 12.0f32, if synced { c_cream() } else { c_soft() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+}
+
+priv fn draw_deck(mut ui: RelapseUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, status: u64) {
+    let frame = rect(OX, OY, 900.0f32, 292.0f32)
+    ui.canvas.fill_rrect(frame, c_well(), 12.0f32)
+    ui.canvas.line(OX, OY + 146.0f32, OX + 900.0f32, OY + 146.0f32, c_grid(), 1.0f32)
+    ui.canvas.line(OX + 450.0f32, OY, OX + 450.0f32, OY + 292.0f32, c_grid(), 1.0f32)
+
+    let speed_x = get_plain(store, relapse.PARAM_SPEED)
+    let synced = is_on(store, relapse.PARAM_SYNC)
+    let frozen = is_on(store, relapse.PARAM_FREEZE)
+    let tempo = relapse.status_tempo(status)
+
+    // Tape, drawn slower than life so the eye can follow it.
+    ui.tape_px = ui.tape_px + (relapse.speed_cms(speed_x) * 50.5 / 60.0 * 0.22).to_f32()
+    if ui.tape_px > 100000.0f32 { ui.tape_px = ui.tape_px - 100000.0f32 }
+    let loop_r = rect(OX + 70.0f32, OY + 62.0f32, 760.0f32, 170.0f32)
+    ui.canvas.stroke_rrect(loop_r, if frozen { c_cream() } else { c_tape() }, 85.0f32, 9.0f32)
+    ui.canvas.stroke_rrect(loop_r, c_tape_dk(), 85.0f32, 1.5f32)
+    let (sx, sy, snx, sny) = tape_point(ui.tape_px)
+    ui.canvas.line(sx - snx * 6.0f32 - sny * 4.0f32, sy - sny * 6.0f32 + snx * 4.0f32, sx + snx * 6.0f32 + sny * 4.0f32, sy + sny * 6.0f32 - snx * 4.0f32,
+        if frozen { c_tape() } else { c_cream() }, 4.0f32)
+
+    let angle = ui.tape_px / 54.0f32
+    draw_reel(mut ui, OX + 146.0f32, OY + 147.0f32, angle)
+    draw_reel(mut ui, OX + 758.0f32, OY + 147.0f32, angle + 0.6f32)
+
+    // Scale: the time at each quarter of the span, at this speed.
+    let span_s = relapse.head_seconds_free(1.0, speed_x)
+    let sy0 = OY + 98.0f32
+    ui.canvas.line(REC_X, sy0, REC_X + SPAN_PX, sy0, c_cream(), 1.5f32)
+    let q = 0u32
+    while q <= 4u32 {
+        let x = REC_X + SPAN_PX * q.to_f32() / 4.0f32
+        ui.canvas.line(x, sy0 - 6.0f32, x, sy0 + 6.0f32, c_cream(), 1.5f32)
+        // The last label is set left of its tick so it clears the take-up reel.
+        if q == 4u32 {
+            mono(mut ui, x - 6.0f32, sy0 + 19.0f32, time_str(span_s), 10.5f32, c_soft(), blood_dsp_ui.canvas.ALIGN_RIGHT)
+        } else {
+            mono(mut ui, x, sy0 + 19.0f32, if q == 0u32 { "0" } else { time_str(span_s * q.to_f64() / 4.0) }, 10.5f32, c_soft(), blood_dsp_ui.canvas.ALIGN_CENTER)
+        }
+        q = q + 1u32
+    }
+
+    // Record head.
+    ui.canvas.fill_rrect(rect(REC_X - 17.0f32, OY + 36.0f32, 34.0f32, 44.0f32), c_cream(), 4.0f32)
+    ui.canvas.line(REC_X, OY + 58.0f32, REC_X, OY + 80.0f32, c_panel(), 2.0f32)
+    label(mut ui, REC_X, OY + 22.0f32, "REC", 12.0f32, if frozen { c_ring() } else { c_cream() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+
+    // Playback heads.
+    let h = 0u32
+    while h < 3u32 {
+        let pos = get_plain(store, relapse.PARAM_HEAD1_POS + h)
+        let on = is_on(store, relapse.PARAM_HEAD1_ON + h)
+        let x = head_x(pos)
+        let lvl = relapse.status_head_level(status, h.to_u64())
+        let focus = ui.focus_head == h.to_i32()
+        let box = rect(x - 17.0f32, OY + 36.0f32, 34.0f32, 44.0f32)
+        if on {
+            ui.canvas.fill_rrect(box, c_tape(), 4.0f32)
+            if lvl > 0.02f32 {
+                let glow = blood_dsp_core.math.clamp_f32(lvl * 2.5f32, 0.0f32, 1.0f32)
+                ui.canvas.fill_rrect(box, blood_dsp_ui.canvas.fade(c_cream(), glow * 0.85f32), 4.0f32)
+            }
+            ui.canvas.line(x, OY + 58.0f32, x, OY + 80.0f32, c_panel(), 2.0f32)
+        } else {
+            ui.canvas.fill_rrect(box, c_panel(), 4.0f32)
+            ui.canvas.line(x, OY + 58.0f32, x, OY + 80.0f32, c_cream(), 2.0f32)
+        }
+        ui.canvas.stroke_rrect(box, c_cream(), 4.0f32, if focus { 2.5f32 } else { 1.5f32 })
+        mono(mut ui, x, OY + 48.0f32, int_str(h.to_i32() + 1i32), 13.0f32, if on { c_ink() } else { c_cream() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+        let secs = relapse.head_seconds(pos, speed_x, synced, tempo)
+        let txt = if !on { "OFF" } else if synced { relapse.division_name(relapse.nearest_division(relapse.head_seconds_free(pos, speed_x) * tempo / 60.0)) } else { time_str(secs) }
+        // A label that would run into the head before it moves up a row.
+        let crowded = h > 0u32 && std.f32.abs(x - head_x(get_plain(store, relapse.PARAM_HEAD1_POS + h - 1u32))) < 54.0f32
+        let ly = if crowded { OY + 11.0f32 } else { OY + 24.0f32 }
+        mono(mut ui, x, ly, txt, 11.0f32, if on { c_cream() } else { c_soft() }, blood_dsp_ui.canvas.ALIGN_CENTER)
+        add_hit(mut ui, rect(x - 20.0f32, OY + 30.0f32, 40.0f32, 56.0f32), HIT_HEAD, h.to_i32())
+        h = h + 1u32
+    }
+
+    // Capstan and pinch roller on the return run.
+    ui.canvas.fill_circle(OX + 560.0f32, OY + 232.0f32, 12.0f32, c_cream())
+    ui.canvas.stroke_circle(OX + 560.0f32, OY + 258.0f32, 13.0f32, c_cream(), 2.0f32)
+    label(mut ui, OX + 584.0f32, OY + 262.0f32, "CAPSTAN", 12.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_LEFT)
+
+    // Tension arm: it swings with the live speed error.
+    let err = relapse.status_speed_error(status)
+    let th = err * 0.5f32
+    let bx = 42.0f32
+    let by = -46.0f32
+    let px = OX + 330.0f32
+    let py = OY + 274.0f32
+    let tx = px + bx * std.f32.cos(th) - by * std.f32.sin(th)
+    let ty = py + bx * std.f32.sin(th) + by * std.f32.cos(th)
+    ui.canvas.line_round(px, py, tx, ty, c_cream(), 3.0f32)
+    ui.canvas.fill_circle(tx, ty, 8.0f32, c_tape())
+    ui.canvas.stroke_circle(tx, ty, 8.0f32, c_cream(), 2.0f32)
+    ui.canvas.fill_circle(px, py, 5.0f32, c_cream())
+    label(mut ui, OX + 316.0f32, OY + 276.0f32, "TENSION ARM", 12.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_RIGHT)
+
+    // Direction of travel.
+    ui.canvas.begin_path()
+    ui.canvas.move_to(OX + 790.0f32, OY + 32.0f32)
+    ui.canvas.line_to(OX + 804.0f32, OY + 40.0f32)
+    ui.canvas.line_to(OX + 790.0f32, OY + 48.0f32)
+    ui.canvas.stroke_path(c_cream(), 2.0f32, true)
+    ui.canvas.begin_path()
+    ui.canvas.move_to(OX + 110.0f32, OY + 246.0f32)
+    ui.canvas.line_to(OX + 96.0f32, OY + 254.0f32)
+    ui.canvas.line_to(OX + 110.0f32, OY + 262.0f32)
+    ui.canvas.stroke_path(c_cream(), 2.0f32, true)
+
+    // Centre readout: the head last touched.
+    let fh = if ui.focus_head < 0i32 { 1u32 } else { ui.focus_head.to_u32() }
+    let fpos = get_plain(store, relapse.PARAM_HEAD1_POS + fh)
+    let fsecs = relapse.head_seconds(fpos, speed_x, synced, tempo)
+    mono(mut ui, OX + 450.0f32, OY + 160.0f32, time_str(fsecs), 30.0f32, c_cream(), blood_dsp_ui.canvas.ALIGN_CENTER)
+    let n = int_str(fh.to_i32() + 1i32)
+    let hint = if frozen { "FROZEN · THE LOOP TURNS, NOTHING IS RECORDED" } else if synced {
+        let d = relapse.division_name(relapse.nearest_division(relapse.head_seconds_free(fpos, speed_x) * tempo / 60.0))
+        "HEAD ${n} · ${d} NOTE"
+    } else { "HEAD ${n} · DRAG A HEAD ALONG THE TAPE" }
+    label(mut ui, OX + 450.0f32, OY + 190.0f32, hint, 12.0f32, c_soft(), blood_dsp_ui.canvas.ALIGN_CENTER)
+
+    // Freeze.
+    let fr = rect(OX + 790.0f32, OY + 242.0f32, 92.0f32, 34.0f32)
+    ui.canvas.fill_rrect(fr, if frozen { c_cream() } else { c_tape() }, 17.0f32)
+    ui.canvas.stroke_rrect(fr, c_cream(), 17.0f32, 2.0f32)
+    label(mut ui, OX + 836.0f32, OY + 259.5f32, if frozen { "FROZEN" } else { "FREEZE" }, 14.0f32, c_ink(), blood_dsp_ui.canvas.ALIGN_CENTER)
+    add_hit(mut ui, fr, HIT_FREEZE, 0i32)
+
+    ui.canvas.stroke_rrect(frame, c_cream(), 12.0f32, 2.0f32)
+}
+
+priv fn draw_controls(mut ui: RelapseUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>) {
+    let col = 87.5f32
+    draw_knob(mut ui, store, relapse.PARAM_SPEED, 30.0f32 + col * 0.5f32, "SPEED", true)
+    draw_knob(mut ui, store, relapse.PARAM_FEEDBACK, 30.0f32 + col * 1.5f32, "FEEDBACK", true)
+    draw_knob(mut ui, store, relapse.PARAM_WOW, 30.0f32 + col * 2.5f32, "WOW", false)
+    draw_knob(mut ui, store, relapse.PARAM_FLUTTER, 30.0f32 + col * 3.5f32, "FLUTTER", false)
+    draw_knob(mut ui, store, relapse.PARAM_DRIVE, 30.0f32 + col * 4.5f32, "DRIVE", false)
+    draw_knob(mut ui, store, relapse.PARAM_AGE, 30.0f32 + col * 5.5f32, "AGE", false)
+    draw_knob(mut ui, store, relapse.PARAM_TONE, 30.0f32 + col * 6.5f32, "TONE", false)
+    draw_knob(mut ui, store, relapse.PARAM_MIX, 30.0f32 + col * 7.5f32, "MIX", false)
+    draw_switch(mut ui, store, relapse.PARAM_SYNC, 398.0f32, "SYNC", "FREE", "HOST")
+    draw_switch(mut ui, store, relapse.PARAM_STEREO, 434.0f32, "STEREO", "MONO", "PING")
+    draw_switch(mut ui, store, relapse.PARAM_INPUT, 470.0f32, "INPUT", "LINE", "HOT")
+    draw_switch(mut ui, store, relapse.PARAM_LOW_CUT, 506.0f32, "LOW CUT", "OFF", "120")
+}
+
+priv fn draw_footer(mut ui: RelapseUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, status: u64) {
+    let speed_x = get_plain(store, relapse.PARAM_SPEED)
+    let synced = is_on(store, relapse.PARAM_SYNC)
+    let frozen = is_on(store, relapse.PARAM_FREEZE)
+    let tempo = relapse.status_tempo(status)
+    let sp = tenths_str(relapse.speed_cms(speed_x))
+    mono(mut ui, 30.0f32, 580.0f32, "TAPE SPEED ${sp} cm/s · WOW 0.4 Hz · FLUTTER 7 Hz", 11.0f32, c_soft(), blood_dsp_ui.canvas.ALIGN_LEFT)
+    let longest: f64 = 0.0
+    let h = 0u32
+    while h < 3u32 {
+        if is_on(store, relapse.PARAM_HEAD1_ON + h) {
+            let t = relapse.head_seconds(get_plain(store, relapse.PARAM_HEAD1_POS + h), speed_x, synced, tempo)
+            if t > longest { longest = t }
+        }
+        h = h + 1u32
+    }
+    let tail = relapse.tail_seconds(longest, relapse.feedback_gain(get_plain(store, relapse.PARAM_FEEDBACK)), frozen)
+    let txt = if tail >= relapse.TAIL_CAP_S { "TAIL: UNENDING, REPORTED AS 60 s" } else {
+        let t = tenths_str(tail)
+        "TAIL ${t} s REPORTED TO HOST"
+    }
+    mono(mut ui, 930.0f32, 580.0f32, txt, 11.0f32, c_soft(), blood_dsp_ui.canvas.ALIGN_RIGHT)
+}
+
+// ============================================================================
+// Input
+// ============================================================================
+
+pub fn RelapseUiState.handle_key(
+    mut ui: RelapseUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    kind: u32,
+    codepoint: u32,
+    modifiers: u32,
+) -> bool {
+    let _ = ui
+    if (modifiers & (blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_CTRL)) != 0u32 { return false }
+    if kind == blood_dsp_ui.canvas.KEY_CHAR && codepoint == 32u32 { toggle(store, relapse.PARAM_FREEZE); return true }
+    false
+}
+
+pub fn RelapseUiState.handle_pointer(
+    mut ui: RelapseUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    let fine = (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32
+    if kind == blood_dsp_ui.canvas.PTR_UP {
+        // A press on a head that never moved is a click: switch the head.
+        if ui.drag_kind == HIT_HEAD && !ui.drag_moved && ui.drag_id >= 0i32 {
+            toggle(store, relapse.PARAM_HEAD1_ON + ui.drag_id.to_u32())
+        }
+        ui.drag_kind = HIT_NONE
+        ui.drag_id = -1i32
+        return
+    }
+    if kind == blood_dsp_ui.canvas.PTR_LEAVE {
+        ui.hover_kind = HIT_NONE
+        ui.hover_id = -1i32
+        return
+    }
+    if kind == blood_dsp_ui.canvas.PTR_DRAG {
+        if ui.drag_kind == HIT_KNOB && ui.drag_id >= 0i32 {
+            let span = if fine { 900.0f32 } else { 180.0f32 }
+            set_norm(store, ui.drag_id.to_u32(), ui.drag_start_norm + (ui.drag_start - y) / span)
+        } else if ui.drag_kind == HIT_HEAD && ui.drag_id >= 0i32 {
+            if std.f32.abs(x - ui.drag_start) > 3.0f32 { ui.drag_moved = true }
+            if ui.drag_moved {
+                let pos = ui.drag_start_norm + (x - ui.drag_start) / (if fine { SPAN_PX * 5.0f32 } else { SPAN_PX })
+                let lo = relapse.HEAD_MIN_POS.to_f32()
+                set_norm(store, relapse.PARAM_HEAD1_POS + ui.drag_id.to_u32(), if pos < lo { lo } else { pos })
+            }
+        }
+        return
+    }
+    let hit = hit_at(ui, x, y)
+    if kind == blood_dsp_ui.canvas.PTR_MOVE {
+        ui.hover_kind = hit.kind
+        ui.hover_id = hit.id
+        return
+    }
+    if kind == blood_dsp_ui.canvas.PTR_SCROLL {
+        if hit.kind == HIT_KNOB {
+            let step = if fine { 0.002f32 } else { 0.01f32 }
+            let dir = if delta > 0.0f32 { 1.0f32 } else if delta < 0.0f32 { -1.0f32 } else { 0.0f32 }
+            set_norm(store, hit.id.to_u32(), get_norm(store, hit.id.to_u32()) + dir * step)
+        }
+        return
+    }
+    if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {
+        if hit.kind == HIT_KNOB {
+            set_plain(store, hit.id.to_u32(), relapse.param_spec_of(hit.id.to_u32()).default_plain)
+        } else if hit.kind == HIT_HEAD {
+            let pid = relapse.PARAM_HEAD1_POS + hit.id.to_u32()
+            set_plain(store, pid, relapse.param_spec_of(pid).default_plain)
+        }
+        return
+    }
+    if kind != blood_dsp_ui.canvas.PTR_DOWN { return }
+    if hit.kind == HIT_KNOB {
+        ui.drag_kind = HIT_KNOB
+        ui.drag_id = hit.id
+        ui.drag_start = y
+        ui.drag_start_norm = get_norm(store, hit.id.to_u32())
+    } else if hit.kind == HIT_HEAD {
+        ui.drag_kind = HIT_HEAD
+        ui.drag_id = hit.id
+        ui.drag_start = x
+        ui.drag_start_norm = get_norm(store, relapse.PARAM_HEAD1_POS + hit.id.to_u32())
+        ui.drag_moved = false
+        ui.focus_head = hit.id
+    } else if hit.kind == HIT_SEGMENT {
+        set_plain(store, (hit.id / 8i32).to_u32(), (hit.id % 8i32).to_f64())
+    } else if hit.kind == HIT_FREEZE {
+        toggle(store, relapse.PARAM_FREEZE)
+    }
+}
+
+// ============================================================================
+// Frame
+// ============================================================================
+
+pub fn RelapseUiState.build_canvas(
+    mut ui: RelapseUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    status: u64,
+) -> bool {
+    ui.frame = ui.frame + 1u32
+    if ui.frame > 0x3FFFFFFFu32 { ui.frame = 0u32 }
+    ui.hits.clear()
+    ui.canvas.clear(GUI_W, GUI_H)
+    ui.canvas.cursor = if ui.drag_kind == HIT_KNOB || ui.hover_kind == HIT_KNOB { blood_dsp_ui.canvas.CURSOR_UP_DOWN }
+        else if ui.drag_kind == HIT_HEAD || ui.hover_kind == HIT_HEAD { blood_dsp_ui.canvas.CURSOR_LEFT_RIGHT }
+        else if ui.hover_kind != HIT_NONE { blood_dsp_ui.canvas.CURSOR_HAND } else { blood_dsp_ui.canvas.CURSOR_ARROW }
+    ui.canvas.fill_rrect(rect(0.0f32, 0.0f32, GUI_W.to_f32(), GUI_H.to_f32()), c_panel(), 0.0f32)
+    draw_header(mut ui, store, status)
+    draw_deck(mut ui, store, status)
+    draw_controls(mut ui, store)
+    draw_footer(mut ui, store, status)
+
+    let h = ui.canvas.content_hash()
+    if h == ui.last_hash { return false }
+    ui.last_hash = h
+    true
+}

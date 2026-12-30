@@ -104,6 +104,23 @@ All 10 GUI plugins (plus the headless `Gain` reference utility) are built from p
       <sub>0→2 · Acid bass line: coupled 4-pole diode ladder, overdrive, filter FM, accent-sweep capacitor, variable slide &amp; a 16-step sequencer with 24 patterns</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="assets/examples/tourniquet.png" alt="Tourniquet Bus Compressor" width="300"><br>
+      <strong>Tourniquet</strong><br>
+      <sub>4→2 · Bus compressor with external sidechain, look-ahead &amp; a chart-recorder display of level and gain reduction</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/examples/relapse.png" alt="Relapse Tape Echo" width="300"><br>
+      <strong>Relapse</strong><br>
+      <sub>2→2 · Three-head tape echo: drag the heads along the tape, with wow, flutter, saturation &amp; freeze</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/examples/biopsy.png" alt="Biopsy Sample Slicer" width="300"><br>
+      <strong>Biopsy</strong><br>
+      <sub>2→2 · Samples its input, slices it across the keys and granulates it, drawn as a stained specimen</sub>
+    </td>
+  </tr>
 </table>
 
 ---

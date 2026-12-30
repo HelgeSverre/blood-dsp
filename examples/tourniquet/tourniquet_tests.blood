@@ -1,0 +1,344 @@
+namespace tourniquet.tests
+
+/// A fresh compressor with hard knee, fast attack and the given threshold and ratio.
+priv fn make(threshold: f64, ratio: f64) -> (tourniquet.TourniquetShared, tourniquet.TourniquetAudio) {
+    let (sh, au) = tourniquet.create_pair()
+    au.set_param(tourniquet.PARAM_THRESHOLD, threshold)
+    au.set_param(tourniquet.PARAM_RATIO, ratio)
+    au.set_param(tourniquet.PARAM_KNEE, 0.0)
+    au.set_param(tourniquet.PARAM_ATTACK, 1.0)
+    au.reset()
+    (move sh, move au)
+}
+
+/// Feeds a constant level for `n` samples and returns the last left output.
+priv fn hold(mut au: tourniquet.TourniquetAudio, level: f32, n: u64) -> f32 {
+    let y = 0.0f32
+    let i = 0u64
+    while i < n {
+        let (l, _r) = au.process_stereo(level, level)
+        y = l
+        i = i + 1u64
+    }
+    y
+}
+
+@overflow(wrap)
+priv fn lcg(seed: u32) -> u32 { seed * 1664525u32 + 1013904223u32 }
+
+priv fn db(x: f64) -> f64 { 20.0 * std.f64.log10(x) }
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+test "tourniquet_params_are_well_formed" {
+    let i = 0u32
+    while i < tourniquet.PARAM_COUNT {
+        let spec = tourniquet.param_spec_of(i)
+        assert spec.id == i
+        assert spec.default_plain >= spec.min && spec.default_plain <= spec.max
+        i = i + 1u32
+    }
+    // A fresh instance adds no latency and uses the main input for detection.
+    assert tourniquet.param_spec_of(tourniquet.PARAM_LOOKAHEAD).default_plain == 0.0
+    assert tourniquet.param_spec_of(tourniquet.PARAM_SC_SOURCE).default_plain == 0.0
+}
+
+test "tourniquet_gain_curve_follows_threshold_ratio_and_knee" {
+    // Hard knee: 12 dB over at 4:1 leaves 3 dB over, so 9 dB comes off.
+    assert near(tourniquet.gain_curve_db(-8.0, -20.0, 4.0, 0.0), -9.0, 1.0e-9)
+    assert tourniquet.gain_curve_db(-30.0, -20.0, 4.0, 0.0) == 0.0
+    assert tourniquet.gain_curve_db(-20.0, -20.0, 4.0, 0.0) == 0.0
+    // Ratio 1 never reduces.
+    assert tourniquet.gain_curve_db(0.0, -40.0, 1.0, 6.0) == 0.0
+    // Soft knee 12 dB wide: nothing below its lower edge, the hard-knee line above its upper
+    // edge, and a quadratic between (at the threshold: slope * (W/2)^2 / (2W)).
+    assert tourniquet.gain_curve_db(-26.1, -20.0, 4.0, 12.0) == 0.0
+    assert near(tourniquet.gain_curve_db(-20.0, -20.0, 4.0, 12.0), -1.125, 1.0e-9)
+    assert near(tourniquet.gain_curve_db(-14.0, -20.0, 4.0, 12.0), -4.5, 1.0e-9)
+    assert near(tourniquet.gain_curve_db(-8.0, -20.0, 4.0, 12.0), -9.0, 1.0e-9)
+    // The knee only ever softens: it is monotonic and never above zero.
+    let prev: f64 = 0.0
+    let lv: f64 = -40.0
+    while lv <= 0.0 {
+        let g = tourniquet.gain_curve_db(lv, -20.0, 4.0, 12.0)
+        assert g <= prev + 1.0e-12 && g <= 0.0
+        prev = g
+        lv = lv + 0.5
+    }
+}
+
+test "tourniquet_static_curve_at_four_to_one_and_unity_at_ratio_one" {
+    let (sh, au) = make(-18.0, 4.0)
+    // 0.5 is -6.02 dB: 11.98 dB over the threshold, so 8.98 dB of reduction.
+    let y = hold(mut au, 0.5f32, 48000u64)
+    assert near(db(y.to_f64()), -6.0206 - 0.75 * 11.9794, 0.02)
+    // Below the threshold nothing happens.
+    au.reset()
+    let quiet = hold(mut au, 0.05f32, 48000u64)
+    assert near(quiet.to_f64(), 0.05, 1.0e-6)
+    // Ratio 1 is a wire at any level.
+    au.set_param(tourniquet.PARAM_RATIO, 1.0)
+    au.reset()
+    let (l, r) = au.process_stereo(0.9f32, -0.7f32)
+    assert near(l.to_f64(), 0.9, 1.0e-6) && near(r.to_f64(), -0.7, 1.0e-6)
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_knee_softens_the_curve_at_the_threshold" {
+    let (sh, au) = make(-20.0, 4.0)
+    au.set_param(tourniquet.PARAM_KNEE, 12.0)
+    au.reset()
+    // Exactly at the threshold a 12 dB knee already takes 1.125 dB off.
+    let y = hold(mut au, 0.1f32, 48000u64)
+    assert near(db(y.to_f64()) + 20.0, -1.125, 0.02)
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_attack_and_release_are_one_pole_time_constants" {
+    let (sh, au) = make(-18.0, 4.0)
+    au.set_param(tourniquet.PARAM_ATTACK, 10.0)
+    au.set_param(tourniquet.PARAM_RELEASE, 200.0)
+    au.reset()
+    let target = -0.75 * 11.9794
+    // After one attack time the gain has covered 63.2 % of the way.
+    let _ = hold(mut au, 0.5f32, 480u64)
+    assert near(au.c.gr_db / target, 0.6321, 0.01)
+    let _ = hold(mut au, 0.5f32, 48000u64)
+    assert near(au.c.gr_db, target, 0.01)
+    // After one release time 36.8 % of the reduction is left.
+    let _ = hold(mut au, 0.0f32, 9600u64)
+    assert near(au.c.gr_db / target, 0.3679, 0.01)
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_auto_release_holds_after_sustained_compression_only" {
+    // Sustained: one second of compression, then one release time of quiet.
+    let (sh, au) = make(-18.0, 4.0)
+    au.set_param(tourniquet.PARAM_RELEASE, 100.0)
+    au.reset()
+    let _ = hold(mut au, 0.5f32, 48000u64)
+    let _ = hold(mut au, 0.001f32, 4800u64)
+    let plain = au.c.applied_db
+    au.set_param(tourniquet.PARAM_AUTO_REL, 1.0)
+    au.reset()
+    let _ = hold(mut au, 0.5f32, 48000u64)
+    let _ = hold(mut au, 0.001f32, 4800u64)
+    let held = au.c.applied_db
+    assert plain < -2.5 && plain > -4.0          // 36.8 % of 8.98 dB
+    assert held < plain * 1.4                    // still holding more than the plain release
+    // A 5 ms burst does not charge the slow follower, so recovery is the same.
+    au.reset()
+    let _ = hold(mut au, 0.5f32, 240u64)
+    let _ = hold(mut au, 0.001f32, 4800u64)
+    let burst_auto = au.c.applied_db
+    au.set_param(tourniquet.PARAM_AUTO_REL, 0.0)
+    au.reset()
+    let _ = hold(mut au, 0.5f32, 240u64)
+    let _ = hold(mut au, 0.001f32, 4800u64)
+    assert near(burst_auto, au.c.applied_db, 0.05)
+    sh.destroy()
+    au.destroy()
+}
+
+/// The output index at which a unit impulse fed at index 0 comes out.
+priv fn impulse_delay(mut au: tourniquet.TourniquetAudio) -> i64 {
+    au.reset()
+    let found = -1i64
+    let i = 0i64
+    while i < 600i64 {
+        let x = if i == 0i64 { 0.25f32 } else { 0.0f32 }
+        let (l, _r) = au.process_stereo(x, x)
+        if found < 0i64 && std.f32.abs(l) > 0.1f32 { found = i }
+        i = i + 1i64
+    }
+    found
+}
+
+test "tourniquet_look_ahead_delays_the_main_path_and_reports_it_as_latency" {
+    let (sh, au) = make(0.0, 1.0)
+    assert au.latency() == 0u32 && impulse_delay(mut au) == 0i64
+    au.set_param(tourniquet.PARAM_LOOKAHEAD, 1.0)
+    assert au.latency() == 96u32                 // 2 ms at 48 kHz
+    assert impulse_delay(mut au) == 96i64
+    // The host reads the same number from the shared side.
+    assert std.sync.Shared.with(sh.latency_samples, { x => x.load(std.sync.Ordering.Relaxed) }) == 96u32
+    au.set_param(tourniquet.PARAM_LOOKAHEAD, 2.0)
+    assert au.latency() == 240u32 && impulse_delay(mut au) == 240i64
+    // It follows the sample rate.
+    au.prepare(96000.0, 128u32)
+    assert au.latency() == 480u32 && impulse_delay(mut au) == 480i64
+    au.set_param(tourniquet.PARAM_LOOKAHEAD, 0.0)
+    assert std.sync.Shared.with(sh.latency_samples, { x => x.load(std.sync.Ordering.Relaxed) }) == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_look_ahead_has_the_gain_down_before_the_peak_arrives" {
+    // A step to 0.5 with a 1 ms attack: without look-ahead the first sample passes at full
+    // level; with 5 ms the gain has settled by the time the step leaves the delay.
+    let (sh, au) = make(-18.0, 4.0)
+    let (first, _r) = au.process_stereo(0.5f32, 0.5f32)
+    assert first > 0.45f32
+    au.set_param(tourniquet.PARAM_LOOKAHEAD, 2.0)
+    au.reset()
+    let peak = 0.0f32
+    let i = 0u64
+    while i < 2400u64 {
+        let (l, _r2) = au.process_stereo(0.5f32, 0.5f32)
+        if l > peak { peak = l }
+        i = i + 1u64
+    }
+    assert peak < 0.19f32                        // settled level is 0.178
+    sh.destroy()
+    au.destroy()
+}
+
+priv fn hold_sc(mut au: tourniquet.TourniquetAudio, main: f32, sc: f32, n: u64) -> f32 {
+    let y = 0.0f32
+    let i = 0u64
+    while i < n {
+        au.set_sidechain(sc, sc)
+        let (l, _r) = au.process_stereo(main, main)
+        y = l
+        i = i + 1u64
+    }
+    y
+}
+
+test "tourniquet_external_sidechain_ducks_the_main_signal" {
+    let (sh, au) = make(-18.0, 4.0)
+    au.set_param(tourniquet.PARAM_SC_SOURCE, 1.0)
+    au.reset()
+    // The main signal is far below the threshold; a loud sidechain takes 8.98 dB off it.
+    let ducked = hold_sc(mut au, 0.05f32, 0.5f32, 48000u64)
+    assert near(db(ducked.to_f64()) - db(0.05), -0.75 * 11.9794, 0.02)
+    // A loud main signal with a silent sidechain is left alone.
+    au.reset()
+    let free = hold_sc(mut au, 0.9f32, 0.0f32, 48000u64)
+    assert near(free.to_f64(), 0.9, 1.0e-6)
+    // EXT with nothing connected (no sidechain call at all) hears silence.
+    au.reset()
+    assert near(hold(mut au, 0.9f32, 48000u64).to_f64(), 0.9, 1.0e-6)
+    // Back on INT the sidechain is ignored.
+    au.set_param(tourniquet.PARAM_SC_SOURCE, 0.0)
+    au.reset()
+    assert near(hold_sc(mut au, 0.05f32, 0.5f32, 48000u64).to_f64(), 0.05, 1.0e-6)
+    sh.destroy()
+    au.destroy()
+}
+
+/// Deepest reduction over the last half second of one second of a sine at `hz`.
+priv fn sine_reduction(mut au: tourniquet.TourniquetAudio, hz: f64) -> f64 {
+    au.reset()
+    let deep = 0.0
+    let i = 0u64
+    while i < 48000u64 {
+        let x = (0.5 * std.f64.sin(6.283185307179586 * hz * i.to_f64() / 48000.0)).to_f32()
+        let _ = au.process_stereo(x, x)
+        if i >= 24000u64 && au.c.gr_db < deep { deep = au.c.gr_db }
+        i = i + 1u64
+    }
+    deep
+}
+
+test "tourniquet_sidechain_high_pass_keeps_bass_out_of_the_detector" {
+    let (sh, au) = make(-18.0, 4.0)
+    let open = sine_reduction(mut au, 50.0)
+    assert open < -7.0                           // a 50 Hz tone at -6 dB compresses hard
+    au.set_param(tourniquet.PARAM_SC_HPF, 400.0)
+    let filtered = sine_reduction(mut au, 50.0)
+    assert filtered > -0.1                       // 36 dB down in the detector: under the threshold
+    // A tone well above the corner still compresses.
+    assert sine_reduction(mut au, 4000.0) < -7.0
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_mix_blends_dry_and_makeup_adds_gain" {
+    let (sh, au) = make(-18.0, 4.0)
+    au.set_param(tourniquet.PARAM_MIX, 50.0)
+    au.reset()
+    let gain = std.f64.pow(10.0, -0.75 * 11.9794 / 20.0)
+    let y = hold(mut au, 0.5f32, 48000u64)
+    assert near(y.to_f64(), 0.5 * (0.5 + 0.5 * gain), 0.001)
+    au.set_param(tourniquet.PARAM_MIX, 0.0)
+    au.reset()
+    assert near(hold(mut au, 0.5f32, 48000u64).to_f64(), 0.5, 1.0e-6)
+    // Makeup is plain gain after the compressor.
+    au.set_param(tourniquet.PARAM_MIX, 100.0)
+    au.set_param(tourniquet.PARAM_RATIO, 1.0)
+    au.set_param(tourniquet.PARAM_MAKEUP, 6.0)
+    au.reset()
+    assert near(db(hold(mut au, 0.1f32, 4800u64).to_f64()) + 20.0, 6.0, 0.01)
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_output_stays_bounded_and_the_status_word_reports_the_meters" {
+    let (sh, au) = make(-30.0, 20.0)
+    au.set_param(tourniquet.PARAM_MAKEUP, 24.0)
+    au.set_param(tourniquet.PARAM_LOOKAHEAD, 1.0)
+    au.reset()
+    let seed = 12345u32
+    let peak = 0.0f32
+    let i = 0u64
+    while i < 48000u64 {
+        seed = lcg(seed)
+        let x = ((seed >> 8u32).to_f32() / 8388608.0f32 - 1.0f32) * 8.0f32
+        let (l, r) = au.process_stereo(x, -x)
+        assert l == l && r == r
+        let m = if std.f32.abs(l) > std.f32.abs(r) { std.f32.abs(l) } else { std.f32.abs(r) }
+        if m > peak { peak = m }
+        i = i + 1u64
+    }
+    assert peak <= 4.0f32
+    // Steady state: the status word carries input, output and reduction.
+    au.set_param(tourniquet.PARAM_THRESHOLD, -18.0)
+    au.set_param(tourniquet.PARAM_RATIO, 4.0)
+    au.set_param(tourniquet.PARAM_MAKEUP, 0.0)
+    au.reset()
+    let _ = hold(mut au, 0.5f32, 48000u64)
+    let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert std.f32.abs(tourniquet.status_in_db(st) + 6.02f32) < 0.3f32
+    assert std.f32.abs(tourniquet.status_gr_db(st) - 8.98f32) < 0.1f32
+    assert std.f32.abs(tourniquet.status_out_db(st) + 15.0f32) < 0.3f32
+    assert !tourniquet.status_external(st)
+    let (packed, _hint) = sh.pack_rt_status()
+    assert packed == st
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_editor_draws_and_its_controls_set_parameters" {
+    let (sh, au) = tourniquet.create_pair()
+    assert sh.gui_build_canvas()
+    assert sh.ui[0].hits.len() >= 14u64
+    // Dragging on the chart sets the threshold from the level under the pointer.
+    let y = tourniquet.ui.level_y(-30.0f32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 500.0f32, y, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 500.0f32, y, 0.0f32, 0u32)
+    let thr = sh.get_param_plain(tourniquet.PARAM_THRESHOLD) ?? 0.0
+    assert near(thr, -30.0, 0.2)
+    // The EXT segment and the auto-release switch.
+    let _ = sh.gui_build_canvas()
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 900.0f32, 424.0f32, 0.0f32, 0u32)
+    assert (sh.get_param_plain(tourniquet.PARAM_SC_SOURCE) ?? 0.0) == 1.0
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 902.0f32, 538.0f32, 0.0f32, 0u32)
+    assert (sh.get_param_plain(tourniquet.PARAM_AUTO_REL) ?? 0.0) == 1.0
+    // A dial drags upward, and a double-click restores the default.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 163.0f32, 467.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, 163.0f32, 400.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 163.0f32, 400.0f32, 0.0f32, 0u32)
+    assert (sh.get_param_plain(tourniquet.PARAM_RATIO) ?? 0.0) > 6.0
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOUBLE_CLICK, 163.0f32, 467.0f32, 0.0f32, 0u32)
+    assert near(sh.get_param_plain(tourniquet.PARAM_RATIO) ?? 0.0, 4.0, 0.01)
+    // The gauge scale is monotonic and ends at 20 dB.
+    assert tourniquet.ui.gauge_pos(0.0f32) == 0.0f32
+    assert tourniquet.ui.gauge_pos(6.0f32) < tourniquet.ui.gauge_pos(12.0f32)
+    assert std.f32.abs(tourniquet.ui.gauge_pos(20.0f32) - 1.0f32) < 0.0001f32
+    assert tourniquet.ui.gauge_pos(40.0f32) <= 1.0f32
+    sh.destroy()
+    au.destroy()
+}

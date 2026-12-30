@@ -1,0 +1,464 @@
+namespace tourniquet
+
+// Tourniquet: a bus compressor with an external sidechain (2+2 -> 2, pure Blood, `caps: []`).
+//
+// Feed-forward and stereo-linked:
+//   detector  = main input or the sidechain bus -> high-pass -> peak of both channels -> dB
+//   computer  = threshold / ratio / soft knee, giving a gain change in dB (zero or negative)
+//   ballistics = one-pole attack and release on that gain change, in dB
+//   auto release = a second, slower follower: short peaks recover at the Release time, while
+//                  sustained compression holds on for about five times as long
+//   look-ahead = the main path is delayed by 0, 2 or 5 ms so the gain moves before the peak
+//                arrives; that delay is reported to the host as latency
+// The dry signal used by Mix is taken after the look-ahead delay, so it stays phase-aligned.
+
+pub const PARAM_THRESHOLD: u32  = 0u32
+pub const PARAM_RATIO: u32      = 1u32
+pub const PARAM_ATTACK: u32     = 2u32
+pub const PARAM_RELEASE: u32    = 3u32
+pub const PARAM_KNEE: u32       = 4u32
+pub const PARAM_MAKEUP: u32     = 5u32
+pub const PARAM_MIX: u32        = 6u32
+pub const PARAM_SC_SOURCE: u32  = 7u32
+pub const PARAM_SC_HPF: u32     = 8u32
+pub const PARAM_LOOKAHEAD: u32  = 9u32
+pub const PARAM_AUTO_REL: u32   = 10u32
+pub const PARAM_COUNT: u32      = 11u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+/// Below this the sidechain high-pass is switched out of the detector path.
+pub const SC_HPF_OFF_HZ: f64 = 20.5
+/// The share of the slow follower that auto release holds on to.
+const AUTO_HOLD: f64 = 0.7
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let n = blood_dsp_params.spec.UnitKind.None
+    let db = blood_dsp_params.spec.UnitKind.Decibels
+    let ms = blood_dsp_params.spec.UnitKind.Milliseconds
+    if id == PARAM_THRESHOLD { return blood_dsp_params.spec.ParamSpec.linear(0u32, "threshold", "Threshold", "Compressor", -48.0, 0.0, -18.0, db) }
+    if id == PARAM_RATIO { return blood_dsp_params.spec.ParamSpec.linear(1u32, "ratio", "Ratio", "Compressor", 1.0, 20.0, 4.0, blood_dsp_params.spec.UnitKind.Ratio) }
+    if id == PARAM_ATTACK { return blood_dsp_params.spec.ParamSpec.linear(2u32, "attack", "Attack", "Compressor", 0.1, 100.0, 10.0, ms) }
+    if id == PARAM_RELEASE { return blood_dsp_params.spec.ParamSpec.linear(3u32, "release", "Release", "Compressor", 10.0, 1000.0, 120.0, ms) }
+    if id == PARAM_KNEE { return blood_dsp_params.spec.ParamSpec.linear(4u32, "knee", "Knee", "Compressor", 0.0, 18.0, 6.0, db) }
+    if id == PARAM_MAKEUP { return blood_dsp_params.spec.ParamSpec.linear(5u32, "makeup", "Makeup", "Output", 0.0, 24.0, 0.0, db) }
+    if id == PARAM_MIX { return blood_dsp_params.spec.ParamSpec.linear(6u32, "mix", "Mix", "Output", 0.0, 100.0, 100.0, blood_dsp_params.spec.UnitKind.Percent) }
+    if id == PARAM_SC_SOURCE { return blood_dsp_params.spec.ParamSpec.stepped(7u32, "sc_source", "Sidechain Source", "Sidechain", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_SC_HPF { return blood_dsp_params.spec.ParamSpec.linear(8u32, "sc_hpf", "Sidechain High-Pass", "Sidechain", 20.0, 400.0, 20.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    if id == PARAM_LOOKAHEAD { return blood_dsp_params.spec.ParamSpec.stepped(9u32, "lookahead", "Look-Ahead", "Compressor", 0.0, 2.0, 0.0, n) }
+    blood_dsp_params.spec.ParamSpec.stepped(10u32, "auto_release", "Auto Release", "Compressor", 0.0, 1.0, 0.0, n)
+}
+
+// ============================================================================
+// Control laws (pure, shared with the editor and the tests)
+// ============================================================================
+
+/// The gain change in dB (zero or negative) for a detector level in dB.
+/// Soft knee: a quadratic section `knee` dB wide, centred on the threshold.
+pub fn gain_curve_db(level_db: f64, threshold_db: f64, ratio: f64, knee_db: f64) -> f64 {
+    let r = if ratio < 1.0 { 1.0 } else { ratio }
+    let slope = 1.0 / r - 1.0
+    let over = level_db - threshold_db
+    if knee_db > 0.001 {
+        if 2.0 * over < -knee_db { return 0.0 }
+        if 2.0 * over <= knee_db {
+            let t = over + 0.5 * knee_db
+            return slope * t * t / (2.0 * knee_db)
+        }
+        return slope * over
+    }
+    if over <= 0.0 { 0.0 } else { slope * over }
+}
+
+/// Look-ahead switch position to milliseconds.
+pub fn lookahead_ms(step: i32) -> f64 {
+    if step <= 0i32 { 0.0 } else if step == 1i32 { 2.0 } else { 5.0 }
+}
+
+/// Look-ahead in whole samples; this is the latency reported to the host.
+pub fn lookahead_samples(step: i32, sample_rate: f64) -> u32 {
+    std.f64.round(lookahead_ms(step) * 0.001 * sample_rate).to_u32()
+}
+
+priv fn lag(seconds: f64, rate: f64) -> f64 {
+    1.0 - std.f64.exp(-1.0 / (seconds * rate))
+}
+
+// ============================================================================
+// Status word (audio -> editor), packed so it also crosses a split-memory host
+// ============================================================================
+//   bits  0-7  input peak     bits  8-15 output peak    bits 16-23 detector peak
+//   (each -60..0 dB)          bits 24-33 gain reduction, 0.05 dB steps   bit 34 external source
+
+priv fn db8(lin: f64) -> u64 {
+    let db = if lin > 0.000001 { 20.0 * std.f64.log10(lin) } else { -120.0 }
+    let u = blood_dsp_core.math.clamp_f64((db + 60.0) / 60.0, 0.0, 1.0)
+    std.f64.round(u * 255.0).to_u64()
+}
+priv fn status_db(bits: u64) -> f32 { bits.to_f32() / 255.0f32 * 60.0f32 - 60.0f32 }
+
+pub fn status_in_db(st: u64) -> f32 { status_db(st & 255u64) }
+pub fn status_out_db(st: u64) -> f32 { status_db((st >> 8u64) & 255u64) }
+pub fn status_det_db(st: u64) -> f32 { status_db((st >> 16u64) & 255u64) }
+/// Gain reduction in dB, as a positive number.
+pub fn status_gr_db(st: u64) -> f32 { ((st >> 24u64) & 1023u64).to_f32() * 0.05f32 }
+pub fn status_external(st: u64) -> bool { ((st >> 34u64) & 1u64) != 0u64 }
+
+// ============================================================================
+// Shared / Audio pair
+// ============================================================================
+
+pub linear struct TourniquetShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    pub latency_samples: std.sync.Shared<std.sync.Atomic<u32>>
+    pub ui: Vec<tourniquet.ui.TourniquetUiState>
+}
+
+/// The compressor's numbers. Plain data: no heap, no handles.
+pub struct Comp {
+    pub sample_rate: f64
+    pub pv: [f64; 11]
+    pub gr_db: f64          // smoothed gain change, zero or negative
+    pub slow_db: f64        // auto release's slow follower
+    pub applied_db: f64     // the gain change in use this sample
+    pub k_att: f64
+    pub k_rel: f64
+    pub k_slow_att: f64
+    pub k_slow_rel: f64
+    pub makeup: f64
+    pub makeup_s: f64
+    pub mix_s: f64
+    pub sc_l: f32
+    pub sc_r: f32
+    pub hpf_on: bool
+    pub la: u64             // look-ahead in samples
+    pub wpos: u64
+    pub mask: u64
+    pub in_pk: f64
+    pub out_pk: f64
+    pub det_pk: f64
+    pub gr_pk: f64
+    pub status_count: u32
+}
+
+pub linear struct TourniquetAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub latency: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub last_gen: u64
+    pub c: Comp
+    pub hp_l: blood_dsp_core.filters.CytomicSvf
+    pub hp_r: blood_dsp_core.filters.CytomicSvf
+    pub ring_l: Vec<f32>
+    pub ring_r: Vec<f32>
+}
+
+pub fn Comp.new() -> Comp {
+    let c = Comp {
+        sample_rate: 48000.0
+        pv: [0.0; 11]
+        gr_db: 0.0
+        slow_db: 0.0
+        applied_db: 0.0
+        k_att: 0.01
+        k_rel: 0.001
+        k_slow_att: 0.0001
+        k_slow_rel: 0.0001
+        makeup: 1.0
+        makeup_s: 1.0
+        mix_s: 1.0
+        sc_l: 0.0f32
+        sc_r: 0.0f32
+        hpf_on: false
+        la: 0u64
+        wpos: 0u64
+        mask: 0u64
+        in_pk: 0.0
+        out_pk: 0.0
+        det_pk: 0.0
+        gr_pk: 0.0
+        status_count: 0u32
+    }
+    let i = 0u32
+    while i < PARAM_COUNT {
+        c.pv[i.to_u64()] = param_spec_of(i).default_plain
+        i = i + 1u32
+    }
+    c
+}
+
+pub fn create_pair() -> (TourniquetShared, TourniquetAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        store.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let latency = std.sync.Shared.new(std.sync.Atomic.new(0u32))
+    let sh = TourniquetShared {
+        store: std.sync.Shared.share(st)
+        status: std.sync.Shared.share(status)
+        latency_samples: std.sync.Shared.share(latency)
+        ui: Vec.new<tourniquet.ui.TourniquetUiState>()
+    }
+    let au = TourniquetAudio {
+        store: .Some(move st)
+        status: .Some(move status)
+        latency: .Some(move latency)
+        last_gen: 0u64
+        c: Comp.new()
+        hp_l: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        hp_r: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        ring_l: Vec.new<f32>()
+        ring_r: Vec.new<f32>()
+    }
+    au.prepare(48000.0, 128u32)
+    (move sh, move au)
+}
+
+pub fn TourniquetAudio.empty_sentinel() -> TourniquetAudio {
+    TourniquetAudio {
+        store: .None
+        status: .None
+        latency: .None
+        last_gen: 0u64
+        c: Comp.new()
+        hp_l: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        hp_r: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        ring_l: Vec.new<f32>()
+        ring_r: Vec.new<f32>()
+    }
+}
+
+pub fn TourniquetShared.destroy(move s: TourniquetShared) {
+    let TourniquetShared { store, status, latency_samples, ui } = move s
+    store.release()
+    status.release()
+    latency_samples.release()
+    let _ = move ui
+}
+
+pub fn TourniquetAudio.destroy(move a: TourniquetAudio) {
+    let TourniquetAudio { store, status, latency, last_gen: _, c: _, hp_l, hp_r, ring_l, ring_r } = move a
+    let _ = move hp_l; let _ = move hp_r; let _ = move ring_l; let _ = move ring_r
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move status { .Some(s) => s.release(), .None => {} }
+    match move latency { .Some(s) => s.release(), .None => {} }
+}
+
+// ============================================================================
+// Setup
+// ============================================================================
+
+pub fn TourniquetAudio.prepare(mut a: TourniquetAudio, sample_rate: f64, _max_block: u32) {
+    a.c.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    // The ring holds the longest look-ahead (5 ms) and is a power of two.
+    let need = std.f64.round(a.c.sample_rate * 0.005).to_u64() + 4u64
+    let size = 64u64
+    while size < need { size = size * 2u64 }
+    if a.ring_l.len() != size {
+        a.ring_l = Vec.filled<f32>(size, 0.0f32)
+        a.ring_r = Vec.filled<f32>(size, 0.0f32)
+    }
+    a.c.mask = size - 1u64
+    a.hp_l.prepare(a.c.sample_rate)
+    a.hp_r.prepare(a.c.sample_rate)
+    a.update()
+    a.reset()
+}
+
+pub fn TourniquetAudio.reset(mut a: TourniquetAudio) {
+    a.c.gr_db = 0.0
+    a.c.slow_db = 0.0
+    a.c.applied_db = 0.0
+    a.c.makeup_s = a.c.makeup
+    a.c.mix_s = a.c.pv[PARAM_MIX.to_u64()] * 0.01
+    a.c.sc_l = 0.0f32
+    a.c.sc_r = 0.0f32
+    a.c.wpos = 0u64
+    a.c.in_pk = 0.0
+    a.c.out_pk = 0.0
+    a.c.det_pk = 0.0
+    a.c.gr_pk = 0.0
+    a.hp_l.reset()
+    a.hp_r.reset()
+    let i = 0u64
+    while i < a.ring_l.len() {
+        a.ring_l[i] = 0.0f32
+        a.ring_r[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
+/// Turns the parameter values into coefficients and publishes the latency.
+priv fn TourniquetAudio.update(mut a: TourniquetAudio) {
+    let sr = a.c.sample_rate
+    let rel = a.c.pv[PARAM_RELEASE.to_u64()] * 0.001
+    a.c.k_att = lag(a.c.pv[PARAM_ATTACK.to_u64()] * 0.001, sr)
+    a.c.k_rel = lag(rel, sr)
+    a.c.k_slow_att = lag(0.15, sr)
+    a.c.k_slow_rel = lag(rel * 5.0, sr)
+    a.c.makeup = blood_dsp_core.math.db_to_lin_f32(a.c.pv[PARAM_MAKEUP.to_u64()].to_f32()).to_f64()
+    let hz = a.c.pv[PARAM_SC_HPF.to_u64()]
+    a.c.hpf_on = hz > SC_HPF_OFF_HZ
+    a.hp_l.set_params(blood_dsp_core.filters.SvfMode.HighPass, hz, 0.7071, 0.0)
+    a.hp_r.set_params(blood_dsp_core.filters.SvfMode.HighPass, hz, 0.7071, 0.0)
+    let la = lookahead_samples(std.f64.round(a.c.pv[PARAM_LOOKAHEAD.to_u64()]).to_i32(), sr)
+    let cap = a.c.mask.to_u32()
+    a.c.la = (if la > cap { cap } else { la }).to_u64()
+    match a.latency {
+        .Some(l) => { std.sync.Shared.with(l, { x => x.store(a.c.la.to_u32(), std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+pub fn TourniquetAudio.set_param(mut a: TourniquetAudio, id: u32, plain: f64) {
+    if id >= PARAM_COUNT { return }
+    let spec = param_spec_of(id)
+    a.c.pv[id.to_u64()] = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    a.update()
+}
+
+/// The sidechain bus for the next frame. Without a call the detector hears silence in EXT.
+pub fn TourniquetAudio.set_sidechain(mut a: TourniquetAudio, l: f32, r: f32) {
+    a.c.sc_l = l
+    a.c.sc_r = r
+}
+
+/// The look-ahead in samples, as reported to the host.
+pub fn TourniquetAudio.latency(a: TourniquetAudio) -> u32 {
+    a.c.la.to_u32()
+}
+
+// ============================================================================
+// Process
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TourniquetAudio.process_stereo(mut a: TourniquetAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    // 1. Detector: source, high-pass, linked peak in dB.
+    let ext = a.c.pv[PARAM_SC_SOURCE.to_u64()] >= 0.5
+    let dl = if ext { a.c.sc_l } else { in_l }
+    let dr = if ext { a.c.sc_r } else { in_r }
+    a.c.sc_l = 0.0f32
+    a.c.sc_r = 0.0f32
+    if a.c.hpf_on {
+        dl = a.hp_l.tick(dl)
+        dr = a.hp_r.tick(dr)
+    }
+    let al = std.f32.abs(dl).to_f64()
+    let ar = std.f32.abs(dr).to_f64()
+    let pk = if al > ar { al } else { ar }
+    let level_db = if pk > 0.000001 { 20.0 * std.f64.log10(pk) } else { -120.0 }
+
+    // 2. Gain computer and ballistics, both in dB.
+    let target = gain_curve_db(level_db, a.c.pv[PARAM_THRESHOLD.to_u64()], a.c.pv[PARAM_RATIO.to_u64()], a.c.pv[PARAM_KNEE.to_u64()])
+    let k = if target < a.c.gr_db { a.c.k_att } else { a.c.k_rel }
+    a.c.gr_db = blood_dsp_core.math.flush_denormal_f64(a.c.gr_db + k * (target - a.c.gr_db))
+    let g_db = a.c.gr_db
+    if a.c.pv[PARAM_AUTO_REL.to_u64()] >= 0.5 {
+        // The slow follower charges while compression lasts and lets go about five times slower.
+        let ks = if a.c.gr_db < a.c.slow_db { a.c.k_slow_att } else { a.c.k_slow_rel }
+        a.c.slow_db = blood_dsp_core.math.flush_denormal_f64(a.c.slow_db + ks * (a.c.gr_db - a.c.slow_db))
+        let held = AUTO_HOLD * a.c.slow_db
+        if held < g_db { g_db = held }
+    } else {
+        a.c.slow_db = a.c.gr_db
+    }
+
+    a.c.applied_db = g_db
+
+    // 3. Look-ahead: the main path is delayed; the gain is not.
+    let w = a.c.wpos & a.c.mask
+    a.ring_l[w] = in_l
+    a.ring_r[w] = in_r
+    let r = (a.c.wpos + a.c.mask + 1u64 - a.c.la) & a.c.mask
+    let xl = a.ring_l[r].to_f64()
+    let xr = a.ring_r[r].to_f64()
+    a.c.wpos = (a.c.wpos + 1u64) & a.c.mask
+
+    // 4. Gain, makeup and mix.
+    a.c.makeup_s = a.c.makeup_s + 0.002 * (a.c.makeup - a.c.makeup_s)
+    a.c.mix_s = a.c.mix_s + 0.002 * (a.c.pv[PARAM_MIX.to_u64()] * 0.01 - a.c.mix_s)
+    let gain = std.f64.exp(g_db * 0.11512925464970229) * a.c.makeup_s
+    let dry = 1.0 - a.c.mix_s
+    let yl = blood_dsp_core.math.safe_output_f32((xl * dry + xl * gain * a.c.mix_s).to_f32(), 4.0f32)
+    let yr = blood_dsp_core.math.safe_output_f32((xr * dry + xr * gain * a.c.mix_s).to_f32(), 4.0f32)
+
+    // 5. Meters.
+    let il = std.f32.abs(in_l).to_f64()
+    let ir = std.f32.abs(in_r).to_f64()
+    let ip = if il > ir { il } else { ir }
+    if ip > a.c.in_pk { a.c.in_pk = ip }
+    let ol = std.f32.abs(yl).to_f64()
+    let or_ = std.f32.abs(yr).to_f64()
+    let op = if ol > or_ { ol } else { or_ }
+    if op > a.c.out_pk { a.c.out_pk = op }
+    if pk > a.c.det_pk { a.c.det_pk = pk }
+    if -g_db > a.c.gr_pk { a.c.gr_pk = -g_db }
+    a.c.status_count = a.c.status_count + 1u32
+    if a.c.status_count >= 256u32 {
+        a.c.status_count = 0u32
+        a.publish_status(ext)
+    }
+    (yl, yr)
+}
+
+priv fn TourniquetAudio.publish_status(mut a: TourniquetAudio, ext: bool) {
+    let gr = std.f64.round(blood_dsp_core.math.clamp_f64(a.c.gr_pk, 0.0, 51.0) * 20.0).to_u64()
+    let st = db8(a.c.in_pk)
+        | (db8(a.c.out_pk) << 8u64)
+        | (db8(a.c.det_pk) << 16u64)
+        | (gr << 24u64)
+        | ((if ext { 1u64 } else { 0u64 }) << 34u64)
+    match a.status {
+        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+    a.c.in_pk = 0.0
+    a.c.out_pk = 0.0
+    a.c.det_pk = 0.0
+    a.c.gr_pk = 0.0
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn TourniquetShared.get_param_plain(s: TourniquetShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn TourniquetShared.gui_build_canvas(mut s: TourniquetShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(tourniquet.ui.TourniquetUiState.new()) }
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, st)
+}
+
+pub fn TourniquetShared.gui_pointer(mut s: TourniquetShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { s.ui.push(tourniquet.ui.TourniquetUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn TourniquetShared.gui_key(mut s: TourniquetShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(tourniquet.ui.TourniquetUiState.new()) }
+    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+}
+
+/// Packs the RT status word for hosts where audio and editor do not share memory.
+pub fn TourniquetShared.pack_rt_status(s: TourniquetShared) -> (u64, u32) {
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    (st, ((st >> 24u64) & 1023u64).to_u32())
+}
+
+pub fn TourniquetShared.apply_rt_status(s: TourniquetShared, status: u64) {
+    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
+}

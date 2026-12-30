@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", `command -v wasm-ld || ([ -
 lv2lint_bin   := env_var_or_default("LV2LINT", `command -v lv2lint || ([ -x "$HOME/.local/bin/lv2lint" ] && echo "$HOME/.local/bin/lv2lint") || echo lv2lint`)
 pluginval_bin := env_var_or_default("PLUGINVAL", `command -v pluginval || echo /Applications/pluginval.app/Contents/MacOS/pluginval`)
 
-bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack BloodSausage Post Vitriol"
+bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack BloodSausage Post Vitriol Tourniquet Relapse Biopsy"
 
 [private]
 default:
@@ -34,6 +34,9 @@ build: build-core _ensure-cli
       "Bloody:bloody:examples/bloody/plugin.json:bloody.dylib:bloodbdy:build/core/libbloody_core.a"
       "Rack:rack:examples/rack/plugin.json:rack.dylib:bloodrack:build/core/librack_core.a"
       "BloodSausage:blood_sausage:examples/blood_sausage/plugin.json:blood_sausage.dylib:bloodsaus:build/core/libblood_sausage_core.a"
+      "Tourniquet:tourniquet:examples/tourniquet/plugin.json:tourniquet.dylib:bloodtrnq:build/core/libtourniquet_core.a"
+      "Relapse:relapse:examples/relapse/plugin.json:relapse.dylib:bloodrlps:build/core/librelapse_core.a"
+      "Biopsy:biopsy:examples/biopsy/plugin.json:biopsy.dylib:bloodbpsy:build/core/libbiopsy_core.a"
       "Post:post:examples/post/plugin.json:post.dylib:bloodpost:build/core/libpost_core.a"
       "Vitriol:vitriol:examples/vitriol/plugin.json:vitriol.dylib:bloodvitr:build/core/libvitriol_core.a"
     )
@@ -74,7 +77,7 @@ build: build-core _ensure-cli
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
       if [[ "$bname" != "Gain" ]]; then
         key_def="-DBLOOD_UI_NO_KEY=1"
-        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" || "$bname" == "Post" || "$bname" == "Vitriol" ]]; then
+        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" || "$bname" == "Post" || "$bname" == "Vitriol" || "$bname" == "Tourniquet" || "$bname" == "Relapse" || "$bname" == "Biopsy" ]]; then
           key_def="-DBLOOD_UI_KEY_INPUT=1"
         fi
         "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
@@ -88,7 +91,7 @@ build: build-core _ensure-cli
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
       fi
     done
-    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-blood-sausage _standalone-post _standalone-vitriol
+    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-blood-sausage _standalone-post _standalone-vitriol _standalone-tourniquet _standalone-relapse _standalone-biopsy
 
 # Build the core libraries
 [group('build')]
@@ -112,6 +115,9 @@ build-core: _preflight
       "bloody_entry:bloody:bloodbdy"
       "rack_entry:rack:bloodrack"
       "blood_sausage_entry:blood_sausage:bloodsaus"
+      "tourniquet_entry:tourniquet:bloodtrnq"
+      "relapse_entry:relapse:bloodrlps"
+      "biopsy_entry:biopsy:bloodbpsy"
       "post_entry:post:bloodpost"
       "vitriol_entry:vitriol:bloodvitr"
     )
@@ -139,6 +145,9 @@ build-web: build-core _ensure-cli
       "bloody:examples/bloody/plugin.json:build/core/bloody_core.wasm:bloody_entry:bloodbdy"
       "rack:examples/rack/plugin.json:build/core/rack_core.wasm:rack_entry:bloodrack"
       "blood_sausage:examples/blood_sausage/plugin.json:build/core/blood_sausage_core.wasm:blood_sausage_entry:bloodsaus"
+      "tourniquet:examples/tourniquet/plugin.json:build/core/tourniquet_core.wasm:tourniquet_entry:bloodtrnq"
+      "relapse:examples/relapse/plugin.json:build/core/relapse_core.wasm:relapse_entry:bloodrlps"
+      "biopsy:examples/biopsy/plugin.json:build/core/biopsy_core.wasm:biopsy_entry:bloodbpsy"
       "post:examples/post/plugin.json:build/core/post_core.wasm:post_entry:bloodpost"
       "vitriol:examples/vitriol/plugin.json:build/core/vitriol_core.wasm:vitriol_entry:bloodvitr"
     )
@@ -217,6 +226,21 @@ post *args: _standalone-post
 [group('run')]
 vitriol *args: _standalone-vitriol
     output/blood_dsp_vitriol_standalone "$@"
+
+# Run Tourniquet
+[group('run')]
+tourniquet *args: _standalone-tourniquet
+    output/blood_dsp_tourniquet_standalone "$@"
+
+# Run Relapse
+[group('run')]
+relapse *args: _standalone-relapse
+    output/blood_dsp_relapse_standalone "$@"
+
+# Run Biopsy
+[group('run')]
+biopsy *args: _standalone-biopsy
+    output/blood_dsp_biopsy_standalone "$@"
 
 # Run the JT-4000 editor
 [group('run')]
@@ -359,7 +383,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aufx:Saus" "aumu:Post" "aumu:Vitr"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aufx:Saus" "aumu:Post" "aumu:Vitr" "aufx:Trnq" "aufx:Rlps" "aumf:Bpsy"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -384,6 +408,9 @@ validate-lv2: build
       "Bloody:bloody.dylib:blood-dsp-bloody"
       "Rack:rack.dylib:blood-dsp-rack"
       "BloodSausage:blood_sausage.dylib:blood-dsp-blood-sausage"
+      "Tourniquet:tourniquet.dylib:blood-dsp-tourniquet"
+      "Relapse:relapse.dylib:blood-dsp-relapse"
+      "Biopsy:biopsy.dylib:blood-dsp-biopsy"
       "Post:post.dylib:blood-dsp-post"
       "Vitriol:vitriol.dylib:blood-dsp-vitriol"
     )
@@ -475,6 +502,63 @@ _standalone-vitriol: _preflight _ensure-cli
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_vitriol_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_vitriol_standalone
+
+[private]
+_standalone-tourniquet: _preflight _ensure-cli
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/tourniquet/blood_plugin_assets.h examples/tourniquet/plugin.json
+    BLOOD_CC="{{blood_cc}}" blood build tourniquet_entry --release --symbols --emit staticlib --rt-prefix bloodtrnq -o build/core/libtourniquet_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodtrnq -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=2u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"TOURNIQUET — Bus Compressor\"" \
+      -I build/gen/assets/tourniquet -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libtourniquet_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_tourniquet_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_tourniquet_standalone
+
+[private]
+_standalone-relapse: _preflight _ensure-cli
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/relapse/blood_plugin_assets.h examples/relapse/plugin.json
+    BLOOD_CC="{{blood_cc}}" blood build relapse_entry --release --symbols --emit staticlib --rt-prefix bloodrlps -o build/core/librelapse_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodrlps -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=2u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"RELAPSE — Three-Head Tape Echo\"" \
+      -I build/gen/assets/relapse -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/librelapse_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_relapse_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_relapse_standalone
+
+[private]
+_standalone-biopsy: _preflight _ensure-cli
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/biopsy/blood_plugin_assets.h examples/biopsy/plugin.json
+    BLOOD_CC="{{blood_cc}}" blood build biopsy_entry --release --symbols --emit staticlib --rt-prefix bloodbpsy -o build/core/libbiopsy_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodbpsy -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=2u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"BIOPSY — Sample Slicer\"" \
+      -I build/gen/assets/biopsy -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libbiopsy_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_biopsy_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_biopsy_standalone
 
 [private]
 _standalone-reverberb:

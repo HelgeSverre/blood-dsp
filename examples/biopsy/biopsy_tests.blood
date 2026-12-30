@@ -1,0 +1,566 @@
+namespace example.biopsy.tests
+
+/// Hann-windowed Goertzel level of `x` at `hz` (48 kHz); a steady sine of amplitude A reads A.
+priv fn tone(x: Vec<f32>, hz: f64) -> f64 {
+    let w = 6.283185307179586 * hz / 48000.0
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let i = 0u64
+    while i < x.len() {
+        let win = 0.5 - 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() / x.len().to_f64())
+        re = re + x[i].to_f64() * win * std.f64.cos(w * i.to_f64())
+        im = im + x[i].to_f64() * win * std.f64.sin(w * i.to_f64())
+        i = i + 1u64
+    }
+    4.0 * std.f64.sqrt(re * re + im * im) / x.len().to_f64()
+}
+
+/// Renders `n` samples with a silent input; returns the left channel.
+priv fn render(mut au: example.biopsy.BiopsyAudio, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let (l, _r) = au.process_stereo(0.0f32, 0.0f32)
+        out.push(l)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn peak_of(x: Vec<f32>) -> f32 {
+    let p = 0.0f32
+    let i = 0u64
+    while i < x.len() {
+        let a = std.f32.abs(x[i])
+        assert a == a          // not NaN
+        if a > p { p = a }
+        i = i + 1u64
+    }
+    p
+}
+
+priv fn rms_of(x: Vec<f32>) -> f64 {
+    let s: f64 = 0.0
+    let i = 0u64
+    while i < x.len() { s = s + (x[i] * x[i]).to_f64(); i = i + 1u64 }
+    std.f64.sqrt(s / x.len().to_f64())
+}
+
+/// Presses TAKE SAMPLE and feeds `n` samples of `signal(i)` on both channels.
+priv fn take(mut au: example.biopsy.BiopsyAudio, n: u64, signal: (u64) -> f32) {
+    au.set_param(example.biopsy.PARAM_TAKE, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    let i = 0u64
+    while i < n {
+        let x = signal(i)
+        let _ = au.process_stereo(x, x)
+        i = i + 1u64
+    }
+    au.d.settle()
+}
+
+priv fn sine_440(i: u64) -> f32 {
+    (0.5 * std.f64.sin(6.283185307179586 * 440.0 * i.to_f64() / 48000.0)).to_f32()
+}
+
+priv fn plain(sh: example.biopsy.BiopsyShared, pid: u32) -> f64 {
+    let fallback: f64 = -99.0
+    sh.get_param_plain(pid) ?? fallback
+}
+
+/// One bar (96000 samples at 120 BPM) is the default length used below.
+const BAR: u64 = 96000u64
+
+test "biopsy_params_are_well_formed" {
+    let i = 0u32
+    while i < example.biopsy.PARAM_COUNT {
+        let spec = example.biopsy.param_spec_of(i)
+        assert spec.id == i
+        assert spec.default_plain >= spec.min && spec.default_plain <= spec.max
+        i = i + 1u32
+    }
+    assert example.biopsy.slice_count_of(0.0) == 8u32
+    assert example.biopsy.slice_count_of(1.0) == 16u32
+    assert example.biopsy.slice_count_of(2.0) == 32u32
+    assert example.biopsy.bars_of(2.0) == 4.0
+    assert example.biopsy.ui.key_name(36u32) == "C2"
+    assert example.biopsy.ui.key_name(49u32) == "C#3"
+}
+
+test "biopsy_every_factory_specimen_is_non_silent_bounded_and_analysed" {
+    let (sh, au) = example.biopsy.create_pair()
+    let s = 0u32
+    while s < example.biopsy.SPECIMEN_COUNT {
+        au.set_param(example.biopsy.PARAM_SPECIMEN, s.to_f64())
+        au.d.settle()
+        assert au.d.len == 192000u64                       // four seconds
+        assert !au.d.live && au.d.cur_spec == s
+        let pk = 0.0f32
+        let sum: f64 = 0.0
+        let i = 0u64
+        while i < au.d.len {
+            let a = std.f32.abs(au.d.buf_l[i])
+            assert a == a
+            if a > pk { pk = a }
+            sum = sum + (a * a).to_f64()
+            i = i + 1u64
+        }
+        assert pk > 0.2f32 && pk <= 1.0f32
+        assert std.f64.sqrt(sum / au.d.len.to_f64()) > 0.02
+        // The overview has columns with level, and sixteen increasing cuts ending at the length.
+        let lit = 0u32
+        let c = 0u64
+        while c < example.biopsy.OVERVIEW_COLS {
+            if example.biopsy.col_level(au.d.cols[c]) > 0.1f32 { lit = lit + 1u32 }
+            assert example.biopsy.col_class(au.d.cols[c]) <= 2u32
+            c = c + 1u64
+        }
+        assert lit > 40u32
+        let k = 1u64
+        while k <= 16u64 { assert au.d.bounds[k] > au.d.bounds[k - 1u64]; k = k + 1u64 }
+        assert au.d.bounds[16] == 192000u32
+        s = s + 1u32
+    }
+    // The drum break is stained in more than one colour.
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 0.0)
+    au.d.settle()
+    let seen: [u32; 3] = [0u32; 3]
+    let c = 0u64
+    while c < example.biopsy.OVERVIEW_COLS {
+        let cl = example.biopsy.col_class(au.d.cols[c]).to_u64()
+        seen[cl] = seen[cl] + 1u32
+        c = c + 1u64
+    }
+    assert seen[0] > 5u32 && seen[1] + seen[2] > 5u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_selecting_a_specimen_works_in_bounded_steps_per_block_and_mutes_meanwhile" {
+    let (sh, au) = example.biopsy.create_pair()
+    assert sh.poll_overview()                               // the one published by prepare
+    assert sh.last_ov.source == 0u32 && sh.last_ov.len == 192000u32
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
+    au.begin_block(512u32)
+    assert au.d.job_pos == example.biopsy.JOB_BUDGET        // one block's worth, no more
+    au.note_on(0u8, 40u8, 1.0f32)
+    assert au.d.active_voices() == 0u32                     // keys are ignored while it works
+    assert peak_of(render(mut au, 512u64)) == 0.0f32
+    assert example.biopsy.status_busy(au.d.status_word())
+    let blocks = 0u32
+    while example.biopsy.status_busy(au.d.status_word()) && blocks < 200u32 {
+        au.begin_block(512u32)
+        blocks = blocks + 1u32
+    }
+    assert blocks == 23u32                                  // 2 x 192000 samples at 16384 a block
+    assert sh.poll_overview()
+    assert sh.last_ov.source == 2u32
+    au.note_on(0u8, 40u8, 1.0f32)
+    assert au.d.active_voices() == 1u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_take_sample_records_the_input_for_the_set_length" {
+    let (sh, au) = example.biopsy.create_pair()
+    // Host stopped: bars are counted at 120 BPM. One bar is two seconds.
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    assert au.d.recording && au.d.rec_len == BAR
+    // The input is heard while it is recorded, whatever Monitor says.
+    let (y, _r) = au.process_stereo(0.25f32, 0.25f32)
+    assert std.f32.abs(y - blood_dsp_core.math.soft_clip_f32(0.25f32)) < 1.0e-6f32
+    let i = 1u64
+    while i < BAR {
+        let x = sine_440(i)
+        let _ = au.process_stereo(x, x)
+        assert au.d.recording == (i + 1u64 < BAR)
+        i = i + 1u64
+    }
+    assert au.d.len == BAR && au.d.live
+    assert au.d.buf_l[0] == 0.25f32
+    assert au.d.buf_l[1000] == sine_440(1000u64) && au.d.buf_r[77777] == sine_440(77777u64)
+    au.d.settle()
+    au.begin_block(512u32)
+    assert sh.poll_overview()
+    assert sh.last_ov.source == example.biopsy.SOURCE_LIVE && sh.last_ov.len == 96000u32
+    // Holding the parameter at 1 does not start again; a new rising edge does.
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    assert !au.d.recording
+    // Host playing at 240 BPM: one bar is one second. Four bars at 30 BPM would be 32 s: capped at 8.
+    au.set_transport(240.0, true, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    assert au.d.rec_len == 48000u64
+    au.set_transport(30.0, true, 0.0)
+    au.set_param(example.biopsy.PARAM_LENGTH, 2.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    assert au.d.rec_len == 384000u64
+    // Picking a factory specimen replaces the live one.
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 0.0)
+    au.d.settle()
+    assert !au.d.live && !au.d.recording && au.d.len == 192000u64
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_equal_slicing_divides_the_specimen_evenly" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    take(mut au, BAR, { i => sine_440(i) })
+    let i = 0u64
+    while i <= 16u64 { assert au.d.bounds[i] == (i * 6000u64).to_u32(); i = i + 1u64 }
+    au.set_param(example.biopsy.PARAM_SLICES, 0.0)
+    assert au.d.n_slices == 8u32 && au.d.bounds[3] == 36000u32 && au.d.bounds[8] == 96000u32
+    au.set_param(example.biopsy.PARAM_SLICES, 2.0)
+    assert au.d.n_slices == 32u32 && au.d.bounds[31] == 93000u32 && au.d.bounds[32] == 96000u32
+    sh.destroy()
+    au.destroy()
+}
+
+/// Sixteen 1 kHz bursts, each 1500 samples after an even sixteenth of the bar.
+priv fn late_hits(i: u64) -> f32 {
+    let step = i / 6000u64
+    let at = step * 6000u64 + 1500u64
+    if i < at { return 0.0f32 }
+    let t = (i - at).to_f64() / 48000.0
+    (0.8 * std.f64.sin(6.283185307179586 * 1000.0 * t) * std.f64.exp(-t / 0.015)).to_f32()
+}
+
+test "biopsy_cut_at_hits_moves_each_cut_onto_the_nearest_onset" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 1.0)
+    take(mut au, BAR, { i => late_hits(i) })
+    assert au.d.onset_count == 16u64
+    assert au.d.bounds[0] == 0u32 && au.d.bounds[16] == 96000u32
+    let i = 1u64
+    while i < 16u64 {
+        let hit = (i * 6000u64 + 1500u64).to_i64()
+        let d = au.d.bounds[i].to_i64() - hit
+        assert d > -250i64 && d < 250i64
+        i = i + 1u64
+    }
+    // Off again: back to even cuts, without a new recording.
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    assert au.d.bounds[5] == 30000u32
+    sh.destroy()
+    au.destroy()
+}
+
+/// A level per sixteenth: slice n holds the constant (n + 1) / 20.
+priv fn staircase(i: u64) -> f32 {
+    ((i / 6000u64) + 1u64).to_f32() / 20.0f32
+}
+
+test "biopsy_a_key_plays_exactly_its_slice_once_and_stops" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_FADE, 0.0)
+    au.set_param(example.biopsy.PARAM_GAIN, 0.0)
+    take(mut au, BAR, { i => staircase(i) })
+    au.note_on(0u8, 39u8, 1.0f32)                           // D#2: the fourth slice, level 0.2
+    let x = render(mut au, 7000u64)
+    let want = blood_dsp_core.math.soft_clip_f32(0.2f32)
+    let i = 0u64
+    let sounding = 0u64
+    while i < 7000u64 {
+        if x[i] != 0.0f32 {
+            assert std.f32.abs(x[i] - want) < 1.0e-5f32     // never a neighbouring slice
+            sounding = sounding + 1u64
+        }
+        i = i + 1u64
+    }
+    assert sounding >= 5998u64 && sounding <= 6000u64
+    assert x[0] != 0.0f32 && x[6500] == 0.0f32
+    assert au.d.active_voices() == 0u32
+    // Velocity scales the level; keys below C2 or past the last slice do nothing.
+    au.note_on(0u8, 39u8, 0.5f32)
+    let half = render(mut au, 100u64)
+    assert std.f32.abs(half[50] - blood_dsp_core.math.soft_clip_f32(0.1f32)) < 1.0e-5f32
+    au.all_notes_off()
+    au.note_on(0u8, 35u8, 1.0f32)
+    au.note_on(0u8, 52u8, 1.0f32)
+    assert au.d.active_voices() == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_pitch_resamples_by_the_semitone_ratio" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_SLICES, 0.0)          // eight slices of 12000 samples
+    take(mut au, BAR, { i => sine_440(i) })
+    au.note_on(0u8, 37u8, 1.0f32)
+    let plain = render(mut au, 4096u64)
+    assert tone(plain, 440.0) > 0.2 && tone(plain, 880.0) < 0.02
+    au.all_notes_off()
+    au.set_param(example.biopsy.PARAM_PITCH, 12.0)
+    au.note_on(0u8, 37u8, 1.0f32)
+    let up = render(mut au, 4096u64)
+    assert tone(up, 880.0) > 0.2 && tone(up, 440.0) < 0.02
+    // An octave up, the slice lasts half as long.
+    let _ = render(mut au, 1800u64)
+    assert au.d.active_voices() == 1u32
+    let _ = render(mut au, 200u64)
+    assert au.d.active_voices() == 0u32
+    au.set_param(example.biopsy.PARAM_PITCH, -12.0)
+    au.note_on(0u8, 37u8, 1.0f32)
+    let down = render(mut au, 4096u64)
+    assert tone(down, 220.0) > 0.2 && tone(down, 440.0) < 0.02
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_reverse_plays_the_slice_backwards" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_FADE, 0.0)
+    take(mut au, BAR, { i => i.to_f32() / 192000.0f32 })    // a rising ramp
+    au.note_on(0u8, 44u8, 1.0f32)
+    let fwd = render(mut au, 6100u64)
+    assert fwd[100] < fwd[3000] && fwd[3000] < fwd[5900]
+    au.set_param(example.biopsy.PARAM_REVERSE, 1.0)
+    au.note_on(0u8, 44u8, 1.0f32)
+    let rev = render(mut au, 6100u64)
+    assert rev[100] > rev[3000] && rev[3000] > rev[5900]
+    // Same slice both ways: the reverse starts where the forward one ended.
+    assert std.f32.abs(rev[10] - fwd[5988]) < 1.0e-4f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_slice_mode_has_eight_voices_and_steals_the_oldest" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_SLICES, 2.0)
+    let k = 0u8
+    while k < 12u8 {
+        au.note_on(0u8, 36u8 + k, 0.8f32)
+        k = k + 1u8
+    }
+    assert au.d.active_voices() == 8u32
+    let has_new = false
+    let has_old = false
+    let v = 0u64
+    while v < example.biopsy.MAX_VOICES {
+        if au.d.v_slice[v] == 11u32 { has_new = true }
+        if au.d.v_slice[v] < 4u32 { has_old = true }
+        v = v + 1u64
+    }
+    assert has_new && !has_old
+    assert peak_of(render(mut au, 2000u64)) <= 1.0f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_grain_mode_sounds_while_a_key_is_held_and_stops_after_release" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    take(mut au, BAR, { i => sine_440(i) })
+    au.set_param(example.biopsy.PARAM_MODE, 1.0)
+    au.note_on(0u8, 40u8, 1.0f32)
+    assert au.d.active_voices() == 0u32                     // no one-shot in grain mode
+    let held = render(mut au, 24000u64)
+    assert rms_of(held) > 0.02 && peak_of(held) <= 1.0f32
+    assert tone(held, 440.0) > 0.02
+    assert au.d.active_grains() > 0u32
+    assert example.biopsy.status_grains(au.d.status_word()) == au.d.active_grains()
+    assert example.biopsy.status_slice(au.d.status_word()) == 4u32
+    // Every grain stays inside its slice (slice 5: 24000..30000) apart from its own length.
+    let g = 0u64
+    while g < example.biopsy.MAX_GRAINS {
+        if au.d.g_active[g] { assert au.d.g_start[g] >= 24000.0 && au.d.g_start[g] < 30000.0 }
+        g = g + 1u64
+    }
+    au.note_off(0u8, 40u8)
+    let _ = render(mut au, 4200u64)                         // one grain length (85 ms) and a little
+    assert au.d.active_grains() == 0u32
+    assert peak_of(render(mut au, 2400u64)) == 0.0f32
+    sh.destroy()
+    au.destroy()
+}
+
+priv fn grains_in_one_second(density: f64) -> u64 {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_MODE, 1.0)
+    au.set_param(example.biopsy.PARAM_DENSITY, density)
+    au.note_on(0u8, 38u8, 1.0f32)
+    let _ = render(mut au, 48000u64)
+    let n = au.d.grains_spawned
+    sh.destroy()
+    au.destroy()
+    n
+}
+
+test "biopsy_density_sets_the_grain_rate" {
+    let slow = grains_in_one_second(10.0)
+    let fast = grains_in_one_second(50.0)
+    assert slow >= 10u64 && slow <= 11u64                   // one at the key, then ten a second
+    assert fast >= 50u64 && fast <= 51u64
+}
+
+/// Spread of the start positions of the grains alive after half a second.
+priv fn start_spread(spray: f64) -> f64 {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_MODE, 1.0)
+    au.set_param(example.biopsy.PARAM_DENSITY, 60.0)
+    au.set_param(example.biopsy.PARAM_SPRAY, spray)
+    au.note_on(0u8, 38u8, 1.0f32)
+    let _ = render(mut au, 24000u64)
+    let lo: f64 = 1.0e12
+    let hi: f64 = -1.0
+    let g = 0u64
+    while g < example.biopsy.MAX_GRAINS {
+        if au.d.g_active[g] {
+            if au.d.g_start[g] < lo { lo = au.d.g_start[g] }
+            if au.d.g_start[g] > hi { hi = au.d.g_start[g] }
+        }
+        g = g + 1u64
+    }
+    sh.destroy()
+    au.destroy()
+    hi - lo
+}
+
+test "biopsy_spray_zero_starts_every_grain_at_the_position_and_spray_scatters_them" {
+    assert start_spread(0.0) == 0.0
+    assert start_spread(1.0) > 2000.0
+    // With no spray the start is the Position dial inside the slice: slice 3 of the 4 s
+    // specimen is 24000..36000, and 37 % of it is 28440.
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    au.set_param(example.biopsy.PARAM_MODE, 1.0)
+    au.set_param(example.biopsy.PARAM_SPRAY, 0.0)
+    au.note_on(0u8, 38u8, 1.0f32)
+    let _ = render(mut au, 64u64)
+    assert std.f64.abs(au.d.g_start[0] - 28440.0) < 1.0
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_overview_blob_round_trips_and_rejects_bad_data" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 1.0)
+    au.d.settle()
+    let ov = au.d.overview()
+    let blob = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    example.biopsy.encode_overview(ov, mut blob)
+    assert blob.len() == example.biopsy.RT_BLOB_BYTES
+    // As in a split-memory host: the editor side knows nothing until the blob arrives.
+    let (sh2, au2) = example.biopsy.create_pair()
+    assert sh2.apply_rt_blob(blob.view_of())
+    assert sh2.last_ov.serial == ov.serial && sh2.last_ov.len == ov.len
+    assert sh2.last_ov.slices == ov.slices && sh2.last_ov.source == 1u32 && sh2.last_ov.millis == 4000u32
+    let i = 0u64
+    while i < example.biopsy.OVERVIEW_COLS { assert sh2.last_ov.cols[i] == ov.cols[i]; i = i + 1u64 }
+    let j = 0u64
+    while j <= example.biopsy.MAX_SLICES { assert sh2.last_ov.bounds[j] == ov.bounds[j]; j = j + 1u64 }
+    // The editor's own packer produces the same bytes from what it received.
+    let again = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    sh2.pack_rt_blob(mut again)
+    let k = 0u64
+    while k < blob.len() { assert again[k] == blob[k]; k = k + 1u64 }
+    // Bad magic, bad slice count and short data are refused and change nothing.
+    blob[0] = 0x58u8
+    assert !sh2.apply_rt_blob(blob.view_of())
+    blob[0] = 0x42u8
+    blob[16] = 7u8
+    assert !sh2.apply_rt_blob(blob.view_of())
+    let short = Vec.filled<u8>(100u64, 0u8)
+    assert !sh2.apply_rt_blob(short.view_of())
+    assert sh2.last_ov.source == 1u32
+    sh.destroy()
+    au.destroy()
+    sh2.destroy()
+    au2.destroy()
+}
+
+test "biopsy_is_silent_when_idle_unless_monitor_is_on" {
+    let (sh, au) = example.biopsy.create_pair()
+    let i = 0u64
+    while i < 4800u64 {
+        let x = sine_440(i)
+        let (l, r) = au.process_stereo(x, x)
+        assert l == 0.0f32 && r == 0.0f32
+        i = i + 1u64
+    }
+    au.set_param(example.biopsy.PARAM_MONITOR, 1.0)
+    let (l, r) = au.process_stereo(0.3f32, -0.2f32)
+    assert std.f32.abs(l - blood_dsp_core.math.soft_clip_f32(0.3f32)) < 1.0e-6f32
+    assert std.f32.abs(r - blood_dsp_core.math.soft_clip_f32(-0.2f32)) < 1.0e-6f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_status_word_reports_recording_progress_and_the_sounding_slice" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    let _ = render(mut au, BAR / 2u64)
+    let st = au.d.status_word()
+    assert example.biopsy.status_recording(st)
+    assert std.f32.abs(example.biopsy.status_progress(st) - 0.5f32) < 0.01f32
+    let _ = render(mut au, BAR / 2u64)
+    au.d.settle()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    au.note_on(0u8, 44u8, 1.0f32)                           // slice 9 of 16
+    let _ = render(mut au, 3000u64)
+    let st2 = au.d.status_word()
+    assert !example.biopsy.status_recording(st2) && example.biopsy.status_sounding(st2)
+    assert example.biopsy.status_slice(st2) == 8u32
+    assert std.f32.abs(example.biopsy.status_playhead(st2) - 0.53125f32) < 0.005f32   // 51000 / 96000
+    // The shared atom carries the same word to the editor.
+    let seen = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert example.biopsy.status_sounding(seen)
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_editor_selects_and_auditions_slides_and_pulses_take_sample" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.begin_block(512u32)
+    assert sh.gui_build_canvas()
+    assert sh.ui.len() == 1u64 && sh.ui[0].canvas.cmds.len() > 300u64
+    // Pressing the eleventh slide selects it and holds its key until the pointer lifts.
+    let r = example.biopsy.ui.slide_rect(10u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, r.x + 60.0f32, r.y + 20.0f32, 0.0f32, 0u32)
+    assert plain(sh, example.biopsy.PARAM_SELECT) == 10.0
+    let on = sh.gui_pop_midi() ?? example.biopsy.ui.GuiMidiEvent { status: 0u8, d1: 0u8, d2: 0u8 }
+    assert on.status == 0x90u8 && on.d1 == 46u8 && on.d2 == 100u8
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, r.x + 60.0f32, r.y + 20.0f32, 0.0f32, 0u32)
+    let off = sh.gui_pop_midi() ?? example.biopsy.ui.GuiMidiEvent { status: 0u8, d1: 0u8, d2: 0u8 }
+    assert off.status == 0x80u8 && off.d1 == 46u8
+    // A click on the section picks the slice under it: x = 30 + 900 * 0.3 is inside slice 5.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 300.0f32, 120.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 300.0f32, 120.0f32, 0.0f32, 0u32)
+    let picked = plain(sh, example.biopsy.PARAM_SELECT)
+    let expect = 0u32
+    let s = 0u32
+    while s < 16u32 {
+        if sh.last_ov.bounds[s.to_u64()] <= 57600u32 { expect = s }
+        s = s + 1u32
+    }
+    assert picked == expect.to_f64()
+    // A dial drags; double-click restores its default.
+    let (kx, ky) = example.biopsy.ui.knob_center(4u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, kx, ky, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, kx, ky - 45.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, kx, ky - 45.0f32, 0.0f32, 0u32)
+    assert plain(sh, example.biopsy.PARAM_PITCH) > 6.0
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOUBLE_CLICK, kx, ky, 0.0f32, 0u32)
+    assert std.f64.abs(plain(sh, example.biopsy.PARAM_PITCH)) < 0.01
+    // TAKE SAMPLE is a pulse: up on the click, down again a few frames later.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 770.0f32, 40.0f32, 0.0f32, 0u32)
+    assert plain(sh, example.biopsy.PARAM_TAKE) == 1.0
+    let f = 0u32
+    while f < 8u32 { let _ = sh.gui_build_canvas(); f = f + 1u32 }
+    assert plain(sh, example.biopsy.PARAM_TAKE) == 0.0
+    sh.destroy()
+    au.destroy()
+}

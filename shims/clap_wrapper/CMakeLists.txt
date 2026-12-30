@@ -85,6 +85,18 @@ blood_add_plugin(
     blood_vitriol "Vitriol" "com.helgesverre.blood-dsp.vitriol"
     "${BLOOD_GEN_DIR}/vitriol_profile.h" "bloodvitr" "${BLOOD_REPO_ROOT}/build/core/libvitriol_core.a" 1 "CANVAS_KEY"
 )
+blood_add_plugin(
+    blood_tourniquet "Tourniquet" "com.helgesverre.blood-dsp.tourniquet"
+    "${BLOOD_GEN_DIR}/tourniquet_profile.h" "bloodtrnq" "${BLOOD_REPO_ROOT}/build/core/libtourniquet_core.a" 1 "CANVAS_KEY"
+)
+blood_add_plugin(
+    blood_relapse "Relapse" "com.helgesverre.blood-dsp.relapse"
+    "${BLOOD_GEN_DIR}/relapse_profile.h" "bloodrlps" "${BLOOD_REPO_ROOT}/build/core/librelapse_core.a" 1 "CANVAS_KEY"
+)
+blood_add_plugin(
+    blood_biopsy "Biopsy" "com.helgesverre.blood-dsp.biopsy"
+    "${BLOOD_GEN_DIR}/biopsy_profile.h" "bloodbpsy" "${BLOOD_REPO_ROOT}/build/core/libbiopsy_core.a" 1 "CANVAS_KEY"
+)
 
 add_custom_target(blood_all_plugins
     DEPENDS
@@ -100,4 +112,7 @@ add_custom_target(blood_all_plugins
         blood_blood_sausage_all
         blood_post_all
         blood_vitriol_all
+        blood_tourniquet_all
+        blood_relapse_all
+        blood_biopsy_all
 )

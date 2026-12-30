@@ -1,0 +1,1187 @@
+namespace example.biopsy
+
+// Biopsy: an input sampler, slicer and granulator (2->2 with note input, pure Blood, `caps: []`).
+//
+// It does not load files. The specimen is either taken from the live input (TAKE SAMPLE records
+// one, two or four bars) or one of four specimens synthesized on the spot.
+//   - Specimen: one stereo buffer of up to eight seconds, allocated in `prepare`.
+//   - Analysis: 180 overview columns (peak level and a low/mid/high class from a cheap band
+//     split) and onset detection. Slice cuts are equal divisions, or snap to the nearest onset.
+//   - Slice mode: keys from C2 upward play one slice each, one-shot, eight voices.
+//   - Grain mode: a held key sprays windowed grains from inside its slice, up to 32 at once.
+// Synthesis of a factory specimen and the analysis run in `begin_block`, a bounded number of
+// samples per block, so selecting a specimen never stalls a block. Playback is muted meanwhile.
+// The overview reaches the editor through a triple buffer, and through `pack_rt_blob` where
+// audio and editor do not share memory.
+
+pub const PARAM_MODE: u32     = 0u32
+pub const PARAM_POSITION: u32 = 1u32
+pub const PARAM_SIZE: u32     = 2u32
+pub const PARAM_DENSITY: u32  = 3u32
+pub const PARAM_SPRAY: u32    = 4u32
+pub const PARAM_PITCH: u32    = 5u32
+pub const PARAM_FADE: u32     = 6u32
+pub const PARAM_GAIN: u32     = 7u32
+pub const PARAM_CUT_HITS: u32 = 8u32
+pub const PARAM_SLICES: u32   = 9u32
+pub const PARAM_REVERSE: u32  = 10u32
+pub const PARAM_SPECIMEN: u32 = 11u32
+pub const PARAM_TAKE: u32     = 12u32
+pub const PARAM_LENGTH: u32   = 13u32
+pub const PARAM_MONITOR: u32  = 14u32
+pub const PARAM_SELECT: u32   = 15u32
+pub const PARAM_COUNT: u32    = 16u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+pub const MODE_SLICE: i32 = 0i32
+pub const MODE_GRAIN: i32 = 1i32
+pub const SPECIMEN_COUNT: u32 = 4u32
+/// `Overview.source` when the specimen was taken from the input.
+pub const SOURCE_LIVE: u32 = 99u32
+pub const OVERVIEW_COLS: u64 = 180u64
+pub const MAX_SLICES: u64 = 32u64
+pub const MAX_VOICES: u64 = 8u64
+pub const MAX_GRAINS: u64 = 32u64
+pub const MAX_KEYS: u64 = 8u64
+pub const MAX_ONSETS: u64 = 64u64
+/// The lowest key: C2 plays slice 1.
+pub const BASE_KEY: u8 = 36u8
+pub const BUFFER_SECONDS: f64 = 8.0
+pub const FACTORY_SECONDS: f64 = 4.0
+/// Samples synthesized or analysed per block while a job runs.
+pub const JOB_BUDGET: u64 = 16384u64
+
+const TWO_PI: f64 = 6.283185307179586
+const JOB_NONE: u32 = 0u32
+const JOB_SYNTH: u32 = 1u32
+const JOB_ANALYZE: u32 = 2u32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let n = blood_dsp_params.spec.UnitKind.None
+    if id == PARAM_MODE { return blood_dsp_params.spec.ParamSpec.stepped(0u32, "mode", "Mode", "Play", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_POSITION { return blood_dsp_params.spec.ParamSpec.linear(1u32, "position", "Position", "Grain", 0.0, 1.0, 0.37, n) }
+    if id == PARAM_SIZE { return blood_dsp_params.spec.ParamSpec.linear(2u32, "size", "Grain Size", "Grain", 10.0, 500.0, 85.0, blood_dsp_params.spec.UnitKind.Milliseconds) }
+    if id == PARAM_DENSITY { return blood_dsp_params.spec.ParamSpec.linear(3u32, "density", "Density", "Grain", 1.0, 100.0, 24.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    if id == PARAM_SPRAY { return blood_dsp_params.spec.ParamSpec.linear(4u32, "spray", "Spray", "Grain", 0.0, 1.0, 0.12, n) }
+    if id == PARAM_PITCH { return blood_dsp_params.spec.ParamSpec.linear(5u32, "pitch", "Pitch", "Play", -24.0, 24.0, 0.0, blood_dsp_params.spec.UnitKind.Semitones) }
+    if id == PARAM_FADE { return blood_dsp_params.spec.ParamSpec.linear(6u32, "fade", "Fade", "Play", 0.0, 200.0, 4.0, blood_dsp_params.spec.UnitKind.Milliseconds) }
+    if id == PARAM_GAIN { return blood_dsp_params.spec.ParamSpec.linear(7u32, "gain", "Gain", "Output", -24.0, 12.0, -3.0, blood_dsp_params.spec.UnitKind.Decibels) }
+    if id == PARAM_CUT_HITS { return blood_dsp_params.spec.ParamSpec.stepped(8u32, "cut_hits", "Cut At Hits", "Slicing", 0.0, 1.0, 1.0, n) }
+    if id == PARAM_SLICES { return blood_dsp_params.spec.ParamSpec.stepped(9u32, "slices", "Slices", "Slicing", 0.0, 2.0, 1.0, n) }
+    if id == PARAM_REVERSE { return blood_dsp_params.spec.ParamSpec.stepped(10u32, "reverse", "Reverse", "Play", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_SPECIMEN { return blood_dsp_params.spec.ParamSpec.stepped(11u32, "specimen", "Specimen", "Specimen", 0.0, 3.0, 0.0, n) }
+    if id == PARAM_TAKE { return blood_dsp_params.spec.ParamSpec.stepped(12u32, "take", "Take Sample", "Specimen", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_LENGTH { return blood_dsp_params.spec.ParamSpec.stepped(13u32, "length", "Sample Length", "Specimen", 0.0, 2.0, 1.0, n) }
+    if id == PARAM_MONITOR { return blood_dsp_params.spec.ParamSpec.stepped(14u32, "monitor", "Monitor Input", "Output", 0.0, 1.0, 0.0, n) }
+    blood_dsp_params.spec.ParamSpec.stepped(15u32, "select", "Selected Slice", "Slicing", 0.0, 31.0, 6.0, n)
+}
+
+pub fn specimen_name(i: u32) -> str {
+    if i == 0u32 { return "BREAK" }
+    if i == 1u32 { return "BASS RIFF" }
+    if i == 2u32 { return "VOWELS" }
+    if i == 3u32 { return "TEXTURE" }
+    "LIVE SAMPLE"
+}
+
+/// Slice count for the SLICES switch: 8, 16 or 32.
+pub fn slice_count_of(plain: f64) -> u32 {
+    let s = std.f64.round(plain).to_i32()
+    if s <= 0i32 { 8u32 } else if s == 1i32 { 16u32 } else { 32u32 }
+}
+
+/// Bars recorded for the LENGTH switch: 1, 2 or 4.
+pub fn bars_of(plain: f64) -> f64 {
+    let s = std.f64.round(plain).to_i32()
+    if s <= 0i32 { 1.0 } else if s == 1i32 { 2.0 } else { 4.0 }
+}
+
+// ============================================================================
+// Overview (audio -> editor)
+// ============================================================================
+
+/// What the editor draws: one byte per column (level 0..63 in the low six bits, band class
+/// 0 low / 1 mid / 2 high in the top two) and the slice cuts in samples.
+@derive(Copy)
+pub struct Overview {
+    pub serial: u32
+    pub len: u32
+    pub slices: u32
+    pub source: u32
+    /// Length in milliseconds, so the editor need not know the sample rate.
+    pub millis: u32
+    pub cols: [u8; 180]
+    pub bounds: [u32; 33]
+}
+
+pub fn Overview.empty() -> Overview {
+    Overview { serial: 0u32, len: 0u32, slices: 16u32, source: 0u32, millis: 0u32, cols: [0u8; 180], bounds: [0u32; 33] }
+}
+
+pub fn col_level(c: u8) -> f32 { (c & 63u8).to_f32() / 63.0f32 }
+pub fn col_class(c: u8) -> u32 { (c >> 6u8).to_u32() }
+
+// Status word:
+//   bits 0-9 playhead (0..1023 of the specimen)   bit 10 sounding   bit 11 recording
+//   bits 12-19 recording progress   bits 20-25 live grains   bit 26 job running
+//   bits 27-34 output peak   bits 35-40 sounding slice
+pub fn status_playhead(st: u64) -> f32 { (st & 1023u64).to_f32() / 1023.0f32 }
+pub fn status_sounding(st: u64) -> bool { ((st >> 10u64) & 1u64) != 0u64 }
+pub fn status_recording(st: u64) -> bool { ((st >> 11u64) & 1u64) != 0u64 }
+pub fn status_progress(st: u64) -> f32 { ((st >> 12u64) & 255u64).to_f32() / 255.0f32 }
+pub fn status_grains(st: u64) -> u32 { ((st >> 20u64) & 63u64).to_u32() }
+pub fn status_busy(st: u64) -> bool { ((st >> 26u64) & 1u64) != 0u64 }
+pub fn status_peak(st: u64) -> f32 { ((st >> 27u64) & 255u64).to_f32() / 255.0f32 }
+pub fn status_slice(st: u64) -> u32 { ((st >> 35u64) & 63u64).to_u32() }
+
+// ============================================================================
+// Shared / Audio pair
+// ============================================================================
+
+pub linear struct BiopsyShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    pub ov_key: std.hot.BoxKey<Overview>
+    pub ov_rx: blood_dsp_core.rt_sync.TripleReader<Overview>
+    pub last_ov: Overview
+    pub ui: Vec<example.biopsy.ui.BiopsyUiState>
+}
+
+/// The specimen, its analysis and every voice. No handles.
+pub struct Dsp {
+    pub sample_rate: f64
+    pub pv: [f64; 16]
+    pub buf_l: Vec<f32>
+    pub buf_r: Vec<f32>
+    pub cap: u64
+    pub len: u64
+    pub live: bool
+    pub cur_spec: u32
+
+    // Background job: synthesize a factory specimen, then analyse
+    pub job: u32
+    pub job_pos: u64
+    pub gen_rng: u32
+    pub gen_ph: f64
+    pub gen_a: f64
+    pub gen_b: f64
+    pub gen_f: [f64; 4]
+    pub gen_res: [f64; 6]
+
+    // Analysis
+    pub an_lo: f64
+    pub an_md: f64
+    pub an_fast: f64
+    pub an_slow: f64
+    pub an_last: u64
+    pub an_col: u64
+    pub an_peak: f64
+    pub an_e: [f64; 3]
+    pub onsets: [u32; 64]
+    pub onset_count: u64
+    pub cols: [u8; 180]
+    pub bounds: [u32; 33]
+    pub n_slices: u32
+    pub ov_serial: u32
+    pub ov_dirty: bool
+
+    // Recording and transport
+    pub recording: bool
+    pub rec_pos: u64
+    pub rec_len: u64
+    pub host_playing: bool
+    pub host_tempo: f64
+
+    // Slice voices
+    pub v_active: [bool; 8]
+    pub v_pos: [f64; 8]
+    pub v_lo: [f64; 8]
+    pub v_hi: [f64; 8]
+    pub v_inc: [f64; 8]
+    pub v_gain: [f32; 8]
+    pub v_born: [u32; 8]
+    pub v_slice: [u32; 8]
+    pub voice_clock: u32
+
+    // Grain keys and grains
+    pub k_key: [u8; 8]
+    pub k_slice: [u32; 8]
+    pub k_vel: [f32; 8]
+    pub k_acc: [f64; 8]
+    pub k_count: u64
+    pub g_active: [bool; 32]
+    pub g_pos: [f64; 32]
+    pub g_start: [f64; 32]
+    pub g_inc: [f64; 32]
+    pub g_age: [f32; 32]
+    pub g_dph: [f32; 32]
+    pub g_gl: [f32; 32]
+    pub g_gr: [f32; 32]
+    pub grains_spawned: u64
+    pub rng: u32
+
+    pub gain: f32
+    pub peak: f32
+    pub play_pos: f64
+    pub play_slice: u32
+    pub status_count: u32
+}
+
+pub linear struct BiopsyAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub last_gen: u64
+    pub ov_key: std.hot.BoxKey<Overview>
+    pub ov_tx: blood_dsp_core.rt_sync.TripleWriter<Overview>
+    pub d: Dsp
+}
+
+pub fn Dsp.new() -> Dsp {
+    let d = Dsp {
+        sample_rate: 48000.0
+        pv: [0.0; 16]
+        buf_l: Vec.new<f32>()
+        buf_r: Vec.new<f32>()
+        cap: 0u64
+        len: 0u64
+        live: false
+        cur_spec: 0u32
+        job: JOB_NONE
+        job_pos: 0u64
+        gen_rng: 1u32
+        gen_ph: 0.0
+        gen_a: 0.0
+        gen_b: 0.0
+        gen_f: [0.0; 4]
+        gen_res: [0.0; 6]
+        an_lo: 0.0
+        an_md: 0.0
+        an_fast: 0.0
+        an_slow: 0.0
+        an_last: 0u64
+        an_col: 0u64
+        an_peak: 0.0
+        an_e: [0.0; 3]
+        onsets: [0u32; 64]
+        onset_count: 0u64
+        cols: [0u8; 180]
+        bounds: [0u32; 33]
+        n_slices: 16u32
+        ov_serial: 0u32
+        ov_dirty: false
+        recording: false
+        rec_pos: 0u64
+        rec_len: 0u64
+        host_playing: false
+        host_tempo: 120.0
+        v_active: [false; 8]
+        v_pos: [0.0; 8]
+        v_lo: [0.0; 8]
+        v_hi: [0.0; 8]
+        v_inc: [1.0; 8]
+        v_gain: [0.0f32; 8]
+        v_born: [0u32; 8]
+        v_slice: [0u32; 8]
+        voice_clock: 0u32
+        k_key: [0u8; 8]
+        k_slice: [0u32; 8]
+        k_vel: [0.0f32; 8]
+        k_acc: [0.0; 8]
+        k_count: 0u64
+        g_active: [false; 32]
+        g_pos: [0.0; 32]
+        g_start: [0.0; 32]
+        g_inc: [1.0; 32]
+        g_age: [0.0f32; 32]
+        g_dph: [0.0f32; 32]
+        g_gl: [0.0f32; 32]
+        g_gr: [0.0f32; 32]
+        grains_spawned: 0u64
+        rng: 0x2F6E2B1u32
+        gain: 0.7f32
+        peak: 0.0f32
+        play_pos: 0.0
+        play_slice: 0u32
+        status_count: 0u32
+    }
+    let i = 0u32
+    while i < PARAM_COUNT {
+        d.pv[i.to_u64()] = param_spec_of(i).default_plain
+        i = i + 1u32
+    }
+    d.n_slices = slice_count_of(d.pv[PARAM_SLICES.to_u64()])
+    d.gain = blood_dsp_core.math.db_to_lin_f32(d.pv[PARAM_GAIN.to_u64()].to_f32())
+    d
+}
+
+pub fn create_pair() -> (BiopsyShared, BiopsyAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        store.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let key = std.hot.box_key<Overview>()
+    let (ov_tx, ov_rx) = blood_dsp_core.rt_sync.triple_buffer_pair<Overview>(key, { => Overview.empty() })
+    let sh = BiopsyShared {
+        store: std.sync.Shared.share(st)
+        status: std.sync.Shared.share(status)
+        ov_key: key
+        ov_rx: move ov_rx
+        last_ov: Overview.empty()
+        ui: Vec.new<example.biopsy.ui.BiopsyUiState>()
+    }
+    let au = BiopsyAudio {
+        store: .Some(move st)
+        status: .Some(move status)
+        last_gen: 0u64
+        ov_key: key
+        ov_tx: move ov_tx
+        d: Dsp.new()
+    }
+    au.prepare(48000.0, 512u32)
+    (move sh, move au)
+}
+
+pub fn BiopsyAudio.empty_sentinel() -> BiopsyAudio {
+    BiopsyAudio {
+        store: .None
+        status: .None
+        last_gen: 0u64
+        ov_key: std.hot.box_key<Overview>()
+        ov_tx: blood_dsp_core.rt_sync.TripleWriter.empty<Overview>()
+        d: Dsp.new()
+    }
+}
+
+pub fn BiopsyShared.destroy(move s: BiopsyShared) {
+    let BiopsyShared { store, status, ov_key, ov_rx, last_ov: _, ui } = move s
+    let _ = ov_key
+    ov_rx.close_off_rt()
+    store.release()
+    status.release()
+    let _ = move ui
+}
+
+pub fn BiopsyAudio.destroy(move a: BiopsyAudio) {
+    let BiopsyAudio { store, status, last_gen: _, ov_key, ov_tx, d } = move a
+    let _ = ov_key
+    let _ = move d
+    ov_tx.destroy_off_rt()
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move status { .Some(s) => s.release(), .None => {} }
+}
+
+// ============================================================================
+// Setup
+// ============================================================================
+
+/// Allocates the specimen buffer and loads the selected factory specimen in full. Off the
+/// audio thread, so it does the whole job at once.
+pub fn BiopsyAudio.prepare(mut a: BiopsyAudio, sample_rate: f64, max_block: u32) {
+    let _ = max_block
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let cap = std.f64.round(sr * BUFFER_SECONDS).to_u64()
+    if a.d.cap != cap || a.d.sample_rate != sr {
+        a.d.sample_rate = sr
+        a.d.cap = cap
+        a.d.buf_l = Vec.filled<f32>(cap, 0.0f32)
+        a.d.buf_r = Vec.filled<f32>(cap, 0.0f32)
+        a.d.live = false
+        a.d.start_factory(std.f64.round(a.d.pv[PARAM_SPECIMEN.to_u64()]).to_u32())
+    }
+    a.d.settle()
+    a.reset()
+    a.publish_overview()
+}
+
+pub fn BiopsyAudio.reset(mut a: BiopsyAudio) {
+    a.d.silence()
+    a.d.recording = false
+    a.d.peak = 0.0f32
+}
+
+/// Stops every voice, grain and held key.
+pub fn Dsp.silence(mut d: Dsp) {
+    let i = 0u64
+    while i < MAX_VOICES { d.v_active[i] = false; i = i + 1u64 }
+    let g = 0u64
+    while g < MAX_GRAINS { d.g_active[g] = false; g = g + 1u64 }
+    d.k_count = 0u64
+}
+
+pub fn BiopsyAudio.set_param(mut a: BiopsyAudio, id: u32, plain: f64) {
+    a.d.set_param(id, plain)
+}
+
+pub fn Dsp.set_param(mut d: Dsp, id: u32, plain: f64) {
+    if id >= PARAM_COUNT { return }
+    let spec = param_spec_of(id)
+    let v = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    let old = d.pv[id.to_u64()]
+    d.pv[id.to_u64()] = v
+    if id == PARAM_GAIN {
+        d.gain = blood_dsp_core.math.db_to_lin_f32(v.to_f32())
+    } else if id == PARAM_SPECIMEN {
+        let s = std.f64.round(v).to_u32()
+        if d.cap > 0u64 && (d.live || s != d.cur_spec) { d.start_factory(s) }
+    } else if id == PARAM_TAKE {
+        if v >= 0.5 && old < 0.5 { d.start_recording() }
+    } else if id == PARAM_SLICES || id == PARAM_CUT_HITS {
+        if d.job == JOB_NONE && !d.recording { d.rebuild_slices() }
+    } else if id == PARAM_MODE {
+        d.k_count = 0u64
+    }
+}
+
+/// Host transport, once per block: TAKE SAMPLE counts bars at the host tempo while it plays.
+pub fn BiopsyAudio.set_transport(mut a: BiopsyAudio, tempo_bpm: f64, playing: bool, song_pos_beats: f64) {
+    let _ = song_pos_beats
+    a.d.host_tempo = if tempo_bpm > 1.0 { tempo_bpm } else { 120.0 }
+    a.d.host_playing = playing
+}
+
+// ============================================================================
+// Factory specimens
+// ============================================================================
+
+priv fn Dsp.gen_rand(mut d: Dsp) -> f64 {
+    let x = d.gen_rng
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    d.gen_rng = x
+    (x >> 8u32).to_f64() / 16777216.0
+}
+
+priv fn pattern_hit(mask: u32, step: u64) -> bool {
+    ((mask >> (step % 32u64).to_u32()) & 1u32) != 0u32
+}
+
+/// Seconds since the last step in `mask`, looking back at most a bar; 99 when there is none.
+priv fn since_hit(mask: u32, step: u64, t: f64) -> f64 {
+    let k = 0u64
+    while k < 8u64 && k <= step {
+        if pattern_hit(mask, step - k) { return k.to_f64() * 0.125 + t }
+        k = k + 1u64
+    }
+    99.0
+}
+
+priv fn bass_note(step: u64) -> f64 {
+    let notes: [f64; 16] = [0.0, 0.0, 12.0, 0.0, 3.0, 0.0, 10.0, 12.0, 0.0, 0.0, 7.0, 0.0, 5.0, 3.0, 0.0, -2.0]
+    notes[step % 16u64]
+}
+
+/// One chamberlin band-pass step on resonator `i` (two states each).
+priv fn Dsp.resonate(mut d: Dsp, i: u64, x: f64, hz: f64, q: f64) -> f64 {
+    let f = 2.0 * std.f64.sin(3.141592653589793 * hz / d.sample_rate)
+    let low = d.gen_res[2u64 * i] + f * d.gen_res[2u64 * i + 1u64]
+    let high = x - low - q * d.gen_res[2u64 * i + 1u64]
+    let band = d.gen_res[2u64 * i + 1u64] + f * high
+    d.gen_res[2u64 * i] = blood_dsp_core.math.flush_denormal_f64(low)
+    d.gen_res[2u64 * i + 1u64] = blood_dsp_core.math.flush_denormal_f64(band)
+    band
+}
+
+/// Sample `n` of factory specimen `spec`. Stateful: call in order from zero.
+priv fn Dsp.gen_sample(mut d: Dsp, spec: u32, n: u64) -> (f32, f32) {
+    let sr = d.sample_rate
+    let ts = n.to_f64() / sr
+    let step = std.f64.floor(ts / 0.125).to_u64()
+    let t = ts - step.to_f64() * 0.125
+    if spec == 0u32 {
+        // Two bars of drums at 120 BPM.
+        let kick: u32 = 1u32 | (1u32 << 6u32) | (1u32 << 10u32) | (1u32 << 16u32) | (1u32 << 19u32) | (1u32 << 22u32) | (1u32 << 26u32) | (1u32 << 27u32)
+        let snare: u32 = (1u32 << 4u32) | (1u32 << 12u32) | (1u32 << 20u32) | (1u32 << 28u32) | (1u32 << 31u32)
+        let hat: u32 = 0x55555555u32 | (1u32 << 7u32) | (1u32 << 13u32) | (1u32 << 23u32) | (1u32 << 29u32)
+        let w = d.gen_rand() * 2.0 - 1.0
+        d.gen_a = d.gen_a + 0.35 * (w - d.gen_a)
+        let hiss = w - d.gen_a
+        d.gen_b = d.gen_b + 0.22 * (w - d.gen_b)
+        let crack = d.gen_b * 1.8
+        let tk = since_hit(kick, step, t)
+        let tsn = since_hit(snare, step, t)
+        let th = since_hit(hat, step, t)
+        let k = std.f64.sin(TWO_PI * (48.0 * tk + 3.85 * (1.0 - std.f64.exp(-tk / 0.035)))) * std.f64.exp(-tk / 0.16)
+        let s = std.f64.sin(TWO_PI * 185.0 * tsn) * std.f64.exp(-tsn / 0.06) * 0.4 + (crack + 0.25 * hiss) * std.f64.exp(-tsn / 0.1) * 0.6
+        let h = hiss * std.f64.exp(-th / 0.025) * 0.3
+        let l = std.f64.tanh(0.9 * k + s + 0.8 * h) * 0.8
+        let r = std.f64.tanh(0.9 * k + s + 1.2 * h) * 0.8
+        return (l.to_f32(), r.to_f32())
+    }
+    if spec == 1u32 {
+        // A sixteenth-note bass line: a saw through a two-pole low-pass that closes on each note.
+        let hz = 55.0 * std.f64.exp(0.6931471805599453 * bass_note(step) / 12.0)
+        let ph = d.gen_ph + hz / sr
+        if ph >= 1.0 { ph = ph - 1.0 }
+        d.gen_ph = ph
+        let saw = 2.0 * ph - 1.0
+        let fc = 160.0 + 2800.0 * std.f64.exp(-t / 0.08)
+        let kf = 1.0 - std.f64.exp(-TWO_PI * fc / sr)
+        d.gen_a = d.gen_a + kf * (saw - d.gen_a)
+        d.gen_b = d.gen_b + kf * (d.gen_a - d.gen_b)
+        let accent: f64 = if step % 4u64 == 2u64 { 1.0 } else { 0.75 }
+        let attack = if t < 0.004 { t / 0.004 } else { 1.0 }
+        let y = std.f64.tanh(d.gen_b * 1.3 * accent * attack * std.f64.exp(-t / 0.085)) * 0.85
+        return (y.to_f32(), y.to_f32())
+    }
+    if spec == 2u32 {
+        // A sung-like phrase: a pulse source through three formant resonators, one vowel per beat.
+        let beat = std.f64.floor(ts / 0.5).to_u64()
+        let tb = ts - beat.to_f64() * 0.5
+        let v = beat % 5u64
+        let f1s: [f64; 5] = [800.0, 400.0, 270.0, 450.0, 325.0]
+        let f2s: [f64; 5] = [1150.0, 1600.0, 2300.0, 800.0, 700.0]
+        let f3s: [f64; 5] = [2900.0, 2700.0, 3000.0, 2830.0, 2530.0]
+        let pit: [f64; 5] = [110.0, 123.47, 146.83, 98.0, 130.81]
+        let first = n == 0u64
+        if first {
+            d.gen_f[0] = f1s[v]; d.gen_f[1] = f2s[v]; d.gen_f[2] = f3s[v]; d.gen_f[3] = pit[v]
+        }
+        let glide = 1.0 - std.f64.exp(-1.0 / (0.03 * sr))
+        d.gen_f[0] = d.gen_f[0] + glide * (f1s[v] - d.gen_f[0])
+        d.gen_f[1] = d.gen_f[1] + glide * (f2s[v] - d.gen_f[1])
+        d.gen_f[2] = d.gen_f[2] + glide * (f3s[v] - d.gen_f[2])
+        d.gen_f[3] = d.gen_f[3] + glide * (pit[v] - d.gen_f[3])
+        let hz = d.gen_f[3] * (1.0 + 0.012 * std.f64.sin(TWO_PI * 5.2 * ts))
+        let ph = d.gen_ph + hz / sr
+        if ph >= 1.0 { ph = ph - 1.0 }
+        d.gen_ph = ph
+        let src = (2.0 * ph - 1.0) * 0.08
+        let env_in = if tb < 0.03 { tb / 0.03 } else { 1.0 }
+        let env_out = if tb > 0.4 { (0.5 - tb) / 0.1 } else { 1.0 }
+        let a1 = d.resonate(0u64, src, d.gen_f[0], 0.07)
+        let a2 = d.resonate(1u64, src, d.gen_f[1], 0.06)
+        let a3 = d.resonate(2u64, src, d.gen_f[2], 0.06)
+        let y = std.f64.tanh((a1 + 0.6 * a2 + 0.3 * a3) * env_in * env_out) * 0.75
+        return (y.to_f32(), y.to_f32())
+    }
+    // A bed of filtered noise with two wandering resonances, and bell pings every dotted eighth.
+    let w = d.gen_rand() * 2.0 - 1.0
+    d.gen_a = d.gen_a + 0.02 * (w - d.gen_a)
+    let fl = 520.0 + 380.0 * std.f64.sin(TWO_PI * 0.13 * ts)
+    let fr = 1400.0 + 900.0 * std.f64.sin(TWO_PI * 0.09 * ts + 1.0)
+    let bl = d.resonate(0u64, w * 0.035, fl, 0.03)
+    let br = d.resonate(1u64, w * 0.035, fr, 0.03)
+    let idx = std.f64.floor(ts / 0.375).to_u64()
+    let tp = ts - idx.to_f64() * 0.375
+    let pent: [f64; 8] = [0.0, 3.0, 7.0, 10.0, 12.0, 7.0, 3.0, 10.0]
+    let ping_hz = 440.0 * std.f64.exp(0.6931471805599453 * pent[idx % 8u64] / 12.0)
+    let ping = std.f64.sin(TWO_PI * ping_hz * tp) * std.f64.exp(-tp / 0.12) * 0.3
+    let pl: f64 = if idx % 2u64 == 0u64 { 1.0 } else { 0.35 }
+    let l = std.f64.tanh(d.gen_a * 2.5 + bl + ping * pl) * 0.8
+    let r = std.f64.tanh(d.gen_a * 2.5 + br + ping * (1.35 - pl)) * 0.8
+    (l.to_f32(), r.to_f32())
+}
+
+/// Starts synthesizing factory specimen `spec` into the buffer; `run_job` does the work.
+pub fn Dsp.start_factory(mut d: Dsp, spec: u32) {
+    d.silence()
+    d.recording = false
+    d.live = false
+    d.cur_spec = if spec >= SPECIMEN_COUNT { SPECIMEN_COUNT - 1u32 } else { spec }
+    let want = std.f64.round(d.sample_rate * FACTORY_SECONDS).to_u64()
+    d.len = if want < d.cap { want } else { d.cap }
+    d.gen_rng = 0x9E3779B9u32
+    d.gen_ph = 0.0
+    d.gen_a = 0.0
+    d.gen_b = 0.0
+    let i = 0u64
+    while i < 6u64 { d.gen_res[i] = 0.0; i = i + 1u64 }
+    d.job = JOB_SYNTH
+    d.job_pos = 0u64
+}
+
+// ============================================================================
+// Recording and analysis
+// ============================================================================
+
+/// TAKE SAMPLE: records the input for the set number of bars, then analyses it.
+pub fn Dsp.start_recording(mut d: Dsp) {
+    if d.cap == 0u64 { return }
+    d.silence()
+    let tempo = if d.host_playing { d.host_tempo } else { 120.0 }
+    let seconds = bars_of(d.pv[PARAM_LENGTH.to_u64()]) * 4.0 * 60.0 / tempo
+    let want = std.f64.round(seconds * d.sample_rate).to_u64()
+    d.rec_len = if want > d.cap { d.cap } else if want < 64u64 { 64u64 } else { want }
+    d.rec_pos = 0u64
+    d.job = JOB_NONE
+    d.recording = true
+}
+
+priv fn Dsp.begin_analysis(mut d: Dsp) {
+    d.an_lo = 0.0
+    d.an_md = 0.0
+    d.an_fast = 0.0
+    d.an_slow = 0.0
+    d.an_last = 0u64
+    d.an_col = 0u64
+    d.an_peak = 0.0
+    d.an_e[0] = 0.0; d.an_e[1] = 0.0; d.an_e[2] = 0.0
+    d.onset_count = 0u64
+    d.job = JOB_ANALYZE
+    d.job_pos = 0u64
+}
+
+priv fn Dsp.flush_column(mut d: Dsp) {
+    if d.an_col >= OVERVIEW_COLS { return }
+    let lvl = std.f64.round(std.f64.sqrt(blood_dsp_core.math.clamp_f64(d.an_peak, 0.0, 1.0)) * 63.0).to_u32()
+    let lo = d.an_e[0]
+    let md = d.an_e[1] * 3.0
+    let hi = d.an_e[2] * 4.0
+    let class: u32 = if lo >= md && lo >= hi { 0u32 } else if md >= hi { 1u32 } else { 2u32 }
+    d.cols[d.an_col] = (lvl | (class << 6u32)).to_u8()
+    d.an_peak = 0.0
+    d.an_e[0] = 0.0; d.an_e[1] = 0.0; d.an_e[2] = 0.0
+}
+
+/// One sample of analysis: band split for the stain, peak for the column, and onset detection
+/// (a fast envelope overtaking a slow one, at most once per 70 ms).
+priv fn Dsp.analyze_sample(mut d: Dsp, n: u64) {
+    let sr = d.sample_rate
+    let m = (d.buf_l[n] + d.buf_r[n]).to_f64() * 0.5
+    let col = n * OVERVIEW_COLS / d.len
+    if col != d.an_col {
+        d.flush_column()
+        d.an_col = col
+    }
+    d.an_lo = d.an_lo + (1.0 - std.f64.exp(-TWO_PI * 200.0 / sr)) * (m - d.an_lo)
+    d.an_md = d.an_md + (1.0 - std.f64.exp(-TWO_PI * 3500.0 / sr)) * (m - d.an_md)
+    let low = d.an_lo
+    let mid = d.an_md - d.an_lo
+    let high = m - d.an_md
+    d.an_e[0] = d.an_e[0] + low * low
+    d.an_e[1] = d.an_e[1] + mid * mid
+    d.an_e[2] = d.an_e[2] + high * high
+    let am = std.f64.abs(m)
+    if am > d.an_peak { d.an_peak = am }
+    d.an_fast = d.an_fast + (1.0 - std.f64.exp(-1.0 / (0.001 * sr))) * (am - d.an_fast)
+    d.an_slow = d.an_slow + (1.0 - std.f64.exp(-1.0 / (0.05 * sr))) * (am - d.an_slow)
+    let gap = std.f64.round(0.07 * sr).to_u64()
+    if d.an_fast > 2.0 * d.an_slow + 0.03 && (d.onset_count == 0u64 || n > d.an_last + gap) && d.onset_count < MAX_ONSETS {
+        let back = std.f64.round(0.002 * sr).to_u64()
+        let at = if n > back { n - back } else { 0u64 }
+        d.onsets[d.onset_count] = at.to_u32()
+        d.onset_count = d.onset_count + 1u64
+        d.an_last = n
+    }
+}
+
+/// Places the slice cuts: equal divisions, each moved to the nearest onset within 40 % of a
+/// slice when CUT AT HITS is on. Cuts always increase.
+pub fn Dsp.rebuild_slices(mut d: Dsp) {
+    let count = slice_count_of(d.pv[PARAM_SLICES.to_u64()])
+    let nn = count.to_u64()
+    d.n_slices = count
+    let snap = d.pv[PARAM_CUT_HITS.to_u64()] >= 0.5
+    let span = d.len / nn
+    let tol = span * 2u64 / 5u64
+    d.bounds[0] = 0u32
+    let i = 1u64
+    while i < nn {
+        let even = i * d.len / nn
+        let at = even
+        if snap {
+            let best = tol + 1u64
+            let k = 0u64
+            while k < d.onset_count {
+                let o = d.onsets[k].to_u64()
+                let dist = if o > even { o - even } else { even - o }
+                if dist < best { best = dist; at = o }
+                k = k + 1u64
+            }
+        }
+        let prev = d.bounds[i - 1u64].to_u64()
+        if at < prev + 64u64 { at = if even >= prev + 64u64 { even } else { prev + 64u64 } }
+        if at > d.len { at = d.len }
+        d.bounds[i] = at.to_u32()
+        i = i + 1u64
+    }
+    d.bounds[nn] = d.len.to_u32()
+    let j = nn + 1u64
+    while j <= MAX_SLICES { d.bounds[j] = d.len.to_u32(); j = j + 1u64 }
+    d.ov_serial = d.ov_serial + 1u32
+    d.ov_dirty = true
+}
+
+/// Runs the pending job for at most `budget` samples.
+pub fn Dsp.run_job(mut d: Dsp, budget: u64) {
+    let left = budget
+    while left > 0u64 && d.job != JOB_NONE {
+        if d.job == JOB_SYNTH {
+            let (l, r) = d.gen_sample(d.cur_spec, d.job_pos)
+            d.buf_l[d.job_pos] = l
+            d.buf_r[d.job_pos] = r
+            d.job_pos = d.job_pos + 1u64
+            if d.job_pos >= d.len { d.begin_analysis() }
+        } else {
+            if d.len == 0u64 { d.job = JOB_NONE; return }
+            d.analyze_sample(d.job_pos)
+            d.job_pos = d.job_pos + 1u64
+            if d.job_pos >= d.len {
+                d.flush_column()
+                d.job = JOB_NONE
+                d.rebuild_slices()
+            }
+        }
+        left = left - 1u64
+    }
+}
+
+/// Runs the pending job to its end. For setup and tests, not for the audio thread.
+pub fn Dsp.settle(mut d: Dsp) {
+    while d.job != JOB_NONE { d.run_job(1048576u64) }
+}
+
+pub fn Dsp.overview(d: Dsp) -> Overview {
+    Overview {
+        serial: d.ov_serial
+        len: d.len.to_u32()
+        slices: d.n_slices
+        source: if d.live { SOURCE_LIVE } else { d.cur_spec }
+        millis: std.f64.round(d.len.to_f64() * 1000.0 / d.sample_rate).to_u32()
+        cols: d.cols
+        bounds: d.bounds
+    }
+}
+
+priv fn BiopsyAudio.publish_overview(mut a: BiopsyAudio) {
+    a.d.ov_dirty = false
+    let _ = a.ov_tx.publish(a.ov_key, a.d.overview())
+}
+
+/// Once per block, before the samples: advance the job and hand a new overview to the editor.
+pub fn BiopsyAudio.begin_block(mut a: BiopsyAudio, frames: u32) {
+    let _ = frames
+    if a.d.job != JOB_NONE { a.d.run_job(JOB_BUDGET) }
+    if a.d.ov_dirty { a.publish_overview() }
+}
+
+// ============================================================================
+// Notes
+// ============================================================================
+
+priv fn Dsp.rand(mut d: Dsp) -> f64 {
+    let x = d.rng
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    d.rng = x
+    (x >> 8u32).to_f64() / 16777216.0
+}
+
+priv fn Dsp.ratio(d: Dsp) -> f64 {
+    std.f64.exp(0.6931471805599453 * d.pv[PARAM_PITCH.to_u64()] / 12.0)
+}
+
+pub fn BiopsyAudio.note_on(mut a: BiopsyAudio, _ch: u8, key: u8, vel: f32) {
+    a.d.note_on(key, vel)
+}
+
+pub fn Dsp.note_on(mut d: Dsp, key: u8, vel: f32) {
+    if d.job != JOB_NONE || d.recording || key < BASE_KEY { return }
+    let idx = (key - BASE_KEY).to_u32()
+    if idx >= d.n_slices { return }
+    let lo = d.bounds[idx.to_u64()].to_f64()
+    let hi = d.bounds[idx.to_u64() + 1u64].to_f64()
+    if hi - lo < 4.0 { return }
+    let level = if vel < 0.05f32 { 0.05f32 } else if vel > 1.0f32 { 1.0f32 } else { vel }
+    if std.f64.round(d.pv[PARAM_MODE.to_u64()]).to_i32() == MODE_GRAIN {
+        let k = 0u64
+        while k < d.k_count {
+            if d.k_key[k] == key { d.k_vel[k] = level; return }
+            k = k + 1u64
+        }
+        if d.k_count >= MAX_KEYS { return }
+        d.k_key[d.k_count] = key
+        d.k_slice[d.k_count] = idx
+        d.k_vel[d.k_count] = level
+        d.k_acc[d.k_count] = 1.0       // the first grain starts with the key
+        d.k_count = d.k_count + 1u64
+        return
+    }
+    // Slice: a free voice, or the oldest.
+    let slot = 0u64
+    let found = false
+    let oldest = 0xFFFFFFFFu32
+    let v = 0u64
+    while v < MAX_VOICES {
+        if !d.v_active[v] {
+            if !found { slot = v; found = true }
+        } else if !found && d.v_born[v] < oldest {
+            oldest = d.v_born[v]
+            slot = v
+        }
+        v = v + 1u64
+    }
+    let reverse = d.pv[PARAM_REVERSE.to_u64()] >= 0.5
+    let r = d.ratio()
+    d.voice_clock = d.voice_clock + 1u32
+    d.v_active[slot] = true
+    d.v_lo[slot] = lo
+    d.v_hi[slot] = hi
+    d.v_inc[slot] = if reverse { -r } else { r }
+    d.v_pos[slot] = if reverse { hi - 1.0 } else { lo }
+    d.v_gain[slot] = level
+    d.v_born[slot] = d.voice_clock
+    d.v_slice[slot] = idx
+}
+
+pub fn BiopsyAudio.note_off(mut a: BiopsyAudio, _ch: u8, key: u8) {
+    a.d.note_off(key)
+}
+
+/// Slices are one-shots and ignore the release; a grain key stops spawning.
+pub fn Dsp.note_off(mut d: Dsp, key: u8) {
+    let w = 0u64
+    let r = 0u64
+    while r < d.k_count {
+        if d.k_key[r] != key {
+            d.k_key[w] = d.k_key[r]
+            d.k_slice[w] = d.k_slice[r]
+            d.k_vel[w] = d.k_vel[r]
+            d.k_acc[w] = d.k_acc[r]
+            w = w + 1u64
+        }
+        r = r + 1u64
+    }
+    d.k_count = w
+}
+
+pub fn BiopsyAudio.all_notes_off(mut a: BiopsyAudio) {
+    a.d.silence()
+}
+
+// ============================================================================
+// Playback
+// ============================================================================
+
+/// The specimen at fractional sample `p`, linearly interpolated; silence outside it.
+priv fn Dsp.read(d: Dsp, p: f64) -> (f32, f32) {
+    if p < 0.0 { return (0.0f32, 0.0f32) }
+    let i = std.f64.floor(p).to_u64()
+    if i + 1u64 >= d.len { return (0.0f32, 0.0f32) }
+    let f = (p - i.to_f64()).to_f32()
+    (d.buf_l[i] + (d.buf_l[i + 1u64] - d.buf_l[i]) * f, d.buf_r[i] + (d.buf_r[i + 1u64] - d.buf_r[i]) * f)
+}
+
+priv fn Dsp.spawn_grain(mut d: Dsp, key: u64) {
+    let slot = MAX_GRAINS
+    let g = 0u64
+    while g < MAX_GRAINS {
+        if !d.g_active[g] { slot = g; break }
+        g = g + 1u64
+    }
+    if slot >= MAX_GRAINS { return }
+    let idx = d.k_slice[key].to_u64()
+    let lo = d.bounds[idx].to_f64()
+    let hi = d.bounds[idx + 1u64].to_f64()
+    let span = hi - lo
+    let spray = d.pv[PARAM_SPRAY.to_u64()]
+    let jitter = if spray > 0.0 { spray * (d.rand() - 0.5) * span } else { 0.0 }
+    let start = blood_dsp_core.math.clamp_f64(lo + d.pv[PARAM_POSITION.to_u64()] * span + jitter, lo, hi - 1.0)
+    let size = d.pv[PARAM_SIZE.to_u64()] * 0.001 * d.sample_rate
+    let r = d.ratio()
+    let reverse = d.pv[PARAM_REVERSE.to_u64()] >= 0.5
+    let pan = 0.5 + 0.7 * (d.rand() - 0.5)
+    let overlap = d.pv[PARAM_DENSITY.to_u64()] * d.pv[PARAM_SIZE.to_u64()] * 0.001
+    let level = d.k_vel[key].to_f64() * 1.2 / std.f64.sqrt(if overlap > 1.0 { overlap } else { 1.0 })
+    d.g_active[slot] = true
+    d.g_start[slot] = start
+    d.g_pos[slot] = if reverse { start + size * r } else { start }
+    d.g_inc[slot] = if reverse { -r } else { r }
+    d.g_age[slot] = 0.0f32
+    d.g_dph[slot] = (1.0 / size).to_f32()
+    d.g_gl[slot] = (level * std.f64.sqrt(1.0 - pan)).to_f32()
+    d.g_gr[slot] = (level * std.f64.sqrt(pan)).to_f32()
+    d.grains_spawned = d.grains_spawned + 1u64
+    d.play_slice = idx.to_u32()
+}
+
+/// Voices and grains for one sample.
+priv fn Dsp.play(mut d: Dsp) -> (f32, f32) {
+    let out_l = 0.0f32
+    let out_r = 0.0f32
+    let fade = d.pv[PARAM_FADE.to_u64()] * 0.001 * d.sample_rate
+    let v = 0u64
+    while v < MAX_VOICES {
+        if d.v_active[v] {
+            let p = d.v_pos[v]
+            let lo = d.v_lo[v]
+            let hi = d.v_hi[v]
+            if p < lo || p > hi - 1.0 {
+                d.v_active[v] = false
+            } else {
+                let (sl, sr) = d.read(p)
+                let inc = d.v_inc[v]
+                let mag = if inc < 0.0 { -inc } else { inc }
+                let half = (hi - lo) * 0.5
+                let fl = if fade * mag > half { half } else { fade * mag }
+                let edge = if p - lo < hi - 1.0 - p { p - lo } else { hi - 1.0 - p }
+                let g = if fl > 1.0 && edge < fl { (edge / fl).to_f32() } else { 1.0f32 }
+                out_l = out_l + sl * g * d.v_gain[v]
+                out_r = out_r + sr * g * d.v_gain[v]
+                d.v_pos[v] = p + inc
+                d.play_pos = p
+                d.play_slice = d.v_slice[v]
+            }
+        }
+        v = v + 1u64
+    }
+
+    // Held grain keys spawn at the density rate.
+    let rate = d.pv[PARAM_DENSITY.to_u64()] / d.sample_rate
+    let k = 0u64
+    while k < d.k_count {
+        d.k_acc[k] = d.k_acc[k] + rate
+        if d.k_acc[k] >= 1.0 {
+            d.k_acc[k] = d.k_acc[k] - 1.0
+            d.spawn_grain(k)
+        }
+        k = k + 1u64
+    }
+    let g = 0u64
+    while g < MAX_GRAINS {
+        if d.g_active[g] {
+            let a = d.g_age[g]
+            if a >= 1.0f32 {
+                d.g_active[g] = false
+            } else {
+                let (sl, sr) = d.read(d.g_pos[g])
+                let w = 4.0f32 * a * (1.0f32 - a)
+                out_l = out_l + sl * w * d.g_gl[g]
+                out_r = out_r + sr * w * d.g_gr[g]
+                d.g_pos[g] = d.g_pos[g] + d.g_inc[g]
+                d.g_age[g] = a + d.g_dph[g]
+                d.play_pos = d.g_pos[g]
+            }
+        }
+        g = g + 1u64
+    }
+    (out_l, out_r)
+}
+
+pub fn Dsp.active_grains(d: Dsp) -> u32 {
+    let n = 0u32
+    let g = 0u64
+    while g < MAX_GRAINS {
+        if d.g_active[g] { n = n + 1u32 }
+        g = g + 1u64
+    }
+    n
+}
+
+pub fn Dsp.active_voices(d: Dsp) -> u32 {
+    let n = 0u32
+    let v = 0u64
+    while v < MAX_VOICES {
+        if d.v_active[v] { n = n + 1u32 }
+        v = v + 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BiopsyAudio.process_stereo(mut a: BiopsyAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    let wet_l = 0.0f32
+    let wet_r = 0.0f32
+    let through = a.d.pv[PARAM_MONITOR.to_u64()] >= 0.5
+    if a.d.recording {
+        // The input is always heard while it is being sampled.
+        a.d.buf_l[a.d.rec_pos] = in_l
+        a.d.buf_r[a.d.rec_pos] = in_r
+        a.d.rec_pos = a.d.rec_pos + 1u64
+        through = true
+        if a.d.rec_pos >= a.d.rec_len {
+            a.d.recording = false
+            a.d.len = a.d.rec_len
+            a.d.live = true
+            a.d.begin_analysis()
+        }
+    } else if a.d.job == JOB_NONE {
+        let (l, r) = a.d.play()
+        wet_l = l * a.d.gain
+        wet_r = r * a.d.gain
+    }
+    if through {
+        wet_l = wet_l + in_l
+        wet_r = wet_r + in_r
+    }
+    let yl = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.soft_clip_f32(wet_l), 2.0f32)
+    let yr = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.soft_clip_f32(wet_r), 2.0f32)
+    let ay = if std.f32.abs(yl) > std.f32.abs(yr) { std.f32.abs(yl) } else { std.f32.abs(yr) }
+    if ay > a.d.peak { a.d.peak = ay }
+    a.d.status_count = a.d.status_count + 1u32
+    if a.d.status_count >= 256u32 {
+        a.d.status_count = 0u32
+        a.publish_status()
+    }
+    (yl, yr)
+}
+
+priv fn unit_bits(x: f64, max: u64) -> u64 {
+    let c = blood_dsp_core.math.clamp_f64(x, 0.0, 1.0)
+    std.f64.round(c * max.to_f64()).to_u64()
+}
+
+pub fn Dsp.status_word(d: Dsp) -> u64 {
+    let grains = d.active_grains()
+    let sounding = grains > 0u32 || d.active_voices() > 0u32
+    let head = if d.len > 0u64 { d.play_pos / d.len.to_f64() } else { 0.0 }
+    let prog = if d.recording && d.rec_len > 0u64 { d.rec_pos.to_f64() / d.rec_len.to_f64() }
+        else if d.job != JOB_NONE && d.len > 0u64 { d.job_pos.to_f64() / d.len.to_f64() } else { 0.0 }
+    unit_bits(head, 1023u64)
+        | ((if sounding { 1u64 } else { 0u64 }) << 10u64)
+        | ((if d.recording { 1u64 } else { 0u64 }) << 11u64)
+        | (unit_bits(prog, 255u64) << 12u64)
+        | ((grains.to_u64() & 63u64) << 20u64)
+        | ((if d.job != JOB_NONE { 1u64 } else { 0u64 }) << 26u64)
+        | (unit_bits(d.peak.to_f64(), 255u64) << 27u64)
+        | ((d.play_slice.to_u64() & 63u64) << 35u64)
+}
+
+priv fn BiopsyAudio.publish_status(mut a: BiopsyAudio) {
+    let st = a.d.status_word()
+    match a.status {
+        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+    a.d.peak = 0.0f32
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn BiopsyShared.get_param_plain(s: BiopsyShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+/// Takes the newest overview from the audio side, if there is one.
+pub fn BiopsyShared.poll_overview(mut s: BiopsyShared) -> bool {
+    let got = false
+    let latest = s.last_ov
+    if s.ov_rx.try_read(s.ov_key, { ov => latest = ov; got = true }) {
+        s.last_ov = latest
+    }
+    got
+}
+
+pub fn BiopsyShared.gui_build_canvas(mut s: BiopsyShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.biopsy.ui.BiopsyUiState.new()) }
+    let _ = s.poll_overview()
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, st, s.last_ov)
+}
+
+pub fn BiopsyShared.gui_pointer(mut s: BiopsyShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { s.ui.push(example.biopsy.ui.BiopsyUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn BiopsyShared.gui_key(mut s: BiopsyShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.biopsy.ui.BiopsyUiState.new()) }
+    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+}
+
+pub fn BiopsyShared.gui_pop_midi(mut s: BiopsyShared) -> Option<example.biopsy.ui.GuiMidiEvent> {
+    if s.ui.len() == 0u64 { return .None }
+    s.ui[0].pop_midi()
+}
+
+/// Packs the RT status word for hosts where audio and editor do not share memory.
+pub fn BiopsyShared.pack_rt_status(s: BiopsyShared) -> (u64, u32) {
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    (st, status_grains(st))
+}
+
+pub fn BiopsyShared.apply_rt_status(s: BiopsyShared, status: u64) {
+    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
+}
+
+// ----------------------------------------------------------------------------
+// Split-memory overview blob (web AudioWorklet -> main-thread editor)
+// ----------------------------------------------------------------------------
+//   [0..4] "BPSY"   [4..8] version   [8..12] serial   [12..16] length in samples
+//   [16..20] slices   [20..24] source   [24..28] length in ms   [28..208] 180 column bytes
+//   [208..340] 33 cuts, u32 LE
+
+pub const RT_BLOB_BYTES: u64 = 340u64
+priv const RT_BLOB_VER: u32 = 1u32
+
+priv fn blob_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn blob_read_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn encode_overview(ov: Overview, mut out: Vec<u8>) {
+    out.clear()
+    out.push(0x42u8)
+    out.push(0x50u8)
+    out.push(0x53u8)
+    out.push(0x59u8)
+    blob_push_u32(mut out, RT_BLOB_VER)
+    blob_push_u32(mut out, ov.serial)
+    blob_push_u32(mut out, ov.len)
+    blob_push_u32(mut out, ov.slices)
+    blob_push_u32(mut out, ov.source)
+    blob_push_u32(mut out, ov.millis)
+    let i = 0u64
+    while i < OVERVIEW_COLS { out.push(ov.cols[i]); i = i + 1u64 }
+    let j = 0u64
+    while j <= MAX_SLICES { blob_push_u32(mut out, ov.bounds[j]); j = j + 1u64 }
+}
+
+/// Decodes a blob; `.None` on a bad magic, version, length or slice count.
+pub fn decode_overview(data: [u8]) -> Option<Overview> {
+    if data.len() < RT_BLOB_BYTES { return .None }
+    if data[0] != 0x42u8 || data[1] != 0x50u8 || data[2] != 0x53u8 || data[3] != 0x59u8 { return .None }
+    if blob_read_u32(data, 4u64) != RT_BLOB_VER { return .None }
+    let slices = blob_read_u32(data, 16u64)
+    if slices != 8u32 && slices != 16u32 && slices != 32u32 { return .None }
+    let ov = Overview.empty()
+    ov.serial = blob_read_u32(data, 8u64)
+    ov.len = blob_read_u32(data, 12u64)
+    ov.slices = slices
+    ov.source = blob_read_u32(data, 20u64)
+    ov.millis = blob_read_u32(data, 24u64)
+    let i = 0u64
+    while i < OVERVIEW_COLS { ov.cols[i] = data[28u64 + i]; i = i + 1u64 }
+    let j = 0u64
+    while j <= MAX_SLICES {
+        let b = blob_read_u32(data, 208u64 + j * 4u64)
+        ov.bounds[j] = if b > ov.len { ov.len } else { b }
+        j = j + 1u64
+    }
+    .Some(ov)
+}
+
+pub fn BiopsyShared.pack_rt_blob(mut s: BiopsyShared, mut out: Vec<u8>) {
+    let _ = s.poll_overview()
+    encode_overview(s.last_ov, mut out)
+}
+
+/// Takes an overview from the audio instance. This instance's own audio half published one
+/// at start-up; that is drained first so it cannot replace the received one at the next poll.
+pub fn BiopsyShared.apply_rt_blob(mut s: BiopsyShared, data: [u8]) -> bool {
+    let _ = s.poll_overview()
+    match decode_overview(data) {
+        .Some(ov) => { s.last_ov = ov; true }
+        .None => false
+    }
+}
