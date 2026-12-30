@@ -136,6 +136,8 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
                 ${BLOOD_LINUX_GUI_INCLUDE_DIRS}
             )
             target_link_libraries(${IMPL_TARGET} PUBLIC ${BLOOD_LINUX_GUI_LIBRARIES})
+            # GLib/GObject/Pango register static process-global types and must never be unloaded by host dlclose()
+            target_link_options(${IMPL_TARGET} INTERFACE "-Wl,-z,nodelete")
         endif()
     endif()
 
