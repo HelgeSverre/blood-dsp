@@ -237,6 +237,14 @@ static LV2_Handle lv2_instantiate(
 
     LV2_MOD_LOCK();
     if (g_lv2_instances == 0) {
+#ifdef _WIN32
+        HMODULE pinned = NULL;
+        (void)GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            (LPCWSTR)&lv2_descriptor,
+            &pinned
+        );
+#endif
         if (blood_dsp_v1_module_init() != BLOOD_OK || BLOOD_RT_LAST_TRAP_CODE() != 0) {
             LV2_MOD_UNLOCK();
             return NULL;

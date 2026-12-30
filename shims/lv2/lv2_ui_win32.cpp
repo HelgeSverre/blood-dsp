@@ -133,6 +133,12 @@ static LV2UI_Handle lv2_ui_instantiate(
 
     AcquireSRWLockExclusive(&g_lv2_ui_mod_lock);
     if (g_lv2_ui_instances == 0) {
+        HMODULE pinned = nullptr;
+        (void)GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&lv2ui_descriptor),
+            &pinned
+        );
         if (blood_dsp_v1_module_init() != BLOOD_OK || BLOOD_RT_LAST_TRAP_CODE() != 0) {
             ReleaseSRWLockExclusive(&g_lv2_ui_mod_lock);
             return nullptr;
