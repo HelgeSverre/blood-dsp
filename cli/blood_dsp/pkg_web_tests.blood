@@ -1,0 +1,400 @@
+namespace blood_dsp_cli
+
+// Pure-Blood unit tests for:
+//   - `package_rel.blood` (tar.gz pure-Blood roundtrip, LV2 manifest verification,
+//     SHA256SUMS.txt, SBOM manifest.json, macOS component plist transform)
+//   - `web_tools.blood`   (build_pages HTML transform, HTTP request parsing, URL decoding,
+//     path-traversal protection, MIME types, COOP/COEP response builder, preview HTML)
+//   - `rack_tables.blood` (JS array parser, spec markdown parser, float/string/const
+//     formatters, plugin.json params replacement)
+
+// ============================================================================
+// 1. Pure-Blood `.tar.gz` Archive Creation & Gzip/Tar Roundtrip Tests
+// ============================================================================
+
+test "tar_gz_pack_dir roundtrips nested files and permissions via gzip + tar.Reader" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("blood_dsp_tar_test") ?? ""
+        assert !tmp.is_empty()
+
+        let src = path_join(tmp, "bundle.clap")
+        let bin_dir = path_join(path_join(src, "Contents"), "MacOS")
+        let res_dir = path_join(path_join(src, "Contents"), "Resources")
+        let setup_ok = try {
+            std.sys.Fs.make_dir_all(bin_dir)?
+            std.sys.Fs.make_dir_all(res_dir)?
+            write_text_mode(path_join(bin_dir, "Synth"), "ELF-OR-MACHO-BINARY", 493u32)?
+            write_text_mode(path_join(res_dir, "info.txt"), "hello blood dsp\n", 420u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert setup_ok
+
+        let gz = try {
+            tar_gz_pack_dir(src, "blood-dsp-0.1.0/clap/bundle.clap")?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        // Gzip magic bytes 0x1F 0x8B
+        assert gz.len() > 20u64
+        assert gz[0u64] == 0x1Fu8
+        assert gz[1u64] == 0x8Bu8
+
+        // Decompress via std.compress.gzip.decompress
+        let raw_tar = try {
+            std.compress.gzip.decompress(gz.view_of(), 16_777_216u64)?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        assert raw_tar.len() >= 1024u64
+
+        // Parse tar entries back via tar.Reader
+        let r = tar.Reader.new()
+        r.push(raw_tar.view_of())
+        let paths = Vec.new<str>()
+        let synth_payload = std.bytes.Bytes.new()
+        let info_payload = std.bytes.Bytes.new()
+        let synth_mode = 0u32
+        let cur_path = ""
+        let read_ok = try {
+            while true {
+                match r.next()? {
+                    .Entry(h) => {
+                        cur_path = h.path.clone()
+                        paths.push(h.path.clone())
+                        if cur_path.ends_with("/Synth") {
+                            synth_mode = h.mode
+                        }
+                    }
+                    .Data { at, len } => {
+                        let chunk = r.buffer()[at..(at + len)]
+                        if cur_path.ends_with("/Synth") {
+                            synth_payload.push_bytes(chunk)
+                        } else if cur_path.ends_with("/info.txt") {
+                            info_payload.push_bytes(chunk)
+                        }
+                    }
+                    .EntryEnd => { cur_path = "" }
+                    .NeedMore | .End => break
+                }
+            }
+            r.expect_end()?
+            true
+        } catch {
+            _ => false
+        }
+        assert read_ok
+        assert paths.len() >= 5u64
+        assert (synth_payload.to_str() ?? "") == "ELF-OR-MACHO-BINARY"
+        assert (info_payload.to_str() ?? "") == "hello blood dsp\n"
+        assert (synth_mode & 0x49u32) != 0u32 // executable bit preserved
+
+        let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+// ============================================================================
+// 2. LV2 Manifest Verification, SHA256SUMS, SBOM JSON & Plist Tests
+// ============================================================================
+
+test "extract_lv2_manifest_refs and verify_lv2_bundles validate binaries and seeAlso" {
+    provide { std.sys.Host } {
+        let ttl = "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix ui: <http://lv2plug.in/ns/extensions/ui#> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n<https://example.org/p> a lv2:Plugin ;\n  lv2:binary <dsp.dylib> ;\n  rdfs:seeAlso <plugin.ttl> .\n<https://example.org/p#ui> ui:binary <ui.dylib> .\n"
+        let refs = extract_lv2_manifest_refs(ttl)
+        assert refs.len() == 3u64
+        assert refs[0u64] == "dsp.dylib"
+        assert refs[1u64] == "plugin.ttl"
+        assert refs[2u64] == "ui.dylib"
+
+        let tmp = make_temp_dir("blood_dsp_lv2_test") ?? ""
+        assert !tmp.is_empty()
+        let lv2_dir = path_join(tmp, "Bloody.lv2")
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(lv2_dir)?
+            write_text_mode(path_join(lv2_dir, "manifest.ttl"), ttl, 420u32)?
+            write_text_mode(path_join(lv2_dir, "dsp.dylib"), "DSP", 493u32)?
+            write_text_mode(path_join(lv2_dir, "plugin.ttl"), "TTL", 420u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert mk_ok
+
+        // Missing ui.dylib must fail verification
+        let paths: [str; 1] = [lv2_dir.clone()]
+        let failed_missing = try {
+            let _ = verify_lv2_bundles(paths)?
+            false
+        } catch {
+            PackageError.Message { text } => text.contains("ui.dylib")
+        }
+        assert failed_missing
+
+        // Adding ui.dylib makes verification succeed with sorted inventory
+        let _ = try { write_text_mode(path_join(lv2_dir, "ui.dylib"), "UI", 493u32)? } catch { std.sys.IoError { .. } => {} }
+        let inv = try {
+            verify_lv2_bundles(paths)?
+        } catch {
+            _ => Vec.new<Lv2Entry>()
+        }
+        assert inv.len() == 1u64
+        assert inv[0u64].name == "Bloody.lv2"
+        assert inv[0u64].files.len() == 4u64
+        assert inv[0u64].files[0u64] == "dsp.dylib"
+        assert inv[0u64].files[1u64] == "manifest.ttl"
+        assert inv[0u64].files[2u64] == "plugin.ttl"
+        assert inv[0u64].files[3u64] == "ui.dylib"
+
+        let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "update_sha256sums and format_release_manifest_json emit valid SBOM v1" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("blood_dsp_sbom_test") ?? ""
+        assert !tmp.is_empty()
+
+        let a_file = path_join(tmp, "blood-dsp-0.1.0-darwin-arm64.tar.gz")
+        let b_file = path_join(tmp, "blood-dsp-0.1.0-macos-arm64.dmg")
+        let _ = try {
+            write_text_mode(a_file, "alpha-payload", 420u32)?
+            write_text_mode(b_file, "beta-payload", 420u32)?
+            write_text_mode(path_join(tmp, "SHA256SUMS.txt"), "deadbeef  deleted.tar.gz\n", 420u32)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+
+        let ha = try { sha256_file(a_file)? } catch { _ => "" }
+        let hb = try { sha256_file(b_file)? } catch { _ => "" }
+        assert ha.len() == 64u64
+        assert hb.len() == 64u64
+
+        let s1 = try { update_sha256sums(tmp, "blood-dsp-0.1.0-darwin-arm64.tar.gz", ha)? } catch { _ => Vec.new<(str, str)>() }
+        assert s1.len() == 1u64 // deleted.tar.gz pruned!
+        let s2 = try { update_sha256sums(tmp, "blood-dsp-0.1.0-macos-arm64.dmg", hb)? } catch { _ => Vec.new<(str, str)>() }
+        assert s2.len() == 2u64
+        assert s2[0u64].0 == "blood-dsp-0.1.0-darwin-arm64.tar.gz"
+        assert s2[1u64].0 == "blood-dsp-0.1.0-macos-arm64.dmg"
+
+        let sums_txt = try { std.sys.Fs.read_text(path_join(tmp, "SHA256SUMS.txt"))? } catch { _ => "" }
+        assert sums_txt.contains("${ha}  blood-dsp-0.1.0-darwin-arm64.tar.gz\n")
+        assert sums_txt.contains("${hb}  blood-dsp-0.1.0-macos-arm64.dmg\n")
+        assert !sums_txt.contains("deleted.tar.gz")
+
+        let clap_v = Vec.new<str>(); clap_v.push("/tmp/Bloody.clap")
+        let app_v = Vec.new<str>(); app_v.push("/tmp/Bloody.app")
+        let bundles = DiscoveredBundles {
+            clap: move clap_v
+            vst3: Vec.new<str>()
+            auv2: Vec.new<str>()
+            lv2: Vec.new<str>()
+            app: move app_v
+        }
+        let arts = Vec.new<ArtifactRecord>()
+        arts.push(ArtifactRecord { filename: "blood-dsp-0.1.0-darwin-arm64.tar.gz", bytes: 13u64, sha256: ha.clone() })
+        let lv2_inv = Vec.new<Lv2Entry>()
+        let sbom = format_release_manifest_json(
+            "blood-dsp",
+            "0.1.0",
+            "tarball",
+            ArtifactRecord { filename: "blood-dsp-0.1.0-darwin-arm64.tar.gz", bytes: 13u64, sha256: ha.clone() },
+            arts.view_of(),
+            bundles,
+            lv2_inv.view_of(),
+        )
+
+        // Verify valid JSON and schema fields
+        let parsed_ok = try {
+            let doc = std.json.Doc.parse(sbom)?
+            let root = doc.root()
+            let schema_ok = match root.get("schema") { .Some(v) => (v.as_str() ?? "") == "blood-dsp-release-v1", .None => false }
+            let app_ok = match root.get("bundles") {
+                .Some(b) => match b.get("app") {
+                    .Some(a) => match a.at(0u64) { .Some(el) => (el.as_str() ?? "") == "Bloody.app", .None => false }
+                    .None => false
+                }
+                .None => false
+            }
+            schema_ok && app_ok
+        } catch {
+            _ => false
+        }
+        assert parsed_ok
+
+        let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "disable_plist_relocatable flips true to false and detects empty component arrays" {
+    let empty_plist = "<plist><array/></plist>"
+    let (_, has_empty) = disable_plist_relocatable(empty_plist)
+    assert !has_empty
+
+    let comp_plist = "<plist><array><dict><key>BundleIsRelocatable</key>\n\t<true/></dict></array></plist>"
+    let (rewritten, has_comp) = disable_plist_relocatable(comp_plist)
+    assert has_comp
+    assert rewritten.contains("<key>BundleIsRelocatable</key>\n\t<false/>")
+    assert !rewritten.contains("<true/>")
+}
+
+// ============================================================================
+// 3. HTTP Path Decoding, Path-Traversal Protection, MIME & COOP/COEP Tests
+// ============================================================================
+
+test "HTTP request parser, URL decoding, and path traversal sanitizer" {
+    let req = std.bytes.of_str("GET /dist/wasm/bloody%20core.wasm?v=42#frag HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    match parse_http_request_line(req.view_of()) {
+        .Some((method, target)) => {
+            assert method == "GET"
+            assert target == "/dist/wasm/bloody%20core.wasm?v=42#frag"
+            let decoded = url_decode_path(target)
+            assert decoded == "/dist/wasm/bloody core.wasm"
+            match sanitize_url_rel_path(decoded) {
+                .Some(rel) => assert rel == "dist/wasm/bloody core.wasm"
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+
+    // Path traversal attempts must all be rejected!
+    assert sanitize_url_rel_path("/../etc/passwd") is .None
+    assert sanitize_url_rel_path("/sdk/../../secret") is .None
+    assert sanitize_url_rel_path(url_decode_path("/%2e%2e/etc/passwd")) is .None
+    assert sanitize_url_rel_path("/foo\\bar") is .None
+    assert sanitize_url_rel_path(url_decode_path("/foo%00.wasm")) is .None
+
+    // Valid normalized paths succeed
+    match sanitize_url_rel_path("/sdk/./runtime//blood-host.js") {
+        .Some(rel) => assert rel == "sdk/runtime/blood-host.js"
+        .None => assert false
+    }
+}
+
+test "MIME type mapping and COOP/COEP HTTP/1.1 response builder" {
+    assert mime_type_for_path("bloody_core.wasm") == "application/wasm"
+    assert mime_type_for_path("blood-host.js") == "application/javascript; charset=utf-8"
+    assert mime_type_for_path("index.html") == "text/html; charset=utf-8"
+    assert mime_type_for_path("style.css") == "text/css; charset=utf-8"
+    assert mime_type_for_path("plugin.json") == "application/json; charset=utf-8"
+    assert mime_type_for_path("logo.svg") == "image/svg+xml"
+    assert mime_type_for_path("og.png") == "image/png"
+    assert mime_type_for_path("font.ttf") == "font/ttf"
+    assert mime_type_for_path("LICENSE.txt") == "text/plain; charset=utf-8"
+    assert mime_type_for_path("blob.bin") == "application/octet-stream"
+
+    let body = std.bytes.of_str("wasm-bytes")
+    let resp_get = build_http_response(200u16, "OK", "application/wasm", body.view_of(), false)
+    let resp_str = std.text.from_utf8_slice(resp_get.view_of()) ?? ""
+    assert resp_str.starts_with("HTTP/1.1 200 OK\r\n")
+    assert resp_str.contains("Content-Type: application/wasm\r\n")
+    assert resp_str.contains("Content-Length: 10\r\n")
+    assert resp_str.contains("Cross-Origin-Opener-Policy: same-origin\r\n")
+    assert resp_str.contains("Cross-Origin-Embedder-Policy: credentialless\r\n")
+    assert resp_str.contains("Cache-Control: no-store\r\n")
+    assert resp_str.ends_with("\r\n\r\nwasm-bytes")
+
+    // HEAD response preserves Content-Length but omits body
+    let resp_head = build_http_response(200u16, "OK", "application/wasm", body.view_of(), true)
+    let head_str = std.text.from_utf8_slice(resp_head.view_of()) ?? ""
+    assert head_str.contains("Content-Length: 10\r\n")
+    assert head_str.ends_with("\r\n\r\n")
+    assert !head_str.contains("wasm-bytes")
+}
+
+// ============================================================================
+// 4. `build_pages` HTML Transform & Consumer Preview HTML Tests
+// ============================================================================
+
+test "transform_pages_html rewrites relative paths and injects OG tags + COI SW" {
+    let raw = "<!doctype html>\n<html lang=\"en\" data-root=\"../../..\">\n<head>\n<title>Blood DSP</title>\n<style>src: url('../../../assets/fonts/ui-regular.ttf'); background: url('../../../docs/assets/blood-dsp-dark.svg');</style>\n</head>\n<body><title>ignored-second</title></body></html>"
+    let out = transform_pages_html(raw, "https://helgesverre.github.io/blood-dsp///")
+
+    assert out.contains("data-root=\".\"")
+    assert !out.contains("data-root=\"../../..\"")
+    assert out.contains("./assets/fonts/ui-regular.ttf")
+    assert out.contains("./docs/assets/blood-dsp-dark.svg")
+    assert out.contains("<meta property=\"og:url\" content=\"https://helgesverre.github.io/blood-dsp/\">")
+    assert out.contains("<meta property=\"og:image\" content=\"https://helgesverre.github.io/blood-dsp/docs/assets/blood-dsp-og.png\">")
+    assert out.contains("<meta name=\"twitter:card\" content=\"summary_large_image\">")
+    assert out.contains("<script src=\"./coi-serviceworker.js\"></script>\n<title>Blood DSP</title>")
+    // Second <title> must not be doubled
+    assert out.contains("<body><title>ignored-second</title></body>")
+}
+
+test "render_consumer_preview_html escapes title and preserves JS template syntax" {
+    let html = render_consumer_preview_html("A <Synth> & Co", "/dist/wasm/a_core.wasm", true, "[{\"id\":0}]")
+    assert html.contains("<title>A &lt;Synth&gt; &amp; Co — Blood DSP Web Preview</title>")
+    assert html.contains("<button id=\"btnNote\">Hold Note (C4)</button>")
+    assert html.contains("const WASM_URL = \"/dist/wasm/a_core.wasm\";")
+    assert html.contains("const HAS_NOTE_IN = true;")
+    assert html.contains("SAB=$${canUseSabTransport()")
+    assert html.contains("Live @ $${audioCtx.sampleRate} Hz")
+}
+
+// ============================================================================
+// 5. Rack Tables Parser & Formatter Tests
+// ============================================================================
+
+test "rack_tables formatters match Python generator semantics" {
+    assert rack_const_name("pu") == "PU"
+    assert rack_const_name("stepped knob") == "STEPPED_KNOB"
+    assert rack_bstr("a\\b\"c$$d") == "\"a\\\\b\\\"c$$$$d\""
+    assert rack_f32(0.0) == "0.0f32"
+    assert rack_f32(-100.0) == "-100.0f32"
+    assert rack_f32(0.5) == "0.5f32"
+    assert rack_f32(40.0) == "40.0f32"
+    assert rack_fmt_num(100.0) == "100"
+    assert rack_fmt_num(0.5) == "0.5"
+}
+
+test "rack_js_block, rack_js_parse, and rack_parse_spec_text parse mock-up and specs" {
+    let js_src = "  RNG = [\"32'\", \"16'\"];\n  ST = [['ar.rng', 12, -4, 0.5, this.RNG, 2]];\n"
+    let rng_blk = try { rack_js_block(js_src, "RNG")? } catch { _ => "" }
+    assert rng_blk == "[\"32'\", \"16'\"]"
+
+    let arena = JsArena.new()
+    let env = Map.new<str, u64>()
+    let rng_id = try { rack_js_parse(rng_blk, mut arena, env)? } catch { _ => 999u64 }
+    assert arena.arr_len(rng_id) == 2u64
+    env.insert("RNG", rng_id)
+
+    let st_blk = try { rack_js_block(js_src, "ST")? } catch { _ => "" }
+    let st_id = try { rack_js_parse(st_blk, mut arena, env)? } catch { _ => 999u64 }
+    assert arena.arr_len(st_id) == 1u64
+    let row0 = arena.arr_item(st_id, 0u64) ?? 999u64
+    assert (arena.as_str(arena.arr_item(row0, 0u64) ?? 999u64) ?? "") == "ar.rng"
+    assert (arena.as_num(arena.arr_item(row0, 2u64) ?? 999u64) ?? 0.0) == -4.0
+    assert (arena.as_num(arena.arr_item(row0, 3u64) ?? 999u64) ?? 0.0) == 0.5
+    let ref_opts = arena.as_str_vec(arena.arr_item(row0, 4u64) ?? 999u64) ?? Vec.new<str>()
+    assert ref_opts.len() == 2u64
+    assert ref_opts[0u64] == "32'"
+    assert ref_opts[1u64] == "16'"
+
+    let spec_md = "## PULSE · midi to cv\nHP: 8 · Category: I/O · Mock-up id: `pu`\n| `pu.oct` | OCTAVE | stepped knob | -2 .. 2 | 0 | desc |\n| `pu.glide` | GLIDE | knob | 0 .. 100 | 0 | desc |\n"
+    let info = SpecInfo {
+        stepped: Set.new<str>()
+        listed: Map.new<str, str>()
+        spec_file_of: Map.new<str, (str, str)>()
+    }
+    rack_parse_spec_text("modules-core.md", spec_md, mut info)
+    assert info.stepped.contains("pu.oct")
+    assert !info.stepped.contains("pu.glide")
+    assert info.listed.contains_str("pu.oct")
+    assert info.listed.contains_str("pu.glide")
+    assert info.spec_file_of.contains_str("pu")
+}
+
+test "rack_replace_plugin_json_params preserves non-params keys and formats params array" {
+    let orig = "{\n  \"name\": \"Rack\",\n  \"in_buses\": [],\n  \"vst3_cid\": [12, 213],\n  \"params\": [{\"id\": 99}]\n}\n"
+    let lines: [str; 1] = [
+        "    {\"id\": 0, \"symbol\": \"rack_tempo\", \"name\": \"RACK TEMPO\", \"module\": \"RACK\", \"min\": 40.0, \"max\": 200.0, \"default\": 96.0}",
+    ]
+    let out = try { rack_replace_plugin_json_params(orig, lines)? } catch { _ => "" }
+    assert out.contains("  \"name\": \"Rack\",\n")
+    assert out.contains("  \"in_buses\": [],\n")
+    assert out.contains("  \"vst3_cid\": [\n    12,\n    213\n  ],\n")
+    assert out.contains("  \"params\": [\n    {\"id\": 0, \"symbol\": \"rack_tempo\"")
+    assert !out.contains("\"id\": 99")
+}

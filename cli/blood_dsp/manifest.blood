@@ -1,0 +1,664 @@
+namespace blood_dsp_cli
+
+// Declarative `plugin.json` manifest loader, normalizer, and validator.
+// Supports both single-plugin manifests and multi-plugin suites (`"plugins": [...]`),
+// `"params_include"` external JSON parameter files, `"params_generator"` pre-generate hooks,
+// `"icon"` and `"snapshot"` media fields, and deterministic VST3 CID derivation.
+
+pub const MAX_HOST_PARAM_ID: u64 = 0x7FFF_FFFFu64
+
+pub struct BusSpec {
+    pub id: u32
+    pub symbol: str
+    pub name: str
+    pub channels: u32
+    pub is_main: bool
+}
+
+pub struct BusConfigSpec {
+    pub in_ch: u32
+    pub out_ch: u32
+}
+
+pub struct ParamSpec {
+    pub id: u32
+    pub symbol: str
+    pub name: str
+    pub module: str
+    pub min: f64
+    pub max: f64
+    pub default_val: f64
+    pub stepped: bool
+    pub exponent: f64
+    pub units: str
+    pub choices: Vec<str>
+    pub is_bypass: bool
+}
+
+pub struct RemotePageSpec {
+    pub id: u32
+    pub section: str
+    pub name: str
+    pub param_ids: Vec<u32>
+}
+
+pub struct PresetSpec {
+    pub name: str
+    pub category: str
+    pub load_key: str
+    pub params: Vec<(str, f64)>
+}
+
+pub struct PluginEntry {
+    pub vendor: str
+    pub url: str
+    pub email: str
+    pub license: str
+    pub project_uri: str
+    pub project_name: str
+    pub version: str
+    pub auv2_manufacturer: str
+    pub id: str
+    pub name: str
+    pub desc: str
+    pub icon: str
+    pub snapshot: str
+    pub has_gui: bool
+    pub vst3_features: str
+    pub vst3_cid: [u8; 16]
+    pub vst3_cid_explicit: bool
+    pub auv2_type: str
+    pub auv2_subt: str
+    pub lv2_uri: str
+    pub lv2_class: str
+    pub lv2_ttl: str
+    pub lv2_state_key: str
+    pub voice_count: u32
+    pub has_note_in: bool
+    pub has_note_out: bool
+    pub clap_features: Vec<str>
+    pub in_buses: Vec<BusSpec>
+    pub out_buses: Vec<BusSpec>
+    pub bus_configs: Vec<BusConfigSpec>
+    pub params: Vec<ParamSpec>
+    pub remote_pages: Vec<RemotePageSpec>
+    pub presets: Vec<PresetSpec>
+    pub assets: Vec<str>
+    pub raw_json_valid: bool
+}
+
+pub struct PluginManifest {
+    pub path: str
+    pub dir: str
+    pub vendor: str
+    pub url: str
+    pub email: str
+    pub license: str
+    pub project_uri: str
+    pub project_name: str
+    pub version: str
+    pub auv2_manufacturer: str
+    pub plugins: Vec<PluginEntry>
+}
+
+// ============================================================================
+// JSON Cursor Helpers
+// ============================================================================
+
+pub fn j_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    try {
+        match c.opt_str(key)? {
+            .Some(v) => v
+            .None => fallback.clone()
+        }
+    } catch {
+        std.json.Bad { .. } => fallback.clone()
+    }
+}
+
+pub fn j_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try {
+        c.bool_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn j_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        c.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn j_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try {
+        c.f64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn j_str_list(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                        match s_opt {
+                            .Some(s) => out.push(s)
+                            .None => {}
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+pub fn j_u32_list(c: std.json.Cursor, key: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let n_opt: Option<u64> = try { .Some(el.as_u64()?) } catch { std.json.Bad { .. } => .None }
+                        match n_opt {
+                            .Some(v) => out.push(v.to_u32())
+                            .None => {}
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+pub fn derive_vst3_cid(plugin_id: str) -> [u8; 16] {
+    let h = sha256_str(plugin_id)
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 {
+        out[i] = h[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn parse_vst3_cid(c: std.json.Cursor, plugin_id: str) -> ([u8; 16], bool) {
+    let opt = try { c.opt_field("vst3_cid")? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(v) => {
+            // Try string hex (32 hex chars)
+            let s_opt: Option<str> = try { .Some(v.as_str()?) } catch { std.json.Bad { .. } => .None }
+            match s_opt {
+                .Some(s) => {
+                    match hex_to_bytes(s) {
+                        .Some(bs) => if bs.len() == 16u64 {
+                            let out: [u8; 16] = [0u8; 16]
+                            let i = 0u64
+                            while i < 16u64 { out[i] = bs[i]; i = i + 1u64 }
+                            return (out, true)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            // Try array of 16 integers
+            let arr = Vec.new<u8>()
+            let cur = v
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let n_opt: Option<u64> = try { .Some(el.as_u64()?) } catch { std.json.Bad { .. } => .None }
+                        match n_opt {
+                            .Some(num) => arr.push((num & 0xFFu64).to_u8())
+                            .None => {}
+                        }
+                    }
+                    .None => break
+                }
+            }
+            if arr.len() == 16u64 {
+                let out: [u8; 16] = [0u8; 16]
+                let i = 0u64
+                while i < 16u64 { out[i] = arr[i]; i = i + 1u64 }
+                return (out, true)
+            }
+        }
+        .None => {}
+    }
+    (derive_vst3_cid(plugin_id), false)
+}
+
+pub fn cid_to_hex_upper(cid: [u8; 16]) -> str {
+    bytes_to_hex_upper(cid)
+}
+
+priv fn parse_buses(c: std.json.Cursor, key: str) -> Vec<BusSpec> {
+    let out = Vec.new<BusSpec>()
+    let opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            let idx = 0u32
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let id = j_u64(el, "id", idx.to_u64()).to_u32()
+                        let sym = j_str(el, "symbol", "bus_${std.text.show(idx)}")
+                        let name = j_str(el, "name", sym.clone())
+                        let ch = j_u64(el, "channels", 2u64).to_u32()
+                        let is_main = j_bool(el, "is_main", idx == 0u32)
+                        out.push(BusSpec { id: id, symbol: move sym, name: move name, channels: ch, is_main: is_main })
+                        idx = idx + 1u32
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+priv fn parse_bus_configs(c: std.json.Cursor) -> Vec<BusConfigSpec> {
+    let out = Vec.new<BusConfigSpec>()
+    let opt = try { c.opt_field("bus_configs")? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        // Accept either `[in, out]` array or `{"in": N, "out": M}` object
+                        let pair: Option<(u32, u32)> = try {
+                            let a = el.index(0u64)?.as_u64()?
+                            let b = el.index(1u64)?.as_u64()?
+                            .Some((a.to_u32(), b.to_u32()))
+                        } catch {
+                            std.json.Bad { .. } => .None
+                        }
+                        match pair {
+                            .Some((ic, oc)) => out.push(BusConfigSpec { in_ch: ic, out_ch: oc })
+                            .None => {
+                                let ic = j_u64(el, "in", j_u64(el, "in_ch", 0u64)).to_u32()
+                                let oc = j_u64(el, "out", j_u64(el, "out_ch", 0u64)).to_u32()
+                                out.push(BusConfigSpec { in_ch: ic, out_ch: oc })
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+priv fn parse_params_array(arr: std.json.Cursor, mut out: Vec<ParamSpec>) {
+    let cur = arr
+    while true {
+        let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match nxt {
+            .Some(el) => {
+                let idx = out.len().to_u32()
+                let id = j_u64(el, "id", idx.to_u64()).to_u32()
+                let sym = j_str(el, "symbol", "param_${std.text.show(id)}")
+                let name = j_str(el, "name", sym.clone())
+                let module = j_str(el, "module", "Main")
+                let mn = j_f64(el, "min", 0.0)
+                let mx = j_f64(el, "max", 1.0)
+                let def = j_f64(el, "default", mn)
+                let stepped = j_bool(el, "stepped", false)
+                let exp = j_f64(el, "exponent", 1.0)
+                let units = j_str(el, "units", "")
+                let choices = j_str_list(el, "choices")
+                let is_byp = j_bool(el, "is_bypass", to_lower_ascii(sym) == "bypass")
+                out.push(ParamSpec {
+                    id: id
+                    symbol: move sym
+                    name: move name
+                    module: move module
+                    min: mn
+                    max: mx
+                    default_val: def
+                    stepped: stepped
+                    exponent: exp
+                    units: move units
+                    choices: move choices
+                    is_bypass: is_byp
+                })
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn load_params_include_file(base_dir: str, rel: str, mut out: Vec<ParamSpec>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p = if is_abs_path(rel) { rel.clone() } else { path_join(base_dir, rel) }
+    let raw = read_text_nobom(p)?
+    let rb = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let kind_ok = try {
+        let _ = cur.index(0u64)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if kind_ok {
+        parse_params_array(cur, mut out)
+    } else {
+        match try { cur.opt_field("params")? } catch { std.json.Bad { .. } => .None } {
+            .Some(arr) => parse_params_array(arr, mut out)
+            .None => {}
+        }
+    }
+}
+
+priv fn parse_remote_pages(c: std.json.Cursor) -> Vec<RemotePageSpec> {
+    let out = Vec.new<RemotePageSpec>()
+    let opt = try { c.opt_field("remote_pages")? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            let idx = 0u32
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let id = j_u64(el, "id", idx.to_u64()).to_u32()
+                        let sec = j_str(el, "section", "Main")
+                        let nm = j_str(el, "name", sec.clone())
+                        let pids = j_u32_list(el, "param_ids")
+                        out.push(RemotePageSpec { id: id, section: move sec, name: move nm, param_ids: move pids })
+                        idx = idx + 1u32
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+priv fn parse_presets(c: std.json.Cursor) -> Vec<PresetSpec> {
+    let out = Vec.new<PresetSpec>()
+    let opt = try { c.opt_field("presets")? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let nm = j_str(el, "name", "Init")
+                        let cat = j_str(el, "category", "synth")
+                        let lk = j_str(el, "load_key", "")
+                        let pvals = Vec.new<(str, f64)>()
+                        match try { el.opt_field("params")? } catch { std.json.Bad { .. } => .None } {
+                            .Some(pobj) => {
+                                let pcur = pobj
+                                while true {
+                                    let fopt = try { pcur.next_field()? } catch { std.json.Bad { .. } => .None }
+                                    match fopt {
+                                        .Some(fld) => {
+                                            let key = std.text.from_utf8_slice(fld.key_raw) ?? ""
+                                            let val = try { fld.value.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                                            if !key.is_empty() {
+                                                pvals.push((key, val))
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        out.push(PresetSpec { name: move nm, category: move cat, load_key: move lk, params: move pvals })
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+priv fn parse_plugin_entry(
+    c: std.json.Cursor,
+    root: std.json.Cursor,
+    base_dir: str,
+) -> PluginEntry needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let vendor = j_str(c, "vendor", j_str(root, "vendor", "Blood DSP"))
+    let url = j_str(c, "url", j_str(root, "url", "https://github.com/HelgeSverre/blood-dsp"))
+    let email = j_str(c, "email", j_str(root, "email", "mailto:dev@blood-dsp.local"))
+    let license = j_str(c, "license", j_str(root, "license", "https://spdx.org/licenses/MIT"))
+    let project_uri = j_str(c, "project_uri", j_str(root, "project_uri", "https://helge.audio/projects/blood-dsp"))
+    let project_name = j_str(c, "project_name", j_str(root, "project_name", "Blood DSP"))
+    let version = j_str(c, "version", j_str(root, "version", "0.1.0"))
+    let auv2_manu = j_str(c, "auv2_manufacturer", j_str(root, "auv2_manufacturer", "BlDs"))
+    let id = j_str(c, "id", "com.blood-dsp.plugin")
+    let name = j_str(c, "name", "BloodPlugin")
+    let desc = j_str(c, "desc", name.clone())
+    let icon = j_str(c, "icon", j_str(root, "icon", ""))
+    let snapshot = j_str(c, "snapshot", j_str(root, "snapshot", ""))
+    let has_gui = j_bool(c, "has_gui", j_bool(c, "gui", j_bool(root, "has_gui", j_bool(root, "gui", false))))
+    let vst3_features = j_str(c, "vst3_features", "Fx|Tools")
+    let (cid, cid_exp) = parse_vst3_cid(c, id)
+    let auv2_type = j_str(c, "auv2_type", "aufx")
+    let auv2_subt = j_str(c, "auv2_subt", "Blds")
+    let lv2_uri = j_str(c, "lv2_uri", "")
+    let lv2_class = j_str(c, "lv2_class", "lv2:Plugin")
+    let lv2_ttl = j_str(c, "lv2_ttl", "")
+    let lv2_state_key = j_str(c, "lv2_state_key", if !lv2_uri.is_empty() { "${lv2_uri}#state" } else { "" })
+    let voice_count = j_u64(c, "voice_count", 0u64).to_u32()
+    let has_note_in = j_bool(c, "has_note_in", false)
+    let has_note_out = j_bool(c, "has_note_out", false)
+    let clap_features = j_str_list(c, "clap_features")
+    if clap_features.is_empty() {
+        clap_features.push("audio-effect")
+    }
+    let in_buses = parse_buses(c, "in_buses")
+    let out_buses = parse_buses(c, "out_buses")
+    let bus_configs = parse_bus_configs(c)
+
+    let params = Vec.new<ParamSpec>()
+    match try { c.opt_field("params")? } catch { std.json.Bad { .. } => .None } {
+        .Some(parr) => parse_params_array(parr, mut params)
+        .None => {}
+    }
+    // Load optional `params_include` (string or array of strings)
+    match try { c.opt_field("params_include")? } catch { std.json.Bad { .. } => .None } {
+        .Some(inc_v) => {
+            let s_opt: Option<str> = try { .Some(inc_v.as_str()?) } catch { std.json.Bad { .. } => .None }
+            match s_opt {
+                .Some(rel) => load_params_include_file(base_dir, rel, mut params)?
+                .None => {
+                    let icur = inc_v
+                    while true {
+                        let nxt = try { icur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        match nxt {
+                            .Some(el) => {
+                                let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                        match s_opt {
+                                    .Some(rel) => load_params_include_file(base_dir, rel, mut params)?
+                                    .None => {}
+                                }
+                            }
+                            .None => break
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let remote_pages = parse_remote_pages(c)
+    let presets = parse_presets(c)
+    let assets = j_str_list(c, "assets")
+    if assets.is_empty() {
+        let root_assets = j_str_list(root, "assets")
+        let ai = 0u64
+        while ai < root_assets.len() { assets.push(root_assets[ai].clone()); ai = ai + 1u64 }
+    }
+
+    PluginEntry {
+        vendor: move vendor
+        url: move url
+        email: move email
+        license: move license
+        project_uri: move project_uri
+        project_name: move project_name
+        version: move version
+        auv2_manufacturer: move auv2_manu
+        id: move id
+        name: move name
+        desc: move desc
+        icon: move icon
+        snapshot: move snapshot
+        has_gui: has_gui
+        vst3_features: move vst3_features
+        vst3_cid: cid
+        vst3_cid_explicit: cid_exp
+        auv2_type: move auv2_type
+        auv2_subt: move auv2_subt
+        lv2_uri: move lv2_uri
+        lv2_class: move lv2_class
+        lv2_ttl: move lv2_ttl
+        lv2_state_key: move lv2_state_key
+        voice_count: voice_count
+        has_note_in: has_note_in
+        has_note_out: has_note_out
+        clap_features: move clap_features
+        in_buses: move in_buses
+        out_buses: move out_buses
+        bus_configs: move bus_configs
+        params: move params
+        remote_pages: move remote_pages
+        presets: move presets
+        assets: move assets
+        raw_json_valid: true
+    }
+}
+
+pub fn load_manifest(manifest_path: str) -> PluginManifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let abs = resolve_abs(manifest_path)
+    let dir = path_parent(abs)
+    let raw = read_text_nobom(abs)?
+    let rb = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(rb.view_of())
+
+    let vendor = j_str(root, "vendor", "Blood DSP")
+    let url = j_str(root, "url", "https://github.com/HelgeSverre/blood-dsp")
+    let email = j_str(root, "email", "mailto:dev@blood-dsp.local")
+    let license = j_str(root, "license", "https://spdx.org/licenses/MIT")
+    let project_uri = j_str(root, "project_uri", "https://helge.audio/projects/blood-dsp")
+    let project_name = j_str(root, "project_name", "Blood DSP")
+    let version = j_str(root, "version", "0.1.0")
+    let auv2_manu = j_str(root, "auv2_manufacturer", "BlDs")
+
+    let plugins = Vec.new<PluginEntry>()
+    match try { root.opt_field("plugins")? } catch { std.json.Bad { .. } => .None } {
+        .Some(parr) => {
+            let pcur = parr
+            while true {
+                let nxt = try { pcur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        let ent = parse_plugin_entry(el, root, dir)?
+                        plugins.push(move ent)
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {
+            let ent = parse_plugin_entry(root, root, dir)?
+            plugins.push(move ent)
+        }
+    }
+
+    PluginManifest {
+        path: move abs
+        dir: move dir
+        vendor: move vendor
+        url: move url
+        email: move email
+        license: move license
+        project_uri: move project_uri
+        project_name: move project_name
+        version: move version
+        auv2_manufacturer: move auv2_manu
+        plugins: move plugins
+    }
+}
+
+pub fn resolve_manifest_media(m: view PluginManifest, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel.is_empty() { return .None }
+    let cand = if is_abs_path(rel) { rel.clone() } else { path_join(m.dir, rel) }
+    if is_file(cand) { .Some(cand) } else { .None }
+}
+
+pub fn validate_manifest(m: view PluginManifest) -> Vec<str> {
+    let errs = Vec.new<str>()
+    if m.plugins.is_empty() {
+        errs.push("manifest must declare at least one plugin")
+        return move errs
+    }
+    let pi = 0u64
+    while pi < m.plugins.len() {
+        let p = m.plugins[pi]
+        let lbl = "plugins[${std.text.show(pi)}]"
+        if p.id.is_empty() { errs.push("${lbl}: missing required `id`") }
+        if p.name.is_empty() { errs.push("${lbl}: missing required `name`") }
+        if p.auv2_type.len() != 4u64 { errs.push("${lbl}: `auv2_type` must be 4 ASCII chars (got '${p.auv2_type}')") }
+        if p.auv2_subt.len() != 4u64 { errs.push("${lbl}: `auv2_subt` must be 4 ASCII chars (got '${p.auv2_subt}')") }
+        if p.auv2_manufacturer.len() != 4u64 { errs.push("${lbl}: `auv2_manufacturer` must be 4 ASCII chars") }
+        let seen_ids = Set.new<u32>()
+        let seen_syms = Set.new<str>()
+        let ki = 0u64
+        while ki < p.params.len() {
+            let pr = p.params[ki]
+            if pr.id.to_u64() > MAX_HOST_PARAM_ID {
+                errs.push("${lbl}.params[${std.text.show(ki)}]: param id exceeds 0x7FFFFFFF")
+            }
+            if !seen_ids.insert(pr.id) {
+                errs.push("${lbl}: duplicate param id ${std.text.show(pr.id)}")
+            }
+            if !seen_syms.insert(pr.symbol.clone()) {
+                errs.push("${lbl}: duplicate param symbol '${pr.symbol}'")
+            }
+            if pr.min > pr.max {
+                errs.push("${lbl}.params[${std.text.show(ki)}]: min > max")
+            }
+            ki = ki + 1u64
+        }
+        pi = pi + 1u64
+    }
+    move errs
+}

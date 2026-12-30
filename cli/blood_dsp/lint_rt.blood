@@ -1,0 +1,2400 @@
+namespace blood_dsp_cli
+
+// Pure-Blood Layer-4 Real-Time Safety Static Linter (port of `tools/lint_rt.py`).
+//
+// Audits pure DSP/plugin packages (`packages/blood_dsp_core`, `examples/gain`, etc.)
+// for patterns that Blood 0.0.26's `needs {}` does not yet reject statically:
+//   1. Qualified blocking sync primitives (`std.sync.Mutex`, `std.sync.Channel`,
+//      `std.sync.Barrier`, `std.sync.Latch`, `std.sync.WaitFlag`) — never bare
+//      identifiers like `struct Channel` or `ChannelStrip`.
+//   2. RT-forbidden `std.hot.box_retire` (calls `_free` on calling thread).
+//   3. `@export(...)` in pure `caps: []` packages.
+//   4. Heap allocations / OS calls inside RT / per-sample audio functions
+//      (`@budget(max_heap_allocs: 0)` or functions named `process`, `process_sample`,
+//      `process_block`, `process_stereo`, `render_stereo`, `tick`, `step`), including
+//      `Vec.new`, `Vec.with_capacity`, `Vec.filled`, `Vec`/`str` `.push(`, `.clone(`,
+//      `Box.new`, `Map.new`, `Set.new`, `Bytes.new`, `std.hot.box_new`,
+//      `std.hot.try_box_new`, `std.sys.*`, `std.os.*`, and string interpolation
+//      (`${...}` / `$ident`), while allowing non-allocating fixed-capacity ring
+//      buffers (`DelayLine`, `Pow2DelayLine`, `SincResampler`, `ScrollAccumulator`)
+//      via static struct-field and local-variable type resolution.
+//   5. Nested `.Claimed((...))` tuple pattern on `try_box_lease` (workspace-wide).
+//   6. Missing `caps: []` or unauthorized `ffi:` block in pure package manifests.
+
+// ============================================================================
+// 1. ASCII / Slice / Text Utilities
+// ============================================================================
+
+priv fn rt_is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn rt_is_ident_char(c: u8) -> bool {
+    rt_is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn rt_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 || c == 11u8 || c == 12u8
+}
+
+priv fn rt_word_before(s: str, pos: u64) -> bool {
+    pos == 0u64 || !rt_is_ident_char(s.byte(pos - 1u64))
+}
+
+priv fn rt_word_after(s: str, end: u64) -> bool {
+    end >= s.len() || !rt_is_ident_char(s.byte(end))
+}
+
+priv fn rt_matches_at(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos + m > s.len() { return false }
+    let i = 0u64
+    while i < m {
+        if s.byte(pos + i) != lit.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn rt_skip_ws(s: str, pos: u64, limit: u64) -> u64 {
+    let i = pos
+    while i < limit && rt_is_space(s.byte(i)) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn rt_safe_slice(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    if lo >= hi || lo >= n { return "" }
+    let end = if hi > n { n } else { hi }
+    if s.is_char_boundary(lo) && s.is_char_boundary(end) {
+        return s[lo..end].clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(end - lo)
+    let i = lo
+    while i < end {
+        b.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn rt_push_spaces(mut b: std.bytes.Bytes, count: u64) {
+    let i = 0u64
+    while i < count {
+        b.push_byte(32u8)
+        i = i + 1u64
+    }
+}
+
+priv fn rt_read_ident(s: str, pos: u64, limit: u64) -> (str, u64) {
+    if pos >= limit || !rt_is_ident_start(s.byte(pos)) {
+        return ("", pos)
+    }
+    let j = pos + 1u64
+    while j < limit && rt_is_ident_char(s.byte(j)) {
+        j = j + 1u64
+    }
+    (rt_safe_slice(s, pos, j), j)
+}
+
+priv fn rt_find_sub_range(s: str, needle: str, lo: u64, hi: u64) -> Option<u64> {
+    let m = needle.len()
+    if m == 0u64 { return .Some(lo) }
+    if lo + m > hi || hi > s.len() { return .None }
+    let last = hi - m
+    let first = needle.byte(0u64)
+    let i = lo
+    while i <= last {
+        if s.byte(i) == first && rt_matches_at(s, i, needle) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn rt_contains_word_range(s: str, word: str, lo: u64, hi: u64) -> bool {
+    let m = word.len()
+    if m == 0u64 || lo + m > hi || hi > s.len() { return false }
+    let i = lo
+    while i + m <= hi {
+        if s.byte(i) == word.byte(0u64) && rt_matches_at(s, i, word) {
+            let before_ok = (i == lo && rt_word_before(s, i)) || (i > lo && !rt_is_ident_char(s.byte(i - 1u64)))
+            let after_ok = (i + m == hi && rt_word_after(s, i + m)) || (i + m < hi && !rt_is_ident_char(s.byte(i + m)))
+            if before_ok && after_ok {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn rt_contains_word(s: str, word: str) -> bool {
+    rt_contains_word_range(s, word, 0u64, s.len())
+}
+
+priv fn rt_split_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != 10u8 {
+            i = i + 1u64
+        }
+        let end = i
+        if end > start && text.byte(end - 1u64) == 13u8 {
+            end = end - 1u64
+        }
+        out.push(rt_safe_slice(text, start, end))
+        if i < n && text.byte(i) == 10u8 {
+            i = i + 1u64
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// 2. Lexical Scanner (Comments, Nested /* ... */, Strings, Char Literals)
+// ============================================================================
+
+pub struct LexState {
+    pub block_comment_depth: u32
+    pub in_triple_str: bool
+}
+
+pub fn LexState.new() -> LexState {
+    LexState { block_comment_depth: 0u32, in_triple_str: false }
+}
+
+pub struct InterpString {
+    pub col: u64
+    pub body: str
+}
+
+pub struct ScannedLine {
+    pub code: str
+    pub interp_strings: Vec<InterpString>
+    pub allow_alloc: bool
+}
+
+/// Checks for `lint-rt\s*:\s*allow-alloc\b` inside `s[lo..hi]`.
+priv fn has_allow_alloc_directive(s: str, lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i + 7u64 <= hi {
+        if s.byte(i) == 108u8 && rt_matches_at(s, i, "lint-rt") {
+            let j = rt_skip_ws(s, i + 7u64, hi)
+            if j < hi && s.byte(j) == 58u8 {
+                let k = rt_skip_ws(s, j + 1u64, hi)
+                if k + 11u64 <= hi && rt_matches_at(s, k, "allow-alloc") {
+                    if k + 11u64 == hi || !rt_is_ident_char(s.byte(k + 11u64)) {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Returns end index (exclusive) if `line[start]` starts an ASCII char literal.
+priv fn match_char_literal(line: str, start: u64) -> Option<u64> {
+    let n = line.len()
+    if start + 2u64 >= n || line.byte(start) != 39u8 {
+        return .None
+    }
+    if line.byte(start + 1u64) == 92u8 {
+        // Escaped char: '\n', '\'', '\\', '\0', '\xNN'
+        if start + 3u64 < n && line.byte(start + 3u64) == 39u8 {
+            return .Some(start + 4u64)
+        }
+        if start + 5u64 < n && line.byte(start + 2u64) == 120u8 && line.byte(start + 5u64) == 39u8 {
+            return .Some(start + 6u64)
+        }
+        return .None
+    }
+    if line.byte(start + 1u64) != 39u8 && line.byte(start + 2u64) == 39u8 {
+        return .Some(start + 3u64)
+    }
+    .None
+}
+
+/// Strips `//` line comments, nested/multi-line `/* ... */` block comments,
+/// char literals, raw/byte/triple/double-quoted string literals from `line`,
+/// preserving column alignment via space padding and returning any non-raw,
+/// non-byte string literal contents with their starting column.
+pub fn scan_line(line: str, mut state: LexState) -> ScannedLine {
+    let n = line.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let interp_strings = Vec.new<InterpString>()
+    let allow_alloc = false
+    let i = 0u64
+
+    while i < n {
+        if state.block_comment_depth > 0u32 {
+            let chunk_start = i
+            while i < n && state.block_comment_depth > 0u32 {
+                if i + 1u64 < n && line.byte(i) == 47u8 && line.byte(i + 1u64) == 42u8 {
+                    state.block_comment_depth = state.block_comment_depth + 1u32
+                    rt_push_spaces(mut out, 2u64)
+                    i = i + 2u64
+                } else if i + 1u64 < n && line.byte(i) == 42u8 && line.byte(i + 1u64) == 47u8 {
+                    if has_allow_alloc_directive(line, chunk_start, i) {
+                        allow_alloc = true
+                    }
+                    state.block_comment_depth = state.block_comment_depth - 1u32
+                    rt_push_spaces(mut out, 2u64)
+                    i = i + 2u64
+                    chunk_start = i
+                } else {
+                    out.push_byte(32u8)
+                    i = i + 1u64
+                }
+            }
+            if i > chunk_start && has_allow_alloc_directive(line, chunk_start, i) {
+                allow_alloc = true
+            }
+            continue
+        }
+
+        if state.in_triple_str {
+            let str_start = i
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                if i + 2u64 < n && line.byte(i) == 34u8 && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+                    interp_strings.push(InterpString { col: str_start, body: buf.to_str() ?? "" })
+                    rt_push_spaces(mut out, i + 3u64 - str_start)
+                    i = i + 3u64
+                    state.in_triple_str = false
+                    closed = true
+                    break
+                }
+                if line.byte(i) == 92u8 && i + 1u64 < n {
+                    buf.push_byte(line.byte(i))
+                    buf.push_byte(line.byte(i + 1u64))
+                    i = i + 2u64
+                    continue
+                }
+                buf.push_byte(line.byte(i))
+                i = i + 1u64
+            }
+            if !closed {
+                interp_strings.push(InterpString { col: str_start, body: buf.to_str() ?? "" })
+                rt_push_spaces(mut out, n - str_start)
+            }
+            continue
+        }
+
+        let ch = line.byte(i)
+        let nxt: u8 = if i + 1u64 < n { line.byte(i + 1u64) } else { 0u8 }
+
+        // Single-line comment `//`
+        if ch == 47u8 && nxt == 47u8 {
+            if has_allow_alloc_directive(line, i + 2u64, n) {
+                allow_alloc = true
+            }
+            rt_push_spaces(mut out, n - i)
+            break
+        }
+
+        // Block comment start `/*`
+        if ch == 47u8 && nxt == 42u8 {
+            state.block_comment_depth = 1u32
+            rt_push_spaces(mut out, 2u64)
+            i = i + 2u64
+            continue
+        }
+
+        // Raw strings: r"...", r#"..."#, r##"..."##
+        if ch == 114u8 && rt_word_before(line, i) {
+            let j = i + 1u64
+            while j < n && line.byte(j) == 35u8 {
+                j = j + 1u64
+            }
+            if j < n && line.byte(j) == 34u8 {
+                let hashes = j - (i + 1u64)
+                let cb = std.bytes.Bytes.with_capacity(1u64 + hashes)
+                cb.push_byte(34u8)
+                let hi = 0u64
+                while hi < hashes {
+                    cb.push_byte(35u8)
+                    hi = hi + 1u64
+                }
+                let close_tok = cb.to_str() ?? "\""
+                match rt_find_sub_range(line, close_tok, j + 1u64, n) {
+                    .Some(end_idx) => {
+                        let end_pos = end_idx + close_tok.len()
+                        rt_push_spaces(mut out, end_pos - i)
+                        i = end_pos
+                    }
+                    .None => {
+                        rt_push_spaces(mut out, n - i)
+                        i = n
+                    }
+                }
+                continue
+            }
+        }
+
+        // Byte string literals: b"..." (no `$` interpolation)
+        if ch == 98u8 && nxt == 34u8 && rt_word_before(line, i) {
+            let j = i + 2u64
+            while j < n {
+                if line.byte(j) == 92u8 && j + 1u64 < n {
+                    j = j + 2u64
+                    continue
+                }
+                if line.byte(j) == 34u8 {
+                    j = j + 1u64
+                    break
+                }
+                j = j + 1u64
+            }
+            rt_push_spaces(mut out, j - i)
+            i = j
+            continue
+        }
+
+        // Triple-quoted block strings: """...""" (interpolates)
+        if ch == 34u8 && i + 2u64 < n && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+            state.in_triple_str = true
+            rt_push_spaces(mut out, 3u64)
+            i = i + 3u64
+            continue
+        }
+
+        // Standard double-quoted string literal: "..." (interpolates)
+        if ch == 34u8 {
+            let str_col = i
+            let j = i + 1u64
+            let buf = std.bytes.Bytes.new()
+            while j < n {
+                if line.byte(j) == 92u8 && j + 1u64 < n {
+                    buf.push_byte(line.byte(j))
+                    buf.push_byte(line.byte(j + 1u64))
+                    j = j + 2u64
+                    continue
+                }
+                if line.byte(j) == 34u8 {
+                    j = j + 1u64
+                    break
+                }
+                buf.push_byte(line.byte(j))
+                j = j + 1u64
+            }
+            interp_strings.push(InterpString { col: str_col, body: buf.to_str() ?? "" })
+            rt_push_spaces(mut out, j - i)
+            i = j
+            continue
+        }
+
+        // Character literal: 'x', '\n', '\'', '\"', '\xNN'
+        if ch == 39u8 {
+            match match_char_literal(line, i) {
+                .Some(end_pos) => {
+                    rt_push_spaces(mut out, end_pos - i)
+                    i = end_pos
+                    continue
+                }
+                .None => {}
+            }
+        }
+
+        out.push_byte(ch)
+        i = i + 1u64
+    }
+
+    ScannedLine {
+        code: out.to_str() ?? ""
+        interp_strings: move interp_strings
+        allow_alloc
+    }
+}
+
+/// Strips comments, strings, and char literals from a single line using caller-held `state`.
+pub fn strip_comments_and_strings_stateful(line: str, mut state: LexState) -> str {
+    let sc = scan_line(line, mut state)
+    sc.code
+}
+
+/// Strips comments, strings, and char literals from single-line or multi-line source text.
+pub fn strip_comments_and_strings(text: str) -> str {
+    let st = LexState.new()
+    if !text.contains("\n") {
+        return scan_line(text, mut st).code
+    }
+    let lines = rt_split_lines(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < lines.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        let sc = scan_line(lines[i], mut st)
+        out.push_str(sc.code)
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// 3. Struct Field Collection & Static Receiver Type Resolution
+// ============================================================================
+
+pub struct FieldTable {
+    pub local_structs: Set<str>
+    pub local_fields: Map<str, str>
+    pub global_fields: Map<str, str>
+}
+
+pub fn FieldTable.new() -> FieldTable {
+    FieldTable {
+        local_structs: Set.new<str>()
+        local_fields: Map.new<str, str>()
+        global_fields: Map.new<str, str>()
+    }
+}
+
+priv fn FieldTable.insert_field(mut table: FieldTable, file_key: str, struct_name: str, field_name: str, field_ty: str) {
+    let sk = "${file_key}\n${struct_name}"
+    table.local_structs.insert(sk.clone())
+    table.local_fields.insert("${sk}\n${field_name}", field_ty.clone())
+    table.global_fields.insert("${struct_name}\n${field_name}", field_ty.clone())
+}
+
+priv fn FieldTable.lookup_field(table: FieldTable, file_key: str, bare_struct: str, field_name: str) -> Option<str> {
+    let sk = "${file_key}\n${bare_struct}"
+    if table.local_structs.contains(sk) {
+        table.local_fields.lookup("${sk}\n${field_name}")
+    } else {
+        table.global_fields.lookup("${bare_struct}\n${field_name}")
+    }
+}
+
+/// Parses a type expression starting at `pos` inside `s[..limit]`:
+///   - `[...]` (array or slice type)
+///   - `Ident(.Ident)*(<...>)?`
+/// `stop_on_parens` stops scanning inside `<...>` if `(` or `)` is seen (for param lists).
+priv fn parse_type_expr(s: str, pos: u64, limit: u64, stop_on_parens: bool) -> (str, u64) {
+    if pos >= limit { return ("", pos) }
+    let c = s.byte(pos)
+    if c == 91u8 {
+        // '[' ... ']'
+        let j = pos + 1u64
+        let depth = 1u32
+        while j < limit && depth > 0u32 {
+            let b = s.byte(j)
+            if b == 91u8 { depth = depth + 1u32 }
+            else if b == 93u8 { depth = depth - 1u32 }
+            j = j + 1u64
+        }
+        if depth == 0u32 {
+            return (rt_safe_slice(s, pos, j).trim(), j)
+        }
+        return ("", pos)
+    }
+    if !rt_is_ident_start(c) {
+        return ("", pos)
+    }
+    let j = pos + 1u64
+    while j < limit && (rt_is_ident_char(s.byte(j)) || s.byte(j) == 46u8) {
+        j = j + 1u64
+    }
+    if j < limit && s.byte(j) == 60u8 {
+        // '<' ... '>'
+        let k = j + 1u64
+        let depth = 1u32
+        let ok = true
+        while k < limit && depth > 0u32 {
+            let b = s.byte(k)
+            if b == 60u8 {
+                depth = depth + 1u32
+            } else if b == 62u8 {
+                depth = depth - 1u32
+            } else if stop_on_parens && (b == 40u8 || b == 41u8) {
+                ok = false
+                break
+            } else if !stop_on_parens && (b == 123u8 || b == 125u8 || b == 59u8) {
+                ok = false
+                break
+            }
+            k = k + 1u64
+        }
+        if ok && depth == 0u32 {
+            j = k
+        }
+    }
+    (rt_safe_slice(s, pos, j).trim(), j)
+}
+
+/// Finds `struct <Name>` in `code`, returning `(name, end_col)` if found.
+priv fn find_struct_decl(code: str) -> Option<(str, u64)> {
+    let n = code.len()
+    let i = 0u64
+    while i + 6u64 <= n {
+        if code.byte(i) == 115u8 && rt_matches_at(code, i, "struct") && rt_word_before(code, i) && rt_word_after(code, i + 6u64) {
+            let j = i + 6u64
+            if j < n && rt_is_space(code.byte(j)) {
+                let name_start = rt_skip_ws(code, j, n)
+                let (name, name_end) = rt_read_ident(code, name_start, n)
+                if !name.is_empty() {
+                    return .Some((name, name_end))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parses field declarations (`[pub|priv] name: Type`) inside a struct body line fragment.
+priv fn parse_fields_in_body_part(
+    body_part: str,
+    file_key: str,
+    struct_name: str,
+    mut table: FieldTable,
+) {
+    let n = body_part.len()
+    let pos = 0u64
+    let at_boundary = true
+
+    while pos < n {
+        if !at_boundary {
+            let b = body_part.byte(pos)
+            if b == 44u8 || b == 59u8 || b == 123u8 {
+                at_boundary = true
+            }
+            pos = pos + 1u64
+            continue
+        }
+
+        pos = rt_skip_ws(body_part, pos, n)
+        if pos >= n { break }
+
+        // Optional visibility modifier `pub` or `priv`
+        let (tok1, end1) = rt_read_ident(body_part, pos, n)
+        if tok1.is_empty() {
+            at_boundary = false
+            pos = pos + 1u64
+            continue
+        }
+
+        let fname = tok1
+        let after_name = end1
+        if (fname == "pub" || fname == "priv") && end1 < n && rt_is_space(body_part.byte(end1)) {
+            let ns = rt_skip_ws(body_part, end1, n)
+            let (tok2, end2) = rt_read_ident(body_part, ns, n)
+            if tok2.is_empty() {
+                at_boundary = false
+                pos = ns
+                continue
+            }
+            fname = tok2
+            after_name = end2
+        }
+
+        let colon_pos = rt_skip_ws(body_part, after_name, n)
+        if colon_pos < n && body_part.byte(colon_pos) == 58u8 {
+            let ty_start = rt_skip_ws(body_part, colon_pos + 1u64, n)
+            let (fty, ty_end) = parse_type_expr(body_part, ty_start, n, false)
+            if !fty.is_empty() {
+                table.insert_field(file_key, struct_name, fname, fty)
+                pos = ty_end
+                at_boundary = false
+                continue
+            }
+        }
+
+        at_boundary = false
+        pos = after_name
+    }
+}
+
+/// Collects `struct Name { field: Type }` declarations from `text` so non-allocating
+/// fixed-capacity ring-buffer `.push(...)` calls resolve across files.
+pub fn collect_struct_fields(text: str, file_key: str, mut table: FieldTable) {
+    let state = LexState.new()
+    let current_struct = ""
+    let brace_depth = 0i32
+    let seen_open = false
+
+    let lines = rt_split_lines(text)
+    let li = 0u64
+    while li < lines.len() {
+        let code = scan_line(lines[li], mut state).code
+        let rest = ""
+        if current_struct.is_empty() {
+            match find_struct_decl(code) {
+                .Some((sname, end_col)) => {
+                    current_struct = sname
+                    brace_depth = 0i32
+                    seen_open = false
+                    rest = rt_safe_slice(code, end_col, code.len())
+                }
+                .None => {
+                    li = li + 1u64
+                    continue
+                }
+            }
+        } else {
+            rest = code
+        }
+
+        let has_body_start = seen_open && brace_depth == 1i32
+        let body_start = 0u64
+        let body_end = rest.len()
+        let closed = false
+
+        let idx = 0u64
+        while idx < rest.len() {
+            let ch = rest.byte(idx)
+            if ch == 123u8 {
+                brace_depth = brace_depth + 1i32
+                seen_open = true
+                if brace_depth == 1i32 && !has_body_start {
+                    has_body_start = true
+                    body_start = idx + 1u64
+                }
+            } else if ch == 125u8 {
+                if brace_depth == 1i32 && has_body_start {
+                    body_end = idx
+                }
+                brace_depth = brace_depth - 1i32
+                if seen_open && brace_depth <= 0i32 {
+                    closed = true
+                    break
+                }
+            }
+            idx = idx + 1u64
+        }
+
+        if has_body_start && body_start < body_end {
+            let body_part = rt_safe_slice(rest, body_start, body_end)
+            parse_fields_in_body_part(body_part, file_key, current_struct, mut table)
+        }
+
+        if closed {
+            current_struct = ""
+            brace_depth = 0i32
+            seen_open = false
+        }
+        li = li + 1u64
+    }
+}
+
+priv fn is_non_alloc_push_type(bare_name: str) -> bool {
+    bare_name == "DelayLine"
+        || bare_name == "Pow2DelayLine"
+        || bare_name == "SincResampler"
+        || bare_name == "ScrollAccumulator"
+}
+
+priv fn bare_type_name(type_expr: str) -> str {
+    let t = type_expr.trim()
+    // Strip `<...>` generic arguments
+    match rt_find_sub_range(t, "<", 0u64, t.len()) {
+        .Some(lt) => { t = rt_safe_slice(t, 0u64, lt).trim() }
+        .None => {}
+    }
+    // Take last segment after `.`
+    let last_dot: Option<u64> = .None
+    let i = 0u64
+    while i < t.len() {
+        if t.byte(i) == 46u8 { last_dot = .Some(i) }
+        i = i + 1u64
+    }
+    match last_dot {
+        .Some(d) => rt_safe_slice(t, d + 1u64, t.len()).trim()
+        .None => t
+    }
+}
+
+/// Given `Vec<T>`, `std.Vec<T>`, `[T]`, or `[T; N]`, returns element type `T`.
+priv fn unwrap_index_type(type_expr: str) -> Option<str> {
+    let t = type_expr.trim()
+    let n = t.len()
+    if n >= 2u64 && t.byte(0u64) == 91u8 && t.byte(n - 1u64) == 93u8 {
+        let inner = rt_safe_slice(t, 1u64, n - 1u64).trim()
+        match rt_find_sub_range(inner, ";", 0u64, inner.len()) {
+            .Some(sc) => return .Some(rt_safe_slice(inner, 0u64, sc).trim())
+            .None => return .Some(inner)
+        }
+    }
+    let after_vec: Option<u64> = if t.starts_with("std.Vec") {
+        .Some(7u64)
+    } else if t.starts_with("Vec") {
+        .Some(3u64)
+    } else {
+        .None
+    }
+    match after_vec {
+        .Some(p0) => {
+            let p1 = rt_skip_ws(t, p0, n)
+            if p1 < n && t.byte(p1) == 60u8 && t.byte(n - 1u64) == 62u8 {
+                return .Some(rt_safe_slice(t, p1 + 1u64, n - 1u64).trim())
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Walks backward from `dot_pos` (the `.` in `.push(`) to extract a receiver chain
+/// such as `p.tank0.first` or `f.delays[j]`, returning `""` for call expressions
+/// like `foo().push(x)`.
+pub fn extract_receiver_before_dot(text: str, dot_pos: u64) -> str {
+    let i = dot_pos
+    while i > 0u64 && rt_is_space(text.byte(i - 1u64)) {
+        i = i - 1u64
+    }
+    let end = i
+    if i == 0u64 { return "" }
+    let bracket_depth = 0u64
+    while i > 0u64 {
+        let ch = text.byte(i - 1u64)
+        if ch == 93u8 {
+            bracket_depth = bracket_depth + 1u64
+            i = i - 1u64
+            continue
+        }
+        if ch == 91u8 {
+            if bracket_depth == 0u64 { break }
+            bracket_depth = bracket_depth - 1u64
+            i = i - 1u64
+            continue
+        }
+        if bracket_depth > 0u64 {
+            i = i - 1u64
+            continue
+        }
+        if rt_is_ident_char(ch) || ch == 46u8 {
+            i = i - 1u64
+            continue
+        }
+        break
+    }
+    rt_safe_slice(text, i, end).trim()
+}
+
+/// Best-effort static type resolution for `a.b[i].c` receiver expressions.
+priv fn resolve_receiver_type(
+    recv_expr: str,
+    var_types: Map<str, str>,
+    enclosing_recv_type: str,
+    file_key: str,
+    table: FieldTable,
+) -> Option<str> {
+    // Strip all whitespace from recv_expr
+    let clean_b = std.bytes.Bytes.with_capacity(recv_expr.len())
+    let k = 0u64
+    while k < recv_expr.len() {
+        let c = recv_expr.byte(k)
+        if !rt_is_space(c) { clean_b.push_byte(c) }
+        k = k + 1u64
+    }
+    let expr = clean_b.to_str() ?? ""
+    if expr.is_empty() { return .None }
+
+    // Tokenize into `[A-Za-z_][A-Za-z0-9_]*` and `[...]`
+    let tokens = Vec.new<str>()
+    let i = 0u64
+    let n = expr.len()
+    while i < n {
+        let c = expr.byte(i)
+        if rt_is_ident_start(c) {
+            let (id, nxt) = rt_read_ident(expr, i, n)
+            tokens.push(id)
+            i = nxt
+        } else if c == 91u8 {
+            let j = i + 1u64
+            let depth = 1u32
+            while j < n && depth > 0u32 {
+                if expr.byte(j) == 91u8 { depth = depth + 1u32 }
+                else if expr.byte(j) == 93u8 { depth = depth - 1u32 }
+                j = j + 1u64
+            }
+            tokens.push(rt_safe_slice(expr, i, j))
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    if tokens.is_empty() { return .None }
+
+    let root = tokens[0u64]
+    let cur_ty = match var_types.lookup(root) {
+        .Some(t) => t
+        .None => {
+            if root == "self" && !enclosing_recv_type.is_empty() {
+                enclosing_recv_type.clone()
+            } else {
+                return .None
+            }
+        }
+    }
+
+    let ti = 1u64
+    while ti < tokens.len() {
+        let tok = tokens[ti]
+        if tok.starts_with("[") {
+            match unwrap_index_type(cur_ty) {
+                .Some(elem_ty) => { cur_ty = elem_ty }
+                .None => return .None
+            }
+        } else {
+            let bare = bare_type_name(cur_ty)
+            match table.lookup_field(file_key, bare, tok) {
+                .Some(fty) => { cur_ty = fty }
+                .None => return .None
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    .Some(cur_ty)
+}
+
+// ============================================================================
+// 4. Pattern Matchers (1:1 Parity with tools/lint_rt.py + Extended RT Checks)
+// ============================================================================
+
+/// Checks for `\bstd\.sync\.<target>\b` OR `\buse\s+std\.sync\.\{[^}]*\b<target>\b`.
+priv fn has_sync_primitive(code: str, target: str) -> bool {
+    let n = code.len()
+    // 1. Qualified `std.sync.<target>`
+    let qual = "std.sync.${target}"
+    let qlen = qual.len()
+    let i = 0u64
+    while i + qlen <= n {
+        if code.byte(i) == 115u8 && rt_matches_at(code, i, qual) {
+            if rt_word_before(code, i) && rt_word_after(code, i + qlen) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    // 2. Brace import `use std.sync.{ ... <target> ... }`
+    let j = 0u64
+    while j + 3u64 <= n {
+        if code.byte(j) == 117u8 && rt_matches_at(code, j, "use") && rt_word_before(code, j) && rt_word_after(code, j + 3u64) {
+            let p = j + 3u64
+            if p < n && rt_is_space(code.byte(p)) {
+                p = rt_skip_ws(code, p, n)
+                if rt_matches_at(code, p, "std.sync.{") {
+                    let bstart = p + 10u64
+                    let bend = match rt_find_sub_range(code, "}", bstart, n) {
+                        .Some(pos) => pos
+                        .None => n
+                    }
+                    if rt_contains_word_range(code, target, bstart, bend) {
+                        return true
+                    }
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+/// Checks for `@export\s*\(`.
+priv fn has_export_attr(code: str) -> bool {
+    let n = code.len()
+    let i = 0u64
+    while i + 7u64 <= n {
+        if code.byte(i) == 64u8 && rt_matches_at(code, i, "@export") {
+            let j = rt_skip_ws(code, i + 7u64, n)
+            if j < n && code.byte(j) == 40u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks for `\.Claimed\s*\(\s*\(`.
+priv fn has_nested_claimed_tuple(code: str) -> bool {
+    let n = code.len()
+    let i = 0u64
+    while i + 8u64 <= n {
+        if code.byte(i) == 46u8 && rt_matches_at(code, i, ".Claimed") {
+            let j = rt_skip_ws(code, i + 8u64, n)
+            if j < n && code.byte(j) == 40u8 {
+                let k = rt_skip_ws(code, j + 1u64, n)
+                if k < n && code.byte(k) == 40u8 {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks for `@budget\s*\([^)]*\bmax_heap_allocs\s*:\s*0\b`.
+priv fn has_budget_zero(code: str) -> bool {
+    let n = code.len()
+    let i = 0u64
+    while i + 7u64 <= n {
+        if code.byte(i) == 64u8 && rt_matches_at(code, i, "@budget") {
+            let j = rt_skip_ws(code, i + 7u64, n)
+            if j < n && code.byte(j) == 40u8 {
+                let pstart = j + 1u64
+                let pend = match rt_find_sub_range(code, ")", pstart, n) {
+                    .Some(pos) => pos
+                    .None => n
+                }
+                let k = pstart
+                while k + 15u64 <= pend {
+                    if code.byte(k) == 109u8 && rt_matches_at(code, k, "max_heap_allocs") {
+                        let before_ok = k == pstart || !rt_is_ident_char(code.byte(k - 1u64))
+                        let after_ok = k + 15u64 == pend || !rt_is_ident_char(code.byte(k + 15u64))
+                        if before_ok && after_ok {
+                            let c1 = rt_skip_ws(code, k + 15u64, pend)
+                            if c1 < pend && code.byte(c1) == 58u8 {
+                                let c2 = rt_skip_ws(code, c1 + 1u64, pend)
+                                if c2 < pend && code.byte(c2) == 48u8 {
+                                    if c2 + 1u64 == pend || !rt_is_ident_char(code.byte(c2 + 1u64)) {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_rt_func_name(name: str) -> bool {
+    name == "process"
+        || name == "process_sample"
+        || name == "process_block"
+        || name == "process_stereo"
+        || name == "render_stereo"
+        || name == "tick"
+        || name == "step"
+}
+
+priv struct FnDeclMatch {
+    pub recv: str
+    pub name: str
+    pub paren_col: u64
+}
+
+/// Matches `\bfn\s+(?:(?P<recv>IDENT)\.)?(?P<name>IDENT)\s*(?:<[^>]*>)?\s*\(`.
+priv fn find_fn_decl(code: str) -> Option<FnDeclMatch> {
+    let n = code.len()
+    let i = 0u64
+    while i + 2u64 <= n {
+        if code.byte(i) == 102u8 && rt_matches_at(code, i, "fn") && rt_word_before(code, i) && rt_word_after(code, i + 2u64) {
+            let p = i + 2u64
+            if p < n && rt_is_space(code.byte(p)) {
+                p = rt_skip_ws(code, p, n)
+                let (id1, e1) = rt_read_ident(code, p, n)
+                if !id1.is_empty() {
+                    let recv = ""
+                    let fname = id1
+                    let pos = e1
+                    if pos < n && code.byte(pos) == 46u8 {
+                        let (id2, e2) = rt_read_ident(code, pos + 1u64, n)
+                        if !id2.is_empty() {
+                            recv = fname
+                            fname = id2
+                            pos = e2
+                        } else {
+                            i = i + 1u64
+                            continue
+                        }
+                    }
+                    pos = rt_skip_ws(code, pos, n)
+                    // Optional `<...>`
+                    if pos < n && code.byte(pos) == 60u8 {
+                        match rt_find_sub_range(code, ">", pos + 1u64, n) {
+                            .Some(gt) => { pos = rt_skip_ws(code, gt + 1u64, n) }
+                            .None => {
+                                i = i + 1u64
+                                continue
+                            }
+                        }
+                    }
+                    if pos < n && code.byte(pos) == 40u8 {
+                        return .Some(FnDeclMatch { recv, name: fname, paren_col: pos })
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Checks whether a dotted/qualified symbol `sym` appears with word boundaries on both ends.
+priv fn has_qualified_word(s: str, sym: str) -> bool {
+    let m = sym.len()
+    let n = s.len()
+    if m == 0u64 || m > n { return false }
+    let first = sym.byte(0u64)
+    let i = 0u64
+    while i + m <= n {
+        if s.byte(i) == first && rt_matches_at(s, i, sym) {
+            if rt_word_before(s, i) && rt_word_after(s, i + m) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks whether a qualified prefix like `std.sys.` or `std.os.` appears with a leading word boundary.
+priv fn has_qualified_prefix(s: str, prefix: str) -> bool {
+    let m = prefix.len()
+    let n = s.len()
+    if m == 0u64 || m > n { return false }
+    let first = prefix.byte(0u64)
+    let i = 0u64
+    while i + m <= n {
+        if s.byte(i) == first && rt_matches_at(s, i, prefix) && rt_word_before(s, i) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Finds all dot offsets of `\.\s*<method>\s*\(` calls in `s`.
+priv fn find_method_call_dots(s: str, method: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let n = s.len()
+    let m = method.len()
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 46u8 {
+            let j = rt_skip_ws(s, i + 1u64, n)
+            if j + m <= n && rt_matches_at(s, j, method) {
+                let k = rt_skip_ws(s, j + m, n)
+                if k < n && s.byte(k) == 40u8 {
+                    out.push(i)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Checks for unescaped Blood string interpolation `${...}` or `$ident` (ignoring `$$` escapes).
+pub fn has_string_interpolation(s: str) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 36u8 {
+            let j = i
+            while j < n && s.byte(j) == 36u8 {
+                j = j + 1u64
+            }
+            let count = j - i
+            if (count & 1u64) == 1u64 && j < n {
+                let after = s.byte(j)
+                if after == 123u8 || rt_is_ident_start(after) {
+                    return true
+                }
+            }
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Extracts typed parameter declarations `[mut|move|view] name: Type` into `var_types`.
+priv fn collect_param_decls(s: str, mut var_types: Map<str, str>) {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if rt_is_ident_start(c) && rt_word_before(s, i) {
+            let (word, after_word) = rt_read_ident(s, i, n)
+            if word == "mut" || word == "move" || word == "view" {
+                i = after_word
+                continue
+            }
+            let j = rt_skip_ws(s, after_word, n)
+            if j < n && s.byte(j) == 58u8 {
+                let tstart = rt_skip_ws(s, j + 1u64, n)
+                let (ty, tend) = parse_type_expr(s, tstart, n, true)
+                if !ty.is_empty() {
+                    var_types.insert(word, ty)
+                    i = tend
+                    continue
+                }
+            }
+            i = after_word
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+/// Extracts local `let name: Ty = ...` and `let name = Ty.new/with_capacity/filled/from_*` bindings.
+priv fn collect_let_decls(body_slice: str, mut var_types: Map<str, str>) {
+    let n = body_slice.len()
+    let i = 0u64
+    while i + 3u64 <= n {
+        if body_slice.byte(i) == 108u8 && rt_matches_at(body_slice, i, "let") && rt_word_before(body_slice, i) && rt_word_after(body_slice, i + 3u64) {
+            let p = i + 3u64
+            if p < n && rt_is_space(body_slice.byte(p)) {
+                p = rt_skip_ws(body_slice, p, n)
+                let (name, after_name) = rt_read_ident(body_slice, p, n)
+                if !name.is_empty() {
+                    let q = rt_skip_ws(body_slice, after_name, n)
+                    if q < n && body_slice.byte(q) == 58u8 {
+                        // `let name: Type = ...`
+                        let tstart = rt_skip_ws(body_slice, q + 1u64, n)
+                        let eq_pos = tstart
+                        let found_eq = false
+                        while eq_pos < n {
+                            let ch = body_slice.byte(eq_pos)
+                            if ch == 61u8 { found_eq = true; break }
+                            if ch == 59u8 || ch == 10u8 { break }
+                            eq_pos = eq_pos + 1u64
+                        }
+                        if found_eq {
+                            let ty = rt_safe_slice(body_slice, tstart, eq_pos).trim()
+                            if !ty.is_empty() {
+                                var_types.insert(name, ty)
+                            }
+                        }
+                    } else if q < n && body_slice.byte(q) == 61u8 && !(q + 1u64 < n && body_slice.byte(q + 1u64) == 61u8) {
+                        // `let name = Ty.new / Ty.with_capacity / Ty.filled / Ty.from_*`
+                        let rhs = rt_skip_ws(body_slice, q + 1u64, n)
+                        if rhs < n && rt_is_ident_start(body_slice.byte(rhs)) {
+                            let r = rhs + 1u64
+                            while r < n && (rt_is_ident_char(body_slice.byte(r)) || body_slice.byte(r) == 46u8) {
+                                r = r + 1u64
+                            }
+                            let path = rt_safe_slice(body_slice, rhs, r)
+                            let last_dot: Option<u64> = .None
+                            let di = 0u64
+                            while di < path.len() {
+                                if path.byte(di) == 46u8 { last_dot = .Some(di) }
+                                di = di + 1u64
+                            }
+                            match last_dot {
+                                .Some(d) => {
+                                    let ty_part = rt_safe_slice(path, 0u64, d)
+                                    let method_part = rt_safe_slice(path, d + 1u64, path.len())
+                                    if !ty_part.is_empty() && (
+                                        method_part == "new"
+                                        || method_part == "with_capacity"
+                                        || method_part == "filled"
+                                        || method_part.starts_with("from_")
+                                    ) {
+                                        if !var_types.contains(name) {
+                                            var_types.insert(name, ty_part)
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn ends_with_clause_keyword(prefix: str) -> bool {
+    let t = prefix.trim()
+    let n = t.len()
+    if n >= 5u64 && t.ends_with("needs") && rt_word_before(t, n - 5u64) { return true }
+    if n >= 5u64 && t.ends_with("fails") && rt_word_before(t, n - 5u64) { return true }
+    if n >= 7u64 && t.ends_with("ensures") && rt_word_before(t, n - 7u64) { return true }
+    false
+}
+
+priv struct SigScanState {
+    pub paren_depth: i32
+    pub skip_clause_braces: bool
+    pub clause_brace_depth: i32
+}
+
+/// Scans a function signature line from `start_col` to find the opening `{` of
+/// the function body, ignoring `{ ... }` belonging to `needs`, `fails`, or `ensures`.
+priv fn find_body_open_col(code: str, start_col: u64, mut st: SigScanState) -> Option<u64> {
+    let i = start_col
+    let n = code.len()
+    while i < n {
+        let ch = code.byte(i)
+        if ch == 40u8 {
+            st.paren_depth = st.paren_depth + 1i32
+        } else if ch == 41u8 {
+            if st.paren_depth > 0i32 { st.paren_depth = st.paren_depth - 1i32 }
+        } else if st.paren_depth == 0i32 {
+            if st.skip_clause_braces {
+                if ch == 123u8 {
+                    st.clause_brace_depth = st.clause_brace_depth + 1i32
+                } else if ch == 125u8 {
+                    st.clause_brace_depth = st.clause_brace_depth - 1i32
+                    if st.clause_brace_depth <= 0i32 {
+                        st.skip_clause_braces = false
+                        st.clause_brace_depth = 0i32
+                    }
+                }
+                i = i + 1u64
+                continue
+            }
+            if ch == 123u8 {
+                let prefix = rt_safe_slice(code, 0u64, i)
+                if ends_with_clause_keyword(prefix) {
+                    st.skip_clause_braces = true
+                    st.clause_brace_depth = 1i32
+                    i = i + 1u64
+                    continue
+                }
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// 5. Pure-Source & Workspace-Source Audits
+// ============================================================================
+
+/// Audits a single `.blood` source string under pure DSP + RT allocation rules.
+pub fn check_pure_source_opts(
+    text: str,
+    label: str,
+    table: FieldTable,
+    check_workspace_rules: bool,
+    strict: bool,
+) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let state = LexState.new()
+
+    // RT function tracking state
+    let pending_budget_zero = false
+    let pending_allow_alloc = false
+    let in_rt_sig = false
+    let in_rt_body = false
+    let rt_fn_label = ""
+    let rt_allow_alloc = false
+    let enclosing_recv_type = ""
+    let var_types = Map.new<str, str>()
+    let sig_state = SigScanState { paren_depth: 0i32, skip_clause_braces: false, clause_brace_depth: 0i32 }
+    let body_brace_depth = 0i32
+
+    let lines = rt_split_lines(text)
+    let li = 0u64
+    while li < lines.len() {
+        let lineno = li + 1u64
+        let lineno_s = std.text.show(lineno)
+        let scanned = scan_line(lines[li], mut state)
+        let code = scanned.code
+        let stripped = code.trim()
+
+        // 1. File-wide forbidden patterns in pure DSP packages
+        if has_sync_primitive(code, "Mutex") {
+            errors.push("${label}:${lineno_s}: Blocking std.sync.Mutex is forbidden in pure DSP packages")
+        }
+        if has_sync_primitive(code, "Channel") {
+            errors.push("${label}:${lineno_s}: Blocking std.sync.Channel is forbidden in pure DSP packages")
+        }
+        if has_sync_primitive(code, "Barrier") || has_sync_primitive(code, "Latch") || has_sync_primitive(code, "WaitFlag") {
+            errors.push("${label}:${lineno_s}: Blocking sync primitive is forbidden in pure DSP packages")
+        }
+        if rt_contains_word(code, "box_retire") {
+            errors.push("${label}:${lineno_s}: std.hot.box_retire calls _free on the calling thread; use reusable slots + ReaperCap")
+        }
+        if has_export_attr(code) {
+            errors.push("${label}:${lineno_s}: @export is forbidden in pure caps: [] packages (must live in FFI entry package)")
+        }
+
+        if check_workspace_rules && has_nested_claimed_tuple(code) {
+            errors.push("${label}:${lineno_s}: Nested .Claimed((a, b)) allocates 2x/call in Blood 0.0.26; use .Claimed(pair) => let (a, b) = move pair or try_box_ticket -> box_open")
+        }
+
+        // 2. RT / per-sample allocation checks
+        let has_body_check = false
+        let body_check_start = 0u64
+        let body_check_end = code.len()
+
+        if !in_rt_sig && !in_rt_body {
+            if has_budget_zero(code) {
+                pending_budget_zero = true
+            }
+            if scanned.allow_alloc && stripped.is_empty() {
+                pending_allow_alloc = true
+            }
+
+            match find_fn_decl(code) {
+                .Some(fn_m) => {
+                    let is_rt = pending_budget_zero || is_rt_func_name(fn_m.name)
+                    let fn_allow = pending_allow_alloc || scanned.allow_alloc
+                    pending_budget_zero = false
+                    pending_allow_alloc = false
+
+                    if is_rt {
+                        in_rt_sig = true
+                        rt_fn_label = if !fn_m.recv.is_empty() { "${fn_m.recv}.${fn_m.name}" } else { fn_m.name.clone() }
+                        rt_allow_alloc = fn_allow
+                        enclosing_recv_type = fn_m.recv.clone()
+                        var_types = Map.new<str, str>()
+                        sig_state = SigScanState { paren_depth: 0i32, skip_clause_braces: false, clause_brace_depth: 0i32 }
+
+                        let open_opt = find_body_open_col(code, fn_m.paren_col, mut sig_state)
+                        let sig_end = match open_opt {
+                            .Some(oc) => oc
+                            .None => code.len()
+                        }
+                        collect_param_decls(rt_safe_slice(code, fn_m.paren_col, sig_end), mut var_types)
+
+                        match open_opt {
+                            .Some(oc) => {
+                                in_rt_sig = false
+                                in_rt_body = true
+                                body_brace_depth = 1i32
+                                has_body_check = true
+                                body_check_start = oc + 1u64
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {
+                    if !stripped.is_empty() && !stripped.starts_with("@") {
+                        pending_budget_zero = false
+                        pending_allow_alloc = false
+                    }
+                }
+            }
+        } else if in_rt_sig {
+            if scanned.allow_alloc {
+                rt_allow_alloc = true
+            }
+            let open_opt = find_body_open_col(code, 0u64, mut sig_state)
+            let sig_end = match open_opt {
+                .Some(oc) => oc
+                .None => code.len()
+            }
+            collect_param_decls(rt_safe_slice(code, 0u64, sig_end), mut var_types)
+            match open_opt {
+                .Some(oc) => {
+                    in_rt_sig = false
+                    in_rt_body = true
+                    body_brace_depth = 1i32
+                    has_body_check = true
+                    body_check_start = oc + 1u64
+                }
+                .None => {}
+            }
+        } else if in_rt_body {
+            has_body_check = true
+            body_check_start = 0u64
+        }
+
+        if in_rt_body && has_body_check {
+            // Advance brace depth across active portion of line to locate body end
+            let has_close = false
+            let close_col = 0u64
+            let idx = body_check_start
+            while idx < code.len() {
+                let ch = code.byte(idx)
+                if ch == 123u8 {
+                    body_brace_depth = body_brace_depth + 1i32
+                } else if ch == 125u8 {
+                    body_brace_depth = body_brace_depth - 1i32
+                    if body_brace_depth <= 0i32 {
+                        has_close = true
+                        close_col = idx
+                        break
+                    }
+                }
+                idx = idx + 1u64
+            }
+
+            if has_close {
+                body_check_end = close_col
+            }
+
+            let body_slice = rt_safe_slice(code, body_check_start, body_check_end)
+
+            // Track local variable types within the RT body
+            collect_let_decls(body_slice, mut var_types)
+
+            let line_allowed = !strict && (rt_allow_alloc || scanned.allow_alloc)
+            if !line_allowed {
+                // 2a. Explicit allocating constructors & OS/IO calls
+                if has_qualified_word(body_slice, "Vec.new") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Vec.new` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "Vec.with_capacity") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Vec.with_capacity` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "Vec.filled") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Vec.filled` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "Box.new") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Box.new` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "std.hot.box_new") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `std.hot.box_new` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "std.hot.try_box_new") || has_qualified_word(body_slice, "std.hot.try_box_new_shared") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `std.hot.try_box_new` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "Map.new") || has_qualified_word(body_slice, "Map.with_capacity") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Map.new` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "Set.new") || has_qualified_word(body_slice, "Set.with_capacity") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Set.new` is forbidden inside RT audio functions")
+                }
+                if has_qualified_word(body_slice, "Bytes.new") || has_qualified_word(body_slice, "Bytes.with_capacity") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `Bytes.new` is forbidden inside RT audio functions")
+                }
+                let clone_dots = find_method_call_dots(body_slice, "clone")
+                if clone_dots.len() > 0u64 {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap allocation `.clone(` is forbidden inside RT audio functions")
+                }
+                if has_qualified_prefix(body_slice, "std.sys.") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] OS/IO call `std.sys.*` is forbidden inside RT audio functions")
+                }
+                if has_qualified_prefix(body_slice, "std.os.") {
+                    errors.push("${label}:${lineno_s}: [${rt_fn_label}] OS/IO call `std.os.*` is forbidden inside RT audio functions")
+                }
+
+                // 2b. `.push(` calls (allow known fixed-capacity non-allocating ring buffers)
+                let push_dots = find_method_call_dots(body_slice, "push")
+                let pi = 0u64
+                while pi < push_dots.len() {
+                    let dot_pos = push_dots[pi]
+                    let recv_expr = extract_receiver_before_dot(body_slice, dot_pos)
+                    let is_safe_ring = false
+                    if !recv_expr.is_empty() {
+                        match resolve_receiver_type(recv_expr, var_types, enclosing_recv_type, label, table) {
+                            .Some(rty) => {
+                                if is_non_alloc_push_type(bare_type_name(rty)) {
+                                    is_safe_ring = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if !is_safe_ring {
+                        let recv_disp = if !recv_expr.is_empty() { recv_expr } else { "<expr>" }
+                        errors.push("${label}:${lineno_s}: [${rt_fn_label}] Heap-allocating `.push(` on `${recv_disp}` is forbidden inside RT audio functions (use pre-allocated storage or `// lint-rt: allow-alloc`)")
+                    }
+                    pi = pi + 1u64
+                }
+
+                // 2c. String interpolation (`${...}` / `$ident`) inside RT body strings
+                let si = 0u64
+                while si < scanned.interp_strings.len() {
+                    let entry = scanned.interp_strings[si]
+                    if entry.col >= body_check_start && entry.col < body_check_end {
+                        if has_string_interpolation(entry.body) {
+                            errors.push("${label}:${lineno_s}: [${rt_fn_label}] String interpolation (`$${...}`/`$$var`) allocates on the heap and is forbidden inside RT audio functions")
+                        }
+                    }
+                    si = si + 1u64
+                }
+            }
+
+            if has_close {
+                in_rt_body = false
+                rt_fn_label = ""
+                rt_allow_alloc = false
+                enclosing_recv_type = ""
+                var_types = Map.new<str, str>()
+            }
+        }
+
+        li = li + 1u64
+    }
+
+    move errors
+}
+
+/// Audits a single `.blood` source string under pure DSP + RT allocation rules (default options).
+pub fn check_pure_source(
+    text: str,
+    label: str,
+    table: FieldTable,
+    check_workspace_rules: bool,
+) -> Vec<str> {
+    check_pure_source_opts(text, label, table, check_workspace_rules, false)
+}
+
+/// Audits any workspace `.blood` source for Blood 0.0.26 RT traps.
+pub fn check_workspace_source(text: str, label: str) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let state = LexState.new()
+    let lines = rt_split_lines(text)
+    let li = 0u64
+    while li < lines.len() {
+        let code = scan_line(lines[li], mut state).code
+        if has_nested_claimed_tuple(code) {
+            let lineno_s = std.text.show(li + 1u64)
+            errors.push("${label}:${lineno_s}: Nested .Claimed((a, b)) allocates 2x/call in Blood 0.0.26; use .Claimed(pair) => let (a, b) = move pair or try_box_ticket -> box_open")
+        }
+        li = li + 1u64
+    }
+    move errors
+}
+
+// ============================================================================
+// 6. Manifest Checks & Directory / Package Discovery
+// ============================================================================
+
+/// Checks whether `package.blood` declares `caps: []` (matching `\bcaps\s*:\s*\[\s*\]`).
+pub fn manifest_has_empty_caps(text: str) -> bool {
+    let n = text.len()
+    let i = 0u64
+    while i + 4u64 <= n {
+        if text.byte(i) == 99u8 && rt_matches_at(text, i, "caps") && rt_word_before(text, i) && rt_word_after(text, i + 4u64) {
+            let j = rt_skip_ws(text, i + 4u64, n)
+            if j < n && text.byte(j) == 58u8 {
+                let k = rt_skip_ws(text, j + 1u64, n)
+                if k < n && text.byte(k) == 91u8 {
+                    let m = rt_skip_ws(text, k + 1u64, n)
+                    if m < n && text.byte(m) == 93u8 {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks whether `package.blood` declares `ffi:` (matching `\bffi\s*:`).
+pub fn manifest_has_ffi(text: str) -> bool {
+    let n = text.len()
+    let i = 0u64
+    while i + 3u64 <= n {
+        if text.byte(i) == 102u8 && rt_matches_at(text, i, "ffi") && rt_word_before(text, i) && rt_word_after(text, i + 3u64) {
+            let j = rt_skip_ws(text, i + 3u64, n)
+            if j < n && text.byte(j) == 58u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn should_skip_dir_name(name: str) -> bool {
+    name.starts_with(".") || name == "build" || name == "target" || name == "node_modules"
+}
+
+priv fn walk_blood_files_rec(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    match entries_opt {
+        .Some(entries) => {
+            let i = 0u64
+            while i < entries.len() {
+                let e = entries[i]
+                let child = path_join(dir, e.name)
+                if e.kind == std.sys.FileKind.Dir {
+                    if !should_skip_dir_name(e.name) {
+                        walk_blood_files_rec(child, mut out)
+                    }
+                } else if e.kind == std.sys.FileKind.File {
+                    if e.name.ends_with(".blood") {
+                        out.push(child)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn walk_blood_files_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let files = Vec.new<str>()
+    walk_blood_files_rec(dir, mut files)
+    files.sort()
+    move files
+}
+
+priv fn walk_package_dirs_rec(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    match entries_opt {
+        .Some(entries) => {
+            let i = 0u64
+            while i < entries.len() {
+                let e = entries[i]
+                let child = path_join(dir, e.name)
+                if e.kind == std.sys.FileKind.Dir {
+                    if !should_skip_dir_name(e.name) {
+                        walk_package_dirs_rec(child, mut out)
+                    }
+                } else if e.kind == std.sys.FileKind.File && e.name == "package.blood" {
+                    out.push(dir.clone())
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed => .None
+    }
+}
+
+priv fn display_rel_path(base: str, full: str) -> str {
+    if base.is_empty() { return full.clone() }
+    if full == base { return "." }
+    if full.starts_with(base) {
+        let bl = base.len()
+        if bl < full.len() {
+            let sep = full.byte(bl)
+            if sep == 47u8 || sep == 92u8 {
+                return rt_safe_slice(full, bl + 1u64, full.len())
+            }
+        }
+    }
+    full.clone()
+}
+
+/// Resolves user-supplied package directories (or workspace dirs containing `package.blood`).
+/// Returns `(resolved_dirs, missing_path_opt)`.
+priv fn collect_target_packages(target_paths: [str]) -> (Vec<str>, Option<str>) needs { std.sys.Fs } {
+    let resolved = Vec.new<str>()
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < target_paths.len() {
+        let raw = target_paths[i]
+        let p = resolve_abs(raw)
+        if !path_exists(p) {
+            return (move resolved, .Some(raw.clone()))
+        }
+        let dir_p = if is_file(p) { path_parent(p) } else { p }
+        if is_file(path_join(dir_p, "package.blood")) {
+            if !seen.contains(dir_p) {
+                seen.insert(dir_p.clone())
+                resolved.push(dir_p)
+            }
+        } else {
+            let found = Vec.new<str>()
+            walk_package_dirs_rec(dir_p, mut found)
+            found.sort()
+            if found.len() > 0u64 {
+                let fi = 0u64
+                while fi < found.len() {
+                    let d = found[fi]
+                    if !seen.contains(d) {
+                        seen.insert(d.clone())
+                        resolved.push(d.clone())
+                    }
+                    fi = fi + 1u64
+                }
+            } else if !seen.contains(dir_p) {
+                seen.insert(dir_p.clone())
+                resolved.push(dir_p)
+            }
+        }
+        i = i + 1u64
+    }
+    (move resolved, .None)
+}
+
+priv fn framework_pure_packages(root: str) -> Vec<str> {
+    let rels: [str; 18] = [
+        "packages/blood_dsp_core",
+        "packages/blood_dsp_params",
+        "packages/blood_dsp_midi",
+        "packages/blood_dsp_synth",
+        "packages/blood_dsp_plugin",
+        "packages/blood_dsp_ui",
+        "packages/blood_dsp_ui_cpu",
+        "packages/blood_dsp_ui_gpu",
+        "examples/gain",
+        "examples/reverberb",
+        "examples/pathogen_fx",
+        "examples/pathogen_arp",
+        "examples/nineohnine",
+        "examples/spectral_afterimage",
+        "examples/awakth",
+        "examples/jt4000_editor",
+        "examples/bloody",
+        "examples/rack",
+    ]
+    let out = Vec.with_capacity<str>(18u64)
+    let i = 0u64
+    while i < 18u64 {
+        out.push(path_join(root, rels[i]))
+        i = i + 1u64
+    }
+    move out
+}
+
+pub struct LintReport {
+    pub exit_code: i32
+    pub packages_audited: u64
+    pub files_audited: u64
+    pub workspace_mode: bool
+    pub errors: Vec<str>
+    pub fatal_error: str
+}
+
+priv struct PureFileEntry {
+    pub rel: str
+    pub src: str
+}
+
+/// Audits explicit target paths (files or package/workspace directories) and returns a structured `LintReport`.
+pub fn audit_paths_report(paths: [str], verbose: bool, strict: bool) -> LintReport needs { std.sys.Fs, std.sys.Stdio } {
+    let (target_pkgs, missing_opt) = collect_target_packages(paths)
+    match missing_opt {
+        .Some(missing) => {
+            return LintReport {
+                exit_code: 2i32
+                packages_audited: 0u64
+                files_audited: 0u64
+                workspace_mode: false
+                errors: Vec.new<str>()
+                fatal_error: "Path not found: ${missing}"
+            }
+        }
+        .None => {}
+    }
+
+    let cwd = resolve_abs(".")
+    let errors = Vec.new<str>()
+    let table = FieldTable.new()
+    let pure_files = Vec.new<PureFileEntry>()
+
+    let pi = 0u64
+    while pi < target_pkgs.len() {
+        let pkg_dir = target_pkgs[pi]
+        let manifest = path_join(pkg_dir, "package.blood")
+        if is_file(manifest) {
+            let disp = display_rel_path(cwd, manifest)
+            if verbose {
+                std.sys.Stdio.eprintln("[lint-rt] checking manifest ${disp}")
+            }
+            match read_text_opt(manifest) {
+                .Some(mtext) => {
+                    if !manifest_has_empty_caps(mtext) {
+                        errors.push("${disp}: pure DSP package MUST explicitly declare `caps: []`")
+                    }
+                    if manifest_has_ffi(mtext) {
+                        errors.push("${disp}: pure DSP package MUST NOT declare `ffi:`")
+                    }
+                }
+                .None => {
+                    errors.push("${disp}: unable to read package.blood")
+                }
+            }
+        } else if strict {
+            errors.push("${display_rel_path(cwd, manifest)}: missing package.blood")
+        }
+
+        let bfiles = walk_blood_files_sorted(pkg_dir)
+        let fi = 0u64
+        while fi < bfiles.len() {
+            let bf = bfiles[fi]
+            let fname = path_filename(bf)
+            if fname == "package.blood" || fname.ends_with("_tests.blood") {
+                fi = fi + 1u64
+                continue
+            }
+            let rel = display_rel_path(cwd, bf)
+            match read_text_opt(bf) {
+                .Some(src) => {
+                    collect_struct_fields(src, rel, mut table)
+                    pure_files.push(PureFileEntry { rel, src })
+                }
+                .None => {
+                    errors.push("${rel}: unable to read source file")
+                }
+            }
+            fi = fi + 1u64
+        }
+        pi = pi + 1u64
+    }
+
+    let qi = 0u64
+    while qi < pure_files.len() {
+        let entry = pure_files[qi]
+        if verbose {
+            std.sys.Stdio.eprintln("[lint-rt] auditing ${entry.rel}")
+        }
+        let file_errs = check_pure_source_opts(entry.src, entry.rel, table, true, strict)
+        let ei = 0u64
+        while ei < file_errs.len() {
+            errors.push(file_errs[ei].clone())
+            ei = ei + 1u64
+        }
+        qi = qi + 1u64
+    }
+
+    let code = if errors.is_empty() { 0i32 } else { 1i32 }
+    LintReport {
+        exit_code: code
+        packages_audited: target_pkgs.len()
+        files_audited: pure_files.len()
+        workspace_mode: false
+        errors: move errors
+        fatal_error: ""
+    }
+}
+
+/// Audits the framework repository's 18 pure DSP packages + workspace Blood sources.
+pub fn audit_framework_repo_report(root: str, verbose: bool, strict: bool) -> LintReport needs { std.sys.Fs, std.sys.Stdio } {
+    let pure_pkgs = framework_pure_packages(root)
+    let errors = Vec.new<str>()
+    let table = FieldTable.new()
+    let pure_files = Vec.new<PureFileEntry>()
+
+    let pi = 0u64
+    while pi < pure_pkgs.len() {
+        let pkg_dir = pure_pkgs[pi]
+        let manifest = path_join(pkg_dir, "package.blood")
+        let m_rel = display_rel_path(root, manifest)
+        if !is_file(manifest) {
+            errors.push("${m_rel}: missing package.blood")
+            pi = pi + 1u64
+            continue
+        }
+        if verbose {
+            std.sys.Stdio.eprintln("[lint-rt] checking manifest ${m_rel}")
+        }
+        match read_text_opt(manifest) {
+            .Some(mtext) => {
+                if !manifest_has_empty_caps(mtext) {
+                    errors.push("${m_rel}: pure DSP package MUST explicitly declare `caps: []`")
+                }
+                if manifest_has_ffi(mtext) {
+                    errors.push("${m_rel}: pure DSP package MUST NOT declare `ffi:`")
+                }
+            }
+            .None => {
+                errors.push("${m_rel}: unable to read package.blood")
+            }
+        }
+
+        let bfiles = walk_blood_files_sorted(pkg_dir)
+        let fi = 0u64
+        while fi < bfiles.len() {
+            let bf = bfiles[fi]
+            let fname = path_filename(bf)
+            if fname == "package.blood" || fname.ends_with("_tests.blood") {
+                fi = fi + 1u64
+                continue
+            }
+            let rel = display_rel_path(root, bf)
+            match read_text_opt(bf) {
+                .Some(src) => {
+                    collect_struct_fields(src, rel, mut table)
+                    pure_files.push(PureFileEntry { rel, src })
+                }
+                .None => {
+                    errors.push("${rel}: unable to read source file")
+                }
+            }
+            fi = fi + 1u64
+        }
+        pi = pi + 1u64
+    }
+
+    // 1. Pure package rules + RT allocation checks
+    let qi = 0u64
+    while qi < pure_files.len() {
+        let entry = pure_files[qi]
+        if verbose {
+            std.sys.Stdio.eprintln("[lint-rt] auditing pure ${entry.rel}")
+        }
+        let file_errs = check_pure_source_opts(entry.src, entry.rel, table, false, strict)
+        let ei = 0u64
+        while ei < file_errs.len() {
+            errors.push(file_errs[ei].clone())
+            ei = ei + 1u64
+        }
+        qi = qi + 1u64
+    }
+
+    // 2. Workspace-wide Blood 0.0.26 RT traps
+    let all_dirs: [str; 2] = [path_join(root, "packages"), path_join(root, "examples")]
+    let ws_files_count = 0u64
+    let di = 0u64
+    while di < 2u64 {
+        let base = all_dirs[di]
+        if is_dir(base) {
+            let bfiles = walk_blood_files_sorted(base)
+            let fi = 0u64
+            while fi < bfiles.len() {
+                let bf = bfiles[fi]
+                if path_filename(bf) == "package.blood" {
+                    fi = fi + 1u64
+                    continue
+                }
+                ws_files_count = ws_files_count + 1u64
+                let rel = display_rel_path(root, bf)
+                if verbose {
+                    std.sys.Stdio.eprintln("[lint-rt] auditing workspace ${rel}")
+                }
+                match read_text_opt(bf) {
+                    .Some(src) => {
+                        let ws_errs = check_workspace_source(src, rel)
+                        let ei = 0u64
+                        while ei < ws_errs.len() {
+                            errors.push(ws_errs[ei].clone())
+                            ei = ei + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                fi = fi + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+
+    let code = if errors.is_empty() { 0i32 } else { 1i32 }
+    LintReport {
+        exit_code: code
+        packages_audited: pure_pkgs.len()
+        files_audited: pure_files.len() + ws_files_count
+        workspace_mode: true
+        errors: move errors
+        fatal_error: ""
+    }
+}
+
+priv fn format_report_json(rep: LintReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"ok\":")
+    b.push_str(if rep.exit_code == 0i32 { "true" } else { "false" })
+    b.push_str(",\"packages\":")
+    b.push_u64(rep.packages_audited)
+    b.push_str(",\"files\":")
+    b.push_u64(rep.files_audited)
+    if !rep.fatal_error.is_empty() {
+        b.push_str(",\"error\":")
+        b.push_str(json_escape(rep.fatal_error))
+    }
+    b.push_str(",\"violations\":[")
+    let i = 0u64
+    while i < rep.errors.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_escape(rep.errors[i]))
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn print_report(rep: LintReport, as_json: bool) -> i32 needs { std.sys.Stdio } {
+    if as_json {
+        println_out(format_report_json(rep))
+        return rep.exit_code
+    }
+    if !rep.fatal_error.is_empty() {
+        std.sys.Stdio.eprintln("lint-rt FAILED: ${rep.fatal_error}")
+        return rep.exit_code
+    }
+    if !rep.errors.is_empty() {
+        std.sys.Stdio.eprintln("lint-rt FAILED:")
+        let i = 0u64
+        while i < rep.errors.len() {
+            std.sys.Stdio.eprintln("  - ${rep.errors[i]}")
+            i = i + 1u64
+        }
+        return rep.exit_code
+    }
+    if rep.workspace_mode {
+        println_out("lint-rt OK: audited ${std.text.show(rep.packages_audited)} pure DSP packages + workspace Blood sources (0 violations)")
+    } else {
+        println_out("lint-rt OK: audited ${std.text.show(rep.packages_audited)} package(s), ${std.text.show(rep.files_audited)} Blood source file(s) (0 violations)")
+    }
+    0i32
+}
+
+// ============================================================================
+// 7. Built-In Deterministic Self-Test Suite (--self-test)
+// ============================================================================
+
+priv struct SelfTestCase {
+    pub name: str
+    pub src: str
+    pub expect_pass: bool
+}
+
+priv fn build_self_test_cases() -> Vec<SelfTestCase> {
+    let cases = Vec.with_capacity<SelfTestCase>(40u64)
+
+    // Required Issue #10 cases (1:1 with tools/lint_rt.py)
+    cases.push(SelfTestCase {
+        name: "bare_struct_channel_pass"
+        src: r#"pub struct Channel { pub gain: f32 }"#
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "qualified_sync_channel_fail"
+        src: r#"let c = std.sync.Channel.new()"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "qualified_sync_mutex_fail"
+        src: r#"let m = std.sync.Mutex.new(0)"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "vec_with_capacity_in_tick_fail"
+        src: r#"pub fn Foo.tick(mut self) { let v = Vec.with_capacity<f32>(4u64) }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "clean_step_pass"
+        src: r#"pub fn Foo.step(mut self, x: f32) -> f32 { x * 0.5f32 }"#
+        expect_pass: true
+    })
+
+    // Bare identifier / comment / string edge cases
+    cases.push(SelfTestCase {
+        name: "bare_channel_strip_and_mutex_ident_pass"
+        src: "pub struct ChannelStrip { pub gain: f32 }\npub fn channel(x: f32) -> f32 { x }\npub struct MutexFree { pub v: u32 }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "multiline_block_comment_pass"
+        src: "/* std.sync.Mutex.new(0)\n   std.sync.Channel.new()\n   std.sync.Barrier.new(2) */\npub fn ok() -> i32 { 0 }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "qualified_sync_in_string_pass"
+        src: r#"pub fn info() -> str { "avoid std.sync.Mutex and std.sync.Channel" }"#
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "qualified_sync_barrier_fail"
+        src: r#"let b = std.sync.Barrier.new(2u64)"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "use_sync_mutex_fail"
+        src: r#"use std.sync.Mutex"#
+        expect_pass: false
+    })
+
+    // RT allocation checks: Vec, push, Box, std.hot, string interpolation, @budget
+    cases.push(SelfTestCase {
+        name: "vec_new_in_process_fail"
+        src: r#"pub fn Dsp.process(mut self) { let v = Vec.new<f32>() }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "vec_filled_in_render_stereo_fail"
+        src: r#"pub fn Synth.render_stereo(mut self) { let v = Vec.filled<f32>(64u64, 0.0f32) }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "vec_push_in_step_fail"
+        src: r#"pub fn Foo.step(mut v: Vec<f32>, x: f32) { v.push(x) }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "delayline_push_in_tick_pass"
+        src: "pub struct Fx { pub dly: blood_dsp_core.delay.DelayLine }\npub fn Fx.tick(mut fx: Fx, x: f32) { fx.dly.push(x) }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "vec_of_delayline_push_without_index_fail"
+        src: "pub struct Fx { pub delays: Vec<blood_dsp_core.delay.DelayLine> }\npub fn Fx.tick(mut fx: Fx, d: blood_dsp_core.delay.DelayLine) { fx.delays.push(d) }"
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "vec_of_delayline_indexed_push_pass"
+        src: "pub struct Fx { pub delays: Vec<blood_dsp_core.delay.DelayLine> }\npub fn Fx.tick(mut fx: Fx, x: f32) { fx.delays[0].push(x) }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "call_expr_push_in_tick_fail"
+        src: r#"pub fn Fx.tick(mut self, x: f32) { get_vec().push(x) }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "return_delayline_push_in_tick_pass"
+        src: "pub struct Fx { pub dly: blood_dsp_core.delay.DelayLine }\npub fn Fx.tick(mut fx: Fx, x: f32) { return fx.dly.push(x) }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "string_interp_braced_in_process_fail"
+        src: r#"pub fn Foo.process(mut self, x: f32) -> f32 { let s = "x=${x}"; x }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "string_interp_bare_in_tick_fail"
+        src: r#"pub fn Foo.tick(mut self, x: f32) -> f32 { let s = "x=$x"; x }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "escaped_dollar_in_step_pass"
+        src: r#"pub fn Foo.step(mut self, x: f32) -> f32 { let s = "cost $$10"; x }"#
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "raw_string_braces_in_step_pass"
+        src: r#"pub fn Foo.step(mut self, x: f32) -> f32 { let s = r"${not_interp}"; x }"#
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "budget_zero_helper_box_new_fail"
+        src: "@budget(max_heap_allocs: 0, max_buffer_copies: 0)\npub fn helper() { let b = Box.new(1i32) }"
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "try_box_new_in_process_sample_fail"
+        src: r#"pub fn Audio.process_sample(mut self) { let h = std.hot.try_box_new(1i32) }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "allow_alloc_line_opt_out_pass"
+        src: "pub fn Foo.tick(mut self) {\n    let v = Vec.new<f32>() // lint-rt: allow-alloc\n}"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "allow_alloc_fn_opt_out_pass"
+        src: "// lint-rt: allow-alloc\npub fn NonRt.step(mut self) { let v = Vec.new<f32>() }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "non_rt_setup_alloc_pass"
+        src: r#"pub fn Foo.prepare(mut self) { let v = Vec.with_capacity<f32>(128u64); v.push(0.0f32) }"#
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "claimed_nested_tuple_fail"
+        src: r#"match x { .Claimed((a, b)) => a }"#
+        expect_pass: false
+    })
+
+    // Extended coverage: nested block comments, brace sync imports, box_retire,
+    // @export, .clone(), Map/Set/Bytes, std.sys.*, std.os.*
+    cases.push(SelfTestCase {
+        name: "nested_block_comment_pass"
+        src: "/* outer /* std.sync.Mutex.new(0) */ still comment */\npub fn ok() -> i32 { 0 }"
+        expect_pass: true
+    })
+    cases.push(SelfTestCase {
+        name: "use_sync_brace_mutex_fail"
+        src: r#"use std.sync.{Mutex, AtomicU32}"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "box_retire_fail"
+        src: r#"pub fn clean() { std.hot.box_retire(k) }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "export_attr_in_pure_fail"
+        src: "@export(\"foo\")\npub fn foo() {}"
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "clone_in_rt_fail"
+        src: r#"pub fn Foo.process(mut self, s: str) { let t = s.clone() }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "map_new_in_rt_fail"
+        src: "@budget(max_heap_allocs: 0)\npub fn rt_map() { let m = Map.new<str, i32>() }"
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "set_new_in_rt_fail"
+        src: r#"pub fn Foo.tick(mut self) { let s = Set.new<u32>() }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "bytes_new_in_rt_fail"
+        src: r#"pub fn Foo.tick(mut self) { let b = std.bytes.Bytes.new() }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "std_sys_in_rt_fail"
+        src: r#"pub fn Foo.tick(mut self) { let _ = std.sys.Fs.exists("a") }"#
+        expect_pass: false
+    })
+    cases.push(SelfTestCase {
+        name: "std_os_in_rt_fail"
+        src: r#"pub fn Foo.tick(mut self) { let _ = std.os.args() }"#
+        expect_pass: false
+    })
+
+    move cases
+}
+
+/// Runs deterministic built-in self-tests covering all positive & negative lint-rt fixtures.
+pub fn run_lint_rt_self_test() -> i32 needs { std.sys.Stdio } {
+    run_lint_rt_self_test_mode(false)
+}
+
+priv fn run_lint_rt_self_test_mode(as_json: bool) -> i32 needs { std.sys.Stdio } {
+    let cases = build_self_test_cases()
+    let failed = 0u64
+    let failures = Vec.new<str>()
+
+    let i = 0u64
+    while i < cases.len() {
+        let c = cases[i]
+        let label = "<self-test:${c.name}>"
+        let table = FieldTable.new()
+        collect_struct_fields(c.src, label, mut table)
+        let errs = check_pure_source(c.src, label, table, true)
+        let passed = errs.is_empty() == c.expect_pass
+        if !passed {
+            failed = failed + 1u64
+            let want = if c.expect_pass { "PASS" } else { "FAIL" }
+            let got = if errs.is_empty() { "PASS" } else { "FAIL (${std.text.show(errs.len())} err: ${errs[0u64]})" }
+            let msg = "FAIL [${c.name}]: expected ${want}, got ${got}"
+            failures.push(msg.clone())
+            if !as_json {
+                std.sys.Stdio.eprintln("  ${msg}")
+            }
+        }
+        i = i + 1u64
+    }
+
+    let total = cases.len()
+    if as_json {
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str("{\"ok\":")
+        b.push_str(if failed == 0u64 { "true" } else { "false" })
+        b.push_str(",\"self_test\":true,\"passed\":")
+        b.push_u64(total - failed)
+        b.push_str(",\"total\":")
+        b.push_u64(total)
+        b.push_str(",\"failures\":[")
+        let fi = 0u64
+        while fi < failures.len() {
+            if fi > 0u64 { b.push_byte(44u8) }
+            b.push_str(json_escape(failures[fi]))
+            fi = fi + 1u64
+        }
+        b.push_str("]}")
+        println_out(b.to_str() ?? "{}")
+        return if failed == 0u64 { 0i32 } else { 1i32 }
+    }
+
+    if failed > 0u64 {
+        std.sys.Stdio.eprintln("lint-rt --self-test FAILED: ${std.text.show(failed)}/${std.text.show(total)} cases failed")
+        return 1i32
+    }
+
+    println_out("lint-rt --self-test OK: ${std.text.show(total)}/${std.text.show(total)} cases passed")
+    0i32
+}
+
+// ============================================================================
+// 8. Public CLI Entrypoints
+// ============================================================================
+
+/// Audits the given file/directory paths and prints human-readable results.
+/// Returns 0 on pass, 1 on RT violations, 2 on missing path.
+pub fn lint_rt_paths(paths: [str], verbose: bool) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let rep = audit_paths_report(paths, verbose, false)
+    print_report(rep, false)
+}
+
+priv fn lint_rt_usage() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("Usage: blood-dsp lint-rt [options] [paths...]\n\n")
+    b.push_str("Static Layer-4 Real-Time safety linter for Blood DSP packages.\n\n")
+    b.push_str("Options:\n")
+    b.push_str("  --self-test      Run built-in positive/negative regression fixtures\n")
+    b.push_str("  -v, --verbose    Print each manifest and source file audited\n")
+    b.push_str("  --strict         Disallow `// lint-rt: allow-alloc` opt-outs and require package.blood\n")
+    b.push_str("  --json           Emit machine-readable JSON report to stdout\n")
+    b.push_str("  -h, --help       Show this help message\n")
+    b.to_str() ?? ""
+}
+
+/// CLI entrypoint for `blood-dsp lint-rt`.
+pub fn cmd_lint_rt(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let self_test = false
+    let verbose = false
+    let strict = false
+    let as_json = false
+    let target_args = Vec.new<str>()
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out(lint_rt_usage())
+            return 0i32
+        } else if a == "--self-test" {
+            self_test = true
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+        } else if a == "--strict" {
+            strict = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("lint-rt: unknown option '${a}'\n${lint_rt_usage()}")
+            return 2i32
+        } else {
+            target_args.push(a.clone())
+        }
+        i = i + 1u64
+    }
+
+    if self_test {
+        return run_lint_rt_self_test_mode(as_json)
+    }
+
+    if !target_args.is_empty() {
+        let rep = audit_paths_report(target_args.view_of(), verbose, strict)
+        return print_report(rep, as_json)
+    }
+
+    // Default mode when no positional paths are provided:
+    //   1. If CWD itself is a standalone Blood package (has `package.blood` and is not repo root), audit CWD.
+    //   2. Else if inside the Blood DSP framework repo, audit all 18 pure DSP packages + workspace sources.
+    //   3. Else audit CWD.
+    let cwd = resolve_abs(".")
+    let root = resolve_sdk_root()
+    if is_file(path_join(cwd, "package.blood")) && cwd != root {
+        let cur = Vec.with_capacity<str>(1u64)
+        cur.push(cwd)
+        let rep = audit_paths_report(cur.view_of(), verbose, strict)
+        return print_report(rep, as_json)
+    }
+
+    if is_framework_repo(root) && is_dir(path_join(path_join(root, "packages"), "blood_dsp_core")) {
+        let rep = audit_framework_repo_report(root, verbose, strict)
+        return print_report(rep, as_json)
+    }
+
+    let cur = Vec.with_capacity<str>(1u64)
+    cur.push(cwd)
+    let rep = audit_paths_report(cur.view_of(), verbose, strict)
+    print_report(rep, as_json)
+}

@@ -1,0 +1,2134 @@
+namespace blood_dsp_cli
+
+// Pure-Blood Cross-Platform Plugin Bundler & Native Format Builder.
+// Replaces:
+//   - `tools/blood_dsp_cli.py` (`cmd_bundle`, `cmd_auv3`, workspace staging)
+//   - `shims/direct_vst3/build_direct_vst3.sh`
+//   - `shims/direct_auv2/build_direct_auv2.sh`
+//   - `shims/auv3/build_auv3.sh`
+//   - `shims/auv3/build_auv3_ios.sh`
+//   - `shims/web/wclap/build_wclap.sh`
+//   - `shims/web/wclap/wasm_ld_wclap.sh` (handled directly via `BLOOD_DSP_WASM_LD_MODE=1` in `main.blood`)
+
+// ============================================================================
+// 1. Workspace Staging & Manifest Resolution
+// ============================================================================
+
+priv fn resolve_manifest_arg(target: str, entry_pkg: str, sdk_root: str) -> Option<str> needs { std.sys.Fs } {
+    let cand = if path_exists(target) { target.clone() } else { path_join(sdk_root, target) }
+    if is_file(cand) { return .Some(resolve_abs(cand)) }
+    if is_dir(cand) {
+        let pj = path_join(cand, "plugin.json")
+        if is_file(pj) { return .Some(resolve_abs(pj)) }
+        if !entry_pkg.is_empty() {
+            let epj = path_join(path_join(cand, entry_pkg), "plugin.json")
+            if is_file(epj) { return .Some(resolve_abs(epj)) }
+        }
+    }
+    .None
+}
+
+priv fn parse_package_name_and_deps(pkg_dir: str) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    let pb = path_join(pkg_dir, "package.blood")
+    if !is_file(pb) { return .None }
+    let text = try { std.sys.Fs.read_text(pb)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed => return .None
+    }
+    let pkg_name = ""
+    let deps = Vec.new<str>()
+    let lines = text.lines()
+    let in_deps = false
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("deps:") || ln.contains("deps: [") { in_deps = true }
+        if in_deps && ln.starts_with("]") { in_deps = false }
+        if ln.contains("name:") {
+            match extract_quoted_after(ln, "name:") {
+                .Some(nm) => {
+                    if !in_deps && pkg_name.is_empty() {
+                        pkg_name = nm
+                    } else if in_deps {
+                        deps.push(nm)
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    if pkg_name.is_empty() { .None } else { .Some((move pkg_name, move deps)) }
+}
+
+priv fn extract_quoted_after(line: str, needle: str) -> Option<str> {
+    let pos = try { line.find(needle)? } catch { std.NotFound => return .None }
+    let start = pos + needle.len()
+    let q1 = try { line.find_from("\"", start)? } catch { std.NotFound => return .None }
+    let q2 = try { line.find_from("\"", q1 + 1u64)? } catch { std.NotFound => return .None }
+    .Some(line[(q1 + 1u64)..q2].clone())
+}
+
+/// Rewrites `source: .Git { ... }` / `source: .Path { ... }` on SDK `blood_dsp_*` deps
+/// inside a staged workspace copy so they resolve cleanly to the staged workspace members.
+priv fn rewrite_staged_sdk_deps(pb_path: str, sdk_pkgs: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_file(pb_path) { return }
+    let text = try { std.sys.Fs.read_text(pb_path)? } catch {
+        std.sys.IoError { .. } => return
+        std.Malformed => return
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let dep_pos = try { text.find_from("Dep", i)? } catch { std.NotFound => n }
+        if dep_pos >= n {
+            out.push_str(text[i..n])
+            break
+        }
+        // Ensure word boundary + '{'
+        let brace = try { text.find_from("{", dep_pos + 3u64)? } catch { std.NotFound => n }
+        let only_ws = brace < n
+        let k = dep_pos + 3u64
+        while only_ws && k < brace {
+            let c = text.byte(k)
+            if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { only_ws = false }
+            k = k + 1u64
+        }
+        if !only_ws {
+            out.push_str(text[i..(dep_pos + 3u64)])
+            i = dep_pos + 3u64
+            continue
+        }
+        out.push_str(text[i..dep_pos])
+        // Match balanced braces for Dep { ... }
+        let depth = 0i32
+        let j = brace
+        while j < n {
+            let ch = text.byte(j)
+            if ch == 123u8 { depth = depth + 1i32 }
+            else if ch == 125u8 {
+                depth = depth - 1i32
+                if depth == 0i32 { j = j + 1u64; break }
+            }
+            j = j + 1u64
+        }
+        let block = text[dep_pos..j]
+        let is_sdk = match extract_quoted_after(block, "name:") {
+            .Some(nm) => sdk_pkgs.contains(nm)
+            .None => false
+        }
+        if is_sdk && block.contains("source:") {
+            // Strip `source: .Git { ... }` or `source: .Path { ... }`
+            let sp = try { block.find("source:")? } catch { std.NotFound => block.len() }
+            let sb = try { block.find_from("{", sp)? } catch { std.NotFound => block.len() }
+            if sb < block.len() {
+                let d2 = 0i32
+                let sj = sb
+                while sj < block.len() {
+                    let ch = block.byte(sj)
+                    if ch == 123u8 { d2 = d2 + 1i32 }
+                    else if ch == 125u8 {
+                        d2 = d2 - 1i32
+                        if d2 == 0i32 { sj = sj + 1u64; break }
+                    }
+                    sj = sj + 1u64
+                }
+                out.push_str(block[0u64..sp])
+                out.push_str(block[sj..block.len()])
+            } else {
+                out.push_str(block)
+            }
+        } else {
+            out.push_str(block)
+        }
+        i = j
+    }
+    let rewritten = out.to_str() ?? text
+    if rewritten != text {
+        write_text_mode(pb_path, rewritten, 420u32)?
+    }
+}
+
+priv struct StagedWorkspace {
+    pub ws_dir: str
+    pub entry_name: str
+    pub synthesized: bool
+}
+
+priv fn reg_pkg_dir(
+    d: str,
+    overwrite: bool,
+    sdk_names: view Set<str>,
+    mut cand_names: Vec<str>,
+    mut cand_dirs: Vec<str>,
+    mut cand_deps: Vec<Vec<str>>,
+) needs { std.sys.Fs } {
+    if !is_dir(d) { return }
+    match parse_package_name_and_deps(d) {
+        .Some((pname, pdeps)) => {
+            if !sdk_names.contains(pname) {
+                let found_idx = cand_names.len()
+                let ci = 0u64
+                while ci < cand_names.len() {
+                    if cand_names[ci] == pname { found_idx = ci; break }
+                    ci = ci + 1u64
+                }
+                if found_idx == cand_names.len() {
+                    cand_names.push(pname)
+                    cand_dirs.push(resolve_abs(d))
+                    cand_deps.push(move pdeps)
+                } else if overwrite {
+                    cand_dirs[found_idx] = resolve_abs(d)
+                    cand_deps[found_idx] = move pdeps
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn stage_isolated_workspace(
+    sdk_root: str,
+    work_dir: str,
+    manifest_path: str,
+    slug: str,
+    entry_pkg_arg: str,
+    auto_entry: bool,
+) -> StagedWorkspace needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let plugin_dir = path_parent(resolve_abs(manifest_path))
+    let ws_dir = path_join(work_dir, "blood_ws")
+    std.sys.Fs.make_dir_all(ws_dir)?
+
+    let lock_src = path_join(sdk_root, "package.lock")
+    if is_file(lock_src) {
+        copy_file_mode(lock_src, path_join(ws_dir, "package.lock"), 420u32)?
+    }
+
+    // Copy SDK packages (excluding blood_dsp_test)
+    let sdk_dst = path_join(ws_dir, "packages")
+    std.sys.Fs.make_dir_all(sdk_dst)?
+    let sdk_members = Vec.new<str>()
+    let sdk_names = Set.new<str>()
+    let pkg_entries = std.sys.Fs.list(path_join(sdk_root, "packages"))?
+    let pi = 0u64
+    while pi < pkg_entries.len() {
+        let e = pkg_entries[pi]
+        if e.kind == std.sys.FileKind.Dir && e.name != "blood_dsp_test" {
+            let pdir = path_join(path_join(sdk_root, "packages"), e.name)
+            match parse_package_name_and_deps(pdir) {
+                .Some((pname, _)) => {
+                    copy_tree(pdir, path_join(sdk_dst, e.name))?
+                    sdk_members.push("packages/${e.name}")
+                    let _ = sdk_names.insert(pname)
+                }
+                .None => {}
+            }
+        }
+        pi = pi + 1u64
+    }
+
+    // Index candidate local plugin packages (name -> (dir, deps))
+    let cand_names = Vec.new<str>()
+    let cand_dirs = Vec.new<str>()
+    let cand_deps = Vec.new<Vec<str>>()
+
+    reg_pkg_dir(plugin_dir, true, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps)
+    let plugin_pkg_name = match parse_package_name_and_deps(plugin_dir) {
+        .Some((pn, _)) => pn
+        .None => slug.clone()
+    }
+    let parent_dir = path_parent(plugin_dir)
+    if is_dir(parent_dir) {
+        let sibs = try { std.sys.Fs.list(parent_dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        let si = 0u64
+        while si < sibs.len() {
+            if sibs[si].kind == std.sys.FileKind.Dir {
+                reg_pkg_dir(path_join(parent_dir, sibs[si].name), false, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps)
+            }
+            si = si + 1u64
+        }
+    }
+    if !entry_pkg_arg.is_empty() {
+        if is_dir(entry_pkg_arg) { reg_pkg_dir(entry_pkg_arg, true, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps) }
+        let repo_ep = path_join(sdk_root, entry_pkg_arg)
+        if is_dir(repo_ep) { reg_pkg_dir(repo_ep, true, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps) }
+        let ex_root = path_join(sdk_root, "examples")
+        if is_dir(ex_root) {
+            let exs = try { std.sys.Fs.list(ex_root)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+            let ei = 0u64
+            while ei < exs.len() {
+                if exs[ei].kind == std.sys.FileKind.Dir {
+                    reg_pkg_dir(path_join(ex_root, exs[ei].name), false, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps)
+                }
+                ei = ei + 1u64
+            }
+        }
+    }
+
+    let synthesized = false
+    let entry_name = ""
+    if auto_entry {
+        let synth_nm = if !entry_pkg_arg.is_empty() && !entry_pkg_arg.contains("/") && !entry_pkg_arg.contains("\\") {
+            entry_pkg_arg.clone()
+        } else { "${plugin_pkg_name}_entry" }
+        let auto_dir = path_join(path_join(work_dir, "auto_entry"), synth_nm)
+        generate_entry_package(manifest_path, plugin_dir, auto_dir, synth_nm, "../${plugin_pkg_name}")?
+        reg_pkg_dir(auto_dir, true, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps)
+        entry_name = move synth_nm
+        synthesized = true
+    } else if !entry_pkg_arg.is_empty() {
+        if is_dir(entry_pkg_arg) {
+            entry_name = match parse_package_name_and_deps(entry_pkg_arg) { .Some((n, _)) => n, .None => entry_pkg_arg.clone() }
+        } else if is_dir(path_join(sdk_root, entry_pkg_arg)) {
+            entry_name = match parse_package_name_and_deps(path_join(sdk_root, entry_pkg_arg)) { .Some((n, _)) => n, .None => entry_pkg_arg.clone() }
+        } else {
+            entry_name = entry_pkg_arg.clone()
+        }
+    } else {
+        // Check for sibling `<pkg>_entry` or `<slug>_entry`
+        let c1 = "${plugin_pkg_name}_entry"
+        let c2 = "${slug}_entry"
+        let ci = 0u64
+        while ci < cand_names.len() {
+            if cand_names[ci] == c1 || cand_names[ci] == c2 {
+                entry_name = cand_names[ci].clone()
+                break
+            }
+            ci = ci + 1u64
+        }
+        if entry_name.is_empty() {
+            let synth_nm = "${plugin_pkg_name}_entry"
+            let auto_dir = path_join(path_join(work_dir, "auto_entry"), synth_nm)
+            generate_entry_package(manifest_path, plugin_dir, auto_dir, synth_nm, "../${plugin_pkg_name}")?
+            reg_pkg_dir(auto_dir, true, sdk_names, mut cand_names, mut cand_dirs, mut cand_deps)
+            entry_name = move synth_nm
+            synthesized = true
+        }
+    }
+
+    // Compute transitive dependency closure from entry_name
+    let needed = Vec.new<str>()
+    let visited = Set.new<str>()
+    let stack = Vec.new<str>()
+    stack.push(entry_name.clone())
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? ""
+        if cur.is_empty() || visited.contains(cur) || sdk_names.contains(cur) { continue }
+        let idx = cand_names.len()
+        let ci = 0u64
+        while ci < cand_names.len() {
+            if cand_names[ci] == cur { idx = ci; break }
+            ci = ci + 1u64
+        }
+        if idx == cand_names.len() { continue }
+        let _ = visited.insert(cur.clone())
+        needed.push(cur)
+        let di = 0u64
+        while di < cand_deps[idx].len() {
+            stack.push(cand_deps[idx][di].clone())
+            di = di + 1u64
+        }
+    }
+
+    let user_root = path_join(ws_dir, "user_pkgs")
+    std.sys.Fs.make_dir_all(user_root)?
+    let user_members = Vec.new<str>()
+    let ni = 0u64
+    while ni < needed.len() {
+        let pname = needed[ni]
+        let ci = 0u64
+        while ci < cand_names.len() {
+            if cand_names[ci] == pname {
+                let dst = path_join(user_root, pname)
+                copy_tree(cand_dirs[ci], dst)?
+                rewrite_staged_sdk_deps(path_join(dst, "package.blood"), sdk_names)?
+                user_members.push("user_pkgs/${pname}")
+                break
+            }
+            ci = ci + 1u64
+        }
+        ni = ni + 1u64
+    }
+
+    let ws_b = std.bytes.Bytes.with_capacity(2048u64)
+    ws_b.push_str("Workspace {\n    members: [\n")
+    let si = 0u64
+    while si < sdk_members.len() { ws_b.push_str("        \"${sdk_members[si]}\",\n"); si = si + 1u64 }
+    let ui = 0u64
+    while ui < user_members.len() { ws_b.push_str("        \"${user_members[ui]}\",\n"); ui = ui + 1u64 }
+    ws_b.push_str("    ]\n    toolchain: \"${REQUIRED_BLOOD_VERSION}\"\n}\n")
+    write_text_mode(path_join(ws_dir, "workspace.blood"), ws_b.to_str() ?? "", 420u32)?
+
+    StagedWorkspace { ws_dir: move ws_dir, entry_name: move entry_name, synthesized: synthesized }
+}
+
+// ============================================================================
+// 2. Miniaudio Dependency Ensure
+// ============================================================================
+
+priv fn ensure_miniaudio(sdk_root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let dir = path_join(path_join(path_join(sdk_root, "build"), "deps"), "miniaudio")
+    let hdr = path_join(dir, "miniaudio.h")
+    if is_file(hdr) { return dir }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let url = "https://raw.githubusercontent.com/mackron/miniaudio/0.11.21/miniaudio.h"
+    let curl = which("curl") ?? "curl"
+    let args = Vec.new<str>()
+    args.push("-fsSL"); args.push(url); args.push("-o"); args.push(hdr)
+    let _ = run_inherit(curl, args.view_of(), "", .None)
+    dir
+}
+
+// ============================================================================
+// 3. VST3 `moduleinfo.json` + Snapshots Emitter
+// ============================================================================
+
+pub fn write_vst3_moduleinfo_and_snapshots(
+    m: view PluginManifest,
+    modinfo_path: str,
+    bundle_name: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let res_dir = path_parent(modinfo_path)
+    std.sys.Fs.make_dir_all(res_dir)?
+
+    let snap_src = if m.plugins.len() > 0u64 {
+        resolve_manifest_media(m, m.plugins[0].snapshot) ?? (resolve_manifest_media(m, m.plugins[0].icon) ?? "")
+    } else { "" }
+
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\n")
+    b.push_str("  \"Name\": ${json_escape(bundle_name)},\n")
+    b.push_str("  \"Version\": ${json_escape(m.version)},\n")
+    b.push_str("  \"Factory Info\": {\n")
+    b.push_str("    \"Vendor\": ${json_escape(m.vendor)},\n")
+    b.push_str("    \"URL\": ${json_escape(m.url)},\n")
+    b.push_str("    \"E-Mail\": ${json_escape(m.email)},\n")
+    b.push_str("    \"Flags\": {\n")
+    b.push_str("      \"Unicode\": true,\n")
+    b.push_str("      \"Classes Discardable\": false,\n")
+    b.push_str("      \"Component Non Discardable\": false\n")
+    b.push_str("    }\n")
+    b.push_str("  },\n")
+    b.push_str("  \"Classes\": [\n")
+
+    let pi = 0u64
+    while pi < m.plugins.len() {
+        let p = m.plugins[pi]
+        let cid = cid_to_hex_upper(p.vst3_cid)
+        let p_snap = resolve_manifest_media(m, p.snapshot) ?? (resolve_manifest_media(m, p.icon) ?? snap_src.clone())
+        let has_snaps = if !p_snap.is_empty() { write_vst3_snapshots(p_snap, res_dir, cid)? } else { false }
+
+        let raw_cats = p.vst3_features.split("|")
+        let cats = Vec.new<str>()
+        let ci = 0u64
+        while ci < raw_cats.len() {
+            let t = raw_cats[ci].trim()
+            if !t.is_empty() { cats.push(t) }
+            ci = ci + 1u64
+        }
+        if cats.is_empty() { cats.push("Fx") }
+
+        b.push_str("    {\n")
+        b.push_str("      \"CID\": ${json_escape(cid)},\n")
+        b.push_str("      \"Category\": \"Audio Module Class\",\n")
+        b.push_str("      \"Name\": ${json_escape(p.name)},\n")
+        b.push_str("      \"Vendor\": ${json_escape(p.vendor)},\n")
+        b.push_str("      \"Version\": ${json_escape(p.version)},\n")
+        b.push_str("      \"SDKVersion\": \"VST 3.8.1\",\n")
+        b.push_str("      \"Sub Categories\": [")
+        let si = 0u64
+        while si < cats.len() {
+            if si > 0u64 { b.push_str(", ") }
+            b.push_str(json_escape(cats[si]))
+            si = si + 1u64
+        }
+        b.push_str("],\n")
+        b.push_str("      \"Class Flags\": 0,\n")
+        b.push_str("      \"Cardinality\": 2147483647,\n")
+        if has_snaps {
+            b.push_str("      \"Snapshots\": [\n")
+            b.push_str("        {\n          \"Scale Factor\": 1.0,\n          \"Path\": \"Contents/Resources/Snapshots/${cid}_snapshot.png\"\n        },\n")
+            b.push_str("        {\n          \"Scale Factor\": 2.0,\n          \"Path\": \"Contents/Resources/Snapshots/${cid}_snapshot_2.0x.png\"\n        }\n")
+            b.push_str("      ]\n")
+        } else {
+            b.push_str("      \"Snapshots\": []\n")
+        }
+        if pi + 1u64 < m.plugins.len() { b.push_str("    },\n") } else { b.push_str("    }\n") }
+        pi = pi + 1u64
+    }
+    b.push_str("  ]\n}\n")
+    write_text_mode(modinfo_path, b.to_str() ?? "{}", 420u32)?
+}
+
+priv fn codesign_macos(path: str, entitlements: str) -> i32 needs { std.sys.Process, std.sys.Stdio } {
+    if !is_macos() { return 0i32 }
+    let a = Vec.new<str>()
+    a.push("--force"); a.push("--sign"); a.push("-")
+    if !entitlements.is_empty() { a.push("--entitlements"); a.push(entitlements.clone()) }
+    a.push("--timestamp=none"); a.push(path.clone())
+    run_inherit("codesign", a.view_of(), "", .None)
+}
+
+priv fn pkg_config_words(flag: str, pkgs: [str]) -> Vec<str> needs { std.sys.Process } {
+    let a = Vec.new<str>()
+    a.push(flag.clone())
+    let i = 0u64
+    while i < pkgs.len() { a.push(pkgs[i].clone()); i = i + 1u64 }
+    let (rc, stdout, _) = run_capture("pkg-config", a.view_of(), "", .None)
+    let out = Vec.new<str>()
+    if rc != 0i32 { return move out }
+    let parts = stdout.trim().split(" ")
+    let j = 0u64
+    while j < parts.len() {
+        let t = parts[j].trim()
+        if !t.is_empty() { out.push(t) }
+        j = j + 1u64
+    }
+    move out
+}
+
+priv fn c_hdr_macro(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn push_win_blood_rt_libs_msvc(mut libs: Vec<str>) {
+    libs.push("kernel32.lib")
+    libs.push("synchronization.lib")
+    libs.push("bcrypt.lib")
+    libs.push("ws2_32.lib")
+    libs.push("legacy_stdio_definitions.lib")
+}
+
+priv fn push_win_blood_rt_libs_clang(mut a: Vec<str>) {
+    a.push("-lkernel32")
+    a.push("-lsynchronization")
+    a.push("-lbcrypt")
+    a.push("-lws2_32")
+    a.push("-llegacy_stdio_definitions")
+}
+
+// ============================================================================
+// 4. Direct Zero-C++ VST3 Builder (macOS, Windows, Linux — replaces build_direct_vst3.sh)
+// ============================================================================
+
+pub fn build_direct_vst3_bundle(
+    sdk_root: str,
+    work_dir: str,
+    m: view PluginManifest,
+    profile_hdr: str,
+    name: str,
+    rt_prefix: str,
+    core_lib: str,
+    out_dir: str,
+    use_gui: bool,
+    blood_cc: str,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let p0 = m.plugins[0]
+    let bundle = path_join(out_dir, "${name}.vst3")
+    let res_dir = path_join(path_join(bundle, "Contents"), "Resources")
+    let has_key = staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+    let has_hw_midi = staticlib_has_symbol(core_lib, "blood_dsp_v1_hw_sync_ports")
+
+    try {
+        std.sys.Fs.make_dir_all(res_dir)?
+        if use_gui {
+            emit_default_fonts_header(sdk_root, path_join(work_dir, "blood_default_fonts.h"))?
+            emit_plugin_assets_header(path_join(work_dir, "blood_plugin_assets.h"), m.path)?
+        }
+
+        if is_macos() {
+            let macos_dir = path_join(path_join(bundle, "Contents"), "MacOS")
+            std.sys.Fs.make_dir_all(macos_dir)?
+            let bin = path_join(macos_dir, name)
+            let a = Vec.new<str>()
+            if use_gui {
+                a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-fobjc-arc"); a.push("-bundle")
+                a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                a.push("-DBLOOD_VST3_EMAIL=\"${m.email}\"")
+                a.push("-DBLOOD_DIRECT_VST3_HAS_GUI=1"); a.push("-DBLOOD_UI_METAL=1")
+                a.push(if has_key { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" })
+                a.push("-I"); a.push(work_dir.clone())
+                a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/direct_vst3"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+                if has_hw_midi {
+                    a.push("-DBLOOD_PLUGIN_HW_MIDI=1")
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/midi_hw"))
+                }
+                a.push(path_join(sdk_root, "shims/direct_vst3/direct_vst3_shim.c"))
+                a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_macos.m"))
+                a.push(path_join(sdk_root, "shims/ui_native/blood_ui_macos.m"))
+                a.push(path_join(sdk_root, "shims/ui_native/blood_ui_metal.m"))
+                if has_hw_midi { a.push(path_join(sdk_root, "shims/midi_hw/blood_midi_hw_macos.m")) }
+                a.push(core_lib.clone())
+                a.push("-framework"); a.push("Cocoa"); a.push("-framework"); a.push("CoreGraphics")
+                a.push("-framework"); a.push("CoreText"); a.push("-framework"); a.push("Metal")
+                a.push("-framework"); a.push("QuartzCore"); a.push("-framework"); a.push("ImageIO")
+                if has_hw_midi {
+                    a.push("-framework"); a.push("CoreMIDI"); a.push("-framework"); a.push("CoreFoundation")
+                    a.push("-framework"); a.push("UniformTypeIdentifiers")
+                }
+                a.push("-lpthread"); a.push("-lm")
+                a.push("-Wl,-exported_symbol,_GetPluginFactory")
+                a.push("-Wl,-exported_symbol,_bundleEntry")
+                a.push("-Wl,-exported_symbol,_bundleExit")
+                a.push("-o"); a.push(bin)
+            } else {
+                a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-bundle")
+                a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                a.push("-DBLOOD_VST3_EMAIL=\"${m.email}\"")
+                a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/direct_vst3"))
+                a.push(path_join(sdk_root, "shims/direct_vst3/direct_vst3_shim.c"))
+                a.push(core_lib.clone()); a.push("-lpthread"); a.push("-lm")
+                a.push("-Wl,-exported_symbol,_GetPluginFactory")
+                a.push("-Wl,-exported_symbol,_bundleEntry")
+                a.push("-Wl,-exported_symbol,_bundleExit")
+                a.push("-o"); a.push(bin)
+            }
+            print_cmd_line(blood_cc, a.view_of())
+            let rc = run_inherit(blood_cc, a.view_of(), "", .None)
+            if rc != 0i32 { return rc }
+
+            write_text_mode(path_join(path_join(bundle, "Contents"), "PkgInfo"), "BNDL????", 420u32)?
+            let icon_line = match resolve_manifest_media(m, p0.icon) {
+                .Some(ip) => {
+                    write_icns_from_file(ip, path_join(res_dir, "AppIcon.icns"))?
+                    "    <key>CFBundleIconFile</key><string>AppIcon</string>\n"
+                }
+                .None => ""
+            }
+            let pl = std.bytes.Bytes.with_capacity(768u64)
+            pl.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            pl.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+            pl.push_str("<plist version=\"1.0\">\n<dict>\n")
+            pl.push_str("    <key>CFBundleDevelopmentRegion</key><string>en</string>\n")
+            pl.push_str("    <key>CFBundleExecutable</key><string>${xml_escape(name)}</string>\n")
+            pl.push_str(icon_line)
+            pl.push_str("    <key>CFBundleIdentifier</key><string>${xml_escape(p0.id)}.direct.vst3</string>\n")
+            pl.push_str("    <key>CFBundleName</key><string>${xml_escape(name)}</string>\n")
+            pl.push_str("    <key>CFBundlePackageType</key><string>BNDL</string>\n")
+            pl.push_str("    <key>CFBundleShortVersionString</key><string>${xml_escape(p0.version)}</string>\n")
+            pl.push_str("    <key>CFBundleVersion</key><string>1</string>\n")
+            pl.push_str("    <key>CFBundleSignature</key><string>????</string>\n")
+            pl.push_str("</dict>\n</plist>\n")
+            write_text_mode(path_join(path_join(bundle, "Contents"), "Info.plist"), pl.to_str() ?? "", 420u32)?
+            write_vst3_moduleinfo_and_snapshots(m, path_join(res_dir, "moduleinfo.json"), name)?
+            let cs = codesign_macos(bundle, "")
+            if cs != 0i32 { return cs }
+            println_out("[OK] Direct Pure-C11 VST3 built: ${bundle}")
+            return 0i32
+        }
+
+        if is_windows() {
+            let (win_cc, is_msvc) = find_win_compiler(blood_cc)
+            let arch_dir = path_join(path_join(bundle, "Contents"), vst3_arch_dir())
+            std.sys.Fs.make_dir_all(arch_dir)?
+            let vst3_bin = path_join(arch_dir, "${name}.vst3")
+            let hdr_c = c_hdr_macro(profile_hdr)
+            if is_msvc {
+                let objs = Vec.new<str>()
+                let shim_obj = path_join(work_dir, "direct_vst3_shim.obj")
+                let c_cmd = Vec.new<str>()
+                c_cmd.push("/nologo"); c_cmd.push("/c"); c_cmd.push("/MD"); c_cmd.push("/std:c11"); c_cmd.push("/O2"); c_cmd.push("/W3"); c_cmd.push("/WX")
+                c_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                c_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                c_cmd.push("/DBLOOD_VST3_EMAIL=\"${m.email}\"")
+                c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/include"))
+                c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/direct_vst3"))
+                if use_gui {
+                    c_cmd.push("/DBLOOD_DIRECT_VST3_HAS_GUI=1")
+                    c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/clap_entry"))
+                }
+                c_cmd.push(path_join(sdk_root, "shims/direct_vst3/direct_vst3_shim.c"))
+                c_cmd.push("/Fo:${shim_obj}")
+                let rc0 = run_inherit(win_cc, c_cmd.view_of(), "", .None)
+                if rc0 != 0i32 { return rc0 }
+                objs.push(shim_obj)
+
+                let libs = Vec.new<str>()
+                push_win_blood_rt_libs_msvc(mut libs)
+                if use_gui {
+                    let ui_obj = path_join(work_dir, "vst3_ui_win32.obj")
+                    let gui_obj = path_join(work_dir, "vst3_gui_win32.obj")
+                    let u_cmd = Vec.new<str>()
+                    u_cmd.push("/nologo"); u_cmd.push("/c"); u_cmd.push("/MD"); u_cmd.push("/std:c++17"); u_cmd.push("/O2"); u_cmd.push("/W3"); u_cmd.push("/WX"); u_cmd.push("/EHsc")
+                    u_cmd.push("/I"); u_cmd.push(work_dir.clone())
+                    u_cmd.push("/I"); u_cmd.push(path_join(sdk_root, "shims/include"))
+                    u_cmd.push("/I"); u_cmd.push(path_join(sdk_root, "shims/ui_native"))
+                    u_cmd.push(path_join(sdk_root, "shims/ui_native/blood_ui_win32.cpp"))
+                    u_cmd.push("/Fo:${ui_obj}")
+                    let rc1 = run_inherit(win_cc, u_cmd.view_of(), "", .None)
+                    if rc1 != 0i32 { return rc1 }
+
+                    let g_cmd = Vec.new<str>()
+                    g_cmd.push("/nologo"); g_cmd.push("/c"); g_cmd.push("/MD"); g_cmd.push("/std:c++17"); g_cmd.push("/O2"); g_cmd.push("/W3"); g_cmd.push("/WX"); g_cmd.push("/EHsc")
+                    g_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                    g_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                    if has_key { g_cmd.push("/DBLOOD_UI_KEY_INPUT=1") }
+                    g_cmd.push("/I"); g_cmd.push(work_dir.clone())
+                    g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/include"))
+                    g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/ui_native"))
+                    g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/clap_entry"))
+                    g_cmd.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                    g_cmd.push("/Fo:${gui_obj}")
+                    let rc2 = run_inherit(win_cc, g_cmd.view_of(), "", .None)
+                    if rc2 != 0i32 { return rc2 }
+
+                    objs.push(ui_obj); objs.push(gui_obj)
+                    libs.push("user32.lib"); libs.push("gdi32.lib"); libs.push("d2d1.lib")
+                    libs.push("dwrite.lib"); libs.push("ole32.lib"); libs.push("windowscodecs.lib")
+                }
+                let l_cmd = Vec.new<str>()
+                l_cmd.push("/nologo"); l_cmd.push("/MD"); l_cmd.push("/LD")
+                let oi = 0u64; while oi < objs.len() { l_cmd.push(objs[oi].clone()); oi = oi + 1u64 }
+                l_cmd.push(core_lib.clone())
+                let li = 0u64; while li < libs.len() { l_cmd.push(libs[li].clone()); li = li + 1u64 }
+                l_cmd.push("/Fe:${vst3_bin}")
+                l_cmd.push("/link"); l_cmd.push("/IMPLIB:${path_join(work_dir, "${name}_vst3.lib")}")
+                let rcl = run_inherit(win_cc, l_cmd.view_of(), "", .None)
+                if rcl != 0i32 { return rcl }
+            } else {
+                let a = Vec.new<str>()
+                a.push("-O2"); a.push("-fms-runtime-lib=dll"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-shared")
+                a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                a.push("-DBLOOD_VST3_EMAIL=\"${m.email}\"")
+                a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/direct_vst3"))
+                a.push(path_join(sdk_root, "shims/direct_vst3/direct_vst3_shim.c"))
+                if use_gui {
+                    a.push("-DBLOOD_DIRECT_VST3_HAS_GUI=1")
+                    if has_key { a.push("-DBLOOD_UI_KEY_INPUT=1") }
+                    a.push("-I"); a.push(work_dir.clone())
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+                    a.push(path_join(sdk_root, "shims/ui_native/blood_ui_win32.cpp"))
+                    a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                }
+                a.push(core_lib.clone())
+                push_win_blood_rt_libs_clang(mut a)
+                if use_gui {
+                    a.push("-luser32"); a.push("-lgdi32"); a.push("-ld2d1")
+                    a.push("-ldwrite"); a.push("-lole32"); a.push("-lwindowscodecs")
+                }
+                a.push("-o"); a.push(vst3_bin)
+                let rc = run_inherit(win_cc, a.view_of(), "", .None)
+                if rc != 0i32 { return rc }
+            }
+            write_vst3_moduleinfo_and_snapshots(m, path_join(res_dir, "moduleinfo.json"), name)?
+            println_out("[OK] Direct VST3 built: ${bundle}")
+            return 0i32
+        }
+
+        // Linux VST3
+        let arch_dir = path_join(path_join(bundle, "Contents"), vst3_arch_dir())
+        std.sys.Fs.make_dir_all(arch_dir)?
+        let vst3_so = path_join(arch_dir, "${name}.so")
+        let a = Vec.new<str>()
+        a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-shared"); a.push("-fPIC")
+        a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+        a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+        a.push("-DBLOOD_VST3_EMAIL=\"${m.email}\"")
+        a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+        a.push("-I"); a.push(path_join(sdk_root, "shims/direct_vst3"))
+        a.push(path_join(sdk_root, "shims/direct_vst3/direct_vst3_shim.c"))
+        let extra_libs = Vec.new<str>()
+        if use_gui {
+            let pkgs: [str; 3] = ["x11", "cairo", "pangocairo"]
+            let cflags = pkg_config_words("--cflags", pkgs)
+            let glibs = pkg_config_words("--libs", pkgs)
+            a.push("-DBLOOD_DIRECT_VST3_HAS_GUI=1")
+            if has_key { a.push("-DBLOOD_UI_KEY_INPUT=1") }
+            a.push("-I"); a.push(work_dir.clone())
+            a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+            a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+            let fi = 0u64; while fi < cflags.len() { a.push(cflags[fi].clone()); fi = fi + 1u64 }
+            a.push(path_join(sdk_root, "shims/ui_native/blood_ui_linux.c"))
+            a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_linux.c"))
+            let gi = 0u64; while gi < glibs.len() { extra_libs.push(glibs[gi].clone()); gi = gi + 1u64 }
+            // GLib/GObject/Pango register static process-global types and must never be unloaded by host dlclose()
+            extra_libs.push("-Wl,-z,nodelete")
+        }
+        a.push(core_lib.clone())
+        let ei = 0u64; while ei < extra_libs.len() { a.push(extra_libs[ei].clone()); ei = ei + 1u64 }
+        a.push("-lpthread"); a.push("-lm"); a.push("-ldl")
+        a.push("-o"); a.push(vst3_so)
+        print_cmd_line(blood_cc, a.view_of())
+        let rc = run_inherit(blood_cc, a.view_of(), "", .None)
+        if rc != 0i32 { return rc }
+        write_vst3_moduleinfo_and_snapshots(m, path_join(res_dir, "moduleinfo.json"), name)?
+        println_out("[OK] Direct Linux VST3 built: ${bundle}")
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: I/O error building Direct VST3"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: icon/snapshot image processing failed")
+            1i32
+        }
+    }
+}
+
+// ============================================================================
+// 5. Direct Zero-C++ AUv2 Builder (macOS — replaces build_direct_auv2.sh)
+// ============================================================================
+
+pub fn build_direct_auv2_bundle(
+    sdk_root: str,
+    work_dir: str,
+    m: view PluginManifest,
+    profile_hdr: str,
+    name: str,
+    rt_prefix: str,
+    core_lib: str,
+    out_dir: str,
+    use_gui: bool,
+    subtype_override: str,
+    type_override: str,
+    blood_cc: str,
+) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !is_macos() {
+        std.sys.Stdio.eprintln("ERROR: AUv2 (.component) requires macOS")
+        return 2i32
+    }
+    let p0 = m.plugins[0]
+    let bundle = path_join(out_dir, "${name}.component")
+    let macos_dir = path_join(path_join(bundle, "Contents"), "MacOS")
+    let res_dir = path_join(path_join(bundle, "Contents"), "Resources")
+    let has_key = staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+    let has_hw_midi = staticlib_has_symbol(core_lib, "blood_dsp_v1_hw_sync_ports")
+
+    try {
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        if use_gui {
+            emit_default_fonts_header(sdk_root, path_join(work_dir, "blood_default_fonts.h"))?
+            emit_plugin_assets_header(path_join(work_dir, "blood_plugin_assets.h"), m.path)?
+        }
+
+        let bin = path_join(macos_dir, name)
+        let a = Vec.new<str>()
+        if use_gui {
+            a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-fobjc-arc"); a.push("-bundle")
+            a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+            a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+            a.push("-DBLOOD_DIRECT_AUV2_HAS_GUI=1"); a.push("-DBLOOD_UI_METAL=1")
+            a.push(if has_key { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" })
+            a.push("-I"); a.push(work_dir.clone())
+            a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+            a.push("-I"); a.push(path_join(sdk_root, "shims/direct_auv2"))
+            a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+            a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+            if has_hw_midi {
+                a.push("-DBLOOD_PLUGIN_HW_MIDI=1")
+                a.push("-I"); a.push(path_join(sdk_root, "shims/midi_hw"))
+            }
+            a.push(path_join(sdk_root, "shims/direct_auv2/direct_auv2_shim.c"))
+            a.push(path_join(sdk_root, "shims/direct_auv2/direct_auv2_ui_macos.m"))
+            a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_macos.m"))
+            a.push(path_join(sdk_root, "shims/ui_native/blood_ui_macos.m"))
+            a.push(path_join(sdk_root, "shims/ui_native/blood_ui_metal.m"))
+            if has_hw_midi { a.push(path_join(sdk_root, "shims/midi_hw/blood_midi_hw_macos.m")) }
+            a.push(core_lib.clone())
+            a.push("-Wl,-exported_symbol,_BloodDirectAuv2Factory")
+            a.push("-framework"); a.push("AudioToolbox"); a.push("-framework"); a.push("CoreFoundation")
+            a.push("-framework"); a.push("CoreMIDI"); a.push("-framework"); a.push("Cocoa")
+            a.push("-framework"); a.push("CoreGraphics"); a.push("-framework"); a.push("CoreText")
+            a.push("-framework"); a.push("Metal"); a.push("-framework"); a.push("QuartzCore")
+            a.push("-framework"); a.push("ImageIO")
+            if has_hw_midi { a.push("-framework"); a.push("UniformTypeIdentifiers") }
+            a.push("-lpthread"); a.push("-lm"); a.push("-o"); a.push(bin)
+        } else {
+            a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-bundle")
+            a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+            a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+            a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+            a.push(path_join(sdk_root, "shims/direct_auv2/direct_auv2_shim.c"))
+            a.push(core_lib.clone())
+            a.push("-Wl,-exported_symbol,_BloodDirectAuv2Factory")
+            a.push("-framework"); a.push("AudioToolbox"); a.push("-framework"); a.push("CoreFoundation")
+            a.push("-framework"); a.push("CoreMIDI"); a.push("-lpthread"); a.push("-lm")
+            a.push("-o"); a.push(bin)
+        }
+        print_cmd_line(blood_cc, a.view_of())
+        let rc = run_inherit(blood_cc, a.view_of(), "", .None)
+        if rc != 0i32 { return rc }
+
+        let icon_line = match resolve_manifest_media(m, p0.icon) {
+            .Some(ip) => {
+                write_icns_from_file(ip, path_join(res_dir, "AppIcon.icns"))?
+                "  <key>CFBundleIconFile</key><string>AppIcon</string>\n"
+            }
+            .None => ""
+        }
+
+        let pl = std.bytes.Bytes.with_capacity(2048u64)
+        pl.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        pl.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+        pl.push_str("<plist version=\"1.0\">\n<dict>\n")
+        pl.push_str("  <key>CFBundleDevelopmentRegion</key><string>en</string>\n")
+        pl.push_str("  <key>CFBundleExecutable</key><string>${xml_escape(name)}</string>\n")
+        pl.push_str(icon_line)
+        pl.push_str("  <key>CFBundleIdentifier</key><string>${xml_escape(p0.id)}.direct</string>\n")
+        pl.push_str("  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n")
+        pl.push_str("  <key>CFBundleName</key><string>${xml_escape(p0.name)} Direct</string>\n")
+        pl.push_str("  <key>CFBundlePackageType</key><string>BNDL</string>\n")
+        pl.push_str("  <key>CFBundleShortVersionString</key><string>${xml_escape(p0.version)}</string>\n")
+        pl.push_str("  <key>CFBundleVersion</key><string>1</string>\n")
+        pl.push_str("  <key>AudioComponents</key>\n  <array>\n")
+        let pi = 0u64
+        while pi < m.plugins.len() {
+            let p = m.plugins[pi]
+            let subt = if !subtype_override.is_empty() && m.plugins.len() == 1u64 { subtype_override.clone() } else { p.auv2_subt.clone() }
+            let ty = if !type_override.is_empty() && m.plugins.len() == 1u64 { type_override.clone() } else { p.auv2_type.clone() }
+            pl.push_str("    <dict>\n")
+            pl.push_str("      <key>description</key><string>${xml_escape(p.desc)}</string>\n")
+            pl.push_str("      <key>factoryFunction</key><string>BloodDirectAuv2Factory</string>\n")
+            pl.push_str("      <key>manufacturer</key><string>${xml_escape(p.auv2_manufacturer)}</string>\n")
+            pl.push_str("      <key>name</key><string>${xml_escape(p.vendor)}: ${xml_escape(p.name)} Direct</string>\n")
+            pl.push_str("      <key>sandboxSafe</key><true/>\n")
+            pl.push_str("      <key>subtype</key><string>${xml_escape(subt)}</string>\n")
+            pl.push_str("      <key>type</key><string>${xml_escape(ty)}</string>\n")
+            pl.push_str("      <key>version</key><integer>65536</integer>\n")
+            pl.push_str("    </dict>\n")
+            pi = pi + 1u64
+        }
+        pl.push_str("  </array>\n</dict>\n</plist>\n")
+        write_text_mode(path_join(path_join(bundle, "Contents"), "Info.plist"), pl.to_str() ?? "", 420u32)?
+        let cs = codesign_macos(bundle, "")
+        if cs != 0i32 { return cs }
+        println_out("[OK] Direct C11 AUv2 built: ${bundle}")
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: I/O error building Direct AUv2"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: icon processing failed"); 1i32
+        }
+    }
+}
+
+// ============================================================================
+// 6. Zero-Import WCLAP32 Builder (macOS/Linux/Windows — replaces build_wclap.sh & wasm_ld_wclap.sh)
+// ============================================================================
+
+pub fn build_wclap_one(
+    sdk_root: str,
+    ws_cwd: str,
+    manifest_path: str,
+    name: str,
+    slug: str,
+    pkg: str,
+    rt_prefix: str,
+    out_dir: str,
+    max_memory: str,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    try {
+        let m = load_manifest(manifest_path)?
+        let work_dir = path_join(path_join(path_join(sdk_root, "build"), "wclap"), slug)
+        let bundle_dir = path_join(out_dir, "${name}.wclap")
+        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.Fs.make_dir_all(bundle_dir)?
+
+        let gen_hdr = path_join(work_dir, "${slug}_profile.h")
+        write_text_if_changed(gen_hdr, emit_c_header_from_file(m.path)?)?
+
+        let blood_cc = find_blood_cc()
+        let clang_for_wasm = if is_windows() && to_lower_ascii(path_filename(blood_cc)).starts_with("cl") {
+            which("clang") ?? "C:\\Program Files\\LLVM\\bin\\clang.exe"
+        } else { blood_cc.clone() }
+        let shim_obj = path_join(work_dir, "clap_shim.o")
+
+        let c_args = Vec.new<str>()
+        c_args.push("--target=wasm32-unknown-unknown"); c_args.push("-O2")
+        c_args.push("-ffreestanding"); c_args.push("-fno-builtin"); c_args.push("-std=c11")
+        c_args.push("-Wall"); c_args.push("-Wextra"); c_args.push("-Werror")
+        c_args.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${c_hdr_macro(gen_hdr)}\"")
+        c_args.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+        c_args.push("-I"); c_args.push(path_join(sdk_root, "shims/vendor/clap/include"))
+        c_args.push("-I"); c_args.push(path_join(sdk_root, "shims/include"))
+        c_args.push("-I"); c_args.push(path_join(sdk_root, "shims/clap_entry"))
+        c_args.push("-c"); c_args.push(path_join(sdk_root, "shims/clap_entry/clap_entry_shim.c"))
+        c_args.push("-o"); c_args.push(shim_obj.clone())
+        let rc0 = run_inherit(clang_for_wasm, c_args.view_of(), "", .None)
+        if rc0 != 0i32 { return rc0 }
+
+        // Link via `blood build` using self executable as BLOOD_WASM_LD (zero bash wrapper!)
+        let self_bin = std.sys.Process.self_path()?
+        let real_ld = find_wasm_ld()
+        let ov = Vec.new<(str, str)>()
+        ov.push(("BLOOD_CC", blood_cc))
+        ov.push(("BLOOD_WASM_LD", self_bin))
+        ov.push(("BLOOD_WASM_LD_REAL", real_ld))
+        ov.push(("BLOOD_DSP_WASM_LD_MODE", "1"))
+        ov.push(("BLOOD_WCLAP_SHIM_OBJ", shim_obj))
+        if !max_memory.is_empty() { ov.push(("BLOOD_WCLAP_MAX_MEMORY", max_memory.clone())) }
+        let env = build_env_with_overrides(ov)
+
+        let wasm_out = path_join(out_dir, "${name}.wclap.wasm")
+        let b_args = Vec.new<str>()
+        b_args.push("build"); b_args.push(pkg.clone()); b_args.push("--release")
+        b_args.push("--target"); b_args.push("wasm32-unknown")
+        b_args.push("--emit"); b_args.push("cdylib")
+        b_args.push("--rt-prefix"); b_args.push(rt_prefix.clone())
+        b_args.push("-o"); b_args.push(wasm_out.clone())
+        let rc1 = run_inherit("blood", b_args.view_of(), ws_cwd, .Some(move env))
+        if rc1 != 0i32 { return rc1 }
+
+        let mod_wasm = path_join(bundle_dir, "module.wasm")
+        copy_file_mode(wasm_out, mod_wasm, 420u32)?
+
+        // Pack `<Name>.wclap.tar.gz` purely in Blood using `tar.Writer` + `std.compress.gzip`
+        let mod_bytes = std.sys.Fs.read(mod_wasm)?
+        let tar_buf = Vec.new<u8>()
+        let tw = tar.Writer.new()
+        let d_hdr = tar.Header.dir("${name}.wclap")
+        tw.write_entry(d_hdr, Vec.new<u8>().view_of(), mut tar_buf)?
+        let f_hdr = tar.Header.file("${name}.wclap/module.wasm", mod_bytes.len())
+        tw.write_entry(f_hdr, mod_bytes.view_of(), mut tar_buf)?
+        tw.finish(mut tar_buf)?
+        let gz = std.compress.gzip.compress(tar_buf.view_of())
+        write_bytes_mode(path_join(out_dir, "${name}.wclap.tar.gz"), gz.view_of(), 420u32)?
+
+        println_out("[OK] WCLAP32 built: ${wasm_out} (${std.text.show(mod_bytes.len())} bytes)")
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: I/O failure building WCLAP32"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+        _ => { std.sys.Stdio.eprintln("ERROR: failed packing .wclap.tar.gz"); 1i32 }
+    }
+}
+
+// ============================================================================
+// 7. AUv3 macOS & iOS Builders (replaces build_auv3.sh & build_auv3_ios.sh)
+// ============================================================================
+
+priv fn au_tag_for_type(au_type: str) -> str {
+    if au_type == "aumu" { "Synthesizer" }
+    else if au_type == "aumi" { "MIDI Processor" }
+    else if au_type == "aumf" { "Music Effect" }
+    else { "Effects" }
+}
+
+pub fn cmd_auv3(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !is_macos() {
+        std.sys.Stdio.eprintln("ERROR: AUv3 builds require macOS + Xcode SDK")
+        return 2i32
+    }
+    let sdk_root = resolve_sdk_root()
+    let is_ios = false
+    let sdk = "iphoneos"
+    let min_ios = "17.4"
+    let has_canvas = true
+    let rebuild_core = false
+    let name = ""
+    let slug = ""
+    let pkg = ""
+    let rt_prefix = ""
+    let core = ""
+    let manifest = ""
+    let subtype = ""
+    let out_dir = ""
+    let target_override = ""
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--ios" { is_ios = true; i = i + 1u64 }
+        else if a == "--no-canvas" { has_canvas = false; i = i + 1u64 }
+        else if a == "--rebuild-core" { rebuild_core = true; i = i + 1u64 }
+        else if a == "--sdk" && i + 1u64 < args.len() { sdk = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--min-ios" && i + 1u64 < args.len() { min_ios = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--slug" && i + 1u64 < args.len() { slug = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--pkg" && i + 1u64 < args.len() { pkg = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--rt-prefix" && i + 1u64 < args.len() { rt_prefix = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--core" && i + 1u64 < args.len() { core = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--manifest" && i + 1u64 < args.len() { manifest = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--subtype" && i + 1u64 < args.len() { subtype = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--out-dir" && i + 1u64 < args.len() { out_dir = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--target" && i + 1u64 < args.len() { target_override = args[i + 1u64].clone(); i = i + 2u64 }
+        else { std.sys.Stdio.eprintln("ERROR: unknown auv3 arg '${a}'"); return 2i32 }
+    }
+
+    if is_ios {
+        if name.is_empty() { name = "Bloody" }
+        if slug.is_empty() { slug = "bloody" }
+        if pkg.is_empty() { pkg = "${slug}_entry" }
+        if rt_prefix.is_empty() { rt_prefix = "bloodbdy" }
+        if manifest.is_empty() { manifest = path_join(sdk_root, "examples/bloody/plugin.json") }
+        if out_dir.is_empty() { out_dir = path_join(sdk_root, "output/auv3_ios") }
+        return build_auv3_ios(sdk_root, name, slug, pkg, rt_prefix, core, manifest, out_dir, sdk, target_override, min_ios, subtype, has_canvas, rebuild_core)
+    } else {
+        if name.is_empty() { name = "Awakth" }
+        if slug.is_empty() { slug = "awakth" }
+        if rt_prefix.is_empty() { rt_prefix = "bloodawkt" }
+        if core.is_empty() { core = path_join(sdk_root, "build/core/libawakth_core.a") }
+        if manifest.is_empty() { manifest = path_join(sdk_root, "examples/awakth/plugin.json") }
+        if out_dir.is_empty() { out_dir = path_join(sdk_root, "output/auv3") }
+        return build_auv3_macos(sdk_root, name, slug, rt_prefix, core, manifest, out_dir, subtype, has_canvas)
+    }
+}
+
+priv fn build_auv3_macos(
+    sdk_root: str,
+    name: str,
+    slug: str,
+    rt_prefix: str,
+    core: str,
+    manifest_path: str,
+    out_dir: str,
+    subtype_override: str,
+    has_canvas: bool,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    try {
+        let m = load_manifest(manifest_path)?
+        let p0 = m.plugins[0]
+        let gen_dir = path_join(sdk_root, "build/gen")
+        let assets_dir = path_join(gen_dir, "assets/${slug}")
+        let appex = path_join(out_dir, "${name}.appex")
+        let macos_dir = path_join(appex, "Contents/MacOS")
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(assets_dir)?
+
+        let hdr = path_join(gen_dir, "${slug}_profile.h")
+        write_text_if_changed(hdr, emit_c_header_from_file(m.path)?)?
+        emit_default_fonts_header(sdk_root, path_join(gen_dir, "blood_default_fonts.h"))?
+        emit_plugin_assets_header(path_join(assets_dir, "blood_plugin_assets.h"), m.path)?
+
+        let blood_cc = find_blood_cc()
+        let a = Vec.new<str>()
+        a.push("-ObjC++"); a.push("-std=c++17"); a.push("-fobjc-arc"); a.push("-O2")
+        a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
+        a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr}\"")
+        a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+        a.push("-I"); a.push(assets_dir); a.push("-I"); a.push(gen_dir.clone())
+        a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+        a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+        a.push("-I"); a.push(path_join(sdk_root, "shims/auv3"))
+        a.push(path_join(sdk_root, "shims/auv3/BloodAuv3AudioUnit.mm"))
+        if has_canvas {
+            a.push(path_join(sdk_root, "shims/auv3/BloodAuv3ViewController.mm"))
+            a.push(path_join(sdk_root, "shims/ui_native/blood_ui_macos.m"))
+        }
+        a.push(core.clone()); a.push("-e"); a.push("_NSExtensionMain")
+        a.push("-framework"); a.push("Foundation"); a.push("-framework"); a.push("AudioToolbox")
+        a.push("-framework"); a.push("AVFoundation"); a.push("-framework"); a.push("CoreAudioKit")
+        a.push("-framework"); a.push("CoreMIDI"); a.push("-framework"); a.push("Cocoa")
+        a.push("-framework"); a.push("CoreGraphics"); a.push("-framework"); a.push("CoreText")
+        a.push("-lc++"); a.push("-lpthread"); a.push("-lm")
+        a.push("-o"); a.push(path_join(macos_dir, name))
+        let rc = run_inherit(blood_cc, a.view_of(), "", .None)
+        if rc != 0i32 { return rc }
+
+        let tpl = std.sys.Fs.read_text(path_join(sdk_root, "shims/auv3/Info.plist.in"))?
+        let subt = if !subtype_override.is_empty() { subtype_override.clone() } else { p0.auv2_subt.clone() }
+        let plist = tpl
+            .replace("@PLUGIN_NAME@", xml_escape(p0.name))
+            .replace("@PLUGIN_EXEC@", xml_escape(name))
+            .replace("@BUNDLE_ID@", xml_escape(p0.id))
+            .replace("@VERSION@", xml_escape(p0.version))
+            .replace("@PLUGIN_DESC@", xml_escape(p0.desc))
+            .replace("@AU_MANU@", xml_escape(p0.auv2_manufacturer))
+            .replace("@VENDOR@", xml_escape(p0.vendor))
+            .replace("@AU_SUBTYPE@", xml_escape(subt))
+            .replace("@AU_TYPE@", xml_escape(p0.auv2_type))
+        let has_icon = match resolve_manifest_media(m, p0.icon) {
+            .Some(ip) => {
+                let rdir = path_join(appex, "Contents/Resources")
+                std.sys.Fs.make_dir_all(rdir)?
+                write_icns_from_file(ip, path_join(rdir, "AppIcon.icns"))?
+                plist = plist.replace("<dict>\n", "<dict>\n    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>\n")
+                true
+            }
+            .None => false
+        }
+        write_text_mode(path_join(appex, "Contents/Info.plist"), plist, 420u32)?
+        let _ = codesign_macos(appex, "")
+
+        // Container host .app
+        let host_app = path_join(out_dir, "${name}AUv3Host.app")
+        remove_tree_if_exists(host_app)?
+        std.sys.Fs.make_dir_all(path_join(host_app, "Contents/MacOS"))?
+        std.sys.Fs.make_dir_all(path_join(host_app, "Contents/PlugIns"))?
+        copy_tree(appex, path_join(host_app, "Contents/PlugIns/${name}.appex"))?
+
+        let host_src = path_join(gen_dir, "${slug}_auv3_host.m")
+        write_text_if_changed(host_src, "#import <Cocoa/Cocoa.h>\nint main(int argc, const char *argv[]) { (void)argc; (void)argv; @autoreleasepool { [NSApplication sharedApplication]; } return 0; }\n")?
+        let ha = Vec.new<str>()
+        ha.push("-fobjc-arc"); ha.push("-O2"); ha.push("-Wall"); ha.push("-Wextra"); ha.push("-Werror")
+        ha.push(host_src); ha.push("-framework"); ha.push("Cocoa")
+        ha.push("-o"); ha.push(path_join(host_app, "Contents/MacOS/${name}AUv3Host"))
+        let rch = run_inherit(blood_cc, ha.view_of(), "", .None)
+        if rch != 0i32 { return rch }
+
+        let h_icon_line = if has_icon {
+            let hr = path_join(host_app, "Contents/Resources")
+            std.sys.Fs.make_dir_all(hr)?
+            copy_file_mode(path_join(appex, "Contents/Resources/AppIcon.icns"), path_join(hr, "AppIcon.icns"), 420u32)?
+            "    <key>CFBundleIconFile</key><string>AppIcon</string>\n"
+        } else { "" }
+        let hpl = std.bytes.Bytes.with_capacity(1024u64)
+        hpl.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n")
+        hpl.push_str("    <key>CFBundleDevelopmentRegion</key><string>en</string>\n")
+        hpl.push_str("    <key>CFBundleExecutable</key><string>${xml_escape(name)}AUv3Host</string>\n")
+        hpl.push_str(h_icon_line)
+        hpl.push_str("    <key>CFBundleIdentifier</key><string>${xml_escape(p0.id)}</string>\n")
+        hpl.push_str("    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n")
+        hpl.push_str("    <key>CFBundleName</key><string>${xml_escape(name)} AUv3 Host</string>\n")
+        hpl.push_str("    <key>CFBundlePackageType</key><string>APPL</string>\n")
+        hpl.push_str("    <key>CFBundleShortVersionString</key><string>${xml_escape(p0.version)}</string>\n")
+        hpl.push_str("    <key>CFBundleVersion</key><string>1</string>\n")
+        hpl.push_str("    <key>LSMinimumSystemVersion</key><string>14.4</string>\n")
+        hpl.push_str("    <key>NSPrincipalClass</key><string>NSApplication</string>\n</dict>\n</plist>\n")
+        write_text_mode(path_join(host_app, "Contents/Info.plist"), hpl.to_str() ?? "", 420u32)?
+
+        let ent = path_join(gen_dir, "auv3_sandbox.entitlements")
+        write_text_if_changed(ent, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>\n")?
+        let _ = codesign_macos(path_join(host_app, "Contents/PlugIns/${name}.appex"), ent)
+        let _ = codesign_macos(host_app, ent)
+        println_out("[OK] AUv3 macOS appex & container host built: ${host_app}")
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: I/O failure building macOS AUv3"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest/template"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: icon processing failed"); 1i32
+        }
+    }
+}
+
+priv fn build_auv3_ios(
+    sdk_root: str,
+    name: str,
+    slug: str,
+    pkg: str,
+    rt_prefix: str,
+    core_in: str,
+    manifest_path: str,
+    out_dir: str,
+    sdk: str,
+    target_override: str,
+    min_ios: str,
+    subtype_override: str,
+    has_canvas: bool,
+    rebuild_core: bool,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let is_sim = sdk == "iphonesimulator"
+    let def_target = if is_sim { "aarch64-apple-ios-simulator" } else { "aarch64-apple-ios" }
+    let ver_flag = if is_sim { "-mios-simulator-version-min=${min_ios}" } else { "-miphoneos-version-min=${min_ios}" }
+    let sup_plat = if is_sim { "iPhoneSimulator" } else { "iPhoneOS" }
+    let core_sfx = if is_sim { "iossim" } else { "ios" }
+    let blood_target = if !target_override.is_empty() {
+        if target_override == "aarch64-apple-ios-sim" { "aarch64-apple-ios-simulator" } else { target_override.clone() }
+    } else { def_target }
+    let core = if !core_in.is_empty() { core_in.clone() } else { path_join(sdk_root, "build/core_${core_sfx}/lib${slug}_core.a") }
+
+    let (rc_sdk, sdk_out, _) = run_capture("xcrun", ["--sdk", sdk.clone(), "--show-sdk-path"], "", .None)
+    let sdk_path = sdk_out.trim()
+    if rc_sdk != 0i32 || !is_dir(sdk_path) {
+        std.sys.Stdio.eprintln("ERROR: iOS SDK '${sdk}' not found via xcrun")
+        return 1i32
+    }
+
+    try {
+        let m = load_manifest(manifest_path)?
+        let p0 = m.plugins[0]
+        let gen_dir = path_join(sdk_root, "build/gen_ios")
+        let assets_dir = path_join(gen_dir, "assets/${slug}")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        ensure_parent_dir(core)?
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        if !is_file(core) || rebuild_core {
+            let env = default_tool_env()
+            let ba = Vec.new<str>()
+            ba.push("build"); ba.push(pkg.clone()); ba.push("--release")
+            ba.push("--target"); ba.push(blood_target)
+            ba.push("--emit"); ba.push("staticlib")
+            ba.push("--rt-prefix"); ba.push(rt_prefix.clone())
+            ba.push("-o"); ba.push(core.clone())
+            let rcb = run_inherit("blood", ba.view_of(), sdk_root, .Some(move env))
+            if rcb != 0i32 { return rcb }
+        }
+
+        let hdr = path_join(gen_dir, "${slug}_profile.h")
+        write_text_if_changed(hdr, emit_c_header_from_file(m.path)?)?
+        emit_plugin_assets_header(path_join(assets_dir, "blood_plugin_assets.h"), m.path)?
+        let fonts_inc = path_join(sdk_root, "build/gen")
+        if has_canvas && !is_file(path_join(fonts_inc, "blood_default_fonts.h")) {
+            emit_default_fonts_header(sdk_root, path_join(gen_dir, "blood_default_fonts.h"))?
+            fonts_inc = gen_dir.clone()
+        }
+
+        let appex = path_join(out_dir, "${name}.appex")
+        remove_tree_if_exists(appex)?
+        std.sys.Fs.make_dir_all(appex)?
+
+        let a = Vec.new<str>()
+        a.push("--sdk"); a.push(sdk.clone()); a.push("clang++")
+        a.push("-std=c++17"); a.push("-fobjc-arc"); a.push("-fapplication-extension")
+        a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
+        a.push("-arch"); a.push("arm64"); a.push(ver_flag.clone()); a.push("-isysroot"); a.push(sdk_path.clone())
+        a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr}\"")
+        a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+        if !has_canvas { a.push("-DBLOOD_AUV3_NO_CANVAS=1") }
+        a.push("-I"); a.push(assets_dir); a.push("-I"); a.push(gen_dir.clone())
+        a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+        a.push("-I"); a.push(fonts_inc)
+        a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+        a.push("-I"); a.push(path_join(sdk_root, "shims/auv3"))
+        a.push(path_join(sdk_root, "shims/auv3/BloodAuv3AudioUnit.mm"))
+        a.push(path_join(sdk_root, "shims/auv3/BloodAuv3ViewController.mm"))
+        if has_canvas { a.push(path_join(sdk_root, "shims/auv3/BloodAuv3View_iOS.mm")) }
+        a.push(core.clone()); a.push("-e"); a.push("_NSExtensionMain")
+        a.push("-framework"); a.push("Foundation"); a.push("-framework"); a.push("AudioToolbox")
+        a.push("-framework"); a.push("AVFoundation"); a.push("-framework"); a.push("CoreAudioKit")
+        a.push("-framework"); a.push("CoreMIDI"); a.push("-framework"); a.push("UIKit")
+        if has_canvas {
+            a.push("-framework"); a.push("CoreGraphics"); a.push("-framework"); a.push("CoreText")
+            a.push("-framework"); a.push("QuartzCore")
+        }
+        a.push("-lpthread"); a.push("-lm"); a.push("-o"); a.push(path_join(appex, name))
+        let rc = run_inherit("xcrun", a.view_of(), "", .None)
+        if rc != 0i32 { return rc }
+
+        let tpl = std.sys.Fs.read_text(path_join(sdk_root, "shims/auv3/Info_iOS.plist.in"))?
+        let subt = if !subtype_override.is_empty() { subtype_override.clone() } else { p0.auv2_subt.clone() }
+        let plist = tpl
+            .replace("@PLUGIN_NAME@", xml_escape(p0.name))
+            .replace("@PLUGIN_EXEC@", xml_escape(name))
+            .replace("@BUNDLE_ID@", xml_escape(p0.id))
+            .replace("@VERSION@", xml_escape(p0.version))
+            .replace("@PLUGIN_DESC@", xml_escape(p0.desc))
+            .replace("@AU_MANU@", xml_escape(p0.auv2_manufacturer))
+            .replace("@VENDOR@", xml_escape(p0.vendor))
+            .replace("@AU_SUBTYPE@", xml_escape(subt))
+            .replace("@AU_TYPE@", xml_escape(p0.auv2_type))
+            .replace("@AU_TAG@", xml_escape(au_tag_for_type(p0.auv2_type)))
+            .replace("@MIN_IOS_VERSION@", xml_escape(min_ios))
+            .replace("@SUPPORTED_PLATFORM@", xml_escape(sup_plat))
+            .replace("@DT_PLATFORM_NAME@", xml_escape(sdk))
+        write_text_mode(path_join(appex, "Info.plist"), plist, 420u32)?
+
+        let ent = path_join(gen_dir, "auv3_ios_sandbox.entitlements")
+        write_text_if_changed(ent, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>\n")?
+        let _ = codesign_macos(appex, ent)
+
+        // iOS host container .app
+        let host_app = path_join(out_dir, "${name}iOSHost.app")
+        remove_tree_if_exists(host_app)?
+        std.sys.Fs.make_dir_all(path_join(host_app, "PlugIns"))?
+        copy_tree(appex, path_join(host_app, "PlugIns/${name}.appex"))?
+
+        let ha = Vec.new<str>()
+        ha.push("--sdk"); ha.push(sdk.clone()); ha.push("clang++")
+        ha.push("-std=c++17"); ha.push("-fobjc-arc"); ha.push("-O2"); ha.push("-Wall"); ha.push("-Wextra"); ha.push("-Werror")
+        ha.push("-arch"); ha.push("arm64"); ha.push(ver_flag); ha.push("-isysroot"); ha.push(sdk_path)
+        ha.push("-DBLOOD_AUV3_HOST_NAME=\"${name}\"")
+        ha.push("-DBLOOD_AUV3_HOST_TYPE_STR=\"${p0.auv2_type}\"")
+        ha.push("-DBLOOD_AUV3_HOST_SUBT_STR=\"${subt}\"")
+        ha.push("-DBLOOD_AUV3_HOST_MANU_STR=\"${p0.auv2_manufacturer}\"")
+        ha.push(path_join(sdk_root, "shims/auv3/BloodAuv3HostApp_iOS.mm"))
+        ha.push("-framework"); ha.push("UIKit"); ha.push("-framework"); ha.push("Foundation")
+        ha.push("-framework"); ha.push("AVFoundation"); ha.push("-framework"); ha.push("AudioToolbox")
+        ha.push("-framework"); ha.push("CoreAudioKit")
+        ha.push("-o"); ha.push(path_join(host_app, "${name}iOSHost"))
+        let rch = run_inherit("xcrun", ha.view_of(), "", .None)
+        if rch != 0i32 { return rch }
+
+        let ios_icon_xml = match resolve_manifest_media(m, p0.icon) {
+            .Some(ip) => {
+                write_ios_icon_set(ip, host_app)?
+                "    <key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon-60</string></array></dict></dict>\n    <key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon-60</string><string>AppIcon-76</string><string>AppIcon-83.5</string></array></dict></dict>\n"
+            }
+            .None => ""
+        }
+        let hpl = std.bytes.Bytes.with_capacity(2048u64)
+        hpl.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n")
+        hpl.push_str("    <key>CFBundleDevelopmentRegion</key><string>en</string>\n")
+        hpl.push_str("    <key>CFBundleDisplayName</key><string>${xml_escape(name)}</string>\n")
+        hpl.push_str("    <key>CFBundleExecutable</key><string>${xml_escape(name)}iOSHost</string>\n")
+        hpl.push_str(ios_icon_xml)
+        hpl.push_str("    <key>CFBundleIdentifier</key><string>${xml_escape(p0.id)}</string>\n")
+        hpl.push_str("    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n")
+        hpl.push_str("    <key>CFBundleName</key><string>${xml_escape(name)} iOS Host</string>\n")
+        hpl.push_str("    <key>CFBundlePackageType</key><string>APPL</string>\n")
+        hpl.push_str("    <key>CFBundleShortVersionString</key><string>${xml_escape(p0.version)}</string>\n")
+        hpl.push_str("    <key>CFBundleSupportedPlatforms</key><array><string>${xml_escape(sup_plat)}</string></array>\n")
+        hpl.push_str("    <key>CFBundleVersion</key><string>1</string>\n")
+        hpl.push_str("    <key>DTPlatformName</key><string>${xml_escape(sdk)}</string>\n")
+        hpl.push_str("    <key>LSRequiresIPhoneOS</key><true/>\n")
+        hpl.push_str("    <key>MinimumOSVersion</key><string>${xml_escape(min_ios)}</string>\n")
+        hpl.push_str("    <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n")
+        hpl.push_str("    <key>UILaunchScreen</key><dict/>\n")
+        hpl.push_str("    <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>\n")
+        hpl.push_str("    <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>\n")
+        hpl.push_str("    <key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>\n")
+        hpl.push_str("</dict>\n</plist>\n")
+        write_text_mode(path_join(host_app, "Info.plist"), hpl.to_str() ?? "", 420u32)?
+        let _ = codesign_macos(path_join(host_app, "PlugIns/${name}.appex"), ent)
+        let _ = codesign_macos(host_app, ent)
+        println_out("[OK] iOS AUv3 container host built: ${host_app}")
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: I/O failure building iOS AUv3"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest/template"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: iOS icon processing failed"); 1i32
+        }
+    }
+}
+
+// ============================================================================
+// 8. Standalone `direct-vst3`, `direct-auv2`, `wclap`, and Master `bundle` Commands
+// ============================================================================
+
+pub fn cmd_direct_vst3(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sdk_root = resolve_sdk_root()
+    let name = "GainDirect"; let slug = "gain"; let pfx = "bloodgain"
+    let core = path_join(sdk_root, "build/core/libgain_core.a")
+    let manifest = path_join(sdk_root, "examples/gain/plugin.json")
+    let out_dir = path_join(sdk_root, "output/direct")
+    let has_gui = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--slug" && i + 1u64 < args.len() { slug = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--rt-prefix" && i + 1u64 < args.len() { pfx = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--core" && i + 1u64 < args.len() { core = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--manifest" && i + 1u64 < args.len() { manifest = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--out-dir" && i + 1u64 < args.len() { out_dir = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--has-gui" { has_gui = true; i = i + 1u64 }
+        else { std.sys.Stdio.eprintln("ERROR: unknown direct-vst3 arg '${a}'"); return 2i32 }
+    }
+    try {
+        let m = load_manifest(manifest)?
+        let work = path_join(sdk_root, "build/gen/direct_vst3_${slug}")
+        std.sys.Fs.make_dir_all(work)?
+        let hdr = path_join(work, "${slug}_direct_vst3_profile.h")
+        write_text_if_changed(hdr, emit_c_header_from_file(m.path)?)?
+        build_direct_vst3_bundle(sdk_root, work, m, hdr, name, pfx, core, out_dir, has_gui, find_blood_cc())
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: direct-vst3 I/O error"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+    }
+}
+
+pub fn cmd_direct_auv2(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sdk_root = resolve_sdk_root()
+    let name = "GainDirect"; let slug = "gain"; let pfx = "bloodgain"
+    let core = path_join(sdk_root, "build/core/libgain_core.a")
+    let manifest = path_join(sdk_root, "examples/gain/plugin.json")
+    let out_dir = path_join(sdk_root, "output/direct")
+    let subtype = ""; let au_type = ""; let has_gui = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--slug" && i + 1u64 < args.len() { slug = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--rt-prefix" && i + 1u64 < args.len() { pfx = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--core" && i + 1u64 < args.len() { core = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--manifest" && i + 1u64 < args.len() { manifest = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--out-dir" && i + 1u64 < args.len() { out_dir = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--subtype" && i + 1u64 < args.len() { subtype = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--type" && i + 1u64 < args.len() { au_type = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--has-gui" { has_gui = true; i = i + 1u64 }
+        else { std.sys.Stdio.eprintln("ERROR: unknown direct-auv2 arg '${a}'"); return 2i32 }
+    }
+    try {
+        let m = load_manifest(manifest)?
+        let work = path_join(sdk_root, "build/gen/direct_auv2_${slug}")
+        std.sys.Fs.make_dir_all(work)?
+        let hdr = path_join(work, "${slug}_direct_auv2_profile.h")
+        write_text_if_changed(hdr, emit_c_header_from_file(m.path)?)?
+        build_direct_auv2_bundle(sdk_root, work, m, hdr, name, pfx, core, out_dir, has_gui, subtype, au_type, find_blood_cc())
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: direct-auv2 I/O error"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+    }
+}
+
+pub fn cmd_wclap(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sdk_root = resolve_sdk_root()
+    if args.len() == 0u64 {
+        let out_dir = path_join(sdk_root, "output/wclap")
+        let mm = std.sys.Env.var("BLOOD_WCLAP_MAX_MEMORY") ?? ""
+        let specs: [(str, str, str, str, str); 9] = [
+            ("Gain", "gain", "examples/gain/plugin.json", "gain_entry", "bloodgain"),
+            ("Reverberb", "reverberb", "examples/reverberb/plugin.json", "reverberb_entry", "bloodrvrb"),
+            ("PathogenSuite", "pathogen_suite", "examples/pathogen_suite_entry/plugin.json", "pathogen_suite_entry", "bloodptgn"),
+            ("NineOhNine", "nineohnine", "examples/nineohnine/plugin.json", "nineohnine_entry", "blood909"),
+            ("SpectralAfterimage", "spectral_afterimage", "examples/spectral_afterimage/plugin.json", "spectral_afterimage_entry", "bloodspaf"),
+            ("Awakth", "awakth", "examples/awakth/plugin.json", "awakth_entry", "bloodawkt"),
+            ("JT4000Editor", "jt4000_editor", "examples/jt4000_editor/plugin.json", "jt4000_editor_entry", "bloodjt4k"),
+            ("Bloody", "bloody", "examples/bloody/plugin.json", "bloody_entry", "bloodbdy"),
+            ("Rack", "rack", "examples/rack/plugin.json", "rack_entry", "bloodrack"),
+        ]
+        let i = 0u64
+        while i < 9u64 {
+            let (nm, sl, man, pkg, pfx) = specs[i]
+            let rc = build_wclap_one(sdk_root, sdk_root, path_join(sdk_root, man), nm, sl, pkg, pfx, out_dir, mm)
+            if rc != 0i32 { return rc }
+            i = i + 1u64
+        }
+        return 0i32
+    }
+    let name = ""; let slug = ""; let manifest = ""; let pkg = ""; let pfx = ""
+    let out_dir = path_join(sdk_root, "output/wclap"); let max_mem = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--slug" && i + 1u64 < args.len() { slug = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--manifest" && i + 1u64 < args.len() { manifest = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--pkg" && i + 1u64 < args.len() { pkg = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--rt-prefix" && i + 1u64 < args.len() { pfx = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--out-dir" && i + 1u64 < args.len() { out_dir = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--max-memory" && i + 1u64 < args.len() { max_mem = args[i + 1u64].clone(); i = i + 2u64 }
+        else { std.sys.Stdio.eprintln("ERROR: unknown wclap arg '${a}'"); return 2i32 }
+    }
+    if slug.is_empty() { slug = sanitize_slug(name) }
+    build_wclap_one(sdk_root, sdk_root, manifest, name, slug, pkg, pfx, out_dir, max_mem)
+}
+
+priv fn default_bundle_formats_csv() -> str {
+    if is_macos() { "clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone" }
+    else if is_windows() { "clap,direct-vst3,wasm,wam2,wclap,standalone" }
+    else { "clap,direct-vst3,lv2,wasm,wam2,wclap,standalone" }
+}
+
+priv fn normalize_format_token(tok: str) -> Option<str> {
+    let f = to_lower_ascii(tok.trim())
+    if f == "vst3" || f == "direct-vst3" { .Some("direct-vst3") }
+    else if f == "auv2" || f == "au" || f == "direct-auv2" { .Some("direct-auv2") }
+    else if f == "clap" || f == "lv2" || f == "wasm" || f == "wam2" || f == "wclap" || f == "standalone" { .Some(f) }
+    else { .None }
+}
+
+priv fn has_fmt(fmts: [str], target: str) -> bool {
+    let i = 0u64
+    while i < fmts.len() { if fmts[i] == target { return true }; i = i + 1u64 }
+    false
+}
+
+pub fn cmd_bundle(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sdk_root = resolve_sdk_root()
+    let target = ""
+    let entry_pkg = ""
+    let auto_entry = false
+    let rt_prefix = ""
+    let name_ov = ""
+    let slug_ov = ""
+    let formats_csv = default_bundle_formats_csv()
+    let out_dir_arg = "output/bundle"
+    let has_gui_flag = false
+    let subtype_ov = ""
+    let core_ov = ""
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--entry-pkg" && i + 1u64 < args.len() { entry_pkg = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--auto-entry" { auto_entry = true; i = i + 1u64 }
+        else if a == "--rt-prefix" && i + 1u64 < args.len() { rt_prefix = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--name" && i + 1u64 < args.len() { name_ov = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--slug" && i + 1u64 < args.len() { slug_ov = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--formats" && i + 1u64 < args.len() { formats_csv = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--out-dir" && i + 1u64 < args.len() { out_dir_arg = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--has-gui" { has_gui_flag = true; i = i + 1u64 }
+        else if a == "--subtype" && i + 1u64 < args.len() { subtype_ov = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--core" && i + 1u64 < args.len() { core_ov = args[i + 1u64].clone(); i = i + 2u64 }
+        else if !a.starts_with("-") && target.is_empty() { target = a.clone(); i = i + 1u64 }
+        else { std.sys.Stdio.eprintln("ERROR: unknown bundle option '${a}'"); return 2i32 }
+    }
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("Usage: blood-dsp bundle <dir|plugin.json> [--formats ...] [--out-dir ...]")
+        return 2i32
+    }
+
+    let manifest_path = match resolve_manifest_arg(target, entry_pkg, sdk_root) {
+        .Some(p) => p
+        .None => { std.sys.Stdio.eprintln("ERROR: could not find plugin.json at '${target}'"); return 2i32 }
+    }
+
+    let fmts = Vec.new<str>()
+    let raw_toks = formats_csv.split(",")
+    let ti = 0u64
+    while ti < raw_toks.len() {
+        let tok = raw_toks[ti].trim()
+        if !tok.is_empty() {
+            match normalize_format_token(tok) {
+                .Some(f) => if !has_fmt(fmts.view_of(), f) { fmts.push(f) }
+                .None => { std.sys.Stdio.eprintln("ERROR: unknown format '${tok}'"); return 2i32 }
+            }
+        }
+        ti = ti + 1u64
+    }
+    if fmts.is_empty() { std.sys.Stdio.eprintln("ERROR: --formats must specify at least one format"); return 2i32 }
+    if !is_macos() && has_fmt(fmts.view_of(), "direct-auv2") {
+        std.sys.Stdio.eprintln("ERROR: AUv2 requires macOS"); return 2i32
+    }
+    if is_windows() && has_fmt(fmts.view_of(), "lv2") {
+        std.sys.Stdio.eprintln("ERROR: LV2 requires macOS or Linux"); return 2i32
+    }
+
+    let work = try { make_temp_dir("blood_bundle")? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: failed creating temp build dir"); return 1i32 }
+    }
+    let rc = run_bundle_in_work(sdk_root, work, manifest_path, entry_pkg, auto_entry, rt_prefix, name_ov, slug_ov, fmts.view_of(), out_dir_arg, has_gui_flag, subtype_ov, core_ov)
+    let _ = try { remove_tree_if_exists(work)? } catch { std.sys.IoError { .. } => {} }
+    rc
+}
+
+priv fn run_bundle_in_work(
+    sdk_root: str,
+    work: str,
+    manifest_path: str,
+    entry_pkg: str,
+    auto_entry: bool,
+    rt_prefix_in: str,
+    name_ov: str,
+    slug_ov: str,
+    fmts: [str],
+    out_dir_arg: str,
+    has_gui_flag: bool,
+    subtype_ov: str,
+    core_ov: str,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    try {
+        let m = load_manifest(manifest_path)?
+        let p0 = m.plugins[0]
+        let id_parts = p0.id.split(".")
+        let last_id = if id_parts.len() > 0u64 { id_parts[id_parts.len() - 1u64].clone() } else { p0.name.clone() }
+        let slug = sanitize_slug(if !slug_ov.is_empty() { slug_ov.clone() } else { last_id })
+        let name = if !name_ov.is_empty() { name_ov.clone() } else { p0.name.clone() }
+        let rt_prefix = if !rt_prefix_in.is_empty() { rt_prefix_in.clone() } else { "blood${slug.replace("_", "")}" }
+        let use_gui = has_gui_flag || p0.has_gui
+
+        let out_dir = resolve_abs(out_dir_arg)
+        std.sys.Fs.make_dir_all(out_dir)?
+        let blood_cc = find_blood_cc()
+        let need_native = has_fmt(fmts, "clap") || has_fmt(fmts, "direct-vst3") || has_fmt(fmts, "direct-auv2") || has_fmt(fmts, "lv2") || has_fmt(fmts, "standalone")
+        let need_wasm = has_fmt(fmts, "wasm") || has_fmt(fmts, "wam2")
+        let need_ws = (need_native && core_ov.is_empty()) || need_wasm || has_fmt(fmts, "wclap")
+
+        let ws_cwd = sdk_root.clone()
+        let resolved_entry = if !entry_pkg.is_empty() { entry_pkg.clone() } else { "${slug}_entry" }
+        if need_ws {
+            let staged = stage_isolated_workspace(sdk_root, work, manifest_path, slug, entry_pkg, auto_entry)?
+            ws_cwd = staged.ws_dir
+            resolved_entry = staged.entry_name
+            if staged.synthesized {
+                println_out("[AUTO-ENTRY] Synthesized ephemeral C-ABI entry '${resolved_entry}' from ${manifest_path}")
+            }
+        }
+
+        let produced = Vec.new<str>()
+        let core_lib = ""
+        if need_native {
+            if !core_ov.is_empty() {
+                core_lib = resolve_abs(core_ov)
+                if !is_file(core_lib) { std.sys.Stdio.eprintln("ERROR: --core not found: ${core_lib}"); return 2i32 }
+            } else if is_windows() {
+                core_lib = path_join(work, "${slug}_core.lib")
+                let dll_tmp = path_join(work, "${slug}_core_tmp.dll")
+                let self_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "blood-dsp" }
+                let ov = Vec.new<(str, str)>()
+                ov.push(("BLOOD_DSP_WIN_STATICLIB_MODE", "1"))
+                ov.push(("BLOOD_CC_REAL", blood_cc.clone()))
+                ov.push(("BLOOD_WIN_STATICLIB_OUT", core_lib.clone()))
+                ov.push(("BLOOD_WIN_RT_PREFIX", rt_prefix.clone()))
+                ov.push(("BLOOD_CC", self_exe))
+                ov.push(("BLOOD_WASM_LD", find_wasm_ld()))
+                let env = build_env_with_overrides(ov)
+                let ba = Vec.new<str>()
+                ba.push("build"); ba.push(resolved_entry.clone()); ba.push("--release"); ba.push("--symbols")
+                ba.push("--emit"); ba.push("cdylib"); ba.push("--rt-prefix"); ba.push(rt_prefix.clone())
+                ba.push("-o"); ba.push(dll_tmp)
+                print_cmd_line("blood", ba.view_of())
+                let rcb = run_inherit("blood", ba.view_of(), ws_cwd, .Some(move env))
+                if rcb != 0i32 { return rcb }
+                if !is_file(core_lib) {
+                    std.sys.Stdio.eprintln("ERROR: Windows staticlib archive not produced: ${core_lib}")
+                    return 1i32
+                }
+            } else {
+                core_lib = path_join(work, "lib${slug}_core.a")
+                let env = default_tool_env()
+                let ba = Vec.new<str>()
+                ba.push("build"); ba.push(resolved_entry.clone()); ba.push("--release"); ba.push("--symbols")
+                ba.push("--emit"); ba.push("staticlib"); ba.push("--rt-prefix"); ba.push(rt_prefix.clone())
+                ba.push("-o"); ba.push(core_lib.clone())
+                print_cmd_line("blood", ba.view_of())
+                let rcb = run_inherit("blood", ba.view_of(), ws_cwd, .Some(move env))
+                if rcb != 0i32 { return rcb }
+            }
+            if !use_gui && staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_build_canvas") {
+                use_gui = true
+            }
+        }
+
+        let profile_hdr = path_join(work, "${slug}_profile.h")
+        if has_fmt(fmts, "clap") || has_fmt(fmts, "direct-vst3") || has_fmt(fmts, "direct-auv2") || has_fmt(fmts, "lv2") {
+            write_text_if_changed(profile_hdr, emit_c_header_from_file(m.path)?)?
+        }
+
+        let wasm_file = ""
+        if need_wasm {
+            let wasm_dir = if has_fmt(fmts, "wasm") { path_join(out_dir, "wasm") } else { work.clone() }
+            std.sys.Fs.make_dir_all(wasm_dir)?
+            wasm_file = path_join(wasm_dir, "${slug}_core.wasm")
+            let env = default_tool_env()
+            let wa = Vec.new<str>()
+            wa.push("build"); wa.push(resolved_entry.clone()); wa.push("--release")
+            wa.push("--target"); wa.push("wasm32-unknown"); wa.push("--emit"); wa.push("cdylib")
+            wa.push("--rt-prefix"); wa.push(rt_prefix.clone()); wa.push("-o"); wa.push(wasm_file.clone())
+            print_cmd_line("blood", wa.view_of())
+            let rcw = run_inherit("blood", wa.view_of(), ws_cwd, .Some(move env))
+            if rcw != 0i32 { return rcw }
+            if has_fmt(fmts, "wasm") { produced.push(wasm_file.clone()) }
+        }
+
+        // ---- CLAP ----
+        if has_fmt(fmts, "clap") {
+            if use_gui {
+                emit_default_fonts_header(sdk_root, path_join(work, "blood_default_fonts.h"))?
+                emit_plugin_assets_header(path_join(work, "blood_plugin_assets.h"), m.path)?
+            }
+            let has_key = staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+            let has_hw_midi = staticlib_has_symbol(core_lib, "blood_dsp_v1_hw_sync_ports")
+            if is_macos() {
+                let clap_bundle = path_join(out_dir, "${name}.clap")
+                let macos_dir = path_join(clap_bundle, "Contents/MacOS")
+                let res_dir = path_join(clap_bundle, "Contents/Resources")
+                std.sys.Fs.make_dir_all(macos_dir)?; std.sys.Fs.make_dir_all(res_dir)?
+                write_text_mode(path_join(clap_bundle, "Contents/PkgInfo"), "BNDL????", 420u32)?
+                let icon_line = match resolve_manifest_media(m, p0.icon) {
+                    .Some(ip) => { write_icns_from_file(ip, path_join(res_dir, "AppIcon.icns"))?; "  <key>CFBundleIconFile</key><string>AppIcon</string>\n" }
+                    .None => ""
+                }
+                let pl = std.bytes.Bytes.with_capacity(640u64)
+                pl.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n")
+                pl.push_str("  <key>CFBundleDevelopmentRegion</key><string>English</string>\n")
+                pl.push_str("  <key>CFBundleExecutable</key><string>${xml_escape(name)}</string>\n")
+                pl.push_str(icon_line)
+                pl.push_str("  <key>CFBundleIdentifier</key><string>${xml_escape(p0.id)}.clap</string>\n")
+                pl.push_str("  <key>CFBundleName</key><string>${xml_escape(name)}</string>\n")
+                pl.push_str("  <key>CFBundlePackageType</key><string>BNDL</string>\n")
+                pl.push_str("  <key>CFBundleShortVersionString</key><string>${xml_escape(p0.version)}</string>\n")
+                pl.push_str("  <key>CFBundleVersion</key><string>${xml_escape(p0.version)}</string>\n</dict></plist>\n")
+                write_text_mode(path_join(clap_bundle, "Contents/Info.plist"), pl.to_str() ?? "", 420u32)?
+
+                let a = Vec.new<str>()
+                if use_gui {
+                    a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-fobjc-arc"); a.push("-bundle")
+                    a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-DBLOOD_CLAP_HAS_CANVAS_GUI=1"); a.push("-DBLOOD_UI_METAL=1")
+                    a.push(if has_key { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" })
+                    a.push("-I"); a.push(work.clone())
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/vendor/clap/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+                    if has_hw_midi { a.push("-DBLOOD_PLUGIN_HW_MIDI=1"); a.push("-I"); a.push(path_join(sdk_root, "shims/midi_hw")) }
+                    a.push(path_join(sdk_root, "shims/clap_entry/clap_entry_shim.c"))
+                    a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_macos.m"))
+                    a.push(path_join(sdk_root, "shims/ui_native/blood_ui_macos.m"))
+                    a.push(path_join(sdk_root, "shims/ui_native/blood_ui_metal.m"))
+                    if has_hw_midi { a.push(path_join(sdk_root, "shims/midi_hw/blood_midi_hw_macos.m")) }
+                    a.push(core_lib.clone())
+                    a.push("-framework"); a.push("Cocoa"); a.push("-framework"); a.push("CoreGraphics")
+                    a.push("-framework"); a.push("CoreText"); a.push("-framework"); a.push("Metal")
+                    a.push("-framework"); a.push("QuartzCore"); a.push("-framework"); a.push("ImageIO")
+                    if has_hw_midi { a.push("-framework"); a.push("CoreMIDI"); a.push("-framework"); a.push("CoreFoundation"); a.push("-framework"); a.push("UniformTypeIdentifiers") }
+                    a.push("-lpthread"); a.push("-lm"); a.push("-Wl,-exported_symbol,_clap_entry")
+                    a.push("-o"); a.push(path_join(macos_dir, name))
+                } else {
+                    a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-bundle")
+                    a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/vendor/clap/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+                    a.push(path_join(sdk_root, "shims/clap_entry/clap_entry_shim.c"))
+                    a.push(core_lib.clone()); a.push("-lpthread"); a.push("-lm")
+                    a.push("-Wl,-exported_symbol,_clap_entry"); a.push("-o"); a.push(path_join(macos_dir, name))
+                }
+                print_cmd_line(blood_cc, a.view_of())
+                let rcc = run_inherit(blood_cc, a.view_of(), "", .None)
+                if rcc != 0i32 { return rcc }
+                let any_presets = false
+                let ppi = 0u64
+                while ppi < m.plugins.len() {
+                    if m.plugins[ppi].presets.len() > 0u64 { any_presets = true; break }
+                    ppi = ppi + 1u64
+                }
+                if any_presets {
+                    let _ = emit_bdsp_presets(m, path_join(res_dir, "Presets"))?
+                }
+                let _ = codesign_macos(clap_bundle, "")
+                produced.push(clap_bundle)
+            } else if is_windows() {
+                let (win_cc, is_msvc) = find_win_compiler(blood_cc)
+                let clap_dll = path_join(out_dir, "${name}.clap")
+                let hdr_c = c_hdr_macro(profile_hdr)
+                if is_msvc {
+                    let objs = Vec.new<str>()
+                    let shim_obj = path_join(work, "clap_entry_shim.obj")
+                    let c_cmd = Vec.new<str>()
+                    c_cmd.push("/nologo"); c_cmd.push("/c"); c_cmd.push("/MD"); c_cmd.push("/std:c11"); c_cmd.push("/O2"); c_cmd.push("/W3"); c_cmd.push("/WX")
+                    c_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                    c_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                    if use_gui { c_cmd.push("/DBLOOD_CLAP_HAS_CANVAS_GUI=1") }
+                    c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/vendor/clap/include"))
+                    c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/include"))
+                    c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/clap_entry"))
+                    c_cmd.push(path_join(sdk_root, "shims/clap_entry/clap_entry_shim.c"))
+                    c_cmd.push("/Fo:${shim_obj}")
+                    let rc0 = run_inherit(win_cc, c_cmd.view_of(), "", .None)
+                    if rc0 != 0i32 { return rc0 }
+                    objs.push(shim_obj)
+                    let libs = Vec.new<str>()
+                    push_win_blood_rt_libs_msvc(mut libs)
+                    if use_gui {
+                        let ui_obj = path_join(work, "blood_ui_win32.obj")
+                        let gui_obj = path_join(work, "blood_clap_gui_win32.obj")
+                        let u_cmd = Vec.new<str>()
+                        u_cmd.push("/nologo"); u_cmd.push("/c"); u_cmd.push("/MD"); u_cmd.push("/std:c++17"); u_cmd.push("/O2"); u_cmd.push("/W3"); u_cmd.push("/WX"); u_cmd.push("/EHsc")
+                        u_cmd.push("/I"); u_cmd.push(work.clone())
+                        u_cmd.push("/I"); u_cmd.push(path_join(sdk_root, "shims/include"))
+                        u_cmd.push("/I"); u_cmd.push(path_join(sdk_root, "shims/ui_native"))
+                        u_cmd.push(path_join(sdk_root, "shims/ui_native/blood_ui_win32.cpp"))
+                        u_cmd.push("/Fo:${ui_obj}")
+                        let rc1 = run_inherit(win_cc, u_cmd.view_of(), "", .None)
+                        if rc1 != 0i32 { return rc1 }
+                        let g_cmd = Vec.new<str>()
+                        g_cmd.push("/nologo"); g_cmd.push("/c"); g_cmd.push("/MD"); g_cmd.push("/std:c++17"); g_cmd.push("/O2"); g_cmd.push("/W3"); g_cmd.push("/WX"); g_cmd.push("/EHsc")
+                        g_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                        g_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                        if has_key { g_cmd.push("/DBLOOD_UI_KEY_INPUT=1") }
+                        g_cmd.push("/I"); g_cmd.push(work.clone())
+                        g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/include"))
+                        g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/ui_native"))
+                        g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/clap_entry"))
+                        g_cmd.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                        g_cmd.push("/Fo:${gui_obj}")
+                        let rc2 = run_inherit(win_cc, g_cmd.view_of(), "", .None)
+                        if rc2 != 0i32 { return rc2 }
+                        objs.push(ui_obj); objs.push(gui_obj)
+                        libs.push("user32.lib"); libs.push("gdi32.lib"); libs.push("d2d1.lib")
+                        libs.push("dwrite.lib"); libs.push("ole32.lib"); libs.push("windowscodecs.lib")
+                    }
+                    let l_cmd = Vec.new<str>(); l_cmd.push("/nologo"); l_cmd.push("/MD"); l_cmd.push("/LD")
+                    let oi = 0u64; while oi < objs.len() { l_cmd.push(objs[oi].clone()); oi = oi + 1u64 }
+                    l_cmd.push(core_lib.clone())
+                    let li = 0u64; while li < libs.len() { l_cmd.push(libs[li].clone()); li = li + 1u64 }
+                    l_cmd.push("/Fe:${clap_dll}")
+                    l_cmd.push("/link"); l_cmd.push("/IMPLIB:${path_join(work, "${name}_clap.lib")}")
+                    let rcl = run_inherit(win_cc, l_cmd.view_of(), "", .None)
+                    if rcl != 0i32 { return rcl }
+                } else {
+                    let a = Vec.new<str>()
+                    a.push("-O2"); a.push("-fms-runtime-lib=dll"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-shared")
+                    a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/vendor/clap/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+                    a.push(path_join(sdk_root, "shims/clap_entry/clap_entry_shim.c"))
+                    if use_gui {
+                        a.push("-DBLOOD_CLAP_HAS_CANVAS_GUI=1")
+                        if has_key { a.push("-DBLOOD_UI_KEY_INPUT=1") }
+                        a.push("-I"); a.push(work.clone()); a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+                        a.push(path_join(sdk_root, "shims/ui_native/blood_ui_win32.cpp"))
+                        a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                    }
+                    a.push(core_lib.clone())
+                    push_win_blood_rt_libs_clang(mut a)
+                    if use_gui { a.push("-luser32"); a.push("-lgdi32"); a.push("-ld2d1"); a.push("-ldwrite"); a.push("-lole32"); a.push("-lwindowscodecs") }
+                    a.push("-o"); a.push(clap_dll.clone())
+                    let rc = run_inherit(win_cc, a.view_of(), "", .None)
+                    if rc != 0i32 { return rc }
+                }
+                produced.push(clap_dll)
+            } else {
+                let clap_so = path_join(out_dir, "${name}.clap")
+                let a = Vec.new<str>()
+                a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-shared"); a.push("-fPIC")
+                a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                a.push("-I"); a.push(path_join(sdk_root, "shims/vendor/clap/include"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                a.push("-I"); a.push(path_join(sdk_root, "shims/clap_entry"))
+                a.push(path_join(sdk_root, "shims/clap_entry/clap_entry_shim.c"))
+                let extra_libs = Vec.new<str>()
+                if use_gui {
+                    let pkgs: [str; 3] = ["x11", "cairo", "pangocairo"]
+                    let cf = pkg_config_words("--cflags", pkgs)
+                    let gl = pkg_config_words("--libs", pkgs)
+                    a.push("-DBLOOD_CLAP_HAS_CANVAS_GUI=1")
+                    if has_key { a.push("-DBLOOD_UI_KEY_INPUT=1") }
+                    a.push("-I"); a.push(work.clone()); a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+                    let fi = 0u64; while fi < cf.len() { a.push(cf[fi].clone()); fi = fi + 1u64 }
+                    a.push(path_join(sdk_root, "shims/ui_native/blood_ui_linux.c"))
+                    a.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_linux.c"))
+                    let gi = 0u64; while gi < gl.len() { extra_libs.push(gl[gi].clone()); gi = gi + 1u64 }
+                    // GLib/GObject/Pango register static process-global types and must never be unloaded by host dlclose()
+                    extra_libs.push("-Wl,-z,nodelete")
+                }
+                a.push(core_lib.clone())
+                let ei = 0u64; while ei < extra_libs.len() { a.push(extra_libs[ei].clone()); ei = ei + 1u64 }
+                a.push("-lpthread"); a.push("-lm"); a.push("-ldl")
+                a.push("-o"); a.push(clap_so.clone())
+                print_cmd_line(blood_cc, a.view_of())
+                let rc = run_inherit(blood_cc, a.view_of(), "", .None)
+                if rc != 0i32 { return rc }
+                produced.push(clap_so)
+            }
+        }
+
+        // ---- Direct VST3 ----
+        if has_fmt(fmts, "direct-vst3") {
+            let rcv = build_direct_vst3_bundle(sdk_root, work, m, profile_hdr, name, rt_prefix, core_lib, out_dir, use_gui, blood_cc)
+            if rcv != 0i32 { return rcv }
+            produced.push(path_join(out_dir, "${name}.vst3"))
+        }
+
+        // ---- Direct AUv2 ----
+        if has_fmt(fmts, "direct-auv2") {
+            let rca = build_direct_auv2_bundle(sdk_root, work, m, profile_hdr, name, rt_prefix, core_lib, out_dir, use_gui, subtype_ov, "", blood_cc)
+            if rca != 0i32 { return rca }
+            produced.push(path_join(out_dir, "${name}.component"))
+        }
+
+        // ---- LV2 ----
+        if has_fmt(fmts, "lv2") {
+            let lv2_inc = match find_lv2_include_dir() {
+                .Some(d) => d
+                .None => { std.sys.Stdio.eprintln("ERROR: LV2 headers not found (install lv2 / lv2-dev)"); return 1i32 }
+            }
+            let lv2_bundle = path_join(out_dir, "${name}.lv2")
+            std.sys.Fs.make_dir_all(lv2_bundle)?
+            let ext = if is_macos() { "dylib" } else { "so" }
+            let dylib_nm = "${slug}.${ext}"
+            let ui_nm = if use_gui && is_macos() { "${slug}_ui.dylib" } else { "" }
+            write_lv2_ttls_from_file(m.path, lv2_bundle, dylib_nm, ui_nm)?
+            let dsp_out = path_join(lv2_bundle, dylib_nm)
+            let a = Vec.new<str>()
+            a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
+            a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+            a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+            if is_macos() { a.push("-dynamiclib") } else { a.push("-shared"); a.push("-fPIC") }
+            a.push("-I"); a.push(lv2_inc.clone()); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+            a.push(path_join(sdk_root, "shims/lv2/lv2_adapter.c")); a.push(core_lib.clone())
+            if is_macos() { a.push("-Wl,-exported_symbol,_lv2_descriptor") }
+            else { a.push("-lpthread"); a.push("-lm"); a.push("-ldl") }
+            a.push("-o"); a.push(dsp_out.clone())
+            let rcl = run_inherit(blood_cc, a.view_of(), "", .None)
+            if rcl != 0i32 { return rcl }
+            let _ = codesign_macos(dsp_out, "")
+
+            if !ui_nm.is_empty() {
+                emit_default_fonts_header(sdk_root, path_join(work, "blood_default_fonts.h"))?
+                emit_plugin_assets_header(path_join(work, "blood_plugin_assets.h"), m.path)?
+                let key_def = if staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key") { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" }
+                let ui_out = path_join(lv2_bundle, ui_nm)
+                let ua = Vec.new<str>()
+                ua.push("-O2"); ua.push("-Wall"); ua.push("-Wextra"); ua.push("-Werror"); ua.push("-fobjc-arc")
+                ua.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                ua.push("-DBLOOD_RT_PREFIX=${rt_prefix}"); ua.push("-DBLOOD_UI_METAL=1"); ua.push(key_def); ua.push("-dynamiclib")
+                ua.push("-I"); ua.push(lv2_inc); ua.push("-I"); ua.push(work.clone())
+                ua.push("-I"); ua.push(path_join(sdk_root, "shims/include"))
+                ua.push("-I"); ua.push(path_join(sdk_root, "shims/ui_native"))
+                ua.push("-I"); ua.push(path_join(sdk_root, "shims/clap_entry"))
+                ua.push(path_join(sdk_root, "shims/lv2/lv2_ui_macos.m"))
+                ua.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_macos.m"))
+                ua.push(path_join(sdk_root, "shims/ui_native/blood_ui_macos.m"))
+                ua.push(path_join(sdk_root, "shims/ui_native/blood_ui_metal.m"))
+                ua.push(core_lib.clone())
+                ua.push("-framework"); ua.push("Cocoa"); ua.push("-framework"); ua.push("CoreGraphics")
+                ua.push("-framework"); ua.push("CoreText"); ua.push("-framework"); ua.push("Metal")
+                ua.push("-framework"); ua.push("QuartzCore"); ua.push("-framework"); ua.push("ImageIO")
+                ua.push("-lpthread"); ua.push("-lm"); ua.push("-Wl,-exported_symbol,_lv2ui_descriptor")
+                ua.push("-o"); ua.push(ui_out.clone())
+                let rcu = run_inherit(blood_cc, ua.view_of(), "", .None)
+                if rcu != 0i32 { return rcu }
+                let _ = codesign_macos(ui_out, "")
+            }
+            produced.push(lv2_bundle)
+        }
+
+        // ---- WAM2 ----
+        if has_fmt(fmts, "wam2") {
+            let wam2_dir = path_join(out_dir, "wam2")
+            emit_wam2_bundle(m, sdk_root, wam2_dir, wasm_file)?
+            produced.push(wam2_dir)
+        }
+
+        // ---- WCLAP ----
+        if has_fmt(fmts, "wclap") {
+            let wclap_dir = path_join(out_dir, "wclap")
+            let rcw = build_wclap_one(sdk_root, ws_cwd, manifest_path, name, slug, resolved_entry, rt_prefix, wclap_dir, "")
+            if rcw != 0i32 { return rcw }
+            produced.push(path_join(wclap_dir, "${name}.wclap.wasm"))
+        }
+
+        // ---- Standalone (+ macOS .app / Windows .ico+.res / Linux .desktop+hicolor) ----
+        if has_fmt(fmts, "standalone") {
+            let ma_dir = ensure_miniaudio(sdk_root)
+            if is_macos() {
+                let exe_out = path_join(out_dir, "${name}_standalone")
+                if use_gui {
+                    emit_default_fonts_header(sdk_root, path_join(work, "blood_default_fonts.h"))?
+                    emit_plugin_assets_header(path_join(work, "blood_plugin_assets.h"), m.path)?
+                    write_icon_header_from_manifest(m, path_join(work, "blood_plugin_icon.h"))?
+                    let in_ch = 0u32
+                    let ibi = 0u64; while ibi < p0.in_buses.len() { in_ch = in_ch + p0.in_buses[ibi].channels; ibi = ibi + 1u64 }
+                    let out_ch = 0u32
+                    let obi = 0u64; while obi < p0.out_buses.len() { out_ch = out_ch + p0.out_buses[obi].channels; obi = obi + 1u64 }
+                    let has_hw_midi = staticlib_has_symbol(core_lib, "blood_dsp_v1_hw_sync_ports")
+                    let a = Vec.new<str>()
+                    a.push("-fobjc-arc"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-DBLOOD_UI_CANVAS=1"); a.push("-DBLOOD_UI_METAL=1")
+                    a.push("-DBLOOD_STANDALONE_PLUGIN_INDEX=0u")
+                    a.push("-DBLOOD_STANDALONE_AUDIO_IN=${std.text.show(in_ch)}u")
+                    a.push("-DBLOOD_STANDALONE_AUDIO_OUT=${std.text.show(out_ch)}u")
+                    a.push("-DBLOOD_STANDALONE_TITLE=\"${p0.name}\"")
+                    if has_hw_midi { a.push("-DBLOOD_STANDALONE_HW_MIDI=1") } else { a.push("-DBLOOD_STANDALONE_AUDIO=1") }
+                    if staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key") { a.push("-DBLOOD_UI_KEY_INPUT=1") }
+                    a.push("-I"); a.push(work.clone())
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push("-I"); a.push(path_join(sdk_root, "shims/ui_native"))
+                    if has_hw_midi { a.push("-I"); a.push(path_join(sdk_root, "shims/midi_hw")) }
+                    else { a.push("-I"); a.push(ma_dir) }
+                    a.push(path_join(sdk_root, "shims/ui_native/blood_ui_macos.m"))
+                    a.push(path_join(sdk_root, "shims/ui_native/blood_ui_metal.m"))
+                    if has_hw_midi { a.push(path_join(sdk_root, "shims/midi_hw/blood_midi_hw_macos.m")) }
+                    a.push(path_join(sdk_root, "shims/standalone/blood_standalone_gui_macos.m"))
+                    a.push(core_lib.clone())
+                    a.push("-framework"); a.push("Cocoa"); a.push("-framework"); a.push("CoreGraphics")
+                    a.push("-framework"); a.push("CoreText"); a.push("-framework"); a.push("Metal")
+                    a.push("-framework"); a.push("QuartzCore"); a.push("-framework"); a.push("ImageIO")
+                    a.push("-framework"); a.push("CoreMIDI"); a.push("-framework"); a.push("CoreFoundation")
+                    if has_hw_midi { a.push("-framework"); a.push("UniformTypeIdentifiers") }
+                    else { a.push("-framework"); a.push("CoreAudio"); a.push("-framework"); a.push("AudioToolbox") }
+                    a.push("-lpthread"); a.push("-lm"); a.push("-o"); a.push(exe_out.clone())
+                    print_cmd_line(blood_cc, a.view_of())
+                    let rcs = run_inherit(blood_cc, a.view_of(), "", .None)
+                    if rcs != 0i32 { return rcs }
+                } else {
+                    let a = Vec.new<str>()
+                    a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
+                    a.push("-Wno-deprecated-declarations")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-I"); a.push(ma_dir); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push(path_join(sdk_root, "shims/standalone/standalone_main.c"))
+                    a.push(core_lib.clone())
+                    a.push("-framework"); a.push("CoreAudio"); a.push("-framework"); a.push("CoreFoundation")
+                    a.push("-framework"); a.push("AudioToolbox"); a.push("-lpthread"); a.push("-lm")
+                    a.push("-o"); a.push(exe_out.clone())
+                    let rcs = run_inherit(blood_cc, a.view_of(), "", .None)
+                    if rcs != 0i32 { return rcs }
+                }
+                let _ = codesign_macos(exe_out, "")
+                produced.push(exe_out.clone())
+                if use_gui {
+                    let app_bundle = path_join(out_dir, "${name}.app")
+                    assemble_macos_app(m, app_bundle, exe_out, name)?
+                    let _ = codesign_macos(app_bundle, "")
+                    produced.push(app_bundle)
+                }
+            } else if is_windows() {
+                let (win_cc, is_msvc) = find_win_compiler(blood_cc)
+                let exe_out = path_join(out_dir, "${name}_standalone.exe")
+                let res_obj = ""
+                match resolve_manifest_media(m, p0.icon) {
+                    .Some(ip) => {
+                        let ico_p = path_join(work, "${name}.ico")
+                        let rc_p = path_join(work, "${name}.rc")
+                        let res_p = path_join(work, "${name}.res")
+                        write_ico_and_rc(ip, ico_p, rc_p, name, p0.version, p0.vendor, p0.desc)?
+                        let rc_tool = which("rc") ?? (which("llvm-rc") ?? (which("windres") ?? ""))
+                        if !rc_tool.is_empty() {
+                            let low = to_lower_ascii(path_filename(rc_tool))
+                            let rca = Vec.new<str>()
+                            if low.contains("windres") {
+                                rca.push(rc_p.clone()); rca.push("-O"); rca.push("coff"); rca.push("-o"); rca.push(res_p.clone())
+                            } else if low.contains("llvm-rc") {
+                                rca.push("/fo"); rca.push(res_p.clone()); rca.push(rc_p.clone())
+                            } else {
+                                rca.push("/nologo"); rca.push("/fo"); rca.push(res_p.clone()); rca.push(rc_p.clone())
+                            }
+                            let rcr = run_inherit(rc_tool, rca.view_of(), work, .None)
+                            if rcr == 0i32 && is_file(res_p) { res_obj = res_p }
+                        }
+                    }
+                    .None => {}
+                }
+                let a = Vec.new<str>()
+                if is_msvc {
+                    a.push("/nologo"); a.push("/MD"); a.push("/std:c11"); a.push("/O2"); a.push("/W3")
+                    a.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("/I"); a.push(ma_dir); a.push("/I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push(path_join(sdk_root, "shims/standalone/standalone_main.c")); a.push(core_lib.clone())
+                    if !res_obj.is_empty() { a.push(res_obj) }
+                    push_win_blood_rt_libs_msvc(mut a)
+                    a.push("ole32.lib"); a.push("winmm.lib"); a.push("/Fe:${exe_out}")
+                } else {
+                    a.push("-std=c11"); a.push("-fms-runtime-lib=dll"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-I"); a.push(ma_dir); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push(path_join(sdk_root, "shims/standalone/standalone_main.c")); a.push(core_lib.clone())
+                    if !res_obj.is_empty() { a.push(res_obj) }
+                    push_win_blood_rt_libs_clang(mut a)
+                    a.push("-lole32"); a.push("-lwinmm"); a.push("-o"); a.push(exe_out.clone())
+                }
+                let rcs = run_inherit(win_cc, a.view_of(), "", .None)
+                if rcs != 0i32 { return rcs }
+                produced.push(exe_out)
+            } else {
+                let exe_out = path_join(out_dir, "${name}_standalone")
+                let a = Vec.new<str>()
+                a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra")
+                a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                a.push("-I"); a.push(ma_dir); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                a.push(path_join(sdk_root, "shims/standalone/standalone_main.c")); a.push(core_lib.clone())
+                a.push("-lpthread"); a.push("-lm"); a.push("-ldl"); a.push("-o"); a.push(exe_out.clone())
+                let rcs = run_inherit(blood_cc, a.view_of(), "", .None)
+                if rcs != 0i32 { return rcs }
+                produced.push(exe_out.clone())
+                match resolve_manifest_media(m, p0.icon) {
+                    .Some(ip) => {
+                        let ddir = path_join(out_dir, "desktop")
+                        write_linux_desktop_icons(ip, ddir, slug, name, path_filename(exe_out), p0.desc)?
+                        produced.push(path_join(ddir, "${slug}.desktop"))
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        println_out("\n[OK] Bundled '${name}' -> ${out_dir}")
+        let pri = 0u64
+        while pri < produced.len() {
+            println_out("  - ${produced[pri]}")
+            pri = pri + 1u64
+        }
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: bundle I/O failure"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest/UTF-8"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: icon/snapshot image failure"); 1i32
+        }
+    }
+}

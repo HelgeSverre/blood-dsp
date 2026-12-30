@@ -1,0 +1,3270 @@
+namespace blood_dsp_cli
+
+// Pure-Blood Plugin-Agnostic Metadata & Format Code Generator.
+// 1:1 port of `tools/gen_plugin_meta.py` (zero Python dependency):
+//   1. C11 `BloodPluginProfile kBloodPlugins[]` profile header for CLAP, VST3, AUv2,
+//      AUv3, Direct LV2, and zero-import WCLAP32 (`shims/include/blood_plugin_profile.h`)
+//   2. LV2 `manifest.ttl` + `<slug>.ttl` (valid Turtle passing `sord_validate`)
+//   3. WAM 2.0 `descriptor.json` (all 12 WamIODescriptor booleans + thumbnail.png),
+//      `plugin-meta.json`, `index.js`, `worklet.js`, `dsp.wasm`
+//   4. `.bdsp-preset` factory preset files
+//   5. Full manifest schema validation (`--check`), `params_include`, and
+//      `params_generator` pre-generate hook execution (`--run-generators`)
+
+// ============================================================================
+// 1. Internal Rich Metadata Model (Preserves Full JSON Schema Fidelity)
+// ============================================================================
+
+priv struct MetaBus {
+    pub id: u32
+    pub symbol: str
+    pub name: str
+    pub channels: u32
+    pub is_main: bool
+    pub is_sidechain: bool
+    pub is_optional: bool
+    pub explicit_is_sidechain: bool
+    pub explicit_is_optional: bool
+}
+
+priv struct MetaBusConfig {
+    pub id: u32
+    pub name: str
+    pub main_in_channels: u32
+    pub main_out_channels: u32
+}
+
+priv struct MetaParam {
+    pub id: u32
+    pub symbol: str
+    pub name: str
+    pub module: str
+    pub min: f64
+    pub max: f64
+    pub default_val: f64
+    pub stepped: bool
+    pub automatable: bool
+    pub poly_mod: bool
+    pub lv2_invert_enabled: bool
+    pub exponent: f64
+    pub units: str
+    pub choices: Vec<str>
+}
+
+priv struct MetaRemotePage {
+    pub id: u32
+    pub section: str
+    pub name: str
+    pub param_ids: Vec<u32>
+}
+
+priv struct MetaPreset {
+    pub name: str
+    pub category: str
+    pub load_key: str
+    pub params: Vec<(str, str)>
+}
+
+priv struct MetaGenSpec {
+    pub argv: Vec<str>
+    pub has_check_args: bool
+    pub check_args: Vec<str>
+    pub cwd: str
+}
+
+priv struct MetaPlugin {
+    pub vendor: str
+    pub url: str
+    pub email: str
+    pub license: str
+    pub project_uri: str
+    pub project_name: str
+    pub version: str
+    pub auv2_manufacturer: str
+    pub id: str
+    pub name: str
+    pub desc: str
+    pub icon: str
+    pub snapshot: str
+    pub vst3_features: str
+    pub vst3_cid: [u8; 16]
+    pub auv2_type: str
+    pub auv2_subt: str
+    pub lv2_uri: str
+    pub lv2_class: str
+    pub lv2_ttl: str
+    pub lv2_state_key: str
+    pub voice_count: u32
+    pub has_note_in: bool
+    pub has_note_out: bool
+    pub clap_features: Vec<str>
+    pub in_buses: Vec<MetaBus>
+    pub out_buses: Vec<MetaBus>
+    pub bus_configs: Vec<MetaBusConfig>
+    pub params: Vec<MetaParam>
+    pub remote_pages: Vec<MetaRemotePage>
+    pub presets: Vec<MetaPreset>
+}
+
+priv struct MetaManifest {
+    pub dir: str
+    pub plugins: Vec<MetaPlugin>
+}
+
+// ============================================================================
+// 2. Formatting, Identifier & Shell-Tokenization Helpers
+// ============================================================================
+
+priv fn c_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Formats `f64` matching Python `repr(float)` / `str(float)` (always includes `.0` for integers).
+pub fn fmt_f64_meta(v: f64) -> str {
+    if v == 0.0 { return "0.0" }
+    let s = std.text.show(v)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") && std.f64.is_finite(v) {
+        return "${s}.0"
+    }
+    s
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn is_valid_symbol(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c0 = s.byte(0u64)
+    if !is_ascii_alpha(c0) && c0 != 95u8 { return false }
+    let i = 1u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !is_alnum_ascii(c) && c != 95u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_fourcc(s: str) -> bool {
+    if s.len() != 4u64 { return false }
+    let i = 0u64
+    while i < 4u64 {
+        let c = s.byte(i)
+        if c < 32u8 || c > 126u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_reserved_lv2_port(s: str) -> bool {
+    s == "events_in" || s == "events_out" || s == "latency" || s == "freewheel"
+}
+
+priv fn is_hex32_str(s: str) -> bool {
+    let clean = s.replace("-", "").replace(" ", "")
+    if clean.len() != 32u64 { return false }
+    let i = 0u64
+    while i < 32u64 {
+        match hex_char_val(clean.byte(i)) {
+            .Some(_) => {}
+            .None => return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn id_last_segment(id: str) -> str {
+    let n = id.len()
+    let last_dot = n
+    let i = 0u64
+    while i < n {
+        if id.byte(i) == 46u8 { last_dot = i }
+        i = i + 1u64
+    }
+    if last_dot < n { id[(last_dot + 1u64)..n].clone() } else { id.clone() }
+}
+
+priv fn ttl_filename_for(lv2_ttl: str, id: str) -> str {
+    if !lv2_ttl.is_empty() { return lv2_ttl.clone() }
+    let slug = id_last_segment(id).replace("-", "_")
+    "${slug}.ttl"
+}
+
+priv fn preset_slug(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    let i = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if is_alnum_ascii(c) { b.push_byte(c) } else { b.push_byte(95u8) }
+        i = i + 1u64
+    }
+    let raw = b.to_str() ?? ""
+    let lo = 0u64
+    while lo < raw.len() && raw.byte(lo) == 95u8 { lo = lo + 1u64 }
+    let hi = raw.len()
+    while hi > lo && raw.byte(hi - 1u64) == 95u8 { hi = hi - 1u64 }
+    if hi <= lo { "" } else { raw[lo..hi].clone() }
+}
+
+priv fn push_hex_byte_0x_upper(mut b: std.bytes.Bytes, v: u8) {
+    b.push_str("0x")
+    b.push_byte(hex_nibble_upper(v >> 4u8))
+    b.push_byte(hex_nibble_upper(v & 0x0Fu8))
+}
+
+priv fn sorted_unique_strs(items: [str]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out = Vec.with_capacity<str>(items.len())
+    let i = 0u64
+    while i < items.len() {
+        let s = items[i].clone()
+        if seen.insert(s.clone()) {
+            out.push(move s)
+        }
+        i = i + 1u64
+    }
+    out.sort()
+    move out
+}
+
+priv fn shlex_split(cmd: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    let in_token = false
+    let in_single = false
+    let in_double = false
+    let i = 0u64
+    let n = cmd.len()
+    while i < n {
+        let c = cmd.byte(i)
+        if in_single {
+            if c == 39u8 { // '\''
+                in_single = false
+            } else {
+                cur.push_byte(c)
+            }
+        } else if in_double {
+            if c == 34u8 { // '"'
+                in_double = false
+            } else if c == 92u8 && i + 1u64 < n { // '\\'
+                let nxt = cmd.byte(i + 1u64)
+                if nxt == 34u8 || nxt == 92u8 || nxt == 36u8 || nxt == 96u8 {
+                    cur.push_byte(nxt)
+                    i = i + 1u64
+                } else {
+                    cur.push_byte(c)
+                }
+            } else {
+                cur.push_byte(c)
+            }
+        } else {
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                if in_token {
+                    out.push(cur.to_str() ?? "")
+                    cur = std.bytes.Bytes.with_capacity(64u64)
+                    in_token = false
+                }
+            } else if c == 39u8 {
+                in_single = true
+                in_token = true
+            } else if c == 34u8 {
+                in_double = true
+                in_token = true
+            } else if c == 92u8 && i + 1u64 < n {
+                cur.push_byte(cmd.byte(i + 1u64))
+                in_token = true
+                i = i + 1u64
+            } else {
+                cur.push_byte(c)
+                in_token = true
+            }
+        }
+        i = i + 1u64
+    }
+    if in_single || in_double { return .None }
+    if in_token {
+        out.push(cur.to_str() ?? "")
+    }
+    .Some(move out)
+}
+
+priv fn shell_join_preview(argv: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    let i = 0u64
+    while i < argv.len() {
+        if i > 0u64 { b.push_byte(32u8) }
+        let a = argv[i]
+        if a.contains(" ") || a.contains("\t") || a.contains("\"") || a.contains("'") {
+            b.push_byte(39u8)
+            b.push_str(a.replace("'", "'\"'\"'"))
+            b.push_byte(39u8)
+        } else {
+            b.push_str(a)
+        }
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn lv2_channel_specs(ch: u32) -> Vec<(str, str, str)> {
+    let out = Vec.new<(str, str, str)>()
+    if ch == 1u32 {
+        out.push(("pg:center", "", ""))
+    } else if ch == 2u32 {
+        out.push(("pg:left", "_l", " Left"))
+        out.push(("pg:right", "_r", " Right"))
+    } else if ch == 4u32 {
+        out.push(("pg:left", "_fl", " Front Left"))
+        out.push(("pg:right", "_fr", " Front Right"))
+        out.push(("pg:rearLeft", "_rl", " Rear Left"))
+        out.push(("pg:rearRight", "_rr", " Rear Right"))
+    } else if ch == 6u32 {
+        out.push(("pg:left", "_fl", " Front Left"))
+        out.push(("pg:right", "_fr", " Front Right"))
+        out.push(("pg:center", "_c", " Center"))
+        out.push(("pg:lowFrequencyEffects", "_lfe", " LFE"))
+        out.push(("pg:rearLeft", "_rl", " Rear Left"))
+        out.push(("pg:rearRight", "_rr", " Rear Right"))
+    } else if ch == 8u32 {
+        out.push(("pg:left", "_fl", " Front Left"))
+        out.push(("pg:right", "_fr", " Front Right"))
+        out.push(("pg:center", "_c", " Center"))
+        out.push(("pg:lowFrequencyEffects", "_lfe", " LFE"))
+        out.push(("pg:rearLeft", "_rl", " Rear Left"))
+        out.push(("pg:rearRight", "_rr", " Rear Right"))
+        out.push(("pg:sideLeft", "_sl", " Side Left"))
+        out.push(("pg:sideRight", "_sr", " Side Right"))
+    } else {
+        let c = 0u32
+        while c < ch {
+            out.push(("", "_ch${std.text.show(c)}", " Ch ${std.text.show(c + 1u32)}"))
+            c = c + 1u32
+        }
+    }
+    move out
+}
+
+priv fn lv2_group_class(ch: u32, fallback: str) -> str {
+    if ch == 1u32 { "pg:MonoGroup" }
+    else if ch == 2u32 { "pg:StereoGroup" }
+    else if ch == 4u32 { "pg:FourPointZeroGroup" }
+    else if ch == 6u32 { "pg:FivePointOneGroup" }
+    else if ch == 8u32 { "pg:SevenPointOneGroup" }
+    else { fallback.clone() }
+}
+
+// ============================================================================
+// 3. Conversion from Public `PluginManifest` / `PluginEntry` to `MetaManifest`
+// ============================================================================
+
+priv fn infer_in_sidechain(b: BusSpec) -> bool {
+    if b.is_main { return false }
+    let sl = to_lower_ascii(b.symbol)
+    let nl = to_lower_ascii(b.name)
+    sl == "sc" || sl.contains("sidechain") || nl.contains("sidechain")
+}
+
+priv fn infer_lv2_invert_enabled(pr: ParamSpec) -> bool {
+    pr.symbol == "enabled" && to_lower_ascii(pr.name) == "bypass" && pr.min == 0.0 && pr.max == 1.0
+}
+
+priv fn meta_from_plugin(p: PluginEntry) -> MetaPlugin {
+    let feats = Vec.with_capacity<str>(p.clap_features.len())
+    let fi = 0u64
+    while fi < p.clap_features.len() {
+        feats.push(p.clap_features[fi].clone())
+        fi = fi + 1u64
+    }
+    if feats.is_empty() { feats.push("audio-effect") }
+
+    let in_b = Vec.with_capacity<MetaBus>(p.in_buses.len())
+    let ibi = 0u64
+    while ibi < p.in_buses.len() {
+        let b = p.in_buses[ibi]
+        let is_sc = infer_in_sidechain(b)
+        let is_opt = is_sc || !b.is_main
+        in_b.push(MetaBus {
+            id: b.id
+            symbol: b.symbol.clone()
+            name: b.name.clone()
+            channels: b.channels
+            is_main: b.is_main
+            is_sidechain: is_sc
+            is_optional: is_opt
+            explicit_is_sidechain: is_sc
+            explicit_is_optional: false
+        })
+        ibi = ibi + 1u64
+    }
+
+    let out_b = Vec.with_capacity<MetaBus>(p.out_buses.len())
+    let obi = 0u64
+    while obi < p.out_buses.len() {
+        let b = p.out_buses[obi]
+        let is_opt = !b.is_main
+        out_b.push(MetaBus {
+            id: b.id
+            symbol: b.symbol.clone()
+            name: b.name.clone()
+            channels: b.channels
+            is_main: b.is_main
+            is_sidechain: false
+            is_optional: is_opt
+            explicit_is_sidechain: false
+            explicit_is_optional: false
+        })
+        obi = obi + 1u64
+    }
+
+    let bcfgs = Vec.with_capacity<MetaBusConfig>(p.bus_configs.len())
+    let ci = 0u64
+    while ci < p.bus_configs.len() {
+        let c = p.bus_configs[ci]
+        bcfgs.push(MetaBusConfig {
+            id: ci.to_u32()
+            name: "Config ${std.text.show(ci)}"
+            main_in_channels: c.in_ch
+            main_out_channels: c.out_ch
+        })
+        ci = ci + 1u64
+    }
+
+    let prms = Vec.with_capacity<MetaParam>(p.params.len())
+    let pi = 0u64
+    while pi < p.params.len() {
+        let pr = p.params[pi]
+        let chs = Vec.with_capacity<str>(pr.choices.len())
+        let chi = 0u64
+        while chi < pr.choices.len() { chs.push(pr.choices[chi].clone()); chi = chi + 1u64 }
+        prms.push(MetaParam {
+            id: pr.id
+            symbol: pr.symbol.clone()
+            name: pr.name.clone()
+            module: pr.module.clone()
+            min: pr.min
+            max: pr.max
+            default_val: pr.default_val
+            stepped: pr.stepped
+            automatable: true
+            poly_mod: false
+            lv2_invert_enabled: infer_lv2_invert_enabled(pr)
+            exponent: pr.exponent
+            units: pr.units.clone()
+            choices: move chs
+        })
+        pi = pi + 1u64
+    }
+
+    let rpages = Vec.with_capacity<MetaRemotePage>(p.remote_pages.len())
+    let ri = 0u64
+    while ri < p.remote_pages.len() {
+        let rp = p.remote_pages[ri]
+        let pids = Vec.with_capacity<u32>(rp.param_ids.len())
+        let rpi = 0u64
+        while rpi < rp.param_ids.len() { pids.push(rp.param_ids[rpi]); rpi = rpi + 1u64 }
+        rpages.push(MetaRemotePage {
+            id: rp.id
+            section: rp.section.clone()
+            name: rp.name.clone()
+            param_ids: move pids
+        })
+        ri = ri + 1u64
+    }
+
+    let presets = Vec.with_capacity<MetaPreset>(p.presets.len())
+    let psi = 0u64
+    while psi < p.presets.len() {
+        let ps = p.presets[psi]
+        let lk = if !ps.load_key.is_empty() { ps.load_key.clone() } else { "factory:${pad2_u64(psi)}" }
+        let pvals = Vec.with_capacity<(str, str)>(ps.params.len())
+        let pvi = 0u64
+        while pvi < ps.params.len() {
+            let (k, v) = ps.params[pvi]
+            pvals.push((k.clone(), fmt_f64_meta(v)))
+            pvi = pvi + 1u64
+        }
+        presets.push(MetaPreset {
+            name: ps.name.clone()
+            category: ps.category.clone()
+            load_key: move lk
+            params: move pvals
+        })
+        psi = psi + 1u64
+    }
+
+    let st_key = if !p.lv2_state_key.is_empty() {
+        p.lv2_state_key.clone()
+    } else if !p.lv2_uri.is_empty() {
+        "${p.lv2_uri}#state"
+    } else {
+        ""
+    }
+
+    MetaPlugin {
+        vendor: p.vendor.clone()
+        url: p.url.clone()
+        email: p.email.clone()
+        license: p.license.clone()
+        project_uri: p.project_uri.clone()
+        project_name: p.project_name.clone()
+        version: p.version.clone()
+        auv2_manufacturer: p.auv2_manufacturer.clone()
+        id: p.id.clone()
+        name: p.name.clone()
+        desc: p.desc.clone()
+        icon: p.icon.clone()
+        snapshot: p.snapshot.clone()
+        vst3_features: p.vst3_features.clone()
+        vst3_cid: p.vst3_cid
+        auv2_type: p.auv2_type.clone()
+        auv2_subt: p.auv2_subt.clone()
+        lv2_uri: p.lv2_uri.clone()
+        lv2_class: p.lv2_class.clone()
+        lv2_ttl: p.lv2_ttl.clone()
+        lv2_state_key: move st_key
+        voice_count: p.voice_count
+        has_note_in: p.has_note_in
+        has_note_out: p.has_note_out
+        clap_features: move feats
+        in_buses: move in_b
+        out_buses: move out_b
+        bus_configs: move bcfgs
+        params: move prms
+        remote_pages: move rpages
+        presets: move presets
+    }
+}
+
+priv fn meta_from_manifest(m: PluginManifest) -> MetaManifest {
+    let plugins = Vec.with_capacity<MetaPlugin>(m.plugins.len())
+    let i = 0u64
+    while i < m.plugins.len() {
+        plugins.push(meta_from_plugin(m.plugins[i]))
+        i = i + 1u64
+    }
+    MetaManifest {
+        dir: m.dir.clone()
+        plugins: move plugins
+    }
+}
+
+// ============================================================================
+// 4. C11 Profile Header Emitter (`BloodPluginProfile kBloodPlugins[]`)
+// ============================================================================
+
+priv fn emit_c_header_meta(m: MetaManifest) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("/* AUTO-GENERATED by tools/gen_plugin_meta.py — DO NOT EDIT BY HAND. */\n")
+    b.push_str("#pragma once\n\n")
+
+    let idx = 0u64
+    while idx < m.plugins.len() {
+        let p = m.plugins[idx]
+        let pfx = "kP${std.text.show(idx)}"
+
+        b.push_str("static const char *const ${pfx}_ClapFeatures[] = { ")
+        let fi = 0u64
+        while fi < p.clap_features.len() {
+            b.push_str(c_escape(p.clap_features[fi]))
+            b.push_str(", ")
+            fi = fi + 1u64
+        }
+        b.push_str("NULL };\n")
+
+        if !p.in_buses.is_empty() {
+            b.push_str("static const BloodAudioBusMeta ${pfx}_InBuses[] = {\n")
+            let bi = 0u64
+            while bi < p.in_buses.len() {
+                let bus = p.in_buses[bi]
+                b.push_str("    { ")
+                b.push_str(std.text.show(bus.id))
+                b.push_str("u, ")
+                b.push_str(c_escape(bus.symbol))
+                b.push_str(", ")
+                b.push_str(c_escape(bus.name))
+                b.push_str(", ")
+                b.push_str(std.text.show(bus.channels))
+                b.push_str("u, ")
+                b.push_str(c_bool_str(bus.is_main))
+                b.push_str(", ")
+                b.push_str(c_bool_str(bus.is_sidechain))
+                b.push_str(", ")
+                b.push_str(c_bool_str(bus.is_optional))
+                b.push_str(" },\n")
+                bi = bi + 1u64
+            }
+            b.push_str("};\n")
+        }
+
+        if !p.out_buses.is_empty() {
+            b.push_str("static const BloodAudioBusMeta ${pfx}_OutBuses[] = {\n")
+            let bi = 0u64
+            while bi < p.out_buses.len() {
+                let bus = p.out_buses[bi]
+                b.push_str("    { ")
+                b.push_str(std.text.show(bus.id))
+                b.push_str("u, ")
+                b.push_str(c_escape(bus.symbol))
+                b.push_str(", ")
+                b.push_str(c_escape(bus.name))
+                b.push_str(", ")
+                b.push_str(std.text.show(bus.channels))
+                b.push_str("u, ")
+                b.push_str(c_bool_str(bus.is_main))
+                b.push_str(", false, ")
+                b.push_str(c_bool_str(bus.is_optional))
+                b.push_str(" },\n")
+                bi = bi + 1u64
+            }
+            b.push_str("};\n")
+        }
+
+        if !p.bus_configs.is_empty() {
+            b.push_str("static const BloodBusConfigMeta ${pfx}_BusConfigs[] = {\n")
+            let ci = 0u64
+            while ci < p.bus_configs.len() {
+                let cfg = p.bus_configs[ci]
+                b.push_str("    { ")
+                b.push_str(std.text.show(cfg.id))
+                b.push_str("u, ")
+                b.push_str(c_escape(cfg.name))
+                b.push_str(", ")
+                b.push_str(std.text.show(cfg.main_in_channels))
+                b.push_str("u, ")
+                b.push_str(std.text.show(cfg.main_out_channels))
+                b.push_str("u },\n")
+                ci = ci + 1u64
+            }
+            b.push_str("};\n")
+        }
+
+        if !p.params.is_empty() {
+            b.push_str("static const BloodParamMeta ${pfx}_Params[] = {\n")
+            let pi = 0u64
+            while pi < p.params.len() {
+                let pr = p.params[pi]
+                b.push_str("    { ")
+                b.push_str(std.text.show(pr.id))
+                b.push_str("u, ")
+                b.push_str(c_escape(pr.symbol))
+                b.push_str(", ")
+                b.push_str(c_escape(pr.name))
+                b.push_str(", ")
+                b.push_str(c_escape(pr.module))
+                b.push_str(", ")
+                b.push_str(fmt_f64_meta(pr.min))
+                b.push_str(", ")
+                b.push_str(fmt_f64_meta(pr.max))
+                b.push_str(", ")
+                b.push_str(fmt_f64_meta(pr.default_val))
+                b.push_str(", ")
+                b.push_str(c_bool_str(pr.stepped))
+                b.push_str(", ")
+                b.push_str(c_bool_str(pr.automatable))
+                b.push_str(", ")
+                b.push_str(c_bool_str(pr.poly_mod))
+                b.push_str(", ")
+                b.push_str(c_bool_str(pr.lv2_invert_enabled))
+                b.push_str(" },\n")
+                pi = pi + 1u64
+            }
+            b.push_str("};\n")
+        }
+
+        if !p.remote_pages.is_empty() {
+            b.push_str("static const BloodRemotePageMeta ${pfx}_RemotePages[] = {\n")
+            let ri = 0u64
+            while ri < p.remote_pages.len() {
+                let rp = p.remote_pages[ri]
+                b.push_str("    { ")
+                b.push_str(std.text.show(rp.id))
+                b.push_str("u, ")
+                b.push_str(c_escape(rp.section))
+                b.push_str(", ")
+                b.push_str(c_escape(rp.name))
+                b.push_str(", { ")
+                let si = 0u64
+                while si < 8u64 {
+                    if si > 0u64 { b.push_str(", ") }
+                    let slot_id = if si < rp.param_ids.len() { rp.param_ids[si] } else { 0xFFFF_FFFFu32 }
+                    b.push_str(std.text.show(slot_id))
+                    b.push_str("u")
+                    si = si + 1u64
+                }
+                b.push_str(" } },\n")
+                ri = ri + 1u64
+            }
+            b.push_str("};\n")
+        }
+
+        if !p.presets.is_empty() {
+            b.push_str("static const BloodPresetMeta ${pfx}_Presets[] = {\n")
+            let psi = 0u64
+            while psi < p.presets.len() {
+                let ps = p.presets[psi]
+                b.push_str("    { ")
+                b.push_str(c_escape(ps.name))
+                b.push_str(", ")
+                b.push_str(c_escape(ps.category))
+                b.push_str(", ")
+                b.push_str(c_escape(ps.load_key))
+                b.push_str(" },\n")
+                psi = psi + 1u64
+            }
+            b.push_str("};\n")
+        }
+
+        b.push_byte(10u8)
+        idx = idx + 1u64
+    }
+
+    b.push_str("static const BloodPluginProfile kBloodPlugins[] = {\n")
+    let pidx = 0u64
+    while pidx < m.plugins.len() {
+        let p = m.plugins[pidx]
+        let pfx = "kP${std.text.show(pidx)}"
+        let in_ptr = if !p.in_buses.is_empty() { "${pfx}_InBuses" } else { "NULL" }
+        let out_ptr = if !p.out_buses.is_empty() { "${pfx}_OutBuses" } else { "NULL" }
+        let cfg_ptr = if !p.bus_configs.is_empty() { "${pfx}_BusConfigs" } else { "NULL" }
+        let prm_ptr = if !p.params.is_empty() { "${pfx}_Params" } else { "NULL" }
+        let rp_ptr = if !p.remote_pages.is_empty() { "${pfx}_RemotePages" } else { "NULL" }
+        let ps_ptr = if !p.presets.is_empty() { "${pfx}_Presets" } else { "NULL" }
+
+        b.push_str("    {\n")
+        b.push_str("        ${c_escape(p.id)},\n")
+        b.push_str("        ${c_escape(p.name)},\n")
+        b.push_str("        ${c_escape(p.vendor)},\n")
+        b.push_str("        ${c_escape(p.url)},\n")
+        b.push_str("        ${c_escape(p.version)},\n")
+        b.push_str("        ${c_escape(p.desc)},\n")
+        b.push_str("        ${c_escape(p.vst3_features)},\n")
+        b.push_str("        { ")
+        let ci = 0u64
+        while ci < 16u64 {
+            if ci > 0u64 { b.push_str(", ") }
+            push_hex_byte_0x_upper(mut b, p.vst3_cid[ci])
+            ci = ci + 1u64
+        }
+        b.push_str(" },\n")
+        b.push_str("        ${c_escape(p.auv2_manufacturer)},\n")
+        b.push_str("        ${c_escape(p.auv2_type)},\n")
+        b.push_str("        ${c_escape(p.auv2_subt)},\n")
+        b.push_str("        ${in_ptr}, ${std.text.show(p.in_buses.len())}u,\n")
+        b.push_str("        ${out_ptr}, ${std.text.show(p.out_buses.len())}u,\n")
+        b.push_str("        ${cfg_ptr}, ${std.text.show(p.bus_configs.len())}u,\n")
+        b.push_str("        ${c_bool_str(p.has_note_in)}, ${c_bool_str(p.has_note_out)},\n")
+        b.push_str("        ${pfx}_ClapFeatures,\n")
+        b.push_str("        ${c_escape(p.lv2_uri)},\n")
+        b.push_str("        ${c_escape(p.lv2_state_key)},\n")
+        b.push_str("        ${prm_ptr}, ${std.text.show(p.params.len())}u,\n")
+        b.push_str("        ${std.text.show(p.voice_count)}u,\n")
+        b.push_str("        ${rp_ptr}, ${std.text.show(p.remote_pages.len())}u,\n")
+        b.push_str("        ${ps_ptr}, ${std.text.show(p.presets.len())}u,\n")
+        b.push_str("    },\n")
+        pidx = pidx + 1u64
+    }
+    b.push_str("};\n")
+    b.to_str() ?? ""
+}
+
+pub fn emit_c_header(m: PluginManifest) -> str {
+    let mm = meta_from_manifest(m)
+    emit_c_header_meta(mm)
+}
+
+/// Full-fidelity C profile header emitter parsed directly from `manifest_path`
+/// (preserves `is_sidechain`, `is_optional`, `bus_configs`, `automatable`, `poly_mod`, `lv2_invert_enabled`).
+pub fn emit_c_header_from_file(manifest_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let abs = resolve_abs(manifest_path)
+    let raw = read_text_nobom(abs)?
+    let doc = try { std.json.Doc.parse(raw)? } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0u64 }
+    }
+    let outcome = load_and_validate_meta_doc(doc, path_parent(abs))
+    match outcome.manifest {
+        .Some(mm) => emit_c_header_meta(mm)
+        .None => fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// Full-fidelity LV2 `manifest.ttl` + plugin `.ttl` emitter parsed directly from `manifest_path`.
+pub fn write_lv2_ttls_from_file(
+    manifest_path: str,
+    lv2_dir: str,
+    dylib_name: str,
+    ui_dylib_name: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let abs = resolve_abs(manifest_path)
+    let raw = read_text_nobom(abs)?
+    let doc = try { std.json.Doc.parse(raw)? } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0u64 }
+    }
+    let outcome = load_and_validate_meta_doc(doc, path_parent(abs))
+    match outcome.manifest {
+        .Some(mm) => {
+            std.sys.Fs.make_dir_all(lv2_dir)?
+            write_text_mode(path_join(lv2_dir, "manifest.ttl"), emit_lv2_manifest_meta(mm, dylib_name, ui_dylib_name), 420u32)?
+            let i = 0u64
+            while i < mm.plugins.len() {
+                let p = mm.plugins[i]
+                let ttl = ttl_filename_for(p.lv2_ttl, p.id)
+                write_text_mode(path_join(lv2_dir, ttl), emit_lv2_plugin_ttl_meta(p, !ui_dylib_name.is_empty()), 420u32)?
+                i = i + 1u64
+            }
+        }
+        .None => fail std.Malformed { at: 0u64 }
+    }
+}
+
+// ============================================================================
+// 5. LV2 Turtle Emitters (`manifest.ttl` + `<slug>.ttl`)
+// ============================================================================
+
+priv fn emit_lv2_manifest_meta(m: MetaManifest, dylib_name: str, ui_dylib_name: str) -> str {
+    let has_ui = !ui_dylib_name.is_empty()
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .\n")
+    b.push_str("@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n")
+    if has_ui {
+        b.push_str("@prefix ui:   <http://lv2plug.in/ns/extensions/ui#> .\n")
+    }
+    b.push_byte(10u8)
+
+    let first = true
+    let i = 0u64
+    while i < m.plugins.len() {
+        let p = m.plugins[i]
+        let ttl = ttl_filename_for(p.lv2_ttl, p.id)
+        if !first { b.push_str("\n\n") }
+        first = false
+        b.push_str("<${p.lv2_uri}>\n")
+        b.push_str("    a lv2:Plugin ,\n")
+        b.push_str("      ${p.lv2_class} ;\n")
+        b.push_str("    lv2:binary <${dylib_name}> ;\n")
+        b.push_str("    rdfs:seeAlso <${ttl}> .")
+        if has_ui {
+            b.push_str("\n\n")
+            b.push_str("<${p.lv2_uri}#ui>\n")
+            b.push_str("    a ui:CocoaUI ;\n")
+            b.push_str("    ui:binary <${ui_dylib_name}> ;\n")
+            b.push_str("    rdfs:seeAlso <${ttl}> .")
+        }
+        i = i + 1u64
+    }
+    b.push_byte(10u8)
+    b.to_str() ?? ""
+}
+
+pub fn emit_lv2_manifest(m: PluginManifest, dylib_name: str, ui_dylib_name: str) -> str {
+    let mm = meta_from_manifest(m)
+    emit_lv2_manifest_meta(mm, dylib_name, ui_dylib_name)
+}
+
+priv fn emit_lv2_plugin_ttl_meta(p: MetaPlugin, has_ui: bool) -> str {
+    let uri = p.lv2_uri
+    let groups = Vec.new<str>()
+    let bus_props = Vec.new<str>()
+    let ports = Vec.new<str>()
+    let idx = 0u32
+    let main_in_sym = ""
+
+    let ibi = 0u64
+    while ibi < p.in_buses.len() {
+        let bus = p.in_buses[ibi]
+        if bus.is_main && main_in_sym.is_empty() {
+            main_in_sym = bus.symbol.clone()
+        }
+        let gclass = lv2_group_class(bus.channels, "pg:InputGroup")
+        let gtype = if gclass != "pg:InputGroup" {
+            "${gclass} ,\n      pg:InputGroup"
+        } else {
+            "pg:InputGroup"
+        }
+        let gb = std.bytes.Bytes.with_capacity(256u64)
+        gb.push_str("<${uri}#${bus.symbol}>\n")
+        gb.push_str("    a ${gtype} ;\n")
+        gb.push_str("    lv2:name ${ttl_escape(bus.name)} ;\n")
+        gb.push_str("    lv2:symbol ${ttl_escape(bus.symbol)}")
+        if bus.is_sidechain && !main_in_sym.is_empty() {
+            gb.push_str(" ;\n    pg:sideChainOf <${uri}#${main_in_sym}>")
+        }
+        gb.push_str(" .")
+        groups.push(gb.to_str() ?? "")
+
+        if bus.is_main {
+            bus_props.push("    pg:mainInput <${uri}#${bus.symbol}> ;")
+        }
+
+        let specs = lv2_channel_specs(bus.channels)
+        let si = 0u64
+        while si < specs.len() {
+            let (desig, sfx, nsfx) = specs[si]
+            let pb = std.bytes.Bytes.with_capacity(384u64)
+            pb.push_str("    [\n")
+            pb.push_str("        a lv2:AudioPort ,\n")
+            pb.push_str("          lv2:InputPort ;\n")
+            pb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+            pb.push_str("        lv2:symbol ${ttl_escape("${bus.symbol}${sfx}")} ;\n")
+            pb.push_str("        lv2:name ${ttl_escape("${bus.name}${nsfx}")} ;\n")
+            if bus.is_sidechain && bus.is_optional {
+                pb.push_str("        lv2:portProperty lv2:isSideChain ,\n")
+                pb.push_str("                         lv2:connectionOptional ;\n")
+            } else if bus.is_sidechain {
+                pb.push_str("        lv2:portProperty lv2:isSideChain ;\n")
+            } else if bus.is_optional {
+                pb.push_str("        lv2:portProperty lv2:connectionOptional ;\n")
+            }
+            pb.push_str("        pg:group <${uri}#${bus.symbol}> ;\n")
+            if !desig.is_empty() {
+                pb.push_str("        lv2:designation ${desig} ;\n")
+            }
+            pb.push_str("    ]")
+            ports.push(pb.to_str() ?? "")
+            idx = idx + 1u32
+            si = si + 1u64
+        }
+        ibi = ibi + 1u64
+    }
+
+    let obi = 0u64
+    while obi < p.out_buses.len() {
+        let bus = p.out_buses[obi]
+        let gclass = lv2_group_class(bus.channels, "pg:OutputGroup")
+        let gtype = if gclass != "pg:OutputGroup" {
+            "${gclass} ,\n      pg:OutputGroup"
+        } else {
+            "pg:OutputGroup"
+        }
+        let gb = std.bytes.Bytes.with_capacity(256u64)
+        gb.push_str("<${uri}#${bus.symbol}>\n")
+        gb.push_str("    a ${gtype} ;\n")
+        gb.push_str("    lv2:name ${ttl_escape(bus.name)} ;\n")
+        gb.push_str("    lv2:symbol ${ttl_escape(bus.symbol)}")
+        if bus.is_main && !main_in_sym.is_empty() {
+            gb.push_str(" ;\n    pg:source <${uri}#${main_in_sym}>")
+        }
+        gb.push_str(" .")
+        groups.push(gb.to_str() ?? "")
+
+        if bus.is_main {
+            bus_props.push("    pg:mainOutput <${uri}#${bus.symbol}> ;")
+        }
+
+        let specs = lv2_channel_specs(bus.channels)
+        let si = 0u64
+        while si < specs.len() {
+            let (desig, sfx, nsfx) = specs[si]
+            let pb = std.bytes.Bytes.with_capacity(384u64)
+            pb.push_str("    [\n")
+            pb.push_str("        a lv2:AudioPort ,\n")
+            pb.push_str("          lv2:OutputPort ;\n")
+            pb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+            pb.push_str("        lv2:symbol ${ttl_escape("${bus.symbol}${sfx}")} ;\n")
+            pb.push_str("        lv2:name ${ttl_escape("${bus.name}${nsfx}")} ;\n")
+            if bus.is_optional {
+                pb.push_str("        lv2:portProperty lv2:connectionOptional ;\n")
+            }
+            pb.push_str("        pg:group <${uri}#${bus.symbol}> ;\n")
+            if !desig.is_empty() {
+                pb.push_str("        lv2:designation ${desig} ;\n")
+            }
+            pb.push_str("    ]")
+            ports.push(pb.to_str() ?? "")
+            idx = idx + 1u32
+            si = si + 1u64
+        }
+        obi = obi + 1u64
+    }
+
+    // events_in AtomPort
+    {
+        let eb = std.bytes.Bytes.with_capacity(256u64)
+        eb.push_str("    [\n")
+        eb.push_str("        a atom:AtomPort ,\n")
+        eb.push_str("          lv2:InputPort ;\n")
+        eb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+        eb.push_str("        lv2:symbol \"events_in\" ;\n")
+        eb.push_str("        lv2:name \"Events In\" ;\n")
+        eb.push_str("        atom:bufferType atom:Sequence ;\n")
+        eb.push_str("        atom:supports midi:MidiEvent ;\n")
+        eb.push_str("        rsz:minimumSize 8192 ;\n")
+        eb.push_str("    ]")
+        ports.push(eb.to_str() ?? "")
+        idx = idx + 1u32
+    }
+
+    // events_out AtomPort
+    {
+        let eb = std.bytes.Bytes.with_capacity(256u64)
+        eb.push_str("    [\n")
+        eb.push_str("        a atom:AtomPort ,\n")
+        eb.push_str("          lv2:OutputPort ;\n")
+        eb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+        eb.push_str("        lv2:symbol \"events_out\" ;\n")
+        eb.push_str("        lv2:name \"Events Out\" ;\n")
+        eb.push_str("        atom:bufferType atom:Sequence ;\n")
+        eb.push_str("        atom:supports midi:MidiEvent ;\n")
+        eb.push_str("        rsz:minimumSize 8192 ;\n")
+        eb.push_str("    ]")
+        ports.push(eb.to_str() ?? "")
+        idx = idx + 1u32
+    }
+
+    // latency ControlPort
+    {
+        let lb = std.bytes.Bytes.with_capacity(320u64)
+        lb.push_str("    [\n")
+        lb.push_str("        a lv2:ControlPort ,\n")
+        lb.push_str("          lv2:OutputPort ;\n")
+        lb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+        lb.push_str("        lv2:symbol \"latency\" ;\n")
+        lb.push_str("        lv2:name \"Latency\" ;\n")
+        lb.push_str("        lv2:designation lv2:latency ;\n")
+        lb.push_str("        lv2:portProperty lv2:reportsLatency ,\n")
+        lb.push_str("                         lv2:integer ;\n")
+        lb.push_str("        lv2:default 0 ;\n")
+        lb.push_str("        lv2:minimum 0 ;\n")
+        lb.push_str("        lv2:maximum 65536 ;\n")
+        lb.push_str("    ]")
+        ports.push(lb.to_str() ?? "")
+        idx = idx + 1u32
+    }
+
+    // Plugin parameter ControlPorts
+    let pi = 0u64
+    while pi < p.params.len() {
+        let pr = p.params[pi]
+        let inv = pr.lv2_invert_enabled
+        let nm = if inv { "Enabled" } else { pr.name.clone() }
+        let df = if inv { 1.0 } else { pr.default_val }
+        let pb = std.bytes.Bytes.with_capacity(320u64)
+        pb.push_str("    [\n")
+        pb.push_str("        a lv2:ControlPort ,\n")
+        pb.push_str("          lv2:InputPort ;\n")
+        pb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+        pb.push_str("        lv2:symbol ${ttl_escape(pr.symbol)} ;\n")
+        pb.push_str("        lv2:name ${ttl_escape(nm)} ;\n")
+        if inv {
+            pb.push_str("        lv2:designation lv2:enabled ;\n")
+        }
+        if inv || (pr.stepped && pr.min == 0.0 && pr.max == 1.0) {
+            pb.push_str("        lv2:portProperty lv2:toggled ;\n")
+        } else if pr.stepped {
+            pb.push_str("        lv2:portProperty lv2:integer ;\n")
+        }
+        pb.push_str("        lv2:default ${fmt_f64_meta(df)} ;\n")
+        pb.push_str("        lv2:minimum ${fmt_f64_meta(pr.min)} ;\n")
+        pb.push_str("        lv2:maximum ${fmt_f64_meta(pr.max)} ;\n")
+        pb.push_str("    ]")
+        ports.push(pb.to_str() ?? "")
+        idx = idx + 1u32
+        pi = pi + 1u64
+    }
+
+    // freewheel ControlPort
+    {
+        let fb = std.bytes.Bytes.with_capacity(320u64)
+        fb.push_str("    [\n")
+        fb.push_str("        a lv2:ControlPort ,\n")
+        fb.push_str("          lv2:InputPort ;\n")
+        fb.push_str("        lv2:index ${std.text.show(idx)} ;\n")
+        fb.push_str("        lv2:symbol \"freewheel\" ;\n")
+        fb.push_str("        lv2:name \"Freewheel\" ;\n")
+        fb.push_str("        lv2:designation lv2:freeWheeling ;\n")
+        fb.push_str("        lv2:portProperty lv2:toggled ,\n")
+        fb.push_str("                         lv2:connectionOptional ;\n")
+        fb.push_str("        lv2:default 0.0 ;\n")
+        fb.push_str("        lv2:minimum 0.0 ;\n")
+        fb.push_str("        lv2:maximum 1.0 ;\n")
+        fb.push_str("    ]")
+        ports.push(fb.to_str() ?? "")
+    }
+
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("@prefix atom:  <http://lv2plug.in/ns/ext/atom#> .\n")
+    b.push_str("@prefix bufsz: <http://lv2plug.in/ns/ext/buf-size#> .\n")
+    b.push_str("@prefix doap:  <http://usefulinc.com/ns/doap#> .\n")
+    b.push_str("@prefix foaf:  <http://xmlns.com/foaf/0.1/> .\n")
+    b.push_str("@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n")
+    b.push_str("@prefix midi:  <http://lv2plug.in/ns/ext/midi#> .\n")
+    b.push_str("@prefix opts:  <http://lv2plug.in/ns/ext/options#> .\n")
+    b.push_str("@prefix pg:    <http://lv2plug.in/ns/ext/port-groups#> .\n")
+    b.push_str("@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n")
+    b.push_str("@prefix rsz:   <http://lv2plug.in/ns/ext/resize-port#> .\n")
+    b.push_str("@prefix state: <http://lv2plug.in/ns/ext/state#> .\n")
+    if has_ui {
+        b.push_str("@prefix ui:    <http://lv2plug.in/ns/extensions/ui#> .\n")
+    }
+    b.push_str("@prefix urid:  <http://lv2plug.in/ns/ext/urid#> .\n\n")
+
+    if !groups.is_empty() {
+        let gi = 0u64
+        while gi < groups.len() {
+            if gi > 0u64 { b.push_str("\n\n") }
+            b.push_str(groups[gi])
+            gi = gi + 1u64
+        }
+        b.push_str("\n\n")
+    }
+
+    b.push_str("<${p.project_uri}>\n")
+    b.push_str("    a doap:Project ;\n")
+    b.push_str("    doap:name ${ttl_escape(p.project_name)} ;\n")
+    b.push_str("    doap:license <${p.license}> ;\n")
+    b.push_str("    doap:maintainer [\n")
+    b.push_str("        a foaf:Person ;\n")
+    b.push_str("        foaf:name ${ttl_escape(p.vendor)} ;\n")
+    b.push_str("        foaf:homepage <${p.url}> ;\n")
+    b.push_str("        foaf:mbox <${p.email}> ;\n")
+    b.push_str("    ] .\n\n")
+
+    b.push_str("<${uri}>\n")
+    b.push_str("    a lv2:Plugin ,\n")
+    b.push_str("      ${p.lv2_class} ;\n")
+    b.push_str("    lv2:project <${p.project_uri}> ;\n")
+    b.push_str("    doap:name ${ttl_escape(p.name)} ;\n")
+    b.push_str("    doap:license <${p.license}> ;\n")
+    b.push_str("    lv2:minorVersion 2 ;\n")
+    b.push_str("    lv2:microVersion 0 ;\n")
+    b.push_str("    rdfs:comment ${ttl_escape(p.desc)} ;\n")
+    b.push_str("    lv2:requiredFeature urid:map ;\n")
+    b.push_str("    lv2:optionalFeature lv2:hardRTCapable ,\n")
+    b.push_str("                        opts:options ;\n")
+    b.push_str("    opts:supportedOption bufsz:maxBlockLength ;\n")
+    b.push_str("    lv2:extensionData state:interface ;\n")
+    if has_ui {
+        b.push_str("    ui:ui <${uri}#ui> ;\n")
+    }
+    let bpi = 0u64
+    while bpi < bus_props.len() {
+        b.push_str(bus_props[bpi])
+        b.push_byte(10u8)
+        bpi = bpi + 1u64
+    }
+    b.push_str("    lv2:port\n")
+    let pti = 0u64
+    while pti < ports.len() {
+        if pti > 0u64 { b.push_str(" ,\n") }
+        b.push_str(ports[pti])
+        pti = pti + 1u64
+    }
+    b.push_str(" .\n")
+
+    if has_ui {
+        b.push_str("\n<${uri}#ui>\n")
+        b.push_str("    a ui:CocoaUI ;\n")
+        b.push_str("    lv2:optionalFeature ui:noUserResize ,\n")
+        b.push_str("                        ui:idleInterface ,\n")
+        b.push_str("                        ui:resize ,\n")
+        b.push_str("                        urid:map ;\n")
+        b.push_str("    lv2:extensionData ui:idleInterface .\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub fn emit_lv2_plugin_ttl(p: PluginEntry, has_ui: bool) -> str {
+    let mp = meta_from_plugin(p)
+    emit_lv2_plugin_ttl_meta(mp, has_ui)
+}
+
+// ============================================================================
+// 6. WAM 2.0 Descriptor, Plugin-Meta & Bundle Emitter
+// ============================================================================
+
+priv fn push_indent(mut b: std.bytes.Bytes, n: u64) {
+    let i = 0u64
+    while i < n { b.push_byte(32u8); i = i + 1u64 }
+}
+
+priv fn push_wam2_descriptor_obj(mut b: std.bytes.Bytes, p: MetaPlugin, thumbnail: str, base_indent: u64) {
+    let has_audio_in = !p.in_buses.is_empty()
+    let has_audio_out = !p.out_buses.is_empty()
+    let has_midi_in = p.has_note_in
+    let has_midi_out = p.has_note_out
+    let has_auto = !p.params.is_empty()
+    let has_sysex = has_midi_in || has_midi_out
+    let kw = sorted_unique_strs(p.clap_features.view_of())
+    let is_inst = p.auv2_type == "aumu"
+    let ki = 0u64
+    while ki < kw.len() {
+        if kw[ki] == "instrument" { is_inst = true; break }
+        ki = ki + 1u64
+    }
+    let ind = base_indent + 2u64
+
+    b.push_str("{\n")
+    push_indent(mut b, ind); b.push_str("\"identifier\": ${json_escape(p.id)},\n")
+    push_indent(mut b, ind); b.push_str("\"name\": ${json_escape(p.name)},\n")
+    push_indent(mut b, ind); b.push_str("\"vendor\": ${json_escape(p.vendor)},\n")
+    push_indent(mut b, ind); b.push_str("\"description\": ${json_escape(p.desc)},\n")
+    push_indent(mut b, ind); b.push_str("\"version\": ${json_escape(p.version)},\n")
+    push_indent(mut b, ind); b.push_str("\"apiVersion\": \"2.0.0\",\n")
+    push_indent(mut b, ind); b.push_str("\"thumbnail\": ${json_escape(thumbnail)},\n")
+    push_indent(mut b, ind); b.push_str("\"keywords\": ")
+    if kw.is_empty() {
+        b.push_str("[],\n")
+    } else {
+        b.push_str("[\n")
+        let j = 0u64
+        while j < kw.len() {
+            push_indent(mut b, ind + 2u64)
+            b.push_str(json_escape(kw[j]))
+            if j + 1u64 < kw.len() { b.push_str(",\n") } else { b.push_byte(10u8) }
+            j = j + 1u64
+        }
+        push_indent(mut b, ind); b.push_str("],\n")
+    }
+    push_indent(mut b, ind); b.push_str("\"isInstrument\": ${c_bool_str(is_inst)},\n")
+    push_indent(mut b, ind); b.push_str("\"website\": ${json_escape(p.url)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasAudioInput\": ${c_bool_str(has_audio_in)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasAudioOutput\": ${c_bool_str(has_audio_out)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasMidiInput\": ${c_bool_str(has_midi_in)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasMidiOutput\": ${c_bool_str(has_midi_out)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasAutomationInput\": ${c_bool_str(has_auto)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasAutomationOutput\": false,\n")
+    push_indent(mut b, ind); b.push_str("\"hasMpeInput\": ${c_bool_str(has_midi_in)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasMpeOutput\": false,\n")
+    push_indent(mut b, ind); b.push_str("\"hasOscInput\": false,\n")
+    push_indent(mut b, ind); b.push_str("\"hasOscOutput\": false,\n")
+    push_indent(mut b, ind); b.push_str("\"hasSysexInput\": ${c_bool_str(has_sysex)},\n")
+    push_indent(mut b, ind); b.push_str("\"hasSysexOutput\": ${c_bool_str(has_midi_out)}\n")
+    push_indent(mut b, base_indent); b.push_str("}")
+}
+
+priv fn emit_wam2_descriptor_meta(p: MetaPlugin, thumbnail: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    push_wam2_descriptor_obj(mut b, p, thumbnail, 0u64)
+    b.push_byte(10u8)
+    b.to_str() ?? "{}\n"
+}
+
+priv fn push_wam2_bus_array(mut b: std.bytes.Bytes, buses: [MetaBus]) {
+    if buses.len() == 0u64 {
+        b.push_str("[]")
+        return
+    }
+    b.push_str("[\n")
+    let i = 0u64
+    while i < buses.len() {
+        let bus = buses[i]
+        b.push_str("    {\n")
+        b.push_str("      \"id\": ${std.text.show(bus.id)},\n")
+        b.push_str("      \"symbol\": ${json_escape(bus.symbol)},\n")
+        b.push_str("      \"name\": ${json_escape(bus.name)},\n")
+        b.push_str("      \"channels\": ${std.text.show(bus.channels)},\n")
+        b.push_str("      \"is_main\": ${c_bool_str(bus.is_main)}")
+        if bus.explicit_is_sidechain {
+            b.push_str(",\n      \"is_sidechain\": ${c_bool_str(bus.is_sidechain)}")
+        }
+        if bus.explicit_is_optional {
+            b.push_str(",\n      \"is_optional\": ${c_bool_str(bus.is_optional)}")
+        }
+        b.push_str("\n    }")
+        if i + 1u64 < buses.len() { b.push_str(",\n") } else { b.push_byte(10u8) }
+        i = i + 1u64
+    }
+    b.push_str("  ]")
+}
+
+priv fn emit_wam2_plugin_meta(pidx: u64, p: MetaPlugin, thumbnail: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\n")
+    b.push_str("  \"pluginIndex\": ${std.text.show(pidx)},\n")
+    b.push_str("  \"descriptor\": ")
+    push_wam2_descriptor_obj(mut b, p, thumbnail, 2u64)
+    b.push_str(",\n")
+    b.push_str("  \"inBuses\": ")
+    push_wam2_bus_array(mut b, p.in_buses.view_of())
+    b.push_str(",\n")
+    b.push_str("  \"outBuses\": ")
+    push_wam2_bus_array(mut b, p.out_buses.view_of())
+    b.push_str(",\n")
+    b.push_str("  \"params\": ")
+    if p.params.is_empty() {
+        b.push_str("[]\n")
+    } else {
+        b.push_str("[\n")
+        let i = 0u64
+        while i < p.params.len() {
+            let pr = p.params[i]
+            let ptype = if pr.stepped && pr.min == 0.0 && pr.max == 1.0 {
+                "boolean"
+            } else if pr.stepped {
+                "int"
+            } else {
+                "float"
+            }
+            b.push_str("    {\n")
+            b.push_str("      \"id\": ${std.text.show(pr.id)},\n")
+            b.push_str("      \"symbol\": ${json_escape(pr.symbol)},\n")
+            b.push_str("      \"label\": ${json_escape(pr.name)},\n")
+            b.push_str("      \"module\": ${json_escape(pr.module)},\n")
+            b.push_str("      \"minValue\": ${fmt_f64_meta(pr.min)},\n")
+            b.push_str("      \"maxValue\": ${fmt_f64_meta(pr.max)},\n")
+            b.push_str("      \"defaultValue\": ${fmt_f64_meta(pr.default_val)},\n")
+            b.push_str("      \"type\": ${json_escape(ptype)},\n")
+            b.push_str("      \"exponent\": ${fmt_f64_meta(pr.exponent)},\n")
+            b.push_str("      \"units\": ${json_escape(pr.units)},\n")
+            b.push_str("      \"choices\": ")
+            if pr.choices.is_empty() {
+                b.push_str("[]\n")
+            } else {
+                b.push_str("[\n")
+                let ci = 0u64
+                while ci < pr.choices.len() {
+                    b.push_str("        ${json_escape(pr.choices[ci])}")
+                    if ci + 1u64 < pr.choices.len() { b.push_str(",\n") } else { b.push_byte(10u8) }
+                    ci = ci + 1u64
+                }
+                b.push_str("      ]\n")
+            }
+            b.push_str("    }")
+            if i + 1u64 < p.params.len() { b.push_str(",\n") } else { b.push_byte(10u8) }
+            i = i + 1u64
+        }
+        b.push_str("  ]\n")
+    }
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+pub fn emit_wam2_descriptor_json(p: PluginEntry, thumbnail: str) -> str {
+    let mp = meta_from_plugin(p)
+    emit_wam2_descriptor_meta(mp, thumbnail)
+}
+
+pub fn emit_wam2_meta_json(pidx: u64, p: PluginEntry, thumbnail: str) -> str {
+    let mp = meta_from_plugin(p)
+    emit_wam2_plugin_meta(pidx, mp, thumbnail)
+}
+
+priv fn resolve_meta_icon(manifest_dir: str, icon_rel: str) -> Option<str> needs { std.sys.Fs } {
+    if icon_rel.is_empty() { return .None }
+    let cand = if is_abs_path(icon_rel) {
+        icon_rel.clone()
+    } else if !manifest_dir.is_empty() {
+        path_join(manifest_dir, icon_rel)
+    } else {
+        return .None
+    }
+    if is_file(cand) { .Some(cand) } else { .None }
+}
+
+priv fn emit_wam2_bundle_meta(
+    m: MetaManifest,
+    sdk_root: str,
+    out_dir: str,
+    wasm_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let wam_shim_dir = path_join(path_join(path_join(sdk_root, "shims"), "web"), "wam2")
+    let proc_js = path_join(wam_shim_dir, "blood-wam-processor.js")
+    let mod_js = path_join(wam_shim_dir, "blood-wam-module.js")
+
+    let pidx = 0u64
+    while pidx < m.plugins.len() {
+        let p = m.plugins[pidx]
+        let slug = id_last_segment(p.id)
+        let pdir = path_join(out_dir, slug)
+        std.sys.Fs.make_dir_all(pdir)?
+
+        let thumb_name = ""
+        match resolve_meta_icon(m.dir, p.icon) {
+            .Some(icon_src) => {
+                let thumb_dst = path_join(pdir, "thumbnail.png")
+                write_wam2_thumbnail(icon_src, thumb_dst)?
+                thumb_name = "thumbnail.png"
+            }
+            .None => {}
+        }
+
+        let desc_json = emit_wam2_descriptor_meta(p, thumb_name)
+        write_text_mode(path_join(pdir, "descriptor.json"), desc_json, 420u32)?
+
+        let meta_json = emit_wam2_plugin_meta(pidx, p, thumb_name)
+        write_text_mode(path_join(pdir, "plugin-meta.json"), meta_json, 420u32)?
+
+        if is_file(proc_js) {
+            copy_file_mode(proc_js, path_join(pdir, "worklet.js"), 420u32)?
+        }
+        if is_file(mod_js) {
+            copy_file_mode(mod_js, path_join(pdir, "index.js"), 420u32)?
+        }
+        if !wasm_path.is_empty() && is_file(wasm_path) {
+            copy_file_mode(wasm_path, path_join(pdir, "dsp.wasm"), 420u32)?
+        }
+        pidx = pidx + 1u64
+    }
+}
+
+pub fn emit_wam2_bundle(
+    m: PluginManifest,
+    sdk_root: str,
+    out_dir: str,
+    wasm_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, image.Error } {
+    let mm = meta_from_manifest(m)
+    emit_wam2_bundle_meta(mm, sdk_root, out_dir, wasm_path)?
+}
+
+// ============================================================================
+// 7. `.bdsp-preset` Factory Preset Emitters
+// ============================================================================
+
+priv fn render_single_preset(p: MetaPlugin, ps: MetaPreset) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("format=bdsp-preset-v1\n")
+    b.push_str("plugin_id=${p.id}\n")
+    b.push_str("name=${ps.name}\n")
+    b.push_str("category=${ps.category}\n")
+    b.push_str("vendor=${p.vendor}\n")
+    let i = 0u64
+    while i < ps.params.len() {
+        let (pid, val) = ps.params[i]
+        b.push_str("param.${pid}=${val}\n")
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn render_bdsp_preset_files_meta(m: MetaManifest, out_dir: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let pi = 0u64
+    while pi < m.plugins.len() {
+        let p = m.plugins[pi]
+        let idx = 0u64
+        while idx < p.presets.len() {
+            let ps = p.presets[idx]
+            let slug = preset_slug(ps.name)
+            let fname = "${pad2_u64(idx)}_${slug}.bdsp-preset"
+            let fpath = path_join(out_dir, fname)
+            out.push((move fpath, render_single_preset(p, ps)))
+            idx = idx + 1u64
+        }
+        pi = pi + 1u64
+    }
+    move out
+}
+
+priv fn emit_bdsp_presets_meta(m: MetaManifest, out_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = render_bdsp_preset_files_meta(m, out_dir)
+    if !files.is_empty() {
+        std.sys.Fs.make_dir_all(out_dir)?
+        let i = 0u64
+        while i < files.len() {
+            let (fp, content) = files[i]
+            write_text_mode(fp, content, 420u32)?
+            i = i + 1u64
+        }
+    }
+    files.len()
+}
+
+pub fn emit_bdsp_presets(m: PluginManifest, out_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mm = meta_from_manifest(m)
+    emit_bdsp_presets_meta(mm, out_dir)?
+}
+
+pub fn emit_presets_bundle(m: PluginManifest) -> str {
+    let mm = meta_from_manifest(m)
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let pi = 0u64
+    while pi < mm.plugins.len() {
+        let p = mm.plugins[pi]
+        let idx = 0u64
+        while idx < p.presets.len() {
+            let ps = p.presets[idx]
+            if b.len() > 0u64 { b.push_byte(10u8) }
+            b.push_str(render_single_preset(p, ps))
+            idx = idx + 1u64
+        }
+        pi = pi + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+// ============================================================================
+// 8. Strict Raw JSON Manifest Loader, Generator Runner & Schema Validator
+// ============================================================================
+
+priv fn node_str_or(n: std.json.DocNode, key: str, fallback: str) -> str {
+    match n.get(key) {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => fallback.clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn node_is_int_exact(n: std.json.DocNode) -> Option<i64> {
+    if !n.is_number() { return .None }
+    let raw = n.raw_bytes()
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 46u8 || c == 101u8 || c == 69u8 { return .None } // '.', 'e', 'E'
+        i = i + 1u64
+    }
+    n.as_i64()
+}
+
+priv fn node_is_finite_num(n: std.json.DocNode) -> Option<f64> {
+    if !n.is_number() { return .None }
+    match n.as_f64() {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn parse_generator_spec(
+    n: std.json.DocNode,
+    manifest_dir: str,
+    label: str,
+    mut errs: Vec<str>,
+) -> Option<MetaGenSpec> needs { std.sys.Fs } {
+    if n.is_str() {
+        let raw = n.as_str() ?? ""
+        match shlex_split(raw) {
+            .Some(argv) => {
+                if argv.is_empty() {
+                    errs.push("${label}: `params_generator` command string must not be empty")
+                    return .None
+                }
+                return .Some(MetaGenSpec {
+                    argv: move argv
+                    has_check_args: false
+                    check_args: Vec.new<str>()
+                    cwd: manifest_dir.clone()
+                })
+            }
+            .None => {
+                errs.push("${label}: `params_generator` command string has unmatched quotes")
+                return .None
+            }
+        }
+    }
+    if n.is_array() {
+        let argv = Vec.new<str>()
+        let ok = true
+        let it = n.elems()
+        while true {
+            match it.next(n) {
+                .Some(el) => {
+                    match el.as_str() {
+                        .Some(s) => if s.is_empty() { ok = false } else { argv.push(s) }
+                        .None => { ok = false }
+                    }
+                }
+                .None => break
+            }
+        }
+        if !ok || argv.is_empty() {
+            errs.push("${label}: `params_generator` list must be a non-empty list of non-empty strings")
+            return .None
+        }
+        return .Some(MetaGenSpec {
+            argv: move argv
+            has_check_args: false
+            check_args: Vec.new<str>()
+            cwd: manifest_dir.clone()
+        })
+    }
+    if n.is_object() {
+        let argv = Vec.new<str>()
+        match n.get("command") {
+            .Some(cmd_n) => {
+                if cmd_n.is_str() {
+                    match shlex_split(cmd_n.as_str() ?? "") {
+                        .Some(parts) => {
+                            let pi = 0u64
+                            while pi < parts.len() { argv.push(parts[pi].clone()); pi = pi + 1u64 }
+                        }
+                        .None => {
+                            errs.push("${label}: `params_generator.command` has unmatched quotes")
+                            return .None
+                        }
+                    }
+                    if argv.is_empty() {
+                        errs.push("${label}: `params_generator.command` must not be empty")
+                        return .None
+                    }
+                } else if cmd_n.is_array() {
+                    let ok = true
+                    let it = cmd_n.elems()
+                    while true {
+                        match it.next(cmd_n) {
+                            .Some(el) => match el.as_str() {
+                                .Some(s) => if s.is_empty() { ok = false } else { argv.push(s) }
+                                .None => { ok = false }
+                            }
+                            .None => break
+                        }
+                    }
+                    if !ok || argv.is_empty() {
+                        errs.push("${label}: `params_generator.command` must be a non-empty string or list of strings")
+                        return .None
+                    }
+                } else {
+                    errs.push("${label}: `params_generator.command` must be a non-empty string or list of strings")
+                    return .None
+                }
+            }
+            .None => {
+                errs.push("${label}: `params_generator.command` must be a non-empty string or list of strings")
+                return .None
+            }
+        }
+
+        let has_chk = false
+        let chk_args = Vec.new<str>()
+        match n.get("check_args") {
+            .Some(cn) => if !cn.is_null() {
+                if !cn.is_array() {
+                    errs.push("${label}: `params_generator.check_args` must be a list of strings")
+                    return .None
+                }
+                let ok = true
+                let it = cn.elems()
+                while true {
+                    match it.next(cn) {
+                        .Some(el) => match el.as_str() {
+                            .Some(s) => chk_args.push(s)
+                            .None => { ok = false }
+                        }
+                        .None => break
+                    }
+                }
+                if !ok {
+                    errs.push("${label}: `params_generator.check_args` must be a list of strings")
+                    return .None
+                }
+                has_chk = true
+            }
+            .None => {}
+        }
+
+        let cwd = manifest_dir.clone()
+        match n.get("cwd") {
+            .Some(cn) => if !cn.is_null() {
+                match cn.as_str() {
+                    .Some(s) => if s.is_empty() {
+                        errs.push("${label}: `params_generator.cwd` must be a non-empty string")
+                        return .None
+                    } else {
+                        cwd = if is_abs_path(s) { s } else { resolve_abs(path_join(manifest_dir, s)) }
+                    }
+                    .None => {
+                        errs.push("${label}: `params_generator.cwd` must be a non-empty string")
+                        return .None
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        return .Some(MetaGenSpec {
+            argv: move argv
+            has_check_args: has_chk
+            check_args: move chk_args
+            cwd: move cwd
+        })
+    }
+
+    errs.push("${label}: `params_generator` must be a command string, list of argv strings, or object {command, check_args?, cwd?}")
+    .None
+}
+
+priv fn format_generator_hint(n_opt: Option<std.json.DocNode>) -> str {
+    match n_opt {
+        .Some(n) => {
+            if n.is_str() {
+                return (n.as_str() ?? "").trim()
+            }
+            if n.is_array() {
+                let parts = Vec.new<str>()
+                let it = n.elems()
+                while true {
+                    match it.next(n) {
+                        .Some(el) => match el.as_str() {
+                            .Some(s) => parts.push(s)
+                            .None => return ""
+                        }
+                        .None => break
+                    }
+                }
+                if !parts.is_empty() { return shell_join_preview(parts.view_of()) }
+            }
+            if n.is_object() {
+                match n.get("command") {
+                    .Some(cn) => {
+                        if cn.is_str() { return (cn.as_str() ?? "").trim() }
+                        if cn.is_array() {
+                            let parts = Vec.new<str>()
+                            let it = cn.elems()
+                            while true {
+                                match it.next(cn) {
+                                    .Some(el) => match el.as_str() {
+                                        .Some(s) => parts.push(s)
+                                        .None => return ""
+                                    }
+                                    .None => break
+                                }
+                            }
+                            if !parts.is_empty() { return shell_join_preview(parts.view_of()) }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            ""
+        }
+        .None => ""
+    }
+}
+
+priv fn run_params_generators_from_doc(
+    root: std.json.DocNode,
+    manifest_dir: str,
+    check_mode: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !root.is_object() { return .None }
+    let specs = Vec.new<(str, MetaGenSpec)>()
+    let parse_errs = Vec.new<str>()
+
+    match root.get("plugins") {
+        .Some(parr) => if parr.is_array() {
+            match root.get("params_generator") {
+                .Some(gn) => if !gn.is_null() {
+                    match parse_generator_spec(gn, manifest_dir, "manifest", mut parse_errs) {
+                        .Some(sp) => specs.push(("manifest", move sp))
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let idx = 0u64
+            let it = parr.elems()
+            while true {
+                match it.next(parr) {
+                    .Some(p) => {
+                        if p.is_object() {
+                            match p.get("params_generator") {
+                                .Some(gn) => if !gn.is_null() {
+                                    let lbl = "plugins[${std.text.show(idx)}]"
+                                    match parse_generator_spec(gn, manifest_dir, lbl, mut parse_errs) {
+                                        .Some(sp) => specs.push((lbl, move sp))
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        idx = idx + 1u64
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {
+            match root.get("params_generator") {
+                .Some(gn) => if !gn.is_null() {
+                    match parse_generator_spec(gn, manifest_dir, "manifest", mut parse_errs) {
+                        .Some(sp) => specs.push(("manifest", move sp))
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    if !parse_errs.is_empty() {
+        return .Some(parse_errs[0].clone())
+    }
+
+    let seen = Set.new<str>()
+    let si = 0u64
+    while si < specs.len() {
+        let (lbl, sp) = specs[si]
+        let run_argv = Vec.new<str>()
+        let ai = 0u64
+        while ai < sp.argv.len() { run_argv.push(sp.argv[ai].clone()); ai = ai + 1u64 }
+        if check_mode {
+            if !sp.has_check_args {
+                return .Some("${lbl}: `--run-generators` with `--check` requires `params_generator.check_args` (e.g. `{\"command\": ..., \"check_args\": [\"--check\"]}`) to avoid modifying files")
+            }
+            let ci = 0u64
+            while ci < sp.check_args.len() { run_argv.push(sp.check_args[ci].clone()); ci = ci + 1u64 }
+        }
+        let dedup_key = "${sp.cwd}\n${shell_join_preview(run_argv.view_of())}"
+        if seen.insert(move dedup_key) {
+            let prog = run_argv[0].clone()
+            let rest = Vec.with_capacity<str>(if run_argv.len() > 0u64 { run_argv.len() - 1u64 } else { 0u64 })
+            let ri = 1u64
+            while ri < run_argv.len() { rest.push(run_argv[ri].clone()); ri = ri + 1u64 }
+            let (rc, stdout, stderr) = run_capture(prog, rest.view_of(), sp.cwd, .None)
+            if rc != 0i32 {
+                let det = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() }
+                let msg = "${lbl}: params_generator failed (exit ${std.text.show(rc)}): ${shell_join_preview(run_argv.view_of())}"
+                if !det.is_empty() { return .Some("${msg}\n${det}") }
+                return .Some(msg)
+            }
+        }
+        si = si + 1u64
+    }
+    .None
+}
+
+priv fn parse_and_validate_param_node(
+    pr: std.json.DocNode,
+    prlabel: str,
+    default_idx: u64,
+    mut seen_param_ids: Set<u64>,
+    mut seen_param_syms: Set<str>,
+    lv2_port_symbols: Set<str>,
+    mut out_params: Vec<MetaParam>,
+    mut errs: Vec<str>,
+) {
+    if !pr.is_object() {
+        errs.push("${prlabel}: param entry must be a JSON object")
+        return
+    }
+
+    let pid_opt: Option<u64> = match pr.get("id") {
+        .Some(idn) => match node_is_int_exact(idn) {
+            .Some(v) => {
+                if v < 0i64 || v.to_u64() > MAX_HOST_PARAM_ID {
+                    errs.push("${prlabel}: param `id` ${std.text.show(v)} out of legal host range 0..${std.text.show(MAX_HOST_PARAM_ID)} (< 0x8000_0000)")
+                    .None
+                } else {
+                    .Some(v.to_u64())
+                }
+            }
+            .None => {
+                errs.push("${prlabel}: `id` must be an integer")
+                .None
+            }
+        }
+        .None => {
+            if default_idx > MAX_HOST_PARAM_ID {
+                errs.push("${prlabel}: param `id` ${std.text.show(default_idx)} out of legal host range")
+                .None
+            } else {
+                .Some(default_idx)
+            }
+        }
+    }
+    let pid_u32 = 0u32
+    match pid_opt {
+        .Some(pid) => {
+            if !seen_param_ids.insert(pid) {
+                errs.push("${prlabel}: duplicate param `id` ${std.text.show(pid)}")
+            }
+            pid_u32 = pid.to_u32()
+        }
+        .None => {}
+    }
+
+    let sym = ""
+    match pr.get("symbol") {
+        .Some(sn) => match sn.as_str() {
+            .Some(s) => {
+                if s.trim().is_empty() {
+                    errs.push("${prlabel}: missing or empty required string field `symbol`")
+                } else {
+                    if !is_valid_symbol(s) {
+                        errs.push("${prlabel}: `symbol` '${s}' must match [A-Za-z_][A-Za-z0-9_]*")
+                    }
+                    if !seen_param_syms.insert(s.clone()) {
+                        errs.push("${prlabel}: duplicate param `symbol` '${s}'")
+                    } else if lv2_port_symbols.contains(s) {
+                        errs.push("${prlabel}: param `symbol` '${s}' collides with a reserved or bus LV2 port symbol")
+                    }
+                    sym = s
+                }
+            }
+            .None => errs.push("${prlabel}: missing or empty required string field `symbol`")
+        }
+        .None => errs.push("${prlabel}: missing or empty required string field `symbol`")
+    }
+
+    let pname = ""
+    match pr.get("name") {
+        .Some(nn) => match nn.as_str() {
+            .Some(s) => if s.trim().is_empty() {
+                errs.push("${prlabel}: missing or empty required string field `name`")
+            } else { pname = s }
+            .None => errs.push("${prlabel}: missing or empty required string field `name`")
+        }
+        .None => errs.push("${prlabel}: missing or empty required string field `name`")
+    }
+
+    let module = "Main"
+    match pr.get("module") {
+        .Some(mn) => match mn.as_str() {
+            .Some(s) => if s.trim().is_empty() {
+                errs.push("${prlabel}: `module` must be a non-empty string")
+            } else { module = s }
+            .None => errs.push("${prlabel}: `module` must be a non-empty string")
+        }
+        .None => {}
+    }
+
+    let lo_opt: Option<f64> = match pr.get("min") { .Some(v) => node_is_finite_num(v), .None => .None }
+    let hi_opt: Option<f64> = match pr.get("max") { .Some(v) => node_is_finite_num(v), .None => .None }
+    let df_opt: Option<f64> = match pr.get("default") { .Some(v) => node_is_finite_num(v), .None => .None }
+    let bounds_ok = true
+    match lo_opt { .Some(_) => {}, .None => { errs.push("${prlabel}: `min` must be a finite number"); bounds_ok = false } }
+    match hi_opt { .Some(_) => {}, .None => { errs.push("${prlabel}: `max` must be a finite number"); bounds_ok = false } }
+    match df_opt { .Some(_) => {}, .None => { errs.push("${prlabel}: `default` must be a finite number"); bounds_ok = false } }
+
+    let stepped = false
+    match pr.get("stepped") {
+        .Some(bn) => match bn.as_bool() {
+            .Some(b) => { stepped = b }
+            .None => errs.push("${prlabel}: `stepped` must be a boolean")
+        }
+        .None => {}
+    }
+    let automatable = true
+    match pr.get("automatable") {
+        .Some(bn) => match bn.as_bool() {
+            .Some(b) => { automatable = b }
+            .None => errs.push("${prlabel}: `automatable` must be a boolean")
+        }
+        .None => {}
+    }
+    let poly_mod = false
+    match pr.get("poly_mod") {
+        .Some(bn) => match bn.as_bool() {
+            .Some(b) => { poly_mod = b }
+            .None => errs.push("${prlabel}: `poly_mod` must be a boolean")
+        }
+        .None => {}
+    }
+    let inv = false
+    match pr.get("lv2_invert_enabled") {
+        .Some(bn) => match bn.as_bool() {
+            .Some(b) => { inv = b }
+            .None => errs.push("${prlabel}: `lv2_invert_enabled` must be a boolean")
+        }
+        .None => {}
+    }
+
+    let lo = lo_opt ?? 0.0
+    let hi = hi_opt ?? 1.0
+    let df = df_opt ?? 0.0
+    if bounds_ok {
+        if !(lo < hi) {
+            errs.push("${prlabel}: `min` (${fmt_f64_meta(lo)}) must be strictly less than `max` (${fmt_f64_meta(hi)})")
+        }
+        if !(lo <= df && df <= hi) {
+            errs.push("${prlabel}: `default` (${fmt_f64_meta(df)}) must lie within [${fmt_f64_meta(lo)}, ${fmt_f64_meta(hi)}]")
+        }
+        if stepped {
+            if std.f64.floor(lo) != lo || std.f64.floor(hi) != hi || std.f64.floor(df) != df {
+                errs.push("${prlabel}: stepped param bounds and default must be integers (min=${fmt_f64_meta(lo)}, default=${fmt_f64_meta(df)}, max=${fmt_f64_meta(hi)})")
+            }
+        }
+        if inv && !(lo == 0.0 && hi == 1.0) {
+            errs.push("${prlabel}: `lv2_invert_enabled` requires [0.0, 1.0] bounds (got [${fmt_f64_meta(lo)}, ${fmt_f64_meta(hi)}])")
+        }
+    }
+
+    let exp = match pr.get("exponent") { .Some(v) => node_is_finite_num(v) ?? 1.0, .None => 1.0 }
+    let units = node_str_or(pr, "units", "")
+    let choices = Vec.new<str>()
+    match pr.get("choices") {
+        .Some(cn) => if cn.is_array() {
+            let it = cn.elems()
+            while true {
+                match it.next(cn) {
+                    .Some(el) => match el.as_str() { .Some(s) => choices.push(s), .None => {} }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+
+    out_params.push(MetaParam {
+        id: pid_u32
+        symbol: move sym
+        name: move pname
+        module: move module
+        min: lo
+        max: hi
+        default_val: df
+        stepped: stepped
+        automatable: automatable
+        poly_mod: poly_mod
+        lv2_invert_enabled: inv
+        exponent: exp
+        units: move units
+        choices: move choices
+    })
+}
+
+priv fn load_params_include_into(
+    manifest_dir: str,
+    inc_node: std.json.DocNode,
+    plabel: str,
+    gen_hint: str,
+    mut seen_param_ids: Set<u64>,
+    mut seen_param_syms: Set<str>,
+    lv2_port_symbols: Set<str>,
+    mut out_params: Vec<MetaParam>,
+    mut errs: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let paths = Vec.new<str>()
+    if inc_node.is_str() {
+        paths.push(inc_node.as_str() ?? "")
+    } else if inc_node.is_array() {
+        let ok = true
+        let it = inc_node.elems()
+        while true {
+            match it.next(inc_node) {
+                .Some(el) => match el.as_str() {
+                    .Some(s) => paths.push(s)
+                    .None => { ok = false }
+                }
+                .None => break
+            }
+        }
+        if !ok {
+            return .Some("${plabel}: `params_include` must be a path string or list of path strings")
+        }
+    } else {
+        return .Some("${plabel}: `params_include` must be a path string or list of path strings")
+    }
+
+    let pi = 0u64
+    while pi < paths.len() {
+        let raw_path = paths[pi]
+        if raw_path.trim().is_empty() {
+            return .Some("${plabel}: `params_include` path must not be empty")
+        }
+        let full_p = if is_abs_path(raw_path) { raw_path.clone() } else { path_join(manifest_dir, raw_path) }
+        if !path_exists(full_p) {
+            let msg = "${plabel}: `params_include` file not found: ${full_p}"
+            if !gen_hint.is_empty() {
+                return .Some("${msg} (run `${gen_hint}` or pass --run-generators)")
+            }
+            return .Some(msg)
+        }
+        let text = try { read_text_nobom(full_p)? } catch {
+            std.sys.IoError { .. } => return .Some("${plabel}: failed reading `params_include` ${full_p}")
+            std.Malformed => return .Some("${plabel}: invalid UTF-8 in `params_include` ${full_p}")
+        }
+        let doc = try { std.json.Doc.parse(text)? } catch {
+            std.json.Bad { .. } => return .Some("${plabel}: invalid JSON in `params_include` ${full_p}")
+        }
+        let root = doc.root()
+        if root.is_array() {
+            let it = root.elems()
+            while true {
+                match it.next(root) {
+                    .Some(el) => {
+                        let idx = out_params.len()
+                        let prl = "${plabel}.params[${std.text.show(idx)}]"
+                        parse_and_validate_param_node(el, prl, idx, mut seen_param_ids, mut seen_param_syms, lv2_port_symbols, mut out_params, mut errs)
+                    }
+                    .None => break
+                }
+            }
+        } else if root.is_object() {
+            match root.get("params") {
+                .Some(parr) => if parr.is_array() {
+                    let it = parr.elems()
+                    while true {
+                        match it.next(parr) {
+                            .Some(el) => {
+                                let idx = out_params.len()
+                                let prl = "${plabel}.params[${std.text.show(idx)}]"
+                                parse_and_validate_param_node(el, prl, idx, mut seen_param_ids, mut seen_param_syms, lv2_port_symbols, mut out_params, mut errs)
+                            }
+                            .None => break
+                        }
+                    }
+                } else {
+                    return .Some("${plabel}: `params_include` ${full_p} must be a JSON list `[...]` or an object `{\"params\": [...]}`")
+                }
+                .None => {
+                    return .Some("${plabel}: `params_include` ${full_p} must be a JSON list `[...]` or an object `{\"params\": [...]}`")
+                }
+            }
+        } else {
+            return .Some("${plabel}: `params_include` ${full_p} must be a JSON list `[...]` or an object `{\"params\": [...]}`")
+        }
+        pi = pi + 1u64
+    }
+    .None
+}
+
+priv struct LoadMetaOutcome {
+    pub manifest: Option<MetaManifest>
+    pub load_error: str
+    pub schema_errors: Vec<str>
+}
+
+priv fn load_and_validate_meta_doc(
+    doc: std.json.Doc,
+    manifest_dir: str,
+) -> LoadMetaOutcome needs { std.sys.Fs } {
+    let root = doc.root()
+    let errs = Vec.new<str>()
+    if !root.is_object() {
+        return LoadMetaOutcome { manifest: .None, load_error: "manifest root must be a JSON object", schema_errors: move errs }
+    }
+
+    let def_vendor = node_str_or(root, "vendor", "Blood DSP")
+    let def_url = node_str_or(root, "url", "https://github.com/HelgeSverre/blood-dsp")
+    let def_email = node_str_or(root, "email", "mailto:dev@blood-dsp.local")
+    let def_license = node_str_or(root, "license", "https://spdx.org/licenses/MIT")
+    let def_proj_uri = node_str_or(root, "project_uri", "https://helge.audio/projects/blood-dsp")
+    let def_proj_name = node_str_or(root, "project_name", "Blood DSP")
+    let def_version = node_str_or(root, "version", "0.1.0")
+    let def_auv2_manu = node_str_or(root, "auv2_manufacturer", "BlDs")
+    let def_icon = node_str_or(root, "icon", "")
+    let def_snapshot = node_str_or(root, "snapshot", "")
+
+    let is_suite = false
+    let plugin_nodes = Vec.new<std.json.DocNode>()
+    match root.get("plugins") {
+        .Some(parr) => {
+            is_suite = true
+            if !parr.is_array() || parr.len() == 0u64 {
+                return LoadMetaOutcome { manifest: .None, load_error: "`plugins` must be a non-empty list of plugin objects", schema_errors: move errs }
+            }
+            let it = parr.elems()
+            while true {
+                match it.next(parr) {
+                    .Some(el) => plugin_nodes.push(el)
+                    .None => break
+                }
+            }
+        }
+        .None => {
+            plugin_nodes.push(doc.root())
+        }
+    }
+
+    // Validate top-level params_generator when suite
+    if is_suite {
+        match root.get("params_generator") {
+            .Some(gn) => if !gn.is_null() {
+                let _ = parse_generator_spec(gn, manifest_dir, "manifest", mut errs)
+            }
+            .None => {}
+        }
+    }
+    let top_gen_hint = format_generator_hint(root.get("params_generator"))
+
+    let seen_plugin_ids = Set.new<str>()
+    let seen_lv2_uris = Set.new<str>()
+    let out_plugins = Vec.with_capacity<MetaPlugin>(plugin_nodes.len())
+
+    let pidx = 0u64
+    while pidx < plugin_nodes.len() {
+        let p = plugin_nodes[pidx]
+        let load_lbl = if is_suite { "plugins[${std.text.show(pidx)}]" } else { "plugin" }
+        if !p.is_object() {
+            return LoadMetaOutcome { manifest: .None, load_error: "${load_lbl}: plugin entry must be a JSON object", schema_errors: move errs }
+        }
+
+        let id_raw = match p.get("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let plabel = if !id_raw.trim().is_empty() {
+            "plugin[${std.text.show(pidx)}] (${id_raw})"
+        } else {
+            "plugin[${std.text.show(pidx)}]"
+        }
+
+        // 1. Required string fields: id, name, desc, lv2_uri
+        let id = ""
+        match p.get("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.trim().is_empty() { errs.push("${plabel}: missing or empty required string field `id`") } else { id = s }
+                .None => errs.push("${plabel}: missing or empty required string field `id`")
+            }
+            .None => errs.push("${plabel}: missing or empty required string field `id`")
+        }
+        let name = ""
+        match p.get("name") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.trim().is_empty() { errs.push("${plabel}: missing or empty required string field `name`") } else { name = s }
+                .None => errs.push("${plabel}: missing or empty required string field `name`")
+            }
+            .None => errs.push("${plabel}: missing or empty required string field `name`")
+        }
+        let desc = ""
+        match p.get("desc") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.trim().is_empty() { errs.push("${plabel}: missing or empty required string field `desc`") } else { desc = s }
+                .None => errs.push("${plabel}: missing or empty required string field `desc`")
+            }
+            .None => errs.push("${plabel}: missing or empty required string field `desc`")
+        }
+        let lv2_uri = ""
+        match p.get("lv2_uri") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.trim().is_empty() { errs.push("${plabel}: missing or empty required string field `lv2_uri`") } else { lv2_uri = s }
+                .None => errs.push("${plabel}: missing or empty required string field `lv2_uri`")
+            }
+            .None => errs.push("${plabel}: missing or empty required string field `lv2_uri`")
+        }
+
+        if !id.trim().is_empty() {
+            if !seen_plugin_ids.insert(id.clone()) {
+                errs.push("${plabel}: duplicate plugin `id` '${id}'")
+            }
+        }
+        if !lv2_uri.trim().is_empty() {
+            if !seen_lv2_uris.insert(lv2_uri.clone()) {
+                errs.push("${plabel}: duplicate `lv2_uri` '${lv2_uri}'")
+            }
+        }
+
+        // 2. AUv2 FourCC fields
+        let auv2_manu = match p.get("auv2_manufacturer") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }
+            .None => def_auv2_manu.clone()
+        }
+        if !is_fourcc(auv2_manu) {
+            errs.push("${plabel}: `auv2_manufacturer` must be a 4-character printable ASCII string")
+        }
+        let auv2_type = match p.get("auv2_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if !is_fourcc(auv2_type) {
+            errs.push("${plabel}: `auv2_type` must be a 4-character printable ASCII string")
+        }
+        let auv2_subt = match p.get("auv2_subt") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if !is_fourcc(auv2_subt) {
+            errs.push("${plabel}: `auv2_subt` must be a 4-character printable ASCII string")
+        }
+
+        // 3. Optional vst3_cid
+        let vst3_cid = derive_vst3_cid(id)
+        match p.get("vst3_cid") {
+            .Some(cid_n) => if !cid_n.is_null() {
+                if cid_n.is_array() {
+                    let bytes = Vec.new<u8>()
+                    let ok = true
+                    let it = cid_n.elems()
+                    while true {
+                        match it.next(cid_n) {
+                            .Some(el) => match node_is_int_exact(el) {
+                                .Some(v) => if v >= 0i64 && v <= 255i64 { bytes.push(v.to_u8()) } else { ok = false }
+                                .None => { ok = false }
+                            }
+                            .None => break
+                        }
+                    }
+                    if !ok || bytes.len() != 16u64 {
+                        errs.push("${plabel}: `vst3_cid` list must have exactly 16 integers in 0..255")
+                    } else {
+                        let ci = 0u64
+                        while ci < 16u64 { vst3_cid[ci] = bytes[ci]; ci = ci + 1u64 }
+                    }
+                } else if cid_n.is_str() {
+                    let s = cid_n.as_str() ?? ""
+                    if !is_hex32_str(s) {
+                        errs.push("${plabel}: `vst3_cid` string must contain 32 hexadecimal characters")
+                    } else {
+                        match hex_to_bytes(s) {
+                            .Some(bs) => if bs.len() == 16u64 {
+                                let ci = 0u64
+                                while ci < 16u64 { vst3_cid[ci] = bs[ci]; ci = ci + 1u64 }
+                            }
+                            .None => {}
+                        }
+                    }
+                } else {
+                    errs.push("${plabel}: `vst3_cid` must be a 16-byte int list or 32-char hex string")
+                }
+            }
+            .None => {}
+        }
+
+        // 4. Basic plugin metadata types
+        let has_note_in = false
+        match p.get("has_note_in") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => { has_note_in = b }
+                .None => errs.push("${plabel}: `has_note_in` must be a boolean")
+            }
+            .None => {}
+        }
+        let has_note_out = false
+        match p.get("has_note_out") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => { has_note_out = b }
+                .None => errs.push("${plabel}: `has_note_out` must be a boolean")
+            }
+            .None => {}
+        }
+        let voice_count = 0u32
+        match p.get("voice_count") {
+            .Some(v) => match node_is_int_exact(v) {
+                .Some(n) => if n < 0i64 { errs.push("${plabel}: `voice_count` must be a non-negative integer") } else { voice_count = n.to_u32() }
+                .None => errs.push("${plabel}: `voice_count` must be a non-negative integer")
+            }
+            .None => {}
+        }
+        let clap_features = Vec.new<str>()
+        match p.get("clap_features") {
+            .Some(fn_node) => {
+                if !fn_node.is_array() {
+                    errs.push("${plabel}: `clap_features` must be a non-empty list of non-empty strings")
+                } else {
+                    let ok = true
+                    let it = fn_node.elems()
+                    while true {
+                        match it.next(fn_node) {
+                            .Some(el) => match el.as_str() {
+                                .Some(s) => if s.trim().is_empty() { ok = false } else { clap_features.push(s) }
+                                .None => { ok = false }
+                            }
+                            .None => break
+                        }
+                    }
+                    if !ok || clap_features.is_empty() {
+                        errs.push("${plabel}: `clap_features` must be a non-empty list of non-empty strings")
+                    }
+                }
+            }
+            .None => {
+                clap_features.push("audio-effect")
+            }
+        }
+
+        // 5. Optional per-plugin params_generator schema
+        match p.get("params_generator") {
+            .Some(gn) => if !gn.is_null() {
+                let _ = parse_generator_spec(gn, manifest_dir, plabel, mut errs)
+            }
+            .None => {}
+        }
+
+        // 6. Bus specs validation
+        let lv2_port_symbols = Set.new<str>()
+        let _ = lv2_port_symbols.insert("events_in")
+        let _ = lv2_port_symbols.insert("events_out")
+        let _ = lv2_port_symbols.insert("latency")
+        let _ = lv2_port_symbols.insert("freewheel")
+
+        let in_buses = Vec.new<MetaBus>()
+        match p.get("in_buses") {
+            .Some(barr) => if !barr.is_array() {
+                errs.push("${plabel}: `in_buses` must be a list")
+            } else {
+                let seen_bids = Set.new<u64>()
+                let seen_bsyms = Set.new<str>()
+                let main_count = 0u32
+                let bi = 0u64
+                let it = barr.elems()
+                while true {
+                    match it.next(barr) {
+                        .Some(bn) => {
+                            let blabel = "${plabel}.in_buses[${std.text.show(bi)}]"
+                            if !bn.is_object() {
+                                errs.push("${blabel}: bus entry must be a JSON object")
+                            } else {
+                                let bid_u32 = bi.to_u32()
+                                match bn.get("id") {
+                                    .Some(v) => match node_is_int_exact(v) {
+                                        .Some(n) => if n < 0i64 {
+                                            errs.push("${blabel}: `id` must be a non-negative integer")
+                                        } else {
+                                            if !seen_bids.insert(n.to_u64()) { errs.push("${blabel}: duplicate bus `id` ${std.text.show(n)} in `in_buses`") }
+                                            bid_u32 = n.to_u32()
+                                        }
+                                        .None => errs.push("${blabel}: `id` must be a non-negative integer")
+                                    }
+                                    .None => {
+                                        if !seen_bids.insert(bi) { errs.push("${blabel}: duplicate bus `id` ${std.text.show(bi)} in `in_buses`") }
+                                    }
+                                }
+
+                                let bsym = "in_${std.text.show(bi)}"
+                                match bn.get("symbol") {
+                                    .Some(v) => match v.as_str() {
+                                        .Some(s) => { bsym = s }
+                                        .None => { bsym = "" }
+                                    }
+                                    .None => {}
+                                }
+                                let sym_valid = is_valid_symbol(bsym)
+                                if !sym_valid {
+                                    errs.push("${blabel}: `symbol` must match [A-Za-z_][A-Za-z0-9_]*")
+                                } else if !seen_bsyms.insert(bsym.clone()) {
+                                    errs.push("${blabel}: duplicate bus `symbol` '${bsym}' in `in_buses`")
+                                }
+
+                                let bname = "Input ${std.text.show(bi)}"
+                                match bn.get("name") {
+                                    .Some(v) => match v.as_str() {
+                                        .Some(s) => if s.trim().is_empty() { errs.push("${blabel}: `name` must be a non-empty string") } else { bname = s }
+                                        .None => errs.push("${blabel}: `name` must be a non-empty string")
+                                    }
+                                    .None => {}
+                                }
+
+                                let ch = 2u32
+                                match bn.get("channels") {
+                                    .Some(v) => match node_is_int_exact(v) {
+                                        .Some(n) => if n < 1i64 || n > 64i64 {
+                                            errs.push("${blabel}: `channels` must be an integer in 1..64")
+                                        } else {
+                                            ch = n.to_u32()
+                                            if sym_valid {
+                                                let specs = lv2_channel_specs(ch)
+                                                let si = 0u64
+                                                while si < specs.len() {
+                                                    let (_, sfx, _) = specs[si]
+                                                    let psym = "${bsym}${sfx}"
+                                                    if !lv2_port_symbols.insert(psym.clone()) {
+                                                        errs.push("${blabel}: audio port symbol '${psym}' collides with an existing LV2 port")
+                                                    }
+                                                    si = si + 1u64
+                                                }
+                                            }
+                                        }
+                                        .None => errs.push("${blabel}: `channels` must be an integer in 1..64")
+                                    }
+                                    .None => {
+                                        if sym_valid {
+                                            let specs = lv2_channel_specs(ch)
+                                            let si = 0u64
+                                            while si < specs.len() {
+                                                let (_, sfx, _) = specs[si]
+                                                let psym = "${bsym}${sfx}"
+                                                if !lv2_port_symbols.insert(psym.clone()) {
+                                                    errs.push("${blabel}: audio port symbol '${psym}' collides with an existing LV2 port")
+                                                }
+                                                si = si + 1u64
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let is_main = bi == 0u64
+                                match bn.get("is_main") {
+                                    .Some(v) => match v.as_bool() {
+                                        .Some(b) => { is_main = b }
+                                        .None => errs.push("${blabel}: `is_main` must be a boolean")
+                                    }
+                                    .None => {}
+                                }
+                                let is_sc = false
+                                let exp_sc = false
+                                match bn.get("is_sidechain") {
+                                    .Some(v) => match v.as_bool() {
+                                        .Some(b) => { is_sc = b; exp_sc = true }
+                                        .None => errs.push("${blabel}: `is_sidechain` must be a boolean")
+                                    }
+                                    .None => {}
+                                }
+                                let is_opt = is_sc || !is_main
+                                let exp_opt = false
+                                match bn.get("is_optional") {
+                                    .Some(v) => match v.as_bool() {
+                                        .Some(b) => { is_opt = b; exp_opt = true }
+                                        .None => errs.push("${blabel}: `is_optional` must be a boolean")
+                                    }
+                                    .None => {}
+                                }
+                                if is_main { main_count = main_count + 1u32 }
+                                in_buses.push(MetaBus {
+                                    id: bid_u32
+                                    symbol: move bsym
+                                    name: move bname
+                                    channels: ch
+                                    is_main: is_main
+                                    is_sidechain: is_sc
+                                    is_optional: is_opt
+                                    explicit_is_sidechain: exp_sc
+                                    explicit_is_optional: exp_opt
+                                })
+                            }
+                            bi = bi + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                if main_count > 1u32 {
+                    errs.push("${plabel}: `in_buses` declares ${std.text.show(main_count)} main buses (at most 1 allowed)")
+                }
+            }
+            .None => {}
+        }
+
+        let out_buses = Vec.new<MetaBus>()
+        match p.get("out_buses") {
+            .Some(barr) => if !barr.is_array() {
+                errs.push("${plabel}: `out_buses` must be a list")
+            } else {
+                let seen_bids = Set.new<u64>()
+                let seen_bsyms = Set.new<str>()
+                let main_count = 0u32
+                let bi = 0u64
+                let it = barr.elems()
+                while true {
+                    match it.next(barr) {
+                        .Some(bn) => {
+                            let blabel = "${plabel}.out_buses[${std.text.show(bi)}]"
+                            if !bn.is_object() {
+                                errs.push("${blabel}: bus entry must be a JSON object")
+                            } else {
+                                let bid_u32 = (100u64 + bi).to_u32()
+                                match bn.get("id") {
+                                    .Some(v) => match node_is_int_exact(v) {
+                                        .Some(n) => if n < 0i64 {
+                                            errs.push("${blabel}: `id` must be a non-negative integer")
+                                        } else {
+                                            if !seen_bids.insert(n.to_u64()) { errs.push("${blabel}: duplicate bus `id` ${std.text.show(n)} in `out_buses`") }
+                                            bid_u32 = n.to_u32()
+                                        }
+                                        .None => errs.push("${blabel}: `id` must be a non-negative integer")
+                                    }
+                                    .None => {
+                                        if !seen_bids.insert(100u64 + bi) { errs.push("${blabel}: duplicate bus `id` ${std.text.show(100u64 + bi)} in `out_buses`") }
+                                    }
+                                }
+
+                                let bsym = "out_${std.text.show(bi)}"
+                                match bn.get("symbol") {
+                                    .Some(v) => match v.as_str() {
+                                        .Some(s) => { bsym = s }
+                                        .None => { bsym = "" }
+                                    }
+                                    .None => {}
+                                }
+                                let sym_valid = is_valid_symbol(bsym)
+                                if !sym_valid {
+                                    errs.push("${blabel}: `symbol` must match [A-Za-z_][A-Za-z0-9_]*")
+                                } else if !seen_bsyms.insert(bsym.clone()) {
+                                    errs.push("${blabel}: duplicate bus `symbol` '${bsym}' in `out_buses`")
+                                }
+
+                                let bname = "Output ${std.text.show(bi)}"
+                                match bn.get("name") {
+                                    .Some(v) => match v.as_str() {
+                                        .Some(s) => if s.trim().is_empty() { errs.push("${blabel}: `name` must be a non-empty string") } else { bname = s }
+                                        .None => errs.push("${blabel}: `name` must be a non-empty string")
+                                    }
+                                    .None => {}
+                                }
+
+                                let ch = 2u32
+                                match bn.get("channels") {
+                                    .Some(v) => match node_is_int_exact(v) {
+                                        .Some(n) => if n < 1i64 || n > 64i64 {
+                                            errs.push("${blabel}: `channels` must be an integer in 1..64")
+                                        } else {
+                                            ch = n.to_u32()
+                                            if sym_valid {
+                                                let specs = lv2_channel_specs(ch)
+                                                let si = 0u64
+                                                while si < specs.len() {
+                                                    let (_, sfx, _) = specs[si]
+                                                    let psym = "${bsym}${sfx}"
+                                                    if !lv2_port_symbols.insert(psym.clone()) {
+                                                        errs.push("${blabel}: audio port symbol '${psym}' collides with an existing LV2 port")
+                                                    }
+                                                    si = si + 1u64
+                                                }
+                                            }
+                                        }
+                                        .None => errs.push("${blabel}: `channels` must be an integer in 1..64")
+                                    }
+                                    .None => {
+                                        if sym_valid {
+                                            let specs = lv2_channel_specs(ch)
+                                            let si = 0u64
+                                            while si < specs.len() {
+                                                let (_, sfx, _) = specs[si]
+                                                let psym = "${bsym}${sfx}"
+                                                if !lv2_port_symbols.insert(psym.clone()) {
+                                                    errs.push("${blabel}: audio port symbol '${psym}' collides with an existing LV2 port")
+                                                }
+                                                si = si + 1u64
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let is_main = bi == 0u64
+                                match bn.get("is_main") {
+                                    .Some(v) => match v.as_bool() {
+                                        .Some(b) => { is_main = b }
+                                        .None => errs.push("${blabel}: `is_main` must be a boolean")
+                                    }
+                                    .None => {}
+                                }
+                                match bn.get("is_sidechain") {
+                                    .Some(v) => match v.as_bool() {
+                                        .Some(_) => {}
+                                        .None => errs.push("${blabel}: `is_sidechain` must be a boolean")
+                                    }
+                                    .None => {}
+                                }
+                                let is_opt = !is_main
+                                let exp_opt = false
+                                match bn.get("is_optional") {
+                                    .Some(v) => match v.as_bool() {
+                                        .Some(b) => { is_opt = b; exp_opt = true }
+                                        .None => errs.push("${blabel}: `is_optional` must be a boolean")
+                                    }
+                                    .None => {}
+                                }
+                                if is_main { main_count = main_count + 1u32 }
+                                out_buses.push(MetaBus {
+                                    id: bid_u32
+                                    symbol: move bsym
+                                    name: move bname
+                                    channels: ch
+                                    is_main: is_main
+                                    is_sidechain: false
+                                    is_optional: is_opt
+                                    explicit_is_sidechain: false
+                                    explicit_is_optional: exp_opt
+                                })
+                            }
+                            bi = bi + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                if main_count > 1u32 {
+                    errs.push("${plabel}: `out_buses` declares ${std.text.show(main_count)} main buses (at most 1 allowed)")
+                }
+            }
+            .None => {}
+        }
+
+        // bus_configs
+        let bus_configs = Vec.new<MetaBusConfig>()
+        match p.get("bus_configs") {
+            .Some(carr) => if !carr.is_array() {
+                errs.push("${plabel}: `bus_configs` must be a list")
+            } else {
+                let ci = 0u64
+                let it = carr.elems()
+                while true {
+                    match it.next(carr) {
+                        .Some(cn) => {
+                            let clabel = "${plabel}.bus_configs[${std.text.show(ci)}]"
+                            if !cn.is_object() {
+                                errs.push("${clabel}: bus_config entry must be a JSON object")
+                            } else {
+                                let cid = match cn.get("id") {
+                                    .Some(v) => (node_is_int_exact(v) ?? ci.to_i64()).to_u32()
+                                    .None => ci.to_u32()
+                                }
+                                let cname = "Config ${std.text.show(ci)}"
+                                match cn.get("name") {
+                                    .Some(v) => match v.as_str() {
+                                        .Some(s) => if s.trim().is_empty() { errs.push("${clabel}: `name` must be a non-empty string") } else { cname = s }
+                                        .None => errs.push("${clabel}: `name` must be a non-empty string")
+                                    }
+                                    .None => {}
+                                }
+                                let inch = 0u32
+                                match cn.get("main_in_channels") {
+                                    .Some(v) => match node_is_int_exact(v) {
+                                        .Some(n) => if n < 0i64 || n > 64i64 { errs.push("${clabel}: `main_in_channels` must be an integer in 0..64") } else { inch = n.to_u32() }
+                                        .None => errs.push("${clabel}: `main_in_channels` must be an integer in 0..64")
+                                    }
+                                    .None => {}
+                                }
+                                let outch = 0u32
+                                match cn.get("main_out_channels") {
+                                    .Some(v) => match node_is_int_exact(v) {
+                                        .Some(n) => if n < 0i64 || n > 64i64 { errs.push("${clabel}: `main_out_channels` must be an integer in 0..64") } else { outch = n.to_u32() }
+                                        .None => errs.push("${clabel}: `main_out_channels` must be an integer in 0..64")
+                                    }
+                                    .None => {}
+                                }
+                                bus_configs.push(MetaBusConfig {
+                                    id: cid
+                                    name: move cname
+                                    main_in_channels: inch
+                                    main_out_channels: outch
+                                })
+                            }
+                            ci = ci + 1u64
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        // 7. Parameters (inline + params_include)
+        let seen_param_ids = Set.new<u64>()
+        let seen_param_syms = Set.new<str>()
+        let params = Vec.new<MetaParam>()
+        match p.get("params") {
+            .Some(parr) => if !parr.is_null() {
+                if !parr.is_array() {
+                    return LoadMetaOutcome { manifest: .None, load_error: "${load_lbl}: `params` must be a JSON list", schema_errors: move errs }
+                }
+                let it = parr.elems()
+                while true {
+                    match it.next(parr) {
+                        .Some(pr) => {
+                            let idx = params.len()
+                            let prl = "${plabel}.params[${std.text.show(idx)}]"
+                            parse_and_validate_param_node(pr, prl, idx, mut seen_param_ids, mut seen_param_syms, lv2_port_symbols, mut params, mut errs)
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+        match p.get("params_include") {
+            .Some(inc_n) => if !inc_n.is_null() {
+                let p_hint = format_generator_hint(p.get("params_generator"))
+                let hint = if !p_hint.is_empty() { move p_hint } else { top_gen_hint.clone() }
+                match load_params_include_into(manifest_dir, inc_n, load_lbl, hint, mut seen_param_ids, mut seen_param_syms, lv2_port_symbols, mut params, mut errs) {
+                    .Some(lerr) => return LoadMetaOutcome { manifest: .None, load_error: move lerr, schema_errors: move errs }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+
+        // 8. Remote control pages validation
+        let remote_pages = Vec.new<MetaRemotePage>()
+        match p.get("remote_pages") {
+            .Some(rarr) => if !rarr.is_array() {
+                errs.push("${plabel}: `remote_pages` must be a list")
+            } else {
+                let ri = 0u64
+                let it = rarr.elems()
+                while true {
+                    match it.next(rarr) {
+                        .Some(rp) => {
+                            let rlabel = "${plabel}.remote_pages[${std.text.show(ri)}]"
+                            if !rp.is_object() {
+                                errs.push("${rlabel}: remote_page entry must be a JSON object")
+                            } else {
+                                let rpid = match rp.get("id") {
+                                    .Some(v) => (node_is_int_exact(v) ?? ri.to_i64()).to_u32()
+                                    .None => ri.to_u32()
+                                }
+                                let sec = node_str_or(rp, "section", "Main")
+                                let rnm = node_str_or(rp, "name", "Page ${std.text.show(ri + 1u64)}")
+                                let rpids = Vec.new<u32>()
+                                match rp.get("param_ids") {
+                                    .Some(pa) => {
+                                        if !pa.is_array() || pa.len() > 8u64 {
+                                            errs.push("${rlabel}: `param_ids` must be a list of at most 8 parameter IDs")
+                                        } else {
+                                            let slot_i = 0u64
+                                            let pit = pa.elems()
+                                            while true {
+                                                match pit.next(pa) {
+                                                    .Some(el) => {
+                                                        match node_is_int_exact(el) {
+                                                            .Some(v) => {
+                                                                if v < 0i64 {
+                                                                    errs.push("${rlabel}.param_ids[${std.text.show(slot_i)}]: references unknown param id ${std.text.show(v)}")
+                                                                } else {
+                                                                    let vu = v.to_u64()
+                                                                    if vu != 0xFFFF_FFFFu64 && !seen_param_ids.contains(vu) {
+                                                                        errs.push("${rlabel}.param_ids[${std.text.show(slot_i)}]: references unknown param id ${std.text.show(v)}")
+                                                                    }
+                                                                    rpids.push(vu.to_u32())
+                                                                }
+                                                            }
+                                                            .None => errs.push("${rlabel}.param_ids[${std.text.show(slot_i)}]: must be an integer")
+                                                        }
+                                                        slot_i = slot_i + 1u64
+                                                    }
+                                                    .None => break
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                remote_pages.push(MetaRemotePage {
+                                    id: rpid
+                                    section: move sec
+                                    name: move rnm
+                                    param_ids: move rpids
+                                })
+                            }
+                            ri = ri + 1u64
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        // 9. Presets validation
+        let presets = Vec.new<MetaPreset>()
+        match p.get("presets") {
+            .Some(psarr) => if !psarr.is_array() {
+                errs.push("${plabel}: `presets` must be a list")
+            } else {
+                let psi = 0u64
+                let it = psarr.elems()
+                while true {
+                    match it.next(psarr) {
+                        .Some(ps) => {
+                            let pslabel = "${plabel}.presets[${std.text.show(psi)}]"
+                            if !ps.is_object() {
+                                errs.push("${pslabel}: preset entry must be a JSON object")
+                            } else {
+                                let psnm = ""
+                                match ps.get("name") {
+                                    .Some(v) => match v.as_str() {
+                                        .Some(s) => if s.trim().is_empty() { errs.push("${pslabel}: missing or empty required string field `name`") } else { psnm = s }
+                                        .None => errs.push("${pslabel}: missing or empty required string field `name`")
+                                    }
+                                    .None => errs.push("${pslabel}: missing or empty required string field `name`")
+                                }
+                                let pscat = node_str_or(ps, "category", "synth")
+                                let pslk = node_str_or(ps, "load_key", "factory:${pad2_u64(psi)}")
+                                let pvals = Vec.new<(str, str)>()
+                                match ps.get("params") {
+                                    .Some(pobj) => if pobj.is_object() {
+                                        let fit = pobj.fields()
+                                        while true {
+                                            match fit.next(pobj) {
+                                                .Some(fld) => {
+                                                    let key = fld.key_str()
+                                                    let val_s = if fld.value.is_str() {
+                                                        fld.value.as_str() ?? ""
+                                                    } else if fld.value.is_bool() {
+                                                        if (fld.value.as_bool() ?? false) { "True" } else { "False" }
+                                                    } else if fld.value.is_number() {
+                                                        std.text.from_utf8_slice(fld.value.raw_bytes()) ?? "0"
+                                                    } else {
+                                                        std.text.from_utf8_slice(fld.value.raw_bytes()) ?? ""
+                                                    }
+                                                    pvals.push((move key, move val_s))
+                                                }
+                                                .None => break
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                presets.push(MetaPreset {
+                                    name: move psnm
+                                    category: move pscat
+                                    load_key: move pslk
+                                    params: move pvals
+                                })
+                            }
+                            psi = psi + 1u64
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        let lv2_state_key = node_str_or(p, "lv2_state_key", if !lv2_uri.is_empty() { "${lv2_uri}#state" } else { "" })
+        out_plugins.push(MetaPlugin {
+            vendor: node_str_or(p, "vendor", def_vendor)
+            url: node_str_or(p, "url", def_url)
+            email: node_str_or(p, "email", def_email)
+            license: node_str_or(p, "license", def_license)
+            project_uri: node_str_or(p, "project_uri", def_proj_uri)
+            project_name: node_str_or(p, "project_name", def_proj_name)
+            version: node_str_or(p, "version", def_version)
+            auv2_manufacturer: move auv2_manu
+            id: move id
+            name: move name
+            desc: move desc
+            icon: node_str_or(p, "icon", def_icon)
+            snapshot: node_str_or(p, "snapshot", def_snapshot)
+            vst3_features: node_str_or(p, "vst3_features", "Fx|Tools")
+            vst3_cid: vst3_cid
+            auv2_type: move auv2_type
+            auv2_subt: move auv2_subt
+            lv2_uri: move lv2_uri
+            lv2_class: node_str_or(p, "lv2_class", "lv2:Plugin")
+            lv2_ttl: node_str_or(p, "lv2_ttl", "")
+            lv2_state_key: move lv2_state_key
+            voice_count: voice_count
+            has_note_in: has_note_in
+            has_note_out: has_note_out
+            clap_features: move clap_features
+            in_buses: move in_buses
+            out_buses: move out_buses
+            bus_configs: move bus_configs
+            params: move params
+            remote_pages: move remote_pages
+            presets: move presets
+        })
+        pidx = pidx + 1u64
+    }
+
+    LoadMetaOutcome {
+        manifest: .Some(MetaManifest { dir: manifest_dir.clone(), plugins: move out_plugins })
+        load_error: ""
+        schema_errors: move errs
+    }
+}
+
+/// Validates a `plugin.json` file on disk using the complete `gen_plugin_meta.py` schema rules.
+/// Returns an empty vector if valid, or a list of load/schema error messages.
+pub fn validate_manifest_file(manifest_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let errs = Vec.new<str>()
+    let abs = resolve_abs(manifest_path)
+    if !path_exists(abs) {
+        errs.push("manifest not found: ${abs}")
+        return move errs
+    }
+    let text = try { read_text_nobom(abs)? } catch {
+        std.sys.IoError { .. } => { errs.push("failed reading manifest: ${abs}"); return move errs }
+        std.Malformed => { errs.push("invalid UTF-8 in ${abs}"); return move errs }
+    }
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => { errs.push("invalid JSON in ${abs}"); return move errs }
+    }
+    let outcome = load_and_validate_meta_doc(doc, path_parent(abs))
+    if !outcome.load_error.is_empty() {
+        errs.push(outcome.load_error)
+        return move errs
+    }
+    outcome.schema_errors
+}
+
+// ============================================================================
+// 9. `--check` Disk Comparison Helper
+// ============================================================================
+
+priv fn diff_against_disk(path: str, expected: str) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(path) {
+        return .Some("OUT OF DATE (missing file): ${path}")
+    }
+    let actual = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Some("OUT OF DATE (unreadable file): ${path}")
+        std.Malformed => return .Some("OUT OF DATE (invalid UTF-8): ${path}")
+    }
+    if actual == expected { return .None }
+
+    let alines = actual.lines()
+    let elines = expected.lines()
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    let fname = path_filename(path)
+    b.push_str("OUT OF DATE: ${path}\n")
+    b.push_str("--- disk/${fname}\n")
+    b.push_str("+++ generated/${fname}\n")
+    let max_n = if alines.len() > elines.len() { alines.len() } else { elines.len() }
+    let shown = 0u64
+    let extra = 0u64
+    let i = 0u64
+    while i < max_n {
+        let a_has = i < alines.len()
+        let e_has = i < elines.len()
+        let same = a_has && e_has && alines[i] == elines[i]
+        if !same {
+            if shown < 56u64 {
+                b.push_str("@@ line ${std.text.show(i + 1u64)} @@\n")
+                if a_has { b.push_str("-${alines[i]}\n"); shown = shown + 1u64 }
+                if e_has { b.push_str("+${elines[i]}\n"); shown = shown + 1u64 }
+            } else {
+                if a_has { extra = extra + 1u64 }
+                if e_has { extra = extra + 1u64 }
+            }
+        }
+        i = i + 1u64
+    }
+    if extra > 0u64 {
+        b.push_str("... (${std.text.show(extra)} more diff lines omitted)")
+    }
+    .Some(b.to_str() ?? "OUT OF DATE: ${path}")
+}
+
+// ============================================================================
+// 10. CLI Subcommand `blood-dsp gen-meta`
+// ============================================================================
+
+priv fn gen_meta_usage() -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("Usage: blood-dsp gen-meta --manifest <plugin.json> [options]\n\n")
+    b.push_str("Options:\n")
+    b.push_str("  --manifest <path>       Path to plugin.json manifest (required)\n")
+    b.push_str("  --emit-c-header <path>  Output path for generated C profile header\n")
+    b.push_str("  --emit-lv2 <dir>        Output .lv2 bundle directory\n")
+    b.push_str("  --lv2-binary <name>     LV2 binary filename inside .lv2 bundle\n")
+    b.push_str("  --lv2-ui-binary <name>  Separate LV2 ui:CocoaUI binary filename\n")
+    b.push_str("  --emit-wam2 <dir>       Output directory for WAM 2.0 bundle(s)\n")
+    b.push_str("  --wasm <path>           Compiled wasm32 dsp.wasm to stage into WAM 2.0 bundle\n")
+    b.push_str("  --emit-presets <dir>    Output directory for .bdsp-preset factory files\n")
+    b.push_str("  --check                 Validate schema and compare outputs against disk without writing\n")
+    b.push_str("  --run-generators        Execute declared `params_generator` hook(s) before loading\n")
+    b.to_str() ?? ""
+}
+
+priv fn split_opt_eq(arg: str) -> (str, Option<str>) {
+    let pos_opt: Option<u64> = try { .Some(arg.find("=")?) } catch { std.NotFound => .None }
+    match pos_opt {
+        .Some(pos) => (arg[0u64..pos].clone(), .Some(arg[(pos + 1u64)..arg.len()].clone()))
+        .None => (arg.clone(), .None)
+    }
+}
+
+pub fn cmd_gen_meta(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let manifest_arg = ""
+    let emit_c_hdr = ""
+    let emit_lv2 = ""
+    let lv2_binary = ""
+    let lv2_ui_binary = ""
+    let emit_wam2 = ""
+    let wasm_path = ""
+    let emit_presets = ""
+    let check_mode = false
+    let run_generators = false
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out(gen_meta_usage())
+            return 0i32
+        } else if a == "--check" {
+            check_mode = true
+            i = i + 1u64
+        } else if a == "--run-generators" {
+            run_generators = true
+            i = i + 1u64
+        } else {
+            let (flag, eq_val) = split_opt_eq(a)
+            let is_val_flag = flag == "--manifest" || flag == "--emit-c-header" || flag == "--emit-lv2" || flag == "--lv2-binary" || flag == "--lv2-ui-binary" || flag == "--emit-wam2" || flag == "--wasm" || flag == "--emit-presets"
+            if !is_val_flag {
+                std.sys.Stdio.eprintln("ERROR: unknown gen-meta option '${a}'")
+                return 2i32
+            }
+            let v = match eq_val {
+                .Some(ev) => { i = i + 1u64; ev }
+                .None => if i + 1u64 < args.len() {
+                    let nv = args[i + 1u64].clone()
+                    i = i + 2u64
+                    nv
+                } else {
+                    std.sys.Stdio.eprintln("ERROR: ${flag} requires a value")
+                    return 2i32
+                }
+            }
+            if flag == "--manifest" { manifest_arg = v }
+            else if flag == "--emit-c-header" { emit_c_hdr = v }
+            else if flag == "--emit-lv2" { emit_lv2 = v }
+            else if flag == "--lv2-binary" { lv2_binary = v }
+            else if flag == "--lv2-ui-binary" { lv2_ui_binary = v }
+            else if flag == "--emit-wam2" { emit_wam2 = v }
+            else if flag == "--wasm" { wasm_path = v }
+            else if flag == "--emit-presets" { emit_presets = v }
+        }
+    }
+
+    if manifest_arg.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: --manifest is required")
+        return 2i32
+    }
+
+    let manifest_path = resolve_abs(manifest_arg)
+    let manifest_dir = path_parent(manifest_path)
+    if !path_exists(manifest_path) {
+        std.sys.Stdio.eprintln("ERROR: manifest not found: ${manifest_path}")
+        return 1i32
+    }
+
+    let raw_text = try { read_text_nobom(manifest_path)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: failed reading ${manifest_path}"); return 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: invalid UTF-8 in ${manifest_path}"); return 1i32 }
+    }
+
+    if run_generators {
+        let pre_doc = try { std.json.Doc.parse(raw_text)? } catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("ERROR: invalid JSON in ${manifest_path}"); return 1i32 }
+        }
+        match run_params_generators_from_doc(pre_doc.root(), manifest_dir, check_mode) {
+            .Some(gerr) => {
+                std.sys.Stdio.eprintln("ERROR: ${gerr}")
+                return 1i32
+            }
+            .None => {}
+        }
+        if !check_mode {
+            raw_text = try { read_text_nobom(manifest_path)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: failed re-reading ${manifest_path}"); return 1i32 }
+                std.Malformed => { std.sys.Stdio.eprintln("ERROR: invalid UTF-8 in ${manifest_path}"); return 1i32 }
+            }
+        }
+    }
+
+    let doc = try { std.json.Doc.parse(raw_text)? } catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("ERROR: invalid JSON in ${manifest_path}"); return 1i32 }
+    }
+
+    let outcome = load_and_validate_meta_doc(doc, manifest_dir)
+    if !outcome.load_error.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: ${outcome.load_error}")
+        return 1i32
+    }
+    if !outcome.schema_errors.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: manifest validation failed for ${manifest_arg} (${std.text.show(outcome.schema_errors.len())} issue(s)):")
+        let ei = 0u64
+        while ei < outcome.schema_errors.len() {
+            std.sys.Stdio.eprintln("  - ${outcome.schema_errors[ei]}")
+            ei = ei + 1u64
+        }
+        return 1i32
+    }
+
+    let m = match outcome.manifest {
+        .Some(mm) => move mm
+        .None => {
+            std.sys.Stdio.eprintln("ERROR: failed to normalize manifest ${manifest_arg}")
+            return 1i32
+        }
+    }
+
+    if !emit_lv2.is_empty() && lv2_binary.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: --lv2-binary is required with --emit-lv2")
+        return 2i32
+    }
+
+    if check_mode {
+        let mismatches = Vec.new<str>()
+        let checked_count = 0u64
+
+        if !emit_c_hdr.is_empty() {
+            checked_count = checked_count + 1u64
+            match diff_against_disk(emit_c_hdr, emit_c_header_meta(m)) {
+                .Some(d) => mismatches.push(d)
+                .None => {}
+            }
+        }
+
+        if !emit_lv2.is_empty() {
+            let has_ui = !lv2_ui_binary.is_empty()
+            let mpath = path_join(emit_lv2, "manifest.ttl")
+            checked_count = checked_count + 1u64
+            match diff_against_disk(mpath, emit_lv2_manifest_meta(m, lv2_binary, lv2_ui_binary)) {
+                .Some(d) => mismatches.push(d)
+                .None => {}
+            }
+            let pi = 0u64
+            while pi < m.plugins.len() {
+                let p = m.plugins[pi]
+                let ttl_p = path_join(emit_lv2, ttl_filename_for(p.lv2_ttl, p.id))
+                checked_count = checked_count + 1u64
+                match diff_against_disk(ttl_p, emit_lv2_plugin_ttl_meta(p, has_ui)) {
+                    .Some(d) => mismatches.push(d)
+                    .None => {}
+                }
+                pi = pi + 1u64
+            }
+        }
+
+        if !emit_wam2.is_empty() {
+            let pidx = 0u64
+            while pidx < m.plugins.len() {
+                let p = m.plugins[pidx]
+                let slug = id_last_segment(p.id)
+                let pdir = path_join(emit_wam2, slug)
+                let has_thumb = match resolve_meta_icon(m.dir, p.icon) { .Some(_) => true, .None => false }
+                let thumb_nm = if has_thumb { "thumbnail.png" } else { "" }
+
+                checked_count = checked_count + 1u64
+                match diff_against_disk(path_join(pdir, "descriptor.json"), emit_wam2_descriptor_meta(p, thumb_nm)) {
+                    .Some(d) => mismatches.push(d)
+                    .None => {}
+                }
+                checked_count = checked_count + 1u64
+                match diff_against_disk(path_join(pdir, "plugin-meta.json"), emit_wam2_plugin_meta(pidx, p, thumb_nm)) {
+                    .Some(d) => mismatches.push(d)
+                    .None => {}
+                }
+                pidx = pidx + 1u64
+            }
+        }
+
+        if !emit_presets.is_empty() {
+            let pfiles = render_bdsp_preset_files_meta(m, emit_presets)
+            let fi = 0u64
+            while fi < pfiles.len() {
+                let (fp, expected) = pfiles[fi]
+                checked_count = checked_count + 1u64
+                match diff_against_disk(fp, expected) {
+                    .Some(d) => mismatches.push(d)
+                    .None => {}
+                }
+                fi = fi + 1u64
+            }
+        }
+
+        if !mismatches.is_empty() {
+            std.sys.Stdio.eprintln("ERROR: --check failed for ${manifest_arg} (${std.text.show(mismatches.len())} file(s) out of date):")
+            let mi = 0u64
+            while mi < mismatches.len() {
+                std.sys.Stdio.eprintln(mismatches[mi])
+                mi = mi + 1u64
+            }
+            return 1i32
+        }
+
+        let total_params = 0u64
+        let pi = 0u64
+        while pi < m.plugins.len() {
+            total_params = total_params + m.plugins[pi].params.len()
+            pi = pi + 1u64
+        }
+        let extra = if checked_count > 0u64 { ", ${std.text.show(checked_count)} generated file(s) up to date" } else { "" }
+        println_out("[OK] Manifest valid: ${manifest_arg} (${std.text.show(m.plugins.len())} plugin(s), ${std.text.show(total_params)} param(s)${extra})")
+        return 0i32
+    }
+
+    try {
+        if !emit_c_hdr.is_empty() {
+            write_text_mode(emit_c_hdr, emit_c_header_meta(m), 420u32)?
+            println_out("[OK] Generated C profile header -> ${emit_c_hdr} (${std.text.show(m.plugins.len())} plugin(s))")
+        }
+
+        if !emit_lv2.is_empty() {
+            std.sys.Fs.make_dir_all(emit_lv2)?
+            let has_ui = !lv2_ui_binary.is_empty()
+            write_text_mode(path_join(emit_lv2, "manifest.ttl"), emit_lv2_manifest_meta(m, lv2_binary, lv2_ui_binary), 420u32)?
+            let pi = 0u64
+            while pi < m.plugins.len() {
+                let p = m.plugins[pi]
+                let ttl = ttl_filename_for(p.lv2_ttl, p.id)
+                write_text_mode(path_join(emit_lv2, ttl), emit_lv2_plugin_ttl_meta(p, has_ui), 420u32)?
+                pi = pi + 1u64
+            }
+            println_out("[OK] Generated LV2 TTLs -> ${emit_lv2} (${std.text.show(m.plugins.len())} plugin(s))")
+        }
+
+        if !emit_wam2.is_empty() {
+            let sdk_root = resolve_sdk_root()
+            emit_wam2_bundle_meta(m, sdk_root, emit_wam2, wasm_path)?
+            println_out("[OK] Generated WAM 2.0 bundle(s) -> ${emit_wam2} (${std.text.show(m.plugins.len())} plugin(s))")
+        }
+
+        if !emit_presets.is_empty() {
+            let n = emit_bdsp_presets_meta(m, emit_presets)?
+            if n > 0u64 {
+                println_out("[OK] Generated ${std.text.show(n)} .bdsp-preset factory file(s) -> ${emit_presets}")
+            }
+        }
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: gen-meta I/O failure"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: WAM 2.0 thumbnail image encoding failed")
+            1i32
+        }
+    }
+}

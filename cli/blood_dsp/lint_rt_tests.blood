@@ -1,0 +1,146 @@
+namespace blood_dsp_cli
+
+// Unit & integration tests for pure-Blood `lint_rt.blood`.
+// Covers lexical stripping (line/block/nested comments, strings, raw/byte/triple strings,
+// char literals), pure-source & workspace RT checks, receiver/struct-field type resolution,
+// built-in `--self-test`, and real Blood DSP packages (`blood_dsp_core`, `jt4000_editor`).
+
+test "lint_rt_strip_comments_and_strings" {
+    // Line comments preserve prefix and column length
+    let l1 = "let x = 1 // std.sync.Mutex.new(0)"
+    let s1 = strip_comments_and_strings(l1)
+    assert s1.len() == l1.len()
+    assert s1.trim() == "let x = 1"
+
+    // Nested block comments do not terminate prematurely on inner `*/`
+    let l2 = "let a = 1 /* outer /* inner std.sync.Mutex */ still comment */ + 2"
+    let s2 = strip_comments_and_strings(l2)
+    assert s2.len() == l2.len()
+    assert !s2.contains("Mutex")
+    assert !s2.contains("still")
+    assert s2.contains("let a = 1")
+    assert s2.contains("+ 2")
+
+    // Multi-line block comment across lines via shared LexState
+    let st = LexState.new()
+    let m1 = strip_comments_and_strings_stateful("let a = 1 /* start", mut st)
+    assert st.block_comment_depth == 1u32
+    assert m1.trim() == "let a = 1"
+    let m2 = strip_comments_and_strings_stateful("   std.sync.Channel.new() /* nested */ still hidden", mut st)
+    assert st.block_comment_depth == 1u32
+    assert m2.trim().is_empty()
+    let m3 = strip_comments_and_strings_stateful("   end */ + 2", mut st)
+    assert st.block_comment_depth == 0u32
+    assert m3.trim() == "+ 2"
+
+    // Standard string with escaped quotes & char literals
+    let l3 = r#"let s = "hello \"std.sync.Mutex\""; let c = '\''; let q = '"'; let ok = 42"#
+    let s3 = strip_comments_and_strings(l3)
+    assert s3.len() == l3.len()
+    assert !s3.contains("Mutex")
+    assert s3.contains("let ok = 42")
+
+    // Raw strings r"..." and r#"..."# and byte strings b"..." do not record interpolation
+    let st2 = LexState.new()
+    let raw_line = r##"let a = r"${not_interp}"; let b = r#"${also_raw}"#; let c = b"${bytes}""##
+    let sc_raw = scan_line(raw_line, mut st2)
+    assert sc_raw.interp_strings.is_empty()
+    assert !sc_raw.code.contains("not_interp")
+    assert !sc_raw.code.contains("also_raw")
+    assert !sc_raw.code.contains("bytes")
+
+    // Standard string records interpolation content & exact starting column
+    let st3 = LexState.new()
+    let interp_line = r#"let s = "val=${x}""#
+    let sc_interp = scan_line(interp_line, mut st3)
+    assert sc_interp.interp_strings.len() == 1u64
+    assert sc_interp.interp_strings[0u64].col == 8u64
+    assert has_string_interpolation(sc_interp.interp_strings[0u64].body)
+
+    // Escaped `$$` is NOT string interpolation
+    assert !has_string_interpolation(r#"cost $$10"#)
+    assert !has_string_interpolation(r#"literal $$foo"#)
+    assert has_string_interpolation(r#"triple $$$foo"#)
+    assert has_string_interpolation(r#"braced ${x}"#)
+    assert has_string_interpolation(r#"bare $x"#)
+
+    // `lint-rt: allow-alloc` directive detected in both `//` and `/* ... */` comments
+    let st4 = LexState.new()
+    let sc_allow1 = scan_line("let v = Vec.new<f32>() // lint-rt: allow-alloc", mut st4)
+    assert sc_allow1.allow_alloc
+    let st5 = LexState.new()
+    let sc_allow2 = scan_line("/* lint-rt : allow-alloc */ let v = Vec.new<f32>()", mut st5)
+    assert sc_allow2.allow_alloc
+}
+
+test "lint_rt_receiver_and_struct_field_resolution" {
+    let src = "pub struct Inner { pub ring: blood_dsp_core.delay.Pow2DelayLine }\npub struct Outer { pub inner: Inner, pub rings: Vec<blood_dsp_core.delay.DelayLine>, pub scratch: Vec<f32> }\npub fn Outer.process(mut self, x: f32) {\n    self.inner.ring.push(x)\n    self.rings[0u64].push(x)\n}"
+    let table = FieldTable.new()
+    collect_struct_fields(src, "test.blood", mut table)
+    let errs = check_pure_source(src, "test.blood", table, true)
+    assert errs.is_empty()
+
+    // Pushing to `self.scratch` (Vec<f32>) MUST fail
+    let bad_src = "pub struct Outer { pub scratch: Vec<f32> }\npub fn Outer.process(mut self, x: f32) { self.scratch.push(x) }"
+    let bad_table = FieldTable.new()
+    collect_struct_fields(bad_src, "bad.blood", mut bad_table)
+    let bad_errs = check_pure_source(bad_src, "bad.blood", bad_table, true)
+    assert bad_errs.len() == 1u64
+
+    // Strict mode rejects `allow-alloc` opt-out
+    let opt_src = "pub fn Foo.tick(mut self) { let v = Vec.new<f32>() // lint-rt: allow-alloc\n}"
+    let t_opt = FieldTable.new()
+    let loose_errs = check_pure_source_opts(opt_src, "opt.blood", t_opt, true, false)
+    assert loose_errs.is_empty()
+    let strict_errs = check_pure_source_opts(opt_src, "opt.blood", t_opt, true, true)
+    assert strict_errs.len() == 1u64
+}
+
+test "lint_rt_workspace_and_manifest_rules" {
+    // Nested `.Claimed((a, b))` caught by workspace checker
+    let ws_bad = check_workspace_source("match ticket {\n  .Claimed((a, b)) => a\n}", "ws.blood")
+    assert ws_bad.len() == 1u64
+
+    // Non-nested `.Claimed(pair)` passes workspace checker
+    let ws_ok = check_workspace_source("match ticket {\n  .Claimed(pair) => { let (a, b) = move pair; a }\n}", "ws.blood")
+    assert ws_ok.is_empty()
+
+    // Manifest `caps: []` and `ffi:` checks
+    assert manifest_has_empty_caps("Package {\n    name: \"demo\"\n    caps: []\n}")
+    assert !manifest_has_empty_caps("Package {\n    name: \"demo\"\n    caps: [.Fs]\n}")
+    assert !manifest_has_ffi("Package {\n    name: \"demo\"\n    caps: []\n}")
+    assert manifest_has_ffi("Package {\n    name: \"demo\"\n    caps: []\n    ffi: Ffi {}\n}")
+}
+
+test "lint_rt_builtin_self_test" {
+    provide { std.sys.Host } {
+        let rc = run_lint_rt_self_test()
+        assert rc == 0i32
+    }
+}
+
+test "lint_rt_real_dsp_packages" {
+    provide { std.sys.Host } {
+        let root = resolve_sdk_root()
+        let core_dir = path_join(path_join(root, "packages"), "blood_dsp_core")
+        let jt_dir = path_join(path_join(root, "examples"), "jt4000_editor")
+        if is_dir(core_dir) {
+            let p1 = Vec.with_capacity<str>(1u64)
+            p1.push(core_dir)
+            let rep1 = audit_paths_report(p1.view_of(), false, false)
+            assert rep1.exit_code == 0i32
+            assert rep1.packages_audited == 1u64
+            assert rep1.files_audited > 0u64
+            assert rep1.errors.is_empty()
+        }
+        if is_dir(jt_dir) {
+            let p2 = Vec.with_capacity<str>(1u64)
+            p2.push(jt_dir)
+            let rep2 = audit_paths_report(p2.view_of(), false, false)
+            assert rep2.exit_code == 0i32
+            assert rep2.packages_audited == 1u64
+            assert rep2.files_audited > 0u64
+            assert rep2.errors.is_empty()
+        }
+    }
+}

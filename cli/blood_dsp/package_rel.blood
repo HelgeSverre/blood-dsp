@@ -1,0 +1,931 @@
+namespace blood_dsp_cli
+
+// Blood DSP — Release Packager (`--installer tarball|pkg|dmg`).
+//
+// Pure-Blood port of `tools/package_release.py`:
+//   - Discovers `*.clap`, `*.vst3`, `*.component`, `*.lv2`, `*.app`
+//     (plus optional Windows `*_standalone.exe` and Linux `desktop/` when present)
+//   - Verifies LV2 `manifest.ttl` `lv2:binary` / `ui:binary` / `rdfs:seeAlso` references
+//   - Builds `.tar.gz` in 100% pure Blood using `tar.Writer` + `std.compress.gzip.compress`
+//   - Builds macOS `.pkg` (`pkgbuild` + `productbuild`) and `.dmg` (`hdiutil`) on macOS
+//   - Computes FIPS 180-4 SHA-256 via `sha256_file` (`util.blood`), updates `SHA256SUMS.txt`,
+//     and emits `manifest.json` (`schema: "blood-dsp-release-v1"`).
+
+pub enum PackageError {
+    Message { text: str }
+}
+
+pub struct DiscoveredBundles {
+    pub clap: Vec<str>
+    pub vst3: Vec<str>
+    pub auv2: Vec<str>
+    pub lv2: Vec<str>
+    pub app: Vec<str>
+}
+
+pub struct Lv2Entry {
+    pub name: str
+    pub files: Vec<str>
+}
+
+pub struct ArtifactRecord {
+    pub filename: str
+    pub bytes: u64
+    pub sha256: str
+}
+
+// ============================================================================
+// Bundle Discovery & LV2 Manifest Verification
+// ============================================================================
+
+pub fn discover_bundles(in_dir: str) -> DiscoveredBundles needs { std.sys.Fs } {
+    let clap = Vec.new<str>()
+    let vst3 = Vec.new<str>()
+    let auv2 = Vec.new<str>()
+    let lv2 = Vec.new<str>()
+    let app = Vec.new<str>()
+
+    let entries = try { std.sys.Fs.list(in_dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let names = Vec.with_capacity<str>(entries.len())
+    let i = 0u64
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i = i + 1u64
+    }
+    names.sort()
+
+    let j = 0u64
+    while j < names.len() {
+        let nm = names[j].clone()
+        let full = path_join(in_dir, nm)
+        let low = to_lower_ascii(nm)
+        let dir_flag = is_dir(full)
+        let file_flag = is_file(full)
+        if low.ends_with(".clap") && (dir_flag || file_flag) {
+            clap.push(move full)
+        } else if low.ends_with(".vst3") && dir_flag {
+            vst3.push(move full)
+        } else if low.ends_with(".component") && dir_flag {
+            auv2.push(move full)
+        } else if low.ends_with(".lv2") && dir_flag {
+            lv2.push(move full)
+        } else if (low.ends_with(".app") && dir_flag) || (low.ends_with("_standalone.exe") && file_flag) {
+            app.push(move full)
+        }
+        j = j + 1u64
+    }
+
+    DiscoveredBundles {
+        clap: move clap
+        vst3: move vst3
+        auv2: move auv2
+        lv2: move lv2
+        app: move app
+    }
+}
+
+pub fn total_bundle_count(b: view DiscoveredBundles) -> u64 {
+    b.clap.len() + b.vst3.len() + b.auv2.len() + b.lv2.len() + b.app.len()
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn starts_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() { return false }
+    let i = 0u64
+    while i < needle.len() {
+        if hay[pos + i] != needle[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Extracts all `<target>` paths after `lv2:binary`, `ui:binary`, or `rdfs:seeAlso` in `manifest.ttl`.
+pub fn extract_lv2_manifest_refs(ttl_text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let hb: [u8] = ttl_text
+    let k1: [u8] = "lv2:binary"
+    let k2: [u8] = "ui:binary"
+    let k3: [u8] = "rdfs:seeAlso"
+    let n = hb.len()
+    let i = 0u64
+    while i < n {
+        let klen = 0u64
+        if starts_at(hb, i, k1) {
+            klen = k1.len()
+        } else if starts_at(hb, i, k2) {
+            klen = k2.len()
+        } else if starts_at(hb, i, k3) {
+            klen = k3.len()
+        }
+        if klen > 0u64 {
+            let j = i + klen
+            if j < n && is_ascii_ws(hb[j]) {
+                while j < n && is_ascii_ws(hb[j]) { j = j + 1u64 }
+                if j < n && hb[j] == 60u8 { // '<'
+                    let start = j + 1u64
+                    let k = start
+                    while k < n && hb[k] != 62u8 { k = k + 1u64 } // '>'
+                    if k < n && k > start {
+                        out.push(ttl_text[start..k].clone())
+                        i = k + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn walk_rel_posix_files(root: str, cur_rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if cur_rel.is_empty() { root.clone() } else { path_join(root, cur_rel) }
+    let entries = std.sys.Fs.list(dir)?
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let child_rel = if cur_rel.is_empty() { e.name.clone() } else { "${cur_rel}/${e.name}" }
+        let child_fs = path_join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            walk_rel_posix_files(root, child_rel, mut out)?
+        } else if e.kind == std.sys.FileKind.File || is_file(child_fs) {
+            out.push(move child_rel)
+        }
+        i = i + 1u64
+    }
+}
+
+/// Verifies every LV2 bundle contains `manifest.ttl` and all declared DSP + UI binaries / seeAlso files.
+pub fn verify_lv2_bundles(lv2_paths: [str]) -> Vec<Lv2Entry> needs { std.sys.Fs } fails { PackageError } {
+    let inv = Vec.with_capacity<Lv2Entry>(lv2_paths.len())
+    let i = 0u64
+    while i < lv2_paths.len() {
+        let p = lv2_paths[i].clone()
+        let bname = path_filename(p)
+        let manifest_ttl = path_join(p, "manifest.ttl")
+        if !is_file(manifest_ttl) {
+            fail PackageError.Message { text: "LV2 bundle '${p}' is missing manifest.ttl" }
+        }
+        let text = try {
+            std.sys.Fs.read_text(manifest_ttl)?
+        } catch {
+            std.sys.IoError { .. } => fail PackageError.Message { text: "LV2 bundle '${p}' failed to read manifest.ttl" }
+            std.Malformed => fail PackageError.Message { text: "LV2 bundle '${p}' has invalid UTF-8 in manifest.ttl" }
+        }
+        let refs = extract_lv2_manifest_refs(text)
+        let ri = 0u64
+        while ri < refs.len() {
+            let rel = refs[ri].clone()
+            let target = path_join(p, rel)
+            if !is_file(target) {
+                fail PackageError.Message { text: "LV2 bundle '${bname}' references missing file '${rel}' in manifest.ttl" }
+            }
+            ri = ri + 1u64
+        }
+        let files = Vec.new<str>()
+        try {
+            walk_rel_posix_files(p, "", mut files)?
+        } catch {
+            std.sys.IoError { .. } => fail PackageError.Message { text: "LV2 bundle '${p}' failed to enumerate files" }
+        }
+        files.sort()
+        inv.push(Lv2Entry { name: move bname, files: move files })
+        i = i + 1u64
+    }
+    move inv
+}
+
+// ============================================================================
+// Pure-Blood `.tar.gz` Builder (`tar.Writer` + `std.compress.gzip.compress`)
+// ============================================================================
+
+priv fn stat_mtime_sec(st: std.sys.Stat) -> i64 {
+    let sec = st.modified.ns / 1_000_000_000i64
+    if sec < 0i64 { 0i64 } else { sec }
+}
+
+priv fn stat_tar_mode(st: std.sys.Stat, is_dir_entry: bool) -> u32 {
+    if is_dir_entry {
+        493u32 // 0o755
+    } else if (st.mode & 0x49u16) != 0u16 {
+        493u32 // 0o755
+    } else {
+        420u32 // 0o644
+    }
+}
+
+/// Recursively appends a file, symlink, or directory tree from disk into a `tar.Writer`.
+pub fn tar_add_path(
+    mut w: tar.Writer,
+    mut out: Vec<u8>,
+    fs_path: str,
+    arc_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let st = std.sys.Fs.lstat(fs_path)?
+    let mtime = stat_mtime_sec(st)
+    if st.kind == std.sys.FileKind.Symlink {
+        let target = std.sys.Fs.read_link(fs_path)?
+        let hdr = tar.Header {
+            path: arc_path.clone()
+            link: target
+            kind: tar.Kind.Symlink
+            size: 0u64
+            mode: 511u32
+            mtime: mtime
+        }
+        let empty: [u8; 0] = []
+        let sym_ok = try {
+            w.write_entry(hdr, empty, mut out)?
+            true
+        } catch {
+            tar.Error.LinkRejected { .. } => false
+            e => fail e
+        }
+        if !sym_ok {
+            // Symlink points outside archive root (rare); dereference if target is regular file
+            if is_file(fs_path) {
+                let data = std.sys.Fs.read(fs_path)?
+                let fhdr = tar.Header {
+                    path: arc_path.clone()
+                    kind: tar.Kind.Regular
+                    size: data.len()
+                    mode: stat_tar_mode(st, false)
+                    mtime: mtime
+                }
+                w.write_entry(fhdr, data.view_of(), mut out)?
+            }
+        }
+        return
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        let dhdr = tar.Header {
+            path: arc_path.clone()
+            kind: tar.Kind.Directory
+            size: 0u64
+            mode: 493u32
+            mtime: mtime
+        }
+        let empty: [u8; 0] = []
+        w.write_entry(dhdr, empty, mut out)?
+        let entries = std.sys.Fs.list(fs_path)?
+        let names = Vec.with_capacity<str>(entries.len())
+        let i = 0u64
+        while i < entries.len() {
+            names.push(entries[i].name.clone())
+            i = i + 1u64
+        }
+        names.sort()
+        let j = 0u64
+        while j < names.len() {
+            let nm = names[j].clone()
+            let child_fs = path_join(fs_path, nm)
+            let child_arc = "${arc_path}/${nm}"
+            tar_add_path(mut w, mut out, child_fs, child_arc)?
+            j = j + 1u64
+        }
+        return
+    }
+    if st.kind == std.sys.FileKind.File {
+        let data = std.sys.Fs.read(fs_path)?
+        let fhdr = tar.Header {
+            path: arc_path.clone()
+            kind: tar.Kind.Regular
+            size: data.len()
+            mode: stat_tar_mode(st, false)
+            mtime: mtime
+        }
+        w.write_entry(fhdr, data.view_of(), mut out)?
+    }
+}
+
+/// Builds a `.tar.gz` byte buffer in 100% pure Blood from a directory on disk.
+pub fn tar_gz_pack_dir(src_dir: str, arc_root: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let tar_buf = Vec.new<u8>()
+    let w = tar.Writer.new()
+    tar_add_path(mut w, mut tar_buf, src_dir, arc_root)?
+    w.finish(mut tar_buf)?
+    std.compress.gzip.compress(tar_buf.view_of())
+}
+
+priv fn add_bundle_group_to_tar(
+    mut w: tar.Writer,
+    mut tar_buf: Vec<u8>,
+    root_prefix: str,
+    fmt: str,
+    paths: [str],
+) needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let i = 0u64
+    while i < paths.len() {
+        let p = paths[i].clone()
+        let bn = path_filename(p)
+        let arc = "${root_prefix}/${fmt}/${bn}"
+        tar_add_path(mut w, mut tar_buf, p, arc)?
+        i = i + 1u64
+    }
+}
+
+pub fn package_tarball(
+    repo_root: str,
+    in_dir: str,
+    out_dir: str,
+    name: str,
+    version: str,
+    bundles: view DiscoveredBundles,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackageError } {
+    let plat = "${os_slug()}-${host_arch()}"
+    let archive = path_join(out_dir, "${name}-${version}-${plat}.tar.gz")
+    let root_prefix = "${name}-${version}"
+
+    let tar_buf = Vec.new<u8>()
+    let w = tar.Writer.new()
+    try {
+        add_bundle_group_to_tar(mut w, mut tar_buf, root_prefix, "clap", bundles.clap.view_of())?
+        add_bundle_group_to_tar(mut w, mut tar_buf, root_prefix, "vst3", bundles.vst3.view_of())?
+        add_bundle_group_to_tar(mut w, mut tar_buf, root_prefix, "auv2", bundles.auv2.view_of())?
+        add_bundle_group_to_tar(mut w, mut tar_buf, root_prefix, "lv2", bundles.lv2.view_of())?
+        add_bundle_group_to_tar(mut w, mut tar_buf, root_prefix, "app", bundles.app.view_of())?
+
+        let extras: [str; 3] = ["wam2", "wclap", "desktop"]
+        let ei = 0u64
+        while ei < 3u64 {
+            let ex = extras[ei]
+            let ed = path_join(in_dir, ex)
+            if is_dir(ed) {
+                tar_add_path(mut w, mut tar_buf, ed, "${root_prefix}/${ex}")?
+            }
+            ei = ei + 1u64
+        }
+
+        let lic = path_join(repo_root, "LICENSE")
+        if is_file(lic) {
+            tar_add_path(mut w, mut tar_buf, lic, "${root_prefix}/LICENSE")?
+        }
+
+        w.finish(mut tar_buf)?
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "I/O error while assembling tarball" }
+        _ => fail PackageError.Message { text: "tar encoder error while assembling tarball" }
+    }
+
+    let gz = std.compress.gzip.compress(tar_buf.view_of())
+    try {
+        write_bytes_mode(archive, gz.view_of(), 420u32)?
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "failed to write tarball '${archive}'" }
+    }
+    archive
+}
+
+// ============================================================================
+// macOS `.pkg` and `.dmg` Installers
+// ============================================================================
+
+priv fn copy_path_preserve_symlinks(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(src)?
+    if st.kind == std.sys.FileKind.Symlink {
+        let target = std.sys.Fs.read_link(src)?
+        ensure_parent_dir(dst)?
+        if path_exists(dst) {
+            let _ = try { std.sys.Fs.remove(dst)? } catch { std.sys.IoError { .. } => {} }
+        }
+        std.sys.Fs.symlink(target, dst)?
+        return
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        std.sys.Fs.make_dir_all(dst)?
+        let entries = std.sys.Fs.list(src)?
+        let i = 0u64
+        while i < entries.len() {
+            let e = entries[i]
+            copy_path_preserve_symlinks(path_join(src, e.name), path_join(dst, e.name))?
+            i = i + 1u64
+        }
+        return
+    }
+    if st.kind == std.sys.FileKind.File {
+        copy_file_preserve_exec(src, dst)?
+    }
+}
+
+/// Rewrites `<key>BundleIsRelocatable</key><true/>` to `<false/>` in a `pkgbuild --analyze`
+/// XML component plist, and returns `(rewritten_xml, has_component_entries)`.
+pub fn disable_plist_relocatable(xml: str) -> (str, bool) {
+    if !xml.contains("<dict>") {
+        return (xml.clone(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(xml.len() + 64u64)
+    let hb: [u8] = xml
+    let key_pat: [u8] = "<key>BundleIsRelocatable</key>"
+    let true_pat: [u8] = "<true/>"
+    let n = hb.len()
+    let i = 0u64
+    let saw_key = false
+    while i < n {
+        if starts_at(hb, i, key_pat) {
+            saw_key = true
+            out.push_str("<key>BundleIsRelocatable</key>")
+            let j = i + key_pat.len()
+            let ws_start = j
+            while j < n && is_ascii_ws(hb[j]) { j = j + 1u64 }
+            if starts_at(hb, j, true_pat) {
+                out.push_str_range(xml, ws_start, j - ws_start)
+                out.push_str("<false/>")
+                i = j + true_pat.len()
+                continue
+            }
+            i = i + key_pat.len()
+            continue
+        }
+        out.push_byte(hb[i])
+        i = i + 1u64
+    }
+    let res = out.to_str() ?? xml.clone()
+    if !saw_key {
+        let injected = res.replace("</dict>", "\t<key>BundleIsRelocatable</key>\n\t<false/>\n</dict>")
+        return (injected, true)
+    }
+    (res, true)
+}
+
+priv fn build_macos_component_pkg(
+    tmp_dir: str,
+    name: str,
+    version: str,
+    identifier: str,
+    fmt: str,
+    install_loc: str,
+    paths: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    if paths.is_empty() { return .None }
+    let stage = path_join(tmp_dir, "root_${fmt}")
+    try {
+        std.sys.Fs.make_dir_all(stage)?
+        let i = 0u64
+        while i < paths.len() {
+            let p = paths[i].clone()
+            copy_path_preserve_symlinks(p, path_join(stage, path_filename(p)))?
+            i = i + 1u64
+        }
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "failed to stage '${fmt}' bundles for .pkg" }
+    }
+
+    let cplist = path_join(tmp_dir, "${name}_${fmt}_components.plist")
+    let analyze_args: [str; 4] = ["--analyze", "--root", stage.clone(), cplist.clone()]
+    let rc_an = run_inherit("pkgbuild", analyze_args, "", .None)
+    if rc_an != 0i32 {
+        fail PackageError.Message { text: "pkgbuild --analyze failed for '${fmt}' (exit ${std.text.show(rc_an)})" }
+    }
+
+    let use_cplist = false
+    let raw_bytes = try { std.sys.Fs.read(cplist)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    if raw_bytes.len() >= 6u64 && raw_bytes[0u64] == 98u8 && raw_bytes[1u64] == 112u8 { // "bp" (bplist)
+        let conv_args: [str; 3] = ["-convert", "xml1", cplist.clone()]
+        let _ = run_inherit("plutil", conv_args, "", .None)
+    }
+    let plist_txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cplist)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed => .None
+    }
+    match plist_txt_opt {
+        .Some(txt) => {
+            let (updated, has_entries) = disable_plist_relocatable(txt)
+            if has_entries {
+                try {
+                    write_text_mode(cplist, updated, 420u32)?
+                } catch {
+                    std.sys.IoError { .. } => fail PackageError.Message { text: "failed to update component plist '${cplist}'" }
+                }
+                use_cplist = true
+            }
+        }
+        .None => {}
+    }
+
+    let cpkg = path_join(tmp_dir, "${name}_${fmt}.pkg")
+    let pkg_args = Vec.with_capacity<str>(12u64)
+    pkg_args.push("--root"); pkg_args.push(stage.clone())
+    pkg_args.push("--identifier"); pkg_args.push("${identifier}.${fmt}")
+    pkg_args.push("--version"); pkg_args.push(version.clone())
+    pkg_args.push("--install-location"); pkg_args.push(install_loc.clone())
+    if use_cplist {
+        pkg_args.push("--component-plist"); pkg_args.push(cplist.clone())
+    }
+    pkg_args.push(cpkg.clone())
+    let rc_pkg = run_inherit("pkgbuild", pkg_args.view_of(), "", .None)
+    if rc_pkg != 0i32 {
+        fail PackageError.Message { text: "pkgbuild failed for '${fmt}' (exit ${std.text.show(rc_pkg)})" }
+    }
+    .Some(cpkg)
+}
+
+pub fn package_macos_pkg(
+    out_dir: str,
+    name: str,
+    version: str,
+    bundles: view DiscoveredBundles,
+    identifier: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    if !is_macos() {
+        fail PackageError.Message { text: "--installer pkg is only supported on macOS" }
+    }
+    let tmp = try {
+        make_temp_dir("blood_dsp_pkg")?
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "failed to create temporary directory for .pkg" }
+    }
+    let out_pkg = path_join(out_dir, "${name}-${version}-macos-${host_arch()}.pkg")
+    let res: Result<str, PackageError> = try {
+        let comp_pkgs = Vec.new<str>()
+        match build_macos_component_pkg(tmp, name, version, identifier, "clap", "/Library/Audio/Plug-Ins/CLAP", bundles.clap.view_of())? {
+            .Some(p) => comp_pkgs.push(move p)
+            .None => {}
+        }
+        match build_macos_component_pkg(tmp, name, version, identifier, "vst3", "/Library/Audio/Plug-Ins/VST3", bundles.vst3.view_of())? {
+            .Some(p) => comp_pkgs.push(move p)
+            .None => {}
+        }
+        match build_macos_component_pkg(tmp, name, version, identifier, "auv2", "/Library/Audio/Plug-Ins/Components", bundles.auv2.view_of())? {
+            .Some(p) => comp_pkgs.push(move p)
+            .None => {}
+        }
+        match build_macos_component_pkg(tmp, name, version, identifier, "lv2", "/Library/Audio/Plug-Ins/LV2", bundles.lv2.view_of())? {
+            .Some(p) => comp_pkgs.push(move p)
+            .None => {}
+        }
+        match build_macos_component_pkg(tmp, name, version, identifier, "app", "/Applications", bundles.app.view_of())? {
+            .Some(p) => comp_pkgs.push(move p)
+            .None => {}
+        }
+        if comp_pkgs.is_empty() {
+            fail PackageError.Message { text: "No plugin bundles found to package into .pkg" }
+        }
+        let prod_args = Vec.with_capacity<str>(comp_pkgs.len() * 2u64 + 1u64)
+        let i = 0u64
+        while i < comp_pkgs.len() {
+            prod_args.push("--package")
+            prod_args.push(comp_pkgs[i].clone())
+            i = i + 1u64
+        }
+        prod_args.push(out_pkg.clone())
+        let rc = run_inherit("productbuild", prod_args.view_of(), "", .None)
+        if rc != 0i32 {
+            fail PackageError.Message { text: "productbuild failed (exit ${std.text.show(rc)})" }
+        }
+        Result.Ok(out_pkg.clone())
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    match res {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
+}
+
+priv fn stage_dmg_group(root: str, label: str, paths: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if paths.is_empty() { return }
+    let fdir = path_join(root, label)
+    std.sys.Fs.make_dir_all(fdir)?
+    let i = 0u64
+    while i < paths.len() {
+        let p = paths[i].clone()
+        copy_path_preserve_symlinks(p, path_join(fdir, path_filename(p)))?
+        i = i + 1u64
+    }
+}
+
+pub fn package_macos_dmg(
+    repo_root: str,
+    out_dir: str,
+    name: str,
+    version: str,
+    bundles: view DiscoveredBundles,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    if !is_macos() {
+        fail PackageError.Message { text: "--installer dmg is only supported on macOS" }
+    }
+    let out_dmg = path_join(out_dir, "${name}-${version}-macos-${host_arch()}.dmg")
+    if path_exists(out_dmg) {
+        let _ = try { std.sys.Fs.remove(out_dmg)? } catch { std.sys.IoError { .. } => {} }
+    }
+    let tmp = try {
+        make_temp_dir("blood_dsp_dmg")?
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "failed to create temporary directory for .dmg" }
+    }
+    let root = path_join(tmp, "${name}-${version}")
+    let res: Result<str, PackageError> = try {
+        try {
+            std.sys.Fs.make_dir_all(root)?
+            stage_dmg_group(root, "CLAP", bundles.clap.view_of())?
+            stage_dmg_group(root, "VST3", bundles.vst3.view_of())?
+            stage_dmg_group(root, "AUV2", bundles.auv2.view_of())?
+            stage_dmg_group(root, "LV2", bundles.lv2.view_of())?
+            stage_dmg_group(root, "Applications", bundles.app.view_of())?
+            let lic = path_join(repo_root, "LICENSE")
+            if is_file(lic) {
+                copy_file_mode(lic, path_join(root, "LICENSE"), 420u32)?
+            }
+        } catch {
+            std.sys.IoError { .. } => fail PackageError.Message { text: "failed to stage bundles for .dmg" }
+        }
+        let volname = "${name} ${version}"
+        let hdi_args: [str; 9] = [
+            "create", "-volname", volname,
+            "-srcfolder", root.clone(), "-ov", "-format", "UDZO", out_dmg.clone(),
+        ]
+        let rc = run_inherit("hdiutil", hdi_args, "", .None)
+        if rc != 0i32 {
+            fail PackageError.Message { text: "hdiutil create failed (exit ${std.text.show(rc)})" }
+        }
+        Result.Ok(out_dmg.clone())
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    match res {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
+}
+
+// ============================================================================
+// SHA256SUMS.txt & Release SBOM `manifest.json`
+// ============================================================================
+
+/// Updates `out_dir/SHA256SUMS.txt` with `(artifact_name, digest)`, pruning deleted files,
+/// and returns deterministically sorted `(filename, sha256)` pairs.
+pub fn update_sha256sums(
+    out_dir: str,
+    artifact_name: str,
+    digest: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sums_path = path_join(out_dir, "SHA256SUMS.txt")
+    let entries = Map.new<str, str>()
+    if is_file(sums_path) {
+        let raw = std.sys.Fs.read_text(sums_path)?
+        let lines = raw.split("\n")
+        let i = 0u64
+        while i < lines.len() {
+            let ln = lines[i].trim()
+            if !ln.is_empty() {
+                // Split first whitespace token (hash) from remainder (filename)
+                let lb: [u8] = ln
+                let p = 0u64
+                while p < lb.len() && !is_ascii_ws(lb[p]) { p = p + 1u64 }
+                let h = ln[0u64..p].clone()
+                while p < lb.len() && is_ascii_ws(lb[p]) { p = p + 1u64 }
+                if p < lb.len() && lb[p] == 42u8 { p = p + 1u64 } // strip optional leading '*'
+                if p < lb.len() && !h.is_empty() {
+                    let fname = ln[p..lb.len()].clone()
+                    if is_file(path_join(out_dir, fname)) {
+                        entries.insert(move fname, move h)
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    entries.insert(artifact_name.clone(), digest.clone())
+
+    let keys = entries.keys()
+    keys.sort()
+    let b = std.bytes.Bytes.with_capacity(keys.len() * 96u64)
+    let out = Vec.with_capacity<(str, str)>(keys.len())
+    let k = 0u64
+    while k < keys.len() {
+        let fn_key = keys[k].clone()
+        let h_val = entries.lookup_str(fn_key) ?? ""
+        b.push_str(h_val)
+        b.push_str("  ")
+        b.push_str(fn_key)
+        b.push_byte(10u8)
+        out.push((move fn_key, move h_val))
+        k = k + 1u64
+    }
+    write_text_mode(sums_path, b.to_str() ?? "", 420u32)?
+    move out
+}
+
+priv fn pkg_push_json_str_array(mut b: std.bytes.Bytes, indent: str, items: [str], use_basename: bool) {
+    if items.is_empty() {
+        b.push_str("[]")
+        return
+    }
+    b.push_str("[\n")
+    let i = 0u64
+    while i < items.len() {
+        b.push_str(indent)
+        b.push_str("  ")
+        let s = if use_basename { path_filename(items[i]) } else { items[i].clone() }
+        b.push_str(json_escape(s))
+        if i + 1u64 < items.len() { b.push_byte(44u8) }
+        b.push_byte(10u8)
+        i = i + 1u64
+    }
+    b.push_str(indent)
+    b.push_byte(93u8)
+}
+
+/// Formats `manifest.json` (`schema: "blood-dsp-release-v1"`).
+pub fn format_release_manifest_json(
+    name: str,
+    version: str,
+    installer: str,
+    artifact: ArtifactRecord,
+    artifacts: [ArtifactRecord],
+    bundles: view DiscoveredBundles,
+    lv2_inventory: [Lv2Entry],
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\n")
+    b.push_str("  \"schema\": \"blood-dsp-release-v1\",\n")
+    b.push_str("  \"name\": "); b.push_str(json_escape(name)); b.push_str(",\n")
+    b.push_str("  \"version\": "); b.push_str(json_escape(version)); b.push_str(",\n")
+    b.push_str("  \"installer\": "); b.push_str(json_escape(installer)); b.push_str(",\n")
+
+    b.push_str("  \"artifact\": {\n")
+    b.push_str("    \"filename\": "); b.push_str(json_escape(artifact.filename)); b.push_str(",\n")
+    b.push_str("    \"bytes\": "); b.push_u64(artifact.bytes); b.push_str(",\n")
+    b.push_str("    \"sha256\": "); b.push_str(json_escape(artifact.sha256)); b.push_str("\n")
+    b.push_str("  },\n")
+
+    b.push_str("  \"artifacts\": ")
+    if artifacts.is_empty() {
+        b.push_str("[],\n")
+    } else {
+        b.push_str("[\n")
+        let ai = 0u64
+        while ai < artifacts.len() {
+            let rec = artifacts[ai]
+            b.push_str("    {\n")
+            b.push_str("      \"filename\": "); b.push_str(json_escape(rec.filename)); b.push_str(",\n")
+            b.push_str("      \"bytes\": "); b.push_u64(rec.bytes); b.push_str(",\n")
+            b.push_str("      \"sha256\": "); b.push_str(json_escape(rec.sha256)); b.push_str("\n")
+            b.push_str("    }")
+            if ai + 1u64 < artifacts.len() { b.push_byte(44u8) }
+            b.push_byte(10u8)
+            ai = ai + 1u64
+        }
+        b.push_str("  ],\n")
+    }
+
+    b.push_str("  \"bundles\": {\n")
+    b.push_str("    \"clap\": "); pkg_push_json_str_array(mut b, "    ", bundles.clap.view_of(), true); b.push_str(",\n")
+    b.push_str("    \"vst3\": "); pkg_push_json_str_array(mut b, "    ", bundles.vst3.view_of(), true); b.push_str(",\n")
+    b.push_str("    \"auv2\": "); pkg_push_json_str_array(mut b, "    ", bundles.auv2.view_of(), true); b.push_str(",\n")
+    b.push_str("    \"lv2\": "); pkg_push_json_str_array(mut b, "    ", bundles.lv2.view_of(), true); b.push_str(",\n")
+    b.push_str("    \"app\": "); pkg_push_json_str_array(mut b, "    ", bundles.app.view_of(), true); b.push_str("\n")
+    b.push_str("  },\n")
+
+    b.push_str("  \"lv2_inventory\": ")
+    if lv2_inventory.is_empty() {
+        b.push_str("{}\n")
+    } else {
+        b.push_str("{\n")
+        let li = 0u64
+        while li < lv2_inventory.len() {
+            let entry = lv2_inventory[li]
+            b.push_str("    ")
+            b.push_str(json_escape(entry.name))
+            b.push_str(": ")
+            pkg_push_json_str_array(mut b, "    ", entry.files.view_of(), false)
+            if li + 1u64 < lv2_inventory.len() { b.push_byte(44u8) }
+            b.push_byte(10u8)
+            li = li + 1u64
+        }
+        b.push_str("  }\n")
+    }
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+// ============================================================================
+// CLI Command Entrypoint
+// ============================================================================
+
+priv fn package_usage() -> str {
+    "Usage: blood-dsp package [options]\n\nOptions:\n  --installer tarball|pkg|dmg   Release format (default: tarball)\n  --input-dir <dir>             Staged bundle directory (default: <sdk>/output)\n  --out-dir <dir>               Output directory (default: <sdk>/output/dist)\n  --name <name>                 Release archive prefix (default: blood-dsp)\n  --version <ver>               Release version (default: 0.1.0)\n  --identifier <id>             macOS .pkg bundle identifier prefix (default: com.helgesverre.blood-dsp)\n"
+}
+
+pub fn cmd_package(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let repo_root = resolve_sdk_root()
+    let installer = "tarball"
+    let in_dir = path_join(repo_root, "output")
+    let out_dir = path_join(in_dir, "dist")
+    let name = "blood-dsp"
+    let version = "0.1.0"
+    let identifier = "com.helgesverre.blood-dsp"
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out(package_usage())
+            return 0i32
+        } else if a == "--installer" && i + 1u64 < args.len() {
+            installer = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--input-dir" && i + 1u64 < args.len() {
+            in_dir = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--out-dir" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--name" && i + 1u64 < args.len() {
+            name = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--version" && i + 1u64 < args.len() {
+            version = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--identifier" && i + 1u64 < args.len() {
+            identifier = args[i + 1u64].clone(); i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown package option '${a}'")
+            return 2i32
+        }
+    }
+
+    if installer != "tarball" && installer != "pkg" && installer != "dmg" {
+        std.sys.Stdio.eprintln("ERROR: --installer must be one of tarball, pkg, dmg (got '${installer}')")
+        return 2i32
+    }
+
+    let mk_ok = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok {
+        std.sys.Stdio.eprintln("ERROR: failed to create output directory '${out_dir}'")
+        return 1i32
+    }
+
+    let bundles = discover_bundles(in_dir)
+    let total = total_bundle_count(bundles)
+    if total == 0u64 {
+        std.sys.Stdio.eprintln("ERROR: No plugin bundles found in ${in_dir}")
+        return 1i32
+    }
+
+    try {
+        let lv2_inventory = verify_lv2_bundles(bundles.lv2.view_of())?
+
+        let artifact = if installer == "tarball" {
+            package_tarball(repo_root, in_dir, out_dir, name, version, bundles)?
+        } else if installer == "pkg" {
+            package_macos_pkg(out_dir, name, version, bundles, identifier)?
+        } else {
+            package_macos_dmg(repo_root, out_dir, name, version, bundles)?
+        }
+
+        let digest = try {
+            sha256_file(artifact)?
+        } catch {
+            std.sys.IoError { .. } => fail PackageError.Message { text: "failed to hash artifact '${artifact}'" }
+        }
+        let art_name = path_filename(artifact)
+        let art_bytes = file_size(artifact)
+
+        let all_sums = try {
+            update_sha256sums(out_dir, art_name, digest)?
+        } catch {
+            std.sys.IoError { .. } => fail PackageError.Message { text: "failed to update SHA256SUMS.txt" }
+            std.Malformed => fail PackageError.Message { text: "malformed UTF-8 in existing SHA256SUMS.txt" }
+        }
+
+        let artifacts_list = Vec.with_capacity<ArtifactRecord>(all_sums.len())
+        let si = 0u64
+        while si < all_sums.len() {
+            let (fn_s, h_s) = all_sums[si]
+            let ap = path_join(out_dir, fn_s)
+            if is_file(ap) {
+                artifacts_list.push(ArtifactRecord {
+                    filename: fn_s.clone()
+                    bytes: file_size(ap)
+                    sha256: h_s.clone()
+                })
+            }
+            si = si + 1u64
+        }
+
+        let art_rec = ArtifactRecord {
+            filename: art_name.clone()
+            bytes: art_bytes
+            sha256: digest.clone()
+        }
+        let sbom_json = format_release_manifest_json(
+            name, version, installer, art_rec,
+            artifacts_list.view_of(), bundles, lv2_inventory.view_of(),
+        )
+        try {
+            write_text_mode(path_join(out_dir, "manifest.json"), sbom_json, 420u32)?
+        } catch {
+            std.sys.IoError { .. } => fail PackageError.Message { text: "failed to write manifest.json" }
+        }
+
+        let short_hash = if digest.len() >= 16u64 { digest[0u64..16u64].clone() } else { digest.clone() }
+        println_out("[OK] Packaged ${std.text.show(total)} bundle(s) -> ${artifact} (${std.text.show(art_bytes)} bytes, sha256=${short_hash}...)")
+        0i32
+    } catch {
+        PackageError.Message { text } => {
+            std.sys.Stdio.eprintln("ERROR: ${text}")
+            1i32
+        }
+    }
+}

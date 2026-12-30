@@ -1,0 +1,316 @@
+namespace blood_dsp_cli
+
+// Unified Pure-Blood `blood-dsp` CLI Entrypoint.
+// Replaces all 11 Python scripts in `tools/` and all 6 bash bundle scripts in `shims/`.
+
+priv fn maybe_run_wclap_wasm_ld(args: [str]) -> Option<i32> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let mode = std.sys.Env.var("BLOOD_DSP_WASM_LD_MODE") ?? ""
+    if mode != "1" { return .None }
+    let real_ld = match std.sys.Env.var("BLOOD_WASM_LD_REAL") {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else { find_wasm_ld() }
+        .None => find_wasm_ld()
+    }
+    let fwd = Vec.with_capacity<str>(args.len() + 10u64)
+    fwd.push("--export=clap_entry")
+    fwd.push("--export=malloc")
+    fwd.push("--export=free")
+    fwd.push("--export=__wasm_call_ctors")
+    fwd.push("--export-table")
+    fwd.push("--growable-table")
+    match std.sys.Env.var("BLOOD_WCLAP_MAX_MEMORY") {
+        .Some(mm) => if !mm.trim().is_empty() { fwd.push("--max-memory=${mm.trim()}") }
+        .None => {}
+    }
+    match std.sys.Env.var("BLOOD_WCLAP_SHIM_OBJ") {
+        .Some(obj) => if !obj.trim().is_empty() { fwd.push(obj.trim()) }
+        .None => {}
+    }
+    let i = 0u64
+    while i < args.len() { fwd.push(args[i].clone()); i = i + 1u64 }
+    let rc = run_inherit(real_ld, fwd.view_of(), "", .None)
+    .Some(rc)
+}
+
+priv fn parse_rsp_tokens(content: str, mut out: Vec<str>) {
+    let b = std.bytes.of_str(content)
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i = i + 1u64 }
+        if i >= n { break }
+        let tok = std.bytes.Bytes.with_capacity(128u64)
+        if b[i] == 34u8 {
+            i = i + 1u64
+            while i < n && b[i] != 34u8 {
+                if b[i] == 92u8 && i + 1u64 < n && (b[i + 1u64] == 34u8 || b[i + 1u64] == 92u8) {
+                    tok.push_byte(b[i + 1u64])
+                    i = i + 2u64
+                } else {
+                    tok.push_byte(b[i])
+                    i = i + 1u64
+                }
+            }
+            if i < n && b[i] == 34u8 { i = i + 1u64 }
+        } else {
+            while i < n && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 {
+                tok.push_byte(b[i])
+                i = i + 1u64
+            }
+        }
+        let s = tok.to_str() ?? ""
+        if !s.is_empty() { out.push(move s) }
+    }
+}
+
+priv fn maybe_run_win_staticlib_cc(args: [str]) -> Option<i32> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let mode = std.sys.Env.var("BLOOD_DSP_WIN_STATICLIB_MODE") ?? ""
+    if mode != "1" { return .None }
+    let real_cc = match std.sys.Env.var("BLOOD_CC_REAL") {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else { find_blood_cc() }
+        .None => find_blood_cc()
+    }
+    let is_shared = false
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "-shared" { is_shared = true; break }
+        i = i + 1u64
+    }
+    if !is_shared {
+        return .Some(run_inherit(real_cc, args, "", .None))
+    }
+
+    let out_lib = (std.sys.Env.var("BLOOD_WIN_STATICLIB_OUT") ?? "").trim()
+    let rt_pfx = (std.sys.Env.var("BLOOD_WIN_RT_PREFIX") ?? "").trim()
+    if !out_lib.is_empty() {
+        let objs = Vec.new<str>()
+        let ai = 0u64
+        while ai < args.len() {
+            let a = args[ai]
+            if a.starts_with("@") {
+                let ab = std.bytes.of_str(a)
+                let rb = std.bytes.Bytes.with_capacity(ab.len())
+                let ri = 1u64
+                while ri < ab.len() { rb.push_byte(ab[ri]); ri = ri + 1u64 }
+                let rsp_p = rb.to_str() ?? ""
+                let rsp_txt = try { std.sys.Fs.read_text(rsp_p)? } catch {
+                    std.sys.IoError { .. } => ""
+                    std.Malformed => ""
+                }
+                let toks = Vec.new<str>()
+                parse_rsp_tokens(rsp_txt, mut toks)
+                let ti = 0u64
+                while ti < toks.len() {
+                    let t = toks[ti]
+                    let tl = to_lower_ascii(t)
+                    if tl.ends_with(".o") || tl.ends_with(".obj") {
+                        objs.push(t.clone())
+                    }
+                    ti = ti + 1u64
+                }
+            } else {
+                let al = to_lower_ascii(a)
+                if al.ends_with(".o") || al.ends_with(".obj") {
+                    objs.push(a.clone())
+                }
+            }
+            ai = ai + 1u64
+        }
+
+        if !rt_pfx.is_empty() && rt_pfx != "blood" {
+            let alias_c = "${out_lib}.rt_alias.c"
+            let alias_obj = "${out_lib}.rt_alias.obj"
+            let cb = std.bytes.Bytes.with_capacity(512u64)
+            cb.push_str("#include <stdint.h>\n")
+            cb.push_str("extern int32_t blood_thread_enter(void);\n")
+            cb.push_str("extern void blood_thread_leave(void);\n")
+            cb.push_str("extern int32_t blood_last_trap_code(void);\n")
+            cb.push_str("extern const char *blood_last_trap_msg(void);\n")
+            cb.push_str("int32_t ${rt_pfx}_thread_enter(void) { return blood_thread_enter(); }\n")
+            cb.push_str("void ${rt_pfx}_thread_leave(void) { blood_thread_leave(); }\n")
+            cb.push_str("int32_t ${rt_pfx}_last_trap_code(void) { return blood_last_trap_code(); }\n")
+            cb.push_str("const char *${rt_pfx}_last_trap_msg(void) { return blood_last_trap_msg(); }\n")
+            let wrote = try { write_text_mode(alias_c, cb.to_str() ?? "", 420u32)?; true } catch { std.sys.IoError { .. } => false }
+            if wrote {
+                let ca = Vec.new<str>()
+                ca.push("-c"); ca.push("-O2"); ca.push("-fms-runtime-lib=dll")
+                ca.push("--target=x86_64-pc-windows-msvc")
+                ca.push(alias_c); ca.push("-o"); ca.push(alias_obj.clone())
+                let rca = run_inherit(real_cc, ca.view_of(), "", .None)
+                if rca == 0i32 && is_file(alias_obj) {
+                    objs.push(alias_obj)
+                }
+            }
+        }
+
+        if objs.len() > 0u64 {
+            let lib_rsp = "${out_lib}.lib.rsp"
+            let rb = std.bytes.Bytes.with_capacity(4096u64)
+            let oi = 0u64
+            while oi < objs.len() {
+                rb.push_str("\"${objs[oi]}\"\n")
+                oi = oi + 1u64
+            }
+            let wrote_rsp = try { write_text_mode(lib_rsp, rb.to_str() ?? "", 420u32)?; true } catch { std.sys.IoError { .. } => false }
+            if wrote_rsp {
+                let lib_tool = which("llvm-lib") ?? (which("lib") ?? "")
+                if !lib_tool.is_empty() {
+                    let la = Vec.new<str>()
+                    if !to_lower_ascii(path_filename(lib_tool)).contains("llvm-lib") {
+                        la.push("/nologo")
+                    }
+                    la.push("/OUT:${out_lib}")
+                    la.push("@${lib_rsp}")
+                    let rcl = run_inherit(lib_tool, la.view_of(), "", .None)
+                    if rcl != 0i32 { return .Some(rcl) }
+                }
+            }
+        }
+    }
+    .Some(run_inherit(real_cc, args, "", .None))
+}
+
+pub fn sdk_version_string() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = resolve_sdk_root()
+    let ref_file = path_join(root, ".sdk-ref")
+    let ref_str = try { std.sys.Fs.read_text(ref_file)?.trim() } catch {
+        std.sys.IoError { .. } => "dev"
+        std.Malformed => "dev"
+    }
+    "blood-dsp ${SDK_VERSION} (ref=${ref_str}, Blood ${REQUIRED_BLOOD_VERSION}, pure-Blood CLI, sdk=${root})"
+}
+
+priv fn usage_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(1792u64)
+    b.push_str("blood-dsp — Pure-Blood Audio Plugin SDK CLI\n\n")
+    b.push_str("Usage: blood-dsp <command> [options]\n\n")
+    b.push_str("Consumer & Plugin Commands:\n")
+    b.push_str("  doctor [--json]                   Check Blood, Clang/MSVC, wasm-ld, validators, packaging tools\n")
+    b.push_str("  new <name> [--archetype ...]      Scaffold a zero-FFI pure-Blood plugin\n")
+    b.push_str("  bundle <dir|plugin.json> [...]    Compile & package CLAP, VST3, AUv2, LV2, WASM, WAM2, WCLAP, Standalone\n")
+    b.push_str("  auv3 [--ios] [...]                Build signed macOS or iOS/iPadOS AUv3 .appex + host .app\n")
+    b.push_str("  install [bundle-or-dir]           Install plugin bundles into user plugin directories\n")
+    b.push_str("  validate [bundle-or-dir]          Run clap-validator, auval, pluginval, sord_validate\n")
+    b.push_str("  preview [--web] [target]          Preview WebAssembly plugin or standalone app\n")
+    b.push_str("  lint-rt [--self-test] [paths...]  Run static real-time safety linter\n")
+    b.push_str("  check                             Type-check current Blood plugin/workspace\n")
+    b.push_str("  test [-k <pat>] [--sanitizers]    Run release or sanitizer unit + @budget(0) tests\n")
+    b.push_str("  update [--version <ref>]          Update installed Blood DSP SDK\n\n")
+    b.push_str("Build, Codegen & Release Commands:\n")
+    b.push_str("  gen-meta --manifest ... [...]     Generate C profile header, LV2 TTLs, WAM2, .bdsp-presets\n")
+    b.push_str("  gen-entry --manifest ... [...]    Synthesize <slug>_entry C-ABI package\n")
+    b.push_str("  direct-vst3 [...]                 Build zero-C++ Direct C11 VST3 bundle\n")
+    b.push_str("  direct-auv2 [...]                 Build zero-C++ Direct C11 AUv2 component\n")
+    b.push_str("  wclap [...]                       Build zero-import WCLAP32 bundle\n")
+    b.push_str("  icons [...]                       Generate macOS .icns/.app, Windows .ico/.rc, iOS/Linux icons, VST3 Snapshots\n")
+    b.push_str("  embed-fonts [out.h]               Embed SIL OFL fonts into C header\n")
+    b.push_str("  embed-assets <out.h> [manifest]   Embed plugin UI images/fonts into C header\n")
+    b.push_str("  package --installer ...           Package release tarball (.tar.gz), macOS .pkg, or .dmg + SHA256 + SBOM\n")
+    b.push_str("  pages [--out-dir dist/pages]      Build static GitHub Pages WebAssembly playground\n")
+    b.push_str("  serve [--port 8787] [--plugin-dir] Serve COOP/COEP WebAssembly playground/preview\n")
+    b.push_str("  rack-tables [--check]             Regenerate/verify Rack catalogue tables\n")
+    b.push_str("  bench [--plugin X] [--markdown]   Run portfolio audio quality, LUFS & CPU benchmark suite\n")
+    b.push_str("  screenshots [--out-dir probes]    Capture 2x Retina headless PNG snapshots\n")
+    b.push_str("  build [--web]                     Build all reference bundles\n")
+    b.push_str("  uninstall                         Uninstall reference bundles\n")
+    b.to_str() ?? ""
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        match maybe_run_wclap_wasm_ld(args.view_of()) {
+            .Some(rc) => {
+                if rc != 0i32 { std.sys.Process.exit(rc.to_u8()) }
+                return
+            }
+            .None => {}
+        }
+        match maybe_run_win_staticlib_cc(args.view_of()) {
+            .Some(rc) => {
+                if rc != 0i32 { std.sys.Process.exit(rc.to_u8()) }
+                return
+            }
+            .None => {}
+        }
+
+        if args.len() == 0u64 {
+            println_out(usage_text())
+            return
+        }
+        let cmd = args[0u64]
+        if cmd == "-h" || cmd == "--help" || cmd == "help" {
+            println_out(usage_text())
+            return
+        }
+        if cmd == "-V" || cmd == "--version" || cmd == "version" {
+            println_out(sdk_version_string())
+            return
+        }
+
+        let rest = Vec.with_capacity<str>(args.len() - 1u64)
+        let i = 1u64
+        while i < args.len() { rest.push(args[i].clone()); i = i + 1u64 }
+
+        let rc: i32 = if cmd == "doctor" {
+            cmd_doctor(rest.view_of())
+        } else if cmd == "new" {
+            cmd_new(rest.view_of())
+        } else if cmd == "bundle" {
+            cmd_bundle(rest.view_of())
+        } else if cmd == "auv3" {
+            cmd_auv3(rest.view_of())
+        } else if cmd == "install" {
+            cmd_install(rest.view_of())
+        } else if cmd == "validate" {
+            cmd_validate(rest.view_of())
+        } else if cmd == "preview" {
+            cmd_preview(rest.view_of())
+        } else if cmd == "lint-rt" {
+            cmd_lint_rt(rest.view_of())
+        } else if cmd == "check" {
+            cmd_check(rest.view_of())
+        } else if cmd == "test" {
+            cmd_test(rest.view_of())
+        } else if cmd == "update" {
+            cmd_update(rest.view_of())
+        } else if cmd == "gen-meta" {
+            cmd_gen_meta(rest.view_of())
+        } else if cmd == "gen-entry" {
+            cmd_gen_entry(rest.view_of())
+        } else if cmd == "direct-vst3" {
+            cmd_direct_vst3(rest.view_of())
+        } else if cmd == "direct-auv2" {
+            cmd_direct_auv2(rest.view_of())
+        } else if cmd == "wclap" {
+            cmd_wclap(rest.view_of())
+        } else if cmd == "icons" {
+            cmd_icons(rest.view_of())
+        } else if cmd == "embed-fonts" {
+            cmd_embed_fonts(rest.view_of())
+        } else if cmd == "embed-assets" {
+            cmd_embed_assets(rest.view_of())
+        } else if cmd == "package" {
+            cmd_package(rest.view_of())
+        } else if cmd == "pages" {
+            cmd_pages(rest.view_of())
+        } else if cmd == "serve" {
+            cmd_serve(rest.view_of())
+        } else if cmd == "rack-tables" {
+            cmd_rack_tables(rest.view_of())
+        } else if cmd == "bench" {
+            cmd_bench(rest.view_of())
+        } else if cmd == "screenshots" {
+            cmd_screenshots(rest.view_of())
+        } else if cmd == "build" {
+            cmd_build(rest.view_of())
+        } else if cmd == "uninstall" {
+            cmd_uninstall(rest.view_of())
+        } else {
+            std.sys.Stdio.eprintln("Unknown command: ${cmd}\nRun `blood-dsp --help` for available commands.")
+            2i32
+        }
+        if rc != 0i32 {
+            std.sys.Process.exit(rc.to_u8())
+        }
+    }
+}

@@ -1,0 +1,2341 @@
+namespace blood_dsp_cli
+
+// Blood DSP — Rack table generator (`blood-dsp rack-tables [--check]`).
+//
+// 1:1 pure-Blood port of `tools/gen_rack_tables.py`:
+//   Reads:
+//     docs/design/rack/rack_catalogue.json
+//     docs/design/rack/ClassicRack.dc.html
+//     docs/design/rack/modules-{core,extended,additions,additions-2}.md
+//   Emits / verifies:
+//     examples/rack/tables.blood
+//     examples/rack/registry.blood
+//     examples/rack/plugin.json            (replaces "params", preserves all other keys)
+//     examples/rack/modules/mod_<id>.blood (stub only when file does not exist)
+
+pub enum RackGenError {
+    Message { text: str }
+}
+
+// Engine capacity limits (must match `examples/rack/engine.blood`)
+priv const RACK_MAX_MODS: u64 = 64u64
+priv const RACK_MAX_INS: u64 = 192u64
+priv const RACK_MAX_OUTS: u64 = 192u64
+priv const RACK_MAX_MOD_CTL: u64 = 16u64
+priv const RACK_MAX_MOD_IN: u64 = 8u64
+priv const RACK_MAX_MOD_OUT: u64 = 8u64
+priv const RACK_MAX_MOD_TRACE: u64 = 4u64
+priv const RACK_MAX_TRACES: u64 = 64u64
+
+priv const RACK_P_TEMPO: u64 = 0u64
+priv const RACK_P_RUN: u64 = 1u64
+priv const RACK_CTL_PARAM_BASE: u64 = 2u64
+
+priv const RACK_KIND_KNOB: u8 = 0u8
+priv const RACK_KIND_STEPPED: u8 = 1u8
+priv const RACK_KIND_SELECTOR: u8 = 2u8
+priv const RACK_KIND_STEPPER: u8 = 3u8
+priv const RACK_KIND_TOGGLE: u8 = 4u8
+
+priv const RACK_FLAG_ACCENT: u8 = 1u8
+priv const RACK_FLAG_BIG: u8 = 2u8
+priv const RACK_FLAG_NARROW: u8 = 4u8
+priv const RACK_FLAG_TRIMMER: u8 = 8u8
+
+// ============================================================================
+// Formatting Helpers (Byte-for-byte parity with `tools/gen_rack_tables.py`)
+// ============================================================================
+
+pub fn rack_bstr(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    b.push_byte(34u8)
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92u8 { b.push_str("\\\\") }
+        else if c == 34u8 { b.push_str("\\\"") }
+        else if c == 36u8 { b.push_byte(36u8); b.push_byte(36u8) }
+        else { b.push_byte(c) }
+        i = i + 1u64
+    }
+    b.push_byte(34u8)
+    b.to_str() ?? "\"\""
+}
+
+pub fn rack_json_f64(v: f64) -> str {
+    if v == 0.0 { return "0.0" }
+    let fl = std.f64.floor(v)
+    if fl == v && std.f64.abs(v) < 1_000_000_000_000_000.0 {
+        return "${std.text.show(v.to_i64())}.0"
+    }
+    let s = std.text.show(v)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        return "${s}.0"
+    }
+    s
+}
+
+pub fn rack_f32(v: f64) -> str {
+    "${rack_json_f64(v)}f32"
+}
+
+pub fn rack_fmt_num(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let fl = std.f64.floor(v)
+    if fl == v && std.f64.abs(v) < 1_000_000_000_000_000.0 {
+        return std.text.show(v.to_i64())
+    }
+    std.text.show(v)
+}
+
+pub fn rack_const_name(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let u = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        if (u >= 65u8 && u <= 90u8) || (u >= 48u8 && u <= 57u8) {
+            b.push_byte(u)
+        } else {
+            b.push_byte(95u8)
+        }
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn rack_pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let rem = width - s.len()
+    let i = 0u64
+    while i < rem { b.push_byte(32u8); i = i + 1u64 }
+    b.to_str() ?? s.clone()
+}
+
+priv fn rack_kind_name(k: u8) -> str {
+    if k == RACK_KIND_KNOB { "knob" }
+    else if k == RACK_KIND_STEPPED { "stepped knob" }
+    else if k == RACK_KIND_SELECTOR { "selector" }
+    else if k == RACK_KIND_STEPPER { "stepper" }
+    else { "toggle" }
+}
+
+priv fn rack_signal_name(sig: u8) -> str {
+    if sig == 0u8 { "audio" }
+    else if sig == 1u8 { "pitch" }
+    else if sig == 2u8 { "cv" }
+    else if sig == 3u8 { "gate" }
+    else { "clock" }
+}
+
+priv fn rack_signal_index(name: str) -> Option<u8> {
+    if name == "audio" { .Some(0u8) }
+    else if name == "pitch" { .Some(1u8) }
+    else if name == "cv" { .Some(2u8) }
+    else if name == "gate" { .Some(3u8) }
+    else if name == "clock" { .Some(4u8) }
+    else { .None }
+}
+
+priv fn rack_sig_letter_index(ch: str) -> Option<u8> {
+    if ch == "a" { .Some(0u8) }
+    else if ch == "p" { .Some(1u8) }
+    else if ch == "m" { .Some(2u8) }
+    else if ch == "g" { .Some(3u8) }
+    else if ch == "c" { .Some(4u8) }
+    else { .None }
+}
+
+priv fn rack_finish_index(name: str) -> Option<u8> {
+    if name == "aluminium" { .Some(0u8) }
+    else if name == "black" { .Some(1u8) }
+    else if name == "cream" { .Some(2u8) }
+    else if name == "blue" { .Some(3u8) }
+    else if name == "mustard" { .Some(4u8) }
+    else { .None }
+}
+
+priv fn rack_flag_bit(c: u8) -> Option<u8> {
+    if c == 103u8 { .Some(RACK_FLAG_ACCENT) }      // 'g'
+    else if c == 98u8 { .Some(RACK_FLAG_BIG) }     // 'b'
+    else if c == 110u8 { .Some(RACK_FLAG_NARROW) } // 'n'
+    else if c == 116u8 { .Some(RACK_FLAG_TRIMMER) }// 't'
+    else { .None }
+}
+
+priv fn rack_trace_channels(mid: str, has_display: bool) -> u64 {
+    if mid == "ar" { 3u64 }
+    else if mid == "mh" { 4u64 }
+    else if mid == "lz" { 2u64 }
+    else if mid == "ve" || mid == "ox" || mid == "ti" || mid == "mu"
+         || mid == "sq" || mid == "vm" || mid == "eu" || mid == "sr" || mid == "ca" { 0u64 }
+    else if has_display { 1u64 }
+    else { 0u64 }
+}
+
+// ============================================================================
+// Minimal Arena-Backed JS Array Literal Parser (for `ClassicRack.dc.html`)
+// ============================================================================
+
+pub enum JsNode {
+    Null
+    Num { val: f64 }
+    Str { val: str }
+    Arr { items: Vec<u64> }
+}
+
+pub struct JsArena {
+    pub nodes: Vec<JsNode>
+}
+
+pub fn JsArena.new() -> JsArena {
+    JsArena { nodes: Vec.new<JsNode>() }
+}
+
+pub fn JsArena.push(mut a: JsArena, move n: JsNode) -> u64 {
+    let idx = a.nodes.len()
+    a.nodes.push(move n)
+    idx
+}
+
+pub fn JsArena.as_str(a: view JsArena, id: u64) -> Option<str> {
+    if id >= a.nodes.len() { return .None }
+    match a.nodes[id] {
+        .Str { val } => .Some(val.clone())
+        _ => .None
+    }
+}
+
+pub fn JsArena.as_num(a: view JsArena, id: u64) -> Option<f64> {
+    if id >= a.nodes.len() { return .None }
+    match a.nodes[id] {
+        .Num { val } => .Some(val)
+        _ => .None
+    }
+}
+
+pub fn JsArena.is_null(a: view JsArena, id: u64) -> bool {
+    if id >= a.nodes.len() { return true }
+    match a.nodes[id] {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn JsArena.arr_len(a: view JsArena, id: u64) -> u64 {
+    if id >= a.nodes.len() { return 0u64 }
+    match a.nodes[id] {
+        .Arr { items } => items.len()
+        _ => 0u64
+    }
+}
+
+pub fn JsArena.arr_item(a: view JsArena, id: u64, idx: u64) -> Option<u64> {
+    if id >= a.nodes.len() { return .None }
+    match a.nodes[id] {
+        .Arr { items } => if idx < items.len() { .Some(items[idx]) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn JsArena.as_str_vec(a: view JsArena, id: u64) -> Option<Vec<str>> {
+    if id >= a.nodes.len() { return .None }
+    match a.nodes[id] {
+        .Arr { items } => {
+            let out = Vec.with_capacity<str>(items.len())
+            let i = 0u64
+            while i < items.len() {
+                match a.as_str(items[i]) {
+                    .Some(s) => out.push(move s)
+                    .None => return .None
+                }
+                i = i + 1u64
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn rack_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn rack_is_horiz_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8
+}
+
+priv fn rack_is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn rack_is_upper(c: u8) -> bool {
+    c >= 65u8 && c <= 90u8
+}
+
+priv fn rack_is_lower_alnum(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn rack_starts_at(hb: [u8], pos: u64, nb: [u8]) -> bool {
+    if pos + nb.len() > hb.len() { return false }
+    let i = 0u64
+    while i < nb.len() {
+        if hb[pos + i] != nb[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Extracts the JS array literal `[...]` for `^\s*NAME\s*=\s*\[` from `src`.
+pub fn rack_js_block(src: str, name: str) -> str fails { RackGenError } {
+    let hb: [u8] = src
+    let nb: [u8] = name
+    let n = hb.len()
+    let pos = 0u64
+    let open_bracket: Option<u64> = .None
+    while pos < n {
+        let p = pos
+        while p < n && rack_is_horiz_ws(hb[p]) { p = p + 1u64 }
+        if rack_starts_at(hb, p, nb) {
+            let q = p + nb.len()
+            while q < n && rack_is_horiz_ws(hb[q]) { q = q + 1u64 }
+            if q < n && hb[q] == 61u8 { // '='
+                q = q + 1u64
+                while q < n && rack_is_ws(hb[q]) { q = q + 1u64 }
+                if q < n && hb[q] == 91u8 { // '['
+                    open_bracket = .Some(q)
+                    break
+                }
+            }
+        }
+        // Advance to next line
+        while pos < n && hb[pos] != 10u8 { pos = pos + 1u64 }
+        if pos < n { pos = pos + 1u64 }
+    }
+    let start = match open_bracket {
+        .Some(i) => i
+        .None => fail RackGenError.Message { text: "mock-up: `${name} = [` not found" }
+    }
+
+    let depth = 0u64
+    let quote: u8 = 0u8
+    let j = start
+    while j < n {
+        let ch = hb[j]
+        if quote != 0u8 {
+            if ch == 92u8 { // '\\'
+                j = j + 2u64
+                continue
+            }
+            if ch == quote {
+                quote = 0u8
+            }
+        } else if ch == 39u8 || ch == 34u8 { // '\'' or '"'
+            quote = ch
+        } else if ch == 91u8 { // '['
+            depth = depth + 1u64
+        } else if ch == 93u8 { // ']'
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return src[start..(j + 1u64)].clone()
+            }
+        }
+        j = j + 1u64
+    }
+    fail RackGenError.Message { text: "mock-up: unterminated array `${name}`" }
+}
+
+priv fn js_skip_ws(hb: [u8], start_pos: u64) -> u64 {
+    let pos = start_pos
+    while pos < hb.len() && rack_is_ws(hb[pos]) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+priv fn js_parse_value(
+    text: str,
+    start_pos: u64,
+    mut arena: JsArena,
+    env: view Map<str, u64>,
+) -> (u64, u64) fails { RackGenError } {
+    let hb: [u8] = text
+    let n = hb.len()
+    let pos = js_skip_ws(hb, start_pos)
+    if pos >= n {
+        fail RackGenError.Message { text: "mock-up: unexpected end of JS array literal" }
+    }
+    let ch = hb[pos]
+    if ch == 91u8 { // '['
+        pos = pos + 1u64
+        let items = Vec.new<u64>()
+        while true {
+            pos = js_skip_ws(hb, pos)
+            if pos >= n {
+                fail RackGenError.Message { text: "mock-up: unterminated JS array" }
+            }
+            if hb[pos] == 93u8 { // ']'
+                pos = pos + 1u64
+                let id = arena.push(JsNode.Arr { items: move items })
+                return (id, pos)
+            }
+            let (elem_id, next_pos) = js_parse_value(text, pos, mut arena, env)?
+            items.push(elem_id)
+            pos = js_skip_ws(hb, next_pos)
+            if pos < n && hb[pos] == 44u8 { // ','
+                pos = pos + 1u64
+            }
+        }
+    }
+    if ch == 39u8 || ch == 34u8 { // '\'' or '"'
+        let q = ch
+        pos = pos + 1u64
+        let buf = std.bytes.Bytes.with_capacity(32u64)
+        while pos < n && hb[pos] != q {
+            if hb[pos] == 92u8 {
+                pos = pos + 1u64
+                if pos >= n { fail RackGenError.Message { text: "mock-up: unterminated string escape" } }
+            }
+            buf.push_byte(hb[pos])
+            pos = pos + 1u64
+        }
+        if pos >= n {
+            fail RackGenError.Message { text: "mock-up: unterminated JS string" }
+        }
+        pos = pos + 1u64
+        let s = buf.to_str() ?? ""
+        let id = arena.push(JsNode.Str { val: move s })
+        return (id, pos)
+    }
+    if ch == 45u8 || rack_is_digit(ch) { // '-' or digit
+        let start = pos
+        if ch == 45u8 { pos = pos + 1u64 }
+        let digits = 0u64
+        while pos < n && rack_is_digit(hb[pos]) { pos = pos + 1u64; digits = digits + 1u64 }
+        if pos < n && hb[pos] == 46u8 {
+            pos = pos + 1u64
+            while pos < n && rack_is_digit(hb[pos]) { pos = pos + 1u64 }
+        }
+        if digits == 0u64 {
+            fail RackGenError.Message { text: "mock-up: invalid JS number" }
+        }
+        let num_str = text[start..pos].clone()
+        let v = try {
+            std.num.parse_f64(num_str)?
+        } catch {
+            std.Malformed => fail RackGenError.Message { text: "mock-up: cannot parse number '${num_str}'" }
+        }
+        let id = arena.push(JsNode.Num { val: v })
+        return (id, pos)
+    }
+    let this_pat: [u8] = "this."
+    if rack_starts_at(hb, pos, this_pat) {
+        pos = pos + 5u64
+        let start = pos
+        while pos < n && rack_is_upper(hb[pos]) { pos = pos + 1u64 }
+        let rname = text[start..pos].clone()
+        match env.lookup_str(rname) {
+            .Some(ref_id) => return (ref_id, pos)
+            .None => fail RackGenError.Message { text: "mock-up: unknown `this.${rname}` reference" }
+        }
+    }
+    let snippet_end = if pos + 40u64 < n { pos + 40u64 } else { n }
+    fail RackGenError.Message { text: "mock-up: cannot parse JS near `${text[pos..snippet_end]}`" }
+}
+
+pub fn rack_js_parse(text: str, mut arena: JsArena, env: view Map<str, u64>) -> u64 fails { RackGenError } {
+    let (id, _) = js_parse_value(text, 0u64, mut arena, env)?
+    id
+}
+
+priv struct MockupData {
+    pub arena: JsArena
+    pub kn_id: u64
+    pub jk_id: u64
+    pub sg_id: u64
+    pub tg_id: u64
+    pub st_id: u64
+}
+
+priv fn find_substr(hay: str, needle: str) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return .Some(0u64) }
+    if nb.len() > hb.len() { return .None }
+    let limit = hb.len() - nb.len()
+    let i = 0u64
+    while i <= limit {
+        if rack_starts_at(hb, i, nb) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn read_mockup(mockup_path: str) -> MockupData needs { std.sys.Fs } fails { RackGenError } {
+    let src = try {
+        std.sys.Fs.read_text(mockup_path)?
+    } catch {
+        std.sys.IoError { .. } => fail RackGenError.Message { text: "failed to read mock-up '${mockup_path}'" }
+        std.Malformed => fail RackGenError.Message { text: "invalid UTF-8 in mock-up '${mockup_path}'" }
+    }
+    let arena = JsArena.new()
+    let env = Map.new<str, u64>()
+    let env_names: [str; 4] = ["RNG", "ENG", "ENGC", "SCN"]
+    let ei = 0u64
+    while ei < 4u64 {
+        let nm = env_names[ei]
+        let blk = rack_js_block(src, nm)?
+        let id = rack_js_parse(blk, mut arena, env)?
+        env.insert(nm.clone(), id)
+        ei = ei + 1u64
+    }
+    let kn_id = rack_js_parse(rack_js_block(src, "KN")?, mut arena, env)?
+    let jk_id = rack_js_parse(rack_js_block(src, "JK")?, mut arena, env)?
+    let sg_id = rack_js_parse(rack_js_block(src, "SG")?, mut arena, env)?
+    let st_id = rack_js_parse(rack_js_block(src, "ST")?, mut arena, env)?
+
+    let tg_text = rack_js_block(src, "TG")?
+    let cut = match find_substr(tg_text, "...[") {
+        .Some(c) => c
+        .None => fail RackGenError.Message { text: "mock-up: the DRIP gate spread in TG was not found; update read_mockup()" }
+    }
+    let tail = tg_text[cut..tg_text.len()].clone()
+    let close_sq = match find_substr(tail, "]") {
+        .Some(idx) => idx
+        .None => fail RackGenError.Message { text: "mock-up: the DRIP gate spread in TG changed shape; update read_mockup()" }
+    }
+    let expected_suffix = "].map((on, i) => ['sq.g' + i, 10 + i * 26, 96, '', on, 'GATE ' + (i + 1)])]"
+    if tail[close_sq..tail.len()] != expected_suffix {
+        fail RackGenError.Message { text: "mock-up: the DRIP gate spread in TG changed shape; update read_mockup()" }
+    }
+    let nums_raw = tail[4u64..close_sq].clone()
+    let spread_vals = Vec.new<f64>()
+    let num_parts = nums_raw.split(",")
+    let ni = 0u64
+    while ni < num_parts.len() {
+        let p = num_parts[ni].trim()
+        if p.is_empty() {
+            fail RackGenError.Message { text: "mock-up: the DRIP gate spread in TG changed shape; update read_mockup()" }
+        }
+        let v = try {
+            std.num.parse_i64(p)?
+        } catch {
+            std.Malformed => fail RackGenError.Message { text: "mock-up: invalid int in DRIP gate spread" }
+            std.Overflow => fail RackGenError.Message { text: "mock-up: overflow in DRIP gate spread" }
+        }
+        spread_vals.push(v.to_f64())
+        ni = ni + 1u64
+    }
+
+    // Parse prefix of TG up to `cut`, stripping trailing whitespace and comma, closing with ']'
+    let prefix = tg_text[0u64..cut].trim_end()
+    let pend = prefix.len()
+    while pend > 0u64 && prefix.byte(pend - 1u64) == 44u8 { pend = pend - 1u64 }
+    let tg_prefix = "${prefix[0u64..pend]}]"
+    let tg_base_id = rack_js_parse(tg_prefix, mut arena, env)?
+
+    // Collect base TG rows + 8 DRIP spread rows + 8 MUTATION bit lamp rows
+    let tg_rows = Vec.new<u64>()
+    let blen = arena.arr_len(tg_base_id)
+    let bi = 0u64
+    while bi < blen {
+        match arena.arr_item(tg_base_id, bi) {
+            .Some(rid) => tg_rows.push(rid)
+            .None => {}
+        }
+        bi = bi + 1u64
+    }
+    let si = 0u64
+    while si < spread_vals.len() {
+        let row = Vec.with_capacity<u64>(6u64)
+        row.push(arena.push(JsNode.Str { val: "sq.g${std.text.show(si)}" }))
+        row.push(arena.push(JsNode.Num { val: (10u64 + si * 26u64).to_f64() }))
+        row.push(arena.push(JsNode.Num { val: 96.0 }))
+        row.push(arena.push(JsNode.Str { val: "" }))
+        row.push(arena.push(JsNode.Num { val: spread_vals[si] }))
+        row.push(arena.push(JsNode.Str { val: "GATE ${std.text.show(si + 1u64)}" }))
+        tg_rows.push(arena.push(JsNode.Arr { items: move row }))
+        si = si + 1u64
+    }
+
+    if !src.contains("R.mu.x + 10 + i * 26, y: R.mu.y + 96") {
+        fail RackGenError.Message { text: "mock-up: the MUTATION bit lamp rule changed; update read_mockup()" }
+    }
+    let mi = 0u64
+    while mi < 8u64 {
+        let row = Vec.with_capacity<u64>(6u64)
+        row.push(arena.push(JsNode.Str { val: "mu.bit${std.text.show(mi + 1u64)}" }))
+        row.push(arena.push(JsNode.Num { val: (10u64 + mi * 26u64).to_f64() }))
+        row.push(arena.push(JsNode.Num { val: 96.0 }))
+        row.push(arena.push(JsNode.Str { val: "" }))
+        row.push(arena.push(JsNode.Null))
+        row.push(arena.push(JsNode.Str { val: "BIT ${std.text.show(mi + 1u64)}" }))
+        tg_rows.push(arena.push(JsNode.Arr { items: move row }))
+        mi = mi + 1u64
+    }
+    let tg_id = arena.push(JsNode.Arr { items: move tg_rows })
+
+    MockupData {
+        arena: move arena
+        kn_id: kn_id
+        jk_id: jk_id
+        sg_id: sg_id
+        tg_id: tg_id
+        st_id: st_id
+    }
+}
+
+// ============================================================================
+// Spec Markdown Parsing (`modules-*.md`)
+// ============================================================================
+
+pub struct SpecInfo {
+    pub stepped: Set<str>
+    pub listed: Map<str, str>
+    pub spec_file_of: Map<str, (str, str)>
+}
+
+priv fn is_valid_id_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0u64
+    while i < s.len() {
+        if !rack_is_lower_alnum(s.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_valid_dotted_id(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 2u64 { return false }
+    is_valid_id_str(parts[0u64]) && is_valid_id_str(parts[1u64])
+}
+
+pub fn rack_parse_spec_text(filename: str, text: str, mut info: SpecInfo) {
+    let lines = text.split("\n")
+    let section = ""
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim_end()
+        if line.starts_with("## ") {
+            match find_substr(line, " · ") {
+                .Some(dot_pos) => {
+                    if dot_pos > 3u64 {
+                        section = line[3u64..dot_pos].clone()
+                    }
+                }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
+        }
+        // Match: ^(?:Classic name: .* · )?HP: \d+ · Category: .* · (?:Mock-up|Catalogue) id: `([a-z0-9]+)`
+        if !section.is_empty() && (line.starts_with("HP: ") || line.starts_with("Classic name: ")) {
+            let id_marker_pos: Option<u64> = match find_substr(line, " · Mock-up id: `") {
+                .Some(p) => .Some(p + 17u64) // " · " is 4 bytes (0x20 0xC2 0xB7 0x20) + "Mock-up id: `" (13) = 17
+                .None => match find_substr(line, " · Catalogue id: `") {
+                    .Some(p) => .Some(p + 19u64) // 4 + 15 = 19
+                    .None => .None
+                }
+            }
+            match id_marker_pos {
+                .Some(start) => {
+                    if start < line.len() {
+                        let tail = line[start..line.len()].clone()
+                        match find_substr(tail, "`") {
+                            .Some(end_bt) => {
+                                let mid = tail[0u64..end_bt].clone()
+                                if is_valid_id_str(mid) && line.contains(" · Category: ") {
+                                    info.spec_file_of.insert(move mid, (filename.clone(), section.clone()))
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
+        }
+        // Match: ^\| `([a-z0-9]+\.[a-z0-9]+)` \| [^|]* \| ([^|]+) \|
+        if line.starts_with("| `") {
+            let cols = line.split("|")
+            if cols.len() >= 5u64 {
+                let c1 = cols[1u64].trim()
+                if c1.len() >= 3u64 && c1.starts_with("`") && c1.ends_with("`") {
+                    let cid = c1[1u64..(c1.len() - 1u64)].clone()
+                    if is_valid_dotted_id(cid) {
+                        let kind = cols[3u64].trim()
+                        if kind.starts_with("stepped knob") {
+                            let _ = info.stepped.insert(cid.clone())
+                        }
+                        let base_kind = match find_substr(kind, " (") {
+                            .Some(p) => kind[0u64..p].clone()
+                            .None => kind.clone()
+                        }
+                        if base_kind == "knob" || base_kind == "stepped knob"
+                            || base_kind == "selector" || base_kind == "stepper" || base_kind == "toggle" {
+                            info.listed.insert(move cid, move kind)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn read_specs(design_dir: str) -> SpecInfo needs { std.sys.Fs } fails { RackGenError } {
+    let spec_files: [str; 4] = [
+        "modules-core.md",
+        "modules-extended.md",
+        "modules-additions.md",
+        "modules-additions-2.md",
+    ]
+    let info = SpecInfo {
+        stepped: Set.new<str>()
+        listed: Map.new<str, str>()
+        spec_file_of: Map.new<str, (str, str)>()
+    }
+    let i = 0u64
+    while i < 4u64 {
+        let fnm = spec_files[i]
+        let p = path_join(design_dir, fnm)
+        let txt = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => fail RackGenError.Message { text: "failed to read spec '${p}'" }
+            std.Malformed => fail RackGenError.Message { text: "invalid UTF-8 in spec '${p}'" }
+        }
+        rack_parse_spec_text(fnm, txt, mut info)
+        i = i + 1u64
+    }
+    move info
+}
+
+// ============================================================================
+// Data Model & Cross-Validation
+// ============================================================================
+
+priv struct RackCategory {
+    pub id: str
+    pub label: str
+}
+
+priv struct RackControl {
+    pub idx: u64
+    pub mod_idx: u64
+    pub id: str
+    pub full: str
+    pub name: str
+    pub label: str
+    pub kind: u8
+    pub min: f64
+    pub max: f64
+    pub def_val: f64
+    pub unit: str
+    pub opt0: u64
+    pub nopt: u64
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub tx: f64
+    pub ty: f64
+    pub tw: f64
+    pub prefix: str
+    pub flags: u8
+}
+
+priv struct RackJack {
+    pub idx: u64
+    pub mod_idx: u64
+    pub id: str
+    pub full: str
+    pub label: str
+    pub col: f64
+    pub row: f64
+    pub sig: u8
+}
+
+priv struct RackModule {
+    pub idx: u64
+    pub id: str
+    pub name: str
+    pub blood: str
+    pub sub: str
+    pub hp: u8
+    pub cat: u8
+    pub finish: u8
+    pub display: bool
+    pub ctl0: u64
+    pub nctl: u64
+    pub in0: u64
+    pub nin: u64
+    pub out0: u64
+    pub nout: u64
+    pub trace0: u64
+    pub ntrace: u64
+    pub purpose: str
+    pub tags: str
+    pub mounted_by_default: bool
+}
+
+priv struct RackPlacement {
+    pub mod_idx: u64
+    pub row: u64
+    pub hp_start: u64
+}
+
+priv struct RackCable {
+    pub from_out: u64
+    pub to_in: u64
+}
+
+priv struct HeaderRange {
+    pub min: f64
+    pub max: f64
+    pub def_val: f64
+}
+
+priv struct RackModel {
+    pub mods: Vec<RackModule>
+    pub ctls: Vec<RackControl>
+    pub ins: Vec<RackJack>
+    pub outs: Vec<RackJack>
+    pub options: Vec<str>
+    pub rack: Vec<RackPlacement>
+    pub cables: Vec<RackCable>
+    pub ntraces: u64
+    pub hd_bpm: HeaderRange
+    pub hd_op: HeaderRange
+    pub hd_slack: HeaderRange
+    pub categories: Vec<RackCategory>
+    pub hp_px: f64
+    pub row_hp: u64
+    pub rows: u64
+    pub spec_file_of: Map<str, (str, str)>
+}
+
+priv fn doc_str(n: std.json.DocNode, key: str, fallback: str) -> str {
+    match n.get(key) {
+        .Some(v) => v.as_str() ?? fallback.clone()
+        .None => fallback.clone()
+    }
+}
+
+priv fn doc_f64(n: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    match n.get(key) {
+        .Some(v) => v.as_f64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn doc_u64(n: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    match n.get(key) {
+        .Some(v) => v.as_u64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn doc_bool(n: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match n.get(key) {
+        .Some(v) => v.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn doc_str_list(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match n.get(key) {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while true {
+                    match it.next(arr) {
+                        .Some(el) => match el.as_str() {
+                            .Some(s) => out.push(move s)
+                            .None => {}
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn build_model(design_dir: str) -> RackModel needs { std.sys.Fs } fails { RackGenError } {
+    let cat_path = path_join(design_dir, "rack_catalogue.json")
+    let cat_txt = try {
+        std.sys.Fs.read_text(cat_path)?
+    } catch {
+        std.sys.IoError { .. } => fail RackGenError.Message { text: "failed to read '${cat_path}'" }
+        std.Malformed => fail RackGenError.Message { text: "invalid UTF-8 in '${cat_path}'" }
+    }
+    let cat_doc = try {
+        std.json.Doc.parse(cat_txt)?
+    } catch {
+        std.json.Bad { .. } => fail RackGenError.Message { text: "malformed JSON in '${cat_path}'" }
+    }
+    let cat = cat_doc.root()
+
+    let mock = read_mockup(path_join(design_dir, "ClassicRack.dc.html"))?
+    let spec = read_specs(design_dir)?
+
+    // Index mockup tables
+    let kn_map = Map.new<str, u64>()
+    let kn_keys = Vec.new<str>()
+    let ki = 0u64
+    while ki < mock.arena.arr_len(mock.kn_id) {
+        let rid = mock.arena.arr_item(mock.kn_id, ki) ?? 0u64
+        let cid = mock.arena.as_str(mock.arena.arr_item(rid, 0u64) ?? 0u64) ?? ""
+        kn_map.insert(cid.clone(), rid)
+        kn_keys.push(move cid)
+        ki = ki + 1u64
+    }
+
+    let jk_map = Map.new<str, u64>()
+    let jki = 0u64
+    while jki < mock.arena.arr_len(mock.jk_id) {
+        let rid = mock.arena.arr_item(mock.jk_id, jki) ?? 0u64
+        let jid = mock.arena.as_str(mock.arena.arr_item(rid, 0u64) ?? 0u64) ?? ""
+        let dir = mock.arena.as_str(mock.arena.arr_item(rid, 4u64) ?? 0u64) ?? ""
+        jk_map.insert("${jid}\t${dir}", rid)
+        jki = jki + 1u64
+    }
+
+    let sg_map = Map.new<str, u64>()
+    let sg_keys = Vec.new<str>()
+    let sgi = 0u64
+    while sgi < mock.arena.arr_len(mock.sg_id) {
+        let rid = mock.arena.arr_item(mock.sg_id, sgi) ?? 0u64
+        let cid = mock.arena.as_str(mock.arena.arr_item(rid, 0u64) ?? 0u64) ?? ""
+        sg_map.insert(cid.clone(), rid)
+        sg_keys.push(move cid)
+        sgi = sgi + 1u64
+    }
+
+    let tg_map = Map.new<str, u64>()
+    let tg_keys = Vec.new<str>()
+    let tgi = 0u64
+    while tgi < mock.arena.arr_len(mock.tg_id) {
+        let rid = mock.arena.arr_item(mock.tg_id, tgi) ?? 0u64
+        let cid = mock.arena.as_str(mock.arena.arr_item(rid, 0u64) ?? 0u64) ?? ""
+        tg_map.insert(cid.clone(), rid)
+        tg_keys.push(move cid)
+        tgi = tgi + 1u64
+    }
+
+    let st_map = Map.new<str, u64>()
+    let st_keys = Vec.new<str>()
+    let sti = 0u64
+    while sti < mock.arena.arr_len(mock.st_id) {
+        let rid = mock.arena.arr_item(mock.st_id, sti) ?? 0u64
+        let cid = mock.arena.as_str(mock.arena.arr_item(rid, 0u64) ?? 0u64) ?? ""
+        st_map.insert(cid.clone(), rid)
+        st_keys.push(move cid)
+        sti = sti + 1u64
+    }
+
+    // Parse categories
+    let categories = Vec.new<RackCategory>()
+    let cat_label_to_idx = Map.new<str, u8>()
+    match cat.get("categories") {
+        .Some(carr) => {
+            let it = carr.elems()
+            while true {
+                match it.next(carr) {
+                    .Some(cel) => {
+                        let cid = doc_str(cel, "id", "")
+                        let lbl = doc_str(cel, "label", "")
+                        let idx = categories.len().to_u8()
+                        cat_label_to_idx.insert(lbl.clone(), idx)
+                        categories.push(RackCategory { id: move cid, label: move lbl })
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let mods = Vec.new<RackModule>()
+    let ctls = Vec.new<RackControl>()
+    let ins = Vec.new<RackJack>()
+    let outs = Vec.new<RackJack>()
+    let options = Vec.new<str>()
+    let errors = Vec.new<str>()
+    let seen_layout = Set.new<str>()
+    let n_cat_jacks_no_cell = 0u64
+
+    let mod_by_id = Map.new<str, u64>()
+    let out_by_full = Map.new<str, u64>()
+    let in_by_full = Map.new<str, u64>()
+
+    match cat.get("modules") {
+        .Some(marr) => {
+            let mit = marr.elems()
+            while true {
+                match mit.next(marr) {
+                    .Some(m) => {
+                        let mi = mods.len()
+                        let mid = doc_str(m, "id", "")
+                        if !spec.spec_file_of.contains_str(mid) {
+                            errors.push("${mid}: no spec section found in modules-*.md")
+                        }
+                        let mname_obj = m.get("name")
+                        let name_classic = match mname_obj { .Some(o) => doc_str(o, "classic", ""), .None => "" }
+                        let name_blood = match mname_obj { .Some(o) => doc_str(o, "blood", ""), .None => "" }
+                        let sub_classic = match m.get("subtitle") { .Some(o) => doc_str(o, "classic", ""), .None => "" }
+                        let hp = doc_u64(m, "hp", 0u64).to_u8()
+                        let cat_lbl = doc_str(m, "category", "")
+                        let cat_idx = cat_label_to_idx.lookup_str(cat_lbl) ?? 0u8
+                        let fin_str = doc_str(m, "classicFinish", "aluminium")
+                        let finish = rack_finish_index(fin_str) ?? 0u8
+                        let has_display = doc_bool(m, "hasDisplay", false)
+                        let purpose = doc_str(m, "purpose", "")
+                        let mounted = doc_bool(m, "mountedByDefault", false)
+
+                        let tags_vec = doc_str_list(m, "tags")
+                        let tb = std.bytes.Bytes.with_capacity(64u64)
+                        let ti = 0u64
+                        while ti < tags_vec.len() {
+                            if ti > 0u64 { tb.push_byte(32u8) }
+                            tb.push_str(tags_vec[ti])
+                            ti = ti + 1u64
+                        }
+                        let tags_str = tb.to_str() ?? ""
+
+                        let ctl0 = ctls.len()
+                        let in0 = ins.len()
+                        let out0 = outs.len()
+
+                        // Controls
+                        match m.get("controls") {
+                            .Some(carr) => {
+                                let cit = carr.elems()
+                                while true {
+                                    match cit.next(carr) {
+                                        .Some(c) => {
+                                            let c_id = doc_str(c, "id", "")
+                                            let cid = "${mid}.${c_id}"
+                                            let kind_name = doc_str(c, "kind", "")
+                                            let c_label = doc_str(c, "label", "")
+                                            let c_label_classic = doc_str(c, "labelClassic", c_label)
+                                            let panel_label = c_label_classic.clone()
+                                            let c_min = doc_f64(c, "min", 0.0)
+                                            let c_max = doc_f64(c, "max", 1.0)
+                                            let c_def = doc_f64(c, "default", 0.0)
+                                            let c_unit = doc_str(c, "unit", "")
+                                            let c_opts_plain = doc_str_list(c, "options")
+                                            let c_opts_classic = doc_str_list(c, "optionsClassic")
+
+                                            let kind: u8 = RACK_KIND_KNOB
+                                            let lx = 0.0; let ly = 0.0; let lw = 0.0
+                                            let ltx = 0.0; let lty = 0.0; let ltw = 0.0
+                                            let lprefix = ""
+                                            let lflags: u8 = 0u8
+                                            let ok_ctl = true
+
+                                            if kind_name == "knob" {
+                                                kind = if spec.stepped.contains(cid) { RACK_KIND_STEPPED } else { RACK_KIND_KNOB }
+                                                let has_xy = c.get("xy") is .Some(_)
+                                                if has_xy {
+                                                    match c.get("xy") {
+                                                        .Some(xy) => {
+                                                            lx = match xy.at(0u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                            ly = match xy.at(1u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                    let fstr = doc_str(c, "flags", "")
+                                                    let fi = 0u64
+                                                    while fi < fstr.len() {
+                                                        match rack_flag_bit(fstr.byte(fi)) {
+                                                            .Some(bit) => lflags = lflags | bit
+                                                            .None => {}
+                                                        }
+                                                        fi = fi + 1u64
+                                                    }
+                                                    if doc_bool(c, "trimmer", false) {
+                                                        lflags = lflags | RACK_FLAG_TRIMMER
+                                                    }
+                                                } else {
+                                                    match kn_map.lookup_str(cid) {
+                                                        .Some(rid) => {
+                                                            let r_lbl = mock.arena.as_str(mock.arena.arr_item(rid, 1u64) ?? 0u64) ?? ""
+                                                            let r_x = mock.arena.as_num(mock.arena.arr_item(rid, 2u64) ?? 0u64) ?? 0.0
+                                                            let r_y = mock.arena.as_num(mock.arena.arr_item(rid, 3u64) ?? 0u64) ?? 0.0
+                                                            let r_min = mock.arena.as_num(mock.arena.arr_item(rid, 4u64) ?? 0u64) ?? 0.0
+                                                            let r_max = mock.arena.as_num(mock.arena.arr_item(rid, 5u64) ?? 0u64) ?? 0.0
+                                                            let r_def = mock.arena.as_num(mock.arena.arr_item(rid, 6u64) ?? 0u64) ?? 0.0
+                                                            let r_unit = mock.arena.as_str(mock.arena.arr_item(rid, 7u64) ?? 0u64) ?? ""
+                                                            if r_min != c_min || r_max != c_max || r_def != c_def || r_unit != c_unit || r_lbl != c_label {
+                                                                errors.push("${cid}: catalogue knob metadata differs from mock-up KN")
+                                                            }
+                                                            lx = r_x
+                                                            ly = r_y
+                                                            if mock.arena.arr_len(rid) > 8u64 {
+                                                                let fstr = mock.arena.as_str(mock.arena.arr_item(rid, 8u64) ?? 0u64) ?? ""
+                                                                let fi = 0u64
+                                                                while fi < fstr.len() {
+                                                                    match rack_flag_bit(fstr.byte(fi)) {
+                                                                        .Some(bit) => lflags = lflags | bit
+                                                                        .None => {}
+                                                                    }
+                                                                    fi = fi + 1u64
+                                                                }
+                                                            }
+                                                        }
+                                                        .None => {
+                                                            errors.push("${cid}: knob missing from the mock-up KN table")
+                                                            ok_ctl = false
+                                                        }
+                                                    }
+                                                }
+                                                if ok_ctl && (doc_bool(c, "trimmer", false) != ((lflags & RACK_FLAG_TRIMMER) != 0u8)) {
+                                                    errors.push("${cid}: trimmer flag differs between catalogue and mock-up")
+                                                }
+                                            } else if kind_name == "selector" {
+                                                kind = RACK_KIND_SELECTOR
+                                                match c.get("xy") {
+                                                    .Some(xy) => {
+                                                        ly = match xy.at(1u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                        lw = doc_f64(c, "w", 0.0)
+                                                    }
+                                                    .None => match sg_map.lookup_str(cid) {
+                                                        .Some(rid) => {
+                                                            ly = mock.arena.as_num(mock.arena.arr_item(rid, 1u64) ?? 0u64) ?? 0.0
+                                                            lw = mock.arena.as_num(mock.arena.arr_item(rid, 2u64) ?? 0u64) ?? 0.0
+                                                            let mopts = mock.arena.as_str_vec(mock.arena.arr_item(rid, 3u64) ?? 0u64) ?? Vec.new<str>()
+                                                            if !str_vec_eq(mopts.view_of(), c_opts_plain.view_of()) {
+                                                                errors.push("${cid}: selector options differ from mock-up SG")
+                                                            }
+                                                        }
+                                                        .None => {
+                                                            errors.push("${cid}: selector missing from the mock-up SG table")
+                                                            ok_ctl = false
+                                                        }
+                                                    }
+                                                }
+                                            } else if kind_name == "stepper" {
+                                                kind = RACK_KIND_STEPPER
+                                                match st_map.lookup_str(cid) {
+                                                    .Some(rid) => {
+                                                        lx = mock.arena.as_num(mock.arena.arr_item(rid, 1u64) ?? 0u64) ?? 0.0
+                                                        lw = mock.arena.as_num(mock.arena.arr_item(rid, 2u64) ?? 0u64) ?? 0.0
+                                                        ly = mock.arena.as_num(mock.arena.arr_item(rid, 3u64) ?? 0u64) ?? 0.0
+                                                        ltx = mock.arena.as_num(mock.arena.arr_item(rid, 4u64) ?? 0u64) ?? 0.0
+                                                        ltw = mock.arena.as_num(mock.arena.arr_item(rid, 5u64) ?? 0u64) ?? 0.0
+                                                        lty = mock.arena.as_num(mock.arena.arr_item(rid, 6u64) ?? 0u64) ?? 0.0
+                                                        lprefix = mock.arena.as_str(mock.arena.arr_item(rid, 7u64) ?? 0u64) ?? ""
+                                                        let mopts = mock.arena.as_str_vec(mock.arena.arr_item(rid, 8u64) ?? 0u64) ?? Vec.new<str>()
+                                                        let mdef = mock.arena.as_num(mock.arena.arr_item(rid, 9u64) ?? 0u64) ?? 0.0
+                                                        if !str_vec_eq(mopts.view_of(), c_opts_plain.view_of()) || mdef != c_def {
+                                                            errors.push("${cid}: stepper options/default differ from the mock-up")
+                                                        }
+                                                    }
+                                                    .None => {
+                                                        errors.push("${cid}: stepper missing from the mock-up ST table")
+                                                        ok_ctl = false
+                                                    }
+                                                }
+                                            } else if kind_name == "toggle" {
+                                                kind = RACK_KIND_TOGGLE
+                                                match c.get("xy") {
+                                                    .Some(xy) => {
+                                                        lx = match xy.at(0u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                        ly = match xy.at(1u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                        panel_label = c_label.clone()
+                                                    }
+                                                    .None => match tg_map.lookup_str(cid) {
+                                                        .Some(rid) => {
+                                                            lx = mock.arena.as_num(mock.arena.arr_item(rid, 1u64) ?? 0u64) ?? 0.0
+                                                            ly = mock.arena.as_num(mock.arena.arr_item(rid, 2u64) ?? 0u64) ?? 0.0
+                                                            panel_label = mock.arena.as_str(mock.arena.arr_item(rid, 3u64) ?? 0u64) ?? ""
+                                                            if mock.arena.arr_len(rid) > 4u64 {
+                                                                let def_id = mock.arena.arr_item(rid, 4u64) ?? 0u64
+                                                                if !mock.arena.is_null(def_id) {
+                                                                    let mv = mock.arena.as_num(def_id) ?? 0.0
+                                                                    let mb: i64 = if mv != 0.0 { 1i64 } else { 0i64 }
+                                                                    if mb.to_f64() != c_def {
+                                                                        errors.push("${cid}: toggle default differs from the mock-up")
+                                                                    }
+                                                                }
+                                                            } else if c_def != 0.0 {
+                                                                errors.push("${cid}: toggle default differs from the mock-up")
+                                                            }
+                                                        }
+                                                        .None => {
+                                                            errors.push("${cid}: toggle missing from the mock-up TG table")
+                                                            ok_ctl = false
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                errors.push("${cid}: unknown control kind ${kind_name}")
+                                                ok_ctl = false
+                                            }
+
+                                            if ok_ctl {
+                                                let _ = seen_layout.insert(cid.clone())
+                                                if !spec.listed.contains_str(cid) && !cid.starts_with("mu.bit") {
+                                                    errors.push("${cid}: not listed in a Controls table of the specs")
+                                                }
+                                                let opts = if !c_opts_classic.is_empty() { move c_opts_classic } else { move c_opts_plain }
+                                                let expected_nopt = (c_max - c_min + 1.0).to_i64()
+                                                if (kind == RACK_KIND_SELECTOR || kind == RACK_KIND_STEPPER)
+                                                    && opts.len().to_i64() != expected_nopt {
+                                                    errors.push("${cid}: ${std.text.show(opts.len())} options for range ${rack_fmt_num(c_min)}..${rack_fmt_num(c_max)}")
+                                                }
+                                                let opt0 = options.len()
+                                                let nopt = opts.len()
+                                                let oi = 0u64
+                                                while oi < opts.len() {
+                                                    options.push(opts[oi].clone())
+                                                    oi = oi + 1u64
+                                                }
+                                                let cidx = ctls.len()
+                                                ctls.push(RackControl {
+                                                    idx: cidx
+                                                    mod_idx: mi
+                                                    id: move c_id
+                                                    full: move cid
+                                                    name: move c_label_classic
+                                                    label: move panel_label
+                                                    kind: kind
+                                                    min: c_min
+                                                    max: c_max
+                                                    def_val: c_def
+                                                    unit: move c_unit
+                                                    opt0: opt0
+                                                    nopt: nopt
+                                                    x: lx
+                                                    y: ly
+                                                    w: lw
+                                                    tx: ltx
+                                                    ty: lty
+                                                    tw: ltw
+                                                    prefix: move lprefix
+                                                    flags: lflags
+                                                })
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+
+                        // Inputs & Outputs
+                        let dir_i = 0u64
+                        while dir_i < 2u64 {
+                            let is_in = dir_i == 0u64
+                            let dir_ch = if is_in { "i" } else { "o" }
+                            let field_nm = if is_in { "inputs" } else { "outputs" }
+                            match m.get(field_nm) {
+                                .Some(jarr) => {
+                                    let jit = jarr.elems()
+                                    while true {
+                                        match jit.next(jarr) {
+                                            .Some(j) => {
+                                                let j_id = doc_str(j, "id", "")
+                                                let jid = "${mid}.${j_id}"
+                                                let j_lbl = doc_str(j, "label", "")
+                                                let j_sig_str = doc_str(j, "signal", "audio")
+                                                let j_sig = rack_signal_index(j_sig_str) ?? 0u8
+                                                let col = 0.0
+                                                let row = 0.0
+                                                let ok_j = true
+                                                match j.get("cell") {
+                                                    .Some(cell) => {
+                                                        col = match cell.at(0u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                        row = match cell.at(1u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                                                    }
+                                                    .None => {
+                                                        n_cat_jacks_no_cell = n_cat_jacks_no_cell + 1u64
+                                                        match jk_map.lookup_str("${jid}\t${dir_ch}") {
+                                                            .Some(rid) => {
+                                                                let r_lbl = mock.arena.as_str(mock.arena.arr_item(rid, 1u64) ?? 0u64) ?? ""
+                                                                col = mock.arena.as_num(mock.arena.arr_item(rid, 2u64) ?? 0u64) ?? 0.0
+                                                                row = mock.arena.as_num(mock.arena.arr_item(rid, 3u64) ?? 0u64) ?? 0.0
+                                                                if r_lbl != j_lbl {
+                                                                    errors.push("${jid}: jack label differs: ${j_lbl} != ${r_lbl}")
+                                                                }
+                                                                if mock.arena.arr_len(rid) > 5u64 {
+                                                                    let sl = mock.arena.as_str(mock.arena.arr_item(rid, 5u64) ?? 0u64) ?? ""
+                                                                    match rack_sig_letter_index(sl) {
+                                                                        .Some(si_idx) => if rack_signal_name(si_idx) != j_sig_str {
+                                                                            errors.push("${jid}: signal differs: ${j_sig_str} != ${sl}")
+                                                                        }
+                                                                        .None => errors.push("${jid}: unknown mock-up signal letter '${sl}'")
+                                                                    }
+                                                                }
+                                                            }
+                                                            .None => {
+                                                                let dname = if is_in { "input" } else { "output" }
+                                                                errors.push("${jid}: ${dname} jack missing from the mock-up JK table")
+                                                                ok_j = false
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if ok_j {
+                                                    if is_in {
+                                                        let idx = ins.len()
+                                                        in_by_full.insert(jid.clone(), idx)
+                                                        ins.push(RackJack {
+                                                            idx: idx, mod_idx: mi, id: move j_id, full: move jid,
+                                                            label: move j_lbl, col: col, row: row, sig: j_sig,
+                                                        })
+                                                    } else {
+                                                        let idx = outs.len()
+                                                        out_by_full.insert(jid.clone(), idx)
+                                                        outs.push(RackJack {
+                                                            idx: idx, mod_idx: mi, id: move j_id, full: move jid,
+                                                            label: move j_lbl, col: col, row: row, sig: j_sig,
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                            .None => break
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            dir_i = dir_i + 1u64
+                        }
+
+                        let nt = rack_trace_channels(mid, has_display)
+                        let nctl = ctls.len() - ctl0
+                        let nin = ins.len() - in0
+                        let nout = outs.len() - out0
+                        mod_by_id.insert(mid.clone(), mi)
+                        mods.push(RackModule {
+                            idx: mi
+                            id: move mid
+                            name: move name_classic
+                            blood: move name_blood
+                            sub: move sub_classic
+                            hp: hp
+                            cat: cat_idx
+                            finish: finish
+                            display: has_display
+                            ctl0: ctl0
+                            nctl: nctl
+                            in0: in0
+                            nin: nin
+                            out0: out0
+                            nout: nout
+                            trace0: 0u64
+                            ntrace: nt
+                            purpose: move purpose
+                            tags: move tags_str
+                            mounted_by_default: mounted
+                        })
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Check unreferenced mockup controls (header knobs excepted)
+    let all_mock_keys = Vec.with_capacity<str>(kn_keys.len() + sg_keys.len() + tg_keys.len() + st_keys.len())
+    let a1 = 0u64
+    while a1 < kn_keys.len() { all_mock_keys.push(kn_keys[a1].clone()); a1 = a1 + 1u64 }
+    let a2 = 0u64
+    while a2 < sg_keys.len() { all_mock_keys.push(sg_keys[a2].clone()); a2 = a2 + 1u64 }
+    let a3 = 0u64
+    while a3 < tg_keys.len() { all_mock_keys.push(tg_keys[a3].clone()); a3 = a3 + 1u64 }
+    let a4 = 0u64
+    while a4 < st_keys.len() { all_mock_keys.push(st_keys[a4].clone()); a4 = a4 + 1u64 }
+    let ak = 0u64
+    while ak < all_mock_keys.len() {
+        let cid = all_mock_keys[ak].clone()
+        if !cid.starts_with("hd.") && !seen_layout.contains(cid) {
+            errors.push("${cid}: in the mock-up but not in the catalogue")
+        }
+        ak = ak + 1u64
+    }
+
+    if jk_map.len() != n_cat_jacks_no_cell {
+        errors.push("mock-up has ${std.text.show(jk_map.len())} jacks, catalogue has ${std.text.show(n_cat_jacks_no_cell)} without a layout of their own")
+    }
+
+    // Assign trace0 and check engine limits
+    let t0 = 0u64
+    let mti = 0u64
+    while mti < mods.len() {
+        mods[mti].trace0 = t0
+        t0 = t0 + mods[mti].ntrace
+        if mods[mti].nctl > RACK_MAX_MOD_CTL || mods[mti].nin > RACK_MAX_MOD_IN
+            || mods[mti].nout > RACK_MAX_MOD_OUT || mods[mti].ntrace > RACK_MAX_MOD_TRACE {
+            errors.push("${mods[mti].id}: exceeds the per-module Io capacity of engine.blood")
+        }
+        mti = mti + 1u64
+    }
+    if mods.len() > RACK_MAX_MODS || ins.len() > RACK_MAX_INS || outs.len() > RACK_MAX_OUTS || t0 > RACK_MAX_TRACES {
+        errors.push("catalogue exceeds the Plan capacity of engine.blood (raise MAX_* in both places)")
+    }
+
+    // Default rack
+    let rack = Vec.new<RackPlacement>()
+    let rack_mods_sorted = Vec.new<u64>()
+    match cat.get("defaultRack") {
+        .Some(rarr) => {
+            let rit = rarr.elems()
+            while true {
+                match rit.next(rarr) {
+                    .Some(r) => {
+                        let mid = doc_str(r, "moduleId", "")
+                        match mod_by_id.lookup_str(mid) {
+                            .Some(mi) => {
+                                let row = doc_u64(r, "row", 0u64)
+                                let hp0 = doc_u64(r, "hpStart", 0u64)
+                                rack.push(RackPlacement { mod_idx: mi, row: row, hp_start: hp0 })
+                                rack_mods_sorted.push(mi)
+                            }
+                            .None => errors.push("defaultRack: unknown moduleId '${mid}'")
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    let mounted_sorted = Vec.new<u64>()
+    let mmi = 0u64
+    while mmi < mods.len() {
+        if mods[mmi].mounted_by_default { mounted_sorted.push(mmi) }
+        mmi = mmi + 1u64
+    }
+    rack_mods_sorted.sort_u64()
+    mounted_sorted.sort_u64()
+    let rack_eq = rack_mods_sorted.len() == mounted_sorted.len()
+    if rack_eq {
+        let ri = 0u64
+        while ri < rack_mods_sorted.len() {
+            if rack_mods_sorted[ri] != mounted_sorted[ri] { rack_eq = false; break }
+            ri = ri + 1u64
+        }
+    }
+    if !rack_eq {
+        errors.push("defaultRack and mountedByDefault disagree")
+    }
+
+    // Default patch cables
+    let cables = Vec.new<RackCable>()
+    match cat.get("defaultPatch") {
+        .Some(parr) => {
+            let pit = parr.elems()
+            while true {
+                match pit.next(parr) {
+                    .Some(c) => {
+                        let frm = doc_str(c, "from", "")
+                        let to = doc_str(c, "to", "")
+                        match out_by_full.lookup_str(frm) {
+                            .Some(oi) => match in_by_full.lookup_str(to) {
+                                .Some(ii) => cables.push(RackCable { from_out: oi, to_in: ii })
+                                .None => errors.push("default cable ${frm}>${to}: unknown jack")
+                            }
+                            .None => errors.push("default cable ${frm}>${to}: unknown jack")
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Header knobs: hd.bpm, hd.op, hd.slack
+    let hd_bpm = HeaderRange { min: 40.0, max: 200.0, def_val: 96.0 }
+    let hd_op = HeaderRange { min: 20.0, max: 100.0, def_val: 80.0 }
+    let hd_slack = HeaderRange { min: 0.0, max: 200.0, def_val: 100.0 }
+    match kn_map.lookup_str("hd.bpm") {
+        .Some(rid) => {
+            hd_bpm = HeaderRange {
+                min: mock.arena.as_num(mock.arena.arr_item(rid, 4u64) ?? 0u64) ?? 40.0
+                max: mock.arena.as_num(mock.arena.arr_item(rid, 5u64) ?? 0u64) ?? 200.0
+                def_val: mock.arena.as_num(mock.arena.arr_item(rid, 6u64) ?? 0u64) ?? 96.0
+            }
+        }
+        .None => errors.push("hd.bpm: header knob missing from the mock-up")
+    }
+    match kn_map.lookup_str("hd.op") {
+        .Some(rid) => {
+            hd_op = HeaderRange {
+                min: mock.arena.as_num(mock.arena.arr_item(rid, 4u64) ?? 0u64) ?? 20.0
+                max: mock.arena.as_num(mock.arena.arr_item(rid, 5u64) ?? 0u64) ?? 100.0
+                def_val: mock.arena.as_num(mock.arena.arr_item(rid, 6u64) ?? 0u64) ?? 80.0
+            }
+        }
+        .None => errors.push("hd.op: header knob missing from the mock-up")
+    }
+    match kn_map.lookup_str("hd.slack") {
+        .Some(rid) => {
+            hd_slack = HeaderRange {
+                min: mock.arena.as_num(mock.arena.arr_item(rid, 4u64) ?? 0u64) ?? 0.0
+                max: mock.arena.as_num(mock.arena.arr_item(rid, 5u64) ?? 0u64) ?? 200.0
+                def_val: mock.arena.as_num(mock.arena.arr_item(rid, 6u64) ?? 0u64) ?? 100.0
+            }
+        }
+        .None => errors.push("hd.slack: header knob missing from the mock-up")
+    }
+
+    if !errors.is_empty() {
+        let eb = std.bytes.Bytes.with_capacity(256u64)
+        eb.push_str("design sources disagree:\n")
+        let ei = 0u64
+        while ei < errors.len() {
+            eb.push_str("  - ")
+            eb.push_str(errors[ei])
+            if ei + 1u64 < errors.len() { eb.push_byte(10u8) }
+            ei = ei + 1u64
+        }
+        fail RackGenError.Message { text: eb.to_str() ?? "design sources disagree" }
+    }
+
+    RackModel {
+        mods: move mods
+        ctls: move ctls
+        ins: move ins
+        outs: move outs
+        options: move options
+        rack: move rack
+        cables: move cables
+        ntraces: t0
+        hd_bpm: hd_bpm
+        hd_op: hd_op
+        hd_slack: hd_slack
+        categories: move categories
+        hp_px: doc_f64(cat, "hpPx", 14.0)
+        row_hp: doc_u64(cat, "rowHp", 100u64)
+        rows: doc_u64(cat, "rows", 2u64)
+        spec_file_of: move spec.spec_file_of
+    }
+}
+
+// ============================================================================
+// Blood & JSON Emitters
+// ============================================================================
+
+priv fn push_gen_header(mut b: std.bytes.Bytes) {
+    b.push_str("// GENERATED FILE — DO NOT EDIT.\n")
+    b.push_str("// Written by `tools/gen_rack_tables.py` (run `just rack-tables`) from\n")
+    b.push_str("//   docs/design/rack/rack_catalogue.json, docs/design/rack/ClassicRack.dc.html, docs/design/rack/modules-*.md\n")
+    b.push_str("// Edit those sources or the generator, then regenerate. `just rack-tables-check` fails when this file is stale.\n\n")
+}
+
+priv fn push_const_arr(mut b: std.bytes.Bytes, name: str, ty: str, items: [str], per_line: u64, doc: str) fails { RackGenError } {
+    if items.is_empty() {
+        fail RackGenError.Message { text: "${name}: empty table" }
+    }
+    if !doc.is_empty() {
+        b.push_str("/// ${doc}\n")
+    }
+    b.push_str("pub const ${name}: [${ty}; ${std.text.show(items.len())}] = [\n")
+    let i = 0u64
+    while i < items.len() {
+        b.push_str("    ")
+        let end = if i + per_line < items.len() { i + per_line } else { items.len() }
+        let j = i
+        while j < end {
+            if j > i { b.push_str(", ") }
+            b.push_str(items[j])
+            j = j + 1u64
+        }
+        b.push_str(",\n")
+        i = end
+    }
+    b.push_str("]\n")
+}
+
+priv fn emit_tables(md: view RackModel) -> str fails { RackGenError } {
+    let b = std.bytes.Bytes.with_capacity(65536u64)
+    push_gen_header(mut b)
+    b.push_str("namespace example.rack.tables\n\n")
+    b.push_str("// Catalogue data for the `classic` skin: module types, controls, jacks, panel layout,\n")
+    b.push_str("// default rack and default patch. Indices are stable: module type = catalogue order,\n")
+    b.push_str("// controls / inputs / outputs = catalogue order inside their module.\n\n")
+
+    b.push_str("pub const MOD_COUNT: u64 = ${std.text.show(md.mods.len())}u64\n")
+    b.push_str("pub const CTL_COUNT: u64 = ${std.text.show(md.ctls.len())}u64\n")
+    b.push_str("pub const IN_COUNT: u64 = ${std.text.show(md.ins.len())}u64\n")
+    b.push_str("pub const OUT_COUNT: u64 = ${std.text.show(md.outs.len())}u64\n")
+    b.push_str("pub const TRACE_COUNT: u64 = ${std.text.show(md.ntraces)}u64\n")
+    b.push_str("pub const OPTION_COUNT: u64 = ${std.text.show(md.options.len())}u64\n\n")
+
+    b.push_str("// Host parameters: transport first, then one per control (param id = CTL_PARAM_BASE + control index).\n")
+    b.push_str("pub const PARAM_COUNT: u32 = ${std.text.show(RACK_CTL_PARAM_BASE + md.ctls.len())}u32\n")
+    b.push_str("pub const P_TEMPO: u32 = ${std.text.show(RACK_P_TEMPO)}u32\n")
+    b.push_str("pub const P_RUN: u32 = ${std.text.show(RACK_P_RUN)}u32\n")
+    b.push_str("pub const CTL_PARAM_BASE: u32 = ${std.text.show(RACK_CTL_PARAM_BASE)}u32\n")
+    b.push_str("pub const TEMPO_MIN: f32 = ${rack_f32(md.hd_bpm.min)}\n")
+    b.push_str("pub const TEMPO_MAX: f32 = ${rack_f32(md.hd_bpm.max)}\n")
+    b.push_str("pub const TEMPO_DEFAULT: f32 = ${rack_f32(md.hd_bpm.def_val)}\n")
+    b.push_str("pub const CABLE_OPACITY_MIN: f32 = ${rack_f32(md.hd_op.min)}\n")
+    b.push_str("pub const CABLE_OPACITY_MAX: f32 = ${rack_f32(md.hd_op.max)}\n")
+    b.push_str("pub const CABLE_OPACITY_DEFAULT: f32 = ${rack_f32(md.hd_op.def_val)}\n")
+    b.push_str("pub const SLACK_MIN: f32 = ${rack_f32(md.hd_slack.min)}\n")
+    b.push_str("pub const SLACK_MAX: f32 = ${rack_f32(md.hd_slack.max)}\n")
+    b.push_str("pub const SLACK_DEFAULT: f32 = ${rack_f32(md.hd_slack.def_val)}\n\n")
+
+    b.push_str("// Rack frame (rack-system.md section 4.1)\n")
+    b.push_str("pub const HP_PX: f32 = ${rack_f32(md.hp_px)}\n")
+    b.push_str("pub const ROW_HP: u64 = ${std.text.show(md.row_hp)}u64\n")
+    b.push_str("pub const ROW_COUNT: u64 = ${std.text.show(md.rows)}u64\n\n")
+
+    b.push_str("// Control kinds (CTL_KIND)\n")
+    b.push_str("pub const KIND_KNOB: u8 = 0u8\n")
+    b.push_str("pub const KIND_STEPPED: u8 = 1u8\n")
+    b.push_str("pub const KIND_SELECTOR: u8 = 2u8\n")
+    b.push_str("pub const KIND_STEPPER: u8 = 3u8\n")
+    b.push_str("pub const KIND_TOGGLE: u8 = 4u8\n\n")
+
+    b.push_str("// Knob flags (CTL_FLAGS): accent colour, big (46 px), narrow cell (42 px), trimmer (24 px)\n")
+    b.push_str("pub const FLAG_ACCENT: u8 = 1u8\n")
+    b.push_str("pub const FLAG_BIG: u8 = 2u8\n")
+    b.push_str("pub const FLAG_NARROW: u8 = 4u8\n")
+    b.push_str("pub const FLAG_TRIMMER: u8 = 8u8\n\n")
+
+    b.push_str("// Jack signal types (IN_SIG / OUT_SIG): they colour cables and nothing else\n")
+    b.push_str("pub const SIG_AUDIO: u8 = 0u8\n")
+    b.push_str("pub const SIG_PITCH: u8 = 1u8\n")
+    b.push_str("pub const SIG_CV: u8 = 2u8\n")
+    b.push_str("pub const SIG_GATE: u8 = 3u8\n")
+    b.push_str("pub const SIG_CLOCK: u8 = 4u8\n\n")
+
+    b.push_str("// Classic panel finishes (MOD_FINISH)\n")
+    b.push_str("pub const FINISH_ALUMINIUM: u8 = 0u8\n")
+    b.push_str("pub const FINISH_BLACK: u8 = 1u8\n")
+    b.push_str("pub const FINISH_CREAM: u8 = 2u8\n")
+    b.push_str("pub const FINISH_BLUE: u8 = 3u8\n")
+    b.push_str("pub const FINISH_MUSTARD: u8 = 4u8\n\n")
+
+    b.push_str("// Module type indices\n")
+    let mi = 0u64
+    while mi < md.mods.len() {
+        let m = md.mods[mi]
+        b.push_str("pub const M_${rack_const_name(m.id)}: u64 = ${std.text.show(m.idx)}u64    // ${m.name} (${m.blood})\n")
+        mi = mi + 1u64
+    }
+    b.push_byte(10u8)
+
+    b.push_str("// ── Modules (index = module type) ───────────────────────────────────────────────\n")
+    let v_id = Vec.with_capacity<str>(md.mods.len())
+    let v_nm = Vec.with_capacity<str>(md.mods.len())
+    let v_sub = Vec.with_capacity<str>(md.mods.len())
+    let v_subu = Vec.with_capacity<str>(md.mods.len())
+    let v_tags = Vec.with_capacity<str>(md.mods.len())
+    let v_hp = Vec.with_capacity<str>(md.mods.len())
+    let v_cat = Vec.with_capacity<str>(md.mods.len())
+    let v_fin = Vec.with_capacity<str>(md.mods.len())
+    let v_disp = Vec.with_capacity<str>(md.mods.len())
+    let v_ctl0 = Vec.with_capacity<str>(md.mods.len())
+    let v_nctl = Vec.with_capacity<str>(md.mods.len())
+    let v_in0 = Vec.with_capacity<str>(md.mods.len())
+    let v_nin = Vec.with_capacity<str>(md.mods.len())
+    let v_out0 = Vec.with_capacity<str>(md.mods.len())
+    let v_nout = Vec.with_capacity<str>(md.mods.len())
+    let v_tr0 = Vec.with_capacity<str>(md.mods.len())
+    let v_ntr = Vec.with_capacity<str>(md.mods.len())
+    let i = 0u64
+    while i < md.mods.len() {
+        let m = md.mods[i]
+        v_id.push(rack_bstr(m.id))
+        v_nm.push(rack_bstr(m.name))
+        v_sub.push(rack_bstr(m.sub))
+        v_subu.push(rack_bstr(to_upper_ascii(m.sub)))
+        v_tags.push(rack_bstr(m.tags))
+        v_hp.push("${std.text.show(m.hp)}u8")
+        v_cat.push("${std.text.show(m.cat)}u8")
+        v_fin.push("${std.text.show(m.finish)}u8")
+        v_disp.push(if m.display { "true" } else { "false" })
+        v_ctl0.push("${std.text.show(m.ctl0)}u16")
+        v_nctl.push("${std.text.show(m.nctl)}u8")
+        v_in0.push("${std.text.show(m.in0)}u16")
+        v_nin.push("${std.text.show(m.nin)}u8")
+        v_out0.push("${std.text.show(m.out0)}u16")
+        v_nout.push("${std.text.show(m.nout)}u8")
+        v_tr0.push("${std.text.show(m.trace0)}u16")
+        v_ntr.push("${std.text.show(m.ntrace)}u8")
+        i = i + 1u64
+    }
+    push_const_arr(mut b, "MOD_ID", "str", v_id.view_of(), 12u64, "Type id, also the instance id in version 1.")?
+    push_const_arr(mut b, "MOD_NAME", "str", v_nm.view_of(), 6u64, "Classic skin name.")?
+    push_const_arr(mut b, "MOD_SUBTITLE", "str", v_sub.view_of(), 4u64, "Classic skin subtitle.")?
+    push_const_arr(mut b, "MOD_SUBTITLE_UPPER", "str", v_subu.view_of(), 4u64, "Subtitle as printed on the panel (upper case).")?
+    push_const_arr(mut b, "MOD_TAGS", "str", v_tags.view_of(), 3u64, "Search tags of the module picker.")?
+    push_const_arr(mut b, "MOD_HP", "u8", v_hp.view_of(), 19u64, "")?
+    push_const_arr(mut b, "MOD_CATEGORY", "u8", v_cat.view_of(), 19u64, "Index into CATEGORY_ID / CATEGORY_LABEL.")?
+    push_const_arr(mut b, "MOD_FINISH", "u8", v_fin.view_of(), 19u64, "")?
+    push_const_arr(mut b, "MOD_HAS_DISPLAY", "bool", v_disp.view_of(), 10u64, "")?
+    push_const_arr(mut b, "MOD_CTL0", "u16", v_ctl0.view_of(), 13u64, "First global control index.")?
+    push_const_arr(mut b, "MOD_NCTL", "u8", v_nctl.view_of(), 19u64, "")?
+    push_const_arr(mut b, "MOD_IN0", "u16", v_in0.view_of(), 13u64, "First global input index.")?
+    push_const_arr(mut b, "MOD_NIN", "u8", v_nin.view_of(), 19u64, "")?
+    push_const_arr(mut b, "MOD_OUT0", "u16", v_out0.view_of(), 13u64, "First global output index.")?
+    push_const_arr(mut b, "MOD_NOUT", "u8", v_nout.view_of(), 19u64, "")?
+    push_const_arr(mut b, "MOD_TRACE0", "u16", v_tr0.view_of(), 13u64, "First global trace ring index.")?
+    push_const_arr(mut b, "MOD_NTRACE", "u8", v_ntr.view_of(), 19u64, "Trace channels (io.trace[0..n]).")?
+
+    let cat_ids = Vec.with_capacity<str>(md.categories.len())
+    let cat_lbls = Vec.with_capacity<str>(md.categories.len())
+    let ci = 0u64
+    while ci < md.categories.len() {
+        cat_ids.push(rack_bstr(md.categories[ci].id))
+        cat_lbls.push(rack_bstr(md.categories[ci].label))
+        ci = ci + 1u64
+    }
+    push_const_arr(mut b, "CATEGORY_ID", "str", cat_ids.view_of(), 9u64, "")?
+    push_const_arr(mut b, "CATEGORY_LABEL", "str", cat_lbls.view_of(), 5u64, "")?
+    b.push_byte(10u8)
+
+    b.push_str("// ── Controls (global index; host parameter id = CTL_PARAM_BASE + index) ─────────\n")
+    let c_mod = Vec.with_capacity<str>(md.ctls.len())
+    let c_id = Vec.with_capacity<str>(md.ctls.len())
+    let c_nm = Vec.with_capacity<str>(md.ctls.len())
+    let c_lbl = Vec.with_capacity<str>(md.ctls.len())
+    let c_kind = Vec.with_capacity<str>(md.ctls.len())
+    let c_min = Vec.with_capacity<str>(md.ctls.len())
+    let c_max = Vec.with_capacity<str>(md.ctls.len())
+    let c_def = Vec.with_capacity<str>(md.ctls.len())
+    let c_unit = Vec.with_capacity<str>(md.ctls.len())
+    let c_flg = Vec.with_capacity<str>(md.ctls.len())
+    let c_opt0 = Vec.with_capacity<str>(md.ctls.len())
+    let c_nopt = Vec.with_capacity<str>(md.ctls.len())
+    let c_x = Vec.with_capacity<str>(md.ctls.len())
+    let c_y = Vec.with_capacity<str>(md.ctls.len())
+    let c_w = Vec.with_capacity<str>(md.ctls.len())
+    let c_tx = Vec.with_capacity<str>(md.ctls.len())
+    let c_ty = Vec.with_capacity<str>(md.ctls.len())
+    let c_tw = Vec.with_capacity<str>(md.ctls.len())
+    let c_pfx = Vec.with_capacity<str>(md.ctls.len())
+    let k = 0u64
+    while k < md.ctls.len() {
+        let c = md.ctls[k]
+        c_mod.push("${std.text.show(c.mod_idx)}u8")
+        c_id.push(rack_bstr(c.id))
+        c_nm.push(rack_bstr(c.name))
+        c_lbl.push(rack_bstr(c.label))
+        c_kind.push("${std.text.show(c.kind)}u8")
+        c_min.push(rack_f32(c.min))
+        c_max.push(rack_f32(c.max))
+        c_def.push(rack_f32(c.def_val))
+        c_unit.push(rack_bstr(c.unit))
+        c_flg.push("${std.text.show(c.flags)}u8")
+        c_opt0.push("${std.text.show(c.opt0)}u16")
+        c_nopt.push("${std.text.show(c.nopt)}u8")
+        c_x.push(rack_f32(c.x))
+        c_y.push(rack_f32(c.y))
+        c_w.push(rack_f32(c.w))
+        c_tx.push(rack_f32(c.tx))
+        c_ty.push(rack_f32(c.ty))
+        c_tw.push(rack_f32(c.tw))
+        c_pfx.push(rack_bstr(c.prefix))
+        k = k + 1u64
+    }
+    push_const_arr(mut b, "CTL_MOD", "u8", c_mod.view_of(), 20u64, "")?
+    push_const_arr(mut b, "CTL_ID", "str", c_id.view_of(), 10u64, "Control id without the module prefix.")?
+    push_const_arr(mut b, "CTL_NAME", "str", c_nm.view_of(), 8u64, "Spoken name (status line, host parameter name).")?
+    push_const_arr(mut b, "CTL_LABEL", "str", c_lbl.view_of(), 8u64, "Text printed on the panel; empty for lamp rows.")?
+    push_const_arr(mut b, "CTL_KIND", "u8", c_kind.view_of(), 20u64, "")?
+    push_const_arr(mut b, "CTL_MIN", "f32", c_min.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_MAX", "f32", c_max.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_DEFAULT", "f32", c_def.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_UNIT", "str", c_unit.view_of(), 14u64, "")?
+    push_const_arr(mut b, "CTL_FLAGS", "u8", c_flg.view_of(), 20u64, "")?
+    push_const_arr(mut b, "CTL_OPT0", "u16", c_opt0.view_of(), 14u64, "First entry in OPTION_TEXT (selectors, steppers, toggles).")?
+    push_const_arr(mut b, "CTL_NOPT", "u8", c_nopt.view_of(), 20u64, "")?
+
+    let opts_bstr = Vec.with_capacity<str>(md.options.len())
+    let oi = 0u64
+    while oi < md.options.len() {
+        opts_bstr.push(rack_bstr(md.options[oi]))
+        oi = oi + 1u64
+    }
+    push_const_arr(mut b, "OPTION_TEXT", "str", opts_bstr.view_of(), 8u64, "")?
+    b.push_byte(10u8)
+
+    b.push_str("// Panel layout, relative to the module origin (mock-up tables KN, SG, TG, ST):\n")
+    b.push_str("//   knob      X = centre x, Y = cell top\n")
+    b.push_str("//   selector  Y = row top, W = button width (buttons start at x 8, 4 px apart)\n")
+    b.push_str("//   toggle    X, Y = top-left of the 22 px lamp\n")
+    b.push_str("//   stepper   X = minus button x, W = plus button x, Y = button top; TX, TY, TW = tag text box\n")
+    push_const_arr(mut b, "CTL_X", "f32", c_x.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_Y", "f32", c_y.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_W", "f32", c_w.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_TX", "f32", c_tx.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_TY", "f32", c_ty.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_TW", "f32", c_tw.view_of(), 10u64, "")?
+    push_const_arr(mut b, "CTL_TAG_PREFIX", "str", c_pfx.view_of(), 14u64, "")?
+    b.push_byte(10u8)
+
+    b.push_str("// ── Jacks (inputs and outputs have separate global index spaces) ────────────────\n")
+    let jpass = 0u64
+    while jpass < 2u64 {
+        let tag = if jpass == 0u64 { "IN" } else { "OUT" }
+        let lst = if jpass == 0u64 { md.ins.view_of() } else { md.outs.view_of() }
+        let j_mod = Vec.with_capacity<str>(lst.len())
+        let j_id = Vec.with_capacity<str>(lst.len())
+        let j_lbl = Vec.with_capacity<str>(lst.len())
+        let j_col = Vec.with_capacity<str>(lst.len())
+        let j_row = Vec.with_capacity<str>(lst.len())
+        let j_sig = Vec.with_capacity<str>(lst.len())
+        let ji = 0u64
+        while ji < lst.len() {
+            let j = lst[ji]
+            j_mod.push("${std.text.show(j.mod_idx)}u8")
+            j_id.push(rack_bstr(j.id))
+            j_lbl.push(rack_bstr(j.label))
+            j_col.push(rack_f32(j.col))
+            j_row.push(rack_f32(j.row))
+            j_sig.push("${std.text.show(j.sig)}u8")
+            ji = ji + 1u64
+        }
+        push_const_arr(mut b, "${tag}_MOD", "u8", j_mod.view_of(), 20u64, "")?
+        push_const_arr(mut b, "${tag}_ID", "str", j_id.view_of(), 10u64, "")?
+        push_const_arr(mut b, "${tag}_LABEL", "str", j_lbl.view_of(), 10u64, "")?
+        push_const_arr(mut b, "${tag}_COL", "f32", j_col.view_of(), 12u64, "Jack column (mock-up JK table).")?
+        push_const_arr(mut b, "${tag}_ROW", "f32", j_row.view_of(), 12u64, "Jack row: 0 and 1 are the bottom pair, negative rows stack upward.")?
+        push_const_arr(mut b, "${tag}_SIG", "u8", j_sig.view_of(), 20u64, "")?
+        jpass = jpass + 1u64
+    }
+    b.push_byte(10u8)
+
+    b.push_str("// ── Default rack and default patch (rack-system.md sections 4.4 and 13.5) ───────\n")
+    b.push_str("pub const DEFAULT_RACK_COUNT: u64 = ${std.text.show(md.rack.len())}u64\n")
+    let r_mod = Vec.with_capacity<str>(md.rack.len())
+    let r_row = Vec.with_capacity<str>(md.rack.len())
+    let r_hp0 = Vec.with_capacity<str>(md.rack.len())
+    let ri = 0u64
+    while ri < md.rack.len() {
+        r_mod.push("${std.text.show(md.rack[ri].mod_idx)}u8")
+        r_row.push("${std.text.show(md.rack[ri].row)}u8")
+        r_hp0.push("${std.text.show(md.rack[ri].hp_start)}u8")
+        ri = ri + 1u64
+    }
+    push_const_arr(mut b, "DEFAULT_RACK_MOD", "u8", r_mod.view_of(), 14u64, "")?
+    push_const_arr(mut b, "DEFAULT_RACK_ROW", "u8", r_row.view_of(), 14u64, "")?
+    push_const_arr(mut b, "DEFAULT_RACK_HP0", "u8", r_hp0.view_of(), 14u64, "")?
+
+    b.push_str("pub const DEFAULT_CABLE_COUNT: u64 = ${std.text.show(md.cables.len())}u64\n")
+    let cb_from = Vec.with_capacity<str>(md.cables.len())
+    let cb_to = Vec.with_capacity<str>(md.cables.len())
+    let cbi = 0u64
+    while cbi < md.cables.len() {
+        cb_from.push("${std.text.show(md.cables[cbi].from_out)}u16")
+        cb_to.push("${std.text.show(md.cables[cbi].to_in)}u16")
+        cbi = cbi + 1u64
+    }
+    push_const_arr(mut b, "DEFAULT_CABLE_FROM", "u16", cb_from.view_of(), 12u64, "Global output index.")?
+    push_const_arr(mut b, "DEFAULT_CABLE_TO", "u16", cb_to.view_of(), 12u64, "Global input index.")?
+    b.push_byte(10u8)
+
+    b.push_str("// ── Per-module local indices for `io.k` / `io.u`, `io.v` and `io.o` ─────────────\n")
+    let pm = 0u64
+    while pm < md.mods.len() {
+        let m = md.mods[pm]
+        if m.nctl > 0u64 || m.nin > 0u64 || m.nout > 0u64 {
+            let p = rack_const_name(m.id)
+            b.push_str("// ${m.id} · ${m.name} (${m.blood})\n")
+            let ci2 = 0u64
+            while ci2 < m.nctl {
+                let c = md.ctls[m.ctl0 + ci2]
+                b.push_str("pub const ${p}_K_${rack_const_name(c.id)}: u64 = ${std.text.show(ci2)}u64\n")
+                ci2 = ci2 + 1u64
+            }
+            let ii2 = 0u64
+            while ii2 < m.nin {
+                let j = md.ins[m.in0 + ii2]
+                b.push_str("pub const ${p}_IN_${rack_const_name(j.id)}: u64 = ${std.text.show(ii2)}u64\n")
+                ii2 = ii2 + 1u64
+            }
+            let oi2 = 0u64
+            while oi2 < m.nout {
+                let j = md.outs[m.out0 + oi2]
+                b.push_str("pub const ${p}_OUT_${rack_const_name(j.id)}: u64 = ${std.text.show(oi2)}u64\n")
+                oi2 = oi2 + 1u64
+            }
+        }
+        pm = pm + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn emit_registry(md: view RackModel) -> str {
+    let b = std.bytes.Bytes.with_capacity(16384u64)
+    push_gen_header(mut b)
+    b.push_str("namespace example.rack.registry\n\n")
+    b.push_str("// One state per module type (version 1 mounts at most one instance per type) and the\n")
+    b.push_str("// dispatcher the engine uses. Every module file `modules/mod_<id>.blood` provides the\n")
+    b.push_str("// same four functions; the contract is documented at the top of `engine.blood`.\n\n")
+
+    b.push_str("pub struct Modules {\n")
+    let i = 0u64
+    while i < md.mods.len() {
+        b.push_str("    pub ${md.mods[i].id}: example.rack.mod_${md.mods[i].id}.State\n")
+        i = i + 1u64
+    }
+    b.push_str("}\n\n")
+
+    b.push_str("/// Allocates every module state for `sample_rate`. Off the audio thread only.\n")
+    b.push_str("pub fn Modules.new(sample_rate: f64) -> Modules {\n")
+    b.push_str("    Modules {\n")
+    let j = 0u64
+    while j < md.mods.len() {
+        b.push_str("        ${md.mods[j].id}: example.rack.mod_${md.mods[j].id}.State.new(sample_rate)\n")
+        j = j + 1u64
+    }
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+
+    b.push_str("/// Returns module `ty` to its initial state and re-seeds its random generators. RT-safe.\n")
+    b.push_str("pub fn Modules.reset(mut m: Modules, ty: u64, seed: u32) {\n")
+    b.push_str("    match ty {\n")
+    let k = 0u64
+    while k < md.mods.len() {
+        b.push_str("        ${std.text.show(md.mods[k].idx)}u64 => m.${md.mods[k].id}.reset(seed)\n")
+        k = k + 1u64
+    }
+    b.push_str("        _ => {}\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+
+    b.push_str("/// Advances module `ty` by one sample. RT-safe.\n")
+    b.push_str("pub fn Modules.step(mut m: Modules, ty: u64, mut io: example.rack.engine.Io) {\n")
+    b.push_str("    match ty {\n")
+    let l = 0u64
+    while l < md.mods.len() {
+        b.push_str("        ${std.text.show(md.mods[l].idx)}u64 => m.${md.mods[l].id}.step(mut io)\n")
+        l = l + 1u64
+    }
+    b.push_str("        _ => {}\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+
+    b.push_str("/// Display state of module `ty` (four slots, meaning defined by the module). RT-safe.\n")
+    b.push_str("pub fn Modules.display(m: Modules, ty: u64) -> [f32; 4] {\n")
+    b.push_str("    match ty {\n")
+    let q = 0u64
+    while q < md.mods.len() {
+        b.push_str("        ${std.text.show(md.mods[q].idx)}u64 => m.${md.mods[q].id}.display()\n")
+        q = q + 1u64
+    }
+    b.push_str("        _ => [0.0f32; 4]\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+priv fn emit_stub(md: view RackModel, m: view RackModule) -> str {
+    let (spec_file, section) = md.spec_file_of.lookup_str(m.id) ?? ("modules-core.md", m.blood.clone())
+    let p = rack_const_name(m.id)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("namespace example.rack.mod_${m.id}\n\n")
+    b.push_str("// ${m.name} (${m.blood}) · ${m.sub}\n")
+    b.push_str("// ${m.purpose}\n")
+    b.push_str("//\n")
+    b.push_str("// TODO(spec: docs/design/rack/${spec_file} § ${section})\n")
+    b.push_str("// STUB: compiles, has the final signature, writes 0 V to every output.\n")
+    b.push_str("// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.\n")
+    b.push_str("// Tests for this module go in `examples/rack/modules/mod_${m.id}_tests.blood`.\n")
+    b.push_str("//\n")
+    b.push_str("// Index constants live in `example.rack.tables`:\n")
+    if m.nctl > 0u64 {
+        b.push_str("//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1\n")
+        let ci = 0u64
+        while ci < m.nctl {
+            let c = md.ctls[m.ctl0 + ci]
+            let unit_part = if c.unit.is_empty() { "" } else { " ${c.unit}" }
+            let rng = "${rack_fmt_num(c.min)} .. ${rack_fmt_num(c.max)}${unit_part}"
+            b.push_str("//     ${p}_K_${rack_pad_right(rack_const_name(c.id), 8u64)} ${rack_pad_right(c.full, 10u64)} ${rack_pad_right(rack_kind_name(c.kind), 13u64)} ${rack_pad_right(rng, 16u64)} default ${rack_fmt_num(c.def_val)}\n")
+            ci = ci + 1u64
+        }
+    } else {
+        b.push_str("//   controls  none\n")
+    }
+    if m.nin > 0u64 {
+        b.push_str("//   inputs    io.v[..] volts, io.patched(i)\n")
+        let ii = 0u64
+        while ii < m.nin {
+            let j = md.ins[m.in0 + ii]
+            b.push_str("//     ${p}_IN_${rack_pad_right(rack_const_name(j.id), 7u64)} ${rack_pad_right(j.full, 10u64)} ${rack_pad_right(j.label, 8u64)} ${rack_signal_name(j.sig)}\n")
+            ii = ii + 1u64
+        }
+    } else {
+        b.push_str("//   inputs    none\n")
+    }
+    if m.nout > 0u64 {
+        b.push_str("//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)\n")
+        let oi = 0u64
+        while oi < m.nout {
+            let j = md.outs[m.out0 + oi]
+            b.push_str("//     ${p}_OUT_${rack_pad_right(rack_const_name(j.id), 6u64)} ${rack_pad_right(j.full, 10u64)} ${rack_pad_right(j.label, 8u64)} ${rack_signal_name(j.sig)}\n")
+            oi = oi + 1u64
+        }
+    } else {
+        b.push_str("//   outputs   none\n")
+    }
+    if m.ntrace > 0u64 {
+        b.push_str("//   traces    io.trace[0..${std.text.show(m.ntrace)}] (the signal the display draws, one value per sample)\n")
+    }
+    b.push_str("\npub struct State {\n    pub fs: f64\n}\n\n")
+    b.push_str("/// Allocates the module for `sample_rate`. Off the audio thread only.\n")
+    b.push_str("pub fn State.new(sample_rate: f64) -> State {\n    State { fs: sample_rate }\n}\n\n")
+    b.push_str("/// Initial state of the spec; re-seeds random generators from the patch seed. RT-safe.\n")
+    b.push_str("pub fn State.reset(mut s: State, seed: u32) {\n    let _ = seed\n    s.fs = s.fs\n}\n\n")
+    b.push_str("/// One sample. RT-safe: no allocation, no locks, `needs {}`.\n")
+    b.push_str("pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {\n    let _ = s.fs\n    let _ = io.run\n}\n\n")
+    b.push_str("/// Display state for the UI (four free slots, published at telemetry rate). RT-safe.\n")
+    b.push_str("pub fn State.display(s: State) -> [f32; 4] {\n    let _ = s.fs\n    [0.0f32; 4]\n}\n")
+    b.to_str() ?? ""
+}
+
+priv fn rt_push_indent(mut b: std.bytes.Bytes, spaces: u64) {
+    let i = 0u64
+    while i < spaces { b.push_byte(32u8); i = i + 1u64 }
+}
+
+/// Pretty-prints a JSON `DocNode` matching Python's `json.dumps(..., indent=2, ensure_ascii=False)`.
+priv fn emit_json_node_pretty(n: std.json.DocNode, indent: u64, skip_top_params: bool, mut b: std.bytes.Bytes) {
+    if n.is_null() {
+        b.push_str("null")
+    } else if n.is_bool() {
+        b.push_str(if n.as_bool() ?? false { "true" } else { "false" })
+    } else if n.is_number() {
+        b.push_bytes(n.raw_bytes())
+    } else if n.is_str() {
+        b.push_str(json_escape(n.as_str() ?? ""))
+    } else if n.is_array() {
+        if n.len() == 0u64 {
+            b.push_str("[]")
+            return
+        }
+        b.push_str("[\n")
+        let it = n.elems()
+        let idx = 0u64
+        while true {
+            match it.next(n) {
+                .Some(el) => {
+                    if idx > 0u64 { b.push_str(",\n") }
+                    rt_push_indent(mut b, indent + 2u64)
+                    emit_json_node_pretty(el, indent + 2u64, false, mut b)
+                    idx = idx + 1u64
+                }
+                .None => break
+            }
+        }
+        b.push_byte(10u8)
+        rt_push_indent(mut b, indent)
+        b.push_byte(93u8)
+    } else if n.is_object() {
+        let count = 0u64
+        let it_cnt = n.fields()
+        while true {
+            match it_cnt.next(n) {
+                .Some(f) => if !(skip_top_params && f.key_eq("params")) { count = count + 1u64 }
+                .None => break
+            }
+        }
+        if count == 0u64 {
+            b.push_str("{}")
+            return
+        }
+        b.push_str("{\n")
+        let it = n.fields()
+        let emitted = 0u64
+        while true {
+            match it.next(n) {
+                .Some(f) => {
+                    if skip_top_params && f.key_eq("params") { continue }
+                    if emitted > 0u64 { b.push_str(",\n") }
+                    rt_push_indent(mut b, indent + 2u64)
+                    b.push_str(json_escape(f.key_str()))
+                    b.push_str(": ")
+                    emit_json_node_pretty(f.value, indent + 2u64, false, mut b)
+                    emitted = emitted + 1u64
+                }
+                .None => break
+            }
+        }
+        b.push_byte(10u8)
+        rt_push_indent(mut b, indent)
+        b.push_byte(125u8)
+    }
+}
+
+priv fn push_param_line(
+    mut b: std.bytes.Bytes,
+    id: u64,
+    symbol: str,
+    name: str,
+    module_nm: str,
+    mn: f64,
+    mx: f64,
+    def_val: f64,
+    stepped: bool,
+) {
+    b.push_str("    {\"id\": ")
+    b.push_u64(id)
+    b.push_str(", \"symbol\": "); b.push_str(json_escape(symbol))
+    b.push_str(", \"name\": "); b.push_str(json_escape(name))
+    b.push_str(", \"module\": "); b.push_str(json_escape(module_nm))
+    b.push_str(", \"min\": "); b.push_str(rack_json_f64(mn))
+    b.push_str(", \"max\": "); b.push_str(rack_json_f64(mx))
+    b.push_str(", \"default\": "); b.push_str(rack_json_f64(def_val))
+    if stepped {
+        b.push_str(", \"stepped\": true")
+    }
+    b.push_byte(125u8)
+}
+
+/// Replaces the `"params"` array in `current_json` while keeping every other top-level key intact.
+pub fn rack_replace_plugin_json_params(current_json: str, params_lines: [str]) -> str fails { RackGenError } {
+    let doc = try {
+        std.json.Doc.parse(current_json)?
+    } catch {
+        std.json.Bad { .. } => fail RackGenError.Message { text: "malformed JSON in examples/rack/plugin.json" }
+    }
+    let head_buf = std.bytes.Bytes.with_capacity(current_json.len())
+    emit_json_node_pretty(doc.root(), 0u64, true, mut head_buf)
+    let head = head_buf.to_str() ?? "{}"
+    if head.len() < 2u64 {
+        fail RackGenError.Message { text: "examples/rack/plugin.json root must be a non-empty JSON object" }
+    }
+    let out = std.bytes.Bytes.with_capacity(head.len() + params_lines.len() * 140u64 + 64u64)
+    out.push_str_range(head, 0u64, head.len() - 2u64)
+    out.push_str(",\n  \"params\": [\n")
+    let i = 0u64
+    while i < params_lines.len() {
+        if i > 0u64 { out.push_str(",\n") }
+        out.push_str(params_lines[i])
+        i = i + 1u64
+    }
+    out.push_str("\n  ]\n}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn emit_plugin_json(md: view RackModel, current: str) -> str fails { RackGenError } {
+    let seen_syms = Set.new<str>()
+    let lines = Vec.with_capacity<str>(md.ctls.len() + 2u64)
+
+    let l0 = std.bytes.Bytes.with_capacity(160u64)
+    push_param_line(mut l0, RACK_P_TEMPO, "rack_tempo", "RACK TEMPO", "RACK", md.hd_bpm.min, md.hd_bpm.max, md.hd_bpm.def_val, false)
+    let _ = seen_syms.insert("rack_tempo")
+    lines.push(l0.to_str() ?? "")
+
+    let l1 = std.bytes.Bytes.with_capacity(160u64)
+    push_param_line(mut l1, RACK_P_RUN, "rack_run", "RACK RUN", "RACK", 0.0, 1.0, 0.0, true)
+    let _ = seen_syms.insert("rack_run")
+    lines.push(l1.to_str() ?? "")
+
+    let i = 0u64
+    while i < md.ctls.len() {
+        let c = md.ctls[i]
+        let m = md.mods[c.mod_idx]
+        let sym = "${m.id}_${c.id}"
+        if !seen_syms.insert(sym.clone()) {
+            fail RackGenError.Message { text: "duplicate parameter symbols" }
+        }
+        let ln = std.bytes.Bytes.with_capacity(160u64)
+        push_param_line(
+            mut ln,
+            RACK_CTL_PARAM_BASE + c.idx,
+            sym,
+            "${m.name} ${c.name}",
+            m.name,
+            c.min,
+            c.max,
+            c.def_val,
+            c.kind != RACK_KIND_KNOB,
+        )
+        lines.push(ln.to_str() ?? "")
+        i = i + 1u64
+    }
+
+    rack_replace_plugin_json_params(current, lines.view_of())?
+}
+
+// ============================================================================
+// Repo Root Discovery (Fs + Env only, no Process capability needed) & CLI
+// ============================================================================
+
+priv fn find_rack_repo_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("BLOOD_DSP_SDK_ROOT") {
+        .Some(v) => if !v.is_empty() && is_file(path_join(v, "docs/design/rack/rack_catalogue.json")) {
+            return resolve_abs(v)
+        }
+        .None => {}
+    }
+    let cur = resolve_abs(".")
+    let depth = 0u32
+    while depth < 10u32 && !cur.is_empty() {
+        if is_file(path_join(cur, "docs/design/rack/rack_catalogue.json")) {
+            return cur
+        }
+        let par = path_parent(cur)
+        if par.is_empty() || par == cur { break }
+        cur = par
+        depth = depth + 1u32
+    }
+    resolve_abs(".")
+}
+
+priv fn rack_tables_usage() -> str {
+    "Usage: blood-dsp rack-tables [--check]\n\nOptions:\n  --check   Verify generated Rack files are up to date; write nothing\n"
+}
+
+pub fn cmd_rack_tables(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let check_only = false
+    let root_override = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out(rack_tables_usage())
+            return 0i32
+        } else if a == "--check" {
+            check_only = true; i = i + 1u64
+        } else if a == "--root" && i + 1u64 < args.len() {
+            root_override = args[i + 1u64].clone(); i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown rack-tables option '${a}'")
+            return 2i32
+        }
+    }
+
+    let root = if root_override.is_empty() { find_rack_repo_root() } else { resolve_abs(root_override) }
+    let design_dir = path_join(path_join(path_join(root, "docs"), "design"), "rack")
+    let out_dir = path_join(path_join(root, "examples"), "rack")
+    let mod_dir = path_join(out_dir, "modules")
+    let plugin_path = path_join(out_dir, "plugin.json")
+
+    try {
+        let md = build_model(design_dir)?
+        if !is_file(plugin_path) {
+            fail RackGenError.Message { text: "examples/rack/plugin.json is missing (the generator only fills its params array)" }
+        }
+        let cur_plugin = try {
+            std.sys.Fs.read_text(plugin_path)?
+        } catch {
+            std.sys.IoError { .. } => fail RackGenError.Message { text: "failed to read examples/rack/plugin.json" }
+            std.Malformed => fail RackGenError.Message { text: "invalid UTF-8 in examples/rack/plugin.json" }
+        }
+
+        let gen_paths: [str; 3] = [
+            path_join(out_dir, "tables.blood"),
+            path_join(out_dir, "registry.blood"),
+            plugin_path.clone(),
+        ]
+        let gen_rels: [str; 3] = [
+            "examples/rack/tables.blood",
+            "examples/rack/registry.blood",
+            "examples/rack/plugin.json",
+        ]
+        let gen_texts: [str; 3] = [
+            emit_tables(md)?,
+            emit_registry(md),
+            emit_plugin_json(md, cur_plugin)?,
+        ]
+
+        let stale_idx = Vec.new<u64>()
+        let gi = 0u64
+        while gi < 3u64 {
+            let matches = if is_file(gen_paths[gi]) {
+                try {
+                    std.sys.Fs.read_text(gen_paths[gi])? == gen_texts[gi]
+                } catch {
+                    std.sys.IoError { .. } => false
+                    std.Malformed => false
+                }
+            } else {
+                false
+            }
+            if !matches { stale_idx.push(gi) }
+            gi = gi + 1u64
+        }
+
+        let missing_mods = Vec.new<u64>()
+        let mi = 0u64
+        while mi < md.mods.len() {
+            let sp = path_join(mod_dir, "mod_${md.mods[mi].id}.blood")
+            if !is_file(sp) { missing_mods.push(mi) }
+            mi = mi + 1u64
+        }
+
+        if check_only {
+            let si = 0u64
+            while si < stale_idx.len() {
+                std.sys.Stdio.eprintln("stale: ${gen_rels[stale_idx[si]]}")
+                si = si + 1u64
+            }
+            let mmi = 0u64
+            while mmi < missing_mods.len() {
+                let id_s = md.mods[missing_mods[mmi]].id
+                std.sys.Stdio.eprintln("missing module file: examples/rack/modules/mod_${id_s}.blood")
+                mmi = mmi + 1u64
+            }
+            if !stale_idx.is_empty() || !missing_mods.is_empty() {
+                std.sys.Stdio.eprintln("run `just rack-tables`")
+                return 1i32
+            }
+            println_out("gen_rack_tables OK: 3 generated files up to date, ${std.text.show(md.mods.len())} module files present")
+            return 0i32
+        }
+
+        try {
+            std.sys.Fs.make_dir_all(mod_dir)?
+            let wi = 0u64
+            while wi < stale_idx.len() {
+                let idx = stale_idx[wi]
+                write_text_mode(gen_paths[idx], gen_texts[idx], 420u32)?
+                println_out("wrote ${gen_rels[idx]}")
+                wi = wi + 1u64
+            }
+            let wmi = 0u64
+            while wmi < missing_mods.len() {
+                let idx = missing_mods[wmi]
+                let m = md.mods[idx]
+                let sp = path_join(mod_dir, "mod_${m.id}.blood")
+                write_text_mode(sp, emit_stub(md, m), 420u32)?
+                println_out("wrote stub examples/rack/modules/mod_${m.id}.blood")
+                wmi = wmi + 1u64
+            }
+        } catch {
+            std.sys.IoError { .. } => fail RackGenError.Message { text: "I/O error writing generated Rack files" }
+        }
+
+        println_out(
+            "gen_rack_tables OK: ${std.text.show(md.mods.len())} modules, ${std.text.show(md.ctls.len())} controls, ${std.text.show(md.ins.len())} inputs, ${std.text.show(md.outs.len())} outputs, ${std.text.show(md.ntraces)} traces, ${std.text.show(RACK_CTL_PARAM_BASE + md.ctls.len())} host parameters"
+        )
+        0i32
+    } catch {
+        RackGenError.Message { text } => {
+            std.sys.Stdio.eprintln("gen_rack_tables FAILED: ${text}")
+            1i32
+        }
+    }
+}

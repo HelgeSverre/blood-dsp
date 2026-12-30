@@ -1,0 +1,2404 @@
+namespace blood_dsp_cli
+
+// Pure-Blood consumer & developer workflow commands:
+//   - `new`          (zero-FFI pure `caps: []` plugin scaffolder: fx, synth, midi-fx, hw-editor + optional Canvas2D GUI)
+//   - `doctor`       (toolchain & validator environment diagnostics, text + --json)
+//   - `install`      (install .clap/.vst3/.component/.lv2 into OS plugin directories)
+//   - `validate`     (run clap-validator, pluginval, auval + Info.plist sandbox check, sord_validate)
+//   - `preview`      (serve COOP/COEP WebAssembly preview or launch repo standalone)
+//   - `update`       (update installed SDK via install.sh / install.ps1 or print git pull)
+//   - `check`        (type-check current Blood project or framework workspace)
+//   - `test`         (run release unit + @budget(0) tests or ASan/TSan/UBSan passes)
+//   - `screenshots`  (capture headless 2x Retina PNG snapshots across reference GUI plugins)
+//   - `build`        (framework repo build wrapper)
+//   - `uninstall`    (framework repo uninstall wrapper)
+
+// ============================================================================
+// 1. Common helpers
+// ============================================================================
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.trim().is_empty() { return h.trim() }
+        .None => {}
+    }
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(h) => if !h.trim().is_empty() { return h.trim() }
+        .None => {}
+    }
+    "."
+}
+
+priv fn project_cwd(sdk_root: str) -> str needs { std.sys.Fs } {
+    let cwd = resolve_abs(".")
+    if !cwd.is_empty() {
+        if is_file(path_join(cwd, "package.blood")) || is_file(path_join(cwd, "workspace.blood")) {
+            return cwd
+        }
+    }
+    sdk_root.clone()
+}
+
+priv fn require_repo_msg(sdk_root: str, cmd_name: str, consumer_hint: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if is_framework_repo(sdk_root) { return true }
+    std.sys.Stdio.eprintln(
+        "ERROR: `blood-dsp ${cmd_name}` operates on the blood-dsp framework repository (not an installed SDK).\n"
+    )
+    std.sys.Stdio.eprintln("  For your own plugin, use: ${consumer_hint}")
+    std.sys.Stdio.eprintln("  To work on the framework portfolio itself, clone https://github.com/HelgeSverre/blood-dsp")
+    false
+}
+
+priv fn run_just_recipes(sdk_root: str, recipes: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let env = default_tool_env()
+    run_inherit("just", recipes, sdk_root, .Some(move env))
+}
+
+priv fn run_blood_cmd(cwd: str, subargs: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let env = default_tool_env()
+    run_inherit("blood", subargs, cwd, .Some(move env))
+}
+
+priv fn title_from_slug(slug: str) -> str {
+    let b = std.bytes.of_str(slug)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let cap_next = true
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 95u8 || c == 45u8 || c == 32u8 {
+            cap_next = true
+        } else {
+            if cap_next && c >= 97u8 && c <= 122u8 {
+                out.push_byte(c - 32u8)
+            } else {
+                out.push_byte(c)
+            }
+            cap_next = false
+        }
+        i = i + 1u64
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "Plugin" } else { s }
+}
+
+priv fn auv2_subtype_from_slug(slug: str, title: str) -> str {
+    // 4-char AUv2 subtype containing at least one uppercase letter (Apple auval requirement).
+    let b = std.bytes.of_str(title)
+    let letters = std.bytes.Bytes.with_capacity(16u64)
+    let i = 0u64
+    while i < b.len() {
+        if is_alnum_ascii(b[i]) { letters.push_byte(b[i]) }
+        i = i + 1u64
+    }
+    if letters.len() == 0u64 {
+        let sb = std.bytes.of_str(slug)
+        let j = 0u64
+        while j < sb.len() {
+            if is_alnum_ascii(sb[j]) { letters.push_byte(sb[j]) }
+            j = j + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    let raw = letters.view_of()
+    let k = 0u64
+    while k < 4u64 {
+        if k < raw.len() {
+            let c = raw[k]
+            if k == 0u64 && c >= 97u8 && c <= 122u8 {
+                out.push_byte(c - 32u8)
+            } else {
+                out.push_byte(c)
+            }
+        } else {
+            out.push_byte(120u8) // 'x'
+        }
+        k = k + 1u64
+    }
+    // Guarantee at least one uppercase letter
+    let has_upper = false
+    let ov = out.view_of()
+    let u = 0u64
+    while u < ov.len() {
+        if ov[u] >= 65u8 && ov[u] <= 90u8 { has_upper = true; break }
+        u = u + 1u64
+    }
+    if !has_upper {
+        let fixed = std.bytes.Bytes.with_capacity(4u64)
+        fixed.push_byte(66u8) // 'B'
+        let m = 1u64
+        while m < ov.len() { fixed.push_byte(ov[m]); m = m + 1u64 }
+        return fixed.to_str() ?? "Bxxx"
+    }
+    out.to_str() ?? "Bxxx"
+}
+
+priv fn cid_json_array(plugin_id: str) -> str {
+    let cid = derive_vst3_cid(plugin_id)
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_byte(91u8) // '['
+    let i = 0u64
+    while i < 16u64 {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str("${cid[i]}")
+        i = i + 1u64
+    }
+    b.push_byte(93u8) // ']'
+    b.to_str() ?? "[]"
+}
+
+priv fn first_line_trimmed(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let start = 0u64
+    while start < b.len() && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start = start + 1u64
+    }
+    let end = start
+    while end < b.len() && b[end] != 10u8 && b[end] != 13u8 {
+        end = end + 1u64
+    }
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+        end = end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end { out.push_byte(b[i]); i = i + 1u64 }
+    out.to_str() ?? ""
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let sb = std.bytes.of_str(s)
+    if sb.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let i = sb.len()
+    while i < width { b.push_byte(32u8); i = i + 1u64 }
+    b.to_str() ?? s.clone()
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// Extract first `N.M.P` version triplet found in `s`.
+priv fn extract_semver_triplet(s: str) -> Option<(u32, u32, u32)> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        if is_digit(b[i]) && (i == 0u64 || !is_digit(b[i - 1u64])) {
+            let p = i
+            let a = 0u32
+            while p < n && is_digit(b[p]) { a = a * 10u32 + (b[p] - 48u8).to_u32(); p = p + 1u64 }
+            if p < n && b[p] == 46u8 {
+                p = p + 1u64
+                if p < n && is_digit(b[p]) {
+                    let mid = 0u32
+                    while p < n && is_digit(b[p]) { mid = mid * 10u32 + (b[p] - 48u8).to_u32(); p = p + 1u64 }
+                    if p < n && b[p] == 46u8 {
+                        p = p + 1u64
+                        if p < n && is_digit(b[p]) {
+                            let patch = 0u32
+                            while p < n && is_digit(b[p]) { patch = patch * 10u32 + (b[p] - 48u8).to_u32(); p = p + 1u64 }
+                            return .Some((a, mid, patch))
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_first_binary(cands: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let i = 0u64
+    while i < cands.len() {
+        let c = cands[i].trim()
+        if !c.is_empty() {
+            if c.contains("/") || c.contains("\\") {
+                if is_file(c) { return .Some(c.clone()) }
+            } else {
+                match which(c) {
+                    .Some(found) => return .Some(found)
+                    .None => {}
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn probe_cmd_combined(prog: str, args: [str]) -> (i32, str) needs { std.sys.Process } {
+    let (rc, out, err) = run_capture(prog, args, "", .None)
+    let ot = out.trim()
+    let et = err.trim()
+    if !ot.is_empty() { (rc, ot) } else { (rc, et) }
+}
+
+// ============================================================================
+// 2. `blood-dsp new` — Zero-FFI pure-Blood plugin scaffolder
+// ============================================================================
+
+priv fn scaffold_manifest_json(
+    archetype: str,
+    slug: str,
+    title: str,
+    vendor: str,
+    url: str,
+    has_gui: bool,
+) -> str {
+    let plugin_id = "com.example.${slug}"
+    let subt = auv2_subtype_from_slug(slug, title)
+    let cid = cid_json_array(plugin_id)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\n")
+    b.push_str("  \"vendor\": ${json_escape(vendor)},\n")
+    b.push_str("  \"url\": ${json_escape(url)},\n")
+    b.push_str("  \"email\": \"mailto:dev@example.com\",\n")
+    b.push_str("  \"license\": \"https://spdx.org/licenses/MIT\",\n")
+    b.push_str("  \"project_uri\": ${json_escape("https://example.com/projects/${slug}")},\n")
+    b.push_str("  \"project_name\": ${json_escape(title)},\n")
+    b.push_str("  \"version\": \"0.1.0\",\n")
+    b.push_str("  \"auv2_manufacturer\": \"BlDs\",\n")
+    b.push_str("  \"id\": ${json_escape(plugin_id)},\n")
+    b.push_str("  \"name\": ${json_escape(title)},\n")
+
+    if archetype == "fx" {
+        b.push_str("  \"desc\": ${json_escape("${title} stereo audio effect written in pure Blood DSP (zero-FFI)")},\n")
+        b.push_str("  \"vst3_features\": \"Fx|Tools\",\n")
+        b.push_str("  \"vst3_cid\": ${cid},\n")
+        b.push_str("  \"auv2_type\": \"aufx\",\n")
+        b.push_str("  \"auv2_subt\": \"${subt}\",\n")
+        b.push_str("  \"in_buses\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"in\", \"name\": \"Main Input\", \"channels\": 2, \"is_main\": true}\n")
+        b.push_str("  ],\n")
+        b.push_str("  \"out_buses\": [\n")
+        b.push_str("    {\"id\": 1, \"symbol\": \"out\", \"name\": \"Main Output\", \"channels\": 2, \"is_main\": true}\n")
+        b.push_str("  ],\n")
+        b.push_str("  \"has_note_in\": false,\n")
+        b.push_str("  \"has_note_out\": false,\n")
+        b.push_str("  \"clap_features\": [\"audio-effect\", \"stereo\"],\n")
+        b.push_str("  \"lv2_uri\": ${json_escape("https://example.com/plugins/${slug}")},\n")
+        b.push_str("  \"lv2_class\": \"lv2:UtilityPlugin\",\n")
+        b.push_str("  \"params\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"gain\", \"name\": \"Gain\", \"module\": \"Main\", \"min\": 0.0, \"max\": 2.0, \"default\": 1.0},\n")
+        b.push_str("    {\"id\": 1, \"symbol\": \"mix\", \"name\": \"Mix\", \"module\": \"Main\", \"min\": 0.0, \"max\": 100.0, \"default\": 100.0, \"units\": \"%\"}\n")
+        b.push_str("  ]")
+    } else if archetype == "synth" {
+        b.push_str("  \"desc\": ${json_escape("${title} synthesizer written in pure Blood DSP (zero-FFI)")},\n")
+        b.push_str("  \"vst3_features\": \"Instrument|Synth\",\n")
+        b.push_str("  \"vst3_cid\": ${cid},\n")
+        b.push_str("  \"auv2_type\": \"aumu\",\n")
+        b.push_str("  \"auv2_subt\": \"${subt}\",\n")
+        b.push_str("  \"in_buses\": [],\n")
+        b.push_str("  \"out_buses\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"out\", \"name\": \"Main Output\", \"channels\": 2, \"is_main\": true}\n")
+        b.push_str("  ],\n")
+        b.push_str("  \"has_note_in\": true,\n")
+        b.push_str("  \"has_note_out\": false,\n")
+        b.push_str("  \"clap_features\": [\"instrument\", \"synthesizer\", \"stereo\"],\n")
+        b.push_str("  \"lv2_uri\": ${json_escape("https://example.com/plugins/${slug}")},\n")
+        b.push_str("  \"lv2_class\": \"lv2:InstrumentPlugin\",\n")
+        b.push_str("  \"voice_count\": 1,\n")
+        b.push_str("  \"params\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"cutoff\", \"name\": \"Cutoff\", \"module\": \"Filter\", \"min\": 100.0, \"max\": 12000.0, \"default\": 2400.0, \"units\": \"Hz\"},\n")
+        b.push_str("    {\"id\": 1, \"symbol\": \"gain\", \"name\": \"Output\", \"module\": \"Out\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5}\n")
+        b.push_str("  ]")
+    } else if archetype == "midi-fx" {
+        b.push_str("  \"desc\": ${json_escape("${title} MIDI note effect written in pure Blood DSP (zero-FFI)")},\n")
+        b.push_str("  \"vst3_features\": \"Fx|Tools\",\n")
+        b.push_str("  \"vst3_cid\": ${cid},\n")
+        b.push_str("  \"auv2_type\": \"aumi\",\n")
+        b.push_str("  \"auv2_subt\": \"${subt}\",\n")
+        b.push_str("  \"in_buses\": [],\n")
+        b.push_str("  \"out_buses\": [],\n")
+        b.push_str("  \"has_note_in\": true,\n")
+        b.push_str("  \"has_note_out\": true,\n")
+        b.push_str("  \"clap_features\": [\"note-effect\", \"utility\"],\n")
+        b.push_str("  \"lv2_uri\": ${json_escape("https://example.com/plugins/${slug}")},\n")
+        b.push_str("  \"lv2_class\": \"lv2:UtilityPlugin\",\n")
+        b.push_str("  \"params\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"transpose\", \"name\": \"Transpose\", \"module\": \"MIDI\", \"min\": -24.0, \"max\": 24.0, \"default\": 0.0, \"stepped\": true, \"units\": \"st\"},\n")
+        b.push_str("    {\"id\": 1, \"symbol\": \"velocity\", \"name\": \"Velocity\", \"module\": \"MIDI\", \"min\": 0.0, \"max\": 200.0, \"default\": 100.0, \"units\": \"%\"}\n")
+        b.push_str("  ]")
+    } else {
+        b.push_str("  \"desc\": ${json_escape("${title} hardware synth editor & MIDI CC controller written in pure Blood DSP (zero-FFI)")},\n")
+        b.push_str("  \"vst3_features\": \"Instrument|Synth\",\n")
+        b.push_str("  \"vst3_cid\": ${cid},\n")
+        b.push_str("  \"auv2_type\": \"aumu\",\n")
+        b.push_str("  \"auv2_subt\": \"${subt}\",\n")
+        b.push_str("  \"in_buses\": [],\n")
+        b.push_str("  \"out_buses\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"out\", \"name\": \"Preview Output\", \"channels\": 2, \"is_main\": true}\n")
+        b.push_str("  ],\n")
+        b.push_str("  \"has_note_in\": true,\n")
+        b.push_str("  \"has_note_out\": true,\n")
+        b.push_str("  \"clap_features\": [\"instrument\", \"synthesizer\", \"utility\", \"stereo\"],\n")
+        b.push_str("  \"lv2_uri\": ${json_escape("https://example.com/plugins/${slug}")},\n")
+        b.push_str("  \"lv2_class\": \"lv2:InstrumentPlugin\",\n")
+        b.push_str("  \"voice_count\": 1,\n")
+        b.push_str("  \"params\": [\n")
+        b.push_str("    {\"id\": 0, \"symbol\": \"cutoff_cc\", \"name\": \"Cutoff CC\", \"module\": \"Synth\", \"min\": 0.0, \"max\": 127.0, \"default\": 64.0, \"stepped\": true},\n")
+        b.push_str("    {\"id\": 1, \"symbol\": \"res_cc\", \"name\": \"Resonance CC\", \"module\": \"Synth\", \"min\": 0.0, \"max\": 127.0, \"default\": 32.0, \"stepped\": true},\n")
+        b.push_str("    {\"id\": 2, \"symbol\": \"preview_gain\", \"name\": \"Preview\", \"module\": \"Out\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.0}\n")
+        b.push_str("  ]")
+    }
+
+    if has_gui {
+        b.push_str(",\n  \"has_gui\": true,\n")
+        b.push_str("  \"gui\": {\"width\": 520, \"height\": 280}\n")
+    } else {
+        b.push_str("\n")
+    }
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+priv fn push_shared_gui_hooks(mut b: std.bytes.Bytes, slug: str, title: str) {
+    b.push_str("\npub fn ${title}Shared.gui_build_canvas(mut s: ${title}Shared) -> bool {\n")
+    b.push_str("    if s.ui.len() == 0u64 { s.ui.push(${slug}.ui.${title}UiState.new()) }\n")
+    b.push_str("    s.ui[0].build_canvas(s.store)\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Shared.gui_pointer(\n")
+    b.push_str("    mut s: ${title}Shared,\n")
+    b.push_str("    kind: u32,\n")
+    b.push_str("    x: f32,\n")
+    b.push_str("    y: f32,\n")
+    b.push_str("    delta: f32,\n")
+    b.push_str("    modifiers: u32,\n")
+    b.push_str(") {\n")
+    b.push_str("    if s.ui.len() == 0u64 { s.ui.push(${slug}.ui.${title}UiState.new()) }\n")
+    b.push_str("    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Shared.gui_key(\n")
+    b.push_str("    mut s: ${title}Shared,\n")
+    b.push_str("    kind: u32,\n")
+    b.push_str("    codepoint: u32,\n")
+    b.push_str("    modifiers: u32,\n")
+    b.push_str(") -> bool {\n")
+    b.push_str("    if s.ui.len() == 0u64 { s.ui.push(${slug}.ui.${title}UiState.new()) }\n")
+    b.push_str("    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)\n")
+    b.push_str("}\n")
+}
+
+priv fn scaffold_dsp_source(archetype: str, slug: str, title: str, has_gui: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(6144u64)
+    let sh_fields = if has_gui {
+        "    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n    pub ui: Vec<${slug}.ui.${title}UiState>\n"
+    } else {
+        "    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n"
+    }
+    let sh_init = if has_gui {
+        "    let sh = ${title}Shared { store: std.sync.Shared.share(st), ui: Vec.new<${slug}.ui.${title}UiState>() }\n"
+    } else {
+        "    let sh = ${title}Shared { store: std.sync.Shared.share(st) }\n"
+    }
+    let sh_destroy = if has_gui {
+        "pub fn ${title}Shared.destroy(move s: ${title}Shared) {\n    let ${title}Shared { store, ui } = move s\n    store.release()\n    let _ = move ui\n}\n"
+    } else {
+        "pub fn ${title}Shared.destroy(move s: ${title}Shared) {\n    let ${title}Shared { store } = move s\n    store.release()\n}\n"
+    }
+
+    if archetype == "fx" {
+        b.push_str("namespace ${slug}\n\n")
+        b.push_str("// Pure `caps: []` Blood DSP stereo FX — zero FFI boilerplate!\n")
+        b.push_str("// Bundle directly with `blood-dsp bundle <this_dir>`.\n\n")
+        b.push_str("pub const PARAM_GAIN: u32 = 0u32\n")
+        b.push_str("pub const PARAM_MIX: u32 = 1u32\n")
+        b.push_str("pub const PARAM_COUNT: u32 = 2u32\n")
+        b.push_str("pub const STATE_SCHEMA_VER: u32 = 1u32\n\n")
+        b.push_str("pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {\n")
+        b.push_str("    if id == PARAM_GAIN {\n")
+        b.push_str("        return blood_dsp_params.spec.ParamSpec.linear(0u32, \"gain\", \"Gain\", \"Main\", 0.0, 2.0, 1.0, blood_dsp_params.spec.UnitKind.None)\n")
+        b.push_str("    }\n")
+        b.push_str("    blood_dsp_params.spec.ParamSpec.linear(1u32, \"mix\", \"Mix\", \"Main\", 0.0, 100.0, 100.0, blood_dsp_params.spec.UnitKind.Percent)\n")
+        b.push_str("}\n\n")
+        b.push_str("pub linear struct ${title}Shared {\n${sh_fields}}\n\n")
+        b.push_str("pub linear struct ${title}Audio {\n")
+        b.push_str("    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n")
+        b.push_str("    pub last_gen: u64\n")
+        b.push_str("    pub sample_rate: f64\n")
+        b.push_str("    pub gain: f32\n")
+        b.push_str("    pub mix: f32\n")
+        b.push_str("    pub scratch_l: Vec<f32>\n")
+        b.push_str("    pub scratch_r: Vec<f32>\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn create_pair() -> (${title}Shared, ${title}Audio) {\n")
+        b.push_str("    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())\n")
+        b.push_str("    let i = 0u32\n")
+        b.push_str("    while i < PARAM_COUNT {\n")
+        b.push_str("        let spec = param_spec_of(i)\n")
+        b.push_str("        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()\n")
+        b.push_str("        store.set_normalized_from(i.to_u64(), norm, .StateRestore)\n")
+        b.push_str("        i = i + 1u32\n")
+        b.push_str("    }\n")
+        b.push_str("    let st = std.sync.Shared.new(move store)\n")
+        b.push_str(sh_init)
+        b.push_str("    let au = ${title}Audio {\n")
+        b.push_str("        store: .Some(move st)\n")
+        b.push_str("        last_gen: 0u64\n")
+        b.push_str("        sample_rate: 48000.0\n")
+        b.push_str("        gain: 1.0f32\n")
+        b.push_str("        mix: 1.0f32\n")
+        b.push_str("        scratch_l: Vec.filled<f32>(4096u64, 0.0f32)\n")
+        b.push_str("        scratch_r: Vec.filled<f32>(4096u64, 0.0f32)\n")
+        b.push_str("    }\n")
+        b.push_str("    (move sh, move au)\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.empty_sentinel() -> ${title}Audio {\n")
+        b.push_str("    ${title}Audio {\n")
+        b.push_str("        store: .None\n")
+        b.push_str("        last_gen: 0u64\n")
+        b.push_str("        sample_rate: 48000.0\n")
+        b.push_str("        gain: 1.0f32\n")
+        b.push_str("        mix: 1.0f32\n")
+        b.push_str("        scratch_l: Vec.new<f32>()\n")
+        b.push_str("        scratch_r: Vec.new<f32>()\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str(sh_destroy)
+        if has_gui { push_shared_gui_hooks(mut b, slug, title) }
+        b.push_str("\npub fn ${title}Audio.destroy(move a: ${title}Audio) {\n")
+        b.push_str("    let ${title}Audio { store, last_gen: _, sample_rate: _, gain: _, mix: _, scratch_l, scratch_r } = move a\n")
+        b.push_str("    match move store { .Some(s) => s.release(), .None => {} }\n")
+        b.push_str("    let _ = move scratch_l\n")
+        b.push_str("    let _ = move scratch_r\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.prepare(mut a: ${title}Audio, sample_rate: f64, max_block: u32) {\n")
+        b.push_str("    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }\n")
+        b.push_str("    let cap = if max_block > 4096u32 { max_block.to_u64() } else { 4096u64 }\n")
+        b.push_str("    if a.scratch_l.len() < cap {\n")
+        b.push_str("        a.scratch_l = Vec.filled<f32>(cap, 0.0f32)\n")
+        b.push_str("        a.scratch_r = Vec.filled<f32>(cap, 0.0f32)\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.reset(mut a: ${title}Audio) {\n")
+        b.push_str("    let _ = a\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.set_param(mut a: ${title}Audio, id: u32, plain: f64) {\n")
+        b.push_str("    if id == PARAM_GAIN {\n")
+        b.push_str("        a.gain = blood_dsp_core.math.clamp_f64(plain, 0.0, 2.0).to_f32()\n")
+        b.push_str("    } else if id == PARAM_MIX {\n")
+        b.push_str("        a.mix = (blood_dsp_core.math.clamp_f64(plain, 0.0, 100.0) * 0.01).to_f32()\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str("@budget(max_heap_allocs: 0, max_buffer_copies: 0)\n")
+        b.push_str("pub fn ${title}Audio.process_stereo(a: ${title}Audio, in_l: f32, in_r: f32) -> (f32, f32) {\n")
+        b.push_str("    let dry = 1.0f32 - a.mix\n")
+        b.push_str("    let wl = blood_dsp_core.math.flush_denormal_f32(in_l * a.gain)\n")
+        b.push_str("    let wr = blood_dsp_core.math.flush_denormal_f32(in_r * a.gain)\n")
+        b.push_str("    let yl = blood_dsp_core.math.safe_output_f32(in_l * dry + wl * a.mix, 4.0f32)\n")
+        b.push_str("    let yr = blood_dsp_core.math.safe_output_f32(in_r * dry + wr * a.mix, 4.0f32)\n")
+        b.push_str("    (yl, yr)\n")
+        b.push_str("}\n")
+        return b.to_str() ?? ""
+    }
+
+    if archetype == "synth" {
+        b.push_str("namespace ${slug}\n\n")
+        b.push_str("// Pure `caps: []` Blood DSP stereo synthesizer — zero FFI boilerplate!\n")
+        b.push_str("// Bundle directly with `blood-dsp bundle <this_dir>`.\n\n")
+        b.push_str("pub const PARAM_CUTOFF: u32 = 0u32\n")
+        b.push_str("pub const PARAM_GAIN: u32 = 1u32\n")
+        b.push_str("pub const PARAM_COUNT: u32 = 2u32\n")
+        b.push_str("pub const STATE_SCHEMA_VER: u32 = 1u32\n\n")
+        b.push_str("pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {\n")
+        b.push_str("    if id == PARAM_CUTOFF {\n")
+        b.push_str("        return blood_dsp_params.spec.ParamSpec.linear(0u32, \"cutoff\", \"Cutoff\", \"Filter\", 100.0, 12000.0, 2400.0, blood_dsp_params.spec.UnitKind.Hertz)\n")
+        b.push_str("    }\n")
+        b.push_str("    blood_dsp_params.spec.ParamSpec.linear(1u32, \"gain\", \"Output\", \"Out\", 0.0, 1.0, 0.5, blood_dsp_params.spec.UnitKind.None)\n")
+        b.push_str("}\n\n")
+        b.push_str("pub linear struct ${title}Shared {\n${sh_fields}}\n\n")
+        b.push_str("pub linear struct ${title}Audio {\n")
+        b.push_str("    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n")
+        b.push_str("    pub last_gen: u64\n")
+        b.push_str("    pub sample_rate: f64\n")
+        b.push_str("    pub cutoff_hz: f32\n")
+        b.push_str("    pub gain: f32\n")
+        b.push_str("    pub phase: f32\n")
+        b.push_str("    pub freq_hz: f32\n")
+        b.push_str("    pub active_key: i32\n")
+        b.push_str("    pub gate: bool\n")
+        b.push_str("    pub velocity: f32\n")
+        b.push_str("    pub env: f32\n")
+        b.push_str("    pub lp_state: f32\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn create_pair() -> (${title}Shared, ${title}Audio) {\n")
+        b.push_str("    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())\n")
+        b.push_str("    let i = 0u32\n")
+        b.push_str("    while i < PARAM_COUNT {\n")
+        b.push_str("        let spec = param_spec_of(i)\n")
+        b.push_str("        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()\n")
+        b.push_str("        store.set_normalized_from(i.to_u64(), norm, .StateRestore)\n")
+        b.push_str("        i = i + 1u32\n")
+        b.push_str("    }\n")
+        b.push_str("    let st = std.sync.Shared.new(move store)\n")
+        b.push_str(sh_init)
+        b.push_str("    let au = ${title}Audio {\n")
+        b.push_str("        store: .Some(move st)\n")
+        b.push_str("        last_gen: 0u64\n")
+        b.push_str("        sample_rate: 48000.0\n")
+        b.push_str("        cutoff_hz: 2400.0f32\n")
+        b.push_str("        gain: 0.5f32\n")
+        b.push_str("        phase: 0.0f32\n")
+        b.push_str("        freq_hz: 261.6256f32\n")
+        b.push_str("        active_key: -1i32\n")
+        b.push_str("        gate: false\n")
+        b.push_str("        velocity: 0.0f32\n")
+        b.push_str("        env: 0.0f32\n")
+        b.push_str("        lp_state: 0.0f32\n")
+        b.push_str("    }\n")
+        b.push_str("    (move sh, move au)\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.empty_sentinel() -> ${title}Audio {\n")
+        b.push_str("    ${title}Audio {\n")
+        b.push_str("        store: .None\n")
+        b.push_str("        last_gen: 0u64\n")
+        b.push_str("        sample_rate: 48000.0\n")
+        b.push_str("        cutoff_hz: 2400.0f32\n")
+        b.push_str("        gain: 0.5f32\n")
+        b.push_str("        phase: 0.0f32\n")
+        b.push_str("        freq_hz: 261.6256f32\n")
+        b.push_str("        active_key: -1i32\n")
+        b.push_str("        gate: false\n")
+        b.push_str("        velocity: 0.0f32\n")
+        b.push_str("        env: 0.0f32\n")
+        b.push_str("        lp_state: 0.0f32\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str(sh_destroy)
+        if has_gui { push_shared_gui_hooks(mut b, slug, title) }
+        b.push_str("\npub fn ${title}Audio.destroy(move a: ${title}Audio) {\n")
+        b.push_str("    let ${title}Audio {\n")
+        b.push_str("        store, last_gen: _, sample_rate: _, cutoff_hz: _, gain: _,\n")
+        b.push_str("        phase: _, freq_hz: _, active_key: _, gate: _, velocity: _, env: _, lp_state: _\n")
+        b.push_str("    } = move a\n")
+        b.push_str("    match move store { .Some(s) => s.release(), .None => {} }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.prepare(mut a: ${title}Audio, sample_rate: f64) {\n")
+        b.push_str("    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.reset(mut a: ${title}Audio) {\n")
+        b.push_str("    a.phase = 0.0f32\n")
+        b.push_str("    a.active_key = -1i32\n")
+        b.push_str("    a.gate = false\n")
+        b.push_str("    a.env = 0.0f32\n")
+        b.push_str("    a.lp_state = 0.0f32\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.set_param(mut a: ${title}Audio, id: u32, plain: f64) {\n")
+        b.push_str("    if id == PARAM_CUTOFF {\n")
+        b.push_str("        a.cutoff_hz = blood_dsp_core.math.clamp_f64(plain, 100.0, 12000.0).to_f32()\n")
+        b.push_str("    } else if id == PARAM_GAIN {\n")
+        b.push_str("        a.gain = blood_dsp_core.math.clamp_f64(plain, 0.0, 1.0).to_f32()\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.note_on(mut a: ${title}Audio, _ch: u8, key: u8, vel: f32) {\n")
+        b.push_str("    a.active_key = key.to_i32()\n")
+        b.push_str("    a.freq_hz = blood_dsp_core.math.midi_note_to_hz_f64(key.to_f64()).to_f32()\n")
+        b.push_str("    a.velocity = blood_dsp_core.math.clamp_f32(vel, 0.05f32, 1.0f32)\n")
+        b.push_str("    a.gate = true\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.note_off(mut a: ${title}Audio, _ch: u8, key: u8) {\n")
+        b.push_str("    if a.active_key == key.to_i32() {\n")
+        b.push_str("        a.gate = false\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.all_notes_off(mut a: ${title}Audio) {\n")
+        b.push_str("    a.gate = false\n")
+        b.push_str("    a.active_key = -1i32\n")
+        b.push_str("}\n\n")
+        b.push_str("@budget(max_heap_allocs: 0, max_buffer_copies: 0)\n")
+        b.push_str("pub fn ${title}Audio.render_stereo(mut a: ${title}Audio) -> (f32, f32) {\n")
+        b.push_str("    let target = if a.gate { a.velocity } else { 0.0f32 }\n")
+        b.push_str("    let rate = if a.gate { 0.008f32 } else { 0.0008f32 }\n")
+        b.push_str("    a.env = blood_dsp_core.math.flush_denormal_f32(a.env + (target - a.env) * rate)\n")
+        b.push_str("    if a.env <= 0.00001f32 && !a.gate {\n")
+        b.push_str("        a.env = 0.0f32\n")
+        b.push_str("        a.lp_state = 0.0f32\n")
+        b.push_str("        return (0.0f32, 0.0f32)\n")
+        b.push_str("    }\n")
+        b.push_str("    let sr = if a.sample_rate > 1000.0 { a.sample_rate.to_f32() } else { 48000.0f32 }\n")
+        b.push_str("    let dt = blood_dsp_core.math.clamp_f32(a.freq_hz / sr, 0.0001f32, 0.45f32)\n")
+        b.push_str("    let saw = 2.0f32 * a.phase - 1.0f32 - blood_dsp_core.math.poly_blep_f32(a.phase, dt)\n")
+        b.push_str("    a.phase = a.phase + dt\n")
+        b.push_str("    if a.phase >= 1.0f32 { a.phase = a.phase - 1.0f32 }\n")
+        b.push_str("    let alpha = blood_dsp_core.math.clamp_f32((6.2831853f32 * a.cutoff_hz) / (6.2831853f32 * a.cutoff_hz + sr), 0.002f32, 0.95f32)\n")
+        b.push_str("    a.lp_state = blood_dsp_core.math.flush_denormal_f32(a.lp_state + alpha * (saw - a.lp_state))\n")
+        b.push_str("    let y = blood_dsp_core.math.safe_output_f32(a.lp_state * a.env * a.gain, 2.0f32)\n")
+        b.push_str("    (y, y)\n")
+        b.push_str("}\n")
+        return b.to_str() ?? ""
+    }
+
+    if archetype == "midi-fx" {
+        b.push_str("namespace ${slug}\n\n")
+        b.push_str("// Pure `caps: []` Blood DSP 0->0 MIDI note effect — zero FFI boilerplate!\n")
+        b.push_str("// Bundle directly with `blood-dsp bundle <this_dir>`.\n\n")
+        b.push_str("pub const PARAM_TRANSPOSE: u32 = 0u32\n")
+        b.push_str("pub const PARAM_VELOCITY: u32 = 1u32\n")
+        b.push_str("pub const PARAM_COUNT: u32 = 2u32\n")
+        b.push_str("pub const STATE_SCHEMA_VER: u32 = 1u32\n\n")
+        b.push_str("@derive(Copy, Eq)\n")
+        b.push_str("pub struct MidiOutSlot {\n")
+        b.push_str("    pub offset: u32\n")
+        b.push_str("    pub status: u8\n")
+        b.push_str("    pub d1: u8\n")
+        b.push_str("    pub d2: u8\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {\n")
+        b.push_str("    if id == PARAM_TRANSPOSE {\n")
+        b.push_str("        let s = blood_dsp_params.spec.ParamSpec.linear(0u32, \"transpose\", \"Transpose\", \"MIDI\", -24.0, 24.0, 0.0, blood_dsp_params.spec.UnitKind.Semitones)\n")
+        b.push_str("        s.scale = .Stepped\n")
+        b.push_str("        s.decimals = 0u8\n")
+        b.push_str("        return s\n")
+        b.push_str("    }\n")
+        b.push_str("    blood_dsp_params.spec.ParamSpec.linear(1u32, \"velocity\", \"Velocity\", \"MIDI\", 0.0, 200.0, 100.0, blood_dsp_params.spec.UnitKind.Percent)\n")
+        b.push_str("}\n\n")
+        b.push_str("pub linear struct ${title}Shared {\n${sh_fields}}\n\n")
+        b.push_str("pub linear struct ${title}Audio {\n")
+        b.push_str("    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n")
+        b.push_str("    pub last_gen: u64\n")
+        b.push_str("    pub sample_rate: f64\n")
+        b.push_str("    pub transpose: i32\n")
+        b.push_str("    pub vel_scale: f32\n")
+        b.push_str("    pub out_q: [MidiOutSlot; 64]\n")
+        b.push_str("    pub out_head: u64\n")
+        b.push_str("    pub out_count: u64\n")
+        b.push_str("}\n\n")
+        b.push_str("priv fn empty_slot() -> MidiOutSlot {\n")
+        b.push_str("    MidiOutSlot { offset: 0u32, status: 0u8, d1: 0u8, d2: 0u8 }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn create_pair() -> (${title}Shared, ${title}Audio) {\n")
+        b.push_str("    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())\n")
+        b.push_str("    let i = 0u32\n")
+        b.push_str("    while i < PARAM_COUNT {\n")
+        b.push_str("        let spec = param_spec_of(i)\n")
+        b.push_str("        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()\n")
+        b.push_str("        store.set_normalized_from(i.to_u64(), norm, .StateRestore)\n")
+        b.push_str("        i = i + 1u32\n")
+        b.push_str("    }\n")
+        b.push_str("    let st = std.sync.Shared.new(move store)\n")
+        b.push_str(sh_init)
+        b.push_str("    let au = ${title}Audio {\n")
+        b.push_str("        store: .Some(move st)\n")
+        b.push_str("        last_gen: 0u64\n")
+        b.push_str("        sample_rate: 48000.0\n")
+        b.push_str("        transpose: 0i32\n")
+        b.push_str("        vel_scale: 1.0f32\n")
+        b.push_str("        out_q: [empty_slot(); 64]\n")
+        b.push_str("        out_head: 0u64\n")
+        b.push_str("        out_count: 0u64\n")
+        b.push_str("    }\n")
+        b.push_str("    (move sh, move au)\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.empty_sentinel() -> ${title}Audio {\n")
+        b.push_str("    ${title}Audio {\n")
+        b.push_str("        store: .None\n")
+        b.push_str("        last_gen: 0u64\n")
+        b.push_str("        sample_rate: 48000.0\n")
+        b.push_str("        transpose: 0i32\n")
+        b.push_str("        vel_scale: 1.0f32\n")
+        b.push_str("        out_q: [empty_slot(); 64]\n")
+        b.push_str("        out_head: 0u64\n")
+        b.push_str("        out_count: 0u64\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str(sh_destroy)
+        if has_gui { push_shared_gui_hooks(mut b, slug, title) }
+        b.push_str("\npub fn ${title}Audio.destroy(move a: ${title}Audio) {\n")
+        b.push_str("    let ${title}Audio { store, last_gen: _, sample_rate: _, transpose: _, vel_scale: _, out_q: _, out_head: _, out_count: _ } = move a\n")
+        b.push_str("    match move store { .Some(s) => s.release(), .None => {} }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.prepare(mut a: ${title}Audio, sample_rate: f64) {\n")
+        b.push_str("    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.reset(mut a: ${title}Audio) {\n")
+        b.push_str("    a.out_head = 0u64\n")
+        b.push_str("    a.out_count = 0u64\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.set_param(mut a: ${title}Audio, id: u32, plain: f64) {\n")
+        b.push_str("    if id == PARAM_TRANSPOSE {\n")
+        b.push_str("        a.transpose = std.f64.round(blood_dsp_core.math.clamp_f64(plain, -24.0, 24.0)).to_i32()\n")
+        b.push_str("    } else if id == PARAM_VELOCITY {\n")
+        b.push_str("        a.vel_scale = (blood_dsp_core.math.clamp_f64(plain, 0.0, 200.0) * 0.01).to_f32()\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str("priv fn enqueue_midi(mut a: ${title}Audio, offset: u32, status: u8, d1: u8, d2: u8) {\n")
+        b.push_str("    if a.out_count >= 64u64 { return }\n")
+        b.push_str("    let idx = (a.out_head + a.out_count) & 63u64\n")
+        b.push_str("    a.out_q[idx] = MidiOutSlot { offset, status, d1, d2 }\n")
+        b.push_str("    a.out_count = a.out_count + 1u64\n")
+        b.push_str("}\n\n")
+        b.push_str("@budget(max_heap_allocs: 0, max_buffer_copies: 0)\n")
+        b.push_str("pub fn ${title}Audio.on_midi1(mut a: ${title}Audio, sample_offset: u32, status: u8, d1: u8, d2: u8) {\n")
+        b.push_str("    let hi = status & 0xF0u8\n")
+        b.push_str("    if hi == 0x90u8 || hi == 0x80u8 {\n")
+        b.push_str("        let k = (d1 & 0x7Fu8).to_i32() + a.transpose\n")
+        b.push_str("        let kc = if k < 0i32 { 0u8 } else if k > 127i32 { 127u8 } else { k.to_u8() }\n")
+        b.push_str("        let v = if hi == 0x90u8 && d2 > 0u8 {\n")
+        b.push_str("            blood_dsp_core.math.clamp_f32(d2.to_f32() * a.vel_scale, 1.0f32, 127.0f32).to_u8()\n")
+        b.push_str("        } else {\n")
+        b.push_str("            d2\n")
+        b.push_str("        }\n")
+        b.push_str("        enqueue_midi(mut a, sample_offset, status, kc, v)\n")
+        b.push_str("    } else {\n")
+        b.push_str("        enqueue_midi(mut a, sample_offset, status, d1, d2)\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.tick_midi(mut a: ${title}Audio, _frames: u32) {\n")
+        b.push_str("    let _ = a\n")
+        b.push_str("}\n\n")
+        b.push_str("pub fn ${title}Audio.pop_midi_out(mut a: ${title}Audio) -> Option<(u32, u8, u8, u8)> {\n")
+        b.push_str("    if a.out_count == 0u64 { return .None }\n")
+        b.push_str("    let item = a.out_q[a.out_head]\n")
+        b.push_str("    a.out_head = (a.out_head + 1u64) & 63u64\n")
+        b.push_str("    a.out_count = a.out_count - 1u64\n")
+        b.push_str("    .Some((item.offset, item.status, item.d1, item.d2))\n")
+        b.push_str("}\n")
+        return b.to_str() ?? ""
+    }
+
+    // archetype == "hw-editor"
+    b.push_str("namespace ${slug}\n\n")
+    b.push_str("// Pure `caps: []` Blood DSP hardware synth editor & MIDI controller — zero FFI boilerplate!\n")
+    b.push_str("// Bundle directly with `blood-dsp bundle <this_dir>`.\n\n")
+    b.push_str("pub const PARAM_CUTOFF_CC: u32 = 0u32\n")
+    b.push_str("pub const PARAM_RES_CC: u32 = 1u32\n")
+    b.push_str("pub const PARAM_PREVIEW: u32 = 2u32\n")
+    b.push_str("pub const PARAM_COUNT: u32 = 3u32\n")
+    b.push_str("pub const STATE_SCHEMA_VER: u32 = 1u32\n\n")
+    b.push_str("@derive(Copy, Eq)\n")
+    b.push_str("pub struct MidiOutSlot {\n")
+    b.push_str("    pub offset: u32\n")
+    b.push_str("    pub status: u8\n")
+    b.push_str("    pub d1: u8\n")
+    b.push_str("    pub d2: u8\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {\n")
+    b.push_str("    if id == PARAM_CUTOFF_CC {\n")
+    b.push_str("        let s = blood_dsp_params.spec.ParamSpec.linear(0u32, \"cutoff_cc\", \"Cutoff CC\", \"Synth\", 0.0, 127.0, 64.0, blood_dsp_params.spec.UnitKind.None)\n")
+    b.push_str("        s.scale = .Stepped; s.decimals = 0u8\n")
+    b.push_str("        return s\n")
+    b.push_str("    }\n")
+    b.push_str("    if id == PARAM_RES_CC {\n")
+    b.push_str("        let s = blood_dsp_params.spec.ParamSpec.linear(1u32, \"res_cc\", \"Resonance CC\", \"Synth\", 0.0, 127.0, 32.0, blood_dsp_params.spec.UnitKind.None)\n")
+    b.push_str("        s.scale = .Stepped; s.decimals = 0u8\n")
+    b.push_str("        return s\n")
+    b.push_str("    }\n")
+    b.push_str("    blood_dsp_params.spec.ParamSpec.linear(2u32, \"preview_gain\", \"Preview\", \"Out\", 0.0, 1.0, 0.0, blood_dsp_params.spec.UnitKind.None)\n")
+    b.push_str("}\n\n")
+    b.push_str("pub linear struct ${title}Shared {\n${sh_fields}}\n\n")
+    b.push_str("pub linear struct ${title}Audio {\n")
+    b.push_str("    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n")
+    b.push_str("    pub last_gen: u64\n")
+    b.push_str("    pub sample_rate: f64\n")
+    b.push_str("    pub cutoff_cc: u8\n")
+    b.push_str("    pub res_cc: u8\n")
+    b.push_str("    pub preview_gain: f32\n")
+    b.push_str("    pub phase: f32\n")
+    b.push_str("    pub freq_hz: f32\n")
+    b.push_str("    pub active_key: i32\n")
+    b.push_str("    pub gate: bool\n")
+    b.push_str("    pub env: f32\n")
+    b.push_str("    pub lp_state: f32\n")
+    b.push_str("    pub out_q: [MidiOutSlot; 64]\n")
+    b.push_str("    pub out_head: u64\n")
+    b.push_str("    pub out_count: u64\n")
+    b.push_str("}\n\n")
+    b.push_str("priv fn empty_slot() -> MidiOutSlot {\n")
+    b.push_str("    MidiOutSlot { offset: 0u32, status: 0u8, d1: 0u8, d2: 0u8 }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn create_pair() -> (${title}Shared, ${title}Audio) {\n")
+    b.push_str("    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())\n")
+    b.push_str("    let i = 0u32\n")
+    b.push_str("    while i < PARAM_COUNT {\n")
+    b.push_str("        let spec = param_spec_of(i)\n")
+    b.push_str("        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()\n")
+    b.push_str("        store.set_normalized_from(i.to_u64(), norm, .StateRestore)\n")
+    b.push_str("        i = i + 1u32\n")
+    b.push_str("    }\n")
+    b.push_str("    let st = std.sync.Shared.new(move store)\n")
+    b.push_str(sh_init)
+    b.push_str("    let au = ${title}Audio {\n")
+    b.push_str("        store: .Some(move st)\n")
+    b.push_str("        last_gen: 0u64\n")
+    b.push_str("        sample_rate: 48000.0\n")
+    b.push_str("        cutoff_cc: 64u8\n")
+    b.push_str("        res_cc: 32u8\n")
+    b.push_str("        preview_gain: 0.0f32\n")
+    b.push_str("        phase: 0.0f32\n")
+    b.push_str("        freq_hz: 261.6256f32\n")
+    b.push_str("        active_key: -1i32\n")
+    b.push_str("        gate: false\n")
+    b.push_str("        env: 0.0f32\n")
+    b.push_str("        lp_state: 0.0f32\n")
+    b.push_str("        out_q: [empty_slot(); 64]\n")
+    b.push_str("        out_head: 0u64\n")
+    b.push_str("        out_count: 0u64\n")
+    b.push_str("    }\n")
+    b.push_str("    (move sh, move au)\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.empty_sentinel() -> ${title}Audio {\n")
+    b.push_str("    ${title}Audio {\n")
+    b.push_str("        store: .None\n")
+    b.push_str("        last_gen: 0u64\n")
+    b.push_str("        sample_rate: 48000.0\n")
+    b.push_str("        cutoff_cc: 64u8\n")
+    b.push_str("        res_cc: 32u8\n")
+    b.push_str("        preview_gain: 0.0f32\n")
+    b.push_str("        phase: 0.0f32\n")
+    b.push_str("        freq_hz: 261.6256f32\n")
+    b.push_str("        active_key: -1i32\n")
+    b.push_str("        gate: false\n")
+    b.push_str("        env: 0.0f32\n")
+    b.push_str("        lp_state: 0.0f32\n")
+    b.push_str("        out_q: [empty_slot(); 64]\n")
+    b.push_str("        out_head: 0u64\n")
+    b.push_str("        out_count: 0u64\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str(sh_destroy)
+    if has_gui { push_shared_gui_hooks(mut b, slug, title) }
+    b.push_str("\npub fn ${title}Audio.destroy(move a: ${title}Audio) {\n")
+    b.push_str("    let ${title}Audio {\n")
+    b.push_str("        store, last_gen: _, sample_rate: _, cutoff_cc: _, res_cc: _, preview_gain: _,\n")
+    b.push_str("        phase: _, freq_hz: _, active_key: _, gate: _, env: _, lp_state: _,\n")
+    b.push_str("        out_q: _, out_head: _, out_count: _\n")
+    b.push_str("    } = move a\n")
+    b.push_str("    match move store { .Some(s) => s.release(), .None => {} }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.prepare(mut a: ${title}Audio, sample_rate: f64) {\n")
+    b.push_str("    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.reset(mut a: ${title}Audio) {\n")
+    b.push_str("    a.phase = 0.0f32\n")
+    b.push_str("    a.active_key = -1i32\n")
+    b.push_str("    a.gate = false\n")
+    b.push_str("    a.env = 0.0f32\n")
+    b.push_str("    a.lp_state = 0.0f32\n")
+    b.push_str("    a.out_head = 0u64\n")
+    b.push_str("    a.out_count = 0u64\n")
+    b.push_str("}\n\n")
+    b.push_str("priv fn enqueue_midi(mut a: ${title}Audio, offset: u32, status: u8, d1: u8, d2: u8) {\n")
+    b.push_str("    if a.out_count >= 64u64 { return }\n")
+    b.push_str("    let idx = (a.out_head + a.out_count) & 63u64\n")
+    b.push_str("    a.out_q[idx] = MidiOutSlot { offset, status, d1, d2 }\n")
+    b.push_str("    a.out_count = a.out_count + 1u64\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.set_param(mut a: ${title}Audio, id: u32, plain: f64) {\n")
+    b.push_str("    if id == PARAM_CUTOFF_CC {\n")
+    b.push_str("        let v = std.f64.round(blood_dsp_core.math.clamp_f64(plain, 0.0, 127.0)).to_u8()\n")
+    b.push_str("        if v != a.cutoff_cc {\n")
+    b.push_str("            a.cutoff_cc = v\n")
+    b.push_str("            enqueue_midi(mut a, 0u32, 0xB0u8, 74u8, v)\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if id == PARAM_RES_CC {\n")
+    b.push_str("        let v = std.f64.round(blood_dsp_core.math.clamp_f64(plain, 0.0, 127.0)).to_u8()\n")
+    b.push_str("        if v != a.res_cc {\n")
+    b.push_str("            a.res_cc = v\n")
+    b.push_str("            enqueue_midi(mut a, 0u32, 0xB0u8, 71u8, v)\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if id == PARAM_PREVIEW {\n")
+    b.push_str("        a.preview_gain = blood_dsp_core.math.clamp_f64(plain, 0.0, 1.0).to_f32()\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.on_midi1(mut a: ${title}Audio, sample_offset: u32, status: u8, d1: u8, d2: u8) {\n")
+    b.push_str("    let hi = status & 0xF0u8\n")
+    b.push_str("    if hi == 0x90u8 && d2 > 0u8 {\n")
+    b.push_str("        a.active_key = (d1 & 0x7Fu8).to_i32()\n")
+    b.push_str("        a.freq_hz = blood_dsp_core.math.midi_note_to_hz_f64((d1 & 0x7Fu8).to_f64()).to_f32()\n")
+    b.push_str("        a.gate = true\n")
+    b.push_str("    } else if hi == 0x80u8 || (hi == 0x90u8 && d2 == 0u8) {\n")
+    b.push_str("        if a.active_key == (d1 & 0x7Fu8).to_i32() { a.gate = false }\n")
+    b.push_str("    } else if hi == 0xB0u8 && (d1 == 120u8 || d1 == 123u8) {\n")
+    b.push_str("        a.gate = false\n")
+    b.push_str("        a.active_key = -1i32\n")
+    b.push_str("    }\n")
+    b.push_str("    enqueue_midi(mut a, sample_offset, status, d1, d2)\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.all_notes_off(mut a: ${title}Audio) {\n")
+    b.push_str("    a.gate = false\n")
+    b.push_str("    a.active_key = -1i32\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}Audio.pop_midi_out(mut a: ${title}Audio) -> Option<(u32, u8, u8, u8)> {\n")
+    b.push_str("    if a.out_count == 0u64 { return .None }\n")
+    b.push_str("    let item = a.out_q[a.out_head]\n")
+    b.push_str("    a.out_head = (a.out_head + 1u64) & 63u64\n")
+    b.push_str("    a.out_count = a.out_count - 1u64\n")
+    b.push_str("    .Some((item.offset, item.status, item.d1, item.d2))\n")
+    b.push_str("}\n\n")
+    b.push_str("@budget(max_heap_allocs: 0, max_buffer_copies: 0)\n")
+    b.push_str("pub fn ${title}Audio.render_stereo(mut a: ${title}Audio) -> (f32, f32) {\n")
+    b.push_str("    let target = if a.gate { 1.0f32 } else { 0.0f32 }\n")
+    b.push_str("    let rate = if a.gate { 0.01f32 } else { 0.001f32 }\n")
+    b.push_str("    a.env = blood_dsp_core.math.flush_denormal_f32(a.env + (target - a.env) * rate)\n")
+    b.push_str("    if a.env <= 0.00001f32 && !a.gate {\n")
+    b.push_str("        a.env = 0.0f32\n")
+    b.push_str("        a.lp_state = 0.0f32\n")
+    b.push_str("        return (0.0f32, 0.0f32)\n")
+    b.push_str("    }\n")
+    b.push_str("    let sr = if a.sample_rate > 1000.0 { a.sample_rate.to_f32() } else { 48000.0f32 }\n")
+    b.push_str("    let dt = blood_dsp_core.math.clamp_f32(a.freq_hz / sr, 0.0001f32, 0.45f32)\n")
+    b.push_str("    let saw = 2.0f32 * a.phase - 1.0f32 - blood_dsp_core.math.poly_blep_f32(a.phase, dt)\n")
+    b.push_str("    a.phase = a.phase + dt\n")
+    b.push_str("    if a.phase >= 1.0f32 { a.phase = a.phase - 1.0f32 }\n")
+    b.push_str("    let fc = 150.0f32 + (a.cutoff_cc.to_f32() / 127.0f32) * 8000.0f32\n")
+    b.push_str("    let alpha = blood_dsp_core.math.clamp_f32((6.2831853f32 * fc) / (6.2831853f32 * fc + sr), 0.002f32, 0.95f32)\n")
+    b.push_str("    a.lp_state = blood_dsp_core.math.flush_denormal_f32(a.lp_state + alpha * (saw - a.lp_state))\n")
+    b.push_str("    let y = blood_dsp_core.math.safe_output_f32(a.lp_state * a.env * a.preview_gain, 2.0f32)\n")
+    b.push_str("    (y, y)\n")
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+priv fn scaffold_gui_source(slug: str, title: str, archetype: str) -> str {
+    let subtitle = if archetype == "fx" { "STEREO AUDIO EFFECT · BLOOD DSP" }
+        else if archetype == "synth" { "SYNTHESIZER · BLOOD DSP" }
+        else if archetype == "midi-fx" { "MIDI NOTE EFFECT · BLOOD DSP" }
+        else if archetype == "hw-editor" { "HARDWARE SYNTH EDITOR · BLOOD DSP" }
+        else { "BLOOD DSP PLUGIN" }
+    let b = std.bytes.Bytes.with_capacity(6144u64)
+    b.push_str("namespace ${slug}.ui\n\n")
+    b.push_str("// Pure `caps: []` Tier-2 Canvas2D starter GUI — renders via Metal GPU / CoreGraphics,\n")
+    b.push_str("// Direct2D, Cairo/Pango, UIKit (iOS AUv3), and HTML5 Canvas2D.\n\n")
+    b.push_str("pub const GUI_W: u32 = 520u32\n")
+    b.push_str("pub const GUI_H: u32 = 280u32\n")
+    b.push_str("const PI_F32: f32 = 3.14159265f32\n")
+    b.push_str("const KNOB_R: f32 = 34.0f32\n")
+    b.push_str("const KNOB_Y: f32 = 152.0f32\n\n")
+    b.push_str("pub struct ${title}UiState {\n")
+    b.push_str("    pub canvas: blood_dsp_ui.canvas.Canvas2D\n")
+    b.push_str("    pub undo: blood_dsp_params.undo.UndoStack\n")
+    b.push_str("    pub fmt_buf: Vec<u8>\n")
+    b.push_str("    pub drag_param: i32\n")
+    b.push_str("    pub drag_start_y: f32\n")
+    b.push_str("    pub drag_start_norm: f32\n")
+    b.push_str("    pub hover_param: i32\n")
+    b.push_str("    pub last_gen: u64\n")
+    b.push_str("    pub dirty: bool\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}UiState.new() -> ${title}UiState {\n")
+    b.push_str("    ${title}UiState {\n")
+    b.push_str("        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)\n")
+    b.push_str("        undo: blood_dsp_params.undo.UndoStack.new(64u64)\n")
+    b.push_str("        fmt_buf: Vec.with_capacity<u8>(64u64)\n")
+    b.push_str("        drag_param: -1i32\n")
+    b.push_str("        drag_start_y: 0.0f32\n")
+    b.push_str("        drag_start_norm: 0.0f32\n")
+    b.push_str("        hover_param: -1i32\n")
+    b.push_str("        last_gen: 0u64\n")
+    b.push_str("        dirty: true\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn knob_center(param_id: u32) -> (f32, f32) {\n")
+    b.push_str("    let count = ${slug}.PARAM_COUNT\n")
+    b.push_str("    let span = GUI_W.to_f32() - 80.0f32\n")
+    b.push_str("    let step = span / (if count > 0u32 { count.to_f32() } else { 1.0f32 })\n")
+    b.push_str("    let cx = 40.0f32 + step * (param_id.to_f32() + 0.5f32)\n")
+    b.push_str("    (cx, KNOB_Y)\n")
+    b.push_str("}\n\n")
+    b.push_str("priv fn hit_knob(x: f32, y: f32) -> i32 {\n")
+    b.push_str("    let i = 0u32\n")
+    b.push_str("    while i < ${slug}.PARAM_COUNT {\n")
+    b.push_str("        let (cx, cy) = knob_center(i)\n")
+    b.push_str("        let dx = x - cx\n")
+    b.push_str("        let dy = y - cy\n")
+    b.push_str("        if dx * dx + dy * dy <= (KNOB_R + 12.0f32) * (KNOB_R + 12.0f32) {\n")
+    b.push_str("            return i.to_i32()\n")
+    b.push_str("        }\n")
+    b.push_str("        i = i + 1u32\n")
+    b.push_str("    }\n")
+    b.push_str("    -1i32\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}UiState.handle_pointer(\n")
+    b.push_str("    mut u: ${title}UiState,\n")
+    b.push_str("    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n")
+    b.push_str("    kind: u32,\n")
+    b.push_str("    x: f32,\n")
+    b.push_str("    y: f32,\n")
+    b.push_str("    delta: f32,\n")
+    b.push_str("    modifiers: u32,\n")
+    b.push_str(") {\n")
+    b.push_str("    if kind == blood_dsp_ui.canvas.PTR_DOWN {\n")
+    b.push_str("        let hit = hit_knob(x, y)\n")
+    b.push_str("        u.drag_param = hit\n")
+    b.push_str("        u.drag_start_y = y\n")
+    b.push_str("        if hit >= 0i32 {\n")
+    b.push_str("            let pid = hit.to_u32()\n")
+    b.push_str("            let spec = ${slug}.param_spec_of(pid)\n")
+    b.push_str("            let n = std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) })\n")
+    b.push_str("            u.drag_start_norm = n\n")
+    b.push_str("            let plain = blood_dsp_params.spec.denormalize_norm(spec, n.to_f64())\n")
+    b.push_str("            u.undo.begin_gesture(pid, plain)\n")
+    b.push_str("            u.dirty = true\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if kind == blood_dsp_ui.canvas.PTR_DRAG {\n")
+    b.push_str("        if u.drag_param >= 0i32 {\n")
+    b.push_str("            let pid = u.drag_param.to_u32()\n")
+    b.push_str("            let sens = if (modifiers & 1u32) != 0u32 { 0.0012f32 } else { 0.0055f32 }\n")
+    b.push_str("            let next = blood_dsp_core.math.clamp_f32(u.drag_start_norm + (u.drag_start_y - y) * sens, 0.0f32, 1.0f32)\n")
+    b.push_str("            std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), next, .PluginUi) })\n")
+    b.push_str("            let spec = ${slug}.param_spec_of(pid)\n")
+    b.push_str("            let plain = blood_dsp_params.spec.denormalize_norm(spec, next.to_f64())\n")
+    b.push_str("            u.undo.update_gesture(pid, plain)\n")
+    b.push_str("            u.dirty = true\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if kind == blood_dsp_ui.canvas.PTR_UP {\n")
+    b.push_str("        if u.drag_param >= 0i32 {\n")
+    b.push_str("            let spec = ${slug}.param_spec_of(u.drag_param.to_u32())\n")
+    b.push_str("            u.undo.commit_gesture(spec.name)\n")
+    b.push_str("            u.drag_param = -1i32\n")
+    b.push_str("            u.dirty = true\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {\n")
+    b.push_str("        let hit = hit_knob(x, y)\n")
+    b.push_str("        if hit >= 0i32 {\n")
+    b.push_str("            let pid = hit.to_u32()\n")
+    b.push_str("            let spec = ${slug}.param_spec_of(pid)\n")
+    b.push_str("            let old_n = std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) })\n")
+    b.push_str("            let old_p = blood_dsp_params.spec.denormalize_norm(spec, old_n.to_f64())\n")
+    b.push_str("            let def_n = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()\n")
+    b.push_str("            std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), def_n, .PluginUi) })\n")
+    b.push_str("            u.undo.push_single(spec.name, pid, old_p, spec.default_plain)\n")
+    b.push_str("            u.dirty = true\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if kind == blood_dsp_ui.canvas.PTR_SCROLL {\n")
+    b.push_str("        let hit = hit_knob(x, y)\n")
+    b.push_str("        if hit >= 0i32 {\n")
+    b.push_str("            let pid = hit.to_u32()\n")
+    b.push_str("            let cur = std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) })\n")
+    b.push_str("            let step = if (modifiers & 1u32) != 0u32 { 0.004f32 } else { 0.02f32 }\n")
+    b.push_str("            let next = blood_dsp_core.math.clamp_f32(cur + delta * step, 0.0f32, 1.0f32)\n")
+    b.push_str("            std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), next, .PluginUi) })\n")
+    b.push_str("            u.dirty = true\n")
+    b.push_str("        }\n")
+    b.push_str("    } else if kind == blood_dsp_ui.canvas.PTR_MOVE {\n")
+    b.push_str("        let h = hit_knob(x, y)\n")
+    b.push_str("        if h != u.hover_param { u.hover_param = h; u.dirty = true }\n")
+    b.push_str("    } else if kind == blood_dsp_ui.canvas.PTR_LEAVE {\n")
+    b.push_str("        if u.hover_param != -1i32 { u.hover_param = -1i32; u.dirty = true }\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("priv fn apply_undo_deltas(\n")
+    b.push_str("    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n")
+    b.push_str("    deltas: Vec<blood_dsp_params.undo.ParamDelta>,\n")
+    b.push_str("    redo: bool,\n")
+    b.push_str(") {\n")
+    b.push_str("    let i = 0u64\n")
+    b.push_str("    while i < deltas.len() {\n")
+    b.push_str("        let d = deltas[i]\n")
+    b.push_str("        let spec = ${slug}.param_spec_of(d.param_id)\n")
+    b.push_str("        let plain = if redo { d.new_plain } else { d.old_plain }\n")
+    b.push_str("        let norm = blood_dsp_params.spec.normalize_plain(spec, plain).to_f32()\n")
+    b.push_str("        std.sync.Shared.with(store, { st => st.set_normalized_from(d.param_id.to_u64(), norm, .PluginUi) })\n")
+    b.push_str("        i = i + 1u64\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}UiState.handle_key(\n")
+    b.push_str("    mut u: ${title}UiState,\n")
+    b.push_str("    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n")
+    b.push_str("    kind: u32,\n")
+    b.push_str("    codepoint: u32,\n")
+    b.push_str("    modifiers: u32,\n")
+    b.push_str(") -> bool {\n")
+    b.push_str("    let has_cmd_or_ctrl = (modifiers & (blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_CTRL)) != 0u32\n")
+    b.push_str("    let has_shift = (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32\n")
+    b.push_str("    if kind == blood_dsp_ui.canvas.KEY_CHAR && has_cmd_or_ctrl {\n")
+    b.push_str("        let is_z = codepoint == 122u32 || codepoint == 90u32 || codepoint == 26u32\n")
+    b.push_str("        let is_y = codepoint == 121u32 || codepoint == 89u32 || codepoint == 25u32\n")
+    b.push_str("        if is_z && !has_shift {\n")
+    b.push_str("            match u.undo.undo_entry() {\n")
+    b.push_str("                .Some(entry) => {\n")
+    b.push_str("                    apply_undo_deltas(store, entry.deltas, false)\n")
+    b.push_str("                    u.dirty = true\n")
+    b.push_str("                    return true\n")
+    b.push_str("                }\n")
+    b.push_str("                .None => return false,\n")
+    b.push_str("            }\n")
+    b.push_str("        }\n")
+    b.push_str("        if (is_z && has_shift) || is_y {\n")
+    b.push_str("            match u.undo.redo_entry() {\n")
+    b.push_str("                .Some(entry) => {\n")
+    b.push_str("                    apply_undo_deltas(store, entry.deltas, true)\n")
+    b.push_str("                    u.dirty = true\n")
+    b.push_str("                    return true\n")
+    b.push_str("                }\n")
+    b.push_str("                .None => return false,\n")
+    b.push_str("            }\n")
+    b.push_str("        }\n")
+    b.push_str("    }\n")
+    b.push_str("    false\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn ${title}UiState.build_canvas(\n")
+    b.push_str("    mut u: ${title}UiState,\n")
+    b.push_str("    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,\n")
+    b.push_str(") -> bool {\n")
+    b.push_str("    let gen = std.sync.Shared.with(store, { st => st.generation() })\n")
+    b.push_str("    if !u.dirty && gen == u.last_gen { return false }\n")
+    b.push_str("    u.last_gen = gen\n")
+    b.push_str("    u.dirty = false\n\n")
+    b.push_str("    let bg_top = blood_dsp_ui.scene.Color.rgb(24u8, 27u8, 36u8)\n")
+    b.push_str("    let bg_bot = blood_dsp_ui.scene.Color.rgb(14u8, 16u8, 22u8)\n")
+    b.push_str("    let panel_bg = blood_dsp_ui.scene.Color.rgb(20u8, 23u8, 31u8)\n")
+    b.push_str("    let border = blood_dsp_ui.scene.Color.rgb(44u8, 51u8, 68u8)\n")
+    b.push_str("    let accent = blood_dsp_ui.scene.Color.rgb(220u8, 31u8, 58u8)\n")
+    b.push_str("    let cap_top = blood_dsp_ui.scene.Color.rgb(54u8, 60u8, 76u8)\n")
+    b.push_str("    let cap_bot = blood_dsp_ui.scene.Color.rgb(28u8, 32u8, 42u8)\n")
+    b.push_str("    let track = blood_dsp_ui.scene.Color.rgb(40u8, 46u8, 60u8)\n")
+    b.push_str("    let txt_hi = blood_dsp_ui.scene.Color.rgb(238u8, 241u8, 247u8)\n")
+    b.push_str("    let txt_lo = blood_dsp_ui.scene.Color.rgb(148u8, 160u8, 182u8)\n\n")
+    b.push_str("    u.canvas.clear(GUI_W, GUI_H)\n")
+    b.push_str("    u.canvas.cursor = if u.drag_param >= 0i32 || u.hover_param >= 0i32 {\n")
+    b.push_str("        blood_dsp_ui.canvas.CURSOR_UP_DOWN\n")
+    b.push_str("    } else {\n")
+    b.push_str("        blood_dsp_ui.canvas.CURSOR_ARROW\n")
+    b.push_str("    }\n\n")
+    b.push_str("    // Chassis & header\n")
+    b.push_str("    u.canvas.fill_rrect_vgrad(blood_dsp_ui.scene.Rect.new(0.0f32, 0.0f32, GUI_W.to_f32(), GUI_H.to_f32()), bg_top, bg_bot, 0.0f32)\n")
+    b.push_str("    u.canvas.fill_rrect(blood_dsp_ui.scene.Rect.new(0.0f32, 0.0f32, GUI_W.to_f32(), 3.0f32), accent, 0.0f32)\n")
+    b.push_str("    u.canvas.text(24.0f32, 26.0f32, \"${title}\", 20.0f32, txt_hi, blood_dsp_ui.canvas.FONT_CHAKRA_BOLD, blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.8f32)\n")
+    b.push_str("    u.canvas.text(24.0f32, 46.0f32, \"${subtitle}\", 10.0f32, txt_lo, blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, blood_dsp_ui.canvas.ALIGN_LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, 1.1f32)\n")
+    b.push_str("    u.canvas.fill_rrect(blood_dsp_ui.scene.Rect.new(18.0f32, 66.0f32, GUI_W.to_f32() - 36.0f32, GUI_H.to_f32() - 84.0f32), panel_bg, 12.0f32)\n")
+    b.push_str("    u.canvas.stroke_rrect(blood_dsp_ui.scene.Rect.new(18.0f32, 66.0f32, GUI_W.to_f32() - 36.0f32, GUI_H.to_f32() - 84.0f32), border, 12.0f32, 1.2f32)\n\n")
+    b.push_str("    // Parameter rotary knobs\n")
+    b.push_str("    let start_ang = 0.75f32 * PI_F32\n")
+    b.push_str("    let sweep = 1.5f32 * PI_F32\n")
+    b.push_str("    let i = 0u32\n")
+    b.push_str("    while i < ${slug}.PARAM_COUNT {\n")
+    b.push_str("        let spec = ${slug}.param_spec_of(i)\n")
+    b.push_str("        let norm = blood_dsp_core.math.clamp_f32(\n")
+    b.push_str("            std.sync.Shared.with(store, { st => st.get_normalized(i.to_u64()) }),\n")
+    b.push_str("            0.0f32, 1.0f32,\n")
+    b.push_str("        )\n")
+    b.push_str("        let plain = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())\n")
+    b.push_str("        let (cx, cy) = knob_center(i)\n")
+    b.push_str("        let active = u.drag_param == i.to_i32() || u.hover_param == i.to_i32()\n")
+    b.push_str("        let val_ang = start_ang + norm * sweep\n\n")
+    b.push_str("        u.canvas.arc(cx, cy, KNOB_R + 7.0f32, start_ang, start_ang + sweep, track, 4.0f32)\n")
+    b.push_str("        if norm > 0.004f32 {\n")
+    b.push_str("            u.canvas.arc(cx, cy, KNOB_R + 7.0f32, start_ang, val_ang, accent, 4.0f32)\n")
+    b.push_str("        }\n")
+    b.push_str("        u.canvas.fill_circle_vgrad(cx, cy, KNOB_R - 2.0f32, cap_top, cap_bot)\n")
+    b.push_str("        u.canvas.stroke_circle(cx, cy, KNOB_R - 2.0f32, if active { accent } else { border }, if active { 1.8f32 } else { 1.2f32 })\n")
+    b.push_str("        let px0 = cx + std.f32.cos(val_ang) * 8.0f32\n")
+    b.push_str("        let py0 = cy + std.f32.sin(val_ang) * 8.0f32\n")
+    b.push_str("        let px1 = cx + std.f32.cos(val_ang) * (KNOB_R - 6.0f32)\n")
+    b.push_str("        let py1 = cy + std.f32.sin(val_ang) * (KNOB_R - 6.0f32)\n")
+    b.push_str("        u.canvas.line_round(px0, py0, px1, py1, txt_hi, 2.6f32)\n\n")
+    b.push_str("        u.canvas.text(cx, cy - KNOB_R - 24.0f32, spec.name, 12.0f32, txt_hi, blood_dsp_ui.canvas.FONT_CHAKRA_SEMIBOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.8f32)\n")
+    b.push_str("        blood_dsp_params.format.format_plain_bytes(spec, plain, mut u.fmt_buf)\n")
+    b.push_str("        u.canvas.text_bytes_slice(cx, cy + KNOB_R + 26.0f32, u.fmt_buf.view_of(), 12.0f32, txt_lo, blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.4f32)\n")
+    b.push_str("        i = i + 1u32\n")
+    b.push_str("    }\n")
+    b.push_str("    true\n")
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+priv fn scaffold_tests_source(archetype: str, slug: str, has_gui: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(3072u64)
+    b.push_str("namespace ${slug}.tests\n\n")
+    b.push_str("test \"default_params_within_spec\" {\n")
+    b.push_str("    let i = 0u32\n")
+    b.push_str("    while i < ${slug}.PARAM_COUNT {\n")
+    b.push_str("        let spec = ${slug}.param_spec_of(i)\n")
+    b.push_str("        assert(spec.default_plain >= spec.min && spec.default_plain <= spec.max)\n")
+    b.push_str("        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain)\n")
+    b.push_str("        let back = blood_dsp_params.spec.denormalize_norm(spec, norm)\n")
+    b.push_str("        assert(std.f64.abs(back - spec.default_plain) < 1.0e-5)\n")
+    b.push_str("        i = i + 1u32\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+
+    if archetype == "fx" {
+        b.push_str("test \"fx_processes_finite_stereo\" {\n")
+        b.push_str("    let (sh, au) = ${slug}.create_pair()\n")
+        b.push_str("    au.prepare(48000.0, 128u32)\n")
+        b.push_str("    au.set_param(${slug}.PARAM_GAIN, 0.5)\n")
+        b.push_str("    au.set_param(${slug}.PARAM_MIX, 100.0)\n")
+        b.push_str("    let (yl, yr) = au.process_stereo(0.8f32, -0.4f32)\n")
+        b.push_str("    assert(yl > 0.39f32 && yl < 0.41f32)\n")
+        b.push_str("    assert(yr > -0.21f32 && yr < -0.19f32)\n")
+        b.push_str("    sh.destroy()\n")
+        b.push_str("    au.destroy()\n")
+        b.push_str("}\n")
+    } else if archetype == "synth" {
+        b.push_str("test \"synth_renders_note_audio\" {\n")
+        b.push_str("    let (sh, au) = ${slug}.create_pair()\n")
+        b.push_str("    au.prepare(48000.0)\n")
+        b.push_str("    au.note_on(0u8, 60u8, 0.9f32)\n")
+        b.push_str("    let peak = 0.0f32\n")
+        b.push_str("    let i = 0u32\n")
+        b.push_str("    while i < 256u32 {\n")
+        b.push_str("        let (yl, yr) = au.render_stereo()\n")
+        b.push_str("        assert(yl == yl && yr == yr)\n")
+        b.push_str("        let a = if yl < 0.0f32 { -yl } else { yl }\n")
+        b.push_str("        if a > peak { peak = a }\n")
+        b.push_str("        i = i + 1u32\n")
+        b.push_str("    }\n")
+        b.push_str("    assert(peak > 0.01f32)\n")
+        b.push_str("    sh.destroy()\n")
+        b.push_str("    au.destroy()\n")
+        b.push_str("}\n")
+    } else if archetype == "midi-fx" {
+        b.push_str("test \"midi_fx_transposes_notes\" {\n")
+        b.push_str("    let (sh, au) = ${slug}.create_pair()\n")
+        b.push_str("    au.prepare(48000.0)\n")
+        b.push_str("    au.set_param(${slug}.PARAM_TRANSPOSE, 7.0)\n")
+        b.push_str("    au.on_midi1(12u32, 0x90u8, 60u8, 100u8)\n")
+        b.push_str("    match au.pop_midi_out() {\n")
+        b.push_str("        .Some((off, st, d1, d2)) => {\n")
+        b.push_str("            assert(off == 12u32 && st == 0x90u8 && d1 == 67u8 && d2 == 100u8)\n")
+        b.push_str("        }\n")
+        b.push_str("        .None => assert(false)\n")
+        b.push_str("    }\n")
+        b.push_str("    sh.destroy()\n")
+        b.push_str("    au.destroy()\n")
+        b.push_str("}\n")
+    } else {
+        b.push_str("test \"hw_editor_emits_cc_silent_default_and_opt_in_preview\" {\n")
+        b.push_str("    let (sh, au) = ${slug}.create_pair()\n")
+        b.push_str("    au.prepare(48000.0)\n")
+        b.push_str("    au.set_param(${slug}.PARAM_CUTOFF_CC, 96.0)\n")
+        b.push_str("    match au.pop_midi_out() {\n")
+        b.push_str("        .Some((_, st, cc, val)) => assert(st == 0xB0u8 && cc == 74u8 && val == 96u8)\n")
+        b.push_str("        .None => assert(false)\n")
+        b.push_str("    }\n")
+        b.push_str("    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)\n")
+        b.push_str("    let silent_peak = 0.0f32\n")
+        b.push_str("    let j = 0u32\n")
+        b.push_str("    while j < 64u32 {\n")
+        b.push_str("        let (yl, _) = au.render_stereo()\n")
+        b.push_str("        let a = if yl < 0.0f32 { -yl } else { yl }\n")
+        b.push_str("        if a > silent_peak { silent_peak = a }\n")
+        b.push_str("        j = j + 1u32\n")
+        b.push_str("    }\n")
+        b.push_str("    assert(silent_peak == 0.0f32)\n")
+        b.push_str("    au.set_param(${slug}.PARAM_PREVIEW, 0.25)\n")
+        b.push_str("    let peak = 0.0f32\n")
+        b.push_str("    let i = 0u32\n")
+        b.push_str("    while i < 256u32 {\n")
+        b.push_str("        let (yl, _) = au.render_stereo()\n")
+        b.push_str("        let a = if yl < 0.0f32 { -yl } else { yl }\n")
+        b.push_str("        if a > peak { peak = a }\n")
+        b.push_str("        i = i + 1u32\n")
+        b.push_str("    }\n")
+        b.push_str("    assert(peak > 0.01f32)\n")
+        b.push_str("    sh.destroy()\n")
+        b.push_str("    au.destroy()\n")
+        b.push_str("}\n")
+    }
+
+    if has_gui {
+        b.push_str("\ntest \"gui_renders_handles_drag_and_undo_redo\" {\n")
+        b.push_str("    let (sh, au) = ${slug}.create_pair()\n")
+        b.push_str("    assert(sh.gui_build_canvas())\n")
+        b.push_str("    assert(sh.ui.len() == 1u64 && sh.ui[0].canvas.cmds.len() > 8u64)\n")
+        b.push_str("    let (kx, ky) = ${slug}.ui.knob_center(0u32)\n")
+        b.push_str("    let before = std.sync.Shared.with(sh.store, { st => st.get_normalized(0u64) })\n")
+        b.push_str("    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, kx, ky, 0.0f32, 0u32)\n")
+        b.push_str("    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, kx, ky - 40.0f32, 0.0f32, 0u32)\n")
+        b.push_str("    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, kx, ky - 40.0f32, 0.0f32, 0u32)\n")
+        b.push_str("    let after = std.sync.Shared.with(sh.store, { st => st.get_normalized(0u64) })\n")
+        b.push_str("    assert(after > before)\n")
+        b.push_str("    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD))\n")
+        b.push_str("    let undone = std.sync.Shared.with(sh.store, { st => st.get_normalized(0u64) })\n")
+        b.push_str("    assert(std.f32.abs(undone - before) < 0.001f32)\n")
+        b.push_str("    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_SHIFT))\n")
+        b.push_str("    let redone = std.sync.Shared.with(sh.store, { st => st.get_normalized(0u64) })\n")
+        b.push_str("    assert(std.f32.abs(redone - after) < 0.001f32)\n")
+        b.push_str("    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CTRL))\n")
+        b.push_str("    assert(sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 121u32, blood_dsp_ui.scene.MOD_CTRL))\n")
+        b.push_str("    assert(sh.gui_build_canvas())\n")
+        b.push_str("    sh.destroy()\n")
+        b.push_str("    au.destroy()\n")
+        b.push_str("}\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub fn cmd_new(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let name = ""
+    let archetype = "fx"
+    let has_gui = false
+    let dir = "."
+    let vendor = "Example Audio"
+    let url = "https://example.com"
+    let sdk_url = DEFAULT_SDK_GIT_URL
+    let sdk_tag = DEFAULT_SDK_TAG
+    let sdk_branch = ""
+    let workspace_deps = false
+    let emit_entry = false
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp new <name> [--archetype fx|synth|midi-fx|hw-editor] [--gui] [--dir .] [--vendor ...] [--url ...] [--workspace-deps] [--emit-entry]")
+            return 0i32
+        } else if a == "--archetype" && i + 1u64 < args.len() {
+            archetype = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--gui" {
+            has_gui = true; i = i + 1u64
+        } else if a == "--dir" && i + 1u64 < args.len() {
+            dir = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--vendor" && i + 1u64 < args.len() {
+            vendor = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--url" && i + 1u64 < args.len() {
+            url = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--sdk-url" && i + 1u64 < args.len() {
+            sdk_url = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--sdk-tag" && i + 1u64 < args.len() {
+            sdk_tag = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--sdk-branch" && i + 1u64 < args.len() {
+            sdk_branch = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--workspace-deps" {
+            workspace_deps = true; i = i + 1u64
+        } else if a == "--emit-entry" {
+            emit_entry = true; i = i + 1u64
+        } else if !a.starts_with("-") && name.is_empty() {
+            name = a.clone(); i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `new`: ${a}")
+            return 2i32
+        }
+    }
+
+    if name.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: `blood-dsp new <name>` requires a plugin name.")
+        return 2i32
+    }
+    if archetype != "fx" && archetype != "synth" && archetype != "midi-fx" && archetype != "hw-editor" {
+        std.sys.Stdio.eprintln("ERROR: unsupported --archetype '${archetype}' (choose fx, synth, midi-fx, hw-editor)")
+        return 2i32
+    }
+    let slug = sanitize_slug(name)
+    if slug.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: Plugin name must contain at least one alphanumeric character.")
+        return 2i32
+    }
+    let title = title_from_slug(slug)
+    let out = path_join(dir, slug)
+
+    try {
+        std.sys.Fs.make_dir_all(out)?
+        let manifest_path = path_join(out, "plugin.json")
+        write_text_mode(manifest_path, scaffold_manifest_json(archetype, slug, title, vendor, url, has_gui), 420u32)?
+
+        let deps = Vec.new<str>()
+        deps.push("blood_dsp_core")
+        deps.push("blood_dsp_params")
+        if archetype == "midi-fx" || archetype == "hw-editor" { deps.push("blood_dsp_midi") }
+        if has_gui { deps.push("blood_dsp_ui") }
+
+        let pkg = std.bytes.Bytes.with_capacity(1024u64)
+        pkg.push_str("Package {\n    name: \"${slug}\"\n    version: \"0.1.0\"\n    caps: []\n    deps: [\n")
+        let di = 0u64
+        while di < deps.len() {
+            let d = deps[di]
+            if workspace_deps {
+                pkg.push_str("        Dep { name: \"${d}\" }\n")
+            } else {
+                let ref_line = if !sdk_branch.is_empty() {
+                    "branch: \"${sdk_branch}\""
+                } else {
+                    let t = if !sdk_tag.is_empty() { sdk_tag.clone() } else { DEFAULT_SDK_TAG }
+                    "tag: \"${t}\""
+                }
+                pkg.push_str("        Dep {\n            name: \"${d}\"\n            source: .Git {\n                url: \"${sdk_url}\"\n                ${ref_line}\n                path: \"packages/${d}\"\n            }\n        }\n")
+            }
+            di = di + 1u64
+        }
+        pkg.push_str("    ]\n}\n")
+        write_text_mode(path_join(out, "package.blood"), pkg.to_str() ?? "", 420u32)?
+
+        write_text_mode(path_join(out, "${slug}.blood"), scaffold_dsp_source(archetype, slug, title, has_gui), 420u32)?
+        write_text_mode(path_join(out, "${slug}_tests.blood"), scaffold_tests_source(archetype, slug, has_gui), 420u32)?
+        let file_count = 4i32
+        if has_gui {
+            write_text_mode(path_join(out, "ui.blood"), scaffold_gui_source(slug, title, archetype), 420u32)?
+            file_count = 5i32
+        }
+
+        if emit_entry {
+            let entry_out = path_join(dir, "${slug}_entry")
+            generate_entry_package(manifest_path, out, entry_out, "${slug}_entry", "../${slug}")?
+            println_out("[OK] Scaffolded ${archetype} plugin '${title}' at ${out} and custom C-ABI entry at ${entry_out}")
+        } else {
+            let gui_note = if has_gui { " + Canvas2D GUI" } else { "" }
+            println_out("[OK] Scaffolded zero-FFI ${archetype} plugin '${title}'${gui_note} at ${out} (pure caps: [], ${file_count} files)")
+            println_out("Next steps:")
+            if !workspace_deps {
+                println_out("  cd ${out} && blood pkg lock && blood test --release")
+            }
+            println_out("  blood-dsp lint-rt ${out}")
+            println_out("  blood-dsp bundle ${out} --out-dir dist")
+        }
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: failed to scaffold plugin at ${out}"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed generated manifest"); 1i32 }
+    }
+}
+
+// ============================================================================
+// 3. `blood-dsp doctor` — Toolchain & Validator Environment Diagnostics
+// ============================================================================
+
+priv struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub path: str
+    pub version: str
+    pub detail: str
+}
+
+priv fn check_simple_tool(
+    mut checks: Vec<DoctorCheck>,
+    name: str,
+    cands: [str],
+    ver_args: [str],
+    missing_status: str,
+    missing_hint: str,
+    ok_detail: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match find_first_binary(cands) {
+        .None => {
+            checks.push(DoctorCheck {
+                name: name.clone(),
+                status: missing_status.clone(),
+                path: "",
+                version: "",
+                detail: missing_hint.clone(),
+            })
+        }
+        .Some(p) => {
+            let (rc, out) = probe_cmd_combined(p, ver_args)
+            let first = first_line_trimmed(out)
+            checks.push(DoctorCheck {
+                name: name.clone(),
+                status: if rc == 0i32 { "PASS" } else { "WARN" },
+                path: p,
+                version: first.clone(),
+                detail: if rc == 0i32 { ok_detail.clone() } else { "returned exit ${rc}: ${first}" },
+            })
+        }
+    }
+}
+
+priv fn macos_version_str() -> str needs { std.sys.Process } {
+    if !is_macos() { return os_slug() }
+    let (rc, out) = probe_cmd_combined("sw_vers", ["-productVersion"])
+    let first = first_line_trimmed(out)
+    if rc == 0i32 && !first.is_empty() { "macOS ${first}" } else { "macOS" }
+}
+
+priv fn run_doctor_checks(sdk_root: str) -> Vec<DoctorCheck> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let checks = Vec.new<DoctorCheck>()
+    let home = home_dir()
+    let mac = is_macos()
+    let win = is_windows()
+    let sys_name = if mac { "macOS" } else if win { "Windows" } else { "Linux" }
+    let mac_ver = macos_version_str()
+
+    // 1. blood
+    let blood_cands: [str; 3] = ["blood", path_join(home, ".blood/bin/blood"), path_join(home, ".local/bin/blood")]
+    match find_first_binary(blood_cands) {
+        .None => {
+            checks.push(DoctorCheck {
+                name: "blood", status: "FAIL", path: "", version: "",
+                detail: "not found; install Blood ${REQUIRED_BLOOD_VERSION} (https://github.com/anomalyco/blood)",
+            })
+        }
+        .Some(bp) => {
+            let (rc, out) = probe_cmd_combined(bp, ["--version"])
+            let first = first_line_trimmed(out)
+            let st = "WARN"
+            let det = "expected ${REQUIRED_BLOOD_VERSION}, found ${first}"
+            if rc != 0i32 {
+                st = "FAIL"
+                det = "failed to query version: ${first}"
+            } else {
+                match extract_semver_triplet(first) {
+                    .Some((a, b, c)) => {
+                        let vstr = "${a}.${b}.${c}"
+                        if vstr == REQUIRED_BLOOD_VERSION {
+                            st = "PASS"
+                            det = "verified Blood ${REQUIRED_BLOOD_VERSION}"
+                        } else {
+                            st = "WARN"
+                            det = "expected ${REQUIRED_BLOOD_VERSION}, found ${vstr}"
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            checks.push(DoctorCheck { name: "blood", status: st, path: bp, version: first, detail: det })
+        }
+    }
+
+    // 2. BLOOD_CC
+    let env_cc = (std.sys.Env.var("BLOOD_CC") ?? "").trim()
+    let cc_cands: [str; 6] = [
+        env_cc.clone(),
+        if mac { "/opt/homebrew/opt/llvm@22/bin/clang" } else { "" },
+        if mac { "/usr/local/opt/llvm@22/bin/clang" } else { "" },
+        "clang-22",
+        "clang",
+        if win { "cl" } else { "" },
+    ]
+    let cc_hint = if mac {
+        "install via `brew install llvm@22` and export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang"
+    } else if win {
+        "install LLVM/Clang (`winget install LLVM.LLVM`) or Visual Studio C++ Build Tools (`cl.exe`)"
+    } else {
+        "install via `sudo apt-get install clang` (Clang 18+ or Clang 22; avoid 23.1.1)"
+    }
+    match find_first_binary(cc_cands) {
+        .None => {
+            checks.push(DoctorCheck {
+                name: "BLOOD_CC", status: "FAIL", path: env_cc, version: "",
+                detail: "C compiler not found; ${cc_hint}",
+            })
+        }
+        .Some(cc_path) => {
+            let fname = to_lower_ascii(path_filename(cc_path))
+            if win && (fname == "cl.exe" || fname == "cl") {
+                let (_, out) = probe_cmd_combined(cc_path, [])
+                let first = first_line_trimmed(out)
+                checks.push(DoctorCheck {
+                    name: "BLOOD_CC", status: "PASS", path: cc_path,
+                    version: if first.is_empty() { "MSVC cl.exe" } else { first },
+                    detail: "MSVC C/C++ compiler ready for Windows Direct2D/CLAP/VST3 shims",
+                })
+            } else {
+                let (rc, out) = probe_cmd_combined(cc_path, ["--version"])
+                let first = first_line_trimmed(out)
+                let low = to_lower_ascii(first)
+                let is_apple = low.contains("apple clang")
+                let st = "WARN"
+                let det = "Clang detected; ${cc_hint}"
+                if rc != 0i32 {
+                    st = "FAIL"; det = "failed to execute compiler: ${first}"
+                } else {
+                    match extract_semver_triplet(first) {
+                        .Some((maj, min, pat)) => {
+                            if maj == 23u32 && min == 1u32 && pat == 1u32 {
+                                st = "FAIL"
+                                det = "Clang 23.1.1 has a known Blood 0.0.26 loop-vectorization miscompile; use Clang 22 or 23.1.8+"
+                            } else if is_apple {
+                                st = "WARN"
+                                det = "Apple Clang detected; install Homebrew Clang 22 (`brew install llvm@22`)"
+                            } else if maj == 22u32 || (maj > 23u32 || (maj == 23u32 && (min > 1u32 || (min == 1u32 && pat >= 8u32)))) {
+                                st = "PASS"
+                                let via = if !env_cc.is_empty() { " via BLOOD_CC" } else { "" }
+                                det = "Clang ${maj}.${min}.${pat} verified${via}"
+                            } else if !mac && maj >= 18u32 && maj < 23u32 {
+                                st = "PASS"
+                                det = "Clang ${maj}.${min}.${pat} verified (${sys_name} Clang)"
+                            } else if maj >= 23u32 {
+                                st = "WARN"
+                                det = "Clang ${maj}.${min}.${pat} detected; prefer Clang 22 or 23.1.8+"
+                            } else {
+                                st = "WARN"
+                                det = "Clang ${maj} detected; ${cc_hint}"
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                checks.push(DoctorCheck { name: "BLOOD_CC", status: st, path: cc_path, version: first, detail: det })
+            }
+        }
+    }
+
+    // 3. wasm-ld
+    let env_wld = (std.sys.Env.var("BLOOD_WASM_LD") ?? "").trim()
+    let wld_cands: [str; 5] = [
+        env_wld,
+        "wasm-ld",
+        if mac { "/opt/homebrew/bin/wasm-ld" } else { "" },
+        if mac { "/opt/homebrew/opt/lld/bin/wasm-ld" } else { "" },
+        "/usr/local/bin/wasm-ld",
+    ]
+    let wld_hint = if mac { "install via `brew install lld`" }
+        else if win { "install via `winget install LLVM.LLVM`" }
+        else { "install via `sudo apt-get install lld`" }
+    check_simple_tool(
+        mut checks, "wasm-ld", wld_cands, ["--version"],
+        if win { "WARN" } else { "FAIL" },
+        "missing; ${wld_hint} (required for wasm/wam2/wclap)",
+        "ready for wasm32 / WAM 2.0 / WCLAP32 linking",
+    )
+
+    // 4 & 5. cmake & ninja (optional)
+    let opt_st = if is_file(path_join(sdk_root, "justfile")) { "WARN" } else { "SKIP" }
+    check_simple_tool(mut checks, "cmake", ["cmake"], ["--version"], opt_st, "optional (only needed for framework clap-wrapper CMake builds)", "ready for CMake / clap-wrapper builds")
+    check_simple_tool(mut checks, "ninja", ["ninja"], ["--version"], opt_st, "optional (only needed for framework clap-wrapper Ninja builds)", "ready for Ninja builds")
+
+    // 6. clap-validator
+    let cv_cands: [str; 2] = ["clap-validator", path_join(home, ".local/bin/clap-validator")]
+    check_simple_tool(mut checks, "clap-validator", cv_cands, ["--version"], "WARN", "optional; install clap-validator for CLAP host conformance validation", "ready for CLAP strict validation")
+
+    // 7. pluginval
+    let pv_cands: [str; 4] = [
+        (std.sys.Env.var("PLUGINVAL") ?? "").trim(),
+        "pluginval",
+        if mac { "/Applications/pluginval.app/Contents/MacOS/pluginval" } else { "" },
+        if mac { path_join(home, "Applications/pluginval.app/Contents/MacOS/pluginval") } else { "" },
+    ]
+    check_simple_tool(mut checks, "pluginval", pv_cands, ["--version"], "WARN", "optional; install pluginval for VST3/AU strictness-10 validation", "ready for VST3/AU strictness-10 validation")
+
+    // 8. auval (macOS only)
+    if !mac {
+        checks.push(DoctorCheck { name: "auval", status: "SKIP", path: "", version: "", detail: "macOS only (not required on ${sys_name})" })
+    } else {
+        match find_first_binary(["auval", "/usr/bin/auval"]) {
+            .None => checks.push(DoctorCheck { name: "auval", status: "WARN", path: "", version: "", detail: "missing (macOS Audio Unit validation tool)" })
+            .Some(ap) => {
+                let (_, out) = probe_cmd_combined(ap, ["-h"])
+                let ver = match extract_semver_triplet(out) {
+                    .Some((a, b, c)) => "AU Validation Tool ${a}.${b}.${c}"
+                    .None => "auval (${mac_ver})"
+                }
+                checks.push(DoctorCheck { name: "auval", status: "PASS", path: ap, version: ver, detail: "ready for AUv2 `-strict` validation" })
+            }
+        }
+    }
+
+    // 9 & 10. sord_validate & lv2lint
+    if win {
+        checks.push(DoctorCheck { name: "sord_validate", status: "SKIP", path: "", version: "", detail: "optional LV2 Turtle validator (Linux/macOS)" })
+        checks.push(DoctorCheck { name: "lv2lint", status: "SKIP", path: "", version: "", detail: "optional LV2 runtime linter (Linux/macOS)" })
+    } else {
+        let sv_cands: [str; 2] = ["sord_validate", if mac { "/opt/homebrew/bin/sord_validate" } else { "" }]
+        let sv_hint = if mac { "missing; install via `brew install sord lv2`" } else { "missing; install via `sudo apt-get install sordi lv2-dev`" }
+        check_simple_tool(mut checks, "sord_validate", sv_cands, ["-v"], "WARN", sv_hint, "ready for LV2 RDF/Turtle schema validation")
+        let ll_cands: [str; 4] = [(std.sys.Env.var("LV2LINT") ?? "").trim(), "lv2lint", path_join(home, ".local/bin/lv2lint"), if mac { "/opt/homebrew/bin/lv2lint" } else { "" }]
+        check_simple_tool(mut checks, "lv2lint", ll_cands, ["-v"], "WARN", "optional; install lv2lint for LV2 runtime/spec linting", "ready for LV2 runtime linting")
+    }
+
+    // 11. node
+    let node_hint = if mac { "missing; install Node.js (`brew install node`)" }
+        else if win { "missing; install Node.js (`winget install OpenJS.NodeJS.LTS`)" }
+        else { "missing; install Node.js (`sudo apt-get install nodejs`)" }
+    check_simple_tool(mut checks, "node", ["node"], ["--version"], "WARN", node_hint, "ready for WAM 2.0 / WCLAP32 / Web runtime checks")
+
+    // 12-14. codesign, pkgbuild, hdiutil
+    if !mac {
+        checks.push(DoctorCheck { name: "codesign", status: "SKIP", path: "", version: "", detail: "macOS only (not required on ${sys_name})" })
+        checks.push(DoctorCheck { name: "pkgbuild", status: "SKIP", path: "", version: "", detail: "macOS only (not required on ${sys_name})" })
+        checks.push(DoctorCheck { name: "hdiutil", status: "SKIP", path: "", version: "", detail: "macOS only (not required on ${sys_name})" })
+    } else {
+        match find_first_binary(["codesign", "/usr/bin/codesign"]) {
+            .Some(p) => checks.push(DoctorCheck { name: "codesign", status: "PASS", path: p, version: mac_ver.clone(), detail: "ready for ad-hoc / Developer ID bundle signing" })
+            .None => checks.push(DoctorCheck { name: "codesign", status: "FAIL", path: "", version: "", detail: "missing (macOS code signing tool)" })
+        }
+        match find_first_binary(["pkgbuild", "/usr/bin/pkgbuild"]) {
+            .Some(p) => checks.push(DoctorCheck { name: "pkgbuild", status: "PASS", path: p, version: mac_ver.clone(), detail: "ready for macOS .pkg installer packaging" })
+            .None => checks.push(DoctorCheck { name: "pkgbuild", status: "WARN", path: "", version: "", detail: "missing (macOS .pkg installer builder)" })
+        }
+        match find_first_binary(["hdiutil", "/usr/bin/hdiutil"]) {
+            .Some(p) => {
+                let (rc, _) = probe_cmd_combined(p, ["info"])
+                checks.push(DoctorCheck {
+                    name: "hdiutil",
+                    status: if rc == 0i32 { "PASS" } else { "WARN" },
+                    path: p,
+                    version: mac_ver.clone(),
+                    detail: if rc == 0i32 { "ready for macOS .dmg packaging" } else { "probe returned exit ${rc}" },
+                })
+            }
+            .None => checks.push(DoctorCheck { name: "hdiutil", status: "WARN", path: "", version: "", detail: "missing (macOS .dmg disk image builder)" })
+        }
+    }
+    move checks
+}
+
+pub fn cmd_doctor(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let as_json = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp doctor [--json]")
+            return 0i32
+        } else if a == "--json" {
+            as_json = true; i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `doctor`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    let checks = run_doctor_checks(sdk_root)
+    let n_pass = 0u64; let n_warn = 0u64; let n_skip = 0u64; let n_fail = 0u64
+    let ci = 0u64
+    while ci < checks.len() {
+        let st = checks[ci].status
+        if st == "PASS" { n_pass = n_pass + 1u64 }
+        else if st == "WARN" { n_warn = n_warn + 1u64 }
+        else if st == "SKIP" { n_skip = n_skip + 1u64 }
+        else { n_fail = n_fail + 1u64 }
+        ci = ci + 1u64
+    }
+
+    if as_json {
+        let b = std.bytes.Bytes.with_capacity(4096u64)
+        let ok_str = if n_fail == 0u64 { "true" } else { "false" }
+        b.push_str("{\n  \"ok\": ${ok_str},\n")
+        b.push_str("  \"summary\": {\"pass\": ${n_pass}, \"warn\": ${n_warn}, \"skip\": ${n_skip}, \"fail\": ${n_fail}},\n")
+        b.push_str("  \"checks\": [\n")
+        let j = 0u64
+        while j < checks.len() {
+            let c = checks[j]
+            let comma = if j + 1u64 < checks.len() { "," } else { "" }
+            b.push_str("    {\"name\": ${json_escape(c.name)}, \"status\": ${json_escape(c.status)}, \"path\": ${json_escape(c.path)}, \"version\": ${json_escape(c.version)}, \"detail\": ${json_escape(c.detail)}}${comma}\n")
+            j = j + 1u64
+        }
+        b.push_str("  ]\n}")
+        println_out(b.to_str() ?? "{}")
+        return if n_fail == 0u64 { 0i32 } else { 1i32 }
+    }
+
+    println_out("Blood DSP Doctor — Toolchain & Validation Check")
+    println_out("==============================================================================")
+    let k = 0u64
+    while k < checks.len() {
+        let c = checks[k]
+        let ver = if !c.version.is_empty() { c.version.clone() }
+            else if c.status == "SKIP" { "(skipped)" }
+            else { "(not found)" }
+        let pth = if !c.path.is_empty() { c.path.clone() } else { "-" }
+        println_out("[${pad_right(c.status, 4u64)}] ${pad_right(c.name, 16u64)} ${ver}")
+        println_out("       path:   ${pth}")
+        if !c.detail.is_empty() {
+            println_out("       detail: ${c.detail}")
+        }
+        k = k + 1u64
+    }
+    println_out("==============================================================================")
+    let skip_str = if n_skip > 0u64 { ", ${n_skip} SKIP" } else { "" }
+    println_out("Summary: ${n_pass} PASS, ${n_warn} WARN${skip_str}, ${n_fail} FAIL")
+    if n_fail == 0u64 { 0i32 } else { 1i32 }
+}
+
+// ============================================================================
+// 4. `blood-dsp install` & `blood-dsp validate`
+// ============================================================================
+
+priv fn is_plugin_bundle_ext(ext: str) -> bool {
+    let low = to_lower_ascii(ext)
+    low == "clap" || low == "vst3" || low == "component" || low == "lv2"
+}
+
+priv fn discover_install_bundles(target: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let abs = resolve_abs(target)
+    if is_plugin_bundle_ext(path_ext(abs)) && path_exists(abs) {
+        out.push(abs)
+        return move out
+    }
+    if !is_dir(abs) { return move out }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(abs)?) } catch { std.sys.IoError { .. } => .None }
+    match entries_opt {
+        .Some(entries) => {
+            let names = Vec.new<str>()
+            let i = 0u64
+            while i < entries.len() {
+                let nm = entries[i].name
+                if is_plugin_bundle_ext(path_ext(nm)) {
+                    names.push(nm.clone())
+                }
+                i = i + 1u64
+            }
+            // Simple insertion sort for deterministic output
+            let a = 1u64
+            while a < names.len() {
+                let key = names[a].clone()
+                let b = a
+                while b > 0u64 && names[b - 1u64] > key {
+                    names[b] = names[b - 1u64].clone()
+                    b = b - 1u64
+                }
+                names[b] = move key
+                a = a + 1u64
+            }
+            let j = 0u64
+            while j < names.len() {
+                out.push(path_join(abs, names[j]))
+                j = j + 1u64
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+pub fn cmd_install(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let target = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp install [bundle-or-dir]")
+            return 0i32
+        } else if !a.starts_with("-") && target.is_empty() {
+            target = a.clone(); i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `install`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    if target.is_empty() {
+        if !require_repo_msg(sdk_root, "install", "blood-dsp install ./dist") { return 2i32 }
+        return run_just_recipes(sdk_root, ["install"])
+    }
+
+    let bundles = discover_install_bundles(target)
+    if bundles.len() == 0u64 {
+        std.sys.Stdio.eprintln("ERROR: No .clap, .vst3, .component, or .lv2 bundles found at '${target}'.")
+        return 2i32
+    }
+
+    let home = home_dir()
+    let mac = is_macos()
+    let win = is_windows()
+    let local_app = (std.sys.Env.var("LOCALAPPDATA") ?? path_join(home, "AppData/Local")).trim()
+    let roam_app = (std.sys.Env.var("APPDATA") ?? path_join(home, "AppData/Roaming")).trim()
+
+    let installed_au = false
+    let installed_count = 0u64
+    let bi = 0u64
+    while bi < bundles.len() {
+        let b = bundles[bi].clone()
+        let fname = path_filename(b)
+        let ext = to_lower_ascii(path_ext(fname))
+        let dest_root = ""
+        if mac {
+            if ext == "clap" { dest_root = path_join(home, "Library/Audio/Plug-Ins/CLAP") }
+            else if ext == "vst3" { dest_root = path_join(home, "Library/Audio/Plug-Ins/VST3") }
+            else if ext == "component" { dest_root = path_join(home, "Library/Audio/Plug-Ins/Components") }
+            else if ext == "lv2" { dest_root = path_join(home, "Library/Audio/Plug-Ins/LV2") }
+        } else if win {
+            if ext == "clap" { dest_root = path_join(local_app, "Programs/Common/CLAP") }
+            else if ext == "vst3" { dest_root = path_join(local_app, "Programs/Common/VST3") }
+            else if ext == "lv2" { dest_root = path_join(roam_app, "LV2") }
+        } else {
+            if ext == "clap" { dest_root = path_join(home, ".clap") }
+            else if ext == "vst3" { dest_root = path_join(home, ".vst3") }
+            else if ext == "lv2" { dest_root = path_join(home, ".lv2") }
+        }
+        if dest_root.is_empty() {
+            println_out("[SKIP] ${fname} (not supported on ${os_slug()})")
+            bi = bi + 1u64
+            continue
+        }
+        let dst = path_join(dest_root, fname)
+        let ok = try {
+            std.sys.Fs.make_dir_all(dest_root)?
+            remove_tree_if_exists(dst)?
+            if is_dir(b) {
+                copy_tree(b, dst)?
+            } else {
+                copy_file_preserve_exec(b, dst)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("ERROR: failed to install ${fname} -> ${dst}")
+                false
+            }
+        }
+        if !ok { return 1i32 }
+        println_out("[OK] Installed ${fname} -> ${dst}")
+        installed_count = installed_count + 1u64
+        if ext == "component" { installed_au = true }
+        bi = bi + 1u64
+    }
+
+    if installed_au && mac {
+        let _ = run_capture("killall", ["-9", "AudioComponentRegistrar"], "", .None)
+        println_out("[OK] Refreshed macOS AudioComponentRegistrar")
+    }
+    if installed_count == 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn extract_plist_string_after(xml: str, key_name: str, start_pos: u64) -> Option<(str, u64)> {
+    let needle = "<key>${key_name}</key>"
+    let xb = std.bytes.of_str(xml)
+    let nb = std.bytes.of_str(needle)
+    if xb.len() < nb.len() || start_pos >= xb.len() { return .None }
+    let i = start_pos
+    let limit = xb.len() - nb.len()
+    let found = xb.len()
+    while i <= limit {
+        let j = 0u64
+        while j < nb.len() && xb[i + j] == nb[j] { j = j + 1u64 }
+        if j == nb.len() { found = i + nb.len(); break }
+        i = i + 1u64
+    }
+    if found >= xb.len() { return .None }
+    // Find `<string>` after `found`
+    let sb = std.bytes.of_str("<string>")
+    let eb = std.bytes.of_str("</string>")
+    let p = found
+    while p + sb.len() <= xb.len() {
+        let k = 0u64
+        while k < sb.len() && xb[p + k] == sb[k] { k = k + 1u64 }
+        if k == sb.len() {
+            let vstart = p + sb.len()
+            let q = vstart
+            while q + eb.len() <= xb.len() {
+                let m = 0u64
+                while m < eb.len() && xb[q + m] == eb[m] { m = m + 1u64 }
+                if m == eb.len() {
+                    let out = std.bytes.Bytes.with_capacity(q - vstart)
+                    let c = vstart
+                    while c < q { out.push_byte(xb[c]); c = c + 1u64 }
+                    return .Some((out.to_str() ?? "", q + eb.len()))
+                }
+                q = q + 1u64
+            }
+            return .None
+        }
+        p = p + 1u64
+    }
+    .None
+}
+
+priv fn collect_lv2_spec_ttls() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let dirs = Vec.new<str>()
+    if is_macos() {
+        let (rc, out, _) = run_capture("brew", ["--prefix", "lv2"], "", .None)
+        if rc == 0i32 && !out.trim().is_empty() {
+            dirs.push(path_join(out.trim(), "lib/lv2"))
+        }
+        dirs.push("/opt/homebrew/opt/lv2/lib/lv2")
+        dirs.push("/usr/local/opt/lv2/lib/lv2")
+    }
+    dirs.push("/usr/lib/lv2")
+    dirs.push("/usr/local/lib/lv2")
+    let out_ttls = Vec.new<str>()
+    let di = 0u64
+    while di < dirs.len() {
+        let d = dirs[di]
+        if is_dir(d) {
+            let all = Vec.new<str>()
+            let _ = try { walk_files(d, mut all)?; true } catch { std.sys.IoError { .. } => false }
+            let i = 0u64
+            while i < all.len() {
+                if to_lower_ascii(path_ext(all[i])) == "ttl" {
+                    out_ttls.push(all[i].clone())
+                }
+                i = i + 1u64
+            }
+            if out_ttls.len() > 0u64 { return move out_ttls }
+        }
+        di = di + 1u64
+    }
+    move out_ttls
+}
+
+pub fn cmd_validate(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let target = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp validate [bundle-or-dir]")
+            return 0i32
+        } else if !a.starts_with("-") && target.is_empty() {
+            target = a.clone(); i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `validate`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    if target.is_empty() {
+        if !require_repo_msg(sdk_root, "validate", "blood-dsp validate ./dist") { return 2i32 }
+        return run_just_recipes(sdk_root, ["validate"])
+    }
+
+    let bundles = discover_install_bundles(target)
+    if bundles.len() == 0u64 {
+        std.sys.Stdio.eprintln("ERROR: No .clap, .vst3, .component, or .lv2 bundles found at '${target}'.")
+        return 2i32
+    }
+
+    let home = home_dir()
+    let mac = is_macos()
+    let clap_val = find_first_binary(["clap-validator", path_join(home, ".local/bin/clap-validator")])
+    let pluginval = find_first_binary([
+        (std.sys.Env.var("PLUGINVAL") ?? "").trim(),
+        "pluginval",
+        if mac { "/Applications/pluginval.app/Contents/MacOS/pluginval" } else { "" },
+        if mac { path_join(home, "Applications/pluginval.app/Contents/MacOS/pluginval") } else { "" },
+    ])
+    let sord_val = find_first_binary(["sord_validate", if mac { "/opt/homebrew/bin/sord_validate" } else { "" }])
+    let lv2_specs = match sord_val {
+        .Some(_) => collect_lv2_spec_ttls()
+        .None => Vec.new<str>()
+    }
+
+    let failures = 0u64
+    let ran = 0u64
+    let bi = 0u64
+    while bi < bundles.len() {
+        let b = bundles[bi].clone()
+        let fname = path_filename(b)
+        let ext = to_lower_ascii(path_ext(fname))
+
+        if ext == "clap" {
+            match clap_val {
+                .None => println_out("[SKIP] ${fname}: clap-validator not installed")
+                .Some(cv) => {
+                    println_out("[VALIDATE] ${fname} (clap-validator)")
+                    let rc = run_inherit(cv, ["validate", b.clone()], "", .None)
+                    ran = ran + 1u64
+                    if rc != 0i32 { failures = failures + 1u64 }
+                }
+            }
+        } else if ext == "vst3" {
+            match pluginval {
+                .None => println_out("[SKIP] ${fname}: pluginval not installed")
+                .Some(pv) => {
+                    println_out("[VALIDATE] ${fname} (pluginval strictness 10)")
+                    let rc = run_inherit(pv, ["--strictness-level", "10", "--validate-in-process", b.clone()], "", .None)
+                    ran = ran + 1u64
+                    if rc != 0i32 { failures = failures + 1u64 }
+                }
+            }
+        } else if ext == "component" {
+            if !mac {
+                println_out("[SKIP] ${fname}: Audio Unit validation requires macOS")
+            } else {
+                let plist_path = path_join(b, "Contents/Info.plist")
+                let xml_opt: Option<str> = try { .Some(std.sys.Fs.read_text(plist_path)?) } catch {
+                    std.sys.IoError { .. } => .None
+                    std.Malformed => .None
+                }
+                match xml_opt {
+                    .None => {
+                        std.sys.Stdio.eprintln("[FAIL] ${fname}: missing or unreadable Contents/Info.plist")
+                        ran = ran + 1u64; failures = failures + 1u64
+                    }
+                    .Some(xml) => {
+                        let has_ac = xml.contains("<key>AudioComponents</key>")
+                        let has_safe = xml.contains("<key>sandboxSafe</key>") && xml.contains("<true/>")
+                        let has_bad = xml.contains("<key>resourceUsage</key>")
+                        if !has_ac || !has_safe || has_bad {
+                            std.sys.Stdio.eprintln("[FAIL] ${fname}: AudioComponents missing sandboxSafe=true or contains forbidden resourceUsage")
+                            ran = ran + 1u64; failures = failures + 1u64
+                        } else {
+                            let par = resolve_abs(path_parent(b))
+                            let user_au = resolve_abs(path_join(home, "Library/Audio/Plug-Ins/Components"))
+                            let sys_au = resolve_abs("/Library/Audio/Plug-Ins/Components")
+                            if par != user_au && par != sys_au {
+                                println_out("[PASS] ${fname} (Info.plist sandboxSafe=true verified; run `blood-dsp install` to run auval/pluginval)")
+                                ran = ran + 1u64
+                            } else {
+                                let auval = find_first_binary(["auval", "/usr/bin/auval"])
+                                match auval {
+                                    .Some(av) => {
+                                        let pos = 0u64
+                                        while true {
+                                            let ty_r = extract_plist_string_after(xml, "type", pos)
+                                            let sub_r = extract_plist_string_after(xml, "subtype", pos)
+                                            let man_r = extract_plist_string_after(xml, "manufacturer", pos)
+                                            match (ty_r, sub_r, man_r) {
+                                                (.Some((ty, p1)), .Some((sub, p2)), .Some((man, p3))) => {
+                                                    println_out("[VALIDATE] ${fname} (auval -v ${ty} ${sub} ${man} -strict)")
+                                                    let rc = run_inherit(av, ["-v", ty, sub, man, "-strict"], "", .None)
+                                                    ran = ran + 1u64
+                                                    if rc != 0i32 { failures = failures + 1u64 }
+                                                    let next_pos = if p1 > p2 { p1 } else { p2 }
+                                                    pos = if p3 > next_pos { p3 } else { next_pos }
+                                                }
+                                                _ => break
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                match pluginval {
+                                    .Some(pv) => {
+                                        println_out("[VALIDATE] ${fname} (pluginval strictness 10)")
+                                        let rc = run_inherit(pv, ["--strictness-level", "10", "--validate-in-process", b.clone()], "", .None)
+                                        ran = ran + 1u64
+                                        if rc != 0i32 { failures = failures + 1u64 }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ext == "lv2" {
+            match sord_val {
+                .None => println_out("[SKIP] ${fname}: sord_validate not installed")
+                .Some(sv) => {
+                    let sargs = Vec.with_capacity<str>(lv2_specs.len() + 8u64)
+                    let si = 0u64
+                    while si < lv2_specs.len() { sargs.push(lv2_specs[si].clone()); si = si + 1u64 }
+                    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(b)?) } catch { std.sys.IoError { .. } => .None }
+                    match entries_opt {
+                        .Some(es) => {
+                            let ei = 0u64
+                            while ei < es.len() {
+                                if to_lower_ascii(path_ext(es[ei].name)) == "ttl" {
+                                    sargs.push(path_join(b, es[ei].name))
+                                }
+                                ei = ei + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    println_out("[VALIDATE] ${fname} (sord_validate)")
+                    let rc = run_inherit(sv, sargs.view_of(), "", .None)
+                    ran = ran + 1u64
+                    if rc != 0i32 { failures = failures + 1u64 }
+                }
+            }
+        }
+        bi = bi + 1u64
+    }
+
+    if ran == 0u64 {
+        println_out("[WARN] No matching validators were installed for the bundles found (run `blood-dsp doctor`).")
+        return 0i32
+    }
+    if failures > 0u64 {
+        std.sys.Stdio.eprintln("[FAIL] ${failures}/${ran} validation check(s) failed.")
+        return 1i32
+    }
+    println_out("[OK] ${ran}/${ran} validation check(s) passed.")
+    0i32
+}
+
+// ============================================================================
+// 5. `preview`, `update`, `check`, `test`, `screenshots`, `build`, `uninstall`
+// ============================================================================
+
+pub fn cmd_preview(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net } {
+    let web = false
+    let port = "8787"
+    let target = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp preview [--web] [--port 8787] [target]")
+            return 0i32
+        } else if a == "--web" {
+            web = true; i = i + 1u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            port = args[i + 1u64].clone(); i = i + 2u64
+        } else if !a.starts_with("-") && target.is_empty() {
+            target = a.clone(); i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `preview`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    if web {
+        let sargs = Vec.new<str>()
+        sargs.push("--port")
+        sargs.push(port)
+        if !target.is_empty() {
+            sargs.push("--plugin-dir")
+            sargs.push(target)
+        } else if !is_framework_repo(sdk_root) {
+            std.sys.Stdio.eprintln("ERROR: Pass your plugin's dist/ directory when previewing outside the framework repo:\n  blood-dsp preview --web ./dist")
+            return 2i32
+        }
+        return cmd_serve(sargs.view_of())
+    }
+
+    if !require_repo_msg(sdk_root, "preview", "blood-dsp preview --web ./dist (or run ./dist/<Name>_standalone)") {
+        return 2i32
+    }
+    let rec = if target.is_empty() { "bloody" } else { target }
+    run_just_recipes(sdk_root, [rec])
+}
+
+pub fn cmd_update(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let ver = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp update [--version <tag-or-branch>]")
+            return 0i32
+        } else if a == "--version" && i + 1u64 < args.len() {
+            ver = args[i + 1u64].clone(); i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `update`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    if path_exists(path_join(sdk_root, ".git")) {
+        println_out("Running from a git checkout (${sdk_root}). Update with:\n  git -C ${sdk_root} pull --ff-only")
+        return 0i32
+    }
+    if is_windows() {
+        let ps1 = path_join(sdk_root, "scripts/install.ps1")
+        if !is_file(ps1) {
+            std.sys.Stdio.eprintln("ERROR: scripts/install.ps1 not found.")
+            return 1i32
+        }
+        let a = Vec.new<str>()
+        a.push("-ExecutionPolicy"); a.push("Bypass"); a.push("-File"); a.push(ps1)
+        if !ver.is_empty() { a.push("-Version"); a.push(ver) }
+        return run_inherit("powershell", a.view_of(), "", .None)
+    }
+    let sh_script = path_join(sdk_root, "scripts/install.sh")
+    if !is_file(sh_script) {
+        std.sys.Stdio.eprintln("ERROR: scripts/install.sh not found.")
+        return 1i32
+    }
+    let a = Vec.new<str>()
+    a.push(sh_script)
+    if !ver.is_empty() { a.push("--version"); a.push(ver) }
+    run_inherit("sh", a.view_of(), "", .None)
+}
+
+pub fn cmd_check(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() > 0u64 && (args[0u64] == "-h" || args[0u64] == "--help") {
+        println_out("Usage: blood-dsp check")
+        return 0i32
+    }
+    let sdk_root = resolve_sdk_root()
+    run_blood_cmd(project_cwd(sdk_root), ["check"])
+}
+
+pub fn cmd_test(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let filter = ""
+    let sanitizers = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp test [-k <pattern>] [--sanitizers]")
+            return 0i32
+        } else if (a == "-k" || a == "--filter") && i + 1u64 < args.len() {
+            filter = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--sanitizers" {
+            sanitizers = true; i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `test`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    let proj = project_cwd(sdk_root)
+    if sanitizers {
+        if proj != sdk_root || !is_framework_repo(sdk_root) {
+            let flags: [str; 3] = ["--asan", "--tsan", "--ubsan"]
+            let fi = 0u64
+            while fi < 3u64 {
+                let rc = run_blood_cmd(proj, ["test", flags[fi].clone()])
+                if rc != 0i32 { return rc }
+                fi = fi + 1u64
+            }
+            return 0i32
+        }
+        return run_just_recipes(sdk_root, ["sanitizers"])
+    }
+    let ba = Vec.new<str>()
+    ba.push("test"); ba.push("--release")
+    if !filter.is_empty() { ba.push("-k"); ba.push(filter) }
+    run_blood_cmd(proj, ba.view_of())
+}
+
+pub fn cmd_screenshots(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let out_dir = "probes"
+    let scale = "2"
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp screenshots [--out-dir probes] [--scale 2]")
+            return 0i32
+        } else if (a == "--out-dir" || a == "--out") && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--scale" && i + 1u64 < args.len() {
+            scale = args[i + 1u64].clone(); i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `screenshots`: ${a}")
+            return 2i32
+        }
+    }
+
+    let sdk_root = resolve_sdk_root()
+    if !require_repo_msg(sdk_root, "screenshots", "./dist/<Name>_standalone --snapshot out.png") { return 2i32 }
+    let ok_dir = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_dir { std.sys.Stdio.eprintln("ERROR: failed to create ${out_dir}"); return 1i32 }
+
+    let bins: [str; 9] = [
+        "bloody", "awakth", "jt4000_editor",
+        "nineohnine", "reverberb", "pathogen_fx", "pathogen_arp", "spectral_afterimage", "rack",
+    ]
+    let bi = 0u64
+    while bi < 9u64 {
+        let name = bins[bi]
+        let exe_suffix = if is_windows() { ".exe" } else { "" }
+        let exe = path_join(path_join(sdk_root, "output"), "blood_dsp_${name}_standalone${exe_suffix}")
+        if !is_file(exe) {
+            println_out("[SKIP] Missing ${exe} (run `just build` first)")
+        } else {
+            let png = path_join(out_dir, "${name}_${scale}x.png")
+            let rc = run_inherit(exe, ["--scale", scale.clone(), "--snapshot", png], "", .None)
+            if rc != 0i32 { return rc }
+        }
+        bi = bi + 1u64
+    }
+    0i32
+}
+
+pub fn cmd_build(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let web = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp build [--web]")
+            return 0i32
+        } else if a == "--web" {
+            web = true; i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown argument for `build`: ${a}")
+            return 2i32
+        }
+    }
+    let sdk_root = resolve_sdk_root()
+    if !require_repo_msg(sdk_root, "build", "blood-dsp bundle . --out-dir dist") { return 2i32 }
+    let rc = run_just_recipes(sdk_root, ["build"])
+    if rc == 0i32 && web {
+        return run_just_recipes(sdk_root, ["build-web"])
+    }
+    rc
+}
+
+pub fn cmd_uninstall(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() > 0u64 && (args[0u64] == "-h" || args[0u64] == "--help") {
+        println_out("Usage: blood-dsp uninstall")
+        return 0i32
+    }
+    let sdk_root = resolve_sdk_root()
+    if !require_repo_msg(sdk_root, "uninstall", "remove installed plugin bundles from ~/Library/Audio/Plug-Ins/ or ~/.clap") {
+        return 2i32
+    }
+    run_just_recipes(sdk_root, ["uninstall"])
+}

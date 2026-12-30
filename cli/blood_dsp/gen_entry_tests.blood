@@ -1,0 +1,377 @@
+namespace blood_dsp_cli
+
+// Unit tests for Pure-Blood `gen_entry.blood` (1:1 port of `tools/gen_entry_blood.py`).
+
+priv fn test_cleanup_dir(p: str) needs { std.sys.Fs } {
+    let _ = try { remove_tree_if_exists(p)? } catch { std.sys.IoError { .. } => {} }
+}
+
+test "gen_entry_strip_comments_and_extractors" {
+    let src = "// header comment\nnamespace my.demo\n// pub fn create_pair() -> (Fake, Fake)\npub linear struct DemoShared {\n    pub store: std.sync.Shared<ParamStore>\n    pub ui: Vec<UiState>\n    // pub latency_samples: u32\n    pub tail_samples: u32\n}\npub fn create_pair(max_block: u32) -> (DemoShared, DemoAudio) {\n    let s = \"http://example.com // not a comment\"\n    (sh, au)\n}\n"
+    let stripped = ge_strip_comments(src)
+    assert !stripped.contains("Fake")
+    assert !stripped.contains("latency_samples")
+    assert stripped.contains("http://example.com // not a comment")
+
+    let body = ge_extract_struct_body(stripped, "DemoShared")
+    assert body.contains("pub store:")
+    assert body.contains("pub tail_samples: u32")
+    assert !body.contains("latency_samples")
+
+    match ge_extract_fn_signature(stripped, "create_pair") {
+        .Some((params, ret)) => {
+            assert params == "max_block: u32"
+            assert ret == "(DemoShared, DemoAudio)"
+        }
+        .None => assert false
+    }
+
+    let parts = ge_split_top_level_commas("mut s: MyShared, id: u32, vals: (f64, Vec<u8>), src: ParamSource")
+    assert parts.len() == 4u64
+    assert parts[0] == "mut s: MyShared"
+    assert parts[2] == "vals: (f64, Vec<u8>)"
+}
+
+test "gen_entry_inspect_and_generate_examples_gain" {
+    provide { std.sys.Host } {
+        let sdk = resolve_sdk_root()
+        let gain_dir = path_join(path_join(sdk, "examples"), "gain")
+        let gain_manifest = path_join(gain_dir, "plugin.json")
+        if !is_file(gain_manifest) {
+            // Skip gracefully if running outside framework repo checkout
+            return
+        }
+
+        let info_opt: Option<PluginInspection> = try {
+            .Some(inspect_plugin_crate(gain_manifest, gain_dir, "", "")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed => .None
+        }
+        let info = match move info_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+
+        assert info.pkg_name == "gain"
+        assert info.entry_pkg_name == "gain_entry"
+        assert info.slug == "gain"
+        assert info.version == "0.1.0"
+        assert info.plugin_ns == "example.gain"
+        assert info.plugin_rel_path == "../gain"
+        assert info.shared_fq == "example.gain.GainShared"
+        assert info.audio_fq == "example.gain.GainAudioState"
+        assert info.create_pair_arity == 1u64
+        assert info.params.len() == 2u64
+        assert info.dense_param_ids
+        assert info.params[0].symbol == "gain"
+        assert info.params[0].scale == "linear"
+        assert info.params[1].is_bypass
+        assert info.params[1].scale == "toggle"
+        assert info.has_param_count_const
+        assert info.has_state_schema_ver_const
+        assert info.has_format_param_bytes
+        assert info.has_parse_param_bytes
+        assert !info.has_encode_state_payload
+        assert !info.has_decode_state_payload
+        assert info.shared_store_field == "params"
+        assert info.shared_has_destroy
+        assert info.shared_has_get_param_plain
+        assert info.shared_set_param_plain_arity == 3u64
+        assert info.shared_set_param_plain_returns_bool
+        assert info.shared_latency_field
+        assert info.shared_tail_field
+        assert info.shared_render_mode_field
+        assert info.audio_store_field == "params"
+        assert info.audio_has_sample_rate
+        assert info.audio_has_is_offline
+        assert info.audio_has_scratch_lr
+        assert info.audio_has_destroy
+        assert info.audio_has_empty_sentinel
+        assert info.audio_prepare_arity == 2u64
+        assert info.audio_has_reset
+        assert info.has_audio_in
+        assert info.has_audio_out
+        assert info.in_channels == 2u32
+        assert info.out_channels == 2u32
+        assert !info.has_any_gui
+
+        let tmp = try { make_temp_dir("blood_dsp_gen_entry_gain")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let out_dir = path_join(tmp, "gain_entry")
+
+        let gen_ok = try {
+            generate_entry_package(gain_manifest, gain_dir, out_dir, "gain_entry", "../gain")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert gen_ok
+
+        let pkg_txt = try { std.sys.Fs.read_text(path_join(out_dir, "package.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        let entry_txt = try { std.sys.Fs.read_text(path_join(out_dir, "entry.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+
+        assert pkg_txt.contains("name: \"gain_entry\"")
+        assert pkg_txt.contains("Dep { name: \"blood_dsp_cabi\", allow_ffi: true }")
+        assert pkg_txt.contains("Dep { name: \"gain\", source: .Path { path: \"../gain\" } }")
+        assert pkg_txt.contains("\"@indirect\"")
+        assert pkg_txt.contains("\"blood_dsp_v1_*\"")
+        assert !pkg_txt.contains("blood_dsp_ui")
+
+        assert entry_txt.contains("namespace gain_entry")
+        assert entry_txt.contains("const ENTRY_PARAM_COUNT: u32 = example.gain.PARAM_COUNT")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_module_init\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_create\")")
+        assert entry_txt.contains("example.gain.create_pair(4096u32)")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_unstrand_after_trap\")")
+        assert entry_txt.contains("example.gain.GainAudioState.empty_sentinel()")
+        assert entry_txt.contains("example.gain.format_param_bytes")
+        assert entry_txt.contains("example.gain.parse_param_bytes")
+        assert entry_txt.contains("auto_encode_state(s)")
+        assert entry_txt.contains("a.scratch_l")
+        assert !entry_txt.contains("blood_dsp_v1_gui_size")
+
+        // Verify CLI `--check` passes when up to date, fails when modified
+        let check_args: [str; 7] = [
+            "--manifest", gain_manifest.clone(),
+            "--plugin-dir", gain_dir.clone(),
+            "--out-dir", out_dir.clone(),
+            "--check",
+        ]
+        assert cmd_gen_entry(check_args) == 0i32
+
+        let _ = try { write_text_mode(path_join(out_dir, "entry.blood"), "// tampered\n", 420u32)? } catch { std.sys.IoError { .. } => {} }
+        assert cmd_gen_entry(check_args) == 1i32
+
+        // Re-generate via CLI flags including `--pkg-name` and `--plugin-dep-path`
+        let cli_args: [str; 10] = [
+            "--manifest", gain_manifest.clone(),
+            "--plugin-dir", gain_dir.clone(),
+            "--out-dir", out_dir.clone(),
+            "--pkg-name", "gain_custom_entry",
+            "--plugin-dep-path", "../../gain",
+        ]
+        assert cmd_gen_entry(cli_args) == 0i32
+        let pkg2 = try { std.sys.Fs.read_text(path_join(out_dir, "package.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert pkg2.contains("name: \"gain_custom_entry\"")
+        assert pkg2.contains("path: \"../../gain\"")
+
+        test_cleanup_dir(tmp)
+    }
+}
+
+test "gen_entry_synthetic_gui_synth_sparse_params" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_gen_entry_synth")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let pdir = path_join(tmp, "neon_synth")
+        let odir = path_join(tmp, "neon_synth_entry")
+        let mk_ok = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+        assert mk_ok
+
+        let manifest_json = "{\n  \"id\": \"com.acme.neon-synth\",\n  \"name\": \"Neon Synth\",\n  \"version\": \"1.2.3\",\n  \"in_buses\": [],\n  \"out_buses\": [{\"id\": 0, \"symbol\": \"out\", \"name\": \"Out\", \"channels\": 2, \"is_main\": true}],\n  \"has_note_in\": true,\n  \"has_note_out\": true,\n  \"has_gui\": true,\n  \"params\": [\n    {\"id\": 100, \"symbol\": \"cutoff\", \"name\": \"Cutoff\", \"module\": \"Filter\", \"min\": 20.0, \"max\": 20000.0, \"default\": 1000.0, \"scale\": \"log\", \"units\": \"Hz\"},\n    {\"id\": 200, \"symbol\": \"drive\", \"name\": \"Drive\", \"module\": \"Filter\", \"min\": 0.0, \"max\": 10.0, \"default\": 2.0, \"exponent\": 2.0, \"unit\": \"dB\"},\n    {\"id\": 300, \"symbol\": \"wave\", \"name\": \"Wave\", \"module\": \"Osc\", \"min\": 0.0, \"max\": 2.0, \"default\": 0.0, \"choices\": [\"Saw\", \"Square\", \"Tri\"]},\n    {\"id\": 400, \"symbol\": \"bypass\", \"name\": \"Bypass\", \"module\": \"Main\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.0, \"is_bypass\": true}\n  ]\n}\n"
+
+        let pkg_blood = "Package {\n    name: \"neon_synth\"\n    version: \"1.2.3\"\n    caps: []\n    deps: []\n}\n"
+
+        let dsp_blood = "namespace acme.neon_synth\n\npub const STATE_SCHEMA_VER: u32 = 3u32\n\npub linear struct NeonShared {\n    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n    pub ui: Vec<UiModel>\n}\n\npub linear struct NeonAudio {\n    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n    pub last_gen: u64\n    pub sample_rate: f64\n    pub is_offline: bool\n}\n\npub fn create_pair() -> (NeonShared, NeonAudio) {\n    todo\n}\n\npub fn NeonShared.destroy(move s: NeonShared) {}\npub fn NeonShared.latency_samples(s: NeonShared) -> u32 { 16u32 }\npub fn NeonShared.tail_samples(s: NeonShared) -> u32 { 24000u32 }\npub fn NeonShared.gui_build_canvas(mut s: NeonShared) -> bool { true }\npub fn NeonShared.gui_render_bgra(mut s: NeonShared, w: u32, h: u32, sc: f32) -> Vec<u32> { Vec.new<u32>() }\npub fn NeonShared.render_png(mut s: NeonShared, sc: f32) -> Vec<u8> { Vec.new<u8>() }\npub fn NeonShared.gui_pointer(mut s: NeonShared, k: u32, x: f32, y: f32, d: f32, m: u32) {}\npub fn NeonShared.gui_key(mut s: NeonShared, k: u32, cp: u32, m: u32) -> bool { true }\npub fn NeonShared.gui_pop_midi(mut s: NeonShared) -> Option<(u8, u8, u8)> { .None }\npub fn NeonShared.pack_rt_status(mut s: NeonShared) -> (u64, u32) { (0u64, 0u32) }\npub fn NeonShared.apply_rt_status(mut s: NeonShared, st: u64) {}\n\npub fn encode_state_payload(s: NeonShared) -> Vec<u8> { Vec.new<u8>() }\npub fn decode_state_payload(mut s: NeonShared, bytes: [u8]) -> bool { true }\n\npub fn NeonAudio.prepare(mut a: NeonAudio, sr: f64) {}\npub fn NeonAudio.reset(mut a: NeonAudio) {}\npub fn NeonAudio.set_render_mode(mut a: NeonAudio, m: u32) {}\npub fn NeonAudio.set_param(mut a: NeonAudio, id: u32, v: f64) {}\npub fn NeonAudio.set_transport(mut a: NeonAudio, bpm: f64, playing: bool, pos: f64) {}\npub fn NeonAudio.begin_block(mut a: NeonAudio, frames: u32) {}\npub fn NeonAudio.note_on(mut a: NeonAudio, ch: u8, key: u8, vel: f32) {}\npub fn NeonAudio.note_off(mut a: NeonAudio, ch: u8, key: u8) {}\npub fn NeonAudio.all_notes_off(mut a: NeonAudio) {}\npub fn NeonAudio.pop_midi_out(mut a: NeonAudio) -> Option<(u32, u8, u8, u8)> { .None }\npub fn NeonAudio.render_stereo(mut a: NeonAudio) -> (f32, f32) { (0.0f32, 0.0f32) }\n"
+
+        let ui_blood = "namespace acme.neon_synth.ui\n\npub const GUI_W: u32 = 960u32\npub const GUI_H: u32 = 540u32\n"
+
+        let w_ok = try {
+            write_text_mode(path_join(pdir, "plugin.json"), manifest_json, 420u32)?
+            write_text_mode(path_join(pdir, "package.blood"), pkg_blood, 420u32)?
+            write_text_mode(path_join(pdir, "neon_synth.blood"), dsp_blood, 420u32)?
+            write_text_mode(path_join(pdir, "ui.blood"), ui_blood, 420u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert w_ok
+
+        let manifest_p = path_join(pdir, "plugin.json")
+        let info_opt: Option<PluginInspection> = try {
+            .Some(inspect_plugin_crate(manifest_p, pdir, "", "")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed => .None
+        }
+        let info = match move info_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+
+        assert info.slug == "neon_synth"
+        assert info.version == "1.2.3"
+        assert info.plugin_ns == "acme.neon_synth"
+        assert info.create_pair_arity == 0u64
+        assert !info.dense_param_ids
+        assert info.params.len() == 4u64
+        assert info.params[0].scale == "log"
+        assert info.params[0].unit == "Hz"
+        assert info.params[1].scale == "power"
+        assert info.params[1].unit == "dB"
+        assert info.params[2].scale == "enum"
+        assert info.params[2].enum_count == 3u32
+        assert info.params[3].is_bypass
+        assert info.has_encode_state_payload
+        assert info.has_decode_state_payload
+        assert info.has_any_gui
+        assert info.gui_w_expr == "acme.neon_synth.ui.GUI_W"
+        assert info.gui_h_expr == "acme.neon_synth.ui.GUI_H"
+        assert info.has_gui_build_canvas
+        assert info.has_gui_render_bgra
+        assert info.has_render_png
+        assert info.has_gui_pointer
+        assert info.has_gui_key
+        assert info.gui_pop_midi_kind == "tuple"
+        assert info.gui_get_rt_status_method == "pack_rt_status"
+        assert info.gui_set_rt_status_method == "apply_rt_status"
+        assert !info.has_audio_in
+        assert info.has_audio_out
+
+        let gen_ok = try {
+            generate_entry_package(manifest_p, pdir, odir, "", "")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert gen_ok
+
+        let pkg_txt = try { std.sys.Fs.read_text(path_join(odir, "package.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        let entry_txt = try { std.sys.Fs.read_text(path_join(odir, "entry.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+
+        // Package checks: blood_dsp_ui + blood_dsp_cabi allow_ffi
+        assert pkg_txt.contains("Dep { name: \"blood_dsp_ui\" }")
+        assert pkg_txt.contains("Dep { name: \"blood_dsp_cabi\", allow_ffi: true }")
+
+        // Sparse param mapping + scale math
+        assert entry_txt.contains("if id == 100u32 { return .Some(0u64) }")
+        assert entry_txt.contains("if slot == 2u32 { return 300u32 }")
+        assert entry_txt.contains("std.f64.ln(c / 20.0)")
+        assert entry_txt.contains("std.f64.pow(lin, 0.5)")
+        assert entry_txt.contains("s.scale = .Enum { count: 3u32 }; s.decimals = 0u8")
+        assert entry_txt.contains("blood_dsp_params.spec.ParamSpec.bypass(400u32, \"bypass\", \"Bypass\")")
+
+        // Custom codec & synth topology
+        assert entry_txt.contains("acme.neon_synth.encode_state_payload(s)")
+        assert entry_txt.contains("acme.neon_synth.decode_state_payload(mut s, payload.view_of())")
+        assert !entry_txt.contains("priv fn auto_encode_state")
+        assert entry_txt.contains("acme.neon_synth.create_pair()")
+        assert entry_txt.contains("a.prepare(sample_rate)")
+        assert entry_txt.contains("a.set_render_mode(mode)")
+        assert entry_txt.contains("a.set_transport(tempo, playing, tr.song_pos_beats)")
+        assert entry_txt.contains("a.begin_block(proc.frames_count)")
+        assert entry_txt.contains("let (y0, y1) = a.render_stereo()")
+        assert entry_txt.contains("emit_midi_out(proc, off, st, d1, d2)")
+        assert entry_txt.contains("a.note_on(ch, key, vel)")
+        assert entry_txt.contains("a.all_notes_off()")
+
+        // All GUI C-ABI exports
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_size\")")
+        assert entry_txt.contains("std.ffi.MutPtr.write(out_w, acme.neon_synth.ui.GUI_W)")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_build_canvas\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_render_bgra\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_render_png\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_pointer\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_key\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_pop_midi\")")
+        assert entry_txt.contains(".Some((st, d1, d2)) => {")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_get_rt_status\")")
+        assert entry_txt.contains("s.pack_rt_status()")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_set_rt_status\")")
+        assert entry_txt.contains("s.apply_rt_status(status)")
+
+        test_cleanup_dir(tmp)
+    }
+}
+
+test "gen_entry_midi_only_topology_and_errors" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_gen_entry_midi")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let pdir = path_join(tmp, "arp_fx")
+        let mk_ok = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+        assert mk_ok
+
+        let manifest_json = "{\n  \"id\": \"com.acme.arp-fx\",\n  \"name\": \"ArpFX\",\n  \"in_buses\": [],\n  \"out_buses\": [],\n  \"has_note_in\": true,\n  \"has_note_out\": true,\n  \"gui\": {\"width\": 640, \"height\": 360},\n  \"params\": []\n}\n"
+        let pkg_blood = "Package {\n    name: \"arp_fx\"\n    version: \"0.2.0\"\n    caps: []\n    deps: []\n}\n"
+        let dsp_blood = "namespace acme.arp_fx\n\npub struct ArpShared {}\npub struct ArpAudio {}\npub fn create_pair() -> (ArpShared, ArpAudio) { (ArpShared {}, ArpAudio {}) }\npub fn ArpAudio.on_midi1(mut a: ArpAudio, off: u32, st: u8, d1: u8, d2: u8) {}\npub fn ArpAudio.tick_midi(mut a: ArpAudio, frames: u32) {}\npub fn ArpAudio.pop_midi_out(mut a: ArpAudio) -> Option<(u32, u8, u8, u8)> { .None }\npub fn ArpShared.gui_pop_midi(mut s: ArpShared) -> Option<MidiMsg> { .None }\n"
+
+        let w_ok = try {
+            write_text_mode(path_join(pdir, "plugin.json"), manifest_json, 420u32)?
+            write_text_mode(path_join(pdir, "package.blood"), pkg_blood, 420u32)?
+            write_text_mode(path_join(pdir, "arp_fx.blood"), dsp_blood, 420u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert w_ok
+
+        let mp = path_join(pdir, "plugin.json")
+        let info_opt: Option<PluginInspection> = try {
+            .Some(inspect_plugin_crate(mp, pdir, "", "")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed => .None
+        }
+        let info = match move info_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+        assert !info.has_audio_in && !info.has_audio_out
+        assert info.has_any_gui
+        assert info.gui_w_expr == "640u32"
+        assert info.gui_h_expr == "360u32"
+        assert info.gui_pop_midi_kind == "struct"
+        assert info.audio_has_tick_midi
+        assert info.audio_has_on_midi1
+
+        let entry_txt = render_entry_blood(info)
+        assert entry_txt.contains("0->0 MIDI-only")
+        assert entry_txt.contains("a.tick_midi(proc.frames_count)")
+        assert entry_txt.contains("a.on_midi1(ev.sample_offset, st, d1, d2)")
+        assert entry_txt.contains("std.ffi.MutPtr.write(out_w, 640u32)")
+        assert entry_txt.contains("std.ffi.MutPtr.write(out_status, ev.status)")
+        assert entry_txt.contains("BLOOD_EVT_MIDI_SYSEX")
+
+        // Error case: invalid JSON fails with std.Malformed
+        let bad_mp = path_join(tmp, "bad.json")
+        let _ = try { write_text_mode(bad_mp, "{not valid json", 420u32)? } catch { std.sys.IoError { .. } => {} }
+        let got_malformed = try {
+            let _ = inspect_plugin_crate(bad_mp, pdir, "", "")?
+            false
+        } catch {
+            std.Malformed => true
+            std.sys.IoError { .. } => false
+        }
+        assert got_malformed
+
+        // Error case: missing package.blood fails with std.sys.IoError
+        let empty_dir = path_join(tmp, "empty_plugin")
+        let _ = try { std.sys.Fs.make_dir_all(empty_dir)? } catch { std.sys.IoError { .. } => {} }
+        let got_io_err = try {
+            let _ = inspect_plugin_crate(mp, empty_dir, "", "")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            std.Malformed => false
+        }
+        assert got_io_err
+
+        test_cleanup_dir(tmp)
+    }
+}
