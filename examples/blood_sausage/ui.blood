@@ -49,11 +49,8 @@ priv const SPLIT_AT: f32 = 0.34f32
 
 pub struct BloodSausageUiState {
     pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub ctx: blood_dsp_ui.canvas_widgets.WidgetContext
     pub fmt_buf: Vec<u8>
-    pub drag_param: i32
-    pub drag_start_y: f32
-    pub drag_start_norm: f32
-    pub hover_param: i32
     pub disp_in: f32
     pub disp_out: f32
     pub disp_squash: f32
@@ -64,13 +61,21 @@ pub struct BloodSausageUiState {
 }
 
 pub fn BloodSausageUiState.new() -> BloodSausageUiState {
+    let ctx = blood_dsp_ui.canvas_widgets.WidgetContext.new()
+    ctx.knob_drag_px = 1.0f32 / 0.0055f32
+    ctx.knob_fine_mult = 0.0055f32 / 0.0012f32
+    ctx.scroll_step = 0.02f32
+    ctx.scroll_fine_step = 0.004f32
+    let i = 0u32
+    while i < example.blood_sausage.PARAM_COUNT {
+        let spec = example.blood_sausage.param_spec_of(i)
+        ctx.set_param_default(i, blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32())
+        i = i + 1u32
+    }
     BloodSausageUiState {
         canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        ctx: move ctx
         fmt_buf: Vec.with_capacity<u8>(64u64)
-        drag_param: -1i32
-        drag_start_y: 0.0f32
-        drag_start_norm: 0.0f32
-        hover_param: -1i32
         disp_in: 0.0f32
         disp_out: 0.0f32
         disp_squash: 0.0f32
@@ -85,18 +90,15 @@ pub fn BloodSausageUiState.new() -> BloodSausageUiState {
 // Small helpers
 // ============================================================================
 
-priv fn rgb(r: u8, g: u8, b: u8) -> blood_dsp_ui.scene.Color { blood_dsp_ui.scene.Color.rgb(r, g, b) }
-priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> blood_dsp_ui.scene.Color { blood_dsp_ui.scene.Color.rgba(r, g, b, a) }
-priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect { blood_dsp_ui.scene.Rect.new(x, y, w, h) }
 priv fn fade(c: blood_dsp_ui.scene.Color, a: f32) -> blood_dsp_ui.scene.Color { blood_dsp_ui.canvas.fade(c, a) }
 priv fn clamp01(x: f32) -> f32 { blood_dsp_core.math.clamp_f32(x, 0.0f32, 1.0f32) }
 
-priv fn col_bone() -> blood_dsp_ui.scene.Color { rgb(240u8, 232u8, 216u8) }
-priv fn col_blood() -> blood_dsp_ui.scene.Color { rgb(220u8, 31u8, 58u8) }
-priv fn col_blood_mid() -> blood_dsp_ui.scene.Color { rgb(158u8, 14u8, 32u8) }
-priv fn col_blood_dark() -> blood_dsp_ui.scene.Color { rgb(92u8, 6u8, 18u8) }
-priv fn col_clot() -> blood_dsp_ui.scene.Color { rgb(44u8, 4u8, 10u8) }
-priv fn col_ink() -> blood_dsp_ui.scene.Color { rgb(12u8, 2u8, 4u8) }
+priv fn col_bone() -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.rgb(240u8, 232u8, 216u8) }
+priv fn col_blood() -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.rgb(220u8, 31u8, 58u8) }
+priv fn col_blood_mid() -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.rgb(158u8, 14u8, 32u8) }
+priv fn col_blood_dark() -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.rgb(92u8, 6u8, 18u8) }
+priv fn col_clot() -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.rgb(44u8, 4u8, 10u8) }
+priv fn col_ink() -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.rgb(12u8, 2u8, 4u8) }
 
 /// Deterministic value in `[0, 1)` for decoration slot `i` of stream `salt`.
 @overflow(wrap)
@@ -138,27 +140,6 @@ pub fn knob_geom(param_id: u32) -> (f32, f32, f32) {
     (464.0f32, KNOB_CY + 5.0f32, 29.0f32)
 }
 
-priv fn hit_knob(x: f32, y: f32) -> i32 {
-    let i = 0u32
-    while i < example.blood_sausage.PARAM_COUNT {
-        let (cx, cy, r) = knob_geom(i)
-        let dx = x - cx
-        let dy = y - cy
-        let reach = r + 12.0f32
-        if dx * dx + dy * dy <= reach * reach { return i.to_i32() }
-        i = i + 1u32
-    }
-    -1i32
-}
-
-priv fn get_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32) -> f32 {
-    clamp01(std.sync.Shared.with(store, { st => st.get_normalized(pid.to_u64()) }))
-}
-
-priv fn set_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32, norm: f32) {
-    std.sync.Shared.with(store, { st => st.set_normalized_from(pid.to_u64(), clamp01(norm), .PluginUi) })
-}
-
 pub fn BloodSausageUiState.handle_pointer(
     mut u: BloodSausageUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
@@ -168,37 +149,7 @@ pub fn BloodSausageUiState.handle_pointer(
     delta: f32,
     modifiers: u32,
 ) {
-    let fine = (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32
-    if kind == blood_dsp_ui.canvas.PTR_DOWN {
-        let hit = hit_knob(x, y)
-        u.drag_param = hit
-        u.drag_start_y = y
-        if hit >= 0i32 { u.drag_start_norm = get_norm(store, hit.to_u32()) }
-    } else if kind == blood_dsp_ui.canvas.PTR_DRAG {
-        if u.drag_param >= 0i32 {
-            let sens = if fine { 0.0012f32 } else { 0.0055f32 }
-            set_norm(store, u.drag_param.to_u32(), u.drag_start_norm + (u.drag_start_y - y) * sens)
-        }
-    } else if kind == blood_dsp_ui.canvas.PTR_UP {
-        u.drag_param = -1i32
-        u.hover_param = hit_knob(x, y)
-    } else if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {
-        let hit = hit_knob(x, y)
-        if hit >= 0i32 {
-            let spec = example.blood_sausage.param_spec_of(hit.to_u32())
-            set_norm(store, hit.to_u32(), blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32())
-        }
-    } else if kind == blood_dsp_ui.canvas.PTR_SCROLL {
-        let hit = hit_knob(x, y)
-        if hit >= 0i32 {
-            let step = if fine { 0.004f32 } else { 0.02f32 }
-            set_norm(store, hit.to_u32(), get_norm(store, hit.to_u32()) + delta * step)
-        }
-    } else if kind == blood_dsp_ui.canvas.PTR_MOVE {
-        u.hover_param = hit_knob(x, y)
-    } else if kind == blood_dsp_ui.canvas.PTR_LEAVE {
-        u.hover_param = -1i32
-    }
+    let _ = u.ctx.handle_pointer(store, kind, x, y, delta, modifiers)
 }
 
 // ============================================================================
@@ -225,11 +176,11 @@ priv fn draw_room(mut c: blood_dsp_ui.canvas.Canvas2D, glow: f32) {
     c.register_image(IMG_ROOM, ASSET_ROOM)
     c.register_image(IMG_BODY, ASSET_BODY)
     // Shown until the bitmap is decoded, and wherever a host cannot load it
-    c.fill_rrect_vgrad(rect(0.0f32, 0.0f32, W, H), rgb(214u8, 206u8, 188u8), rgb(58u8, 30u8, 22u8), 0.0f32)
-    c.draw_image(IMG_ROOM, rect(0.0f32, 0.0f32, W, 526.5f32), rgb(255u8, 255u8, 255u8))
+    c.fill_rrect_vgrad(blood_dsp_ui.layout.rect(0.0f32, 0.0f32, W, H), blood_dsp_ui.layout.rgb(214u8, 206u8, 188u8), blood_dsp_ui.layout.rgb(58u8, 30u8, 22u8), 0.0f32)
+    c.draw_image(IMG_ROOM, blood_dsp_ui.layout.rect(0.0f32, 0.0f32, W, 526.5f32), blood_dsp_ui.layout.rgb(255u8, 255u8, 255u8))
     // The room reddens as the output rises
     c.fill_circle_radial(PLATE_CX, 220.0f32, 330.0f32, 0.0f32, 330.0f32, fade(col_blood(), 0.28f32 * glow), fade(col_blood(), 0.0f32))
-    c.fill_circle_radial(W * 0.5f32, 250.0f32, 560.0f32, 300.0f32, 560.0f32, rgba(14u8, 2u8, 4u8, 0u8), rgba(14u8, 2u8, 4u8, 150u8))
+    c.fill_circle_radial(W * 0.5f32, 250.0f32, 560.0f32, 300.0f32, 560.0f32, blood_dsp_ui.layout.rgba(14u8, 2u8, 4u8, 0u8), blood_dsp_ui.layout.rgba(14u8, 2u8, 4u8, 150u8))
 }
 
 /// Blood running down from the top edge as one liquid shape: every drip joins the pooled
@@ -260,21 +211,21 @@ priv fn draw_curtain(mut c: blood_dsp_ui.canvas.Canvas2D, level: f32, phase: f32
     c.line_to(W + 2.0f32, base)
     c.line_to(W + 2.0f32, -2.0f32)
     c.close_path()
-    c.set_shadow(0.0f32, 3.0f32, 7.0f32, rgba(20u8, 0u8, 4u8, 170u8))
-    c.fill_path_lgrad(0.0f32, 0.0f32, 0.0f32, 96.0f32, rgb(214u8, 30u8, 46u8), rgb(150u8, 14u8, 26u8))
+    c.set_shadow(0.0f32, 3.0f32, 7.0f32, blood_dsp_ui.layout.rgba(20u8, 0u8, 4u8, 170u8))
+    c.fill_path_lgrad(0.0f32, 0.0f32, 0.0f32, 96.0f32, blood_dsp_ui.layout.rgb(214u8, 30u8, 46u8), blood_dsp_ui.layout.rgb(150u8, 14u8, 26u8))
     c.clear_shadow()
     c.stroke_path(col_ink(), 2.2f32, true)
 
     // Wet highlights, and the droplets that have let go
-    c.fill_rrect(rect(0.0f32, 2.0f32, W, 2.0f32), rgba(255u8, 190u8, 196u8, 110u8), 1.0f32)
+    c.fill_rrect(blood_dsp_ui.layout.rect(0.0f32, 2.0f32, W, 2.0f32), blood_dsp_ui.layout.rgba(255u8, 190u8, 196u8, 110u8), 1.0f32)
     let k = 0u32
     while k < count {
         let (x, w, len) = drip_geom(k, slot, level)
         let yc = base + len - w
         if len > w * 3.2f32 {
-            c.line_round(x - w * 0.22f32, base + w * 1.2f32, x - w * 0.22f32, yc - w * 1.0f32, rgba(255u8, 190u8, 196u8, 120u8), w * 0.2f32)
+            c.line_round(x - w * 0.22f32, base + w * 1.2f32, x - w * 0.22f32, yc - w * 1.0f32, blood_dsp_ui.layout.rgba(255u8, 190u8, 196u8, 120u8), w * 0.2f32)
         }
-        fill_ellipse(mut c, x - w * 0.34f32, yc - w * 0.1f32, w * 0.2f32, w * 0.36f32, rgba(255u8, 214u8, 218u8, 170u8))
+        fill_ellipse(mut c, x - w * 0.34f32, yc - w * 0.1f32, w * 0.2f32, w * 0.36f32, blood_dsp_ui.layout.rgba(255u8, 214u8, 218u8, 170u8))
         if active && (k % 3u32) == 1u32 {
             let t = fract(phase * (0.55f32 + 0.5f32 * hash01(k, 5u32)) + hash01(k, 6u32))
             let dy = base + len + 5.0f32 + t * t * 150.0f32
@@ -285,7 +236,7 @@ priv fn draw_curtain(mut c: blood_dsp_ui.canvas.Canvas2D, level: f32, phase: f32
             c.arc_to(x, dy, dr, 0.0f32, PI)
             c.cubic_to(x - dr, dy - dr * 0.6f32, x - dr * 0.3f32, dy - dr * 1.2f32, x, dy - dr * 2.4f32)
             c.close_path()
-            c.fill_path_solid(fade(rgb(190u8, 18u8, 40u8), 1.0f32 - t * t))
+            c.fill_path_solid(fade(blood_dsp_ui.layout.rgb(190u8, 18u8, 40u8), 1.0f32 - t * t))
         }
         k = k + 1u32
     }
@@ -318,15 +269,15 @@ priv fn draw_title(mut c: blood_dsp_ui.canvas.Canvas2D) {
         let fx = x0 + tw * (0.035f32 + 0.155f32 * d.to_f32() + 0.02f32 * hash01(d, 61u32))
         let dl = 9.0f32 + 22.0f32 * hash01(d, 62u32)
         let dw = 2.6f32 + 1.8f32 * hash01(d, 63u32)
-        c.fill_rrect_vgrad(rect(fx - dw * 0.5f32, y + 8.0f32, dw, dl), rgb(150u8, 10u8, 28u8), rgb(120u8, 8u8, 22u8), dw * 0.5f32)
-        c.fill_circle(fx, y + 8.0f32 + dl, dw * 0.85f32, rgb(120u8, 8u8, 22u8))
+        c.fill_rrect_vgrad(blood_dsp_ui.layout.rect(fx - dw * 0.5f32, y + 8.0f32, dw, dl), blood_dsp_ui.layout.rgb(150u8, 10u8, 28u8), blood_dsp_ui.layout.rgb(120u8, 8u8, 22u8), dw * 0.5f32)
+        c.fill_circle(fx, y + 8.0f32 + dl, dw * 0.85f32, blood_dsp_ui.layout.rgb(120u8, 8u8, 22u8))
         d = d + 1u32
     }
-    c.set_shadow(0.0f32, 3.0f32, 6.0f32, rgba(40u8, 0u8, 6u8, 130u8))
+    c.set_shadow(0.0f32, 3.0f32, 6.0f32, blood_dsp_ui.layout.rgba(40u8, 0u8, 6u8, 130u8))
     c.text(W * 0.5f32, y + 2.5f32, "BLOOD SAUSAGE", size, col_clot(), font, ac, vm, 2.0f32)
     c.clear_shadow()
-    c.text(W * 0.5f32, y, "BLOOD SAUSAGE", size, rgb(178u8, 14u8, 36u8), font, ac, vm, 2.0f32)
-    c.text(W * 0.5f32, y - 1.2f32, "BLOOD SAUSAGE", size, rgba(240u8, 60u8, 84u8, 150u8), font, ac, vm, 2.0f32)
+    c.text(W * 0.5f32, y, "BLOOD SAUSAGE", size, blood_dsp_ui.layout.rgb(178u8, 14u8, 36u8), font, ac, vm, 2.0f32)
+    c.text(W * 0.5f32, y - 1.2f32, "BLOOD SAUSAGE", size, blood_dsp_ui.layout.rgba(240u8, 60u8, 84u8, 150u8), font, ac, vm, 2.0f32)
 }
 
 /// The pool on the plate, spreading with the output level.
@@ -334,15 +285,15 @@ priv fn draw_pool(mut c: blood_dsp_ui.canvas.Canvas2D, level: f32) {
     let rx = 46.0f32 + 104.0f32 * level
     let ry = 9.0f32 + 17.0f32 * level
     let py = PLATE_CY + 6.0f32
-    ink_ellipse(mut c, PLATE_CX + rx * 0.72f32, py - 2.0f32, rx * 0.34f32, ry * 0.6f32, 1.6f32, rgb(170u8, 16u8, 30u8))
-    ink_ellipse(mut c, PLATE_CX - rx * 0.66f32, py + 3.0f32, rx * 0.4f32, ry * 0.7f32, 1.6f32, rgb(170u8, 16u8, 30u8))
-    ink_ellipse(mut c, PLATE_CX, py, rx, ry, 1.6f32, rgb(170u8, 16u8, 30u8))
-    fill_ellipse(mut c, PLATE_CX + rx * 0.72f32, py - 2.0f32, rx * 0.34f32, ry * 0.6f32, rgb(170u8, 16u8, 30u8))
-    fill_ellipse(mut c, PLATE_CX - rx * 0.66f32, py + 3.0f32, rx * 0.4f32, ry * 0.7f32, rgb(170u8, 16u8, 30u8))
-    fill_ellipse(mut c, PLATE_CX, py + ry * 0.22f32, rx * 0.9f32, ry * 0.7f32, rgb(128u8, 8u8, 22u8))
-    fill_ellipse(mut c, PLATE_CX - rx * 0.3f32, py - ry * 0.45f32, rx * 0.36f32, ry * 0.16f32, rgba(255u8, 214u8, 214u8, 150u8))
-    ink_ellipse(mut c, PLATE_CX + rx * 1.24f32, py + 5.0f32, 5.0f32, 2.4f32, 1.2f32, rgb(170u8, 16u8, 30u8))
-    ink_ellipse(mut c, PLATE_CX - rx * 1.3f32, py - 3.0f32, 3.4f32, 1.8f32, 1.2f32, rgb(170u8, 16u8, 30u8))
+    ink_ellipse(mut c, PLATE_CX + rx * 0.72f32, py - 2.0f32, rx * 0.34f32, ry * 0.6f32, 1.6f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
+    ink_ellipse(mut c, PLATE_CX - rx * 0.66f32, py + 3.0f32, rx * 0.4f32, ry * 0.7f32, 1.6f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
+    ink_ellipse(mut c, PLATE_CX, py, rx, ry, 1.6f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
+    fill_ellipse(mut c, PLATE_CX + rx * 0.72f32, py - 2.0f32, rx * 0.34f32, ry * 0.6f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
+    fill_ellipse(mut c, PLATE_CX - rx * 0.66f32, py + 3.0f32, rx * 0.4f32, ry * 0.7f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
+    fill_ellipse(mut c, PLATE_CX, py + ry * 0.22f32, rx * 0.9f32, ry * 0.7f32, blood_dsp_ui.layout.rgb(128u8, 8u8, 22u8))
+    fill_ellipse(mut c, PLATE_CX - rx * 0.3f32, py - ry * 0.45f32, rx * 0.36f32, ry * 0.16f32, blood_dsp_ui.layout.rgba(255u8, 214u8, 214u8, 150u8))
+    ink_ellipse(mut c, PLATE_CX + rx * 1.24f32, py + 5.0f32, 5.0f32, 2.4f32, 1.2f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
+    ink_ellipse(mut c, PLATE_CX - rx * 1.3f32, py - 3.0f32, 3.4f32, 1.8f32, 1.2f32, blood_dsp_ui.layout.rgb(170u8, 16u8, 30u8))
 }
 
 // ============================================================================
@@ -374,7 +325,7 @@ priv fn pose_of(blood: f32, spice: f32, casing: f32, level: f32, squash: f32, ph
     let bw = BODY_W * size * (1.0f32 + 0.05f32 * fat)
     let bh = BODY_W * size / BODY_ASPECT * (0.84f32 + 0.34f32 * fat) * throb
     Pose {
-        b: rect(PLATE_CX - bw * 0.5f32, SAUSAGE_REST_Y - bh, bw, bh)
+        b: blood_dsp_ui.layout.rect(PLATE_CX - bw * 0.5f32, SAUSAGE_REST_Y - bh, bw, bh)
         k: size
         grin: clamp01(blood * 0.8f32 + squash * 0.35f32)
         heat: spice
@@ -405,16 +356,6 @@ priv fn body_half(u: f32) -> f32 {
 
 priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
-priv fn mix_color(a: blood_dsp_ui.scene.Color, b: blood_dsp_ui.scene.Color, t: f32) -> blood_dsp_ui.scene.Color {
-    let m = clamp01(t)
-    rgba(
-        lerp(a.r.to_f32(), b.r.to_f32(), m).to_u8(),
-        lerp(a.g.to_f32(), b.g.to_f32(), m).to_u8(),
-        lerp(a.b.to_f32(), b.b.to_f32(), m).to_u8(),
-        lerp(a.a.to_f32(), b.a.to_f32(), m).to_u8(),
-    )
-}
-
 /// Point at `t` on the quadratic Bezier `a -> ctrl -> b`.
 priv fn quad_at(ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32, t: f32) -> (f32, f32) {
     let m = 1.0f32 - t
@@ -423,17 +364,17 @@ priv fn quad_at(ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32, t: f32) ->
 
 /// The casing bitmap, flushed by Spice, with its shadow on the plate.
 priv fn draw_body(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
-    fill_ellipse(mut c, PLATE_CX, SAUSAGE_REST_Y - 3.0f32, p.b.w * 0.37f32, 9.0f32 + 3.0f32 * p.k, rgba(16u8, 2u8, 4u8, 110u8))
+    fill_ellipse(mut c, PLATE_CX, SAUSAGE_REST_Y - 3.0f32, p.b.w * 0.37f32, 9.0f32 + 3.0f32 * p.k, blood_dsp_ui.layout.rgba(16u8, 2u8, 4u8, 110u8))
     // The tint multiplies the bitmap: taking out green and blue leaves it redder and hotter
     let g = (255.0f32 - 78.0f32 * p.heat).to_u8()
     let bl = (255.0f32 - 96.0f32 * p.heat).to_u8()
-    c.draw_image(IMG_BODY, p.b, rgb(255u8, g, bl))
+    c.draw_image(IMG_BODY, p.b, blood_dsp_ui.layout.rgb(255u8, g, bl))
 }
 
 /// Creases when the casing is slack, highlights and strain marks when it is taut.
 priv fn draw_skin(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
     if p.slack > 0.02f32 {
-        let ink = rgba(18u8, 2u8, 4u8, (200.0f32 * p.slack).to_u8())
+        let ink = blood_dsp_ui.layout.rgba(18u8, 2u8, 4u8, (200.0f32 * p.slack).to_u8())
         let i = 0u32
         while i < 15u32 {
             let u = 0.11f32 + 0.78f32 * (i.to_f32() + 0.2f32 + 0.6f32 * hash01(i, 81u32)) / 15.0f32
@@ -459,7 +400,7 @@ priv fn draw_skin(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
         }
     }
     if p.taut > 0.02f32 {
-        let shine = rgba(255u8, 244u8, 240u8, (215.0f32 * p.taut).to_u8())
+        let shine = blood_dsp_ui.layout.rgba(255u8, 244u8, 240u8, (215.0f32 * p.taut).to_u8())
         // A highlight on each shoulder
         let run = 0u32
         while run < 2u32 {
@@ -477,7 +418,7 @@ priv fn draw_skin(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
             run = run + 1u32
         }
         // The casing pulling at both ties
-        let ink = rgba(18u8, 2u8, 4u8, (220.0f32 * p.taut).to_u8())
+        let ink = blood_dsp_ui.layout.rgba(18u8, 2u8, 4u8, (220.0f32 * p.taut).to_u8())
         let e = 0u32
         while e < 4u32 {
             let dv = (e.to_f32() - 1.5f32) * 0.09f32
@@ -502,7 +443,7 @@ priv fn draw_spice(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
         let (x, y) = at(p, u, v)
         let r = (1.1f32 + 1.9f32 * hash01(i, 93u32)) * p.k
         let kind = i % 3u32
-        let col = if kind == 0u32 { rgb(16u8, 4u8, 4u8) } else if kind == 1u32 { rgb(232u8, 52u8, 26u8) } else { rgb(244u8, 196u8, 96u8) }
+        let col = if kind == 0u32 { blood_dsp_ui.layout.rgb(16u8, 4u8, 4u8) } else if kind == 1u32 { blood_dsp_ui.layout.rgb(232u8, 52u8, 26u8) } else { blood_dsp_ui.layout.rgb(244u8, 196u8, 96u8) }
         c.save()
         c.translate(x, y)
         c.rotate(hash01(i, 94u32) * PI)
@@ -533,8 +474,8 @@ priv fn draw_steam(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
             c.line_to(x0 + sway, y0 - rise * t)
             s = s + 1u32
         }
-        c.stroke_path(rgba(18u8, 2u8, 4u8, (150.0f32 * strength).to_u8()), 4.6f32 * p.k, true)
-        c.stroke_path(rgba(250u8, 244u8, 232u8, (230.0f32 * strength).to_u8()), 2.4f32 * p.k, true)
+        c.stroke_path(blood_dsp_ui.layout.rgba(18u8, 2u8, 4u8, (150.0f32 * strength).to_u8()), 4.6f32 * p.k, true)
+        c.stroke_path(blood_dsp_ui.layout.rgba(250u8, 244u8, 232u8, (230.0f32 * strength).to_u8()), 2.4f32 * p.k, true)
         i = i + 1u32
     }
 }
@@ -550,9 +491,9 @@ priv fn draw_eye(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose, side: f32) {
     let (lx, ly) = at(p, 0.5f32 + side * 0.16f32, 0.51f32 + (0.16f32 + 0.03f32 * anger) * wide)
 
     // Dull embers at no Spice, red at half, white-hot at full
-    let ember = rgb(120u8, 16u8, 22u8)
-    let red = rgb(255u8, 34u8, 40u8)
-    let iris = if p.heat < 0.5f32 { mix_color(ember, red, p.heat * 2.0f32) } else { mix_color(red, rgb(255u8, 120u8, 70u8), (p.heat - 0.5f32) * 2.0f32) }
+    let ember = blood_dsp_ui.layout.rgb(120u8, 16u8, 22u8)
+    let red = blood_dsp_ui.layout.rgb(255u8, 34u8, 40u8)
+    let iris = if p.heat < 0.5f32 { blood_dsp_ui.layout.lerp_color(ember, red, p.heat * 2.0f32) } else { blood_dsp_ui.layout.lerp_color(red, blood_dsp_ui.layout.rgb(255u8, 120u8, 70u8), (p.heat - 0.5f32) * 2.0f32) }
     let glow = clamp01(0.12f32 + 0.6f32 * p.heat + 0.35f32 * p.level)
 
     // Socket
@@ -561,7 +502,7 @@ priv fn draw_eye(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose, side: f32) {
     c.quad_to(ux, uy, ox, oy)
     c.quad_to(lx, ly, ix, iy)
     c.close_path()
-    c.set_shadow(0.0f32, 0.0f32, (4.0f32 + 16.0f32 * glow) * p.k, rgba(255u8, 30u8, 40u8, (255.0f32 * glow).to_u8()))
+    c.set_shadow(0.0f32, 0.0f32, (4.0f32 + 16.0f32 * glow) * p.k, blood_dsp_ui.layout.rgba(255u8, 30u8, 40u8, (255.0f32 * glow).to_u8()))
     c.fill_path_solid(iris)
     c.clear_shadow()
     // Hot core, shrunk towards the middle of the eye
@@ -575,7 +516,7 @@ priv fn draw_eye(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose, side: f32) {
         c.quad_to(lerp(mx, ux, sh), lerp(my, uy, sh), lerp(mx, ox, sh), lerp(my, oy, sh))
         c.quad_to(lerp(mx, lx, sh), lerp(my, ly, sh), lerp(mx, ix, sh), lerp(my, iy, sh))
         c.close_path()
-        c.fill_path_solid(rgba(255u8, 246u8, 214u8, (255.0f32 * core).to_u8()))
+        c.fill_path_solid(blood_dsp_ui.layout.rgba(255u8, 246u8, 214u8, (255.0f32 * core).to_u8()))
     }
     c.begin_path()
     c.move_to(ix, iy)
@@ -598,11 +539,11 @@ priv fn draw_eye(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose, side: f32) {
     c.begin_path()
     c.move_to(wx0, wy0)
     c.quad_to(wx1, wy1, wx2, wy2)
-    c.stroke_path(rgba(18u8, 2u8, 4u8, 190u8), 1.5f32 * p.k, true)
+    c.stroke_path(blood_dsp_ui.layout.rgba(18u8, 2u8, 4u8, 190u8), 1.5f32 * p.k, true)
     // Furrow between the brows
     let (fx0, fy0) = at(p, 0.5f32 + side * 0.012f32, 0.50f32 - 0.03f32 * anger)
     let (fx1, fy1) = at(p, 0.5f32 + side * 0.018f32, 0.575f32)
-    c.line_round(fx0, fy0, fx1, fy1, rgba(18u8, 2u8, 4u8, 210u8), 1.6f32 * p.k)
+    c.line_round(fx0, fy0, fx1, fy1, blood_dsp_ui.layout.rgba(18u8, 2u8, 4u8, 210u8), 1.6f32 * p.k)
 }
 
 /// The grin: a crescent that opens with `grin`, two rows of crooked teeth, and drool.
@@ -624,12 +565,12 @@ priv fn draw_mouth(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
     c.quad_to(ucx, ucy, rx, ry)
     c.quad_to(lcx, lcy, lx, ly)
     c.close_path()
-    c.fill_path_solid(rgb(34u8, 2u8, 8u8))
+    c.fill_path_solid(blood_dsp_ui.layout.rgb(34u8, 2u8, 8u8))
     // Gums
     c.begin_path()
     c.move_to(lx, ly)
     c.quad_to(ucx, ucy, rx, ry)
-    c.stroke_path(rgb(176u8, 30u8, 46u8), (3.0f32 + 3.0f32 * g) * p.k, true)
+    c.stroke_path(blood_dsp_ui.layout.rgb(176u8, 30u8, 46u8), (3.0f32 + 3.0f32 * g) * p.k, true)
 
     // Lower teeth first, so the upper row bites over them
     let gap = open * p.b.h
@@ -650,7 +591,7 @@ priv fn draw_mouth(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
         c.line_to(mx + lean, my - tall)
         c.line_to(bx, by)
         c.close_path()
-        c.fill_path_solid(rgb(226u8, 214u8, 190u8))
+        c.fill_path_solid(blood_dsp_ui.layout.rgb(226u8, 214u8, 190u8))
         c.stroke_path(col_ink(), 1.2f32 * p.k, true)
         i = i + 1u32
     }
@@ -670,7 +611,7 @@ priv fn draw_mouth(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
         c.line_to(mx + lean, my + tall)
         c.line_to(bx, by)
         c.close_path()
-        c.fill_path_solid(rgb(246u8, 238u8, 216u8))
+        c.fill_path_solid(blood_dsp_ui.layout.rgb(246u8, 238u8, 216u8))
         c.stroke_path(col_ink(), 1.3f32 * p.k, true)
         j = j + 1u32
     }
@@ -701,7 +642,7 @@ priv fn draw_mouth(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
     c.begin_path()
     c.move_to(kx0, ky0)
     c.quad_to(kx1, ky1, kx2, ky2)
-    c.stroke_path(rgba(18u8, 2u8, 4u8, 170u8), 1.4f32 * p.k, true)
+    c.stroke_path(blood_dsp_ui.layout.rgba(18u8, 2u8, 4u8, 170u8), 1.4f32 * p.k, true)
 
     // Drool: more strands as the grin opens, longer as the output rises
     let strands = 1u32 + (g * 3.99f32).to_u32()
@@ -711,14 +652,14 @@ priv fn draw_mouth(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
         let (dx, dy) = quad_at(lx, ly, lcx, lcy, rx, ry, t)
         let len = (4.0f32 + 7.0f32 * g * hash01(d, 125u32) + 15.0f32 * p.level * hash01(d, 121u32)) * p.k
         let w = (3.4f32 + 2.2f32 * hash01(d, 122u32)) * p.k
-        c.fill_rrect(rect(dx - w * 0.5f32 - 1.3f32, dy - 2.0f32, w + 2.6f32, len + 2.0f32 + 1.3f32), col_ink(), w * 0.5f32 + 1.3f32)
+        c.fill_rrect(blood_dsp_ui.layout.rect(dx - w * 0.5f32 - 1.3f32, dy - 2.0f32, w + 2.6f32, len + 2.0f32 + 1.3f32), col_ink(), w * 0.5f32 + 1.3f32)
         c.fill_circle(dx, dy + len, w * 0.78f32 + 1.3f32, col_ink())
-        c.fill_rrect(rect(dx - w * 0.5f32, dy - 2.0f32, w, len + 2.0f32), rgb(214u8, 30u8, 46u8), w * 0.5f32)
-        c.fill_circle(dx, dy + len, w * 0.78f32, rgb(214u8, 30u8, 46u8))
-        c.fill_circle(dx - w * 0.2f32, dy + len - w * 0.2f32, w * 0.22f32, rgba(255u8, 226u8, 226u8, 220u8))
+        c.fill_rrect(blood_dsp_ui.layout.rect(dx - w * 0.5f32, dy - 2.0f32, w, len + 2.0f32), blood_dsp_ui.layout.rgb(214u8, 30u8, 46u8), w * 0.5f32)
+        c.fill_circle(dx, dy + len, w * 0.78f32, blood_dsp_ui.layout.rgb(214u8, 30u8, 46u8))
+        c.fill_circle(dx - w * 0.2f32, dy + len - w * 0.2f32, w * 0.22f32, blood_dsp_ui.layout.rgba(255u8, 226u8, 226u8, 220u8))
         if p.active {
             let ft = fract(p.phase * (0.8f32 + 0.3f32 * hash01(d, 123u32)) + hash01(d, 124u32))
-            c.fill_circle(dx, dy + len + 6.0f32 + ft * ft * 40.0f32, w * 0.5f32 * (1.0f32 - 0.4f32 * ft), fade(rgb(214u8, 30u8, 46u8), 1.0f32 - ft))
+            c.fill_circle(dx, dy + len + 6.0f32 + ft * ft * 40.0f32, w * 0.5f32 * (1.0f32 - 0.4f32 * ft), fade(blood_dsp_ui.layout.rgb(214u8, 30u8, 46u8), 1.0f32 - ft))
         }
         d = d + 1u32
     }
@@ -750,15 +691,15 @@ priv fn draw_split(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose, u: f32, depth: 
         b = b - 1u32
     }
     c.close_path()
-    c.fill_path_solid(rgb(226u8, 34u8, 50u8))
+    c.fill_path_solid(blood_dsp_ui.layout.rgb(226u8, 34u8, 50u8))
     c.stroke_path(col_ink(), 1.8f32 * p.k, true)
     let (ex, ey) = at(p, u, top + run)
     let ox = ex + (hash01(idx * 8u32 + segs, 21u32) - 0.5f32) * 8.0f32 * p.k
     let ooze = (4.0f32 + 9.0f32 * depth) * p.k
-    c.fill_rrect(rect(ox - 3.3f32, ey - 2.0f32, 6.6f32, ooze + 3.0f32), col_ink(), 3.3f32)
+    c.fill_rrect(blood_dsp_ui.layout.rect(ox - 3.3f32, ey - 2.0f32, 6.6f32, ooze + 3.0f32), col_ink(), 3.3f32)
     c.fill_circle(ox, ey + ooze, 4.6f32, col_ink())
-    c.fill_rrect(rect(ox - 2.0f32, ey - 2.0f32, 4.0f32, ooze + 2.0f32), rgb(214u8, 30u8, 46u8), 2.0f32)
-    c.fill_circle(ox, ey + ooze, 3.3f32, rgb(214u8, 30u8, 46u8))
+    c.fill_rrect(blood_dsp_ui.layout.rect(ox - 2.0f32, ey - 2.0f32, 4.0f32, ooze + 2.0f32), blood_dsp_ui.layout.rgb(214u8, 30u8, 46u8), 2.0f32)
+    c.fill_circle(ox, ey + ooze, 3.3f32, blood_dsp_ui.layout.rgb(214u8, 30u8, 46u8))
 }
 
 priv fn draw_sausage(mut c: blood_dsp_ui.canvas.Canvas2D, p: Pose) {
@@ -795,18 +736,18 @@ priv fn draw_thermometer(mut c: blood_dsp_ui.canvas.Canvas2D, tx: f32, ty: f32, 
     let sy = DIAL_CY - 12.0f32
     // Probe, and the puncture it made
     fill_ellipse(mut c, tx, ty, 5.0f32, 3.2f32, col_ink())
-    fill_ellipse(mut c, tx, ty, 3.4f32, 2.0f32, rgb(200u8, 24u8, 40u8))
+    fill_ellipse(mut c, tx, ty, 3.4f32, 2.0f32, blood_dsp_ui.layout.rgb(200u8, 24u8, 40u8))
     c.line_round(sx, sy, tx, ty, col_ink(), 5.4f32)
-    c.line_round(sx, sy, tx, ty, rgb(214u8, 214u8, 220u8), 2.6f32)
-    c.line_round(sx - 0.6f32, sy - 0.8f32, tx - 0.6f32, ty - 0.8f32, rgba(255u8, 255u8, 255u8, 200u8), 0.8f32)
+    c.line_round(sx, sy, tx, ty, blood_dsp_ui.layout.rgb(214u8, 214u8, 220u8), 2.6f32)
+    c.line_round(sx - 0.6f32, sy - 0.8f32, tx - 0.6f32, ty - 0.8f32, blood_dsp_ui.layout.rgba(255u8, 255u8, 255u8, 200u8), 0.8f32)
     // Dial
-    c.set_shadow(0.0f32, 4.0f32, 8.0f32, rgba(20u8, 0u8, 4u8, 150u8))
-    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, DIAL_R + 3.5f32, rgb(236u8, 236u8, 240u8), rgb(96u8, 94u8, 102u8))
+    c.set_shadow(0.0f32, 4.0f32, 8.0f32, blood_dsp_ui.layout.rgba(20u8, 0u8, 4u8, 150u8))
+    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, DIAL_R + 3.5f32, blood_dsp_ui.layout.rgb(236u8, 236u8, 240u8), blood_dsp_ui.layout.rgb(96u8, 94u8, 102u8))
     c.clear_shadow()
     c.stroke_circle(DIAL_CX, DIAL_CY, DIAL_R + 3.5f32, col_ink(), 2.2f32)
-    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, DIAL_R + 1.2f32, rgb(92u8, 90u8, 98u8), rgb(206u8, 206u8, 212u8))
-    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, DIAL_R - 0.5f32, rgb(255u8, 252u8, 244u8), rgb(226u8, 218u8, 204u8))
-    c.arc(DIAL_CX, DIAL_CY, DIAL_R - 5.5f32, a0, a0 + sweep, rgb(200u8, 190u8, 172u8), 3.4f32)
+    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, DIAL_R + 1.2f32, blood_dsp_ui.layout.rgb(92u8, 90u8, 98u8), blood_dsp_ui.layout.rgb(206u8, 206u8, 212u8))
+    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, DIAL_R - 0.5f32, blood_dsp_ui.layout.rgb(255u8, 252u8, 244u8), blood_dsp_ui.layout.rgb(226u8, 218u8, 204u8))
+    c.arc(DIAL_CX, DIAL_CY, DIAL_R - 5.5f32, a0, a0 + sweep, blood_dsp_ui.layout.rgb(200u8, 190u8, 172u8), 3.4f32)
     // 0 dBFS and above is the danger zone
     let zero = clamp01((0.0f32 - METER_FLOOR_DB) / (METER_CEIL_DB - METER_FLOOR_DB))
     c.arc(DIAL_CX, DIAL_CY, DIAL_R - 5.5f32, a0 + sweep * zero, a0 + sweep, col_blood(), 3.4f32)
@@ -820,52 +761,52 @@ priv fn draw_thermometer(mut c: blood_dsp_ui.canvas.Canvas2D, tx: f32, ty: f32, 
         t = t + 1u32
     }
     let na = a0 + sweep * level
-    c.line_round(DIAL_CX - std.f32.cos(na) * 5.0f32, DIAL_CY - std.f32.sin(na) * 5.0f32, DIAL_CX + std.f32.cos(na) * (DIAL_R - 8.0f32), DIAL_CY + std.f32.sin(na) * (DIAL_R - 8.0f32), rgb(150u8, 10u8, 30u8), 2.0f32)
-    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, 3.4f32, rgb(120u8, 118u8, 126u8), rgb(40u8, 38u8, 44u8))
+    c.line_round(DIAL_CX - std.f32.cos(na) * 5.0f32, DIAL_CY - std.f32.sin(na) * 5.0f32, DIAL_CX + std.f32.cos(na) * (DIAL_R - 8.0f32), DIAL_CY + std.f32.sin(na) * (DIAL_R - 8.0f32), blood_dsp_ui.layout.rgb(150u8, 10u8, 30u8), 2.0f32)
+    c.fill_circle_vgrad(DIAL_CX, DIAL_CY, 3.4f32, blood_dsp_ui.layout.rgb(120u8, 118u8, 126u8), blood_dsp_ui.layout.rgb(40u8, 38u8, 44u8))
     // Glass
-    c.fill_circle_radial(DIAL_CX - 8.0f32, DIAL_CY - 10.0f32, 16.0f32, 0.0f32, 16.0f32, rgba(255u8, 255u8, 255u8, 130u8), rgba(255u8, 255u8, 255u8, 0u8))
+    c.fill_circle_radial(DIAL_CX - 8.0f32, DIAL_CY - 10.0f32, 16.0f32, 0.0f32, 16.0f32, blood_dsp_ui.layout.rgba(255u8, 255u8, 255u8, 130u8), blood_dsp_ui.layout.rgba(255u8, 255u8, 255u8, 0u8))
     // Readout plate
     let lw = blood_dsp_ui.canvas.measure_text(label, 9.0f32, blood_dsp_ui.canvas.FONT_JBMONO_BOLD, 1.2f32) + 14.0f32
-    let plate = rect(DIAL_CX - lw * 0.5f32, DIAL_CY + DIAL_R + 8.0f32, lw, 15.0f32)
-    c.fill_rrect(plate, rgb(34u8, 6u8, 10u8), 3.0f32)
+    let plate = blood_dsp_ui.layout.rect(DIAL_CX - lw * 0.5f32, DIAL_CY + DIAL_R + 8.0f32, lw, 15.0f32)
+    c.fill_rrect(plate, blood_dsp_ui.layout.rgb(34u8, 6u8, 10u8), 3.0f32)
     c.stroke_rrect(plate, col_ink(), 3.0f32, 1.6f32)
-    c.text(DIAL_CX, DIAL_CY + DIAL_R + 15.5f32, label, 9.0f32, rgb(255u8, 96u8, 110u8), blood_dsp_ui.canvas.FONT_JBMONO_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 1.2f32)
+    c.text(DIAL_CX, DIAL_CY + DIAL_R + 15.5f32, label, 9.0f32, blood_dsp_ui.layout.rgb(255u8, 96u8, 110u8), blood_dsp_ui.canvas.FONT_JBMONO_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 1.2f32)
 }
 
 /// A corked sample vial in a wall clip that fills with the peak level.
 priv fn draw_vial(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, level: f32, label: str, phase: f32, active: bool) {
-    let body = rect(x, VIAL_Y, VIAL_W, VIAL_H)
+    let body = blood_dsp_ui.layout.rect(x, VIAL_Y, VIAL_W, VIAL_H)
     let rad = VIAL_W * 0.5f32
     // Wall clip
-    c.fill_rrect_vgrad(rect(x - 5.0f32, VIAL_Y + 26.0f32, VIAL_W + 10.0f32, 9.0f32), rgb(210u8, 210u8, 216u8), rgb(96u8, 94u8, 102u8), 3.0f32)
-    c.stroke_rrect(rect(x - 5.0f32, VIAL_Y + 26.0f32, VIAL_W + 10.0f32, 9.0f32), col_ink(), 3.0f32, 1.6f32)
-    c.set_shadow(3.0f32, 4.0f32, 7.0f32, rgba(20u8, 0u8, 4u8, 120u8))
-    c.fill_rrect(body, rgb(226u8, 222u8, 214u8), rad)
+    c.fill_rrect_vgrad(blood_dsp_ui.layout.rect(x - 5.0f32, VIAL_Y + 26.0f32, VIAL_W + 10.0f32, 9.0f32), blood_dsp_ui.layout.rgb(210u8, 210u8, 216u8), blood_dsp_ui.layout.rgb(96u8, 94u8, 102u8), 3.0f32)
+    c.stroke_rrect(blood_dsp_ui.layout.rect(x - 5.0f32, VIAL_Y + 26.0f32, VIAL_W + 10.0f32, 9.0f32), col_ink(), 3.0f32, 1.6f32)
+    c.set_shadow(3.0f32, 4.0f32, 7.0f32, blood_dsp_ui.layout.rgba(20u8, 0u8, 4u8, 120u8))
+    c.fill_rrect(body, blood_dsp_ui.layout.rgb(226u8, 222u8, 214u8), rad)
     c.clear_shadow()
-    c.fill_rrect_lgrad(body, x, 0.0f32, x + VIAL_W, 0.0f32, rgb(196u8, 196u8, 200u8), rgb(240u8, 238u8, 232u8), rad)
+    c.fill_rrect_lgrad(body, x, 0.0f32, x + VIAL_W, 0.0f32, blood_dsp_ui.layout.rgb(196u8, 196u8, 200u8), blood_dsp_ui.layout.rgb(240u8, 238u8, 232u8), rad)
     c.save()
     c.clip_rrect(body, rad)
     let fill_h = VIAL_H * level
     if fill_h > 0.5f32 {
         let fy = VIAL_Y + VIAL_H - fill_h
-        c.fill_rrect_lgrad(rect(x, fy, VIAL_W, fill_h), x, 0.0f32, x + VIAL_W, 0.0f32, rgb(118u8, 6u8, 22u8), rgb(214u8, 28u8, 54u8), 0.0f32)
-        c.fill_rrect_vgrad(rect(x, fy, VIAL_W, fill_h), rgba(60u8, 0u8, 8u8, 0u8), rgba(60u8, 0u8, 8u8, 150u8), 0.0f32)
+        c.fill_rrect_lgrad(blood_dsp_ui.layout.rect(x, fy, VIAL_W, fill_h), x, 0.0f32, x + VIAL_W, 0.0f32, blood_dsp_ui.layout.rgb(118u8, 6u8, 22u8), blood_dsp_ui.layout.rgb(214u8, 28u8, 54u8), 0.0f32)
+        c.fill_rrect_vgrad(blood_dsp_ui.layout.rect(x, fy, VIAL_W, fill_h), blood_dsp_ui.layout.rgba(60u8, 0u8, 8u8, 0u8), blood_dsp_ui.layout.rgba(60u8, 0u8, 8u8, 150u8), 0.0f32)
         // Meniscus and a few bubbles
-        fill_ellipse(mut c, x + rad, fy, rad, 2.6f32, rgb(236u8, 60u8, 84u8))
+        fill_ellipse(mut c, x + rad, fy, rad, 2.6f32, blood_dsp_ui.layout.rgb(236u8, 60u8, 84u8))
         if active {
             let b = 0u32
             while b < 4u32 {
                 let t = fract(phase * (0.8f32 + 0.3f32 * b.to_f32()) + hash01(b, 71u32))
                 let bx = x + 6.0f32 + hash01(b, 72u32) * (VIAL_W - 12.0f32)
                 let by = VIAL_Y + VIAL_H - 6.0f32 - t * (fill_h - 8.0f32)
-                if fill_h > 14.0f32 { c.stroke_circle(bx, by, 1.2f32 + hash01(b, 73u32), rgba(255u8, 190u8, 196u8, 150u8), 0.8f32) }
+                if fill_h > 14.0f32 { c.stroke_circle(bx, by, 1.2f32 + hash01(b, 73u32), blood_dsp_ui.layout.rgba(255u8, 190u8, 196u8, 150u8), 0.8f32) }
                 b = b + 1u32
             }
         }
     }
     // Glass: a bright streak on the lit side, a dim one on the other
-    c.fill_rrect(rect(x + 4.5f32, VIAL_Y + 8.0f32, 3.2f32, VIAL_H - 26.0f32), rgba(255u8, 255u8, 255u8, 150u8), 1.6f32)
-    c.fill_rrect(rect(x + VIAL_W - 6.0f32, VIAL_Y + 12.0f32, 1.6f32, VIAL_H - 34.0f32), rgba(255u8, 255u8, 255u8, 70u8), 0.8f32)
+    c.fill_rrect(blood_dsp_ui.layout.rect(x + 4.5f32, VIAL_Y + 8.0f32, 3.2f32, VIAL_H - 26.0f32), blood_dsp_ui.layout.rgba(255u8, 255u8, 255u8, 150u8), 1.6f32)
+    c.fill_rrect(blood_dsp_ui.layout.rect(x + VIAL_W - 6.0f32, VIAL_Y + 12.0f32, 1.6f32, VIAL_H - 34.0f32), blood_dsp_ui.layout.rgba(255u8, 255u8, 255u8, 70u8), 0.8f32)
     c.restore()
     // Graduations every 12 dB, the 0 dBFS line in red
     let db = METER_FLOOR_DB + 12.0f32
@@ -873,26 +814,26 @@ priv fn draw_vial(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, level: f32, label
         let t = (db - METER_FLOOR_DB) / (METER_CEIL_DB - METER_FLOOR_DB)
         let ty = VIAL_Y + VIAL_H - VIAL_H * t
         let is_zero = db > -0.5f32 && db < 0.5f32
-        c.line(x + VIAL_W - 10.0f32, ty, x + VIAL_W - 2.5f32, ty, if is_zero { rgb(255u8, 60u8, 80u8) } else { rgba(30u8, 6u8, 10u8, 150u8) }, if is_zero { 1.8f32 } else { 1.0f32 })
+        c.line(x + VIAL_W - 10.0f32, ty, x + VIAL_W - 2.5f32, ty, if is_zero { blood_dsp_ui.layout.rgb(255u8, 60u8, 80u8) } else { blood_dsp_ui.layout.rgba(30u8, 6u8, 10u8, 150u8) }, if is_zero { 1.8f32 } else { 1.0f32 })
         db = db + 12.0f32
     }
     c.stroke_rrect(body, col_ink(), rad, 2.0f32)
     // Cork
-    c.fill_rrect_vgrad(rect(x + 2.5f32, VIAL_Y - 10.0f32, VIAL_W - 5.0f32, 13.0f32), rgb(196u8, 150u8, 104u8), rgb(120u8, 84u8, 54u8), 3.0f32)
-    c.stroke_rrect(rect(x + 2.5f32, VIAL_Y - 10.0f32, VIAL_W - 5.0f32, 13.0f32), col_ink(), 3.0f32, 1.8f32)
+    c.fill_rrect_vgrad(blood_dsp_ui.layout.rect(x + 2.5f32, VIAL_Y - 10.0f32, VIAL_W - 5.0f32, 13.0f32), blood_dsp_ui.layout.rgb(196u8, 150u8, 104u8), blood_dsp_ui.layout.rgb(120u8, 84u8, 54u8), 3.0f32)
+    c.stroke_rrect(blood_dsp_ui.layout.rect(x + 2.5f32, VIAL_Y - 10.0f32, VIAL_W - 5.0f32, 13.0f32), col_ink(), 3.0f32, 1.8f32)
     // Label tag
-    let tag = rect(x + rad - 15.0f32, VIAL_Y + VIAL_H + 7.0f32, 30.0f32, 14.0f32)
-    c.fill_rrect(tag, rgb(34u8, 6u8, 10u8), 3.0f32)
+    let tag = blood_dsp_ui.layout.rect(x + rad - 15.0f32, VIAL_Y + VIAL_H + 7.0f32, 30.0f32, 14.0f32)
+    c.fill_rrect(tag, blood_dsp_ui.layout.rgb(34u8, 6u8, 10u8), 3.0f32)
     c.stroke_rrect(tag, col_ink(), 3.0f32, 1.6f32)
     c.text(x + rad, VIAL_Y + VIAL_H + 14.0f32, label, 9.0f32, col_bone(), blood_dsp_ui.canvas.FONT_JBMONO_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 1.4f32)
 }
 
-priv fn draw_knob(mut u: BloodSausageUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: u32) {
+priv fn draw_knob(mut u: BloodSausageUiState, pid: u32, st: blood_dsp_ui.canvas_widgets.ControlState) {
     let spec = example.blood_sausage.param_spec_of(pid)
-    let norm = get_norm(store, pid)
+    let norm = st.norm
     let plain = blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64())
     let (cx, cy, r) = knob_geom(pid)
-    let active = u.drag_param == pid.to_i32() || (u.drag_param < 0i32 && u.hover_param == pid.to_i32())
+    let active = st.active || (u.ctx.active_kind == blood_dsp_ui.canvas_widgets.HIT_NONE && st.hovered)
     let big = pid == example.blood_sausage.PARAM_BLOOD
     let a0 = 0.75f32 * PI
     let sweep = 1.5f32 * PI
@@ -901,33 +842,33 @@ priv fn draw_knob(mut u: BloodSausageUiState, store: std.sync.Shared<blood_dsp_p
     // Channel milled into the worktop, filling with blood up to the value
     let ring = r + 11.0f32
     u.canvas.arc(cx, cy, ring, a0, a0 + sweep, col_ink(), 9.6f32)
-    u.canvas.arc(cx, cy, ring, a0, a0 + sweep, rgb(52u8, 22u8, 20u8), 5.6f32)
+    u.canvas.arc(cx, cy, ring, a0, a0 + sweep, blood_dsp_ui.layout.rgb(52u8, 22u8, 20u8), 5.6f32)
     if norm > 0.004f32 {
-        u.canvas.set_shadow(0.0f32, 0.0f32, 7.0f32, rgba(255u8, 30u8, 60u8, if active { 220u8 } else { 150u8 }))
-        u.canvas.arc(cx, cy, ring, a0, av, rgb(232u8, 34u8, 62u8), 4.2f32)
+        u.canvas.set_shadow(0.0f32, 0.0f32, 7.0f32, blood_dsp_ui.layout.rgba(255u8, 30u8, 60u8, if active { 220u8 } else { 150u8 }))
+        u.canvas.arc(cx, cy, ring, a0, av, blood_dsp_ui.layout.rgb(232u8, 34u8, 62u8), 4.2f32)
         u.canvas.clear_shadow()
-        u.canvas.arc(cx, cy - 0.9f32, ring, a0, av, rgba(255u8, 170u8, 180u8, 170u8), 1.0f32)
+        u.canvas.arc(cx, cy - 0.9f32, ring, a0, av, blood_dsp_ui.layout.rgba(255u8, 170u8, 180u8, 170u8), 1.0f32)
     }
 
     // Steel collar
-    u.canvas.set_shadow(0.0f32, 6.0f32, 10.0f32, rgba(0u8, 0u8, 0u8, 170u8))
-    u.canvas.fill_circle_vgrad(cx, cy, r + 4.0f32, rgb(244u8, 244u8, 248u8), rgb(70u8, 68u8, 76u8))
+    u.canvas.set_shadow(0.0f32, 6.0f32, 10.0f32, blood_dsp_ui.layout.rgba(0u8, 0u8, 0u8, 170u8))
+    u.canvas.fill_circle_vgrad(cx, cy, r + 4.0f32, blood_dsp_ui.layout.rgb(244u8, 244u8, 248u8), blood_dsp_ui.layout.rgb(70u8, 68u8, 76u8))
     u.canvas.clear_shadow()
     u.canvas.stroke_circle(cx, cy, r + 4.0f32, col_ink(), 2.4f32)
-    u.canvas.fill_circle_vgrad(cx, cy, r + 1.6f32, rgb(60u8, 58u8, 66u8), rgb(170u8, 170u8, 178u8))
+    u.canvas.fill_circle_vgrad(cx, cy, r + 1.6f32, blood_dsp_ui.layout.rgb(60u8, 58u8, 66u8), blood_dsp_ui.layout.rgb(170u8, 170u8, 178u8))
     // Cap: a fat red blood cell, dimpled in the middle
-    u.canvas.fill_circle_vgrad(cx, cy, r, rgb(226u8, 40u8, 64u8), rgb(84u8, 6u8, 18u8))
-    u.canvas.fill_circle_radial(cx, cy + r * 0.1f32, r * 0.72f32, 0.0f32, r * 0.72f32, rgba(56u8, 2u8, 10u8, 215u8), rgba(56u8, 2u8, 10u8, 0u8))
-    u.canvas.stroke_circle(cx, cy, r * 0.74f32, rgba(255u8, 150u8, 160u8, 34u8), 1.2f32)
-    u.canvas.fill_circle_radial(cx - r * 0.36f32, cy - r * 0.46f32, r * 0.62f32, 0.0f32, r * 0.62f32, rgba(255u8, 226u8, 230u8, 150u8), rgba(255u8, 226u8, 230u8, 0u8))
-    u.canvas.arc(cx, cy, r - 2.4f32, 1.12f32 * PI, 1.62f32 * PI, rgba(255u8, 236u8, 238u8, 150u8), 1.6f32)
-    u.canvas.arc(cx, cy, r - 2.4f32, 0.16f32 * PI, 0.5f32 * PI, rgba(255u8, 90u8, 110u8, 90u8), 1.4f32)
-    u.canvas.stroke_circle(cx, cy, r, if active { rgb(255u8, 236u8, 238u8) } else { col_ink() }, if active { 2.0f32 } else { 1.8f32 })
+    u.canvas.fill_circle_vgrad(cx, cy, r, blood_dsp_ui.layout.rgb(226u8, 40u8, 64u8), blood_dsp_ui.layout.rgb(84u8, 6u8, 18u8))
+    u.canvas.fill_circle_radial(cx, cy + r * 0.1f32, r * 0.72f32, 0.0f32, r * 0.72f32, blood_dsp_ui.layout.rgba(56u8, 2u8, 10u8, 215u8), blood_dsp_ui.layout.rgba(56u8, 2u8, 10u8, 0u8))
+    u.canvas.stroke_circle(cx, cy, r * 0.74f32, blood_dsp_ui.layout.rgba(255u8, 150u8, 160u8, 34u8), 1.2f32)
+    u.canvas.fill_circle_radial(cx - r * 0.36f32, cy - r * 0.46f32, r * 0.62f32, 0.0f32, r * 0.62f32, blood_dsp_ui.layout.rgba(255u8, 226u8, 230u8, 150u8), blood_dsp_ui.layout.rgba(255u8, 226u8, 230u8, 0u8))
+    u.canvas.arc(cx, cy, r - 2.4f32, 1.12f32 * PI, 1.62f32 * PI, blood_dsp_ui.layout.rgba(255u8, 236u8, 238u8, 150u8), 1.6f32)
+    u.canvas.arc(cx, cy, r - 2.4f32, 0.16f32 * PI, 0.5f32 * PI, blood_dsp_ui.layout.rgba(255u8, 90u8, 110u8, 90u8), 1.4f32)
+    u.canvas.stroke_circle(cx, cy, r, if active { blood_dsp_ui.layout.rgb(255u8, 236u8, 238u8) } else { col_ink() }, if active { 2.0f32 } else { 1.8f32 })
     // Pointer
     let cs = std.f32.cos(av)
     let sn = std.f32.sin(av)
-    u.canvas.line_round(cx + cs * r * 0.44f32, cy + sn * r * 0.44f32 + 1.2f32, cx + cs * (r - 5.5f32), cy + sn * (r - 5.5f32) + 1.2f32, rgba(40u8, 0u8, 6u8, 170u8), 4.0f32)
-    u.canvas.line_round(cx + cs * r * 0.44f32, cy + sn * r * 0.44f32, cx + cs * (r - 5.5f32), cy + sn * (r - 5.5f32), rgb(255u8, 246u8, 236u8), 3.2f32)
+    u.canvas.line_round(cx + cs * r * 0.44f32, cy + sn * r * 0.44f32 + 1.2f32, cx + cs * (r - 5.5f32), cy + sn * (r - 5.5f32) + 1.2f32, blood_dsp_ui.layout.rgba(40u8, 0u8, 6u8, 170u8), 4.0f32)
+    u.canvas.line_round(cx + cs * r * 0.44f32, cy + sn * r * 0.44f32, cx + cs * (r - 5.5f32), cy + sn * (r - 5.5f32), blood_dsp_ui.layout.rgb(255u8, 246u8, 236u8), 3.2f32)
 
     // Engraved name, value on a readout plate
     let name = if big { "BLOOD" } else if pid == example.blood_sausage.PARAM_SPICE { "SPICE" } else { "CASING" }
@@ -935,11 +876,11 @@ priv fn draw_knob(mut u: BloodSausageUiState, store: std.sync.Shared<blood_dsp_p
     let size = if big { 15.0f32 } else { 12.5f32 }
     u.canvas.text(cx + 1.2f32, ny + 1.6f32, name, size, col_ink(), blood_dsp_ui.canvas.FONT_CHAKRA_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 2.6f32)
     u.canvas.text(cx, ny, name, size, col_bone(), blood_dsp_ui.canvas.FONT_CHAKRA_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 2.6f32)
-    let plate = rect(cx - 29.0f32, ny + 10.0f32, 58.0f32, 16.0f32)
-    u.canvas.fill_rrect(plate, rgb(34u8, 6u8, 10u8), 3.0f32)
+    let plate = blood_dsp_ui.layout.rect(cx - 29.0f32, ny + 10.0f32, 58.0f32, 16.0f32)
+    u.canvas.fill_rrect(plate, blood_dsp_ui.layout.rgb(34u8, 6u8, 10u8), 3.0f32)
     u.canvas.stroke_rrect(plate, col_ink(), 3.0f32, 1.6f32)
     blood_dsp_params.format.format_plain_bytes(spec, plain, mut u.fmt_buf)
-    u.canvas.text_bytes_slice(cx, ny + 18.0f32, u.fmt_buf.view_of(), 10.0f32, rgb(255u8, 96u8, 110u8), blood_dsp_ui.canvas.FONT_JBMONO_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.6f32)
+    u.canvas.text_bytes_slice(cx, ny + 18.0f32, u.fmt_buf.view_of(), 10.0f32, blood_dsp_ui.layout.rgb(255u8, 96u8, 110u8), blood_dsp_ui.canvas.FONT_JBMONO_BOLD, blood_dsp_ui.canvas.ALIGN_CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.6f32)
 }
 
 // ============================================================================
@@ -969,12 +910,17 @@ pub fn BloodSausageUiState.build_canvas(
         if u.phase >= 64.0f32 { u.phase = u.phase - 64.0f32 }
     }
 
-    let blood = get_norm(store, example.blood_sausage.PARAM_BLOOD)
-    let spice = get_norm(store, example.blood_sausage.PARAM_SPICE)
-    let casing = get_norm(store, example.blood_sausage.PARAM_CASING)
+    u.ctx.begin_frame()
+    let (sx, sy, sr) = knob_geom(example.blood_sausage.PARAM_SPICE)
+    let (bx, by, br) = knob_geom(example.blood_sausage.PARAM_BLOOD)
+    let (cx, cy, cr) = knob_geom(example.blood_sausage.PARAM_CASING)
+    let st_spice = u.ctx.knob_control(store, example.blood_sausage.PARAM_SPICE, blood_dsp_ui.layout.rect_from_center(sx, sy, (sr + 12.0f32) * 2.0f32, (sr + 12.0f32) * 2.0f32), false, "")
+    let st_blood = u.ctx.knob_control(store, example.blood_sausage.PARAM_BLOOD, blood_dsp_ui.layout.rect_from_center(bx, by, (br + 12.0f32) * 2.0f32, (br + 12.0f32) * 2.0f32), false, "")
+    let st_casing = u.ctx.knob_control(store, example.blood_sausage.PARAM_CASING, blood_dsp_ui.layout.rect_from_center(cx, cy, (cr + 12.0f32) * 2.0f32, (cr + 12.0f32) * 2.0f32), false, "")
+
     let in_n = meter_norm(u.disp_in)
     let out_n = meter_norm(u.disp_out)
-    let pose = pose_of(blood, spice, casing, out_n, u.disp_squash, u.phase, active)
+    let pose = pose_of(st_blood.norm, st_spice.norm, st_casing.norm, out_n, u.disp_squash, u.phase, active)
     let (probe_x, probe_y) = at(pose, 0.84f32, body_mid(0.84f32) + 0.02f32)
 
     u.canvas.clear(GUI_W, GUI_H)
@@ -986,15 +932,11 @@ pub fn BloodSausageUiState.build_canvas(
     draw_pool(mut u.canvas, out_n)
     draw_sausage(mut u.canvas, pose)
     draw_thermometer(mut u.canvas, probe_x, probe_y, meter_norm(u.hold_out), doneness_label(u.hold_out))
-    draw_knob(mut u, store, example.blood_sausage.PARAM_SPICE)
-    draw_knob(mut u, store, example.blood_sausage.PARAM_BLOOD)
-    draw_knob(mut u, store, example.blood_sausage.PARAM_CASING)
+    draw_knob(mut u, example.blood_sausage.PARAM_SPICE, st_spice)
+    draw_knob(mut u, example.blood_sausage.PARAM_BLOOD, st_blood)
+    draw_knob(mut u, example.blood_sausage.PARAM_CASING, st_casing)
 
-    u.canvas.cursor = if u.drag_param >= 0i32 || u.hover_param >= 0i32 {
-        blood_dsp_ui.canvas.CURSOR_UP_DOWN
-    } else {
-        blood_dsp_ui.canvas.CURSOR_ARROW
-    }
+    u.canvas.cursor = u.ctx.cursor()
 
     let h = u.canvas.content_hash()
     if u.built && h == u.last_hash { return false }
