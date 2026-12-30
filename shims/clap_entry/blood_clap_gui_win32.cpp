@@ -13,6 +13,7 @@
 #include "blood_clap_gui_win32.h"
 #include "blood_dsp_v1.h"
 #include "blood_ui_win32.h"
+#include "blood_ui_file_win32.h"
 #ifdef BLOOD_PLUGIN_HW_MIDI
 #include "blood_midi_hw_win32.h"
 #endif
@@ -73,6 +74,9 @@ struct BloodClapGuiWin {
 #ifdef BLOOD_PLUGIN_HW_MIDI
     BloodMidiHwWin         *hw_midi;
     ULONGLONG               last_hw_tick_ms;
+#endif
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    BloodWinFileInput       file_in;
 #endif
 };
 
@@ -367,6 +371,69 @@ static bool gui_dispatch_key_event(BloodClapGuiWin *g, HWND hwnd, uint32_t kind,
 }
 #endif
 
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+/* Every file route (drop, dialog) ends here, on the editor's UI thread. */
+static int gui_deliver_file_path(BloodClapGuiWin *g, const char *utf8_path, const char *via) {
+    gui_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int rc = blood_ui_file_deliver_path(g->shared_handle, utf8_path, via);
+    gui_snapshot_params_locked(g, g->post_param_vals);
+    gui_drain_midi_locked(g);
+    gui_unlock(g);
+    gui_emit_param_diffs(g, false, 0u);
+    if (g->hwnd && gui_rebuild_frame(g)) InvalidateRect(g->hwnd, nullptr, FALSE);
+    return rc;
+}
+
+/* IDropTarget::Drop and WM_DROPFILES both arrive here with an HDROP. */
+static bool gui_deliver_hdrop(void *user, HDROP drop) {
+    BloodClapGuiWin *g = static_cast<BloodClapGuiWin *>(user);
+    if (!g) return false;
+    std::string path = blood_win_file_pick_from_hdrop(drop, nullptr);
+    if (path.empty()) return false;
+    return gui_deliver_file_path(g, path.c_str(), "drop") == BLOOD_FILE_ACCEPTED;
+}
+
+/* Once per frame: asks the plugin whether its editor wants the open dialog. */
+static void gui_poll_file_request(BloodClapGuiWin *g, HWND hwnd) {
+    if (g->file_in.dialog_up) return;
+    gui_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int req = blood_ui_file_poll_request(g->shared_handle);
+    gui_snapshot_params_locked(g, g->post_param_vals);
+    gui_unlock(g);
+    if (req == 2) {
+        gui_emit_param_diffs(g, false, 0u);
+    } else if (req == 1) {
+        /* Shown from a posted message: the dialog runs its own message loop. */
+        g->file_in.dialog_up = true;
+        PostMessageW(hwnd, BLOOD_WM_FILE_DIALOG, 0, 0);
+    }
+}
+
+static void gui_run_file_dialog(BloodClapGuiWin *g, HWND hwnd) {
+    BloodWinFileAlive *alive = g->file_in.alive;
+    if (!alive) {
+        g->file_in.dialog_up = false;
+        return;
+    }
+    alive->refs++;
+    std::wstring title = blood_win_utf8_to_wide(g->plugin_name);
+    std::wstring picked;
+    HWND owner = GetAncestor(hwnd, GA_ROOT);
+    bool ok = blood_win_file_open_dialog(owner ? owner : hwnd, title.c_str(), &picked);
+    /* The host may have destroyed the editor while the dialog was open. */
+    bool live = alive->alive;
+    if (--alive->refs == 0) delete alive;
+    if (!live) return;
+    g->file_in.dialog_up = false;
+    if (ok) {
+        std::string path = blood_win_file_to_utf8(picked.c_str());
+        if (!path.empty()) gui_deliver_file_path(g, path.c_str(), "dialog");
+    }
+}
+#endif
+
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     BloodClapGuiWin *g = reinterpret_cast<BloodClapGuiWin *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!g) return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -388,11 +455,26 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
 #ifdef BLOOD_PLUGIN_HW_MIDI
                 gui_win_tick_hw_midi(g);
 #endif
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+                gui_poll_file_request(g, hwnd);
+#endif
                 if (gui_rebuild_frame(g)) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
             }
             return 0;
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+        case BLOOD_WM_FILE_DIALOG:
+            /* `g` may be gone when this returns; nothing below may touch it. */
+            gui_run_file_dialog(g, hwnd);
+            return 0;
+        case WM_DROPFILES: {
+            HDROP drop = reinterpret_cast<HDROP>(wParam);
+            gui_deliver_hdrop(g, drop);
+            DragFinish(drop);
+            return 0;
+        }
+#endif
         case WM_KEYDOWN: {
             uint32_t mods = win_mods();
 #ifdef BLOOD_UI_KEY_INPUT
@@ -678,6 +760,9 @@ void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
         g->a11y_root->Release();
         g->a11y_root = nullptr;
     }
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    blood_win_file_detach(&g->file_in, g->hwnd);
+#endif
     if (g->hwnd) {
         KillTimer(g->hwnd, WIN_GUI_TIMER_ID);
         DestroyWindow(g->hwnd);
@@ -750,6 +835,9 @@ bool blood_clap_gui_win_set_parent(BloodClapGuiWin *g, void *parent_hwnd) {
     );
     if (!g->hwnd) return false;
     SetWindowLongPtrW(g->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(g));
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    blood_win_file_attach(&g->file_in, g->hwnd, gui_deliver_hdrop, g);
+#endif
     SetTimer(g->hwnd, WIN_GUI_TIMER_ID, 16u, nullptr);
     gui_rebuild_frame(g);
     InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -772,6 +860,69 @@ bool blood_clap_gui_win_hide(BloodClapGuiWin *g) {
     gui_end_all_gestures(g);
     ShowWindow(g->hwnd, SW_HIDE);
     return true;
+}
+
+bool blood_clap_gui_win_test_action(BloodClapGuiWin *g, int kind, const char *utf8_path, float x, float y) {
+    if (!g || !g->hwnd) return false;
+    if (kind == BLOOD_CLAP_GUI_TEST_CLICK) {
+        RECT rc;
+        if (!GetClientRect(g->hwnd, &rc) || g->logical_w == 0u || g->logical_h == 0u) return false;
+        int px = (int)(x * (float)(rc.right - rc.left) / (float)g->logical_w);
+        int py = (int)(y * (float)(rc.bottom - rc.top) / (float)g->logical_h);
+        SendMessageW(g->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(px, py));
+        SendMessageW(g->hwnd, WM_LBUTTONUP, 0, MAKELPARAM(px, py));
+        return true;
+    }
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    if (kind == BLOOD_CLAP_GUI_TEST_WM_DROPFILES) {
+        HDROP drop = blood_win_file_make_hdrop(utf8_path);
+        if (!drop) return false;
+        if (!PostMessageW(g->hwnd, WM_DROPFILES, reinterpret_cast<WPARAM>(drop), 0)) {
+            GlobalFree(drop);
+            return false;
+        }
+        return true;
+    }
+    if (kind == BLOOD_CLAP_GUI_TEST_OLE_DROP) {
+        if (!g->file_in.target) return false;
+        IDataObject *data = blood_win_file_shell_data_object(utf8_path);
+        if (!data) {
+            if (blood_ui_file_log_enabled()) {
+                std::fprintf(stderr, "[blood-file] ole-drop: no shell data object for \"%s\"\n", utf8_path ? utf8_path : "");
+                std::fflush(stderr);
+            }
+            return false;
+        }
+        POINT pt{ 0, 0 };
+        ClientToScreen(g->hwnd, &pt);
+        POINTL ptl{ pt.x + 4, pt.y + 4 };
+        DWORD effect = DROPEFFECT_COPY;
+        BloodWinDropTarget *target = g->file_in.target;
+        target->AddRef();
+        target->DragEnter(data, MK_LBUTTON, ptl, &effect);
+        DWORD enter_effect = effect;
+        effect = DROPEFFECT_COPY;
+        target->DragOver(MK_LBUTTON, ptl, &effect);
+        if (enter_effect == DROPEFFECT_NONE) {
+            target->DragLeave();
+        } else {
+            effect = DROPEFFECT_COPY;
+            target->Drop(data, 0u, ptl, &effect);
+        }
+        if (blood_ui_file_log_enabled()) {
+            std::fprintf(stderr, "[blood-file] ole-drop: enter_effect=%lu drop_effect=%lu\n",
+                         (unsigned long)enter_effect,
+                         (unsigned long)((enter_effect == DROPEFFECT_NONE) ? DROPEFFECT_NONE : effect));
+            std::fflush(stderr);
+        }
+        target->Release();
+        data->Release();
+        return enter_effect != DROPEFFECT_NONE && effect != DROPEFFECT_NONE;
+    }
+#else
+    (void)utf8_path;
+#endif
+    return false;
 }
 
 uint32_t blood_clap_gui_win_get_a11y_count(BloodClapGuiWin *g) {

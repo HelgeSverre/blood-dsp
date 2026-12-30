@@ -17,7 +17,7 @@
  *
  * Every path into the plugin funnels through `blood_ui_file_deliver_path`:
  *   drop (NSDraggingDestination / XDND / IDropTarget, WM_DROPFILES) -> path -> deliver
- *   open dialog (NSOpenPanel / zenity, kdialog / IFileOpenDialog)      -> path -> deliver
+ *   open dialog (NSOpenPanel / zenity, kdialog / IFileOpenDialog)     -> path -> deliver
  *   `--file <path>` on a standalone                                    -> path -> deliver
  *
  * Test hooks, read from the environment (all platforms):
@@ -142,11 +142,13 @@ static inline int blood_ui_file_deliver_bytes(
 
 static inline FILE *blood_ui_file_open_utf8(const char *path) {
 #ifdef _WIN32
-    wchar_t wpath[1024];
-    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, (int)(sizeof(wpath) / sizeof(wpath[0])));
-    if (n <= 0) return NULL;
     FILE *f = NULL;
-    if (_wfopen_s(&f, wpath, L"rb") != 0) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    wchar_t *wpath = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!wpath) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, n) <= 0 || _wfopen_s(&f, wpath, L"rb") != 0) f = NULL;
+    free(wpath);
     return f;
 #else
     return fopen(path, "rb");
