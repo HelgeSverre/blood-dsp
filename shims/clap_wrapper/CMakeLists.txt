@@ -69,6 +69,10 @@ blood_add_plugin(
     blood_bloody "Bloody" "com.helgesverre.blood-dsp.bloody"
     "${BLOOD_GEN_DIR}/bloody_profile.h" "bloodbdy" "${BLOOD_REPO_ROOT}/build/core/libbloody_core.a" 1 "CANVAS_KEY"
 )
+blood_add_plugin(
+    blood_rack "Rack" "com.helgesverre.blood-dsp.rack"
+    "${BLOOD_GEN_DIR}/rack_profile.h" "bloodrack" "${BLOOD_REPO_ROOT}/build/core/librack_core.a" 1 "CANVAS_KEY"
+)
 
 add_custom_target(blood_all_plugins
     DEPENDS
@@ -80,4 +84,5 @@ add_custom_target(blood_all_plugins
         blood_awakth_all
         blood_jt4000_editor_all
         blood_bloody_all
+        blood_rack_all
 )

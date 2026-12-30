@@ -1,0 +1,702 @@
+namespace example.rack.dsp
+
+// Shared DSP definitions of the Rack specification (`caps: []`, RT-safe, no allocation after `new`).
+//
+//   S1 … S10  docs/design/rack/modules-core.md      § Shared definitions
+//   X1 … X8   docs/design/rack/modules-extended.md  § Shared definitions (extended set)
+//
+// Every helper is a direct transcription of its definition; the section is named above each one.
+// State variables are f64 as the spec asks. The one exception is delay-line storage (S6), which
+// is f32 to halve the memory of long buffers; reads and writes convert at the edge.
+// Unit tests: `examples/rack/dsp_tests.blood`.
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+/// S3: frequency of 0 V (C4).
+pub const C4_HZ: f64 = 261.626
+/// Gate, trigger and clock high level (rack-system.md section 2).
+pub const GATE_V: f64 = 10.0
+
+// ============================================================================
+// S1. Notation
+// ============================================================================
+
+/// clamp(x, lo, hi) = min(max(x, lo), hi). NaN maps to `lo`.
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x >= lo) { return lo }
+    if x > hi { return hi }
+    x
+}
+
+/// frac(x) = x − floor(x), always in [0, 1).
+pub fn frac(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+// ============================================================================
+// S2. Edge detection and trigger pulses
+// ============================================================================
+
+/// Schmitt trigger for gate, trigger and clock inputs: high above 2.0 V, low below 1.0 V.
+@derive(Copy)
+pub struct Schmitt {
+    pub h: bool
+}
+
+pub fn Schmitt.new() -> Schmitt {
+    Schmitt { h: false }
+}
+
+/// Updates the state with this sample's voltage. Returns true on a rising edge.
+pub fn Schmitt.update(mut s: Schmitt, x: f64) -> bool {
+    let was = s.h
+    if x > 2.0 {
+        s.h = true
+    } else if x < 1.0 {
+        s.h = false
+    }
+    s.h && !was
+}
+
+/// N_trig = ceil(0.001 · fs): samples in a 1 ms trigger pulse (also X1).
+pub fn n_trig(fs: f64) -> u32 {
+    std.f64.ceil(0.001 * fs).to_u32()
+}
+
+/// Trigger pulse generator: `fire` starts a 1 ms pulse of +10 V.
+@derive(Copy)
+pub struct TrigPulse {
+    pub c: u32
+}
+
+pub fn TrigPulse.new() -> TrigPulse {
+    TrigPulse { c: 0u32 }
+}
+
+pub fn TrigPulse.fire(mut t: TrigPulse, fs: f64) {
+    t.c = n_trig(fs)
+}
+
+/// Output for this sample (+10 V while the counter runs), then the counter advances.
+pub fn TrigPulse.step(mut t: TrigPulse) -> f64 {
+    if t.c > 0u32 {
+        t.c = t.c - 1u32
+        return GATE_V
+    }
+    0.0
+}
+
+// ============================================================================
+// S3. Pitch
+// ============================================================================
+
+/// f(V) = 261.626 Hz · 2^V.
+pub fn pitch_hz(volts: f64) -> f64 {
+    C4_HZ * std.f64.exp2(volts)
+}
+
+// ============================================================================
+// S4. Band-limited oscillator primitives (phase φ in [0, 1), increment d ≤ 0.45)
+// ============================================================================
+
+pub fn poly_blep(t: f64, d: f64) -> f64 {
+    if t < d {
+        let x = t / d
+        return 2.0 * x - x * x - 1.0
+    }
+    if t > 1.0 - d {
+        let x = (t - 1.0) / d
+        return x * x + 2.0 * x + 1.0
+    }
+    0.0
+}
+
+pub fn poly_blamp(t: f64, d: f64) -> f64 {
+    if t < d {
+        let x = t / d - 1.0
+        return -(x * x * x) / 3.0
+    }
+    if t > 1.0 - d {
+        let x = (t - 1.0) / d + 1.0
+        return (x * x * x) / 3.0
+    }
+    0.0
+}
+
+/// Falling ramp, +1 at φ = 0.
+pub fn saw(phi: f64, d: f64) -> f64 {
+    1.0 - 2.0 * phi + poly_blep(phi, d)
+}
+
+/// Pulse that is high for the fraction `w` of the period.
+pub fn sqr(phi: f64, w: f64, d: f64) -> f64 {
+    let base = if phi < w { 1.0 } else { -1.0 }
+    base + poly_blep(phi, d) - poly_blep(frac(phi + 1.0 - w), d)
+}
+
+/// Triangle, −1 at φ = 0 and +1 at φ = 0.5.
+pub fn tri(phi: f64, d: f64) -> f64 {
+    1.0 - 4.0 * std.f64.abs(phi - 0.5) + 4.0 * d * (poly_blamp(phi, d) - poly_blamp(frac(phi + 0.5), d))
+}
+
+// ============================================================================
+// S5. Filters
+// ============================================================================
+
+/// One-pole low-pass coefficient: a = 1 − exp(−2π · fc / fs).
+pub fn lp1_coeff(fc: f64, fs: f64) -> f64 {
+    1.0 - std.f64.exp(-TAU * fc / fs)
+}
+
+/// Smoothing coefficient for a time constant τ: a = 1 − exp(−1 / (τ · fs)).
+pub fn smooth_coeff(tau: f64, fs: f64) -> f64 {
+    1.0 - std.f64.exp(-1.0 / (tau * fs))
+}
+
+/// One-pole low-pass LP1: y += a · (x − y). Also the "smoothing with time constant τ" primitive.
+@derive(Copy)
+pub struct Lp1 {
+    pub y: f64
+}
+
+pub fn Lp1.new() -> Lp1 {
+    Lp1 { y: 0.0 }
+}
+
+pub fn Lp1.step(mut f: Lp1, x: f64, a: f64) -> f64 {
+    f.y = f.y + a * (x - f.y)
+    f.y
+}
+
+/// One-pole high-pass HP1: x − LP1(x). Shares the low-pass state.
+pub fn Lp1.step_hp(mut f: Lp1, x: f64, a: f64) -> f64 {
+    x - f.step(x, a)
+}
+
+/// Coefficients of the TPT state-variable filter for one (fc, Q) pair.
+@derive(Copy)
+pub struct SvfCoef {
+    pub a1: f64
+    pub a2: f64
+    pub a3: f64
+    pub k: f64
+}
+
+pub fn SvfCoef.new(fc: f64, q: f64, fs: f64) -> SvfCoef {
+    let g = std.f64.tan(PI * fc / fs)
+    let k = 1.0 / q
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    SvfCoef { a1, a2, a3, k }
+}
+
+@derive(Copy)
+pub struct SvfOut {
+    pub low: f64
+    pub band: f64
+    pub high: f64
+}
+
+/// TPT (zero-delay-feedback) state-variable filter. LOW, BAND and HIGH all have gain Q at fc.
+@derive(Copy)
+pub struct Svf {
+    pub ic1: f64
+    pub ic2: f64
+}
+
+pub fn Svf.new() -> Svf {
+    Svf { ic1: 0.0, ic2: 0.0 }
+}
+
+pub fn Svf.step(mut f: Svf, x: f64, c: SvfCoef) -> SvfOut {
+    let v3 = x - f.ic2
+    let v1 = c.a1 * f.ic1 + c.a2 * v3
+    let v2 = f.ic2 + c.a2 * f.ic1 + c.a3 * v3
+    f.ic1 = 2.0 * v1 - f.ic1
+    f.ic2 = 2.0 * v2 - f.ic2
+    SvfOut { low: v2, band: v1, high: x - c.k * v1 - v2 }
+}
+
+// ============================================================================
+// S6. Delay lines and interpolation
+// ============================================================================
+
+/// Circular delay line. `tap(j)` is the sample written j samples ago (j ≥ 1).
+/// In every sample all reads happen before the write.
+pub struct Delay {
+    pub buf: Vec<f32>
+    pub w: u64
+}
+
+/// Buffer of ceil(seconds · fs) + 4 samples, cleared. Allocates: off the audio thread only.
+pub fn Delay.new(seconds: f64, fs: f64) -> Delay {
+    let n = std.f64.ceil(seconds * fs).to_u64() + 4u64
+    Delay { buf: Vec.filled<f32>(n, 0.0f32), w: 0u64 }
+}
+
+pub fn Delay.len(d: Delay) -> u64 {
+    d.buf.len()
+}
+
+/// Clears the buffer without reallocating. RT-safe.
+pub fn Delay.clear(mut d: Delay) {
+    let n = d.buf.len()
+    let i = 0u64
+    while i < n {
+        d.buf[i] = 0.0f32
+        i = i + 1u64
+    }
+    d.w = 0u64
+}
+
+/// x[j]: the sample written j samples ago, 1 ≤ j ≤ len. Out-of-range j is clamped.
+pub fn Delay.tap(d: Delay, j: u64) -> f64 {
+    let n = d.buf.len()
+    let jj = if j < 1u64 { 1u64 } else if j > n { n } else { j }
+    let idx = if d.w >= jj { d.w - jj } else { d.w + n - jj }
+    d.buf[idx].to_f64()
+}
+
+/// Linear read at delay D ≥ 1 (clamped so that x[i] and x[i + 1] lie inside the buffer).
+pub fn Delay.read_linear(d: Delay, delay: f64) -> f64 {
+    let n = d.buf.len()
+    let dd = clamp(delay, 1.0, (n - 1u64).to_f64())
+    let i = std.f64.floor(dd)
+    let t = dd - i
+    let iu = i.to_u64()
+    (1.0 - t) * d.tap(iu) + t * d.tap(iu + 1u64)
+}
+
+/// Hermite read (4-point, 3rd-order Catmull-Rom) at delay D ≥ 2 (clamped to keep x[i − 1] … x[i + 2] valid).
+pub fn Delay.read_hermite(d: Delay, delay: f64) -> f64 {
+    let n = d.buf.len()
+    let dd = clamp(delay, 2.0, (n - 2u64).to_f64())
+    let i = std.f64.floor(dd)
+    let t = dd - i
+    let iu = i.to_u64()
+    let ym = d.tap(iu - 1u64)
+    let y0 = d.tap(iu)
+    let y1 = d.tap(iu + 1u64)
+    let y2 = d.tap(iu + 2u64)
+    let c1 = 0.5 * (y1 - ym)
+    let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    ((c3 * t + c2) * t + c1) * t + y0
+}
+
+pub fn Delay.write(mut d: Delay, x: f64) {
+    d.buf[d.w] = x.to_f32()
+    d.w = d.w + 1u64
+    if d.w >= d.buf.len() {
+        d.w = 0u64
+    }
+}
+
+// ============================================================================
+// S7. Random numbers
+// ============================================================================
+
+/// FNV-1a, 32 bit, over the UTF-8 bytes of `text`.
+@overflow(wrap)
+pub fn fnv1a32(text: str) -> u32 {
+    let bytes: [u8] = text
+    let h = 0x811C_9DC5u32
+    let i = 0u64
+    while i < bytes.len() {
+        h = h ^ bytes[i].to_u32()
+        h = h * 0x0100_0193u32
+        i = i + 1u64
+    }
+    h
+}
+
+/// Seeding rule: FNV1a32(module id) XOR globals.seed XOR (stream · 0x9E3779B9); 0 becomes 0x6D2B79F5.
+@overflow(wrap)
+pub fn rng_seed(module_id: str, patch_seed: u32, stream: u32) -> u32 {
+    let s = fnv1a32(module_id) ^ patch_seed ^ (stream * 0x9E37_79B9u32)
+    if s == 0u32 { 0x6D2B_79F5u32 } else { s }
+}
+
+/// xorshift32 generator. The state is never 0.
+@derive(Copy)
+pub struct Rng {
+    pub x: u32
+}
+
+pub fn Rng.new(seed: u32) -> Rng {
+    Rng { x: if seed == 0u32 { 0x6D2B_79F5u32 } else { seed } }
+}
+
+/// Generator `stream` of module `module_id` for the given patch seed.
+pub fn Rng.for_module(module_id: str, patch_seed: u32, stream: u32) -> Rng {
+    Rng { x: rng_seed(module_id, patch_seed, stream) }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u32(mut r: Rng) -> u32 {
+    let x = r.x
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.x = x
+    x
+}
+
+/// rnd() = x / 2^32, uniform in [0, 1).
+pub fn Rng.rnd(mut r: Rng) -> f64 {
+    r.next_u32().to_f64() / 4294967296.0
+}
+
+/// rnd2() = 2 · rnd() − 1, uniform in [−1, 1).
+pub fn Rng.rnd2(mut r: Rng) -> f64 {
+    2.0 * r.rnd() - 1.0
+}
+
+// ============================================================================
+// S8. Saturation
+// ============================================================================
+
+/// sat(x, c) = c · tanh(x / c): unity gain for small signals, ceiling ±c volts.
+pub fn sat(x: f64, c: f64) -> f64 {
+    c * std.f64.tanh(x / c)
+}
+
+priv fn adaa_f(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    ax + std.f64.ln(1.0 + std.f64.exp(-2.0 * ax)) - 0.6931471805599453
+}
+
+/// Anti-aliased tanh (first-order antiderivative method).
+@derive(Copy)
+pub struct Adaa {
+    pub xp: f64
+}
+
+pub fn Adaa.new() -> Adaa {
+    Adaa { xp: 0.0 }
+}
+
+pub fn Adaa.step(mut a: Adaa, x: f64) -> f64 {
+    let dx = x - a.xp
+    let y = if std.f64.abs(dx) < 1.0e-5 {
+        std.f64.tanh(0.5 * (x + a.xp))
+    } else {
+        (adaa_f(x) - adaa_f(a.xp)) / dx
+    }
+    a.xp = x
+    y
+}
+
+// ============================================================================
+// S9. Oversampling by 2 (31-tap Blackman-windowed half-band decimator)
+// ============================================================================
+
+priv fn sinc(x: f64) -> f64 {
+    if std.f64.abs(x) < 1.0e-12 { return 1.0 }
+    let px = PI * x
+    std.f64.sin(px) / px
+}
+
+priv fn blackman(n: f64, last: f64) -> f64 {
+    0.42 - 0.5 * std.f64.cos(TAU * n / last) + 0.08 * std.f64.cos(2.0 * TAU * n / last)
+}
+
+/// Decimator for a module core that runs at 2 · fs. Latency 7.5 samples at fs.
+@derive(Copy)
+pub struct Decim2 {
+    pub h: [f64; 31]
+    pub z: [f64; 31]
+}
+
+pub fn Decim2.new() -> Decim2 {
+    let h: [f64; 31] = [0.0; 31]
+    let sum = 0.0
+    let n = 0u64
+    while n < 31u64 {
+        let nf = n.to_f64()
+        h[n] = blackman(nf, 30.0) * 0.5 * sinc((nf - 15.0) / 2.0)
+        sum = sum + h[n]
+        n = n + 1u64
+    }
+    n = 0u64
+    while n < 31u64 {
+        h[n] = h[n] / sum
+        n = n + 1u64
+    }
+    Decim2 { h, z: [0.0; 31] }
+}
+
+pub fn Decim2.reset(mut d: Decim2) {
+    d.z = [0.0; 31]
+}
+
+/// Pushes the two subsamples of one sample (`a` first, then `b`) and returns the decimated output.
+pub fn Decim2.push2(mut d: Decim2, a: f64, b: f64) -> f64 {
+    let i = 30u64
+    while i >= 2u64 {
+        d.z[i] = d.z[i - 2u64]
+        i = i - 1u64
+    }
+    d.z[1] = a
+    d.z[0] = b
+    let acc = 0.0
+    let n = 0u64
+    while n < 31u64 {
+        acc = acc + d.h[n] * d.z[n]
+        n = n + 1u64
+    }
+    acc
+}
+
+// ============================================================================
+// S10. Envelope curve shape
+// ============================================================================
+
+/// shape(p, k): linear for |k| < 0.001, else (1 − exp(−k·p)) / (1 − exp(−k)).
+pub fn env_shape(p: f64, k: f64) -> f64 {
+    if std.f64.abs(k) < 0.001 { return p }
+    (1.0 - std.f64.exp(-k * p)) / (1.0 - std.f64.exp(-k))
+}
+
+// ============================================================================
+// X1. Additional notation
+// ============================================================================
+
+/// gate(b): +10 V if b, else 0 V.
+pub fn gate_v(b: bool) -> f64 {
+    if b { GATE_V } else { 0.0 }
+}
+
+/// expT(x, a, b) = a · (b / a)^x: exponential taper from a at x = 0 to b at x = 1.
+pub fn exp_taper(x: f64, a: f64, b: f64) -> f64 {
+    a * std.f64.pow(b / a, x)
+}
+
+/// lin(d) = 10^(d / 20): decibels to linear gain.
+pub fn db_lin(d: f64) -> f64 {
+    std.f64.pow(10.0, d / 20.0)
+}
+
+/// round(x): nearest integer, halfway cases away from zero.
+pub fn round_away(x: f64) -> f64 {
+    if x >= 0.0 { std.f64.floor(x + 0.5) } else { -std.f64.floor(0.5 - x) }
+}
+
+/// x mod n, mathematical: always in 0 … n − 1, also for negative x. n > 0.
+pub fn mod_i(x: i64, n: i64) -> i64 {
+    let r = x % n
+    if r < 0i64 { r + n } else { r }
+}
+
+// ============================================================================
+// X2. Clock period meter
+// ============================================================================
+
+priv const CT_MAX: u32 = 1073741824u32 // 2^30
+
+@derive(Copy)
+pub struct ClockMeter {
+    pub ct: u32
+    pub edges: u32
+    /// Period in samples between the two most recent rising edges (P0 until measured).
+    pub p: f64
+}
+
+pub fn ClockMeter.new(p0: f64) -> ClockMeter {
+    ClockMeter { ct: 0u32, edges: 0u32, p: p0 }
+}
+
+/// One sample; `ck` is "a rising edge on the clock jack in this sample".
+pub fn ClockMeter.step(mut m: ClockMeter, ck: bool) {
+    if m.ct < CT_MAX {
+        m.ct = m.ct + 1u32
+    }
+    if ck {
+        if m.edges >= 1u32 {
+            m.p = m.ct.to_f64()
+        }
+        m.ct = 0u32
+        if m.edges < 2u32 {
+            m.edges = m.edges + 1u32
+        }
+    }
+}
+
+/// True once two rising edges have been seen.
+pub fn ClockMeter.measured(m: ClockMeter) -> bool {
+    m.edges == 2u32
+}
+
+// ============================================================================
+// X3. Step counter with reset
+// ============================================================================
+
+@derive(Copy)
+pub struct StepCounter {
+    /// −1 means "armed": the next clock lands on step 0.
+    pub pos: i32
+    /// Samples since the last clock edge.
+    pub sc: u32
+}
+
+pub fn StepCounter.new() -> StepCounter {
+    StepCounter { pos: -1i32, sc: CT_MAX }
+}
+
+/// One sample with the default rule next(pos) = (pos + 1) mod len.
+pub fn StepCounter.step(mut c: StepCounter, ck: bool, rs: bool, len: i32, trig_samples: u32) {
+    if c.advance(ck, rs, trig_samples) {
+        c.pos = if len > 0i32 { (c.pos + 1i32) % len } else { 0i32 }
+    }
+}
+
+/// One sample for modules with their own next() rule: handles the reset logic and returns
+/// true when the caller has to apply next(pos) (from −1 that must give 0).
+pub fn StepCounter.advance(mut c: StepCounter, ck: bool, rs: bool, trig_samples: u32) -> bool {
+    if c.sc < CT_MAX {
+        c.sc = c.sc + 1u32
+    }
+    if rs {
+        c.pos = if ck || c.sc <= trig_samples { 0i32 } else { -1i32 }
+        if ck {
+            c.sc = 0u32
+        }
+        return false
+    }
+    if ck {
+        c.sc = 0u32
+        return true
+    }
+    false
+}
+
+/// The active step a = max(pos, 0).
+pub fn StepCounter.active(c: StepCounter) -> i32 {
+    if c.pos < 0i32 { 0i32 } else { c.pos }
+}
+
+// ============================================================================
+// X4. Equal-power gains
+// ============================================================================
+
+pub fn ep_l(x: f64) -> f64 {
+    std.f64.cos(PI * x / 2.0)
+}
+
+pub fn ep_r(x: f64) -> f64 {
+    std.f64.sin(PI * x / 2.0)
+}
+
+// ============================================================================
+// X5. Morphing modulation waveform (sine > triangle > saw > square), not band-limited
+// ============================================================================
+
+priv fn morph_wave(n: i32, q: f64) -> f64 {
+    if n <= 0i32 { return std.f64.sin(TAU * q) }
+    if n == 1i32 { return 1.0 - 4.0 * std.f64.abs(frac(q + 0.25) - 0.5) }
+    if n == 2i32 { return 1.0 - 2.0 * q }
+    if q < 0.5 { 1.0 } else { -1.0 }
+}
+
+/// morph(q, s) for a phase q in [0, 1) and a shape s in 0 … 1.
+pub fn morph(q: f64, s: f64) -> f64 {
+    let sh = if 3.0 * s < 2.999 { 3.0 * s } else { 2.999 }
+    let shc = if sh < 0.0 { 0.0 } else { sh }
+    let nf = std.f64.floor(shc)
+    let t = shc - nf
+    let n = nf.to_i32()
+    (1.0 - t) * morph_wave(n, q) + t * morph_wave(n + 1i32, q)
+}
+
+// ============================================================================
+// X6. Oversampling by 4 around a memoryless non-linearity
+// ============================================================================
+
+/// 4× upsampler and decimator sharing one 63-tap FIR prototype. Total latency 14.75 samples at fs.
+/// Use: `let s = os.up(x)`, apply the non-linearity to s[0] … s[3], then `os.down(s)`.
+@derive(Copy)
+pub struct Os4 {
+    pub h: [f64; 64]
+    pub xi: [f64; 16]
+    pub z: [f64; 63]
+}
+
+pub fn Os4.new() -> Os4 {
+    let h: [f64; 64] = [0.0; 64]
+    let sum = 0.0
+    let n = 0u64
+    while n < 63u64 {
+        let nf = n.to_f64()
+        h[n] = blackman(nf, 62.0) * 0.25 * sinc((nf - 31.0) / 4.0)
+        sum = sum + h[n]
+        n = n + 1u64
+    }
+    n = 0u64
+    while n < 63u64 {
+        h[n] = h[n] / sum
+        n = n + 1u64
+    }
+    Os4 { h, xi: [0.0; 16], z: [0.0; 63] }
+}
+
+pub fn Os4.reset(mut o: Os4) {
+    o.xi = [0.0; 16]
+    o.z = [0.0; 63]
+}
+
+/// Pushes one input sample and returns its four subsamples in time order.
+pub fn Os4.up(mut o: Os4, x: f64) -> [f64; 4] {
+    let i = 15u64
+    while i >= 1u64 {
+        o.xi[i] = o.xi[i - 1u64]
+        i = i - 1u64
+    }
+    o.xi[0] = x
+    let out: [f64; 4] = [0.0; 4]
+    let k = 0u64
+    while k < 4u64 {
+        let acc = 0.0
+        let j = 0u64
+        while j < 16u64 {
+            acc = acc + o.h[4u64 * j + k] * o.xi[j]
+            j = j + 1u64
+        }
+        out[k] = 4.0 * acc
+        k = k + 1u64
+    }
+    out
+}
+
+/// Pushes four processed subsamples (time order) and returns the decimated sample.
+pub fn Os4.down(mut o: Os4, s: [f64; 4]) -> f64 {
+    let i = 62u64
+    while i >= 4u64 {
+        o.z[i] = o.z[i - 4u64]
+        i = i - 1u64
+    }
+    o.z[3] = s[0]
+    o.z[2] = s[1]
+    o.z[1] = s[2]
+    o.z[0] = s[3]
+    let acc = 0.0
+    let n = 0u64
+    while n < 63u64 {
+        acc = acc + o.h[n] * o.z[n]
+        n = n + 1u64
+    }
+    acc
+}
+
+// ============================================================================
+// X7. Linear gain ramp
+// ============================================================================
+
+/// ramp(g, target, T): moves g towards target by at most 1 / (T · fs); a full 0 → 1 change takes T seconds.
+pub fn ramp(g: f64, target: f64, t: f64, fs: f64) -> f64 {
+    let delta = 1.0 / (t * fs)
+    g + clamp(target - g, -delta, delta)
+}
+
+// X8 (standard trace display) is a drawing convention: a module writes the traced signal to
+// `io.trace[..]` each sample and the UI draws the window named in the module's Display section.

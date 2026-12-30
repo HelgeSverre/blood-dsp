@@ -1,0 +1,188 @@
+namespace example.rack.mod_qv_tests
+
+// QUAD VCA (CHAMBERS) against docs/design/rack/modules-extended.md § CHAMBERS.
+
+priv const QV: u64 = example.rack.tables.M_QV
+priv const LV1: u64 = example.rack.tables.QV_K_LV1
+priv const EXP: u64 = example.rack.tables.QV_K_EXP
+priv const IN1: u64 = example.rack.tables.QV_IN_IN1
+priv const CV1: u64 = example.rack.tables.QV_IN_CV1
+priv const OUT1: u64 = example.rack.tables.QV_OUT_OUT1
+priv const OUT2: u64 = example.rack.tables.QV_OUT_OUT2
+priv const OUT3: u64 = example.rack.tables.QV_OUT_OUT3
+priv const OUT4: u64 = example.rack.tables.QV_OUT_OUT4
+
+priv fn near(a: f32, b: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, 1.0e-5)
+}
+
+/// IN n at 1, 2, 3, 4 V with every CV unpatched and LEVEL at unity.
+priv fn io_1234() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(QV)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.patch_in(mut io, IN1 + i, (i + 1u64).to_f32())
+        i = i + 1u64
+    }
+    io
+}
+
+test "qv_nothing_patched_is_silent" {
+    let s = example.rack.mod_qv.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QV)
+    s.step(mut io)
+    assert io.o[OUT1] == 0.0f32 && io.o[OUT2] == 0.0f32 && io.o[OUT3] == 0.0f32 && io.o[OUT4] == 0.0f32
+}
+
+test "qv_level_is_1_25_u_unity_at_80_percent_cv_unpatched_is_fully_open" {
+    let s = example.rack.mod_qv.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QV)
+    io.out_mask = 0xFu32
+    example.rack.testkit.patch_in(mut io, IN1, 4.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT1], 4.0)                            // 80 % = unity
+    example.rack.testkit.set_k(mut io, QV, LV1, 100.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT1], 5.0)                            // 1.25 = +1.94 dB
+    assert example.rack.testkit.approx(20.0 * std.f64.log10(io.o[OUT1].to_f64() / 4.0), 1.938, 0.001)
+    example.rack.testkit.set_k(mut io, QV, LV1, 40.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT1], 2.0)
+    example.rack.testkit.set_k(mut io, QV, LV1, 0.0f32)
+    s.step(mut io)
+    assert io.o[OUT1] == 0.0f32
+    // every channel has its own LEVEL: channel 3 at 20 % = gain 0.25
+    example.rack.testkit.patch_in(mut io, IN1 + 2u64, -8.0f32)
+    example.rack.testkit.set_k(mut io, QV, LV1 + 2u64, 20.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT3], -2.0)
+    assert near(s.display()[2], 0.25) && near(s.display()[1], 1.0) && s.display()[0] == 0.0f32
+}
+
+test "qv_linear_law_gain_is_cv_over_10_clamped_to_0_1" {
+    let s = example.rack.mod_qv.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QV)
+    io.out_mask = 0xFu32
+    example.rack.testkit.patch_in(mut io, IN1, 4.0f32)
+    let cvs: [f32; 7] = [-5.0f32, 0.0f32, 1.0f32, 2.5f32, 5.0f32, 10.0f32, 12.0f32]
+    let want: [f64; 7] = [0.0, 0.0, 0.1, 0.25, 0.5, 1.0, 1.0]
+    let i = 0u64
+    while i < 7u64 {
+        example.rack.testkit.patch_in(mut io, CV1, cvs[i])
+        s.step(mut io)
+        assert near(io.o[OUT1], 4.0 * want[i])
+        i = i + 1u64
+    }
+    // negative CV does not invert, CV above +10 V does not exceed the LEVEL setting
+    example.rack.testkit.patch_in(mut io, CV1, -12.0f32)
+    s.step(mut io)
+    assert io.o[OUT1] == 0.0f32
+    // a patched CV at 0 V closes the channel (only an unpatched CV reads +10 V)
+    example.rack.testkit.patch_in(mut io, CV1 + 1u64, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN1 + 1u64, 4.0f32)
+    s.step(mut io)
+    assert io.o[OUT2] == 0.0f32
+}
+
+test "qv_expo_law_is_1000_pow_ctl_minus_1_over_999_for_all_four_channels" {
+    let s = example.rack.mod_qv.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QV)
+    io.out_mask = 0xFu32
+    example.rack.testkit.set_k(mut io, QV, EXP, 1.0f32)
+    let ch = 0u64
+    while ch < 4u64 {
+        example.rack.testkit.patch_in(mut io, IN1 + ch, 5.0f32)
+        // unpatched CV: fully open in the exponential law too
+        s.step(mut io)
+        assert near(io.o[OUT1 + ch], 5.0)
+        // ctl 0.5: (31.6228 − 1) / 999 = 0.030653 (−30.3 dB); ctl 0.25: 0.0046280; ctl 0.75: 0.177005
+        example.rack.testkit.patch_in(mut io, CV1 + ch, 5.0f32)
+        s.step(mut io)
+        assert near(io.o[OUT1 + ch], 5.0 * 0.030653)
+        example.rack.testkit.patch_in(mut io, CV1 + ch, 2.5f32)
+        s.step(mut io)
+        assert near(io.o[OUT1 + ch], 5.0 * 0.0046280)
+        example.rack.testkit.patch_in(mut io, CV1 + ch, 7.5f32)
+        s.step(mut io)
+        assert near(io.o[OUT1 + ch], 5.0 * 0.177005)
+        // exactly 0 at ctl = 0 and exactly 1 at ctl = 1, also beyond the range
+        example.rack.testkit.patch_in(mut io, CV1 + ch, 0.0f32)
+        s.step(mut io)
+        assert io.o[OUT1 + ch] == 0.0f32
+        example.rack.testkit.patch_in(mut io, CV1 + ch, -3.0f32)
+        s.step(mut io)
+        assert io.o[OUT1 + ch] == 0.0f32
+        example.rack.testkit.patch_in(mut io, CV1 + ch, 10.0f32)
+        s.step(mut io)
+        assert io.o[OUT1 + ch] == 5.0f32
+        example.rack.testkit.patch_in(mut io, CV1 + ch, 12.0f32)
+        s.step(mut io)
+        assert io.o[OUT1 + ch] == 5.0f32
+        ch = ch + 1u64
+    }
+    // EXPO OFF again: the same CV gives the linear gain on the next sample
+    example.rack.testkit.set_k(mut io, QV, EXP, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CV1, 5.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT1], 2.5)
+}
+
+test "qv_unpatched_outputs_cascade_into_the_next_channel" {
+    let s = example.rack.mod_qv.State.new(48000.0)
+    let io = io_1234()
+    // no output cable: OUT n carries the mix of channels 1 … n
+    io.out_mask = 0u32
+    s.step(mut io)
+    assert near(io.o[OUT1], 1.0) && near(io.o[OUT2], 3.0) && near(io.o[OUT3], 6.0) && near(io.o[OUT4], 10.0)
+    // only OUT 4 patched: the mix of all four; OUT 4 patched or not changes nothing
+    io.out_mask = 1u32 << OUT4.to_u32()
+    s.step(mut io)
+    assert near(io.o[OUT1], 1.0) && near(io.o[OUT2], 3.0) && near(io.o[OUT3], 6.0) && near(io.o[OUT4], 10.0)
+    // a cable in OUT 1 removes channel 1 from the chain
+    io.out_mask = 1u32 << OUT1.to_u32()
+    s.step(mut io)
+    assert near(io.o[OUT1], 1.0) && near(io.o[OUT2], 2.0) && near(io.o[OUT3], 5.0) && near(io.o[OUT4], 9.0)
+    // a cable in OUT 2 removes channels 1 and 2 from OUT 3 and OUT 4
+    io.out_mask = 1u32 << OUT2.to_u32()
+    s.step(mut io)
+    assert near(io.o[OUT1], 1.0) && near(io.o[OUT2], 3.0) && near(io.o[OUT3], 3.0) && near(io.o[OUT4], 7.0)
+    // a cable in OUT 3
+    io.out_mask = 1u32 << OUT3.to_u32()
+    s.step(mut io)
+    assert near(io.o[OUT1], 1.0) && near(io.o[OUT2], 3.0) && near(io.o[OUT3], 6.0) && near(io.o[OUT4], 4.0)
+    // all four patched: four independent amplifiers
+    io.out_mask = 0xFu32
+    s.step(mut io)
+    assert near(io.o[OUT1], 1.0) && near(io.o[OUT2], 2.0) && near(io.o[OUT3], 3.0) && near(io.o[OUT4], 4.0)
+    // OUT 1 and OUT 3 patched: OUT 2 = 2, OUT 4 = 4 alone
+    io.out_mask = (1u32 << OUT1.to_u32()) | (1u32 << OUT3.to_u32())
+    s.step(mut io)
+    assert near(io.o[OUT2], 2.0) && near(io.o[OUT3], 5.0) && near(io.o[OUT4], 4.0)
+}
+
+test "qv_cascade_carries_the_unlimited_sum_and_the_trace_shows_the_jack" {
+    let s = example.rack.mod_qv.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QV)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.patch_in(mut io, IN1 + i, 12.0f32)
+        example.rack.testkit.set_k(mut io, QV, LV1 + i, 100.0f32)
+        i = i + 1u64
+    }
+    s.step(mut io)
+    // 12 V · 1.25 = 15 V per channel; the chain adds the unlimited values (the engine limits the jacks)
+    assert near(io.o[OUT1], 15.0) && near(io.o[OUT2], 30.0) && near(io.o[OUT3], 45.0) && near(io.o[OUT4], 60.0)
+    assert io.trace[0] == 12.0f32
+    assert example.rack.testkit.is_finite(io.o[OUT4])
+    // a cancelling pair: +15 V and −15 V sum to 0 V at OUT 2, which the limited jack values (12 − 15) would not
+    example.rack.testkit.patch_in(mut io, IN1 + 1u64, -12.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT2], 0.0)
+    // the trace is OUT 1
+    example.rack.testkit.patch_in(mut io, IN1, 2.0f32)
+    example.rack.testkit.set_k(mut io, QV, LV1, 80.0f32)
+    s.step(mut io)
+    assert near(io.trace[0], 2.0)
+    s.reset(5u32)
+    assert s.display()[0] == 0.0f32
+}

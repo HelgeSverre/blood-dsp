@@ -1,0 +1,92 @@
+// DISPLAY mod=cr: d0=bit depth b after CV, bits, 1..16 (continuous); d1=sampling frequency fr after CV, Hz, 100..fs; d2=held value hq, normalised (volts / 5), usually −1..+1; d3=unused (0); trace0=O(cr.out) per sample, volts, −5..+5 (window 0.02 s, red); trace1=none (the module has one trace channel); text T1="<round(K(cr.bits))> BIT" from the control value of cr.bits (CV not included; default "4 BIT"); T2=none
+namespace example.rack.mod_cr
+
+// CRUSH (SCALPEL) · bit crusher
+// Bit-depth reduction (mid-tread quantiser) and sample-rate reduction (zero-order hold with jitter).
+//
+// Spec: docs/design/rack/modules-extended.md § SCALPEL (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_cr_tests.blood`.
+//
+//   controls  CR_K_BITS 1..16 (b = 1 + 15·clamp(u + V/10)), CR_K_RATE 0..100
+//             (fr = min(fs, 48000 · 480^−r), fr = fs for r ≤ 0.001), CR_K_JIT 0..100, CR_K_MIX 0..100 %
+//   inputs    CR_IN_IN, CR_IN_RATE (V / 10), CR_IN_BITS (V / 10)
+//   outputs   CR_OUT_OUT = (1 − mx) · in + mx · 5 · hq
+//   traces    io.trace[0] = OUT
+//
+// No filter, no interpolation, no anti-aliasing (the aliasing is the effect). One xorshift32
+// generator (stream 0); one number is drawn per sampling event, also at JITTER 0.
+// The clock increment fr / fs is cached against r (pow only while RATE or its CV moves).
+
+pub struct State {
+    pub fs: f64
+    /// Sampling phase.
+    pub phi: f64
+    /// Current interval in nominal periods.
+    pub thr: f64
+    /// Held value, normalised.
+    pub hq: f64
+    rng: example.rack.dsp.Rng
+    c_r: f64
+    c_inc: f64
+    /// Bit depth of the last sample (display).
+    pub b: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        phi: 0.0
+        thr: 1.0
+        hq: 0.0
+        rng: example.rack.dsp.Rng.for_module("cr", 1u32, 0u32)
+        c_r: -1.0
+        c_inc: 1.0
+        b: 4.0
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    s.phi = 0.0
+    s.thr = 1.0
+    s.hq = 0.0
+    s.rng = example.rack.dsp.Rng.for_module("cr", seed, 0u32)
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let x = io.v[example.rack.tables.CR_IN_IN].to_f64()
+    // 1. Controls
+    let b = 1.0 + 15.0 * example.rack.dsp.clamp(
+        io.u[example.rack.tables.CR_K_BITS].to_f64() + io.v[example.rack.tables.CR_IN_BITS].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    s.b = b
+    let r = example.rack.dsp.clamp(
+        io.u[example.rack.tables.CR_K_RATE].to_f64() + io.v[example.rack.tables.CR_IN_RATE].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    if r != s.c_r {
+        s.c_r = r
+        let fr = if r <= 0.001 { s.fs } else { std.f64.min(s.fs, 48000.0 * std.f64.pow(480.0, -r)) }
+        s.c_inc = fr / s.fs
+    }
+    // 2. Sampling clock
+    s.phi = s.phi + s.c_inc
+    // 3. Sampling event
+    if s.phi >= s.thr {
+        s.phi = std.f64.min(s.phi - s.thr, 1.0)
+        s.thr = 1.0 + 0.9 * io.u[example.rack.tables.CR_K_JIT].to_f64() * s.rng.rnd2()
+        let q = std.f64.exp2(b - 1.0)
+        s.hq = example.rack.dsp.round_away(x / 5.0 * q) / q
+    }
+    // 4. Mix
+    let mx = io.u[example.rack.tables.CR_K_MIX].to_f64()
+    let out = ((1.0 - mx) * x + mx * 5.0 * s.hq).to_f32()
+    io.o[example.rack.tables.CR_OUT_OUT] = out
+    io.trace[0] = out
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.b.to_f32(), (s.c_inc * s.fs).to_f32(), s.hq.to_f32(), 0.0f32]
+}

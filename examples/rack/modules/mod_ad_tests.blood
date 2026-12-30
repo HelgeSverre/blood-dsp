@@ -1,0 +1,138 @@
+namespace example.rack.mod_ad_tests
+
+// ADDER (DOSE) against docs/design/rack/modules-extended.md § DOSE.
+
+priv const AD: u64 = example.rack.tables.M_AD
+priv const INA: u64 = example.rack.tables.AD_IN_INA
+priv const INB: u64 = example.rack.tables.AD_IN_INB
+priv const OUT: u64 = example.rack.tables.AD_OUT_OUT
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, AD, i, v)
+}
+
+test "ad_defaults_with_nothing_patched_give_0_v" {
+    let s = example.rack.mod_ad.State.new(48000.0)
+    let io = example.rack.testkit.default_io(AD)
+    s.step(mut io)
+    assert io.o[OUT] == 0.0f32                                          // OCT index 2 = 0, FINE 0
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+    assert example.rack.tables.MOD_NTRACE[AD] == 0u8 && !example.rack.tables.MOD_HAS_DISPLAY[AD]
+}
+
+test "ad_oct_steps_are_exactly_1_v_per_octave" {
+    let s = example.rack.mod_ad.State.new(48000.0)
+    let io = example.rack.testkit.default_io(AD)
+    let want: [f32; 5] = [-2.0f32, -1.0f32, 0.0f32, 1.0f32, 2.0f32]
+    let k = 0u64
+    while k < 5u64 {
+        setk(mut io, example.rack.tables.AD_K_OCT, k.to_f32())
+        s.step(mut io)
+        assert io.o[OUT] == want[k]                                     // exact, also as a transposition source
+        k = k + 1u64
+    }
+    // with a pitch at the input: the step is exactly 1 V, on the next sample
+    example.rack.testkit.patch_in(mut io, INA, 0.75f32)
+    setk(mut io, example.rack.tables.AD_K_OCT, 3.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == 1.75f32
+    setk(mut io, example.rack.tables.AD_K_OCT, 4.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == 2.75f32
+    // the stepper wraps from +2 to −2: a 4 V step
+    setk(mut io, example.rack.tables.AD_K_OCT, 0.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == -1.25f32
+}
+
+test "ad_fine_is_one_cent_per_1_1200_v" {
+    let s = example.rack.mod_ad.State.new(48000.0)
+    let io = example.rack.testkit.default_io(AD)
+    setk(mut io, example.rack.tables.AD_K_FINE, 50.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 0.0416667, 1.0e-7)                           // +41.7 mV
+    setk(mut io, example.rack.tables.AD_K_FINE, -50.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], -0.0416667, 1.0e-7)
+    setk(mut io, example.rack.tables.AD_K_FINE, 1.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 1.0 / 1200.0, 1.0e-9)
+    setk(mut io, example.rack.tables.AD_K_FINE, 12.0f32)                // 12 cents = 0.01 V
+    s.step(mut io)
+    assert near(io.o[OUT], 0.01, 1.0e-8)
+    // range with nothing patched: −2.042 … +2.042 V
+    setk(mut io, example.rack.tables.AD_K_FINE, 50.0f32)
+    setk(mut io, example.rack.tables.AD_K_OCT, 4.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 2.0 + 50.0 / 1200.0, 1.0e-6) && near(io.o[OUT], 2.042, 5.0e-4)
+    setk(mut io, example.rack.tables.AD_K_FINE, -50.0f32)
+    setk(mut io, example.rack.tables.AD_K_OCT, 0.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], -2.0 - 50.0 / 1200.0, 1.0e-6)
+}
+
+test "ad_both_inputs_add_at_exactly_unity_gain" {
+    let s = example.rack.mod_ad.State.new(48000.0)
+    let io = example.rack.testkit.default_io(AD)
+    // one input alone passes bit-exactly (gain exactly 1), for 61 semitone voltages
+    let n = -30i32
+    while n <= 30i32 {
+        let v = (n.to_f64() / 12.0).to_f32()
+        example.rack.testkit.patch_in(mut io, INA, v)
+        example.rack.testkit.patch_in(mut io, INB, 0.0f32)
+        s.step(mut io)
+        assert io.o[OUT] == v
+        example.rack.testkit.patch_in(mut io, INA, 0.0f32)
+        example.rack.testkit.patch_in(mut io, INB, v)
+        s.step(mut io)
+        assert io.o[OUT] == v
+        n = n + 1i32
+    }
+    // two inputs: the sum is formed in 64 bit and rounded once
+    let rng = example.rack.dsp.Rng.new(5u32)
+    let i = 0u32
+    while i < 2000u32 {
+        let a = (5.0 * rng.rnd2()).to_f32()
+        let b = (5.0 * rng.rnd2()).to_f32()
+        let oct = (rng.next_u32() % 5u32).to_f32()
+        example.rack.testkit.patch_in(mut io, INA, a)
+        example.rack.testkit.patch_in(mut io, INB, b)
+        setk(mut io, example.rack.tables.AD_K_OCT, oct)
+        s.step(mut io)
+        assert io.o[OUT] == (a.to_f64() + b.to_f64() + (oct.to_f64() - 2.0)).to_f32()
+        i = i + 1u32
+    }
+    // a sequence transposed by a keyboard: 7 semitones + 5 semitones + 1 octave = 2 V
+    example.rack.testkit.patch_in(mut io, INA, (7.0f64 / 12.0).to_f32())
+    example.rack.testkit.patch_in(mut io, INB, (5.0f64 / 12.0).to_f32())
+    setk(mut io, example.rack.tables.AD_K_OCT, 3.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 2.0, 1.0e-7)
+    // pitch error of the sum at 1 V/octave: far below 0.01 cent
+    assert std.f64.abs(io.o[OUT].to_f64() - 2.0) * 1200.0 < 0.001
+}
+
+test "ad_sums_beyond_12_v_are_left_to_the_engine_limit_and_stay_finite" {
+    let s = example.rack.mod_ad.State.new(48000.0)
+    let io = example.rack.testkit.default_io(AD)
+    example.rack.testkit.patch_in(mut io, INA, 12.0f32)
+    example.rack.testkit.patch_in(mut io, INB, 12.0f32)
+    setk(mut io, example.rack.tables.AD_K_OCT, 4.0f32)
+    setk(mut io, example.rack.tables.AD_K_FINE, 50.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.is_finite(io.o[OUT]) && near(io.o[OUT], 26.0 + 50.0 / 1200.0, 1.0e-5)
+    example.rack.testkit.patch_in(mut io, INA, -12.0f32)
+    example.rack.testkit.patch_in(mut io, INB, -12.0f32)
+    setk(mut io, example.rack.tables.AD_K_OCT, 0.0f32)
+    setk(mut io, example.rack.tables.AD_K_FINE, -50.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], -26.0 - 50.0 / 1200.0, 1.0e-5)
+    s.reset(9u32)
+    s.step(mut io)
+    assert near(io.o[OUT], -26.0 - 50.0 / 1200.0, 1.0e-5)               // stateless
+}

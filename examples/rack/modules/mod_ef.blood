@@ -1,0 +1,104 @@
+// DISPLAY mod=ef: d0=envelope e, volts, 0..10; d1=gate state gt, 0 or 1; d2=gate threshold Vth, volts, 0.05..10; d3=unused (0); trace0=O(ef.env) per sample, volts, 0..+10 (window 2.0 s, 0 V at the bottom, gold); trace1=none (the module has one trace channel); text T1=constant "ENV"; T2=none
+namespace example.rack.mod_ef
+
+// ENV FOLLOW (STETHO) · envelope follower
+// Tracks the loudness of audio as a control signal and a gate.
+//
+// Spec: docs/design/rack/modules-extended.md § STETHO (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ef_tests.blood`.
+//
+//   controls  EF_K_GAIN 0..100 (−12 … +24 dB), EF_K_TH 0..100 % (Vth = max(10·u, 0.05) V),
+//             EF_K_RISE 0..100 (0.5 ms … 200 ms), EF_K_FALL 0..100 (5 ms … 2 s)
+//   inputs    EF_IN_IN (audio, DC-coupled)
+//   outputs   EF_OUT_INV (−e), EF_OUT_GATE (0 / +10 V, off below 0.7·Vth), EF_OUT_ENV (e, 0..10 V)
+//   traces    io.trace[0] = ENV
+//
+// The gain and the two coefficients are functions of smoothed knobs only, so each is cached
+// against the knob value it was computed from (same numbers, no pow/exp while a knob rests).
+
+pub struct State {
+    pub fs: f64
+    /// Envelope in volts, 0 … 10.
+    pub e: f64
+    /// Gate state.
+    pub gt: bool
+    vth: f64
+    c_gain_u: f32
+    c_gain: f64
+    c_rise_u: f32
+    c_ar: f64
+    c_fall_u: f32
+    c_af: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        e: 0.0
+        gt: false
+        vth: 0.05
+        c_gain_u: -1.0f32
+        c_gain: 1.0
+        c_rise_u: -1.0f32
+        c_ar: 1.0
+        c_fall_u: -1.0f32
+        c_af: 1.0
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.e = 0.0
+    s.gt = false
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Rectifier: r = min(lin(−12 + 36·u) · |V(in)|, 10)
+    let ug = io.u[example.rack.tables.EF_K_GAIN]
+    if ug != s.c_gain_u {
+        s.c_gain_u = ug
+        s.c_gain = example.rack.dsp.db_lin(-12.0 + 36.0 * ug.to_f64())
+    }
+    let r = s.c_gain * std.f64.abs(io.v[example.rack.tables.EF_IN_IN].to_f64())
+    if r > 10.0 { r = 10.0 }
+
+    // 2. Coefficients: τr = 0.0005 · 400^u, τf = 0.005 · 400^u
+    let ur = io.u[example.rack.tables.EF_K_RISE]
+    if ur != s.c_rise_u {
+        s.c_rise_u = ur
+        s.c_ar = example.rack.dsp.smooth_coeff(example.rack.dsp.exp_taper(ur.to_f64(), 0.0005, 0.2), s.fs)
+    }
+    let uf = io.u[example.rack.tables.EF_K_FALL]
+    if uf != s.c_fall_u {
+        s.c_fall_u = uf
+        s.c_af = example.rack.dsp.smooth_coeff(example.rack.dsp.exp_taper(uf.to_f64(), 0.005, 2.0), s.fs)
+    }
+
+    // 3. Follower
+    if r > s.e {
+        s.e = s.e + s.c_ar * (r - s.e)
+    } else {
+        s.e = s.e + s.c_af * (r - s.e)
+    }
+
+    // 4. Gate with 0.7 · Vth hysteresis
+    let vth = 10.0 * io.u[example.rack.tables.EF_K_TH].to_f64()
+    if vth < 0.05 { vth = 0.05 }
+    s.vth = vth
+    if s.e > vth {
+        s.gt = true
+    } else if s.e < 0.7 * vth {
+        s.gt = false
+    }
+
+    // 5. Outputs
+    let env = s.e.to_f32()
+    io.o[example.rack.tables.EF_OUT_ENV] = env
+    io.o[example.rack.tables.EF_OUT_INV] = -env
+    io.o[example.rack.tables.EF_OUT_GATE] = if s.gt { 10.0f32 } else { 0.0f32 }
+    io.trace[0] = env
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.e.to_f32(), if s.gt { 1.0f32 } else { 0.0f32 }, s.vth.to_f32(), 0.0f32]
+}

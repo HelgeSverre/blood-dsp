@@ -1,0 +1,495 @@
+namespace example.rack.mod_su_tests
+
+// FUNCTION (SUTURE) against docs/design/rack/modules-core.md § SUTURE.
+// fs = 48000. RISE 50 → Tr = 0.001 · 10000^0.5 = 0.1 s = 4800 samples; FALL 25 → Tf = 0.010 s = 480 samples.
+
+priv const SU: u64 = example.rack.tables.M_SU
+priv const K_RISE: u64 = example.rack.tables.SU_K_RISE
+priv const K_FALL: u64 = example.rack.tables.SU_K_FALL
+priv const K_CURVE: u64 = example.rack.tables.SU_K_CURVE
+priv const K_LEVEL: u64 = example.rack.tables.SU_K_LEVEL
+priv const K_OFFSET: u64 = example.rack.tables.SU_K_OFFSET
+priv const K_CYC: u64 = example.rack.tables.SU_K_CYC
+priv const IN: u64 = example.rack.tables.SU_IN_IN
+priv const TRIG: u64 = example.rack.tables.SU_IN_TRIG
+priv const TIME: u64 = example.rack.tables.SU_IN_TIME
+priv const END: u64 = example.rack.tables.SU_OUT_END
+priv const OUT: u64 = example.rack.tables.SU_OUT_OUT
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+/// Default controls with RISE 50 (0.1 s) and FALL 25 (0.010 s).
+priv fn io_100ms_10ms() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(SU)
+    example.rack.testkit.set_k(mut io, SU, K_RISE, 50.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 25.0f32)
+    io
+}
+
+/// One sample with TRIG at +10 V, then TRIG back to 0 V (the caller keeps stepping).
+priv fn trigger(mut s: example.rack.mod_su.State, mut io: example.rack.engine.Io) {
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    s.step(mut io)
+    io.v[TRIG] = 0.0f32
+}
+
+priv fn run(mut s: example.rack.mod_su.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+test "su_nothing_patched_cycle_off_outputs_the_offset" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = example.rack.testkit.default_io(SU)
+    s.step(mut io)
+    assert io.o[OUT] == 0.0f32 && io.o[END] == 0.0f32
+    example.rack.testkit.set_k(mut io, SU, K_OFFSET, 40.0f32)       // 5 V · 40 / 100
+    s.step(mut io)
+    assert near(io.o[OUT], 2.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, SU, K_OFFSET, -100.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], -5.0, 1.0e-6)
+    assert io.trace[0] == io.o[OUT]
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32      // ONE SHOT, IDLE, y = 0
+}
+
+test "su_time_taper_1ms_to_10s_and_display_window" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = example.rack.testkit.default_io(SU)
+    // defaults RISE 30, FALL 55: 0.001 · 10000^0.30 = 15.85 ms, 0.001 · 10000^0.55 = 158.5 ms
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.tr, 0.0158489, 1.0e-6)
+    assert example.rack.testkit.approx(s.tf, 0.158489, 1.0e-5)
+    assert near(s.display()[1], 2.0 * (0.0158489 + 0.158489), 1.0e-4)
+    example.rack.testkit.set_k(mut io, SU, K_RISE, 0.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 100.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.tr, 0.001, 1.0e-9)
+    assert example.rack.testkit.approx(s.tf, 10.0, 1.0e-6)
+    assert s.display()[1] == 2.0f32                                  // window limited to 2.0 s
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 0.0f32)
+    s.step(mut io)
+    assert near(s.display()[1], 0.02, 1.0e-6)                        // and to 0.02 s
+    // TIME input: times × 2^(−V); the clamp is 0.0005 … 60 s
+    example.rack.testkit.set_k(mut io, SU, K_RISE, 50.0f32)
+    example.rack.testkit.patch_in(mut io, TIME, 1.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.tr, 0.05, 1.0e-9)
+    io.v[TIME] = -1.0f32
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.tr, 0.2, 1.0e-9)
+    io.v[TIME] = 5.0f32                                               // FALL 0: 0.001 / 32 → 0.0005
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.tf, 0.0005, 1.0e-12)
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 100.0f32)
+    io.v[TIME] = -5.0f32                                              // 10 · 32 → 60
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.tf, 60.0, 1.0e-9)
+}
+
+test "su_one_shot_rise_0_1s_fall_0_01s_linear_10v_peak_and_1ms_end_trigger" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    trigger(mut s, mut io)                       // sample 1 of the rise
+    assert near(io.o[OUT], 10.0 / 4800.0, 1.0e-6)
+    assert s.display()[2] == 1.0f32              // RISE
+    run(mut s, mut io, 2399u64)                  // sample 2400: half way, linear
+    assert near(io.o[OUT], 5.0, 1.0e-3)
+    assert io.o[END] == 0.0f32
+    // the peak (10 V) is reached at sample 4800 ± 1
+    let peak_at = 0u64
+    let n = 2400u64
+    while peak_at == 0u64 && n < 4900u64 {
+        s.step(mut io)
+        n = n + 1u64
+        if io.o[OUT] >= 9.999999f32 { peak_at = n }
+    }
+    assert peak_at >= 4799u64 && peak_at <= 4801u64
+    assert s.display()[2] == 2.0f32              // FALL
+    // fall: 480 samples, half way after 240
+    run(mut s, mut io, 240u64)
+    assert near(io.o[OUT], 5.0, 0.03)
+    // END: one 1 ms pulse (48 samples) starting when the fall completes, 480 ± 1 samples after the peak
+    let end_first = 0u64
+    let end_high = 0u64
+    let out_at_end = 99.0f32
+    let m = 240u64
+    while m < 1000u64 {
+        s.step(mut io)
+        m = m + 1u64
+        if io.o[END] == 10.0f32 {
+            if end_first == 0u64 {
+                end_first = m
+                out_at_end = io.o[OUT]
+            }
+            end_high = end_high + 1u64
+        } else {
+            assert io.o[END] == 0.0f32
+        }
+    }
+    assert end_first >= 479u64 && end_first <= 481u64
+    assert end_high == 48u64
+    assert out_at_end == 0.0f32
+    assert io.o[OUT] == 0.0f32 && s.display()[2] == 0.0f32      // IDLE at 0
+}
+
+test "su_curve_is_shape_p_k_with_k_6_times_curve" {
+    // CURVE +100: k = 6. Rise at p = 0.5: (1 − e^−3) / (1 − e^−6) = 0.952574
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_CURVE, 100.0f32)
+    trigger(mut s, mut io)
+    run(mut s, mut io, 2399u64)
+    assert near(io.o[OUT], 9.52574, 2.0e-3)
+    // fall at p = 0.5: 1 − 0.952574
+    run(mut s, mut io, 2400u64 + 240u64)
+    assert near(io.o[OUT], 0.47426, 0.03)
+    // CURVE −100: k = −6. Rise at p = 0.5: (1 − e^3) / (1 − e^6) = 0.047426
+    let s2 = example.rack.mod_su.State.new(FS)
+    let io2 = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io2, SU, K_CURVE, -100.0f32)
+    trigger(mut s2, mut io2)
+    run(mut s2, mut io2, 2399u64)
+    assert near(io2.o[OUT], 0.47426, 2.0e-3)
+    // CURVE +50: k = 3: (1 − e^−1.5) / (1 − e^−3) = 0.817574
+    let s3 = example.rack.mod_su.State.new(FS)
+    let io3 = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io3, SU, K_CURVE, 50.0f32)
+    trigger(mut s3, mut io3)
+    run(mut s3, mut io3, 2399u64)
+    assert near(io3.o[OUT], 8.17574, 2.0e-3)
+}
+
+test "su_level_scales_the_function_and_offset_adds" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_LEVEL, 30.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_OFFSET, -20.0f32)
+    trigger(mut s, mut io)
+    let hi = -99.0f32
+    let i = 0u64
+    while i < 6000u64 {
+        s.step(mut io)
+        if io.o[OUT] > hi { hi = io.o[OUT] }
+        i = i + 1u64
+    }
+    assert near(hi, 10.0 * 0.3 - 1.0, 1.0e-5)       // 10 V · lv · 1 + of
+    assert near(io.o[OUT], -1.0, 1.0e-6)             // idle: the offset
+}
+
+test "su_cycle_free_runs_with_period_tr_plus_tf_and_is_a_bipolar_lfo_with_offset_minus_100" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_OFFSET, -100.0f32)
+    // no trigger: a lit CYCLE starts the function by itself
+    let lo = 99.0f32
+    let hi = -99.0f32
+    let ends: [u64; 4] = [0u64; 4]
+    let n_ends = 0u64
+    let prev_end = 0.0f32
+    let n = 0u64
+    while n < 4u64 * 5280u64 + 100u64 {
+        s.step(mut io)
+        n = n + 1u64
+        if io.o[OUT] < lo { lo = io.o[OUT] }
+        if io.o[OUT] > hi { hi = io.o[OUT] }
+        if io.o[END] == 10.0f32 && prev_end == 0.0f32 && n_ends < 4u64 {
+            ends[n_ends] = n
+            n_ends = n_ends + 1u64
+        }
+        prev_end = io.o[END]
+    }
+    assert n_ends == 4u64
+    // period = Tr + Tf = 4800 + 480 samples (± 1 for the phase accumulation)
+    let p1 = ends[1] - ends[0]
+    let p2 = ends[2] - ends[1]
+    let p3 = ends[3] - ends[2]
+    assert p1 >= 5279u64 && p1 <= 5281u64
+    assert p2 >= 5279u64 && p2 <= 5281u64
+    assert p3 >= 5279u64 && p3 <= 5281u64
+    assert ends[0] >= 5279u64 && ends[0] <= 5281u64
+    assert near(lo, -5.0, 1.0e-6) && near(hi, 5.0, 1.0e-6)
+    assert s.display()[0] == 1.0f32                  // CYCLE
+}
+
+test "su_cycle_switched_off_completes_the_running_cycle_then_stops_at_zero" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    run(mut s, mut io, 1000u64)                       // in the first rise
+    assert io.o[OUT] > 1.0f32
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 0.0f32)
+    let hi = 0.0f32
+    let end_edges = 0u64
+    let prev_end = 0.0f32
+    let i = 0u64
+    while i < 20000u64 {
+        s.step(mut io)
+        if io.o[OUT] > hi { hi = io.o[OUT] }
+        if io.o[END] == 10.0f32 && prev_end == 0.0f32 { end_edges = end_edges + 1u64 }
+        prev_end = io.o[END]
+        i = i + 1u64
+    }
+    assert near(hi, 10.0, 1.0e-6)                     // the rise was completed
+    assert end_edges == 1u64                          // one fall, then nothing
+    assert io.o[OUT] == 0.0f32 && s.display()[2] == 0.0f32
+    // switching CYCLE on again from IDLE restarts at once
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    s.step(mut io)
+    assert io.o[OUT] > 0.0f32 && s.display()[2] == 1.0f32
+}
+
+test "su_trigger_during_rise_is_ignored_and_during_fall_rises_from_the_current_level" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 50.0f32)        // fall 0.1 s too
+    trigger(mut s, mut io)
+    run(mut s, mut io, 1199u64)                                    // sample 1200: 2.5 V
+    assert near(io.o[OUT], 2.5, 1.0e-3)
+    io.v[TRIG] = 10.0f32                                           // second trigger during RISE
+    s.step(mut io)
+    io.v[TRIG] = 0.0f32
+    assert near(io.o[OUT], 10.0 * 1201.0 / 4800.0, 1.0e-3)         // carries on, no restart
+    run(mut s, mut io, 3599u64 + 1u64)                             // past the peak
+    run(mut s, mut io, 2399u64)                                    // about half of the fall
+    let level = io.o[OUT].to_f64()
+    assert level > 4.9 && level < 5.1
+    io.v[TRIG] = 10.0f32                                           // trigger during FALL
+    s.step(mut io)
+    io.v[TRIG] = 0.0f32
+    assert s.display()[2] == 1.0f32
+    // from the level L it climbs (1 − L) over the FULL rise time: half way after 2400 samples
+    run(mut s, mut io, 2399u64)
+    let l = level / 10.0
+    assert near(io.o[OUT], 10.0 * (l + (1.0 - l) * 0.5), 5.0e-3)
+    // and reaches the peak 4800 samples after the retrigger, not earlier
+    run(mut s, mut io, 2300u64)
+    assert io.o[OUT] < 9.999f32
+    run(mut s, mut io, 101u64)
+    assert s.display()[2] == 2.0f32
+}
+
+test "su_trig_is_a_schmitt_trigger_2v_up_1v_down" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.patch_in(mut io, TRIG, 1.9f32)
+    s.step(mut io)
+    assert s.display()[2] == 0.0f32                 // 1.9 V: no start
+    io.v[TRIG] = 2.1f32
+    s.step(mut io)
+    assert s.display()[2] == 1.0f32                 // above 2.0 V: start
+    // let it finish; the gate stays at 2.1 V, then dips to 1.5 V (not below 1.0 V) and returns
+    run(mut s, mut io, 6000u64)
+    assert s.display()[2] == 0.0f32
+    io.v[TRIG] = 1.5f32
+    s.step(mut io)
+    io.v[TRIG] = 2.1f32
+    s.step(mut io)
+    assert s.display()[2] == 0.0f32                 // no new edge without going below 1.0 V
+    io.v[TRIG] = 0.9f32
+    s.step(mut io)
+    io.v[TRIG] = 2.1f32
+    s.step(mut io)
+    assert s.display()[2] == 1.0f32
+}
+
+test "su_slew_linear_10v_takes_t_with_separate_rise_and_fall_and_end_gate_1mv" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    // plugging IN starts settled at the input voltage
+    example.rack.testkit.patch_in(mut io, IN, 3.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 3.0, 1.0e-6)
+    assert io.o[END] == 10.0f32
+    assert s.display()[0] == 2.0f32                  // SLEW
+    // +5 V step: 10 V per Tr = 0.1 s → 5 V in 2400 samples
+    io.v[IN] = 8.0f32
+    s.step(mut io)
+    assert near(io.o[OUT], 3.0 + 10.0 / 4800.0, 1.0e-6)
+    assert io.o[END] == 0.0f32
+    run(mut s, mut io, 1199u64)
+    assert near(io.o[OUT], 5.5, 1.0e-4)
+    run(mut s, mut io, 1198u64)                      // 2398 samples: 2 steps short, 4.2 mV away
+    assert io.o[END] == 0.0f32
+    run(mut s, mut io, 3u64)
+    assert near(io.o[OUT], 8.0, 1.0e-6)
+    assert io.o[END] == 10.0f32
+    // −10 V step: 10 V per Tf = 0.010 s → 480 samples
+    io.v[IN] = -2.0f32
+    run(mut s, mut io, 240u64)
+    assert near(io.o[OUT], 3.0, 1.0e-4)
+    assert io.o[END] == 0.0f32
+    run(mut s, mut io, 241u64)
+    assert near(io.o[OUT], -2.0, 1.0e-6)
+    assert io.o[END] == 10.0f32
+    assert near(io.trace[0], -2.0, 1.0e-6)
+}
+
+test "su_slew_exponential_covers_95_percent_in_t_and_the_curve_sign_is_ignored" {
+    // |CURVE| = 100: one-pole with time constant T / 3; after T: 1 − e^−3 = 0.950213 of the step
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_CURVE, -100.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    s.step(mut io)
+    io.v[IN] = 10.0f32
+    run(mut s, mut io, 4800u64)
+    assert near(io.o[OUT], 9.50213, 1.0e-4)
+    assert io.o[END] == 0.0f32                       // never exactly there; 1 mV window not reached yet
+    let s2 = example.rack.mod_su.State.new(FS)
+    let io2 = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io2, SU, K_CURVE, 100.0f32)
+    example.rack.testkit.patch_in(mut io2, IN, 0.0f32)
+    s2.step(mut io2)
+    io2.v[IN] = 10.0f32
+    run(mut s2, mut io2, 4800u64)
+    assert io2.o[OUT] == io.o[OUT]
+    // it does reach the 1 mV window eventually (ln(10 / 0.001) / 3 = 3.07 T)
+    run(mut s, mut io, 3u64 * 4800u64)
+    assert io.o[END] == 10.0f32
+    // CURVE 50: first step = 0.5 · linear + 0.5 · exponential
+    let s3 = example.rack.mod_su.State.new(FS)
+    let io3 = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io3, SU, K_CURVE, 50.0f32)
+    example.rack.testkit.patch_in(mut io3, IN, 0.0f32)
+    s3.step(mut io3)
+    io3.v[IN] = 10.0f32
+    s3.step(mut io3)
+    let dl = 10.0 / 4800.0
+    let de = 10.0 * (1.0 - std.f64.exp(-3.0 / 4800.0))
+    assert near(io3.o[OUT], 0.5 * dl + 0.5 * de, 1.0e-7)
+}
+
+test "su_slew_level_is_unity_gain_at_100_offset_adds_and_trig_cycle_are_ignored" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_LEVEL, 50.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_OFFSET, 20.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 4.0f32)
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    run(mut s, mut io, 500u64)
+    assert near(io.o[OUT], 0.5 * 4.0 + 1.0, 1.0e-6)      // lv · ys + of; no function on top
+    assert io.o[END] == 10.0f32
+    assert s.display()[0] == 2.0f32 && s.display()[2] == 0.0f32
+}
+
+test "su_unplugging_in_returns_to_function_mode_at_zero_and_a_lit_cycle_restarts" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    run(mut s, mut io, 3000u64)                          // cycling, mid rise
+    assert io.o[OUT] > 5.0f32
+    example.rack.testkit.patch_in(mut io, IN, -3.0f32)   // slew mode
+    run(mut s, mut io, 100u64)
+    assert near(io.o[OUT], -3.0, 1.0e-6)
+    // unplug: IDLE at 0, and the lit CYCLE starts a new rise in the same sample
+    io.in_mask = 0u32
+    io.v[IN] = 0.0f32
+    s.step(mut io)
+    assert near(io.o[OUT], 10.0 / 4800.0, 1.0e-6)
+    assert s.display()[0] == 1.0f32 && s.display()[2] == 1.0f32
+    // with CYCLE off and TRIG held high across the unplug there is no start (no new edge)
+    let s2 = example.rack.mod_su.State.new(FS)
+    let io2 = io_100ms_10ms()
+    example.rack.testkit.patch_in(mut io2, IN, 2.0f32)
+    example.rack.testkit.patch_in(mut io2, TRIG, 10.0f32)
+    run(mut s2, mut io2, 10u64)
+    io2.in_mask = 1u32 << TRIG.to_u32()
+    io2.v[IN] = 0.0f32
+    run(mut s2, mut io2, 10u64)
+    assert io2.o[OUT] == 0.0f32 && s2.display()[2] == 0.0f32
+}
+
+test "su_slew_at_minimum_times_is_close_to_a_pass_through" {
+    // RISE and FALL at 0: 1 ms per 10 V = 0.2083 V per sample at 48 kHz
+    let s = example.rack.mod_su.State.new(FS)
+    let io = example.rack.testkit.default_io(SU)
+    example.rack.testkit.set_k(mut io, SU, K_RISE, 0.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    s.step(mut io)
+    io.v[IN] = 10.0f32
+    s.step(mut io)
+    assert near(io.o[OUT], 10.0 / 48.0, 1.0e-6)
+    run(mut s, mut io, 47u64)
+    assert near(io.o[OUT], 10.0, 1.0e-5)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_su.State, mut io: example.rack.engine.Io, n: u64) -> (f32, bool) {
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u64
+    while i < n {
+        // an audio-rate square on IN / TRIG and a slow TIME sweep
+        let sq = if (i / 37u64) % 2u64 == 0u64 { 10.0f32 } else { -10.0f32 }
+        io.v[IN] = sq
+        io.v[TRIG] = sq
+        io.v[TIME] = (5.0 * std.f64.sin(i.to_f64() * 0.001)).to_f32()
+        s.step(mut io)
+        let o = io.o[OUT]
+        if !example.rack.testkit.is_finite(o) || !example.rack.testkit.is_finite(io.o[END]) { ok = false }
+        if std.f32.abs(o) > peak { peak = std.f32.abs(o) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+test "su_extreme_settings_stay_finite_and_bounded_without_allocating" {
+    // function mode: fastest times, CURVE and LEVEL at the stops, OFFSET +100, CYCLE on
+    let s = example.rack.mod_su.State.new(FS)
+    let io = example.rack.testkit.default_io(SU)
+    example.rack.testkit.set_k(mut io, SU, K_RISE, 0.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 0.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_CURVE, 100.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_OFFSET, 100.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    io.in_mask = (1u32 << TRIG.to_u32()) | (1u32 << TIME.to_u32())
+    let (peak, ok) = run_budget0(mut s, mut io, 96000u64)
+    assert ok
+    assert peak <= 15.0001f32 && peak > 14.9f32          // 10 V · 1 + 5 V (the engine limits to ±12 V)
+    // slew mode with the same settings and a ±10 V square at 650 Hz
+    io.in_mask = io.in_mask | (1u32 << IN.to_u32())
+    example.rack.testkit.set_k(mut io, SU, K_CURVE, -100.0f32)
+    let (peak2, ok2) = run_budget0(mut s, mut io, 96000u64)
+    assert ok2
+    assert peak2 <= 15.0001f32
+    // slowest times
+    example.rack.testkit.set_k(mut io, SU, K_RISE, 100.0f32)
+    example.rack.testkit.set_k(mut io, SU, K_FALL, 100.0f32)
+    let (peak3, ok3) = run_budget0(mut s, mut io, 48000u64)
+    assert ok3 && peak3 <= 15.0001f32
+}
+
+test "su_reset_returns_to_the_initial_state" {
+    let s = example.rack.mod_su.State.new(FS)
+    let io = io_100ms_10ms()
+    example.rack.testkit.set_k(mut io, SU, K_CYC, 1.0f32)
+    run(mut s, mut io, 3000u64)
+    s.reset(7u32)
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+    assert s.y == 0.0 && s.p == 0.0 && s.ys == 0.0 && !s.sm && !s.cp
+    // and behaves like a fresh module
+    let fresh = example.rack.mod_su.State.new(FS)
+    let io_a = io_100ms_10ms()
+    let io_b = io_100ms_10ms()
+    trigger(mut s, mut io_a)
+    trigger(mut fresh, mut io_b)
+    let i = 0u64
+    while i < 6000u64 {
+        s.step(mut io_a)
+        fresh.step(mut io_b)
+        assert io_a.o[OUT] == io_b.o[OUT] && io_a.o[END] == io_b.o[END]
+        i = i + 1u64
+    }
+}

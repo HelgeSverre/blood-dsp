@@ -1,0 +1,841 @@
+namespace example.rack.mod_pl_tests
+
+// MACRO OSC (PLATELET) against docs/design/rack/modules-core.md § PLATELET.
+// Amplitudes: OUT = 5 V · G · env · y; at the default LEVEL 80 % and in drone mode that is 4 V · y.
+
+priv const PL: u64 = example.rack.tables.M_PL
+priv const OUT: u64 = example.rack.tables.PL_OUT_OUT
+priv const AUX: u64 = example.rack.tables.PL_OUT_AUX
+priv const VOCT: u64 = example.rack.tables.PL_IN_VOCT
+priv const TRIG: u64 = example.rack.tables.PL_IN_TRIG
+priv const LVL: u64 = example.rack.tables.PL_IN_LVL
+priv const DENS: u64 = example.rack.tables.PL_K_DENS
+priv const COL: u64 = example.rack.tables.PL_K_COL
+priv const FLOW: u64 = example.rack.tables.PL_K_FLOW
+priv const LEVEL: u64 = example.rack.tables.PL_K_LEVEL
+priv const DECAY: u64 = example.rack.tables.PL_K_DECAY
+priv const FM: u64 = example.rack.tables.PL_K_FM
+priv const SUB: u64 = example.rack.tables.PL_K_SUB
+priv const ENG: u64 = example.rack.tables.PL_K_ENG
+priv const FS: f64 = 48000.0
+priv const C4: f64 = 261.626
+priv const TAU: f64 = example.rack.dsp.TAU
+priv const PI: f64 = example.rack.dsp.PI
+
+priv fn near(a: f64, b: f64, rel: f64) -> bool {
+    std.f64.abs(a - b) <= rel * std.f64.abs(b)
+}
+
+priv fn set(mut io: example.rack.engine.Io, k: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, PL, k, v)
+}
+
+/// Default controls with the given engine index and macros a, b, c (0 … 1).
+priv fn io_eng(eng: i32, a: f64, b: f64, c: f64) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(PL)
+    set(mut io, ENG, eng.to_f32())
+    set(mut io, DENS, (100.0 * a).to_f32())
+    set(mut io, COL, (100.0 * b).to_f32())
+    set(mut io, FLOW, (100.0 * c).to_f32())
+    io
+}
+
+priv fn run(mut s: example.rack.mod_pl.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+/// Skips `skip` samples, then records `n` samples of output `jack`.
+priv fn record(mut s: example.rack.mod_pl.State, mut io: example.rack.engine.Io, jack: u64, skip: u64, n: u64) -> Vec<f32> {
+    run(mut s, mut io, skip)
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        xs[i] = io.o[jack]
+        i = i + 1u64
+    }
+    xs
+}
+
+/// One second of OUT of a fresh module (after 0.1 s).
+priv fn render(mut io: example.rack.engine.Io) -> Vec<f32> {
+    let s = example.rack.mod_pl.State.new(FS)
+    record(mut s, mut io, OUT, 4800u64, 48000u64)
+}
+
+priv fn amp(xs: [f32], freq: f64) -> f64 {
+    example.rack.testkit.tone_amplitude(xs, freq, FS)
+}
+
+/// The memoryless engines as functions of the master phase, written from the spec text.
+priv fn ideal(eng: i32, a: f64, b: f64, c: f64, f0: f64, phi: f64) -> f64 {
+    if eng == example.rack.mod_pl.ENG_FOLDED {
+        let x = std.f64.sin(TAU * phi) + a * std.f64.sin(TAU * example.rack.dsp.frac(2.0 * phi) + PI * c)
+        return std.f64.sin(0.5 * PI * (1.0 + 5.0 * b) * x)
+    }
+    if eng == example.rack.mod_pl.ENG_FM {
+        // integer ratio R = 2 (a = 0.4) and no feedback: the modulator phase is frac(2φ)
+        return std.f64.sin(TAU * phi + 6.0 * b * b * std.f64.sin(TAU * 2.0 * phi))
+    }
+    // THROAT
+    let f1s: [f64; 5] = [730.0, 530.0, 270.0, 570.0, 300.0]
+    let f2s: [f64; 5] = [1090.0, 1840.0, 2290.0, 840.0, 870.0]
+    let v = 4.0 * b
+    let i = std.f64.floor(std.f64.min(v, 3.999)).to_u64()
+    let t = v - i.to_f64()
+    let f1 = f1s[i] + t * (f1s[i + 1u64] - f1s[i])
+    let f2 = f2s[i] + t * (f2s[i + 1u64] - f2s[i])
+    let win = std.f64.pow(1.0 - phi, 1.0 + 4.0 * a)
+    let burst = 0.6 * std.f64.sin(TAU * f1 * phi / f0) + 0.4 * std.f64.sin(TAU * f2 * phi / f0)
+    (1.0 - 0.5 * c) * win * burst + 0.5 * c * std.f64.sin(TAU * phi)
+}
+
+/// Amplitude of harmonic `h` of `ideal` (Fourier series over one period, 4096 points).
+priv fn ideal_harmonic(eng: i32, a: f64, b: f64, c: f64, f0: f64, h: u64) -> f64 {
+    let n = 4096u64
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < n {
+        let phi = i.to_f64() / n.to_f64()
+        let y = ideal(eng, a, b, c, f0, phi)
+        re = re + y * std.f64.cos(TAU * h.to_f64() * phi)
+        im = im + y * std.f64.sin(TAU * h.to_f64() * phi)
+        i = i + 1u64
+    }
+    2.0 * std.f64.sqrt(re * re + im * im) / n.to_f64()
+}
+
+/// Compares harmonics 1 … `hmax` of a rendered memoryless engine with the spec formula (4 V scale).
+priv fn harmonics_match(eng: i32, a: f64, b: f64, c: f64, hmax: u64) -> bool {
+    let io = io_eng(eng, a, b, c)
+    let xs = render(mut io)
+    let af = io.u[DENS].to_f64()
+    let bf = io.u[COL].to_f64()
+    let cf = io.u[FLOW].to_f64()
+    let ok = true
+    let h = 1u64
+    while h <= hmax {
+        let want = 4.0 * ideal_harmonic(eng, af, bf, cf, C4, h)
+        let got = amp(xs.view_of(), h.to_f64() * C4)
+        if std.f64.abs(got - want) > 0.01 * want + 0.01 { ok = false }
+        h = h + 1u64
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// Common part: pitch, gain, sub oscillator, envelope, fades
+// ---------------------------------------------------------------------------------------------
+
+test "pl_drone_at_c4_with_sub_sine_one_octave_below_on_aux" {
+    // IRON FM with COLOUR 0 is a pure sine: OUT = 5 · 0.8 · sin, AUX = 5 · 0.8 · sub sine at f0 / 2.
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(2i32, 0.4, 0.0, 0.0)
+    let out = Vec.filled<f32>(48000u64, 0.0f32)
+    let aux = Vec.filled<f32>(48000u64, 0.0f32)
+    run(mut s, mut io, 4800u64)
+    let i = 0u64
+    while i < 48000u64 {
+        s.step(mut io)
+        out[i] = io.o[OUT]
+        aux[i] = io.o[AUX]
+        assert io.trace[0] == io.o[OUT]
+        i = i + 1u64
+    }
+    assert near(amp(out.view_of(), C4), 4.0, 0.005)
+    assert near(amp(aux.view_of(), C4 / 2.0), 4.0, 0.005)
+    assert amp(out.view_of(), C4 / 2.0) < 0.01 && amp(aux.view_of(), C4) < 0.01
+    assert example.rack.testkit.peak(out.view_of()) <= 4.01f32
+    let d = s.display()
+    assert near(d[0].to_f64(), C4, 1.0e-5) && d[1] == 2.0f32 && d[2] == 1.0f32 && near(d[3].to_f64(), 0.8, 1.0e-6)
+    // 1 V/octave and the FREQ knob in semitones
+    example.rack.testkit.patch_in(mut io, VOCT, 1.0f32)
+    let up = record(mut s, mut io, OUT, 4800u64, 48000u64)
+    assert near(amp(up.view_of(), 2.0 * C4), 4.0, 0.005)
+    set(mut io, example.rack.tables.PL_K_FREQ, -24.0f32)
+    let down = record(mut s, mut io, OUT, 4800u64, 48000u64)
+    assert near(amp(down.view_of(), C4 / 2.0), 4.0, 0.005)
+    assert near(s.f0, C4 / 2.0, 1.0e-9)
+}
+
+test "pl_pitch_is_clamped_to_8_hz_and_0_2_fs_and_pluck_to_20_hz" {
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = example.rack.testkit.default_io(PL)
+    example.rack.testkit.patch_in(mut io, VOCT, -10.0f32)
+    s.step(mut io)
+    assert near(s.f0, 8.0, 1.0e-12)
+    set(mut io, ENG, 7.0f32)
+    s.step(mut io)
+    assert near(s.f0, 20.0, 1.0e-12)
+    example.rack.testkit.patch_in(mut io, VOCT, 10.0f32)
+    s.step(mut io)
+    assert near(s.f0, 9600.0, 1.0e-12)                       // 0.2 · fs
+    let hi = example.rack.mod_pl.State.new(96000.0)
+    hi.step(mut io)
+    assert near(hi.f0, 10000.0, 1.0e-12)                     // min(10 kHz, 0.2 · fs)
+}
+
+test "pl_level_knob_level_cv_and_sub_mix" {
+    // LEVEL CV is multiplicative: G = u(level) · clamp(V / 10, 0, 1)
+    let io = io_eng(2i32, 0.4, 0.0, 0.0)
+    example.rack.testkit.patch_in(mut io, LVL, 5.0f32)
+    let half = render(mut io)
+    assert near(amp(half.view_of(), C4), 2.0, 0.005)
+    example.rack.testkit.patch_in(mut io, LVL, 12.0f32)
+    let full = render(mut io)
+    assert near(amp(full.view_of(), C4), 4.0, 0.005)        // limited to the LEVEL knob value
+    example.rack.testkit.patch_in(mut io, LVL, -2.0f32)
+    let off = render(mut io)
+    assert example.rack.testkit.peak(off.view_of()) == 0.0f32
+    // LEVEL 100 %: ±5 V nominal
+    let io2 = io_eng(2i32, 0.4, 0.0, 0.0)
+    set(mut io2, LEVEL, 100.0f32)
+    let loud = render(mut io2)
+    assert near(amp(loud.view_of(), C4), 5.0, 0.005)
+    // SUB: OUT = (1 − 0.5 · sb) · engine + 0.5 · sb · sub sine; AUX is independent of the SUB knob
+    set(mut io2, SUB, 100.0f32)
+    let s = example.rack.mod_pl.State.new(FS)
+    let out = Vec.filled<f32>(48000u64, 0.0f32)
+    let aux = Vec.filled<f32>(48000u64, 0.0f32)
+    run(mut s, mut io2, 4800u64)
+    let i = 0u64
+    while i < 48000u64 {
+        s.step(mut io2)
+        out[i] = io2.o[OUT]
+        aux[i] = io2.o[AUX]
+        i = i + 1u64
+    }
+    assert near(amp(out.view_of(), C4), 2.5, 0.005)
+    assert near(amp(out.view_of(), C4 / 2.0), 2.5, 0.005)
+    assert near(amp(aux.view_of(), C4 / 2.0), 5.0, 0.005)
+    set(mut io2, SUB, 40.0f32)
+    let mixed = render(mut io2)
+    assert near(amp(mixed.view_of(), C4), 5.0 * 0.8, 0.005)
+    assert near(amp(mixed.view_of(), C4 / 2.0), 5.0 * 0.2, 0.005)
+}
+
+test "pl_common_chain_matches_a_sample_exact_reference_of_iron_fm_with_feedback_fm_and_sub" {
+    // Independent transcription of Algorithm step 7 (sub oscillator, linear FM, engine 3, mix)
+    // and step 8 (S9 decimator) for a = 0.7 (ratio 3.5), feedback, β = 0.5 and SUB 30 %.
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(2i32, 0.7, 0.6, 0.8)
+    set(mut io, FM, 50.0f32)
+    set(mut io, SUB, 30.0f32)
+    let b = io.u[COL].to_f64()
+    let c = io.u[FLOW].to_f64()
+    let beta = io.u[FM].to_f64()
+    let sb = io.u[SUB].to_f64()
+    let g = io.u[LEVEL].to_f64()
+    let fs2 = 2.0 * FS
+    let dec = example.rack.dsp.Decim2.new()
+    let dec_aux = example.rack.dsp.Decim2.new()
+    let phi = 0.0
+    let phis = 0.0
+    let phim = 0.0
+    let m1 = 0.0
+    let m2 = 0.0
+    let i = 0u32
+    while i < 6000u32 {
+        let sub: [f64; 2] = [0.0; 2]
+        let ys: [f64; 2] = [0.0; 2]
+        let k = 0u64
+        while k < 2u64 {
+            let s_sub = std.f64.sin(TAU * phis)
+            phis = example.rack.dsp.frac(phis + 0.5 * C4 / fs2)
+            let inc = (C4 / fs2) * (1.0 + beta * s_sub)
+            let m = std.f64.sin(TAU * phim + 1.5 * c * 0.5 * (m1 + m2))
+            m2 = m1
+            m1 = m
+            let y = std.f64.sin(TAU * phi + 6.0 * b * b * m)
+            phim = example.rack.dsp.frac(phim + 3.5 * inc)
+            phi = example.rack.dsp.frac(phi + inc)
+            sub[k] = 5.0 * g * s_sub
+            ys[k] = 5.0 * g * ((1.0 - 0.5 * sb) * y + 0.5 * sb * s_sub)
+            k = k + 1u64
+        }
+        let want = dec.push2(ys[0], ys[1])
+        let want_aux = dec_aux.push2(sub[0], sub[1])
+        s.step(mut io)
+        assert example.rack.testkit.approx(io.o[OUT].to_f64(), want, 1.0e-5)
+        assert example.rack.testkit.approx(io.o[AUX].to_f64(), want_aux, 1.0e-5)
+        i = i + 1u32
+    }
+    assert s.ratio == 3.5
+}
+
+test "pl_linear_fm_keeps_the_mean_frequency_and_never_runs_backwards" {
+    // β = 1: the instantaneous frequency swings between 0 and 2 · f0 at f0 / 2
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(2i32, 0.4, 0.0, 0.0)
+    set(mut io, FM, 100.0f32)
+    let wraps = 0u64
+    let prev = s.phi
+    let max_step = 0.0
+    let min_step = 1.0
+    let i = 0u64
+    while i < 96000u64 {
+        s.step(mut io)
+        let d = example.rack.dsp.frac(s.phi - prev)
+        if d > max_step { max_step = d }
+        if d < min_step { min_step = d }
+        if s.phi < prev { wraps = wraps + 1u64 }
+        prev = s.phi
+        i = i + 1u64
+    }
+    assert near((wraps.to_f64() + s.phi) / 2.0, C4, 0.002)
+    // per sample (two subsamples): between about 0 and 2 · f0 / fs
+    assert min_step >= 0.0 && min_step < 0.1 * C4 / FS
+    assert max_step <= 2.0 * C4 / FS + 1.0e-12 && max_step > 1.95 * C4 / FS
+}
+
+test "pl_trig_cable_enables_the_decay_envelope_1_ms_attack_and_tau_from_decay" {
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(2i32, 0.4, 0.0, 0.0)
+    // TRIG patched, no trigger yet: silence (the drone fades out with the 5 ms cross-fade)
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    run(mut s, mut io, 240u64)
+    assert near(s.em, std.f64.exp(-1.0), 1.0e-6)             // em: 5 ms time constant
+    let quiet = record(mut s, mut io, OUT, 9600u64, 2400u64)
+    assert example.rack.testkit.peak(quiet.view_of()) < 1.0e-6f32
+    assert s.est == example.rack.mod_pl.EST_IDLE && s.env == 0.0
+    // trigger: linear attack of 1 ms (48 samples), then DECAY
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    run(mut s, mut io, 24u64)
+    assert s.est == example.rack.mod_pl.EST_ATTACK && near(s.env, 0.5, 1.0e-9)
+    run(mut s, mut io, 25u64)
+    assert s.est == example.rack.mod_pl.EST_DECAY && s.env > 0.999
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    // DECAY 50 %: τ_d = 0.005 · 800^0.5 = 0.141421 s = 6788.2 samples
+    let e0 = s.env
+    run(mut s, mut io, 6788u64)
+    assert near(s.env / e0, std.f64.exp(-1.0), 1.0e-3)
+    // the envelope mix follows through its 5 ms smoother: em = env / (1 − 240 / 6788.2) in the tail
+    assert near(s.em, s.env / (1.0 - 240.0 / 6788.2), 0.01)
+    assert near(s.display()[2].to_f64(), s.em, 1.0e-6)
+    // a trigger during DECAY restarts the attack from the current level
+    let before = s.env
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    s.step(mut io)
+    assert s.est == example.rack.mod_pl.EST_ATTACK && near(s.env, before + 1.0 / 48.0, 1.0e-9)
+    run(mut s, mut io, 60u64)
+    // DECAY 0 %: τ_d = 5 ms; below 1e−5 the envelope stops (after 5 ms · ln(1e5) = 57.6 ms)
+    set(mut io, DECAY, 0.0f32)
+    let e1 = s.env
+    run(mut s, mut io, 240u64)
+    assert near(s.env / e1, std.f64.exp(-1.0), 1.0e-6)
+    run(mut s, mut io, 2800u64)
+    assert s.est == example.rack.mod_pl.EST_IDLE && s.env == 0.0
+    // DECAY 100 %: τ_d = 4 s
+    set(mut io, DECAY, 100.0f32)
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    run(mut s, mut io, 60u64)
+    let e2 = s.env
+    run(mut s, mut io, 19200u64)
+    assert near(s.env / e2, std.f64.exp(-0.1), 1.0e-6)
+    // the sound follows the envelope: 0.4 s into a 4 s decay the sine is at about 4 V · e^−0.1
+    let ring = record(mut s, mut io, OUT, 0u64, 960u64)
+    assert example.rack.testkit.peak(ring.view_of()) > 3.2f32 && example.rack.testkit.peak(ring.view_of()) < 3.8f32
+}
+
+test "pl_unpatching_trig_crossfades_back_to_the_drone_in_5_ms" {
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(2i32, 0.4, 0.0, 0.0)
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    run(mut s, mut io, 24000u64)
+    assert s.em < 1.0e-12
+    io.in_mask = 0u32
+    run(mut s, mut io, 240u64)
+    assert near(s.em, 1.0 - std.f64.exp(-1.0), 1.0e-6)
+    run(mut s, mut io, 4800u64)
+    assert near(s.em, 1.0, 1.0e-6)
+    // DECAY has no effect on the drone
+    set(mut io, DECAY, 0.0f32)
+    let xs = record(mut s, mut io, OUT, 4800u64, 48000u64)
+    assert near(amp(xs.view_of(), C4), 4.0, 0.005)
+}
+
+test "pl_engine_change_fades_in_over_5_ms_and_keeps_the_phases" {
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(2i32, 0.4, 0.0, 0.0)
+    // the first sample initialises the engine without a fade (fi = 1 is the initial state)
+    s.step(mut io)
+    assert s.fi == 1.0 && s.eng == 2i32
+    run(mut s, mut io, 999u64)
+    let phi = s.phi
+    let phis = s.phis
+    set(mut io, ENG, 1.0f32)
+    s.step(mut io)
+    assert near(s.fi, 1.0 / 240.0, 1.0e-9)                    // 5 ms linear fade-in
+    assert s.eng == 1i32 && s.display()[1] == 1.0f32
+    assert example.rack.testkit.approx(s.phi, example.rack.dsp.frac(phi + C4 / FS), 1.0e-9)
+    assert example.rack.testkit.approx(s.phis, example.rack.dsp.frac(phis + 0.5 * C4 / FS), 1.0e-9)
+    run(mut s, mut io, 119u64)
+    assert near(s.fi, 0.5, 1.0e-9)
+    assert near(s.display()[2].to_f64(), 0.5, 1.0e-6)
+    run(mut s, mut io, 121u64)
+    assert s.fi == 1.0
+    // the stepper is clamped to 0 … 7
+    io.k[ENG] = 9.0f32
+    s.step(mut io)
+    assert s.eng == 7i32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engines
+// ---------------------------------------------------------------------------------------------
+
+test "pl_engine_1_twin_saw_detune_crossfade_and_phase_offset" {
+    // a = 0, c = 0, b = 0: two identical saws = one falling saw, harmonics 2 / (π · h)
+    let io = io_eng(0i32, 0.0, 0.0, 0.0)
+    let saw = render(mut io)
+    assert near(amp(saw.view_of(), C4), 4.0 * 2.0 / PI, 0.005)
+    assert near(amp(saw.view_of(), 2.0 * C4), 4.0 * 1.0 / PI, 0.005)
+    assert near(amp(saw.view_of(), 3.0 * C4), 4.0 * 2.0 / (3.0 * PI), 0.005)
+    // b = 1: square wave, odd harmonics 4 / (π · h), no even harmonics
+    let io_sq = io_eng(0i32, 0.0, 1.0, 0.0)
+    let sq = render(mut io_sq)
+    assert near(amp(sq.view_of(), C4), 4.0 * 4.0 / PI, 0.005)
+    assert near(amp(sq.view_of(), 3.0 * C4), 4.0 * 4.0 / (3.0 * PI), 0.005)
+    assert amp(sq.view_of(), 2.0 * C4) < 0.01
+    // b = 0.5: half of each
+    let io_mix = io_eng(0i32, 0.0, 0.5, 0.0)
+    let mix = render(mut io_mix)
+    assert near(amp(mix.view_of(), C4), 4.0 * (0.5 * 2.0 / PI + 0.5 * 4.0 / PI), 0.005)
+    // c = 0.5: the second saw is half a cycle late, the odd harmonics cancel
+    let io_ph = io_eng(0i32, 0.0, 0.0, 0.5)
+    let ph = render(mut io_ph)
+    assert amp(ph.view_of(), C4) < 0.01
+    assert near(amp(ph.view_of(), 2.0 * C4), 4.0 * 1.0 / PI, 0.005)
+    // a = 1: detune 1200 · a³ = 1200 cents, the second saw is one octave up
+    let io_oct = io_eng(0i32, 1.0, 0.0, 0.0)
+    let oct = render(mut io_oct)
+    assert near(amp(oct.view_of(), C4), 4.0 * 0.5 * 2.0 / PI, 0.005)
+    assert near(amp(oct.view_of(), 2.0 * C4), 4.0 * 0.5 * (1.0 / PI + 2.0 / PI), 0.005)
+    // a = 0.5: 1200 · 0.125 = 150 cents
+    let io_det = io_eng(0i32, 0.5, 0.0, 0.0)
+    let det = render(mut io_det)
+    assert near(amp(det.view_of(), C4 * std.f64.exp2(0.125)), 4.0 * 0.5 * 2.0 / PI, 0.02)
+    assert near(amp(det.view_of(), C4), 4.0 * 0.5 * 2.0 / PI, 0.02)
+}
+
+test "pl_twin_saw_alias_is_60_db_below_the_fundamental_at_c7" {
+    // C7 (2093 Hz): harmonic 20 lies at 41.86 kHz and would fold to 6.14 kHz at fs.
+    // polyBLEP at 2 · fs plus the S9 decimator must keep it 60 dB below the fundamental.
+    let io = io_eng(0i32, 0.0, 0.0, 0.0)
+    example.rack.testkit.patch_in(mut io, VOCT, 3.0f32)
+    let xs = render(mut io)
+    let f0 = C4 * 8.0
+    let fund = amp(xs.view_of(), f0)
+    assert near(fund, 4.0 * 2.0 / PI, 0.01)
+    assert amp(xs.view_of(), FS - 20.0 * f0) < 0.001 * fund
+    assert amp(xs.view_of(), FS - 19.0 * f0) < 0.001 * fund
+}
+
+test "pl_engine_2_folded_matches_the_sine_folder_formula" {
+    // a = 0, b = 0: y = sin(π/2 · sin θ); fundamental 2 · J1(π/2) = 1.13365, no even harmonics
+    let io = io_eng(1i32, 0.0, 0.0, 0.0)
+    let xs = render(mut io)
+    assert near(amp(xs.view_of(), C4), 4.0 * 1.13365, 0.005)
+    assert amp(xs.view_of(), 2.0 * C4) < 0.01
+    assert near(amp(xs.view_of(), 3.0 * C4), 4.0 * ideal_harmonic(1i32, 0.0, 0.0, 0.0, C4, 3u64), 0.02)
+    // second harmonic amount, fold gain and harmonic phase
+    assert harmonics_match(1i32, 0.5, 0.5, 0.3, 16u64)
+    assert harmonics_match(1i32, 1.0, 1.0, 1.0, 16u64)
+    assert harmonics_match(1i32, 0.4, 0.55, 0.0, 16u64)
+}
+
+test "pl_engine_3_iron_fm_ratio_steps_and_index" {
+    // ratio table by a, floor(min(8a, 7))
+    let s = example.rack.mod_pl.State.new(FS)
+    let k = 0u64
+    while k < 8u64 {
+        let io = io_eng(2i32, (k.to_f64() + 0.5) / 8.0, 0.5, 0.0)
+        s.step(mut io)
+        assert s.ratio == example.rack.mod_pl.RATIOS[k]
+        k = k + 1u64
+    }
+    let top = io_eng(2i32, 1.0, 0.5, 0.0)
+    s.step(mut top)
+    assert s.ratio == 7.0
+    assert example.rack.mod_pl.RATIOS[0] == 0.5 && example.rack.mod_pl.RATIOS[2] == 1.414 && example.rack.mod_pl.RATIOS[5] == 3.5
+    // default DENSITY 40 → ratio 2; index 6 · b²: spectrum of sin(θ + I · sin 2θ)
+    assert harmonics_match(2i32, 0.4, 0.55, 0.0, 14u64)
+    assert harmonics_match(2i32, 0.4, 1.0, 0.0, 20u64)
+    // b = 0.5, I = 1.5: fundamental J0 + J1 = 0.5118 + 0.5579, third harmonic J1 − J2 = 0.5579 − 0.2321
+    let io = io_eng(2i32, 0.4, 0.5, 0.0)
+    let xs = render(mut io)
+    assert near(amp(xs.view_of(), C4), 4.0 * (0.51183 + 0.55794), 0.005)
+    assert near(amp(xs.view_of(), 3.0 * C4), 4.0 * (0.55794 - 0.23209), 0.005)
+    // ratio 0.5 (a = 0): side bands at f0 ± n · f0 / 2; the ones below 0 Hz fold back
+    // (1.5 f0: J1 + J5, 0.5 f0: J1 − J3, f0: J0 − J4 with J3 = 0.06096, J4 = 0.01180, J5 = 0.00180)
+    let io_half = io_eng(2i32, 0.0, 0.5, 0.0)
+    let lo = render(mut io_half)
+    assert near(amp(lo.view_of(), 1.5 * C4), 4.0 * (0.55794 + 0.00180), 0.005)
+    assert near(amp(lo.view_of(), 0.5 * C4), 4.0 * (0.55794 - 0.06096), 0.005)
+    assert near(amp(lo.view_of(), C4), 4.0 * (0.51183 - 0.01180), 0.005)
+}
+
+test "pl_engine_4_throat_matches_the_formant_formula_for_every_vowel" {
+    // vowels A, E, I, O, U at b = 0, 0.25, 0.5, 0.75, 1 and an interpolated one; window exponent 1 … 5
+    assert harmonics_match(3i32, 0.0, 0.0, 0.0, 14u64)
+    assert harmonics_match(3i32, 0.5, 0.25, 0.0, 14u64)
+    assert harmonics_match(3i32, 1.0, 0.5, 0.0, 14u64)
+    assert harmonics_match(3i32, 0.3, 0.75, 0.5, 14u64)
+    assert harmonics_match(3i32, 0.3, 1.0, 1.0, 14u64)
+    assert harmonics_match(3i32, 0.4, 0.55, 0.3, 14u64)
+    // vowel A (730 Hz, 1090 Hz) at C4: harmonic 3 (785 Hz) is the strongest
+    let io = io_eng(3i32, 0.0, 0.0, 0.0)
+    let xs = render(mut io)
+    let h3 = amp(xs.view_of(), 3.0 * C4)
+    assert h3 > amp(xs.view_of(), C4) && h3 > amp(xs.view_of(), 2.0 * C4) && h3 > amp(xs.view_of(), 4.0 * C4)
+    assert h3 > amp(xs.view_of(), 6.0 * C4)
+    // vowel I (270 Hz, 2290 Hz): the fundamental dominates the low band, harmonic 9 (2355 Hz) the high band
+    let io_i = io_eng(3i32, 0.0, 0.5, 0.0)
+    let xi = render(mut io_i)
+    assert amp(xi.view_of(), C4) > amp(xi.view_of(), 3.0 * C4)
+    assert amp(xi.view_of(), 9.0 * C4) > amp(xi.view_of(), 5.0 * C4)
+}
+
+test "pl_engine_5_harmonic_bump_even_attenuation_and_muting" {
+    // b = 0 (centre 1), a = 0 (width 0.5), c = 0: A = 1, e^−2, e^−8, …; normalised by the sum
+    let io = io_eng(4i32, 0.0, 0.0, 0.0)
+    let xs = render(mut io)
+    let norm = 1.0 + std.f64.exp(-2.0) + std.f64.exp(-8.0)
+    assert near(amp(xs.view_of(), C4), 4.0 / norm, 0.005)
+    assert near(amp(xs.view_of(), 2.0 * C4), 4.0 * std.f64.exp(-2.0) / norm, 0.01)
+    // c = 1: even harmonics are removed
+    let io_odd = io_eng(4i32, 0.0, 0.0, 1.0)
+    let odd = render(mut io_odd)
+    assert amp(odd.view_of(), 2.0 * C4) < 0.005
+    assert near(amp(odd.view_of(), C4), 4.0 / (1.0 + std.f64.exp(-8.0)), 0.005)
+    // b = 0.5 (centre 6.5), a = 0.5 (width 3.5): harmonics 6 and 7 are equal and the largest
+    let io_mid = io_eng(4i32, 0.5, 0.5, 0.0)
+    let mid = render(mut io_mid)
+    let sum = 0.0
+    let h = 1u64
+    while h <= 12u64 {
+        let d = h.to_f64() - 6.5
+        sum = sum + std.f64.exp(-(d * d) / 3.5)
+        h = h + 1u64
+    }
+    h = 1u64
+    while h <= 12u64 {
+        let d = h.to_f64() - 6.5
+        assert example.rack.testkit.approx(amp(mid.view_of(), h.to_f64() * C4), 4.0 * std.f64.exp(-(d * d) / 3.5) / sum, 0.02)
+        h = h + 1u64
+    }
+    // c = 0.5 halves the even harmonics before normalisation
+    let s = example.rack.mod_pl.State.new(FS)
+    let io_c = io_eng(4i32, 0.5, 0.5, 0.5)
+    s.step(mut io_c)
+    assert near(s.harm[5] / s.harm[6], 0.5, 1.0e-9)
+    // harmonic muting: h · f0 · (1 + β) > 0.45 · fs. At f0 = 5 kHz harmonics 5 … 12 are muted,
+    // with FM 100 % harmonics 3 … 12.
+    let io_hi = io_eng(4i32, 1.0, 0.3, 0.0)
+    example.rack.testkit.patch_in(mut io_hi, VOCT, std.f64.log2(5000.0 / C4).to_f32())
+    s.step(mut io_hi)
+    assert s.harm[3] > 0.0 && s.harm[4] == 0.0 && s.harm[11] == 0.0
+    set(mut io_hi, FM, 100.0f32)
+    s.step(mut io_hi)
+    assert s.harm[1] > 0.0 && s.harm[2] == 0.0 && s.harm[3] == 0.0
+    // all harmonics of the bump above the limit: silent main output, AUX still carries the sub sine
+    let io_mute = io_eng(4i32, 0.0, 1.0, 0.0)
+    example.rack.testkit.patch_in(mut io_mute, VOCT, std.f64.log2(5000.0 / C4).to_f32())
+    let s2 = example.rack.mod_pl.State.new(FS)
+    let out = Vec.filled<f32>(9600u64, 0.0f32)
+    let aux = Vec.filled<f32>(9600u64, 0.0f32)
+    let i = 0u64
+    while i < 9600u64 {
+        s2.step(mut io_mute)
+        out[i] = io_mute.o[OUT]
+        aux[i] = io_mute.o[AUX]
+        i = i + 1u64
+    }
+    assert example.rack.testkit.peak(out.view_of()) < 1.0e-6f32
+    assert near(amp(aux.view_of()[4800u64..9600u64], 2500.0), 4.0, 0.01)
+}
+
+test "pl_engine_6_chord_types_inversions_and_voice_waveform" {
+    // a = 1: major (0, 4, 7, 12); b = 0: sine voices of 0.35 each (1.4 V at LEVEL 80 %)
+    let io = io_eng(5i32, 1.0, 0.0, 0.0)
+    let maj = render(mut io)
+    assert near(amp(maj.view_of(), C4), 1.4, 0.01)
+    assert near(amp(maj.view_of(), C4 * std.f64.exp2(4.0 / 12.0)), 1.4, 0.01)
+    assert near(amp(maj.view_of(), C4 * std.f64.exp2(7.0 / 12.0)), 1.4, 0.01)
+    assert near(amp(maj.view_of(), C4 * 2.0), 1.4, 0.01)
+    // c = 0.3: first inversion, the root moves up an octave and doubles the top note
+    let io_inv = io_eng(5i32, 1.0, 0.0, 0.3)
+    let inv = render(mut io_inv)
+    assert amp(inv.view_of(), C4) < 0.01
+    assert near(amp(inv.view_of(), C4 * 2.0), 2.8, 0.01)
+    assert near(amp(inv.view_of(), C4 * std.f64.exp2(4.0 / 12.0)), 1.4, 0.01)
+    // c = 1: third inversion (the first three notes + 12)
+    let io_inv3 = io_eng(5i32, 1.0, 0.0, 1.0)
+    let inv3 = render(mut io_inv3)
+    assert near(amp(inv3.view_of(), C4 * std.f64.exp2(16.0 / 12.0)), 1.4, 0.01)
+    assert near(amp(inv3.view_of(), C4 * std.f64.exp2(19.0 / 12.0)), 1.4, 0.01)
+    assert near(amp(inv3.view_of(), C4 * 2.0), 2.8, 0.01)
+    assert amp(inv3.view_of(), C4 * std.f64.exp2(7.0 / 12.0)) < 0.01
+    // every chord type of the table
+    let q = 0u64
+    while q < 8u64 {
+        let io_q = io_eng(5i32, (q.to_f64() + 0.5) / 8.0, 0.0, 0.0)
+        let xs = render(mut io_q)
+        let j = 0u64
+        while j < 4u64 {
+            let st = example.rack.mod_pl.CHORDS[q * 4u64 + j].to_f64()
+            assert near(amp(xs.view_of(), C4 * std.f64.exp2(st / 12.0)), 1.4, 0.02)
+            j = j + 1u64
+        }
+        q = q + 1u64
+    }
+    assert example.rack.mod_pl.CHORDS[3] == 19u8 && example.rack.mod_pl.CHORDS[18] == 10u8 && example.rack.mod_pl.CHORDS[23] == 14u8
+    // b = 1: saw voices; a = 0 (fifth: 0, 7, 12, 19). The root's fundamental is 0.35 · 2 / π.
+    let io_saw = io_eng(5i32, 0.0, 1.0, 0.0)
+    let saws = render(mut io_saw)
+    assert near(amp(saws.view_of(), C4), 4.0 * 0.35 * 2.0 / PI, 0.01)
+    assert near(amp(saws.view_of(), C4 * std.f64.exp2(7.0 / 12.0)), 4.0 * 0.35 * 2.0 / PI, 0.01)
+    // b = 0.5: half sine, half saw
+    let io_half = io_eng(5i32, 0.0, 0.5, 0.0)
+    let halves = render(mut io_half)
+    assert near(amp(halves.view_of(), C4), 4.0 * 0.35 * (0.5 + 0.5 * 2.0 / PI), 0.01)
+}
+
+test "pl_engine_7_swarm_centre_voice_highpass_spread_and_seeded_phases" {
+    // b = 0: centre saw only, 0.6 · saw through the one-pole high-pass at 0.25 · f0 · 16^c
+    let io = io_eng(6i32, 0.0, 0.0, 0.0)
+    let xs = render(mut io)
+    assert near(amp(xs.view_of(), C4), 4.0 * 0.6 * (2.0 / PI) * (4.0 / std.f64.sqrt(17.0)), 0.01)   // fc = f0 / 4
+    let io_hp = io_eng(6i32, 0.0, 0.0, 1.0)
+    let hp = render(mut io_hp)
+    assert near(amp(hp.view_of(), C4), 4.0 * 0.6 * (2.0 / PI) * (0.25 / std.f64.sqrt(1.0625)), 0.01) // fc = 4 · f0
+    let io_mid = io_eng(6i32, 0.0, 0.0, 0.5)
+    let mid = render(mut io_mid)
+    assert near(amp(mid.view_of(), C4), 4.0 * 0.6 * (2.0 / PI) / std.f64.sqrt(2.0), 0.01)           // fc = f0
+    // a = 1, b = 1: seven saws spread over ±1 semitone, each 0.6 / sqrt(7)
+    let s = example.rack.mod_pl.State.new(FS)
+    let io_sw = io_eng(6i32, 1.0, 1.0, 0.0)
+    let sw = record(mut s, mut io_sw, OUT, 4800u64, 96000u64)
+    let each = 4.0 * 0.6 / std.f64.sqrt(7.0) * (2.0 / PI) * (4.0 / std.f64.sqrt(17.0))
+    assert near(amp(sw.view_of(), C4 * std.f64.exp2(-1.0 / 12.0)), each, 0.1)
+    assert near(amp(sw.view_of(), C4 * std.f64.exp2(0.94 / 12.0)), each, 0.1)
+    assert near(amp(sw.view_of(), C4 * std.f64.exp2(-0.21 / 12.0)), each, 0.1)
+    // spread = a² semitones: a = 0.5 puts the outer voice at −0.25 semitone
+    let s3 = example.rack.mod_pl.State.new(FS)
+    let io_q = io_eng(6i32, 0.5, 1.0, 0.0)
+    let quarter = record(mut s3, mut io_q, OUT, 4800u64, 192000u64)
+    assert near(amp(quarter.view_of(), C4 * std.f64.exp2(-0.25 / 12.0)), each, 0.15)
+    // the start phases come from stream 0 of the patch seed: ψ_j = rnd(), then two subsamples
+    let a = example.rack.mod_pl.State.new(FS)
+    let io_a = io_eng(6i32, 0.0, 1.0, 0.0)
+    a.reset(77u32)
+    a.step(mut io_a)
+    let rng = example.rack.dsp.Rng.for_module("pl", 77u32, 0u32)
+    let j = 0u64
+    while j < 7u64 {
+        assert example.rack.testkit.approx(a.psi[j], example.rack.dsp.frac(rng.rnd() + C4 / FS), 1.0e-9)
+        j = j + 1u64
+    }
+    // same seed, same sound; another seed, another sound
+    let b = example.rack.mod_pl.State.new(FS)
+    let c = example.rack.mod_pl.State.new(FS)
+    b.reset(77u32)
+    c.reset(78u32)
+    let io_b = io_eng(6i32, 0.0, 1.0, 0.0)
+    let io_c = io_eng(6i32, 0.0, 1.0, 0.0)
+    b.step(mut io_b)
+    c.step(mut io_c)
+    let differs = false
+    let i = 0u32
+    while i < 500u32 {
+        a.step(mut io_a)
+        b.step(mut io_b)
+        c.step(mut io_c)
+        assert io_a.o[OUT] == io_b.o[OUT]
+        if io_a.o[OUT] != io_c.o[OUT] { differs = true }
+        i = i + 1u32
+    }
+    assert differs
+}
+
+test "pl_engine_8_pluck_is_in_tune_and_decays_with_t60_from_the_decay_knob" {
+    // TRIG patched: silent until the first trigger (no pluck on selection)
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(7i32, 0.6, 1.0, 0.3)
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    let quiet = record(mut s, mut io, OUT, 0u64, 4800u64)
+    assert example.rack.testkit.peak(quiet.view_of()) == 0.0f32
+    // the amplitude envelope is bypassed for engine 8
+    assert near(s.em, 1.0, 1.0e-9)
+    // pluck: a noise burst of round(fs2 / f0) = 367 subsamples (two are used per sample)
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    s.step(mut io)
+    assert s.nb == 365u32
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    // DECAY 50 %: T60 = 0.1 · 100^0.5 = 1 s. Loop brightness at maximum, so the loop gain sets the decay.
+    let xs = record(mut s, mut io, OUT, 4800u64, 33600u64)
+    let a1 = amp(xs.view_of()[0u64..9600u64], C4)
+    let a2 = amp(xs.view_of()[14400u64..24000u64], C4)
+    assert a1 > 0.01                                          // a 0.5-amplitude noise burst of one period: a quiet engine
+    assert near(a2 / a1, std.f64.pow(10.0, -3.0 * 0.3 / 1.0), 0.12)
+    // DECAY 100 %: T60 = 10 s
+    let s2 = example.rack.mod_pl.State.new(FS)
+    let io2 = io_eng(7i32, 0.6, 1.0, 0.3)
+    set(mut io2, DECAY, 100.0f32)
+    example.rack.testkit.patch_in(mut io2, TRIG, 10.0f32)
+    let long = record(mut s2, mut io2, OUT, 4800u64, 57600u64)
+    let l1 = amp(long.view_of()[0u64..9600u64], C4)
+    let l2 = amp(long.view_of()[48000u64..57600u64], C4)
+    assert near(l2 / l1, std.f64.pow(10.0, -3.0 * 1.0 / 10.0), 0.12)
+    // tuning: the loop filter's phase delay is compensated. With a dark loop (COLOUR 50 %,
+    // fB = 16 · f0) an uncompensated string would be 17 cents flat; ±10 cents must be clearly weaker.
+    let volts: [f32; 3] = [0.0f32, 2.0f32, -1.5f32]
+    let v = 0u64
+    while v < 3u64 {
+        let s3 = example.rack.mod_pl.State.new(FS)
+        let io3 = io_eng(7i32, 0.6, 0.5, 0.3)
+        set(mut io3, DECAY, 100.0f32)
+        example.rack.testkit.patch_in(mut io3, VOCT, volts[v])
+        example.rack.testkit.patch_in(mut io3, TRIG, 10.0f32)
+        let ys = record(mut s3, mut io3, OUT, 4800u64, 96000u64)
+        let f0 = C4 * std.f64.exp2(volts[v].to_f64())
+        let on = amp(ys.view_of(), f0)
+        assert on > 0.02
+        assert amp(ys.view_of(), f0 * 1.0058) < 0.6 * on
+        assert amp(ys.view_of(), f0 / 1.0058) < 0.6 * on
+        v = v + 1u64
+    }
+}
+
+test "pl_pluck_rules_without_a_trig_cable_and_string_cleared_on_engine_change" {
+    // TRIG unpatched: plucks when the engine is selected …
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(7i32, 0.6, 1.0, 0.3)
+    s.step(mut io)
+    assert s.nb == 365u32
+    let first = record(mut s, mut io, OUT, 0u64, 4800u64)
+    assert example.rack.testkit.peak(first.view_of()) > 0.2f32
+    assert s.nb == 0u32
+    // … and whenever V/OCT moves by at least half a semitone (1/24 V) from the last pluck
+    example.rack.testkit.patch_in(mut io, VOCT, 0.03f32)
+    s.step(mut io)
+    assert s.nb == 0u32
+    example.rack.testkit.patch_in(mut io, VOCT, 0.05f32)
+    s.step(mut io)
+    assert s.nb == example.rack.dsp.round_away(96000.0 / (C4 * std.f64.exp2(0.05f32.to_f64()))).to_u32() - 2u32
+    run(mut s, mut io, 400u64)
+    // 0.05 → 0.08 V is less than 1/24 V from the last pluck: no pluck; → 0.10 V: pluck
+    example.rack.testkit.patch_in(mut io, VOCT, 0.08f32)
+    s.step(mut io)
+    assert s.nb == 0u32
+    example.rack.testkit.patch_in(mut io, VOCT, 0.10f32)
+    s.step(mut io)
+    assert s.nb > 300u32
+    // the string keeps ringing in drone mode at the LEVEL setting; DECAY sets T60 only
+    let ring = record(mut s, mut io, OUT, 2400u64, 2400u64)
+    assert example.rack.testkit.peak(ring.view_of()) > 0.2f32
+    // engine switch clears the string: back on PLUCK with TRIG patched and no trigger there is silence
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    set(mut io, ENG, 4.0f32)
+    run(mut s, mut io, 100u64)
+    set(mut io, ENG, 7.0f32)
+    s.step(mut io)
+    assert s.nb == 0u32
+    let cleared = record(mut s, mut io, OUT, 16u64, 2400u64)       // 16 samples: the decimator tail of the old engine
+    assert example.rack.testkit.peak(cleared.view_of()) < 1.0e-6f32
+    // excitation brightness (DENSITY): fE = f0 · 2^(1 + 6a). The same noise burst through a 2 · f0
+    // low-pass (a = 0) has far less 9th harmonic than through the open filter (a = 1).
+    let io_a = io_eng(7i32, 1.0, 1.0, 0.3)
+    let io_b = io_eng(7i32, 0.0, 1.0, 0.3)
+    set(mut io_a, DECAY, 100.0f32)
+    set(mut io_b, DECAY, 100.0f32)
+    let bright = render(mut io_a)
+    let dark = render(mut io_b)
+    assert amp(bright.view_of(), 9.0 * C4) > 2.5 * amp(dark.view_of(), 9.0 * C4)
+    // pick position (FLOW): c = 1 is a comb of half a period, which removes the even harmonics
+    let io_c = io_eng(7i32, 1.0, 1.0, 1.0)
+    set(mut io_c, DECAY, 100.0f32)
+    let mid = render(mut io_c)
+    assert amp(mid.view_of(), 2.0 * C4) < 0.1 * amp(mid.view_of(), C4)
+    assert amp(mid.view_of(), 4.0 * C4) < 0.1 * amp(mid.view_of(), 3.0 * C4)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Safety
+// ---------------------------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn torture_budget0(mut s: example.rack.mod_pl.State, mut io: example.rack.engine.Io, eng: i32, n: u32) -> (f32, bool) {
+    let rng = example.rack.dsp.Rng.new(1234u32 + eng.to_u32())
+    let peak = 0.0f32
+    let ok = true
+    example.rack.testkit.set_k(mut io, PL, ENG, eng.to_f32())
+    let i = 0u32
+    while i < n {
+        if (i % 211u32) == 0u32 {
+            example.rack.testkit.patch_in(mut io, VOCT, (7.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, example.rack.tables.PL_IN_COL, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, example.rack.tables.PL_IN_FLOW, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, example.rack.tables.PL_IN_DENS, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, TRIG, if rng.rnd() < 0.5 { 10.0f32 } else { 0.0f32 })
+            example.rack.testkit.set_k(mut io, PL, DECAY, (100.0 * rng.rnd()).to_f32())
+        }
+        s.step(mut io)
+        let a = std.f32.abs(io.o[OUT])
+        if !example.rack.testkit.is_finite(io.o[OUT]) || !example.rack.testkit.is_finite(io.o[AUX]) { ok = false }
+        if std.f32.abs(io.o[AUX]) > 5.5f32 { ok = false }
+        if a > peak { peak = a }
+        i = i + 1u32
+    }
+    (peak, ok)
+}
+
+test "pl_all_engines_stay_finite_and_bounded_at_extreme_settings_without_allocating" {
+    let rates: [f64; 2] = [44100.0, 96000.0]
+    let r = 0u64
+    while r < 2u64 {
+        let s = example.rack.mod_pl.State.new(rates[r])
+        let io = example.rack.testkit.default_io(PL)
+        set(mut io, LEVEL, 100.0f32)
+        set(mut io, FM, 100.0f32)
+        set(mut io, SUB, 50.0f32)
+        set(mut io, DENS, 100.0f32)
+        set(mut io, COL, 100.0f32)
+        set(mut io, FLOW, 100.0f32)
+        let e = 0i32
+        while e < 8i32 {
+            let (peak, ok) = torture_budget0(mut s, mut io, e, 48000u32)
+            assert ok
+            // nominal ±5 V; SWARM, CHORD and a hard-driven PLUCK go above it, the engine limits to ±12 V
+            assert peak > 0.5f32 && peak < 40.0f32
+            e = e + 1i32
+        }
+        r = r + 1u64
+    }
+}
+
+test "pl_reset_returns_to_the_initial_state_and_reseeds" {
+    let s = example.rack.mod_pl.State.new(FS)
+    let io = io_eng(7i32, 0.6, 1.0, 0.3)
+    let first = record(mut s, mut io, OUT, 0u64, 2000u64)
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    run(mut s, mut io, 3000u64)
+    s.reset(1u32)
+    assert s.phi == 0.0 && s.phis == 0.0 && s.env == 0.0 && s.em == 1.0 && s.fi == 1.0
+    assert s.est == example.rack.mod_pl.EST_IDLE && s.eng == -1i32
+    io.in_mask = 0u32
+    io.v[TRIG] = 0.0f32
+    let again = record(mut s, mut io, OUT, 0u64, 2000u64)
+    let i = 0u64
+    while i < 2000u64 {
+        assert first[i] == again[i]
+        i = i + 1u64
+    }
+}

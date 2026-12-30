@@ -1,0 +1,293 @@
+namespace example.rack.mod_cd_tests
+
+// CLOCK DIV (NERVE) against docs/design/rack/modules-extended.md § NERVE.
+
+priv const CD: u64 = example.rack.tables.M_CD
+priv const DIV: u64 = example.rack.tables.CD_K_DIV
+priv const MUL: u64 = example.rack.tables.CD_K_MUL
+priv const CLK: u64 = example.rack.tables.CD_IN_CLK
+priv const RST: u64 = example.rack.tables.CD_IN_RST
+priv const D2: u64 = example.rack.tables.CD_OUT_D2
+priv const D4: u64 = example.rack.tables.CD_OUT_D4
+priv const DN: u64 = example.rack.tables.CD_OUT_DN
+priv const MN: u64 = example.rack.tables.CD_OUT_MN
+
+/// High samples and rising edges of the four outputs over a run.
+struct Tally {
+    high: [u64; 4]
+    rises: [u64; 4]
+    last: [bool; 4]
+}
+
+priv fn Tally.new() -> Tally {
+    Tally { high: [0u64; 4], rises: [0u64; 4], last: [false; 4] }
+}
+
+priv fn Tally.count(mut t: Tally, io: example.rack.engine.Io) {
+    let j = 0u64
+    while j < 4u64 {
+        // every output is exactly 0 V or +10 V
+        assert io.o[j] == 0.0f32 || io.o[j] == 10.0f32
+        let h = io.o[j] == 10.0f32
+        if h { t.high[j] = t.high[j] + 1u64 }
+        if h && !t.last[j] { t.rises[j] = t.rises[j] + 1u64 }
+        t.last[j] = h
+        j = j + 1u64
+    }
+}
+
+priv fn patched_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(CD)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+    io
+}
+
+/// `clocks` periods of `period` samples; the clock is high for the first `high` samples of each.
+priv fn run_clock(mut s: example.rack.mod_cd.State, mut io: example.rack.engine.Io, mut t: Tally, clocks: u64, period: u64, high: u64) {
+    let c = 0u64
+    while c < clocks {
+        let i = 0u64
+        while i < period {
+            io.v[CLK] = if i < high { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            t.count(io)
+            i = i + 1u64
+        }
+        c = c + 1u64
+    }
+}
+
+test "cd_no_clock_all_outputs_are_0_v" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = example.rack.testkit.default_io(CD)
+    let i = 0u64
+    while i < 1000u64 {
+        s.step(mut io)
+        assert io.o[D2] == 0.0f32 && io.o[D4] == 0.0f32 && io.o[DN] == 0.0f32 && io.o[MN] == 0.0f32
+        i = i + 1u64
+    }
+    // defaults "/3 x3", armed, no measured period
+    let d = s.display()
+    assert d[0] == 3.0f32 && d[1] == 3.0f32 && d[2] == -1.0f32 && d[3] == 0.0f32
+}
+
+test "cd_dividers_count_whole_periods_ratio_and_duty_for_every_n" {
+    let period = 20u64
+    let nd = 2u64
+    while nd <= 16u64 {
+        let s = example.rack.mod_cd.State.new(48000.0)
+        let io = patched_io()
+        example.rack.testkit.set_k(mut io, CD, DIV, nd.to_f32())
+        let t = Tally.new()
+        // 48 cycles of the /N output; 48 · N is a multiple of 4 as well
+        let clocks = 48u64 * nd
+        run_clock(mut s, mut io, mut t, clocks, period, 7u64)       // the input pulse width has no effect
+        // /2: one period high out of 2; /4: two out of 4 (both 50 %)
+        assert t.rises[D2] == clocks / 2u64 && t.high[D2] == clocks / 2u64 * period
+        assert t.rises[D4] == clocks / 4u64 && t.high[D4] == clocks / 4u64 * 2u64 * period
+        // /N: floor(N / 2) periods high out of N (50 % for even N; N = 3: one high, two low)
+        assert t.rises[DN] == 48u64
+        assert t.high[DN] == 48u64 * (nd / 2u64) * period
+        nd = nd + 1u64
+    }
+}
+
+test "cd_every_division_goes_high_on_the_first_clock_and_the_trace_is_div_n" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = patched_io()
+    example.rack.testkit.set_k(mut io, CD, DIV, 5.0f32)
+    s.step(mut io)
+    assert io.o[D2] == 0.0f32 && io.o[D4] == 0.0f32 && io.o[DN] == 0.0f32
+    // /5 over the first ten periods: high, high, low, low, low, …
+    let want: [f32; 10] = [10.0f32, 10.0f32, 0.0f32, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let c = 0u64
+    while c < 10u64 {
+        let i = 0u64
+        while i < 30u64 {
+            io.v[CLK] = if i < 15u64 { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            assert io.o[DN] == want[c] && io.trace[0] == want[c]
+            assert io.o[D2] == (if c % 2u64 == 0u64 { 10.0f32 } else { 0.0f32 })
+            assert io.o[D4] == (if c % 4u64 < 2u64 { 10.0f32 } else { 0.0f32 })
+            i = i + 1u64
+        }
+        assert s.display()[2] == c.to_f32()
+        c = c + 1u64
+    }
+}
+
+test "cd_multiplier_places_n_pulses_of_50_percent_duty_in_each_period" {
+    // 1680 samples per period: every sub-pulse of ×2 … ×8 is a whole number of samples
+    let period = 1680u64
+    let nm = 2u64
+    while nm <= 8u64 {
+        let s = example.rack.mod_cd.State.new(48000.0)
+        let io = patched_io()
+        example.rack.testkit.set_k(mut io, CD, MUL, nm.to_f32())
+        // the first period has no measured period: xN passes the input clock through
+        let first = Tally.new()
+        run_clock(mut s, mut io, mut first, 1u64, period, 400u64)
+        assert first.rises[MN] == 1u64 && first.high[MN] == 400u64
+        assert s.display()[3] == 0.0f32
+        // from the second edge on: Nm pulses per period, half of the time high
+        let t = Tally.new()
+        run_clock(mut s, mut io, mut t, 50u64, period, 400u64)
+        assert t.rises[MN] == 50u64 * nm
+        let half = 50u64 * period / 2u64
+        assert t.high[MN] >= half - 50u64 * nm && t.high[MN] <= half + 50u64 * nm
+        assert s.display()[3] == 1680.0f32 && s.display()[1] == nm.to_f32()
+        nm = nm + 1u64
+    }
+}
+
+test "cd_multiplier_pulses_start_at_multiples_of_p_over_n_after_the_edge" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = patched_io()
+    example.rack.testkit.set_k(mut io, CD, MUL, 4.0f32)
+    let t = Tally.new()
+    run_clock(mut s, mut io, mut t, 3u64, 800u64, 100u64)
+    // ×4 of an 800-sample period: high for samples 0 … 99, 200 … 299, 400 … 499, 600 … 699
+    let i = 0u64
+    while i < 800u64 {
+        io.v[CLK] = if i < 100u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        let phase = i % 200u64
+        // one sample of tolerance around each switching point for the accumulated phase
+        if phase >= 1u64 && phase <= 98u64 { assert io.o[MN] == 10.0f32 }
+        if phase >= 101u64 && phase <= 198u64 { assert io.o[MN] == 0.0f32 }
+        i = i + 1u64
+    }
+}
+
+test "cd_multiplier_waits_low_for_a_late_edge_and_restarts_on_an_early_one" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = patched_io()                                           // ×3
+    let t = Tally.new()
+    run_clock(mut s, mut io, mut t, 4u64, 300u64, 150u64)
+    // a late edge: the period is stretched to 500 samples; after the third pulse the output stays low
+    let late = Tally.new()
+    run_clock(mut s, mut io, mut late, 1u64, 500u64, 150u64)
+    assert late.rises[MN] == 3u64
+    assert io.o[MN] == 0.0f32 && s.pm == 1.0
+    assert late.high[MN] >= 147u64 && late.high[MN] <= 153u64       // 3 pulses of 50 samples (P is still 300)
+    // the next period uses P = 500: a tempo change is followed one period late
+    assert s.display()[3] == 300.0f32
+    let slow = Tally.new()
+    run_clock(mut s, mut io, mut slow, 1u64, 500u64, 150u64)
+    assert s.display()[3] == 500.0f32
+    assert slow.rises[MN] == 3u64 && slow.high[MN] >= 247u64 && slow.high[MN] <= 253u64
+    // an early edge after 100 samples: the old train is dropped and the new one starts at once
+    let early = Tally.new()
+    run_clock(mut s, mut io, mut early, 1u64, 100u64, 50u64)
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    assert s.pm > 0.0 && s.pm < 0.02 && io.o[MN] == 10.0f32
+    assert s.display()[3] == 100.0f32
+}
+
+test "cd_multiplier_passes_the_clock_through_when_a_sub_pulse_would_be_under_2_samples" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = patched_io()                                           // ×3: needs P ≥ 6
+    let t = Tally.new()
+    run_clock(mut s, mut io, mut t, 100u64, 4u64, 1u64)
+    assert t.rises[MN] == 100u64 && t.high[MN] == 100u64            // the input clock itself
+    // ×2 with P = 4 is allowed: two pulses of one sample per period
+    example.rack.testkit.set_k(mut io, CD, MUL, 2.0f32)
+    let u = Tally.new()
+    run_clock(mut s, mut io, mut u, 100u64, 4u64, 1u64)
+    assert u.rises[MN] == 200u64 && u.high[MN] == 200u64
+    // ×8 with P = 15 (< 16): passed through; P = 16: multiplied
+    example.rack.testkit.set_k(mut io, CD, MUL, 8.0f32)
+    let v = Tally.new()
+    run_clock(mut s, mut io, mut v, 20u64, 15u64, 5u64)
+    let w = Tally.new()
+    run_clock(mut s, mut io, mut w, 20u64, 15u64, 5u64)
+    assert w.rises[MN] == 20u64 && w.high[MN] == 100u64
+    let x = Tally.new()
+    run_clock(mut s, mut io, mut x, 2u64, 16u64, 5u64)
+    let y = Tally.new()
+    run_clock(mut s, mut io, mut y, 20u64, 16u64, 5u64)
+    assert y.rises[MN] == 160u64 && y.high[MN] == 160u64
+}
+
+test "cd_reset_realigns_the_dividers_and_silences_the_multiplier" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = patched_io()
+    let t = Tally.new()
+    // 3 clocks and half a period: pos = 2 → /2 high, /4 low, /3 low; xN running
+    run_clock(mut s, mut io, mut t, 3u64, 200u64, 100u64)
+    assert io.o[D2] == 10.0f32 && io.o[D4] == 0.0f32 && io.o[DN] == 0.0f32
+    // a reset alone, 200 samples after the last clock edge (more than 1 ms): armed, everything low
+    io.v[RST] = 10.0f32
+    io.v[CLK] = 0.0f32
+    s.step(mut io)
+    assert io.o[D2] == 0.0f32 && io.o[D4] == 0.0f32 && io.o[DN] == 0.0f32 && io.o[MN] == 0.0f32
+    assert s.display()[2] == -1.0f32 && s.pm == 1.0
+    io.v[RST] = 0.0f32
+    let i = 0u64
+    while i < 500u64 {
+        s.step(mut io)
+        assert io.o[D2] == 0.0f32 && io.o[D4] == 0.0f32 && io.o[DN] == 0.0f32 && io.o[MN] == 0.0f32
+        i = i + 1u64
+    }
+    // the next clock edge starts every divided cycle together and restarts the multiplier
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    assert io.o[D2] == 10.0f32 && io.o[D4] == 10.0f32 && io.o[DN] == 10.0f32 && io.o[MN] == 10.0f32
+    assert s.display()[2] == 0.0f32
+}
+
+test "cd_reset_with_or_up_to_1_ms_after_a_clock_edge_makes_that_edge_the_first" {
+    // N_trig = 48 samples at 48 kHz
+    let delays: [u64; 4] = [0u64, 1u64, 48u64, 49u64]
+    let k = 0u64
+    while k < 4u64 {
+        let s = example.rack.mod_cd.State.new(48000.0)
+        let io = patched_io()
+        let t = Tally.new()
+        run_clock(mut s, mut io, mut t, 3u64, 200u64, 100u64)        // pos = 2
+        // the 4th clock edge at d = 0, the reset `delays[k]` samples later
+        let d = 0u64
+        while d <= delays[k] {
+            io.v[CLK] = 10.0f32
+            io.v[RST] = if d == delays[k] { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            d = d + 1u64
+        }
+        if delays[k] <= 48u64 {
+            // the clock belongs to the reset: step 0 is playing, all dividers high
+            assert s.display()[2] == 0.0f32
+            assert io.o[D2] == 10.0f32 && io.o[D4] == 10.0f32 && io.o[DN] == 10.0f32
+        } else {
+            // too late: armed, the next clock starts the cycle
+            assert s.display()[2] == -1.0f32
+            assert io.o[D2] == 0.0f32 && io.o[D4] == 0.0f32 && io.o[DN] == 0.0f32
+        }
+        // the period meter timed the edge in every case, and only a reset without a clock edge stops xN
+        if delays[k] == 0u64 { assert io.o[MN] == 10.0f32 }
+        assert s.display()[3] == 200.0f32
+        k = k + 1u64
+    }
+}
+
+test "cd_changing_div_n_takes_effect_at_once_without_resetting_the_counter" {
+    let s = example.rack.mod_cd.State.new(48000.0)
+    let io = patched_io()
+    let t = Tally.new()
+    run_clock(mut s, mut io, mut t, 6u64, 100u64, 50u64)             // pos = 5
+    assert io.o[DN] == 0.0f32                                        // 5 mod 3 = 2: low
+    example.rack.testkit.set_k(mut io, CD, DIV, 4.0f32)
+    s.step(mut io)
+    assert io.o[DN] == 10.0f32                                       // 5 mod 4 = 1 < 2: high
+    example.rack.testkit.set_k(mut io, CD, DIV, 16.0f32)
+    s.step(mut io)
+    assert io.o[DN] == 10.0f32                                       // 5 < 8
+    example.rack.testkit.set_k(mut io, CD, DIV, 2.0f32)
+    s.step(mut io)
+    assert io.o[DN] == 0.0f32 && io.o[DN] == io.o[D2]                // 5 mod 2 = 1
+    assert s.display()[2] == 5.0f32 && s.display()[0] == 2.0f32
+    // module reset: back to the armed initial state
+    s.reset(1u32)
+    assert s.display()[2] == -1.0f32 && s.display()[3] == 0.0f32 && s.pm == 1.0
+}

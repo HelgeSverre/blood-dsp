@@ -1,0 +1,748 @@
+namespace example.rack.layout
+
+// Rack geometry on the fixed 1440 × 860 canvas (`caps: []`, pure functions).
+//
+// THE one place where positions are computed. Drawing and hit-testing in `ui.blood` only call
+// these functions; none of them hard-codes a panel coordinate. Everything is derived from the
+// generated tables (`example.rack.tables`: HP widths, knob / selector / toggle / stepper layout,
+// jack columns and rows) with the rules of the mock-up's JS
+// (docs/design/rack/ClassicRack.dc.html) and of rack-system.md section 4:
+//
+//   mock-up                           here
+//   ───────────────────────────────   ─────────────────────────────────────────────
+//   RX, RY, geo(): R[id]              RACK_X, ROW_Y, module_origin, module_rect
+//   geo(): J[id]                      jack_center, jack_cell, jack_socket
+//   geo(): gaps, renderVals(): slots  example.rack.patch.Patch.gaps, gap_outline, gap_button
+//   renderVals(): mods (tt, tf, wt …) title, has_subtitle, screw_*, well_rect, bottom strip
+//   knob(), renderVals(): knobs, hks  knob, header_knob
+//   renderVals(): segs, togs, steps   selector_button, toggle_lamp, stepper_minus / plus / tag
+//   D(), the two DRAIN displays       display_count, display_rect
+//   cable()                           cable_path, pending_stub
+//   keyboard bed (kbD block)          keybed_rect, key_rect, key_at, key_velocity, wheel_rect, octave_button
+//   picker (.pk, chips, cards, mini)  picker_panel, picker_search, picker_chip, picker_card, mini_*
+//
+// Tests: `examples/rack/ui_tests.blood`.
+
+pub const CANVAS_W: f32 = 1440.0f32
+pub const CANVAS_H: f32 = 860.0f32
+pub const HEADER_H: f32 = 52.0f32
+
+/// x of HP 0 (mock-up `RX`).
+pub const RACK_X: f32 = 20.0f32
+/// y of the module origin per row (mock-up `RY`).
+pub const ROW_Y: [f32; 2] = [60.0f32, 422.0f32]
+/// y of the row frame per row; the third entry is the unpopulated rail shown while the keyboard is hidden.
+pub const ROW_FRAME_Y: [f32; 3] = [56.0f32, 418.0f32, 780.0f32]
+pub const ROW_FRAME_X: f32 = 8.0f32
+pub const ROW_FRAME_W: f32 = 1424.0f32
+pub const ROW_FRAME_H: f32 = 358.0f32
+pub const THIRD_RAIL_H: f32 = 46.0f32
+pub const CHEEK_W: f32 = 12.0f32
+pub const RAIL_H: f32 = 18.0f32
+pub const RAIL_W: f32 = 1400.0f32
+pub const RAIL_HOLE_R: f32 = 2.6f32
+pub const PANEL_H: f32 = 350.0f32
+
+@derive(Copy)
+pub struct Pt {
+    pub x: f32
+    pub y: f32
+}
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect {
+    blood_dsp_ui.scene.Rect.new(x, y, w, h)
+}
+
+priv fn hp_px(hp: u64) -> f32 {
+    example.rack.tables.HP_PX * hp.to_f32()
+}
+
+// ── Frame (section 4.1) ───────────────────────────────────────────────────────────────────────
+
+/// Row frame `row` (0, 1) or the third, unpopulated rail frame (2).
+pub fn row_frame(row: u64) -> blood_dsp_ui.scene.Rect {
+    rect(ROW_FRAME_X, ROW_FRAME_Y[row], ROW_FRAME_W, if row >= 2u64 { THIRD_RAIL_H } else { ROW_FRAME_H })
+}
+
+/// Rail of a row frame: `bottom` selects the one flush with the bottom of the frame.
+pub fn rail_rect(row: u64, bottom: bool) -> blood_dsp_ui.scene.Rect {
+    let f = row_frame(row)
+    rect(RACK_X, if bottom { f.y + f.h - RAIL_H } else { f.y }, RAIL_W, RAIL_H)
+}
+
+/// Centre of mounting hole `hp` of a rail: 14 px pitch, 7 px from the left edge of each HP.
+pub fn rail_hole(rail: blood_dsp_ui.scene.Rect, hp: u64) -> Pt {
+    Pt { x: rail.x + hp_px(hp) + 7.0f32, y: rail.y + RAIL_H * 0.5f32 }
+}
+
+/// Status strip below the third rail (keyboard hidden).
+pub fn status_strip() -> blood_dsp_ui.scene.Rect {
+    rect(8.0f32, 830.0f32, 1424.0f32, 24.0f32)
+}
+
+// ── Modules ───────────────────────────────────────────────────────────────────────────────────
+
+/// Top-left corner of a module at `(row, hp0)`.
+pub fn origin_at(row: u64, hp0: u64) -> Pt {
+    Pt { x: RACK_X + hp_px(hp0), y: ROW_Y[row] }
+}
+
+pub fn module_origin(slot: example.rack.patch.Slot) -> Pt {
+    origin_at(slot.row.to_u64(), slot.hp0.to_u64())
+}
+
+pub fn module_width(ty: u64) -> f32 {
+    hp_px(example.rack.tables.MOD_HP[ty].to_u64())
+}
+
+pub fn module_rect(slot: example.rack.patch.Slot) -> blood_dsp_ui.scene.Rect {
+    let o = module_origin(slot)
+    rect(o.x, o.y, module_width(slot.ty.to_u64()), PANEL_H)
+}
+
+/// Title placement (section 4.3): centred; 12 px type 4 px from the top on modules wider than
+/// 4 HP, 10 px type 15 px from the top on 4 HP modules, hidden on 2 HP modules. The type
+/// shrinks in 0.5 px steps down to 8 px so that long names fit.
+@derive(Copy)
+pub struct Title {
+    pub show: bool
+    /// Top of the 14 px title line, relative to the module origin.
+    pub top: f32
+    pub size: f32
+    /// Letter spacing in em.
+    pub spacing_em: f32
+}
+
+pub fn title(ty: u64) -> Title {
+    let hp = example.rack.tables.MOD_HP[ty].to_u64()
+    let w = module_width(ty)
+    let narrow = hp <= 4u64
+    let name_len = example.rack.tables.MOD_NAME[ty].len().to_f32()
+    let room = w - (if narrow { 4.0f32 } else { 30.0f32 })
+    let per_char = name_len * (if narrow { 0.66f32 } else { 0.78f32 })
+    let fit = std.f32.floor(room / per_char * 2.0f32) / 2.0f32
+    let cap = if narrow { 10.0f32 } else { 12.0f32 }
+    let size = if fit < 8.0f32 { 8.0f32 } else if fit > cap { cap } else { fit }
+    Title { show: hp > 2u64, top: if narrow { 15.0f32 } else { 4.0f32 }, size, spacing_em: if narrow { 0.04f32 } else { 0.16f32 } }
+}
+
+/// Subtitle (top 19 px) and rule line (y 33, inset 8 px): only on modules of 8 HP and wider.
+pub fn has_subtitle(ty: u64) -> bool {
+    example.rack.tables.MOD_HP[ty] >= 8u8
+}
+
+pub const SUBTITLE_TOP: f32 = 19.0f32
+pub const RULE_Y: f32 = 33.0f32
+pub const RULE_INSET: f32 = 8.0f32
+
+/// Number of panel screws: four at the corners, or one at the top centre on 2 HP modules.
+pub fn screw_count(ty: u64) -> u64 {
+    if example.rack.tables.MOD_HP[ty] > 2u8 { 4u64 } else { 1u64 }
+}
+
+/// Centre of screw `i` (0 top left, 1 top right, 2 bottom left, 3 bottom right); 10 px wide.
+pub fn screw_center(ty: u64, o: Pt, i: u64) -> Pt {
+    let w = module_width(ty)
+    if screw_count(ty) == 1u64 { return Pt { x: o.x + 9.0f32 + 5.0f32, y: o.y + 4.0f32 + 5.0f32 } }
+    let x = if i == 0u64 || i == 2u64 { o.x + 2.0f32 + 5.0f32 } else { o.x + w - 2.0f32 - 5.0f32 }
+    let y = if i < 2u64 { o.y + 4.0f32 + 5.0f32 } else { o.y + PANEL_H - 4.0f32 - 5.0f32 }
+    Pt { x, y }
+}
+
+priv fn lowest_jack_row(ty: u64) -> f32 {
+    let low = 0.0f32
+    let i0 = example.rack.tables.MOD_IN0[ty].to_u64()
+    let j = 0u64
+    while j < example.rack.tables.MOD_NIN[ty].to_u64() {
+        if example.rack.tables.IN_ROW[i0 + j] < low { low = example.rack.tables.IN_ROW[i0 + j] }
+        j = j + 1u64
+    }
+    let o0 = example.rack.tables.MOD_OUT0[ty].to_u64()
+    j = 0u64
+    while j < example.rack.tables.MOD_NOUT[ty].to_u64() {
+        if example.rack.tables.OUT_ROW[o0 + j] < low { low = example.rack.tables.OUT_ROW[o0 + j] }
+        j = j + 1u64
+    }
+    low
+}
+
+pub fn has_jacks(ty: u64) -> bool {
+    example.rack.tables.MOD_NIN[ty] > 0u8 || example.rack.tables.MOD_NOUT[ty] > 0u8
+}
+
+/// Jack well: x 4, top = 243 + 42 · min(0, lowest jack row), bottom at y 333.
+pub fn well_rect(ty: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    let top = 243.0f32 + 42.0f32 * lowest_jack_row(ty)
+    rect(o.x + 4.0f32, o.y + top, module_width(ty) - 8.0f32, 333.0f32 - top)
+}
+
+/// "<HP> HP" in the bottom strip: only on modules wider than 4 HP.
+pub fn has_hp_label(ty: u64) -> bool {
+    example.rack.tables.MOD_HP[ty] > 4u8
+}
+
+/// Width estimate of the bottom strip's "<HP> HP" text (8 px monospace, 4.8 px per character).
+priv fn hp_label_w(ty: u64) -> f32 {
+    let hp = example.rack.tables.MOD_HP[ty]
+    (if hp >= 10u8 { 5.0f32 } else { 4.0f32 }) * 4.8f32
+}
+
+/// Bottom strip: 12 px high, 2 px above the panel's bottom edge, its content centred.
+pub fn bottom_strip_y(o: Pt) -> f32 {
+    o.y + PANEL_H - 2.0f32 - 12.0f32
+}
+
+/// Centre x of the "<HP> HP" text.
+pub fn hp_label_cx(ty: u64, o: Pt) -> f32 {
+    let group = hp_label_w(ty) + 5.0f32 + 16.0f32
+    o.x + module_width(ty) * 0.5f32 - group * 0.5f32 + hp_label_w(ty) * 0.5f32
+}
+
+/// Eject tab: a 16 × 12 px button after the HP text (5 px gap), on every panel.
+pub fn eject_rect(ty: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    let cx = o.x + module_width(ty) * 0.5f32
+    let x = if has_hp_label(ty) {
+        let group = hp_label_w(ty) + 5.0f32 + 16.0f32
+        cx - group * 0.5f32 + hp_label_w(ty) + 5.0f32
+    } else {
+        cx - 8.0f32
+    }
+    rect(x, bottom_strip_y(o), 16.0f32, 12.0f32)
+}
+
+// ── Gaps (section 4.2) ────────────────────────────────────────────────────────────────────────
+
+/// Dashed outline of a free stretch of rail: x + 3, y + 22, width 14 · hp − 6, height 306.
+pub fn gap_outline(g: example.rack.patch.Gap) -> blood_dsp_ui.scene.Rect {
+    let o = origin_at(g.row.to_u64(), g.hp0.to_u64())
+    rect(o.x + 3.0f32, o.y + 22.0f32, hp_px(g.hp.to_u64()) - 6.0f32, 306.0f32)
+}
+
+/// "<hp> HP FREE" is shown only when the gap is at least 6 HP wide.
+pub fn gap_has_label(g: example.rack.patch.Gap) -> bool {
+    g.hp >= 6u8
+}
+
+/// Top of the "<hp> HP FREE" text line (the outline's 1.5 px border and 176 px padding).
+pub fn gap_label_y(g: example.rack.patch.Gap) -> f32 {
+    gap_outline(g).y + 177.5f32
+}
+
+/// The round 22 px "+" button, centred horizontally in the gap, top edge at y + 164.
+pub fn gap_button(g: example.rack.patch.Gap) -> blood_dsp_ui.scene.Rect {
+    let o = origin_at(g.row.to_u64(), g.hp0.to_u64())
+    rect(o.x + hp_px(g.hp.to_u64()) * 0.5f32 - 11.0f32, o.y + 164.0f32, 22.0f32, 22.0f32)
+}
+
+// ── Knobs (section 4.3; mock-up `knob()`) ─────────────────────────────────────────────────────
+
+/// A knob cell: label, knob, readout stacked with 2 px gaps.
+@derive(Copy)
+pub struct Knob {
+    /// Left edge and width of the cell (56 px, narrow knobs 42 px, header knobs 92 px).
+    pub cell_x: f32
+    pub cell_w: f32
+    /// Centre of the knob and its diameter (34 px, big 46 px, trimmer 24 px, header 28 px).
+    pub cx: f32
+    pub cy: f32
+    pub d: f32
+    /// Label: text anchor x, the alignment of the header variant is left; centre y of its line.
+    pub label_x: f32
+    pub label_cy: f32
+    /// Readout pill: anchor x and centre y of its 12 px line.
+    pub readout_x: f32
+    pub readout_cy: f32
+    /// True for header knobs: label and readout sit to the right of the knob, left-aligned.
+    pub side_text: bool
+}
+
+pub fn knob_diameter(ci: u64) -> f32 {
+    let fl = example.rack.tables.CTL_FLAGS[ci]
+    if (fl & example.rack.tables.FLAG_BIG) != 0u8 { return 46.0f32 }
+    if (fl & example.rack.tables.FLAG_TRIMMER) != 0u8 { return 24.0f32 }
+    34.0f32
+}
+
+/// Panel knob `ci` (global control index) of a module at origin `o`.
+pub fn knob(ci: u64, o: Pt) -> Knob {
+    let narrow = (example.rack.tables.CTL_FLAGS[ci] & example.rack.tables.FLAG_NARROW) != 0u8
+    let w = if narrow { 42.0f32 } else { 56.0f32 }
+    let cx = o.x + example.rack.tables.CTL_X[ci]
+    let top = o.y + example.rack.tables.CTL_Y[ci]
+    let d = knob_diameter(ci)
+    // trimmers get a 5 px margin above and below so that their cell is as tall as a 34 px knob
+    let margin = if d == 24.0f32 { 5.0f32 } else { 0.0f32 }
+    let knob_top = top + 10.0f32 + 2.0f32 + margin
+    Knob {
+        cell_x: cx - w * 0.5f32
+        cell_w: w
+        cx
+        cy: knob_top + d * 0.5f32
+        d
+        label_x: cx
+        label_cy: top + 5.0f32
+        readout_x: cx
+        readout_cy: knob_top + d + margin + 2.0f32 + 6.0f32
+        side_text: false
+    }
+}
+
+/// Header knob `i` (0 TEMPO, 1 CABLES, 2 SLACK): a 92 × 32 px cell at x = 784 + 92 · i, y 10,
+/// with a 28 px knob at its left and the label and readout to the right.
+pub fn header_knob(i: u64) -> Knob {
+    let x = 784.0f32 + 92.0f32 * i.to_f32()
+    Knob {
+        cell_x: x
+        cell_w: 92.0f32
+        cx: x + 3.0f32 + 14.0f32
+        cy: 10.0f32 + 2.0f32 + 14.0f32
+        d: 28.0f32
+        label_x: x + 40.0f32
+        label_cy: 10.0f32 + 3.0f32 + 5.0f32
+        readout_x: x + 40.0f32
+        readout_cy: 10.0f32 + 16.0f32 + 6.0f32
+        side_text: true
+    }
+}
+
+/// Hit area of a knob: its bounding square.
+pub fn knob_hit(k: Knob) -> blood_dsp_ui.scene.Rect {
+    rect(k.cx - k.d * 0.5f32, k.cy - k.d * 0.5f32, k.d, k.d)
+}
+
+/// Pointer angle in degrees: −135° + 270° · u (0° points up).
+pub fn knob_angle_deg(u: f32) -> f32 {
+    -135.0f32 + 270.0f32 * u
+}
+
+/// Width estimate of a readout pill: 9 px monospace (5.4 px per character), 4 px padding, at least 22 px.
+pub fn readout_width(chars: u64) -> f32 {
+    let w = chars.to_f32() * 5.4f32 + 8.0f32
+    if w < 22.0f32 { 22.0f32 } else { w }
+}
+
+// ── Selectors, toggles, steppers (section 4.3) ────────────────────────────────────────────────
+
+/// Button `option` of selector `ci`: first button at x 8, 4 px apart, 20 px high.
+pub fn selector_button(ci: u64, o: Pt, option: u64) -> blood_dsp_ui.scene.Rect {
+    let w = example.rack.tables.CTL_W[ci]
+    rect(o.x + 8.0f32 + option.to_f32() * (w + 4.0f32), o.y + example.rack.tables.CTL_Y[ci], w, 20.0f32)
+}
+
+/// The 22 px lamp of toggle `ci`; its label starts 5 px to the right, vertically centred.
+pub fn toggle_lamp(ci: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(o.x + example.rack.tables.CTL_X[ci], o.y + example.rack.tables.CTL_Y[ci], 22.0f32, 22.0f32)
+}
+
+/// "−" button (18 px) of stepper `ci`.
+pub fn stepper_minus(ci: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(o.x + example.rack.tables.CTL_X[ci], o.y + example.rack.tables.CTL_Y[ci], 18.0f32, 18.0f32)
+}
+
+/// "+" button (18 px) of stepper `ci`.
+pub fn stepper_plus(ci: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(o.x + example.rack.tables.CTL_W[ci], o.y + example.rack.tables.CTL_Y[ci], 18.0f32, 18.0f32)
+}
+
+/// Text tag between the stepper buttons (12 px line, text centred).
+pub fn stepper_tag(ci: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(o.x + example.rack.tables.CTL_TX[ci], o.y + example.rack.tables.CTL_TY[ci], example.rack.tables.CTL_TW[ci], 12.0f32)
+}
+
+// ── Displays (section 4.3; DRAIN has two) ─────────────────────────────────────────────────────
+
+pub fn display_count(ty: u64) -> u64 {
+    if !example.rack.tables.MOD_HAS_DISPLAY[ty] { return 0u64 }
+    if ty == example.rack.tables.M_DR { 2u64 } else { 1u64 }
+}
+
+/// Standard display: x 8, y 38, width 14 · HP − 16, height 54.
+/// DRAIN: 0 = oscilloscope (8, 38, 376 × 150), 1 = level meter (184, 266, 200 × 46).
+pub fn display_rect(ty: u64, o: Pt, which: u64) -> blood_dsp_ui.scene.Rect {
+    if ty == example.rack.tables.M_DR {
+        if which == 0u64 { return rect(o.x + 8.0f32, o.y + 38.0f32, 376.0f32, 150.0f32) }
+        return rect(o.x + 184.0f32, o.y + 266.0f32, 200.0f32, 46.0f32)
+    }
+    rect(o.x + 8.0f32, o.y + 38.0f32, module_width(ty) - 16.0f32, 54.0f32)
+}
+
+/// DRAIN's "TO HOST · STEREO" tag: x 184, y 250, 120 px wide, 12 px line.
+pub fn drain_host_tag(o: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(o.x + 184.0f32, o.y + 250.0f32, 120.0f32, 12.0f32)
+}
+
+// ── Jacks (section 4.3; mock-up `geo()`) ──────────────────────────────────────────────────────
+
+/// Jack centre: x = 28 + 56 · column (the panel centre on modules of 4 HP or less),
+/// y = 272 + 42 · row. This is also the anchor point of cables and plugs.
+pub fn jack_center(ty: u64, o: Pt, col: f32, row: f32) -> Pt {
+    let x = if example.rack.tables.MOD_HP[ty] <= 4u8 { module_width(ty) * 0.5f32 } else { 28.0f32 + 56.0f32 * col }
+    Pt { x: o.x + x, y: o.y + 272.0f32 + 42.0f32 * row }
+}
+
+pub fn input_center(input: u64, o: Pt) -> Pt {
+    jack_center(example.rack.tables.IN_MOD[input].to_u64(), o, example.rack.tables.IN_COL[input], example.rack.tables.IN_ROW[input])
+}
+
+pub fn output_center(output: u64, o: Pt) -> Pt {
+    jack_center(example.rack.tables.OUT_MOD[output].to_u64(), o, example.rack.tables.OUT_COL[output], example.rack.tables.OUT_ROW[output])
+}
+
+/// Jack cell: 48 × 40 px, a 10 px label above a 26 px socket. Outputs sit on a light plate.
+pub fn jack_cell(c: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(c.x - 24.0f32, c.y - 26.0f32, 48.0f32, 40.0f32)
+}
+
+/// The 26 px socket: hit area of a jack.
+pub fn jack_socket(c: Pt) -> blood_dsp_ui.scene.Rect {
+    rect(c.x - 13.0f32, c.y - 13.0f32, 26.0f32, 26.0f32)
+}
+
+// ── Cables (section 6.4; mock-up `cable()`) ───────────────────────────────────────────────────
+
+/// A cable as cubic Bézier segments from (`x0`, `y0`): `n` segments, six numbers each
+/// (control 1, control 2, end) in `c`.
+@derive(Copy)
+pub struct CablePath {
+    pub x0: f32
+    pub y0: f32
+    pub n: u64
+    pub c: [f32; 18]
+}
+
+/// The mock-up rounds path numbers to one decimal.
+priv fn r1(v: f32) -> f32 {
+    std.f32.round(v * 10.0f32) / 10.0f32
+}
+
+priv fn abs(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+/// Writes the cubic equivalent of the quadratic Bézier (p0, q, p1) into segment `seg`.
+priv fn put_quad(mut p: CablePath, seg: u64, p0: Pt, q: Pt, p1: Pt) {
+    let b = seg * 6u64
+    p.c[b] = p0.x + (q.x - p0.x) * 2.0f32 / 3.0f32
+    p.c[b + 1u64] = p0.y + (q.y - p0.y) * 2.0f32 / 3.0f32
+    p.c[b + 2u64] = p1.x + (q.x - p1.x) * 2.0f32 / 3.0f32
+    p.c[b + 3u64] = p1.y + (q.y - p1.y) * 2.0f32 / 3.0f32
+    p.c[b + 4u64] = p1.x
+    p.c[b + 5u64] = p1.y
+}
+
+/// Path of cable number `n` (0-based index in the cable list) from output anchor `a` to input
+/// anchor `b`; `slack` = SLACK panel value / 100.
+///
+/// Same-row cable (|by − ay| ≤ 150): one sagging cubic that stays inside its row.
+/// Inter-row cable: down from the upper jack into the lane between the rows
+/// (y = 410 + 3 · (n mod 4)), along it with a slight sag, and straight down onto the lower jack.
+pub fn cable_path(a: Pt, b: Pt, slack: f32, n: u64) -> CablePath {
+    let p = CablePath { x0: a.x, y0: a.y, n: 1u64, c: [0.0f32; 18] }
+    let dx = b.x - a.x
+    if abs(b.y - a.y) > 150.0f32 {
+        let up = if a.y < b.y { a } else { b }
+        let dn = if a.y < b.y { b } else { a }
+        let d = dn.x - up.x
+        let half = abs(d) * 0.5f32
+        let rad = if half < 34.0f32 { half } else { 34.0f32 }
+        let r = if d > 0.0f32 { rad } else if d < 0.0f32 { -rad } else { 0.0f32 }
+        let y = 410.0f32 + (n % 4u64).to_f32() * 3.0f32
+        let sg = r1(y + 3.0f32 * slack)
+        p.x0 = up.x
+        p.y0 = up.y
+        p.n = 3u64
+        let k1 = Pt { x: r1(up.x + r), y }
+        let k2 = Pt { x: r1(dn.x - r), y }
+        put_quad(mut p, 0u64, up, Pt { x: up.x, y }, k1)
+        p.c[6] = r1(up.x + r + d * 0.2f32)
+        p.c[7] = sg
+        p.c[8] = r1(dn.x - r - d * 0.2f32)
+        p.c[9] = sg
+        p.c[10] = k2.x
+        p.c[11] = k2.y
+        put_quad(mut p, 2u64, k2, Pt { x: dn.x, y }, dn)
+        return p
+    }
+    let lo = if a.y > b.y { a.y } else { b.y }
+    let floor = if lo < 420.0f32 { 414.0f32 } else { 772.0f32 }
+    let want = (24.0f32 + abs(dx) * 0.22f32) * slack
+    let room = (floor - lo) / 0.75f32
+    let capped = if want < 150.0f32 { want } else { 150.0f32 }
+    let limited = if capped < room { capped } else { room }
+    let sag = if limited > 8.0f32 { limited } else { 8.0f32 }
+    p.c[0] = r1(a.x + dx * 0.15f32)
+    p.c[1] = r1(a.y + sag)
+    p.c[2] = r1(b.x - dx * 0.15f32)
+    p.c[3] = r1(b.y + sag)
+    p.c[4] = b.x
+    p.c[5] = b.y
+    p
+}
+
+/// The dashed stub that hangs from the source jack while a cable is pending:
+/// the relative curve `c 2 34, 24 44, 34 20`.
+pub fn pending_stub(a: Pt) -> CablePath {
+    let p = CablePath { x0: a.x, y0: a.y, n: 1u64, c: [0.0f32; 18] }
+    p.c[0] = a.x + 2.0f32
+    p.c[1] = a.y + 34.0f32
+    p.c[2] = a.x + 24.0f32
+    p.c[3] = a.y + 44.0f32
+    p.c[4] = a.x + 34.0f32
+    p.c[5] = a.y + 20.0f32
+    p
+}
+
+/// Centre of the loose plug of a pending cable: (+34, +20) from the jack centre.
+pub fn pending_plug(a: Pt) -> Pt {
+    Pt { x: a.x + 34.0f32, y: a.y + 20.0f32 }
+}
+
+// ── Header (section 9) ────────────────────────────────────────────────────────────────────────
+
+pub fn header_status() -> blood_dsp_ui.scene.Rect { rect(330.0f32, 7.0f32, 310.0f32, 38.0f32) }
+/// Lamp of the RUN toggle (label 5 px to its right).
+pub fn header_run() -> blood_dsp_ui.scene.Rect { rect(652.0f32, 15.0f32, 22.0f32, 22.0f32) }
+/// Lamp of the KEYS toggle.
+pub fn header_keys() -> blood_dsp_ui.scene.Rect { rect(714.0f32, 15.0f32, 22.0f32, 22.0f32) }
+pub fn header_add_module() -> blood_dsp_ui.scene.Rect { rect(1072.0f32, 11.0f32, 110.0f32, 30.0f32) }
+/// UNPLUG ALL / CANCEL CABLE.
+pub fn header_unplug() -> blood_dsp_ui.scene.Rect { rect(1188.0f32, 11.0f32, 100.0f32, 30.0f32) }
+pub fn header_default_patch() -> blood_dsp_ui.scene.Rect { rect(1294.0f32, 11.0f32, 126.0f32, 30.0f32) }
+
+// ── Text estimates ────────────────────────────────────────────────────────────────────────────
+//
+// The Canvas2D command stream has no text metrics, so label boxes are estimated from the
+// average advance of the embedded faces (measured on the upper-case panel legends):
+// Chakra Petch 0.60 em (bold 0.63 em), JetBrains Mono 0.60 em, VT323 0.40 em.
+
+pub const FACE_CHAKRA: u32 = 0u32
+pub const FACE_CHAKRA_BOLD: u32 = 1u32
+pub const FACE_MONO: u32 = 2u32
+pub const FACE_VT323: u32 = 3u32
+
+/// Estimated width of `chars` characters at `size` px with `spacing_em` letter spacing.
+pub fn text_width(chars: u64, size: f32, spacing_em: f32, face: u32) -> f32 {
+    let adv = if face == FACE_VT323 { 0.40f32 } else if face == FACE_CHAKRA_BOLD { 0.63f32 } else { 0.60f32 }
+    chars.to_f32() * size * (adv + spacing_em)
+}
+
+/// Box of a centred text line: centre x, top, line height.
+pub fn text_box(cx: f32, top: f32, line_h: f32, w: f32) -> blood_dsp_ui.scene.Rect {
+    rect(cx - w * 0.5f32, top, w, line_h)
+}
+
+/// Label box of knob `ci` (9 px Chakra Petch, 0.08 em, centred above the knob).
+pub fn knob_label_box(ci: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    let k = knob(ci, o)
+    let w = text_width(example.rack.tables.CTL_LABEL[ci].len(), 9.0f32, 0.08f32, FACE_CHAKRA)
+    text_box(k.label_x, k.label_cy - 5.0f32, 10.0f32, w)
+}
+
+/// Readout pill of knob `ci` for a value text of `chars` characters.
+pub fn knob_readout_box(ci: u64, o: Pt, chars: u64) -> blood_dsp_ui.scene.Rect {
+    let k = knob(ci, o)
+    let w = readout_width(chars)
+    rect(k.readout_x - w * 0.5f32, k.readout_cy - 6.0f32, w, 12.0f32)
+}
+
+/// Label box of toggle `ci` (starts 5 px right of the lamp); zero width for unlabelled lamps.
+pub fn toggle_label_box(ci: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    let lamp = toggle_lamp(ci, o)
+    let w = text_width(example.rack.tables.CTL_LABEL[ci].len(), 9.0f32, 0.08f32, FACE_CHAKRA)
+    rect(lamp.x + lamp.w + 5.0f32, lamp.y + 6.0f32, w, 10.0f32)
+}
+
+/// Label box of a jack (8.5 px, 0.03 em, in the top 10 px of the jack cell).
+pub fn jack_label_box(c: Pt, chars: u64) -> blood_dsp_ui.scene.Rect {
+    let w = text_width(chars, 8.5f32, 0.03f32, FACE_CHAKRA)
+    text_box(c.x, c.y - 25.0f32, 10.0f32, w)
+}
+
+/// Title box of a module (14 px line).
+pub fn title_box(ty: u64, o: Pt) -> blood_dsp_ui.scene.Rect {
+    let t = title(ty)
+    let w = text_width(example.rack.tables.MOD_NAME[ty].len(), t.size, t.spacing_em, FACE_CHAKRA_BOLD)
+    text_box(o.x + module_width(ty) * 0.5f32, o.y + t.top, 14.0f32, w)
+}
+
+/// Subtitle type size: 8.5 px, reduced in 0.25 px steps (not below 7 px) until the text clears
+/// the panel edges by 5 px. The mock-up prints every subtitle at 8.5 px; the longest ones on
+/// 8 HP panels ("LOW FREQUENCY OSC") only fit there because the browser's face runs narrower.
+pub fn subtitle_size(ty: u64) -> f32 {
+    let n = example.rack.tables.MOD_SUBTITLE_UPPER[ty].len()
+    let room = module_width(ty) - 10.0f32
+    let size = 8.5f32
+    while size > 7.0f32 && text_width(n, size, 0.1f32, FACE_CHAKRA) > room {
+        size = size - 0.25f32
+    }
+    size
+}
+
+// ── Keyboard bed (section 10.2) ───────────────────────────────────────────────────────────────
+
+pub const KEY_COUNT: u64 = 61u64
+pub const WHITE_KEY_COUNT: u64 = 36u64
+
+/// Keyboard bed: x 8, y 780, 1424 × 74.
+pub fn keybed_rect() -> blood_dsp_ui.scene.Rect { rect(8.0f32, 780.0f32, 1424.0f32, 74.0f32) }
+/// Area of the 61 keys: x 156, y 789, 1260 × 56.
+pub fn keys_rect() -> blood_dsp_ui.scene.Rect { rect(156.0f32, 789.0f32, 1260.0f32, 56.0f32) }
+/// OCTAVE "−" (`up` false, x 26) and "+" (x 60): 18 px buttons at y 808.
+pub fn octave_button(up: bool) -> blood_dsp_ui.scene.Rect {
+    rect(if up { 60.0f32 } else { 26.0f32 }, 808.0f32, 18.0f32, 18.0f32)
+}
+/// Centre x of the "OCTAVE" caption and of the range text below the buttons.
+pub const OCTAVE_CX: f32 = 52.0f32
+pub const KEYBED_CAPTION_TOP: f32 = 788.0f32
+pub const OCTAVE_TEXT_TOP: f32 = 838.0f32
+/// Wheel 0 (pitch, x 96) or 1 (mod, x 122): 18 × 40 px at y 800.
+pub fn wheel_rect(which: u64) -> blood_dsp_ui.scene.Rect {
+    rect(if which == 0u64 { 96.0f32 } else { 122.0f32 }, 800.0f32, 18.0f32, 40.0f32)
+}
+/// Thumb of a wheel at value 0 … 100: 14 × 8 px, top = round((1 − v / 100) · 32) px inside the wheel.
+pub fn wheel_thumb(which: u64, value: i32) -> blood_dsp_ui.scene.Rect {
+    let w = wheel_rect(which)
+    let top = std.f32.round((1.0f32 - value.to_f32() / 100.0f32) * 32.0f32)
+    rect(w.x + 2.0f32, w.y + top, 14.0f32, 8.0f32)
+}
+
+priv const KEY_WHITE_INDEX: [u8; 12] = [0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8]
+
+pub fn key_is_black(k: u64) -> bool {
+    let s = k % 12u64
+    s == 1u64 || s == 3u64 || s == 6u64 || s == 8u64 || s == 10u64
+}
+
+/// Index of the white key `k` is, or (for a black key) of the white key to its right.
+pub fn key_white_index(k: u64) -> u64 {
+    (k / 12u64) * 7u64 + KEY_WHITE_INDEX[k % 12u64].to_u64()
+}
+
+/// Key `k` (0 … 60): white keys 34 × 56 px at x = 35 · i; black keys 20 × 33 px at x = 35 · w − 10.
+pub fn key_rect(k: u64) -> blood_dsp_ui.scene.Rect {
+    let area = keys_rect()
+    let wi = key_white_index(k).to_f32()
+    if key_is_black(k) { return rect(area.x + 35.0f32 * wi - 10.0f32, area.y, 20.0f32, 33.0f32) }
+    rect(area.x + 35.0f32 * wi, area.y, 34.0f32, 56.0f32)
+}
+
+/// The key under a point: black keys are hit-tested above white keys.
+pub fn key_at(px: f32, py: f32) -> Option<u64> {
+    if !keys_rect().contains(px, py) { return .None }
+    let k = 0u64
+    while k < KEY_COUNT {
+        if key_is_black(k) && key_rect(k).contains(px, py) { return .Some(k) }
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < KEY_COUNT {
+        if !key_is_black(k) && key_rect(k).contains(px, py) { return .Some(k) }
+        k = k + 1u64
+    }
+    .None
+}
+
+/// MIDI note of key `k`: 24 + 12 · kbdOctave + k.
+pub fn key_note(k: u64, kbd_octave: i32) -> i32 {
+    24i32 + 12i32 * kbd_octave + k.to_i32()
+}
+
+/// Velocity = round(clamp(40 + 87 · y, 1, 127)), y = 0 at the top edge of the key, 1 at its bottom edge.
+pub fn key_velocity(k: u64, py: f32) -> i32 {
+    let r = key_rect(k)
+    let y = (py - r.y) / r.h
+    let v = std.f32.round(40.0f32 + 87.0f32 * y)
+    (if v < 1.0f32 { 1.0f32 } else if v > 127.0f32 { 127.0f32 } else { v }).to_i32()
+}
+
+// ── Module picker (section 15) ────────────────────────────────────────────────────────────────
+
+/// Dialog: 1100 × 650 px at (170, 104).
+pub fn picker_panel() -> blood_dsp_ui.scene.Rect { rect(170.0f32, 104.0f32, 1100.0f32, 650.0f32) }
+/// Title "ADD MODULE": left 20, top 14, 20 px line.
+pub fn picker_title() -> Pt { Pt { x: 190.0f32, y: 118.0f32 } }
+/// Info line: left 172, top 20, 11 px line.
+pub fn picker_info() -> Pt { Pt { x: 342.0f32, y: 124.0f32 } }
+/// Search field: 560, 12, 400 × 30.
+pub fn picker_search() -> blood_dsp_ui.scene.Rect { rect(730.0f32, 116.0f32, 400.0f32, 30.0f32) }
+/// The "clear" cross inside the search field (shown while it holds text).
+pub fn picker_search_clear() -> blood_dsp_ui.scene.Rect { rect(1104.0f32, 121.0f32, 20.0f32, 20.0f32) }
+/// CLOSE: 990, 12, 88 × 30.
+pub fn picker_close() -> blood_dsp_ui.scene.Rect { rect(1160.0f32, 116.0f32, 88.0f32, 30.0f32) }
+
+/// Chip width: round(6.3 · label length + 20).
+pub fn picker_chip_width(chars: u64) -> f32 {
+    std.f32.round(chars.to_f32() * 6.3f32 + 20.0f32)
+}
+
+/// Chip `i` (0 = ALL, 1 … 9 = the categories): y 60, height 24, first at x 20, 6 px apart.
+pub fn picker_chip(i: u64) -> blood_dsp_ui.scene.Rect {
+    let x = 190.0f32
+    let k = 0u64
+    while k < i {
+        x = x + picker_chip_width(picker_chip_label(k).len()) + 6.0f32
+        k = k + 1u64
+    }
+    rect(x, 164.0f32, picker_chip_width(picker_chip_label(i).len()), 24.0f32)
+}
+
+pub const PICKER_CHIP_COUNT: u64 = 10u64
+
+pub fn picker_chip_label(i: u64) -> str {
+    if i == 0u64 { "ALL" } else { example.rack.tables.CATEGORY_LABEL[i - 1u64] }
+}
+
+/// Card grid viewport: 20, 96, 1060 × 538.
+pub fn picker_grid() -> blood_dsp_ui.scene.Rect { rect(190.0f32, 200.0f32, 1060.0f32, 538.0f32) }
+
+pub const PICKER_COLS: u64 = 6u64
+pub const PICKER_CARD: f32 = 164.0f32
+pub const PICKER_PITCH: f32 = 172.0f32
+
+/// Card `i` of the cards shown, with the grid scrolled down by `scroll` px:
+/// x = 10 + 172 · (i mod 6), y = 10 + 172 · floor(i / 6).
+pub fn picker_card(i: u64, scroll: f32) -> blood_dsp_ui.scene.Rect {
+    let g = picker_grid()
+    rect(
+        g.x + 10.0f32 + PICKER_PITCH * (i % PICKER_COLS).to_f32(),
+        g.y + 10.0f32 + PICKER_PITCH * (i / PICKER_COLS).to_f32() - scroll,
+        PICKER_CARD, PICKER_CARD,
+    )
+}
+
+/// Largest scroll offset for `n` cards (0 when they fit the viewport).
+pub fn picker_max_scroll(n: u64) -> f32 {
+    if n == 0u64 { return 0.0f32 }
+    let rows = (n + PICKER_COLS - 1u64) / PICKER_COLS
+    let content = 10.0f32 + PICKER_PITCH * rows.to_f32() + 2.0f32
+    let over = content - picker_grid().h
+    if over > 0.0f32 { over } else { 0.0f32 }
+}
+
+/// Scroll bar track at the right edge of the grid, and its thumb for the given scroll state.
+pub fn picker_scroll_track() -> blood_dsp_ui.scene.Rect {
+    let g = picker_grid()
+    rect(g.x + g.w - 12.0f32, g.y + 6.0f32, 6.0f32, g.h - 12.0f32)
+}
+
+pub fn picker_scroll_thumb(n: u64, scroll: f32) -> blood_dsp_ui.scene.Rect {
+    let t = picker_scroll_track()
+    let max = picker_max_scroll(n)
+    if max <= 0.0f32 { return rect(t.x, t.y, t.w, 0.0f32) }
+    let content = max + picker_grid().h
+    let h = t.h * picker_grid().h / content
+    rect(t.x, t.y + (t.h - h) * scroll / max, t.w, h)
+}
+
+/// Miniature scale (section 15.4): 0.3, i.e. 105 px high and 4.2 px per HP.
+pub const MINI_SCALE: f32 = 0.3f32
+
+/// Width of the miniature's box: ceil(0.3 · panel width) + 1.
+pub fn mini_width(ty: u64) -> f32 {
+    std.f32.ceil(module_width(ty) * MINI_SCALE) + 1.0f32
+}
+
+/// Top-left corner of the miniature inside a card: centred horizontally, 8 px from the top.
+pub fn mini_origin(ty: u64, card: blood_dsp_ui.scene.Rect) -> Pt {
+    Pt { x: card.x + std.f32.round((PICKER_CARD - mini_width(ty)) * 0.5f32), y: card.y + 8.0f32 }
+}

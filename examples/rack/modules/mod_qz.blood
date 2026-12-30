@@ -1,0 +1,168 @@
+// DISPLAY mod=qz: d0=scale index S(qz.scale), integer, 0..5; d1=current note qa before TRANSP, integer semitones relative to 0 V = C4, -123..+123 (pitch class = d1 mod 12 in 0..11, 0 = C); d2=root rt = K(qz.root), integer, 0..11; d3=CHANGE pulse running, 0 or 1; trace0=O(qz.out), volts, draw -2..+2 over a 2.0 s window (colour slot gold); text T1=scale name ["CHROMA","MAJOR","MINOR","PENTA","WHOLE","FIFTH"][d0]; T2=none
+namespace example.rack.mod_qz
+
+// QUANTIZER (TYPING) · scale quantizer
+// Snaps a pitch signal to the notes of a scale.
+//
+// Spec: docs/design/rack/modules-extended.md § TYPING (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_qz_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     QZ_K_ROOT     qz.root    stepped knob  0 .. 11          default 0
+//     QZ_K_TR       qz.tr      stepped knob  -12 .. 12 st     default 0
+//     QZ_K_SCALE    qz.scale   stepper       0 .. 5           default 1
+//   inputs    io.v[..] volts, io.patched(i)
+//     QZ_IN_IN      qz.in      IN       pitch
+//     QZ_IN_TRIG    qz.trig    TRIG     gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     QZ_OUT_CHG    qz.chg     CHANGE   gate
+//     QZ_OUT_OUT    qz.out     OUT      pitch
+//   traces    io.trace[0..1] (the signal the display draws, one value per sample)
+
+// NOTE (output range). The Outputs table gives −11 … +11 V. The algorithm limits the input to
+// ±10 V and then rounds to the nearest scale note, which can lie up to 3.5 semitones outside
+// (FIFTH), so OUT can reach ±(120 + 3 + 12) / 12 = ±11.25 V. The algorithm is implemented as
+// written; the note is not forced back inside ±10 V.
+
+priv const IN: u64 = example.rack.tables.QZ_IN_IN
+priv const TRIG: u64 = example.rack.tables.QZ_IN_TRIG
+
+/// Number of notes of each scale: CHROMA, MAJOR, MINOR, PENTA, WHOLE, FIFTH.
+pub const SCALE_LEN: [u64; 6] = [12u64, 7u64, 7u64, 5u64, 6u64, 2u64]
+/// Semitones above the root, ascending; row `scale` starts at 12 · scale.
+pub const SCALE_T: [i32; 72] = [
+    0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32, 11i32,
+    0i32, 2i32, 4i32, 5i32, 7i32, 9i32, 11i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 2i32, 3i32, 5i32, 7i32, 8i32, 10i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 2i32, 4i32, 7i32, 9i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 2i32, 4i32, 6i32, 8i32, 10i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 7i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+/// Bit t is set when semitone t belongs to the scale.
+priv const SCALE_MASK: [u32; 6] = [0xFFFu32, 0xAB5u32, 0x5ADu32, 0x295u32, 0x555u32, 0x081u32]
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub struct State {
+    pub fs: f64
+    /// Held input, volts.
+    pub xh: f64
+    /// Current note in semitones relative to 0 V = C4; valid when `has`.
+    pub qa: i32
+    pub has: bool
+    pub pulse: example.rack.dsp.TrigPulse
+    pub trig: example.rack.dsp.Schmitt
+    /// Scale of the last sample (display only).
+    pub scale: i32
+    pub root: i32
+    // Inputs of the last quantisation. Steps 2 … 6 give the same note again for the same
+    // (x, root, scale), so they are skipped until one of the three changes.
+    last_x: f64
+    last_root: i32
+    last_scale: i32
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        xh: 0.0
+        qa: 0i32
+        has: false
+        pulse: example.rack.dsp.TrigPulse.new()
+        trig: example.rack.dsp.Schmitt.new()
+        scale: 1i32
+        root: 0i32
+        last_x: 0.0
+        last_root: 0i32
+        last_scale: 0i32
+    }
+}
+
+/// Initial state of the spec: held input 0 V, no current note. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.xh = 0.0
+    s.qa = 0i32
+    s.has = false
+    s.pulse = example.rack.dsp.TrigPulse.new()
+    s.trig = example.rack.dsp.Schmitt.new()
+}
+
+/// Steps 2 … 6 for the input `x` (volts): nearest scale note, hysteresis, CHANGE trigger.
+priv fn quantise(mut s: State, x: f64, rt: i32, scale: i32) {
+    // 2. Semitones relative to the root
+    let sv = 12.0 * example.rack.dsp.clamp(x, -10.0, 10.0) - rt.to_f64()
+    // 3-4. Nearest note; on an exact tie the lower one. The scale notes of the octave of `sv`
+    // (12·o ≤ sv) and the root of the octave above are the only candidates that can win:
+    // every scale holds its root, so everything below 12·o is farther away than 12·o.
+    let base = 12i32 * std.f64.floor(sv / 12.0).to_i32()
+    let row = scale.to_u64() * 12u64
+    let len = SCALE_LEN[scale.to_u64()]
+    let n = base
+    let best = sv - base.to_f64()
+    let i = 1u64
+    while i < len {
+        let c = base + SCALE_T[row + i]
+        let d = std.f64.abs(sv - c.to_f64())
+        if d < best {
+            best = d
+            n = c
+        }
+        i = i + 1u64
+    }
+    let top = base + 12i32
+    if top.to_f64() - sv < best {
+        best = top.to_f64() - sv
+        n = top
+    }
+    // 5. Hysteresis: the input has to pass the midpoint by more than 0.1 semitone
+    let cur = s.qa - rt
+    let valid = s.has && ((SCALE_MASK[scale.to_u64()] >> example.rack.dsp.mod_i(cur.to_i64(), 12i64).to_u32()) & 1u32) == 1u32
+    let accept = !valid || (n != cur && std.f64.abs(sv - cur.to_f64()) - best > 0.2)
+    // 6. Accepting n; the very first assignment does not fire
+    if accept {
+        let note = n + rt
+        if s.has && note != s.qa {
+            s.pulse.fire(s.fs)
+        }
+        s.qa = note
+        s.has = true
+    }
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Source: followed continuously, or sampled on TRIG edges while TRIG is patched
+    let edge = s.trig.update(io.v[TRIG].to_f64())
+    if !io.patched(TRIG) || edge {
+        s.xh = io.v[IN].to_f64()
+    }
+    let x = s.xh
+    let rt = clamp_i32(io.s(example.rack.tables.QZ_K_ROOT), 0i32, 11i32)
+    let scale = clamp_i32(io.s(example.rack.tables.QZ_K_SCALE), 0i32, 5i32)
+    s.scale = scale
+    s.root = rt
+    // 2-6. Quantise
+    if !s.has || x != s.last_x || rt != s.last_root || scale != s.last_scale {
+        quantise(mut s, x, rt, scale)
+        s.last_x = x
+        s.last_root = rt
+        s.last_scale = scale
+    }
+    // 7. Output with the transposition (not forced back into the scale)
+    let out = ((s.qa + io.s(example.rack.tables.QZ_K_TR)).to_f64() / 12.0).to_f32()
+    io.o[example.rack.tables.QZ_OUT_OUT] = out
+    io.trace[0] = out
+    // 8. CHANGE trigger
+    io.o[example.rack.tables.QZ_OUT_CHG] = s.pulse.step().to_f32()
+}
+
+/// Display state for the UI. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.scale.to_f32(), s.qa.to_f32(), s.root.to_f32(), if s.pulse.c > 0u32 { 1.0f32 } else { 0.0f32 }]
+}

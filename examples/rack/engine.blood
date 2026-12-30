@@ -1,0 +1,790 @@
+namespace example.rack.engine
+
+// Rack engine core (`caps: []`): per-sample evaluation of the mounted modules in volts.
+// Spec: docs/design/rack/rack-system.md sections 2, 3, 5.3, 7 and 8.
+//
+// ============================================================================
+// MODULE CONTRACT
+// ============================================================================
+//
+// Every module type has its own file `examples/rack/modules/mod_<id>.blood` with the namespace
+// `example.rack.mod_<id>` and exactly these four functions. The generated dispatcher
+// (`registry.blood`) already calls them for all 38 types; filling a module means editing
+// that one file (and adding `modules/mod_<id>_tests.blood`), nothing else.
+//
+//   pub struct State { .. }
+//       All DSP state of the module. May own buffers (`Vec`, `example.rack.dsp.Delay`).
+//
+//   pub fn State.new(sample_rate: f64) -> State
+//       Allocates everything the module needs for this sample rate and returns the initial
+//       state of the spec (as after `reset(1)`). Called off the audio thread only (instance
+//       creation and sample-rate change). The only place where a module may allocate.
+//
+//   pub fn State.reset(mut s: State, seed: u32)
+//       Back to the initial values of the spec: buffers cleared, filters cleared, phases to
+//       their initial values, random generators re-seeded with
+//       `example.rack.dsp.Rng.for_module("<id>", seed, stream)`. `seed` is `globals.seed` of the
+//       patch. Called on the audio thread when the module is mounted, when a patch is loaded
+//       and by the NaN rule, so it must not allocate.
+//
+//   pub fn State.step(mut s: State, mut io: example.rack.engine.Io)
+//       One sample. Reads `io.v` (input volts), `io.k` / `io.u` (control values) and writes
+//       `io.o` (output volts). RT rules: no allocation, no locks, `needs {}`, no `fails`.
+//
+//   pub fn State.display(s: State) -> [f32; 4]
+//       Optional display state: up to four numbers named in the module's "Display" section
+//       (running stage, phase, step, level …). Read at telemetry rate (about 60 Hz) and handed
+//       to the UI as `Telemetry.disp[4 · type + slot]`. Return zeros when there is nothing to show.
+//
+// The `Io` fields follow the notation of the specs (modules-core.md S1, modules-extended.md X1):
+//
+//   io.v[i]            V(id)        volts at input jack i; 0 V when unpatched (normalling is the
+//                                   module's job, with `io.patched(i)`)
+//   io.o[i]            O(id)        volts for output jack i; 0 V unless written. The engine applies
+//                                   the ±12 V limit and the NaN rule after `step` returns.
+//   io.k[i]            K(id)        panel value of control i. Knobs: smoothed (5 ms one-pole).
+//                                   Stepped knobs, selectors, steppers, toggles: integer, unsmoothed.
+//   io.u[i]            u(id)        (K − min) / (max − min), 0 … 1
+//   io.s(i)            S(id)        K rounded to an integer (selector / stepper index, stepped knob)
+//   io.on(i)           S(id)        toggle state
+//   io.patched(i)      patched(id)  a cable is connected to input i
+//   io.patched_out(i)  patchedOut   at least one cable leaves output i
+//   io.trace[c]                     the signal the module's display draws (channel c); written
+//                                   every sample, recorded into the trace rings the UI reads
+//   io.host_l, io.host_r            host output of this sample (written by DRAIN only)
+//   io.run, io.tick, io.phi16       transport (rack-system.md section 8), read by PULSE
+//
+// The indices i are the catalogue order inside the module; use the generated constants
+// `example.rack.tables.<MOD>_K_<ID>`, `<MOD>_IN_<ID>`, `<MOD>_OUT_<ID>` (each stub lists them).
+//
+// Note events are not part of `Io`: PULSE is the only receiver, so the engine calls
+// `mod_pu.State.note_on / note_off / bend` directly.
+// ============================================================================
+
+/// Plan capacity. `tools/gen_rack_tables.py` refuses a catalogue that does not fit.
+pub const MAX_MODS: u64 = 64u64
+pub const MAX_JACKS: u64 = 128u64
+pub const MAX_TRACES: u64 = 64u64
+
+/// `Plan.in_src` value of an unpatched input.
+pub const SRC_NONE: u16 = 0xFFFFu16
+/// `Plan.in_src` flag: the cable is delayed by one sample (it closes a feedback cycle).
+pub const SRC_DELAYED: u16 = 0x8000u16
+pub const SRC_INDEX_MASK: u16 = 0x7FFFu16
+
+/// Every output is hard-limited to ±12 V (rack-system.md section 2, rule 1).
+pub const OUT_LIMIT_V: f32 = 12.0f32
+/// Parameter smoothing time constant (rack-system.md section 5.3).
+pub const SMOOTH_TAU: f64 = 0.005
+
+/// Per-sample view a module gets of its jacks and controls. See the contract above.
+@derive(Copy)
+pub struct Io {
+    pub v: [f32; 8]
+    pub o: [f32; 8]
+    pub k: [f32; 16]
+    pub u: [f32; 16]
+    pub in_mask: u32
+    pub out_mask: u32
+    pub trace: [f32; 4]
+    pub host_l: f32
+    pub host_r: f32
+    pub run: bool
+    pub tick: u64
+    pub phi16: f64
+    /// Smoothed TEMPO of the transport, bpm, whether or not the transport runs.
+    pub bpm: f32
+}
+
+pub fn Io.zero() -> Io {
+    Io {
+        v: [0.0f32; 8]
+        o: [0.0f32; 8]
+        k: [0.0f32; 16]
+        u: [0.0f32; 16]
+        in_mask: 0u32
+        out_mask: 0u32
+        trace: [0.0f32; 4]
+        host_l: 0.0f32
+        host_r: 0.0f32
+        run: false
+        tick: 0u64
+        phi16: 0.0
+        bpm: example.rack.tables.TEMPO_DEFAULT
+    }
+}
+
+/// patched(id): a cable is connected to input `i`.
+pub fn Io.patched(io: Io, i: u64) -> bool {
+    ((io.in_mask >> i.to_u32()) & 1u32) == 1u32
+}
+
+/// patchedOut(id): at least one cable leaves output `i`.
+pub fn Io.patched_out(io: Io, i: u64) -> bool {
+    ((io.out_mask >> i.to_u32()) & 1u32) == 1u32
+}
+
+/// S(id) of a selector, stepper or stepped knob: the panel value as an integer.
+pub fn Io.s(io: Io, i: u64) -> i32 {
+    std.f32.round(io.k[i]).to_i32()
+}
+
+/// S(id) of a toggle.
+pub fn Io.on(io: Io, i: u64) -> bool {
+    io.k[i] >= 0.5f32
+}
+
+/// Immutable, fixed-size evaluation plan. Built on the UI thread from the patch
+/// (`example.rack.patch.Patch.build_plan`), handed to the audio thread through a wait-free
+/// triple buffer and applied on a block boundary. The audio thread does no graph work.
+@derive(Copy)
+pub struct Plan {
+    /// Increments with every build.
+    pub serial: u32
+    /// Increments when a whole patch is loaded: every mounted module is reset.
+    pub epoch: u32
+    /// `globals.seed` of the patch (dsp.blood S7).
+    pub seed: u32
+    /// RANDOM SEQ's stored register (`Patch.mu_bits`), restored whenever the module is reset.
+    pub mu_bits: u16
+    /// Number of mounted modules.
+    pub n_order: u32
+    /// Module types in evaluation order (rack-system.md section 7.1).
+    pub order: [u8; 64]
+    /// Bit `type` is set while that module type is mounted.
+    pub mounted: u64
+    /// Incremented each time a type is mounted, so an eject + mount between two audio blocks still resets it.
+    pub mount_gen: [u8; 64]
+    /// Per global input jack: global output index, `| SRC_DELAYED`, or `SRC_NONE`.
+    pub in_src: [u16; 128]
+    /// Per module type: bit i set when its input i is patched.
+    pub in_mask: [u8; 64]
+    /// Per module type: bit i set when at least one cable leaves its output i.
+    pub out_mask: [u8; 64]
+}
+
+/// Nothing mounted: the engine outputs silence.
+pub fn Plan.empty() -> Plan {
+    Plan {
+        serial: 0u32
+        epoch: 0u32
+        seed: 1u32
+        mu_bits: example.rack.mod_mu.BITS_DEFAULT
+        n_order: 0u32
+        order: [0u8; 64]
+        mounted: 0u64
+        mount_gen: [0u8; 64]
+        in_src: [0xFFFFu16; 128]
+        in_mask: [0u8; 64]
+        out_mask: [0u8; 64]
+    }
+}
+
+pub fn Plan.is_mounted(p: Plan, ty: u64) -> bool {
+    ((p.mounted >> ty) & 1u64) == 1u64
+}
+
+/// Display state and meters, audio thread → UI (wait-free triple buffer, latest value wins).
+@derive(Copy)
+pub struct Telemetry {
+    pub sample_rate: f32
+    /// Samples per second stored in the trace rings (`sample_rate / trace_div`).
+    pub trace_rate: f32
+    /// Serial of the plan the audio thread is running.
+    pub plan_serial: u32
+    pub run: bool
+    pub tick: u32
+    pub phi16: f32
+    pub bpm: f32
+    pub peak_l: f32
+    pub peak_r: f32
+    /// Number of times the NaN rule reset a module.
+    pub nan_resets: u32
+    /// Incremented for every note event that reached the engine.
+    pub note_events: u32
+    /// `State.display()` of every mounted module: slot s of type t is `disp[4 · t + s]`.
+    pub disp: [f32; 256]
+}
+
+pub fn Telemetry.empty() -> Telemetry {
+    Telemetry {
+        sample_rate: 48000.0f32
+        trace_rate: 48000.0f32
+        plan_serial: 0u32
+        run: false
+        tick: 0u32
+        phi16: 0.0f32
+        bpm: example.rack.tables.TEMPO_DEFAULT
+        peak_l: 0.0f32
+        peak_r: 0.0f32
+        nan_resets: 0u32
+        note_events: 0u32
+        disp: [0.0f32; 256]
+    }
+}
+
+/// Display slot `slot` of module type `ty`.
+pub fn Telemetry.slot(t: Telemetry, ty: u64, slot: u64) -> f32 {
+    t.disp[ty * 4u64 + slot]
+}
+
+// ============================================================================
+// Trace rings: the signals the displays draw, audio thread → UI
+// ============================================================================
+//
+// Shared, lock-free, single writer (audio) / single reader (UI). Each trace channel has
+//   a fine ring   TRACE_FINE_LEN samples at the trace rate (0.34 s at 48 kHz) for short windows,
+//   a coarse ring TRACE_COARSE_LEN (min, max) pairs, one per TRACE_COARSE_DIV samples
+//                 (5.4 s at 48 kHz) for long windows.
+// All rings advance together, so one write position serves every channel. Above 48 kHz the
+// engine stores every 2nd or 4th sample (`Telemetry.trace_rate`). Every cell is one atomic
+// word, so a concurrent read is never torn; the worst case is a one-sample-old value.
+
+pub const TRACE_FINE_LEN: u64 = 16384u64
+pub const TRACE_COARSE_LEN: u64 = 4096u64
+pub const TRACE_COARSE_DIV: u64 = 64u64
+
+pub struct TraceBank {
+    priv fine: Vec<std.sync.Atomic<u32>>
+    priv coarse: Vec<std.sync.Atomic<u64>>
+    priv wpos: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+/// Allocates the rings of every trace channel of the catalogue. Off the audio thread only.
+pub fn TraceBank.new() -> TraceBank {
+    let n = example.rack.tables.TRACE_COUNT
+    TraceBank {
+        fine: std.Vec.zeroed_atomic_u32(n * TRACE_FINE_LEN)
+        coarse: std.Vec.zeroed_atomic_u64(n * TRACE_COARSE_LEN)
+        wpos: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    }
+}
+
+/// Number of fine samples written so far (the index of the next sample).
+pub fn TraceBank.pos(tb: TraceBank) -> u64 {
+    tb.wpos.value.load(std.sync.Ordering.Acquire)
+}
+
+/// Audio thread: stores fine sample `pos` of channel `ring`.
+pub fn TraceBank.put(tb: TraceBank, ring: u64, pos: u64, x: f32) {
+    tb.fine[ring * TRACE_FINE_LEN + (pos & (TRACE_FINE_LEN - 1u64))].store(x.to_bits(), std.sync.Ordering.Relaxed)
+}
+
+/// Audio thread: stores the (min, max) pair of coarse cell `cell` of channel `ring`.
+pub fn TraceBank.put_coarse(tb: TraceBank, ring: u64, cell: u64, lo: f32, hi: f32) {
+    let word = lo.to_bits().to_u64() | (hi.to_bits().to_u64() << 32u64)
+    tb.coarse[ring * TRACE_COARSE_LEN + (cell & (TRACE_COARSE_LEN - 1u64))].store(word, std.sync.Ordering.Relaxed)
+}
+
+/// Audio thread: publishes the write position after the samples of `pos − 1` were stored.
+pub fn TraceBank.commit(tb: TraceBank, pos: u64) {
+    tb.wpos.value.store(pos, std.sync.Ordering.Release)
+}
+
+/// UI: fine sample with absolute index `index` (valid for the last TRACE_FINE_LEN samples).
+pub fn TraceBank.fine_at(tb: TraceBank, ring: u64, index: u64) -> f32 {
+    std.f32.from_bits(tb.fine[ring * TRACE_FINE_LEN + (index & (TRACE_FINE_LEN - 1u64))].load(std.sync.Ordering.Relaxed))
+}
+
+/// UI: (min, max) of coarse cell `cell` (cell c covers fine samples 64·c … 64·c + 63).
+pub fn TraceBank.coarse_at(tb: TraceBank, ring: u64, cell: u64) -> (f32, f32) {
+    let word = tb.coarse[ring * TRACE_COARSE_LEN + (cell & (TRACE_COARSE_LEN - 1u64))].load(std.sync.Ordering.Relaxed)
+    (std.f32.from_bits((word & 0xFFFF_FFFFu64).to_u32()), std.f32.from_bits((word >> 32u64).to_u32()))
+}
+
+/// UI thread: clears one channel (done when its module is mounted, before the plan is published).
+pub fn TraceBank.clear(tb: TraceBank, ring: u64) {
+    let i = 0u64
+    while i < TRACE_FINE_LEN {
+        tb.fine[ring * TRACE_FINE_LEN + i].store(0u32, std.sync.Ordering.Relaxed)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < TRACE_COARSE_LEN {
+        tb.coarse[ring * TRACE_COARSE_LEN + i].store(0u64, std.sync.Ordering.Relaxed)
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// Engine
+// ============================================================================
+
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x >= lo) { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub struct Engine {
+    pub sample_rate: f64
+    pub mods: example.rack.registry.Modules
+    pub plan: Plan
+
+    // Controls: target (panel value from the host parameter) and smoothed value per control.
+    ctl_target: Vec<f32>
+    ctl_value: Vec<f32>
+    ctl_inv_range: Vec<f32>
+    smooth_a: f32
+
+    // Jack values: this sample and the previous sample (read by delayed cables).
+    outs: Vec<f32>
+    prev: Vec<f32>
+    io: Io
+
+    // Transport (rack-system.md section 8)
+    bpm_target: f32
+    bpm: f32
+    run_target: bool
+    pub run: bool
+    pub phi16: f64
+    pub tick: u64
+
+    // Trace capture
+    trace_now: [f32; 64]
+    trace_lo: [f32; 64]
+    trace_hi: [f32; 64]
+    trace_pos: u64
+    trace_div: u32
+    trace_phase: u32
+
+    // Meters and counters
+    peak_l: f32
+    peak_r: f32
+    peak_decay: f32
+    pub nan_resets: u32
+    pub note_events: u32
+}
+
+priv fn trace_div_for(sample_rate: f64) -> u32 {
+    let k = std.f64.ceil(sample_rate / 48000.0).to_u32()
+    if k < 1u32 { 1u32 } else { k }
+}
+
+/// Engine at `sample_rate` running the default patch with every control at its default.
+/// Allocates: off the audio thread only.
+pub fn Engine.new(sample_rate: f64) -> Engine {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let nc = example.rack.tables.CTL_COUNT
+    let targets = Vec.with_capacity<f32>(nc)
+    let values = Vec.with_capacity<f32>(nc)
+    let inv = Vec.with_capacity<f32>(nc)
+    let i = 0u64
+    while i < nc {
+        let lo = example.rack.tables.CTL_MIN[i]
+        let hi = example.rack.tables.CTL_MAX[i]
+        targets.push(example.rack.tables.CTL_DEFAULT[i])
+        values.push(example.rack.tables.CTL_DEFAULT[i])
+        inv.push(if hi > lo { 1.0f32 / (hi - lo) } else { 0.0f32 })
+        i = i + 1u64
+    }
+    let d = Engine {
+        sample_rate: sr
+        mods: example.rack.registry.Modules.new(sr)
+        plan: Plan.empty()
+        ctl_target: move targets
+        ctl_value: move values
+        ctl_inv_range: move inv
+        smooth_a: example.rack.dsp.smooth_coeff(SMOOTH_TAU, sr).to_f32()
+        outs: Vec.filled<f32>(example.rack.tables.OUT_COUNT, 0.0f32)
+        prev: Vec.filled<f32>(example.rack.tables.OUT_COUNT, 0.0f32)
+        io: Io.zero()
+        bpm_target: example.rack.tables.TEMPO_DEFAULT
+        bpm: example.rack.tables.TEMPO_DEFAULT
+        run_target: false
+        run: false
+        phi16: 0.0
+        tick: 0u64
+        trace_now: [0.0f32; 64]
+        trace_lo: [0.0f32; 64]
+        trace_hi: [0.0f32; 64]
+        trace_pos: 0u64
+        trace_div: trace_div_for(sr)
+        trace_phase: 0u32
+        peak_l: 0.0f32
+        peak_r: 0.0f32
+        peak_decay: std.f64.exp(-1.0 / (0.150 * sr)).to_f32()
+        nan_resets: 0u32
+        note_events: 0u32
+    }
+    d.apply_plan(example.rack.patch.Patch.default().build_plan())
+    d
+}
+
+/// Sample-rate change (rack-system.md section 3.3 rule 7): every module is re-allocated and
+/// re-initialised for the new rate; parameters and cables are kept. Off the audio thread only.
+pub fn Engine.prepare(mut d: Engine, sample_rate: f64) {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    d.sample_rate = sr
+    d.mods = example.rack.registry.Modules.new(sr)
+    d.smooth_a = example.rack.dsp.smooth_coeff(SMOOTH_TAU, sr).to_f32()
+    d.peak_decay = std.f64.exp(-1.0 / (0.150 * sr)).to_f32()
+    d.trace_div = trace_div_for(sr)
+    d.reset()
+}
+
+/// Resets every mounted module, the jack values, the smoothers and the transport position. RT-safe.
+pub fn Engine.reset(mut d: Engine) {
+    let n = d.plan.n_order.to_u64()
+    let oi = 0u64
+    while oi < n {
+        reset_module(mut d, d.plan.order[oi].to_u64(), d.plan)
+        oi = oi + 1u64
+    }
+    let i = 0u64
+    while i < d.outs.len() {
+        d.outs[i] = 0.0f32
+        d.prev[i] = 0.0f32
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.ctl_value.len() {
+        d.ctl_value[i] = d.ctl_target[i]
+        i = i + 1u64
+    }
+    d.bpm = d.bpm_target
+    d.run = d.run_target
+    d.phi16 = 0.0
+    d.tick = 0u64
+    d.trace_phase = 0u32
+    d.peak_l = 0.0f32
+    d.peak_r = 0.0f32
+}
+
+priv fn snap_controls(mut d: Engine, ty: u64) {
+    let c0 = example.rack.tables.MOD_CTL0[ty].to_u64()
+    let nc = example.rack.tables.MOD_NCTL[ty].to_u64()
+    let j = 0u64
+    while j < nc {
+        d.ctl_value[c0 + j] = d.ctl_target[c0 + j]
+        j = j + 1u64
+    }
+}
+
+priv fn zero_outputs(mut d: Engine, ty: u64) {
+    let o0 = example.rack.tables.MOD_OUT0[ty].to_u64()
+    let no = example.rack.tables.MOD_NOUT[ty].to_u64()
+    let j = 0u64
+    while j < no {
+        d.outs[o0 + j] = 0.0f32
+        j = j + 1u64
+    }
+}
+
+/// Resets module `ty` to its initial state under plan `p`. RANDOM SEQ additionally gets the
+/// patch's stored register back (rack-system.md sections 13 and 14: the register is patch data).
+priv fn reset_module(mut d: Engine, ty: u64, p: Plan) {
+    d.mods.reset(ty, p.seed)
+    if ty == example.rack.tables.M_MU {
+        d.mods.mu.set_bits(p.mu_bits)
+    }
+}
+
+/// Swaps in a new evaluation plan (block boundary). RT-safe: no allocation.
+///   newly mounted module  initial state, random generators seeded, smoothers at their targets
+///   ejected module        its outputs no longer exist (0 V)
+///   new epoch             a patch was loaded: every mounted module is reset, the transport stops
+/// Delayed cables read 0 V on the first sample after the swap.
+pub fn Engine.apply_plan(mut d: Engine, p: Plan) {
+    let old = d.plan
+    let new_epoch = p.epoch != old.epoch
+    let ty = 0u64
+    while ty < example.rack.tables.MOD_COUNT {
+        let was = old.is_mounted(ty)
+        let now = p.is_mounted(ty)
+        if now && (!was || new_epoch || p.mount_gen[ty] != old.mount_gen[ty]) {
+            reset_module(mut d, ty, p)
+            snap_controls(mut d, ty)
+            zero_outputs(mut d, ty)
+        } else if was && !now {
+            zero_outputs(mut d, ty)
+        }
+        ty = ty + 1u64
+    }
+    let i = 0u64
+    while i < d.prev.len() {
+        d.prev[i] = 0.0f32
+        i = i + 1u64
+    }
+    if new_epoch {
+        d.phi16 = 0.0
+        d.tick = 0u64
+        d.bpm = d.bpm_target
+    }
+    d.plan = p
+}
+
+/// Sets a host parameter from its plain value (panel units). RT-safe.
+pub fn Engine.set_param(mut d: Engine, id: u32, plain: f64) {
+    if id >= example.rack.tables.PARAM_COUNT { return }
+    if std.f64.is_nan(plain) || std.f64.is_infinite(plain) { return }
+    if id == example.rack.tables.P_TEMPO {
+        d.bpm_target = clamp_f32(plain.to_f32(), example.rack.tables.TEMPO_MIN, example.rack.tables.TEMPO_MAX)
+        return
+    }
+    if id == example.rack.tables.P_RUN {
+        d.run_target = plain >= 0.5
+        return
+    }
+    let ci = (id - example.rack.tables.CTL_PARAM_BASE).to_u64()
+    let v = clamp_f32(plain.to_f32(), example.rack.tables.CTL_MIN[ci], example.rack.tables.CTL_MAX[ci])
+    let stepped = example.rack.tables.CTL_KIND[ci] != example.rack.tables.KIND_KNOB
+    d.ctl_target[ci] = if stepped { std.f32.round(v) } else { v }
+    // Control values outlive the panel (section 5.4): an unmounted module keeps its value current.
+    if !d.plan.is_mounted(example.rack.tables.CTL_MOD[ci].to_u64()) {
+        d.ctl_value[ci] = d.ctl_target[ci]
+    }
+}
+
+/// Current target of a host parameter in panel units.
+pub fn Engine.param(d: Engine, id: u32) -> f64 {
+    if id == example.rack.tables.P_TEMPO { return d.bpm_target.to_f64() }
+    if id == example.rack.tables.P_RUN { return if d.run_target { 1.0 } else { 0.0 } }
+    if id >= example.rack.tables.PARAM_COUNT { return 0.0 }
+    d.ctl_target[(id - example.rack.tables.CTL_PARAM_BASE).to_u64()].to_f64()
+}
+
+/// Current value of a global output jack in volts (after the limit).
+pub fn Engine.out_volts(d: Engine, out_index: u64) -> f32 {
+    d.outs[out_index]
+}
+
+/// Current (smoothed) panel value of a global control.
+pub fn Engine.control_value(d: Engine, ctl_index: u64) -> f32 {
+    d.ctl_value[ctl_index]
+}
+
+// Note events (rack-system.md section 10.1). With PULSE ejected they are discarded.
+
+pub fn Engine.note_on(mut d: Engine, note: i32, velocity: i32) {
+    d.note_events = if d.note_events == 0xFFFF_FFFFu32 { 0u32 } else { d.note_events + 1u32 }
+    if !d.plan.is_mounted(example.rack.tables.M_PU) { return }
+    d.mods.pu.note_on(note, velocity)
+}
+
+pub fn Engine.note_off(mut d: Engine, note: i32) {
+    d.note_events = if d.note_events == 0xFFFF_FFFFu32 { 0u32 } else { d.note_events + 1u32 }
+    if !d.plan.is_mounted(example.rack.tables.M_PU) { return }
+    d.mods.pu.note_off(note)
+}
+
+/// Pitch bend, −1 … +1.
+pub fn Engine.bend(mut d: Engine, value: f32) {
+    if !d.plan.is_mounted(example.rack.tables.M_PU) { return }
+    d.mods.pu.bend(value.to_f64())
+}
+
+/// Mod wheel, 0 … 1. No destination in version 1 (rack-system.md section 10.1).
+pub fn Engine.mod_wheel(mut d: Engine, value: f32) {
+    let _ = value
+    let _ = d.sample_rate
+}
+
+pub fn Engine.all_notes_off(mut d: Engine) {
+    if !d.plan.is_mounted(example.rack.tables.M_PU) { return }
+    d.mods.pu.all_notes_off()
+}
+
+/// One sample: evaluates every mounted module once in plan order (section 7.2), advances the
+/// transport (section 8.2) and returns the host output (DRAIN; silence when it is ejected).
+pub fn Engine.tick(mut d: Engine) -> (f32, f32) {
+    let a = d.smooth_a
+
+    // Transport controls. RUN pressed while stopped restarts the position.
+    d.bpm = d.bpm + a * (d.bpm_target - d.bpm)
+    if d.run_target != d.run {
+        d.run = d.run_target
+        if d.run {
+            d.phi16 = 0.0
+            d.tick = 0u64
+        }
+    }
+
+    let host_l = 0.0f32
+    let host_r = 0.0f32
+    let n = d.plan.n_order.to_u64()
+    let oi = 0u64
+    while oi < n {
+        let ty = d.plan.order[oi].to_u64()
+
+        // Controls: K() and u()
+        let c0 = example.rack.tables.MOD_CTL0[ty].to_u64()
+        let nc = example.rack.tables.MOD_NCTL[ty].to_u64()
+        let j = 0u64
+        while j < nc {
+            let ci = c0 + j
+            let k = if example.rack.tables.CTL_KIND[ci] == example.rack.tables.KIND_KNOB {
+                d.ctl_value[ci] + a * (d.ctl_target[ci] - d.ctl_value[ci])
+            } else {
+                d.ctl_target[ci]
+            }
+            d.ctl_value[ci] = k
+            d.io.k[j] = k
+            d.io.u[j] = (k - example.rack.tables.CTL_MIN[ci]) * d.ctl_inv_range[ci]
+            j = j + 1u64
+        }
+
+        // Inputs: V()
+        let i0 = example.rack.tables.MOD_IN0[ty].to_u64()
+        let ni = example.rack.tables.MOD_NIN[ty].to_u64()
+        j = 0u64
+        while j < ni {
+            let src = d.plan.in_src[i0 + j]
+            d.io.v[j] = if src == SRC_NONE {
+                0.0f32
+            } else if (src & SRC_DELAYED) != 0u16 {
+                d.prev[(src & SRC_INDEX_MASK).to_u64()]
+            } else {
+                d.outs[src.to_u64()]
+            }
+            j = j + 1u64
+        }
+
+        let o0 = example.rack.tables.MOD_OUT0[ty].to_u64()
+        let no = example.rack.tables.MOD_NOUT[ty].to_u64()
+        j = 0u64
+        while j < no {
+            d.io.o[j] = 0.0f32
+            j = j + 1u64
+        }
+        d.io.in_mask = d.plan.in_mask[ty].to_u32()
+        d.io.out_mask = d.plan.out_mask[ty].to_u32()
+        d.io.trace = [0.0f32; 4]
+        d.io.host_l = 0.0f32
+        d.io.host_r = 0.0f32
+        d.io.run = d.run
+        d.io.tick = d.tick
+        d.io.phi16 = d.phi16
+        d.io.bpm = d.bpm
+
+        d.mods.step(ty, mut d.io)
+
+        // Output limit and NaN rule (section 3.3)
+        let bad = !is_finite_f32(d.io.host_l) || !is_finite_f32(d.io.host_r)
+        j = 0u64
+        while j < no {
+            if !is_finite_f32(d.io.o[j]) {
+                bad = true
+            }
+            j = j + 1u64
+        }
+        if bad {
+            reset_module(mut d, ty, d.plan)
+            zero_outputs(mut d, ty)
+            d.io.trace = [0.0f32; 4]
+            d.io.host_l = 0.0f32
+            d.io.host_r = 0.0f32
+            d.nan_resets = if d.nan_resets == 0xFFFF_FFFFu32 { 1u32 } else { d.nan_resets + 1u32 }
+        } else {
+            j = 0u64
+            while j < no {
+                d.outs[o0 + j] = clamp_f32(d.io.o[j], -OUT_LIMIT_V, OUT_LIMIT_V)
+                j = j + 1u64
+            }
+        }
+        if ty == example.rack.tables.M_DR {
+            host_l = d.io.host_l
+            host_r = d.io.host_r
+        }
+
+        let t0 = example.rack.tables.MOD_TRACE0[ty].to_u64()
+        let nt = example.rack.tables.MOD_NTRACE[ty].to_u64()
+        j = 0u64
+        while j < nt {
+            d.trace_now[t0 + j] = d.io.trace[j]
+            j = j + 1u64
+        }
+        oi = oi + 1u64
+    }
+
+    // Delayed cables read this sample's values in the next sample.
+    let i = 0u64
+    let n_out = d.outs.len()
+    while i < n_out {
+        d.prev[i] = d.outs[i]
+        i = i + 1u64
+    }
+
+    // Transport advances after the last module.
+    if d.run {
+        d.phi16 = d.phi16 + 4.0 * d.bpm.to_f64() / (60.0 * d.sample_rate)
+        if d.phi16 >= 1.0 {
+            d.phi16 = d.phi16 - 1.0
+            d.tick = d.tick + 1u64
+        }
+    }
+
+    // Host output (section 3.3 rule 6)
+    let out_l = clamp_f32(host_l, -1.0f32, 1.0f32)
+    let out_r = clamp_f32(host_r, -1.0f32, 1.0f32)
+    let al = std.f32.abs(out_l)
+    let ar = std.f32.abs(out_r)
+    d.peak_l = if al > d.peak_l { al } else { d.peak_l * d.peak_decay }
+    d.peak_r = if ar > d.peak_r { ar } else { d.peak_r * d.peak_decay }
+    (out_l, out_r)
+}
+
+/// Records the `io.trace` values of the sample just computed into the shared rings.
+/// Called once after every `tick` by the audio wrapper. RT-safe (atomic stores only).
+pub fn Engine.write_traces(mut d: Engine, tb: TraceBank) {
+    d.trace_phase = d.trace_phase + 1u32
+    if d.trace_phase < d.trace_div { return }
+    d.trace_phase = 0u32
+    let pos = d.trace_pos
+    let cell_end = (pos & (TRACE_COARSE_DIV - 1u64)) == (TRACE_COARSE_DIV - 1u64)
+    let cell_start = (pos & (TRACE_COARSE_DIV - 1u64)) == 0u64
+    let n = d.plan.n_order.to_u64()
+    let oi = 0u64
+    while oi < n {
+        let ty = d.plan.order[oi].to_u64()
+        let t0 = example.rack.tables.MOD_TRACE0[ty].to_u64()
+        let nt = example.rack.tables.MOD_NTRACE[ty].to_u64()
+        let j = 0u64
+        while j < nt {
+            let r = t0 + j
+            let x = d.trace_now[r]
+            tb.put(r, pos, x)
+            if cell_start || x < d.trace_lo[r] { d.trace_lo[r] = x }
+            if cell_start || x > d.trace_hi[r] { d.trace_hi[r] = x }
+            if cell_end {
+                tb.put_coarse(r, pos / TRACE_COARSE_DIV, d.trace_lo[r], d.trace_hi[r])
+            }
+            j = j + 1u64
+        }
+        oi = oi + 1u64
+    }
+    d.trace_pos = pos + 1u64
+    tb.commit(d.trace_pos)
+}
+
+/// Snapshot for the UI. RT-safe.
+pub fn Engine.telemetry(d: Engine) -> Telemetry {
+    let t = Telemetry.empty()
+    t.sample_rate = d.sample_rate.to_f32()
+    t.trace_rate = (d.sample_rate / d.trace_div.to_f64()).to_f32()
+    t.plan_serial = d.plan.serial
+    t.run = d.run
+    t.tick = (d.tick & 0xFFFF_FFFFu64).to_u32()
+    t.phi16 = d.phi16.to_f32()
+    t.bpm = d.bpm
+    t.peak_l = d.peak_l
+    t.peak_r = d.peak_r
+    t.nan_resets = d.nan_resets
+    t.note_events = d.note_events
+    let n = d.plan.n_order.to_u64()
+    let oi = 0u64
+    while oi < n {
+        let ty = d.plan.order[oi].to_u64()
+        let slots = d.mods.display(ty)
+        t.disp[ty * 4u64] = slots[0]
+        t.disp[ty * 4u64 + 1u64] = slots[1]
+        t.disp[ty * 4u64 + 2u64] = slots[2]
+        t.disp[ty * 4u64 + 3u64] = slots[3]
+        oi = oi + 1u64
+    }
+    t
+}

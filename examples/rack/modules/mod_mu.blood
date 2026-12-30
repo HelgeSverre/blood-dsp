@@ -1,0 +1,307 @@
+// DISPLAY mod=mu: d0=16-bit register as an integer 0 … 65535, bit j of the integer (LSB = bit 0) is register bit b[j], so lamp i (1 … 8) is lit when (d0 >> (i−1)) & 1 = 1; d1=loop length n, 2 … 16 bits; d2=step counter k, 0 … n−1 (clocks since the last reset, modulo n); d3=GATE output state, 0 or 1; trace0=none (the module has no trace channel); text T1="LOOP <d1>"; T2="LOCKED" if K(mu.chance)=0, "RANDOM" if K(mu.chance)>60, else "DRIFTING"
+// DISPLAY mod=mu graph (the bar graph of the spec, drawn from d0 and d1): n bars, bar i (0 … n−1) height 3 + 30·x_i/255 px with x_i = Σ_{j=0…7} bit(j,i)·2^(7−j), bit(j,i) = b[(j−i) mod n] for j<n and b[j] for j≥n, b[] taken from d0; bar 0 outlined
+namespace example.rack.mod_mu
+
+// RANDOM SEQ (MUTATION) · looping shift register
+// Shift-register sequencer that loops, drifts or randomises a pattern.
+//
+// Spec: docs/design/rack/modules-core.md § MUTATION (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_mu_tests.blood`.
+//
+//   controls  MU_K_CHANCE  knob 0..100 %     flip probability 0.5 · ch per clock
+//             MU_K_STEPS   stepped 2..16     loop length n
+//             MU_K_RANGE   stepped 1..5 oct  CV span R volts
+//             MU_K_GATEP   knob 0..100 %     gate length max(1 ms, u · clock period); ≥ 99.9 % = tied
+//             MU_K_SCALE   selector 0..3     FREE, MINOR, MAJOR, PENTA
+//             MU_K_BIT1 … MU_K_BIT8  toggles the eight bit lamps (see below)
+//   inputs    MU_IN_CLK, MU_IN_RESET, MU_IN_CHANCE (ch = clamp(u + V/10, 0, 1)), MU_IN_WRITE
+//   outputs   MU_OUT_NOISE (±5 V white noise), MU_OUT_GATE (0 / +10 V), MU_OUT_CV (0 … R V)
+//
+// The register. `reg` is a u16 whose bit j is the spec's b[j]: the same packing as
+// `example.rack.patch.Patch.mu_bits` ("bit 0 first"), default 0x8B4D = 1 0 1 1 0 0 1 0 1 1 0 1 0 0 0 1.
+//
+// The bit lamps. Phase 1 exposes the lamps as eight host toggles (`mu.bit1` … `mu.bit8`), but the
+// register moves on its own with every clock, so a toggle cannot BE a register bit. This module
+// reads them as buttons: each change of toggle i (0 → 1 or 1 → 0) is one lamp press and inverts
+// b[i − 1], which is the spec's "pressing it inverts that bit immediately". The toggle states seen in
+// the first sample after a reset are only latched. The lamp picture must therefore come from
+// `display()[0]`, not from the toggle parameter (they agree until the first clock).
+//
+// The clock period. Algorithm step 4.1 sets P = ct on every clock, which on the first clock
+// would be the time since the module was mounted; the Edge cases section says "gate length
+// before two clocks have been received uses the default period of 0.25 s". The edge case is
+// followed: P is measured from the second accepted clock on.
+//
+// The patch's `mu_bits`. The engine calls `State.set_bits(bits)` after every reset of this
+// module (`engine.reset_module`): `State.set_bits(bits)` (patch load: restores the
+// pattern and sets the step counter to 0, as the Edge cases section says) and `State.bits()`
+// (to store the pattern back into the patch; also in `display()[0]`).
+
+/// Initial register, bit 0 first: 1 0 1 1 0 0 1 0 1 1 0 1 0 0 0 1 (= `patch.MU_BITS_DEFAULT`).
+pub const BITS_DEFAULT: u16 = 0x8B4Du16
+/// `gc` value of a tied gate (GATE at 100 %): 2^31 − 1.
+pub const GC_TIED: u32 = 2147483647u32
+priv const CT_MAX: u32 = 1073741824u32
+
+// Scale tables of Algorithm step 7 (semitones above C), each padded to 7 entries.
+priv const SCALE_MINOR: [f64; 7] = [0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 10.0]
+priv const SCALE_MAJOR: [f64; 7] = [0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0]
+priv const SCALE_PENTA: [f64; 7] = [0.0, 3.0, 5.0, 7.0, 10.0, 0.0, 0.0]
+
+pub struct State {
+    pub fs: f64
+    /// Register b[0 … 15], bit j = b[j].
+    pub reg: u16
+    /// Step counter `k`: clocks since the last reset, modulo n.
+    pub k: u32
+    /// Previous loop length `np`.
+    pub np: u32
+    /// Clock timer `ct` in samples.
+    pub ct: u32
+    /// Clock period `P` in samples.
+    pub period: u32
+    /// Gate counter `gc` in samples.
+    pub gc: u32
+    /// Reset guard `rg` in samples.
+    pub rg: u32
+    clk: example.rack.dsp.Schmitt
+    rst: example.rack.dsp.Schmitt
+    wr: example.rack.dsp.Schmitt
+    clk_seen: bool
+    /// Stream 0: flip decisions.
+    pub rng_flip: example.rack.dsp.Rng
+    /// Stream 1: noise.
+    pub rng_noise: example.rack.dsp.Rng
+    n_trig: u32
+    /// Lamp toggles seen in the previous sample (bit i = `mu.bit<i+1>`), valid when `tog_seen`.
+    tog: u32
+    tog_seen: bool
+    gate_hi: bool
+    // CV cache: the quantised voltage for (register value, RANGE, SCALE).
+    cv_x: u32
+    cv_range: i32
+    cv_scale: i32
+    cv: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let s = State {
+        fs: sample_rate
+        reg: BITS_DEFAULT
+        k: 0u32
+        np: 8u32
+        ct: 0u32
+        period: 0u32
+        gc: 0u32
+        rg: 0u32
+        clk: example.rack.dsp.Schmitt.new()
+        rst: example.rack.dsp.Schmitt.new()
+        wr: example.rack.dsp.Schmitt.new()
+        clk_seen: false
+        rng_flip: example.rack.dsp.Rng.new(1u32)
+        rng_noise: example.rack.dsp.Rng.new(1u32)
+        n_trig: example.rack.dsp.n_trig(sample_rate)
+        tog: 0u32
+        tog_seen: false
+        gate_hi: false
+        cv_x: 0xFFFFu32
+        cv_range: 0i32
+        cv_scale: 0i32
+        cv: 0.0
+    }
+    s.reset(1u32)
+    s
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    s.reg = BITS_DEFAULT
+    s.k = 0u32
+    s.np = 8u32
+    s.ct = 0u32
+    s.period = example.rack.dsp.round_away(0.25 * s.fs).to_u32()
+    s.gc = 0u32
+    s.rg = 0u32
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.rst = example.rack.dsp.Schmitt.new()
+    s.wr = example.rack.dsp.Schmitt.new()
+    s.clk_seen = false
+    s.rng_flip = example.rack.dsp.Rng.for_module("mu", seed, 0u32)
+    s.rng_noise = example.rack.dsp.Rng.for_module("mu", seed, 1u32)
+    s.tog = 0u32
+    s.tog_seen = false
+    s.gate_hi = false
+    s.cv_x = 0xFFFFu32
+}
+
+/// Patch load: restores the 16 register bits (bit j = b[j]) and sets the step counter to 0.
+pub fn State.set_bits(mut s: State, bits: u16) {
+    s.reg = bits
+    s.k = 0u32
+}
+
+/// The 16 register bits (bit j = b[j]), for `Patch.mu_bits`.
+pub fn State.bits(s: State) -> u16 {
+    s.reg
+}
+
+/// Register bit b[j], 0 or 1.
+pub fn State.bit(s: State, j: u32) -> u32 {
+    (s.reg.to_u32() >> j) & 1u32
+}
+
+/// Mask of the first n register bits.
+priv fn loop_mask(n: u32) -> u32 {
+    (1u32 << n) - 1u32
+}
+
+/// Step 6: x = Σ b[j] · 2^(7 − j), j = 0 … 7 (b[0] is the most significant bit).
+pub fn register_value(reg: u16) -> u32 {
+    let r = reg.to_u32()
+    let x = 0u32
+    let j = 0u32
+    while j < 8u32 {
+        x = x | (((r >> j) & 1u32) << (7u32 - j))
+        j = j + 1u32
+    }
+    x
+}
+
+/// Step 7: the allowed pitch 12 · o + t nearest to `semis`; on an exact tie the lower one.
+pub fn quantise(semis: f64, scale: i32) -> f64 {
+    let len = if scale == 3i32 { 5u64 } else { 7u64 }
+    let oct = 12.0 * std.f64.floor(semis / 12.0)
+    // Candidates in ascending order: the top note of the octave below, this octave, the root above.
+    let top = if scale == 1i32 { SCALE_MINOR[6] } else if scale == 2i32 { SCALE_MAJOR[6] } else { SCALE_PENTA[4] }
+    let best = oct - 12.0 + top
+    let best_d = std.f64.abs(semis - best)
+    let i = 0u64
+    while i <= len {
+        let t = if i == len {
+            12.0
+        } else if scale == 1i32 {
+            SCALE_MINOR[i]
+        } else if scale == 2i32 {
+            SCALE_MAJOR[i]
+        } else {
+            SCALE_PENTA[i]
+        }
+        let c = oct + t
+        let d = std.f64.abs(semis - c)
+        if d < best_d {
+            best = c
+            best_d = d
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // Bit lamp presses: every change of a lamp toggle inverts its register bit.
+    let tog = 0u32
+    let i = 0u64
+    while i < 8u64 {
+        if io.k[example.rack.tables.MU_K_BIT1 + i] >= 0.5f32 {
+            tog = tog | (1u32 << i.to_u32())
+        }
+        i = i + 1u64
+    }
+    if s.tog_seen && tog != s.tog {
+        s.reg = (s.reg.to_u32() ^ (tog ^ s.tog)).to_u16()
+    }
+    s.tog = tog
+    s.tog_seen = true
+
+    // 1. Loop length
+    let steps = io.s(example.rack.tables.MU_K_STEPS)
+    let n = if steps < 2i32 { 2u32 } else if steps > 16i32 { 16u32 } else { steps.to_u32() }
+    if n != s.np {
+        s.k = 0u32
+        s.np = n
+    }
+    let mask = loop_mask(n)
+
+    // 2. Reset: rotate the first n bits left by k, which undoes the k shifts since the last reset.
+    if s.rst.update(io.v[example.rack.tables.MU_IN_RESET].to_f64()) {
+        let r = s.reg.to_u32()
+        let low = r & mask
+        let kk = s.k % n
+        let rot = ((low >> kk) | (low << (n - kk))) & mask
+        s.reg = ((r & (0xFFFFu32 ^ mask)) | rot).to_u16()
+        s.k = 0u32
+        s.rg = s.n_trig
+    }
+
+    // 3. Clock timing
+    if s.ct < CT_MAX {
+        s.ct = s.ct + 1u32
+    }
+
+    // 4. Clock edge (ignored within 1 ms after a reset)
+    let ck = s.clk.update(io.v[example.rack.tables.MU_IN_CLK].to_f64())
+    let _ = s.wr.update(io.v[example.rack.tables.MU_IN_WRITE].to_f64())
+    if ck && s.rg == 0u32 {
+        // The first clock after a reset has no period to measure: P keeps its default (0.25 s).
+        if s.clk_seen {
+            s.period = s.ct
+        }
+        s.clk_seen = true
+        s.ct = 0u32
+        let ch = example.rack.dsp.clamp(
+            io.u[example.rack.tables.MU_K_CHANCE].to_f64() + io.v[example.rack.tables.MU_IN_CHANCE].to_f64() / 10.0,
+            0.0,
+            1.0,
+        )
+        let r = s.reg.to_u32()
+        let last = (r >> (n - 1u32)) & 1u32
+        // One random number per clock, also when WRITE is high.
+        let draw = s.rng_flip.rnd()
+        let nb = if s.wr.h { 1u32 } else if draw < 0.5 * ch { 1u32 - last } else { last }
+        let low = (((r & mask) << 1u32) | nb) & mask
+        s.reg = ((r & (0xFFFFu32 ^ mask)) | low).to_u16()
+        s.k = (s.k + 1u32) % n
+        if nb == 1u32 {
+            let ug = io.u[example.rack.tables.MU_K_GATEP].to_f64()
+            if ug >= 0.999 {
+                s.gc = GC_TIED
+            } else {
+                let len = example.rack.dsp.round_away(ug * s.period.to_f64()).to_u32()
+                s.gc = if len > s.n_trig { len } else { s.n_trig }
+            }
+        } else {
+            s.gc = 0u32
+        }
+    }
+    if s.rg > 0u32 {
+        s.rg = s.rg - 1u32
+    }
+
+    // 5. Gate output
+    s.gate_hi = s.gc > 0u32
+    if s.gate_hi {
+        io.o[example.rack.tables.MU_OUT_GATE] = 10.0f32
+        s.gc = s.gc - 1u32
+    } else {
+        io.o[example.rack.tables.MU_OUT_GATE] = 0.0f32
+    }
+
+    // 6. and 7. Register value and CV (recomputed when the bits, RANGE or SCALE change)
+    let x = register_value(s.reg)
+    let range = io.s(example.rack.tables.MU_K_RANGE)
+    let scale = io.s(example.rack.tables.MU_K_SCALE)
+    if x != s.cv_x || range != s.cv_range || scale != s.cv_scale {
+        s.cv_x = x
+        s.cv_range = range
+        s.cv_scale = scale
+        let v = (x.to_f64() / 255.0) * range.to_f64()
+        s.cv = if scale >= 1i32 && scale <= 3i32 { quantise(12.0 * v, scale) / 12.0 } else { v }
+    }
+    io.o[example.rack.tables.MU_OUT_CV] = s.cv.to_f32()
+
+    // 8. Noise
+    io.o[example.rack.tables.MU_OUT_NOISE] = (5.0 * s.rng_noise.rnd2()).to_f32()
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.reg.to_f32(), s.np.to_f32(), s.k.to_f32(), if s.gate_hi { 1.0f32 } else { 0.0f32 }]
+}

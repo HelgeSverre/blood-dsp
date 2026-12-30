@@ -1,0 +1,315 @@
+// DISPLAY mod=cl: d0=frozen fz, 0 or 1; d1=number of grains sounding, 0 … 32; d2=grain duration Gs, milliseconds, 10 … 500; d3=smoothed blend bs, 0 (dry) … 1 (wet); trace0=O(cl.outl) in volts, draw ±5 V full height over the last 0.1 s; text T1="FROZEN" if d0=1 else "GRAINS"; T2=none
+namespace example.rack.mod_cl
+
+// GRAINS (CLOT) · granular processor
+// Chops incoming audio into overlapping grains and can freeze it.
+//
+// Spec: docs/design/rack/modules-core.md § CLOT (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_cl_tests.blood`.
+//
+//   controls  CL_K_POS    knob 0..100     start delay D = Dmin + p² · (Dmax − Dmin)
+//             CL_K_SIZE   knob 0..100     grain duration Gs = 0.010 s · 50^z (10 … 500 ms)
+//             CL_K_DENS   knob 0..100     overlap ov = 0.5 · 16^u (0.5 … 8 grains at once)
+//             CL_K_SCAB   knob 0..100     window taper α = 1 − 0.95 · sc, timing jitter ±90 % · sc
+//             CL_K_PITCH  knob −12..12 st playback rate rt = 2^(K / 12)
+//             CL_K_BLEND  knob 0..100 %   dry/wet; forced to 1 while frozen
+//             CL_K_FRZ    toggle          recording stops (OR with the FREEZE input)
+//   inputs    CL_IN_IN, CL_IN_POS (p = clamp(u + V/10, 0, 1)), CL_IN_FRZ, CL_IN_SIZE (z likewise)
+//   outputs   CL_OUT_OUTL, CL_OUT_OUTR: (1 − bs) · input + bs · grain sum
+//   traces    io.trace[0] = O(cl.outl)
+//
+// Readings of the spec that are not spelled out there:
+//   - The record buffer holds ceil(4.0 · fs) + 4 samples (S6); "the buffer length" in the modulo
+//     operations is that number. B in the Dmax formula is 4.0 s.
+//   - A grain that is skipped because all 32 voices are busy draws no pan random number (the
+//     interval random number is always drawn).
+//   - `bs` starts at u(cl.blend) of the first sample after a reset (reset has no control values).
+//   - The per-grain constants 1 / (Ng − 1) and 2π / α are latched with the grain, and Gs, ov and
+//     rt are recomputed only when SIZE, DENSITY or PITCH change. The results are identical.
+
+/// Record buffer length B in seconds.
+pub const BUFFER_SECONDS: f64 = 4.0
+/// Number of grain voices.
+pub const VOICES: u64 = 32u64
+
+pub struct State {
+    pub fs: f64
+    /// Mono record buffer, ceil(4 · fs) + 4 samples.
+    pub buf: Vec<f32>
+    /// Write index `wi`.
+    pub wi: u64
+    /// Scheduler countdown `cd` in samples.
+    pub cd: f64
+    /// Smoothed blend `bs`.
+    pub bs: f64
+    bs_seen: bool
+    pub rng: example.rack.dsp.Rng
+    frz: example.rack.dsp.Schmitt
+    a_blend: f64
+
+    /// Bit v is set while voice v is active.
+    pub active: u32
+    /// Per voice: sample counter i, length Ng, start index sp, rate rt, gains, taper α.
+    pub v_i: [u32; 32]
+    pub v_ng: [u32; 32]
+    pub v_sp: [f64; 32]
+    pub v_rt: [f64; 32]
+    pub v_gl: [f64; 32]
+    pub v_gr: [f64; 32]
+    pub v_alpha: [f64; 32]
+    v_inv: [f64; 32]
+    v_wk: [f64; 32]
+
+    // Control caches
+    key_z: f64
+    /// Grain duration Gs in seconds.
+    pub gs: f64
+    key_dens: f32
+    /// Overlap ov and nrm = 1 / sqrt(max(1, ov)).
+    pub ov: f64
+    nrm: f64
+    key_pitch: f32
+    /// Playback rate of new grains.
+    pub rt: f64
+    fz: bool
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let n = std.f64.ceil(BUFFER_SECONDS * sample_rate).to_u64() + 4u64
+    let s = State {
+        fs: sample_rate
+        buf: Vec.filled<f32>(n, 0.0f32)
+        wi: 0u64
+        cd: 0.0
+        bs: 0.0
+        bs_seen: false
+        rng: example.rack.dsp.Rng.new(1u32)
+        frz: example.rack.dsp.Schmitt.new()
+        a_blend: example.rack.dsp.smooth_coeff(0.005, sample_rate)
+        active: 0u32
+        v_i: [0u32; 32]
+        v_ng: [16u32; 32]
+        v_sp: [0.0; 32]
+        v_rt: [1.0; 32]
+        v_gl: [0.0; 32]
+        v_gr: [0.0; 32]
+        v_alpha: [1.0; 32]
+        v_inv: [0.0; 32]
+        v_wk: [0.0; 32]
+        key_z: -1.0
+        gs: 0.010
+        key_dens: -1.0f32
+        ov: 0.5
+        nrm: 1.0
+        key_pitch: -1000.0f32
+        rt: 1.0
+        fz: false
+    }
+    s.reset(1u32)
+    s
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let n = s.buf.len()
+    let i = 0u64
+    while i < n {
+        s.buf[i] = 0.0f32
+        i = i + 1u64
+    }
+    s.wi = 0u64
+    s.cd = 0.0
+    s.bs = 0.0
+    s.bs_seen = false
+    s.rng = example.rack.dsp.Rng.for_module("cl", seed, 0u32)
+    s.frz = example.rack.dsp.Schmitt.new()
+    s.active = 0u32
+    s.fz = false
+    // Catalogue default SIZE 45 so that `display()` is right before the first sample.
+    s.key_z = 0.45f32.to_f64()
+    s.gs = grain_seconds(s.key_z)
+}
+
+/// Gs = 0.010 s · 50^z.
+pub fn grain_seconds(z: f64) -> f64 {
+    0.010 * std.f64.pow(50.0, z)
+}
+
+/// Step 5: D = Dmin + p² · (Dmax − Dmin), Dmin = rt · Gs + 0.002, Dmax = B − Gs − 0.002 (seconds).
+pub fn start_delay(p: f64, gs: f64, rt: f64) -> f64 {
+    let dmin = rt * gs + 0.002
+    let dmax = BUFFER_SECONDS - gs - 0.002
+    dmin + p * p * (dmax - dmin)
+}
+
+/// Step 6: window of a grain at x = i / (Ng − 1) for the taper fraction α.
+pub fn window(x: f64, alpha: f64) -> f64 {
+    let half = 0.5 * alpha
+    if x < half { return 0.5 * (1.0 - std.f64.cos(example.rack.dsp.TAU * x / alpha)) }
+    if x > 1.0 - half { return 0.5 * (1.0 - std.f64.cos(example.rack.dsp.TAU * (1.0 - x) / alpha)) }
+    1.0
+}
+
+/// Number of active grain voices.
+pub fn State.grains(s: State) -> u32 {
+    let m = s.active
+    let c = 0u32
+    while m != 0u32 {
+        c = c + (m & 1u32)
+        m = m >> 1u32
+    }
+    c
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let fs = s.fs
+    let len = s.buf.len()
+    let x_in = io.v[example.rack.tables.CL_IN_IN]
+
+    // 1. Controls
+    let p = example.rack.dsp.clamp(
+        io.u[example.rack.tables.CL_K_POS].to_f64() + io.v[example.rack.tables.CL_IN_POS].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    let z = example.rack.dsp.clamp(
+        io.u[example.rack.tables.CL_K_SIZE].to_f64() + io.v[example.rack.tables.CL_IN_SIZE].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    if z != s.key_z {
+        s.key_z = z
+        s.gs = grain_seconds(z)
+    }
+    let u_dens = io.u[example.rack.tables.CL_K_DENS]
+    if u_dens != s.key_dens {
+        s.key_dens = u_dens
+        s.ov = 0.5 * std.f64.pow(16.0, u_dens.to_f64())
+        s.nrm = 1.0 / std.f64.sqrt(if s.ov > 1.0 { s.ov } else { 1.0 })
+    }
+    let k_pitch = io.k[example.rack.tables.CL_K_PITCH]
+    if k_pitch != s.key_pitch {
+        s.key_pitch = k_pitch
+        s.rt = std.f64.exp2(k_pitch.to_f64() / 12.0)
+    }
+    let sc = io.u[example.rack.tables.CL_K_SCAB].to_f64()
+
+    // 2. Freeze
+    let _ = s.frz.update(io.v[example.rack.tables.CL_IN_FRZ].to_f64())
+    let fz = io.on(example.rack.tables.CL_K_FRZ) || s.frz.h
+    s.fz = fz
+
+    // 3. Record
+    if !fz {
+        s.buf[s.wi] = x_in
+        s.wi = s.wi + 1u64
+        if s.wi >= len { s.wi = 0u64 }
+    }
+
+    // 4. Scheduler
+    s.cd = s.cd - 1.0
+    if s.cd <= 0.0 {
+        let interval = (s.gs * fs / s.ov) * (1.0 + 0.9 * sc * s.rng.rnd2())
+        s.cd = s.cd + (if interval > 1.0 { interval } else { 1.0 })
+        if s.active != 0xFFFF_FFFFu32 {
+            // First inactive voice.
+            let v = 0u64
+            while ((s.active >> v.to_u32()) & 1u32) == 1u32 {
+                v = v + 1u64
+            }
+            let ng_f = example.rack.dsp.round_away(s.gs * fs)
+            let ng = if ng_f < 16.0 { 16u32 } else { ng_f.to_u32() }
+            // 5. Start delay
+            let sp = s.wi.to_f64() - start_delay(p, s.gs, s.rt) * fs
+            if sp < 0.0 { sp = sp + len.to_f64() }
+            let pn = s.rng.rnd()
+            let alpha = 1.0 - 0.95 * sc
+            s.v_ng[v] = ng
+            s.v_sp[v] = sp
+            s.v_gl[v] = std.f64.cos(0.5 * example.rack.dsp.PI * pn)
+            s.v_gr[v] = std.f64.sin(0.5 * example.rack.dsp.PI * pn)
+            s.v_rt[v] = s.rt
+            s.v_alpha[v] = alpha
+            s.v_inv[v] = 1.0 / (ng - 1u32).to_f64()
+            s.v_wk[v] = example.rack.dsp.TAU / alpha
+            s.v_i[v] = 0u32
+            s.active = s.active | (1u32 << v.to_u32())
+        }
+    }
+
+    // 6. Grain voices
+    let wl = 0.0
+    let wr = 0.0
+    if s.active != 0u32 {
+        let len_f = len.to_f64()
+        let v = 0u64
+        while v < VOICES {
+            if ((s.active >> v.to_u32()) & 1u32) == 1u32 {
+                let i = s.v_i[v]
+                let x = i.to_f64() * s.v_inv[v]
+                let half = 0.5 * s.v_alpha[v]
+                let w = if x < half {
+                    0.5 * (1.0 - std.f64.cos(s.v_wk[v] * x))
+                } else if x > 1.0 - half {
+                    0.5 * (1.0 - std.f64.cos(s.v_wk[v] * (1.0 - x)))
+                } else {
+                    1.0
+                }
+                // Hermite read (S6) at buffer index sp + i · rt, modulo the buffer length.
+                let pos = s.v_sp[v] + i.to_f64() * s.v_rt[v]
+                if pos >= len_f { pos = pos - len_f }
+                let fl = std.f64.floor(pos)
+                let t = pos - fl
+                let i0 = fl.to_u64()
+                if i0 >= len { i0 = i0 - len }
+                let im = if i0 == 0u64 { len - 1u64 } else { i0 - 1u64 }
+                let i1 = if i0 + 1u64 >= len { i0 + 1u64 - len } else { i0 + 1u64 }
+                let i2 = if i1 + 1u64 >= len { i1 + 1u64 - len } else { i1 + 1u64 }
+                let ym = s.buf[im].to_f64()
+                let y0 = s.buf[i0].to_f64()
+                let y1 = s.buf[i1].to_f64()
+                let y2 = s.buf[i2].to_f64()
+                let c1 = 0.5 * (y1 - ym)
+                let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+                let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+                let smp = ((c3 * t + c2) * t + c1) * t + y0
+                wl = wl + s.v_gl[v] * w * smp
+                wr = wr + s.v_gr[v] * w * smp
+                if i + 1u32 >= s.v_ng[v] {
+                    s.active = s.active & (0xFFFF_FFFFu32 ^ (1u32 << v.to_u32()))
+                } else {
+                    s.v_i[v] = i + 1u32
+                }
+            }
+            v = v + 1u64
+        }
+    }
+
+    // 7. Normalise
+    let wet_l = s.nrm * wl
+    let wet_r = s.nrm * wr
+
+    // 8. Blend (5 ms)
+    let u_blend = io.u[example.rack.tables.CL_K_BLEND].to_f64()
+    if !s.bs_seen {
+        s.bs = u_blend
+        s.bs_seen = true
+    }
+    let target = if fz { 1.0 } else { u_blend }
+    s.bs = s.bs + s.a_blend * (target - s.bs)
+
+    // 9. Outputs
+    let dry = (1.0 - s.bs) * x_in.to_f64()
+    let out_l = dry + s.bs * wet_l
+    io.o[example.rack.tables.CL_OUT_OUTL] = out_l.to_f32()
+    io.o[example.rack.tables.CL_OUT_OUTR] = (dry + s.bs * wet_r).to_f32()
+    io.trace[0] = out_l.to_f32()
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [
+        if s.fz { 1.0f32 } else { 0.0f32 },
+        s.grains().to_f32(),
+        (1000.0 * s.gs).to_f32(),
+        s.bs.to_f32(),
+    ]
+}

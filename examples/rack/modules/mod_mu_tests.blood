@@ -1,0 +1,662 @@
+namespace example.rack.mod_mu_tests
+
+// RANDOM SEQ (MUTATION) against docs/design/rack/modules-core.md § MUTATION.
+// The register is a u16 with bit j = b[j]. Initial value 1 0 1 1 0 0 1 0 | 1 1 0 1 0 0 0 1 = 0x8B4D;
+// its 8-bit value (b[0] most significant) is 1011 0010 = 178.
+
+priv const MU: u64 = example.rack.tables.M_MU
+priv const K_CHANCE: u64 = example.rack.tables.MU_K_CHANCE
+priv const K_STEPS: u64 = example.rack.tables.MU_K_STEPS
+priv const K_RANGE: u64 = example.rack.tables.MU_K_RANGE
+priv const K_GATEP: u64 = example.rack.tables.MU_K_GATEP
+priv const K_SCALE: u64 = example.rack.tables.MU_K_SCALE
+priv const K_BIT1: u64 = example.rack.tables.MU_K_BIT1
+priv const CLK: u64 = example.rack.tables.MU_IN_CLK
+priv const RESET: u64 = example.rack.tables.MU_IN_RESET
+priv const CHANCE: u64 = example.rack.tables.MU_IN_CHANCE
+priv const WRITE: u64 = example.rack.tables.MU_IN_WRITE
+priv const NOISE: u64 = example.rack.tables.MU_OUT_NOISE
+priv const GATE: u64 = example.rack.tables.MU_OUT_GATE
+priv const CV: u64 = example.rack.tables.MU_OUT_CV
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+/// Default controls with CHANCE at 0 (the loop is locked) and CLOCK patched low.
+priv fn locked_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(MU)
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    io
+}
+
+/// One clock pulse: a sample with CLOCK at +10 V, then `low` samples at 0 V.
+priv fn clock(mut s: example.rack.mod_mu.State, mut io: example.rack.engine.Io, low: u64) {
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    io.v[CLK] = 0.0f32
+    let i = 0u64
+    while i < low {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+priv fn run(mut s: example.rack.mod_mu.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+test "mu_initial_register_is_the_spec_pattern_and_matches_the_patch_default" {
+    let s = example.rack.mod_mu.State.new(FS)
+    assert s.bits() == 0x8B4Du16
+    assert example.rack.mod_mu.BITS_DEFAULT == example.rack.patch.MU_BITS_DEFAULT
+    // b[0 … 15] = 1 0 1 1 0 0 1 0 1 1 0 1 0 0 0 1
+    let want: [u32; 16] = [1u32, 0u32, 1u32, 1u32, 0u32, 0u32, 1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 0u32, 0u32, 0u32, 1u32]
+    let j = 0u32
+    while j < 16u32 {
+        assert s.bit(j) == want[j.to_u64()]
+        j = j + 1u32
+    }
+    assert example.rack.mod_mu.register_value(0x8B4Du16) == 178u32
+    assert example.rack.mod_mu.register_value(0x0001u16) == 128u32      // b[0] is the most significant bit
+    assert example.rack.mod_mu.register_value(0x0080u16) == 1u32        // b[7] the least
+    assert example.rack.mod_mu.register_value(0xFF00u16) == 0u32        // b[8 … 15] are hidden
+    let d = s.display()
+    assert d[0] == 35661.0f32 && d[1] == 8.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32
+}
+
+test "mu_no_clock_the_register_holds_cv_follows_range_and_noise_runs" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = example.rack.testkit.default_io(MU)
+    s.step(mut io)
+    // CV = (178 / 255) · R, R = 2 V by default, FREE
+    assert near(io.o[CV], 178.0 / 255.0 * 2.0, 1.0e-6)
+    assert io.o[GATE] == 0.0f32
+    example.rack.testkit.set_k(mut io, MU, K_RANGE, 5.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 178.0 / 255.0 * 5.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, MU, K_RANGE, 1.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 178.0 / 255.0, 1.0e-6)
+    run(mut s, mut io, 10000u64)
+    assert s.bits() == 0x8B4Du16
+}
+
+test "mu_noise_is_5_times_rnd2_of_stream_1_uniform_and_independent_of_the_clock" {
+    let s = example.rack.mod_mu.State.new(FS)
+    s.reset(1234u32)
+    let reference = example.rack.dsp.Rng.for_module("mu", 1234u32, 1u32)
+    let io = locked_io()
+    let sum = 0.0
+    let sq = 0.0
+    let lo = 99.0
+    let hi = -99.0
+    let n = 48000u64
+    let i = 0u64
+    while i < n {
+        io.v[CLK] = if (i / 100u64) % 2u64 == 0u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        let want = 5.0 * reference.rnd2()
+        assert io.o[NOISE] == want.to_f32()
+        let x = io.o[NOISE].to_f64()
+        sum = sum + x
+        sq = sq + x * x
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+        i = i + 1u64
+    }
+    let mean = sum / n.to_f64()
+    let var = sq / n.to_f64() - mean * mean
+    assert std.f64.abs(mean) < 0.05                       // uniform ±5 V: mean 0
+    assert example.rack.testkit.approx(var, 25.0 / 3.0, 0.15)   // variance 5² / 3
+    assert lo >= -5.0 && lo < -4.99 && hi < 5.0 && hi > 4.99
+}
+
+test "mu_chance_0_rotates_the_first_n_bits_and_repeats_every_n_clocks" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    // one clock: b[7] = 0 re-enters at b[0]; 1 0 1 1 0 0 1 0 → 0 1 0 1 1 0 0 1 (value 89); b[8 … 15] untouched
+    clock(mut s, mut io, 3u64)
+    assert s.bits() == 0x8B9Au16
+    assert near(io.o[CV], 89.0 / 255.0 * 2.0, 1.0e-6)
+    assert s.display()[2] == 1.0f32
+    let seq: [f32; 8] = [0.0f32; 8]
+    seq[0] = io.o[CV]
+    let c = 1u64
+    while c < 8u64 {
+        clock(mut s, mut io, 3u64)
+        seq[c] = io.o[CV]
+        c = c + 1u64
+    }
+    assert s.bits() == 0x8B4Du16                          // 8 clocks: back to the start
+    assert s.display()[2] == 0.0f32
+    // the next two rounds repeat the same eight voltages
+    c = 0u64
+    while c < 16u64 {
+        clock(mut s, mut io, 3u64)
+        assert io.o[CV] == seq[c % 8u64]
+        c = c + 1u64
+    }
+}
+
+test "mu_steps_sets_the_loop_length_hidden_bits_above_8_fixed_bits_below" {
+    // STEPS 16: after 8 clocks the two bytes have swapped places, after 16 the loop is back
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    example.rack.testkit.set_k(mut io, MU, K_STEPS, 16.0f32)
+    let c = 0u64
+    while c < 8u64 {
+        clock(mut s, mut io, 2u64)
+        c = c + 1u64
+    }
+    assert s.bits() == 0x4D8Bu16
+    assert s.display()[1] == 16.0f32
+    while c < 16u64 {
+        clock(mut s, mut io, 2u64)
+        c = c + 1u64
+    }
+    assert s.bits() == 0x8B4Du16
+    // STEPS 4: only b[0 … 3] = 1 0 1 1 rotate; b[4 … 7] = 0 0 1 0 stay as a fixed offset
+    let s4 = example.rack.mod_mu.State.new(FS)
+    let io4 = locked_io()
+    example.rack.testkit.set_k(mut io4, MU, K_STEPS, 4.0f32)
+    clock(mut s4, mut io4, 2u64)                          // 1 0 1 1 → 1 1 0 1
+    assert s4.bits() == 0x8B4Bu16
+    assert near(io4.o[CV], 210.0 / 255.0 * 2.0, 1.0e-6)   // 1101 0010 = 210
+    clock(mut s4, mut io4, 2u64)
+    clock(mut s4, mut io4, 2u64)
+    clock(mut s4, mut io4, 2u64)
+    assert s4.bits() == 0x8B4Du16
+    // STEPS 2 is the minimum: b[0], b[1] swap
+    let s2 = example.rack.mod_mu.State.new(FS)
+    let io2 = locked_io()
+    example.rack.testkit.set_k(mut io2, MU, K_STEPS, 2.0f32)
+    clock(mut s2, mut io2, 2u64)                          // 1 0 → 0 1
+    assert s2.bits() == 0x8B4Eu16
+}
+
+test "mu_steps_change_restarts_the_step_counter_and_keeps_the_bits" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    clock(mut s, mut io, 2u64)
+    clock(mut s, mut io, 2u64)
+    clock(mut s, mut io, 2u64)
+    assert s.k == 3u32
+    let bits = s.bits()
+    example.rack.testkit.set_k(mut io, MU, K_STEPS, 5.0f32)
+    s.step(mut io)
+    assert s.k == 0u32 && s.np == 5u32
+    assert s.bits() == bits
+    // a reset now rotates by 0: nothing moves
+    example.rack.testkit.patch_in(mut io, RESET, 10.0f32)
+    s.step(mut io)
+    assert s.bits() == bits
+}
+
+test "mu_flip_rule_uses_one_draw_of_stream_0_per_clock_against_half_chance" {
+    // replay the rule with a reference generator: nb = 1 − last if rnd() < 0.5 · ch else last
+    let s = example.rack.mod_mu.State.new(FS)
+    s.reset(99u32)
+    let reference = example.rack.dsp.Rng.for_module("mu", 99u32, 0u32)
+    let io = example.rack.testkit.default_io(MU)
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 70.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    let model = 0x8B4Du32
+    let c = 0u64
+    while c < 400u64 {
+        clock(mut s, mut io, 1u64)
+        let last = (model >> 7u32) & 1u32
+        let nb = if reference.rnd() < 0.5 * 0.7f32.to_f64() { 1u32 - last } else { last }
+        model = (model & 0xFF00u32) | (((model & 0xFFu32) << 1u32) & 0xFFu32) | nb
+        assert s.bits().to_u32() == model
+        c = c + 1u64
+    }
+}
+
+/// Clocks `clocks` times and returns the fraction of clocks whose new bit differs from the bit that left.
+priv fn flip_fraction(mut s: example.rack.mod_mu.State, mut io: example.rack.engine.Io, clocks: u64) -> f64 {
+    let flips = 0u64
+    let c = 0u64
+    while c < clocks {
+        let last = s.bit(s.np - 1u32)
+        clock(mut s, mut io, 1u64)
+        if s.bit(0u32) != last { flips = flips + 1u64 }
+        c = c + 1u64
+    }
+    flips.to_f64() / clocks.to_f64()
+}
+
+test "mu_flip_probability_is_half_of_chance_statistics_with_fixed_seeds" (seed: u64) {
+    let patch_seed = 1000u32 + seed.to_u32()
+    let n = 20000u64
+    // sigma of a fraction over 20000 draws: sqrt(p (1 − p) / n) ≤ 0.0036; the bounds are > 4 sigma
+    // CHANCE 100 %: 0.5
+    let s = example.rack.mod_mu.State.new(FS)
+    s.reset(patch_seed)
+    let io = example.rack.testkit.default_io(MU)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 100.0f32)
+    assert example.rack.testkit.approx(flip_fraction(mut s, mut io, n), 0.5, 0.015)
+    // CHANCE 12 % (default): 0.06
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 12.0f32)
+    assert example.rack.testkit.approx(flip_fraction(mut s, mut io, n), 0.06, 0.008)
+    // CHANCE 12 % + 4 V at the CHANCE input: ch = 0.52 → 0.26
+    example.rack.testkit.patch_in(mut io, CHANCE, 4.0f32)
+    assert example.rack.testkit.approx(flip_fraction(mut s, mut io, n), 0.26, 0.014)
+    // CV clamps: +10 V → ch = 1 → 0.5; −5 V → ch = 0 → never
+    io.v[CHANCE] = 10.0f32
+    assert example.rack.testkit.approx(flip_fraction(mut s, mut io, n), 0.5, 0.015)
+    io.v[CHANCE] = -5.0f32
+    assert flip_fraction(mut s, mut io, 2000u64) == 0.0
+}
+
+test "mu_same_seed_same_pattern_other_seed_other_pattern" {
+    let a = example.rack.mod_mu.State.new(FS)
+    let b = example.rack.mod_mu.State.new(FS)
+    let c = example.rack.mod_mu.State.new(FS)
+    a.reset(5u32)
+    b.reset(5u32)
+    c.reset(6u32)
+    let io_a = example.rack.testkit.default_io(MU)
+    example.rack.testkit.set_k(mut io_a, MU, K_CHANCE, 100.0f32)
+    example.rack.testkit.set_k(mut io_a, MU, K_STEPS, 16.0f32)
+    example.rack.testkit.patch_in(mut io_a, CLK, 0.0f32)
+    let io_b = io_a
+    let io_c = io_a
+    let differs = false
+    let i = 0u64
+    while i < 64u64 {
+        clock(mut a, mut io_a, 1u64)
+        clock(mut b, mut io_b, 1u64)
+        clock(mut c, mut io_c, 1u64)
+        assert a.bits() == b.bits() && io_a.o[NOISE] == io_b.o[NOISE]
+        if a.bits() != c.bits() { differs = true }
+        i = i + 1u64
+    }
+    assert differs
+}
+
+test "mu_write_high_forces_ones_fills_the_loop_and_still_draws_a_random_number" {
+    let s = example.rack.mod_mu.State.new(FS)
+    s.reset(77u32)
+    let reference = example.rack.dsp.Rng.for_module("mu", 77u32, 0u32)
+    let io = example.rack.testkit.default_io(MU)
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 100.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, WRITE, 10.0f32)
+    let c = 0u64
+    while c < 8u64 {
+        clock(mut s, mut io, 1u64)
+        assert s.bit(0u32) == 1u32
+        assert io.o[GATE] == 10.0f32                      // gate on every step
+        let _ = reference.rnd()
+        c = c + 1u64
+    }
+    assert (s.bits() & 0x00FFu16) == 0x00FFu16
+    assert near(io.o[CV], 2.0, 1.0e-6)                    // top of the range: 255 / 255 · R
+    assert s.rng_flip.x == reference.x                    // eight draws were made
+    // WRITE is a Schmitt input: 1.5 V after being high still counts as high, 0.5 V does not
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 0.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_BIT1, 0.0f32)        // lamp press: b[0] = 0
+    s.step(mut io)
+    io.v[WRITE] = 1.5f32
+    let k = 0u64
+    while k < 7u64 {
+        clock(mut s, mut io, 1u64)
+        k = k + 1u64
+    }
+    assert (s.bits() & 0x00FFu16) == 0x007Fu16            // seven ones written, the 0 is now b[7]
+    clock(mut s, mut io, 1u64)
+    assert (s.bits() & 0x00FFu16) == 0x00FFu16            // the 0 left the loop and a 1 was written
+    example.rack.testkit.set_k(mut io, MU, K_BIT1, 1.0f32)        // press again: b[0] = 0
+    io.v[WRITE] = 0.5f32
+    s.step(mut io)
+    assert (s.bits() & 0x00FFu16) == 0x00FEu16
+    k = 0u64
+    while k < 8u64 {
+        clock(mut s, mut io, 1u64)
+        k = k + 1u64
+    }
+    assert (s.bits() & 0x00FFu16) == 0x00FEu16            // WRITE low, CHANCE 0: the 0 survives a full loop
+}
+
+test "mu_reset_rotates_back_to_the_first_step_and_keeps_mutations" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    example.rack.testkit.patch_in(mut io, RESET, 0.0f32)
+    clock(mut s, mut io, 100u64)
+    clock(mut s, mut io, 100u64)
+    clock(mut s, mut io, 100u64)
+    assert s.bits() != 0x8B4Du16 && s.k == 3u32
+    io.v[RESET] = 10.0f32
+    s.step(mut io)
+    io.v[RESET] = 0.0f32
+    assert s.bits() == 0x8B4Du16 && s.k == 0u32          // three rotations undone
+    run(mut s, mut io, 100u64)
+    // a mutation: WRITE high on the first clock turns the re-entering b[7] = 0 into 1
+    example.rack.testkit.patch_in(mut io, WRITE, 10.0f32)
+    clock(mut s, mut io, 100u64)
+    io.v[WRITE] = 0.0f32
+    clock(mut s, mut io, 100u64)
+    clock(mut s, mut io, 100u64)
+    io.v[RESET] = 10.0f32
+    s.step(mut io)
+    // back at the first step with the mutation kept: 1 0 1 1 0 0 1 1
+    assert s.bits() == 0x8BCDu16
+    assert near(io.o[CV], 179.0 / 255.0 * 2.0, 1.0e-6)
+}
+
+test "mu_clock_with_or_within_1ms_after_a_reset_is_ignored" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    example.rack.testkit.patch_in(mut io, RESET, 0.0f32)
+    clock(mut s, mut io, 100u64)
+    assert s.k == 1u32
+    // RESET and CLOCK in the same sample: the reset is applied, the clock is ignored
+    io.v[RESET] = 10.0f32
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    io.v[RESET] = 0.0f32
+    io.v[CLK] = 0.0f32
+    assert s.bits() == 0x8B4Du16 && s.k == 0u32
+    // 1 ms = 48 samples: a clock edge 47 samples after the reset is still ignored
+    run(mut s, mut io, 46u64)
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    io.v[CLK] = 0.0f32
+    assert s.bits() == 0x8B4Du16 && s.k == 0u32
+    // … and one that comes 48 samples after a reset is played
+    io.v[RESET] = 10.0f32
+    s.step(mut io)
+    io.v[RESET] = 0.0f32
+    run(mut s, mut io, 47u64)
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    assert s.bits() == 0x8B9Au16 && s.k == 1u32
+}
+
+/// Steps `n` samples and returns how many had GATE at +10 V; every sample must be 0 or +10 V.
+priv fn gate_samples(mut s: example.rack.mod_mu.State, mut io: example.rack.engine.Io, n: u64) -> u64 {
+    let high = 0u64
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        if io.o[GATE] == 10.0f32 {
+            high = high + 1u64
+        } else {
+            assert io.o[GATE] == 0.0f32
+        }
+        i = i + 1u64
+    }
+    high
+}
+
+test "mu_gate_length_is_gatep_times_the_measured_clock_period_at_least_1ms" {
+    // CHANCE 0, loop 8: the bits re-enter in the order b[7] … b[0] = 0 1 0 0 1 1 0 1
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    // clock every 1000 samples; clock 1 brings a 0: no gate
+    io.v[CLK] = 10.0f32
+    assert gate_samples(mut s, mut io, 1u64) == 0u64
+    io.v[CLK] = 0.0f32
+    assert gate_samples(mut s, mut io, 999u64) == 0u64
+    // clock 2 brings a 1; the period is now measured: 1000 samples; GATE 50 % → 500 samples
+    io.v[CLK] = 10.0f32
+    let g = gate_samples(mut s, mut io, 1u64)
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    assert s.period == 1000u32
+    assert g == 500u64
+    assert s.display()[3] == 0.0f32
+    // clocks 3, 4 bring 0 0
+    clock(mut s, mut io, 999u64)
+    clock(mut s, mut io, 999u64)
+    // clock 5 brings a 1 with GATE 0 %: a 1 ms trigger (48 samples)
+    example.rack.testkit.set_k(mut io, MU, K_GATEP, 0.0f32)
+    io.v[CLK] = 10.0f32
+    g = gate_samples(mut s, mut io, 1u64)
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    assert g == 48u64
+    // clock 6 brings a 1 with GATE 25 %: 250 samples
+    example.rack.testkit.set_k(mut io, MU, K_GATEP, 25.0f32)
+    io.v[CLK] = 10.0f32
+    g = gate_samples(mut s, mut io, 1u64)
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    assert g == 250u64
+}
+
+test "mu_gate_before_two_clocks_uses_the_default_period_of_a_quarter_second" {
+    let s = example.rack.mod_mu.State.new(FS)
+    assert s.period == 12000u32                           // round(0.25 · fs)
+    let io = locked_io()
+    example.rack.testkit.patch_in(mut io, WRITE, 10.0f32)  // the first clock brings a 1
+    run(mut s, mut io, 777u64)
+    io.v[CLK] = 10.0f32
+    let g = gate_samples(mut s, mut io, 1u64)
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 9999u64)
+    assert s.period == 12000u32
+    assert g == 6000u64                                   // 50 % of 0.25 s
+}
+
+test "mu_gate_at_100_percent_ties_consecutive_ones_into_one_long_gate" {
+    // re-entry order 0 1 0 0 1 1 0 1: clocks 5 and 6 are consecutive ones, clock 7 brings a 0
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    example.rack.testkit.set_k(mut io, MU, K_GATEP, 100.0f32)
+    clock(mut s, mut io, 999u64)                          // 1: 0
+    io.v[CLK] = 10.0f32
+    let g = gate_samples(mut s, mut io, 1u64)             // 2: 1
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    assert g == 1000u64                                   // high until the next clock
+    io.v[CLK] = 10.0f32
+    g = gate_samples(mut s, mut io, 1u64)                 // 3: 0 → low at once
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    assert g == 0u64
+    clock(mut s, mut io, 999u64)                          // 4: 0
+    io.v[CLK] = 10.0f32
+    g = gate_samples(mut s, mut io, 1u64)                 // 5: 1
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    io.v[CLK] = 10.0f32
+    g = g + gate_samples(mut s, mut io, 1u64)             // 6: 1
+    io.v[CLK] = 0.0f32
+    g = g + gate_samples(mut s, mut io, 999u64)
+    assert g == 2000u64                                   // one unbroken gate over two steps
+    assert s.gc > 1000000000u32                           // still tied (2^31 − 1 counting down)
+    io.v[CLK] = 10.0f32
+    assert gate_samples(mut s, mut io, 1u64) == 0u64      // 7: 0
+}
+
+test "mu_clock_and_reset_are_schmitt_inputs_2v_up_1v_down" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    io.v[CLK] = 1.9f32
+    s.step(mut io)
+    assert s.k == 0u32
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert s.k == 1u32
+    io.v[CLK] = 1.2f32                                    // not below 1.0 V: still high
+    s.step(mut io)
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert s.k == 1u32
+    io.v[CLK] = 0.9f32
+    s.step(mut io)
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert s.k == 2u32
+}
+
+test "mu_quantiser_picks_the_nearest_scale_pitch_and_the_lower_one_on_a_tie" {
+    // MINOR 0 2 3 5 7 8 10
+    assert example.rack.mod_mu.quantise(0.0, 1i32) == 0.0
+    assert example.rack.mod_mu.quantise(0.9, 1i32) == 0.0
+    assert example.rack.mod_mu.quantise(1.0, 1i32) == 0.0        // tie between 0 and 2: lower
+    assert example.rack.mod_mu.quantise(1.1, 1i32) == 2.0
+    assert example.rack.mod_mu.quantise(2.5, 1i32) == 2.0        // tie between 2 and 3: lower
+    assert example.rack.mod_mu.quantise(2.6, 1i32) == 3.0
+    assert example.rack.mod_mu.quantise(9.0, 1i32) == 8.0        // tie between 8 and 10
+    assert example.rack.mod_mu.quantise(11.0, 1i32) == 10.0      // tie between 10 and the next root 12
+    assert example.rack.mod_mu.quantise(11.2, 1i32) == 12.0      // crosses into the next octave
+    assert example.rack.mod_mu.quantise(16.753, 1i32) == 17.0    // 12 + 5
+    assert example.rack.mod_mu.quantise(-0.4, 1i32) == 0.0
+    assert example.rack.mod_mu.quantise(-1.5, 1i32) == -2.0      // top note of the octave below (10 − 12)
+    assert example.rack.mod_mu.quantise(59.9, 1i32) == 60.0
+    // MAJOR 0 2 4 5 7 9 11
+    assert example.rack.mod_mu.quantise(3.0, 2i32) == 2.0        // tie between 2 and 4
+    assert example.rack.mod_mu.quantise(3.2, 2i32) == 4.0
+    assert example.rack.mod_mu.quantise(10.0, 2i32) == 9.0       // tie between 9 and 11
+    assert example.rack.mod_mu.quantise(11.6, 2i32) == 12.0
+    assert example.rack.mod_mu.quantise(23.4, 2i32) == 23.0
+    // PENTA 0 3 5 7 10
+    assert example.rack.mod_mu.quantise(1.5, 3i32) == 0.0        // tie between 0 and 3
+    assert example.rack.mod_mu.quantise(1.6, 3i32) == 3.0
+    assert example.rack.mod_mu.quantise(8.5, 3i32) == 7.0        // tie between 7 and 10
+    assert example.rack.mod_mu.quantise(8.6, 3i32) == 10.0
+    assert example.rack.mod_mu.quantise(11.0, 3i32) == 10.0      // tie between 10 and 12
+    assert example.rack.mod_mu.quantise(11.5, 3i32) == 12.0
+    assert example.rack.mod_mu.quantise(-1.2, 3i32) == -2.0
+}
+
+test "mu_cv_scale_selector_quantises_the_output_with_root_c_at_0v" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = example.rack.testkit.default_io(MU)
+    // 178 / 255 · 2 V = 1.39608 V = 16.753 semitones
+    example.rack.testkit.set_k(mut io, MU, K_SCALE, 1.0f32)       // MINOR: 17 (12 + 5)
+    s.step(mut io)
+    assert near(io.o[CV], 17.0 / 12.0, 1.0e-6)
+    // RANGE 3: 2.09412 V = 25.129 st. MINOR 24, 26 → 26; MAJOR 24, 26 → 26; PENTA 24, 27 → 24
+    example.rack.testkit.set_k(mut io, MU, K_RANGE, 3.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 26.0 / 12.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, MU, K_SCALE, 2.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 26.0 / 12.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, MU, K_SCALE, 3.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 24.0 / 12.0, 1.0e-6)
+    // RANGE 4: 2.79216 V = 33.506 st. MINOR 32 (24 + 8), 34 → 34 (0.494 away against 1.506)
+    example.rack.testkit.set_k(mut io, MU, K_RANGE, 4.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_SCALE, 1.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 34.0 / 12.0, 1.0e-6)
+    // FREE again: unquantised, heard at once
+    example.rack.testkit.set_k(mut io, MU, K_SCALE, 0.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 178.0 / 255.0 * 4.0, 1.0e-6)
+    // all ones, RANGE 5, any scale: exactly 5 V (60 semitones is a root)
+    s.set_bits(0xFFFFu16)
+    example.rack.testkit.set_k(mut io, MU, K_RANGE, 5.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_SCALE, 3.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 5.0, 1.0e-6)
+    s.set_bits(0x0000u16)
+    s.step(mut io)
+    assert io.o[CV] == 0.0f32
+}
+
+test "mu_bit_lamp_press_inverts_its_register_bit_immediately" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = example.rack.testkit.default_io(MU)
+    // the first sample only latches the toggle states, whatever they are
+    example.rack.testkit.set_k(mut io, MU, K_BIT1 + 1u64, 1.0f32)
+    s.step(mut io)
+    assert s.bits() == 0x8B4Du16
+    // lamp 1 pressed (toggle 1 → 0): b[0] 1 → 0, value 178 − 128 = 50, CV follows without a clock
+    example.rack.testkit.set_k(mut io, MU, K_BIT1, 0.0f32)
+    s.step(mut io)
+    assert s.bits() == 0x8B4Cu16
+    assert near(io.o[CV], 50.0 / 255.0 * 2.0, 1.0e-6)
+    assert s.display()[0] == 35660.0f32
+    // lamp 8 pressed (toggle 0 → 1): b[7] 0 → 1, value 51
+    example.rack.testkit.set_k(mut io, MU, K_BIT1 + 7u64, 1.0f32)
+    s.step(mut io)
+    assert s.bits() == 0x8BCCu16
+    assert near(io.o[CV], 51.0 / 255.0 * 2.0, 1.0e-6)
+    // no change of the toggles: nothing happens
+    s.step(mut io)
+    assert s.bits() == 0x8BCCu16
+    // lamp 8 pressed again: back
+    example.rack.testkit.set_k(mut io, MU, K_BIT1 + 7u64, 0.0f32)
+    s.step(mut io)
+    assert s.bits() == 0x8B4Cu16
+    // after the register has moved, a press still inverts the bit that is there now
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 0.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    clock(mut s, mut io, 1u64)                            // 0 0 1 1 0 0 1 0 → 0 0 0 1 1 0 0 1
+    assert (s.bits() & 0x00FFu16) == 0x0098u16
+    example.rack.testkit.set_k(mut io, MU, K_BIT1 + 3u64, 0.0f32)  // lamp 4 (toggle was 1): b[3] 1 → 0
+    s.step(mut io)
+    assert (s.bits() & 0x00FFu16) == 0x0090u16
+    // two lamps in the same sample
+    example.rack.testkit.set_k(mut io, MU, K_BIT1, 1.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_BIT1 + 1u64, 0.0f32)
+    s.step(mut io)
+    assert (s.bits() & 0x00FFu16) == 0x0093u16
+    assert (s.bits() & 0xFF00u16) == 0x8B00u16            // the hidden bits were never touched
+}
+
+test "mu_set_bits_restores_a_stored_pattern_and_reset_returns_to_the_default" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = locked_io()
+    clock(mut s, mut io, 1u64)
+    clock(mut s, mut io, 1u64)
+    s.set_bits(0x1234u16)
+    assert s.bits() == 0x1234u16 && s.k == 0u32          // step counter back to 0
+    s.step(mut io)
+    assert s.display()[0] == 4660.0f32
+    s.reset(3u32)
+    assert s.bits() == 0x8B4Du16 && s.k == 0u32 && s.gc == 0u32 && s.period == 12000u32
+    // at 44.1 kHz the default period is round(0.25 · 44100) = 11025 samples
+    let s44 = example.rack.mod_mu.State.new(44100.0)
+    assert s44.period == 11025u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_mu.State, mut io: example.rack.engine.Io, n: u64) -> bool {
+    let rng = example.rack.dsp.Rng.new(4242u32)
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[CLK] = if i % 2u64 == 0u64 { 10.0f32 } else { 0.0f32 }       // a clock at fs / 2
+        io.v[RESET] = if rng.rnd() < 0.01 { 10.0f32 } else { 0.0f32 }
+        io.v[WRITE] = (20.0 * rng.rnd2()).to_f32()
+        io.v[CHANCE] = (20.0 * rng.rnd2()).to_f32()
+        if i % 1000u64 == 0u64 {
+            io.k[K_STEPS] = (2u64 + (i / 1000u64) % 15u64).to_f32()
+            io.k[K_BIT1 + (i / 1000u64) % 8u64] = if (i / 8000u64) % 2u64 == 0u64 { 1.0f32 } else { 0.0f32 }
+            io.k[K_SCALE] = ((i / 1000u64) % 4u64).to_f32()
+        }
+        s.step(mut io)
+        let cv = io.o[CV]
+        let g = io.o[GATE]
+        let nz = io.o[NOISE]
+        if !example.rack.testkit.is_finite(cv) || cv < 0.0f32 || cv > 5.17f32 { ok = false }   // R + one scale step
+        if g != 0.0f32 && g != 10.0f32 { ok = false }
+        if !example.rack.testkit.is_finite(nz) || nz < -5.0f32 || nz >= 5.0f32 { ok = false }
+        i = i + 1u64
+    }
+    ok
+}
+
+test "mu_extreme_inputs_stay_in_range_without_allocating" {
+    let s = example.rack.mod_mu.State.new(FS)
+    let io = example.rack.testkit.default_io(MU)
+    example.rack.testkit.set_k(mut io, MU, K_RANGE, 5.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_GATEP, 100.0f32)
+    example.rack.testkit.set_k(mut io, MU, K_CHANCE, 100.0f32)
+    io.in_mask = 0xFu32
+    assert run_budget0(mut s, mut io, 200000u64)
+}

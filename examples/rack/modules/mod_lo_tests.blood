@@ -1,0 +1,667 @@
+namespace example.rack.mod_lo_tests
+
+// LOOPER (GRAFT) against docs/design/rack/modules-extended.md § GRAFT.
+
+priv const LO: u64 = example.rack.tables.M_LO
+priv const IN: u64 = example.rack.tables.LO_IN_IN
+priv const REC_IN: u64 = example.rack.tables.LO_IN_REC
+priv const PLAY_IN: u64 = example.rack.tables.LO_IN_PLAY
+priv const SPEED_IN: u64 = example.rack.tables.LO_IN_SPEED
+priv const OUT: u64 = example.rack.tables.LO_OUT_OUT
+priv const END: u64 = example.rack.tables.LO_OUT_END
+priv const K_START: u64 = example.rack.tables.LO_K_START
+priv const K_LEN: u64 = example.rack.tables.LO_K_LEN
+priv const K_SPEED: u64 = example.rack.tables.LO_K_SPEED
+priv const K_FADE: u64 = example.rack.tables.LO_K_FADE
+priv const K_DUB: u64 = example.rack.tables.LO_K_DUB
+priv const K_MIX: u64 = example.rack.tables.LO_K_MIX
+priv const K_REC: u64 = example.rack.tables.LO_K_REC
+priv const K_REV: u64 = example.rack.tables.LO_K_REV
+priv const FS: f64 = 48000.0
+/// Take length used by most tests: 0.1 s.
+priv const LR: u64 = 4800u64
+/// The recorded test signal is a ramp B[i] = i · SLOPE volts (exact in f32).
+priv const SLOPE: f64 = 0.000244140625
+
+priv const EMPTY: f32 = 0.0f32
+priv const RECORD: f32 = 1.0f32
+priv const PLAY: f32 = 2.0f32
+priv const DUB: f32 = 3.0f32
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, LO, i, v)
+}
+
+/// B[i] of the ramp take, with ring wrap.
+priv fn b(i: i64) -> f64 {
+    example.rack.dsp.mod_i(i, LR.to_i64()).to_f64() * SLOPE
+}
+
+/// Io for a whole-loop playback: START 0, LENGTH 100, FADE 0, SPEED 100, MIX 100.
+priv fn io_whole() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(LO)
+    setk(mut io, K_START, 0.0f32)
+    setk(mut io, K_LEN, 100.0f32)
+    setk(mut io, K_FADE, 0.0f32)
+    io
+}
+
+/// Records the ramp take of `n` samples with the RECORD toggle. Leaves the toggle ON and the
+/// input at 0 V: the next `step` (with the toggle OFF) ends the take and is the first playback sample.
+priv fn record_ramp(mut s: example.rack.mod_lo.State, mut io: example.rack.engine.Io, n: u64) {
+    setk(mut io, K_REC, 1.0f32)
+    let i = 0u64
+    while i < n {
+        example.rack.testkit.patch_in(mut io, IN, (i.to_f64() * SLOPE).to_f32())
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32                                        // MIX 100 %: y = 0 while recording
+        i = i + 1u64
+    }
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+}
+
+/// Play gain of playback sample k after a start from gp = 0 (5 ms linear ramp, X7).
+priv fn gp_at(k: u64) -> f64 {
+    let g = (k.to_f64() + 1.0) / (0.005 * FS)
+    if g > 1.0 { 1.0 } else { g }
+}
+
+test "lo_empty_passes_only_the_dry_share_and_never_fires_end" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = example.rack.testkit.default_io(LO)
+    example.rack.testkit.patch_in(mut io, IN, 3.0f32)
+    let i = 0u32
+    while i < 2000u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32 && io.o[END] == 0.0f32                 // MIX 100 %: silent
+        i = i + 1u32
+    }
+    assert s.display()[0] == EMPTY && s.display()[2] == 0.0f32
+    setk(mut io, K_MIX, 30.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 0.7 * 3.0, 1.0e-6)                             // (1 − mx) · input
+    setk(mut io, K_MIX, 0.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == 3.0f32
+    assert s.nmax == 480000u64                                            // 10.0 s at 48 kHz
+}
+
+test "lo_record_then_play_loops_the_take_and_fires_a_1_ms_end_trigger_at_each_wrap" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    assert s.st == example.rack.mod_lo.ST_RECORD && s.w == LR
+    assert s.display()[0] == RECORD && near(s.display()[2], 0.1, 1.0e-6)  // 0.1 s recorded so far
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 3u64 * LR {
+        s.step(mut io)
+        if k == 0u64 {
+            assert s.st == example.rack.mod_lo.ST_PLAY && s.lr == LR
+        }
+        // out = gp · B[k mod Lr]: the take, with a 5 ms fade-in at the start of playback
+        assert near(io.o[OUT], gp_at(k) * b(k.to_i64()), 1.0e-6)
+        assert io.trace[0] == io.o[OUT]
+        // END: +10 V for N_trig = 48 samples from the sample on which the position wraps
+        let m = k % LR
+        let high = k >= LR - 1u64 && (m == LR - 1u64 || m < 47u64)
+        assert io.o[END] == (if high { 10.0f32 } else { 0.0f32 })
+        k = k + 1u64
+    }
+    let d = s.display()
+    assert d[0] == PLAY && near(d[2], 0.1, 1.0e-6) && d[3] == 1.0f32
+    assert near(d[1], 0.0, 1.0e-6)                                        // three whole passes: back at the start
+}
+
+test "lo_a_take_shorter_than_64_samples_is_discarded" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, 63u64)
+    setk(mut io, K_REC, 0.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_EMPTY && s.lr == 0u64
+    // 64 samples are kept; the slice is never shorter than 64 samples (LENGTH 5 % of 64 = 3.2)
+    let t = example.rack.mod_lo.State.new(FS)
+    let tio = io_whole()
+    setk(mut tio, K_LEN, 5.0f32)
+    record_ramp(mut t, mut tio, 64u64)
+    setk(mut tio, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 640u64 {
+        t.step(mut tio)
+        assert t.st == example.rack.mod_lo.ST_PLAY && t.lr == 64u64
+        assert near(tio.o[OUT], gp_at(k) * (k % 64u64).to_f64() * SLOPE, 1.0e-6)
+        k = k + 1u64
+    }
+}
+
+test "lo_rec_jack_is_a_schmitt_gate_ored_with_the_toggle" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    example.rack.testkit.patch_in(mut io, REC_IN, 1.5f32)                 // below 2.0 V: not high
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_EMPTY
+    example.rack.testkit.patch_in(mut io, REC_IN, 2.5f32)
+    let i = 0u64
+    while i < 100u64 {
+        example.rack.testkit.patch_in(mut io, IN, 1.0f32)
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert s.st == example.rack.mod_lo.ST_RECORD && s.w == 100u64
+    example.rack.testkit.patch_in(mut io, REC_IN, 1.5f32)                 // above 1.0 V: still high
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_RECORD && s.w == 101u64
+    // the toggle keeps the request up when the gate falls (logical OR)
+    setk(mut io, K_REC, 1.0f32)
+    example.rack.testkit.patch_in(mut io, REC_IN, 0.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_RECORD && s.w == 102u64
+    setk(mut io, K_REC, 0.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_PLAY && s.lr == 102u64
+}
+
+test "lo_start_and_length_choose_the_slice_and_the_slice_wraps_around_the_recording" {
+    // START 25 %, LENGTH 50 %: a = 1200, Ls = 2400
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    setk(mut io, K_START, 25.0f32)
+    setk(mut io, K_LEN, 50.0f32)
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 7200u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], gp_at(k) * b(1200i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        let m = k % 2400u64
+        let high = k >= 2399u64 && (m == 2399u64 || m < 47u64)
+        assert io.o[END] == (if high { 10.0f32 } else { 0.0f32 })
+        k = k + 1u64
+    }
+    // START 75 %, LENGTH 50 %: the slice continues from the start of the recording
+    let w = example.rack.mod_lo.State.new(FS)
+    let wio = io_whole()
+    setk(mut wio, K_START, 75.0f32)
+    setk(mut wio, K_LEN, 50.0f32)
+    record_ramp(mut w, mut wio, LR)
+    setk(mut wio, K_REC, 0.0f32)
+    k = 0u64
+    while k < 4800u64 {
+        w.step(mut wio)
+        assert near(wio.o[OUT], gp_at(k) * b(3600i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        k = k + 1u64
+    }
+    assert near(w.display()[1], 0.0, 1.0e-6)
+    w.step(mut wio)
+    assert near(w.display()[1], 1.0 / 2400.0, 1.0e-7)                     // p / Ls
+}
+
+test "lo_shrinking_the_slice_wraps_the_position_into_it" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 3000u64 {
+        s.step(mut io)
+        k = k + 1u64
+    }
+    assert s.p == 3000.0
+    setk(mut io, K_LEN, 50.0f32)                                          // Ls = 2400: p = 3000 mod 2400 = 600
+    s.step(mut io)
+    assert near(io.o[OUT], b(600i64), 1.0e-6) && s.p == 601.0
+    assert io.o[END] == 0.0f32                                            // a wrap by a parameter change is not a loop end
+}
+
+test "lo_speed_knob_and_1_v_per_octave_cv_set_the_rate_limited_to_one_sixteenth_to_8" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    // 200 %: every second sample, the loop ends after Ls / 2 samples
+    setk(mut io, K_SPEED, 200.0f32)
+    let k = 0u64
+    while k < 4800u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], gp_at(k) * b(2i64 * (k % 2400u64).to_i64()), 1.0e-6)
+        let m = k % 2400u64
+        let high = k >= 2399u64 && (m == 2399u64 || m < 47u64)
+        assert io.o[END] == (if high { 10.0f32 } else { 0.0f32 })
+        k = k + 1u64
+    }
+    assert s.p == 0.0
+    // 50 %: half-sample positions; the Hermite read of a straight line is the midpoint
+    setk(mut io, K_SPEED, 50.0f32)
+    k = 0u64
+    while k < 2000u64 {
+        s.step(mut io)
+        if k >= 4u64 { assert near(io.o[OUT], 0.5 * k.to_f64() * SLOPE, 1.0e-6) }
+        k = k + 1u64
+    }
+    assert s.p == 1000.0
+    // knob × 2^V: 100 % and +1 V = 2; 100 % and −1 V = 0.5; 300 % and −2 V = 0.75
+    let knobs: [f32; 7] = [100.0f32, 100.0f32, 300.0f32, 400.0f32, 400.0f32, 25.0f32, 25.0f32]
+    let cvs: [f32; 7] = [1.0f32, -1.0f32, -2.0f32, 0.0f32, 4.0f32, 0.0f32, -4.0f32]
+    let rates: [f64; 7] = [2.0, 0.5, 0.75, 4.0, 8.0, 0.25, 0.0625]      // 64 → 8 and 1/64 → 1/16: clamped
+    let j = 0u64
+    while j < 7u64 {
+        setk(mut io, K_SPEED, knobs[j])
+        example.rack.testkit.patch_in(mut io, SPEED_IN, cvs[j])
+        let p0 = s.p
+        s.step(mut io)
+        assert example.rack.testkit.approx(s.p - p0, rates[j], 1.0e-9)
+        j = j + 1u64
+    }
+}
+
+test "lo_reverse_reads_the_slice_backwards_from_its_end" {
+    // START 25 %, LENGTH 50 %: positions a + Ls − p = 3600 − p
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    setk(mut io, K_START, 25.0f32)
+    setk(mut io, K_LEN, 50.0f32)
+    setk(mut io, K_REV, 1.0f32)
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 4800u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], gp_at(k) * b(3600i64 - (k % 2400u64).to_i64()), 1.0e-6)
+        k = k + 1u64
+    }
+    // toggled while playing: the position mirrors inside the slice on the next sample
+    let k2 = 0u64
+    while k2 < 500u64 {
+        s.step(mut io)
+        k2 = k2 + 1u64
+    }
+    assert s.p == 500.0
+    setk(mut io, K_REV, 0.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], b(1200i64 + 500i64), 1.0e-6)
+    setk(mut io, K_REV, 1.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], b(3600i64 - 501i64), 1.0e-6)
+}
+
+/// One playback sample of the expected loop output with a cross-fade: slice start `a`, length `ls`,
+/// fade `f`, position `p` (forward).
+priv fn xfade_forward(a: i64, ls: i64, f: i64, p: i64) -> f64 {
+    let main = b(a + p)
+    if f >= 1i64 && p > ls - f {
+        let t = (p - (ls - f)).to_f64() / f.to_f64()
+        let pre = b(a + p - ls)
+        return std.f64.cos(example.rack.dsp.PI * t / 2.0) * main + std.f64.sin(example.rack.dsp.PI * t / 2.0) * pre
+    }
+    main
+}
+
+test "lo_fade_crossfades_the_loop_point_with_equal_power" {
+    // START 50 %, LENGTH 50 %, FADE 100: a = 2400, Ls = 2400, F = 0.5 · Ls = 1200.
+    // In the last F samples the second head plays the audio just before the slice start.
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    setk(mut io, K_START, 50.0f32)
+    setk(mut io, K_LEN, 50.0f32)
+    setk(mut io, K_FADE, 100.0f32)
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let prev = 0.0f32
+    let k = 0u64
+    while k < 7200u64 {
+        s.step(mut io)
+        let p = (k % 2400u64).to_i64()
+        assert near(io.o[OUT], gp_at(k) * xfade_forward(2400i64, 2400i64, 1200i64, p), 1.0e-6)
+        // named points of the law
+        if k == 2400u64 + 1200u64 { assert near(io.o[OUT], b(3600i64), 1.0e-6) }                 // t = 0: main only
+        if k == 2400u64 + 1800u64 {                                                              // t = 0.5: both at 0.7071
+            assert near(io.o[OUT], 0.70710678 * b(4200i64) + 0.70710678 * b(1800i64), 1.0e-6)
+        }
+        // the hand-over at the wrap is continuous: B[2399] (second head) → B[2400] (main head);
+        // a hard splice would jump from B[4799] to B[2400], 0.586 V
+        if k == 4800u64 { assert std.f32.abs(io.o[OUT] - prev) < 0.003f32 }
+        prev = io.o[OUT]
+        k = k + 1u64
+    }
+    // FADE 50: F = 600, the fade covers the last quarter of the slice
+    setk(mut io, K_FADE, 50.0f32)
+    k = 0u64
+    while k < 2400u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], xfade_forward(2400i64, 2400i64, 600i64, k.to_i64()), 1.0e-6)
+        k = k + 1u64
+    }
+    // FADE 0: a hard splice
+    setk(mut io, K_FADE, 0.0f32)
+    k = 0u64
+    while k < 2401u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], b(2400i64 + (k % 2400u64).to_i64()), 1.0e-6)
+        if k == 2400u64 { assert near(io.o[OUT] - prev, b(2400i64) - b(4799i64), 1.0e-5) }
+        prev = io.o[OUT]
+        k = k + 1u64
+    }
+}
+
+test "lo_fade_in_reverse_uses_the_audio_just_after_the_slice_end" {
+    // START 25 %, LENGTH 50 %, FADE 100, REVERSE: main = B[3600 − p], second head = B[a + 2·Ls − p] = B[6000 − p]
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    setk(mut io, K_START, 25.0f32)
+    setk(mut io, K_LEN, 50.0f32)
+    setk(mut io, K_FADE, 100.0f32)
+    setk(mut io, K_REV, 1.0f32)
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 4800u64 {
+        s.step(mut io)
+        let p = (k % 2400u64).to_i64()
+        let main = b(3600i64 - p)
+        let want = if p > 1200i64 {
+            let t = (p - 1200i64).to_f64() / 1200.0
+            std.f64.cos(example.rack.dsp.PI * t / 2.0) * main + std.f64.sin(example.rack.dsp.PI * t / 2.0) * b(6000i64 - p)
+        } else {
+            main
+        }
+        assert near(io.o[OUT], gp_at(k) * want, 1.0e-6)
+        k = k + 1u64
+    }
+}
+
+test "lo_overdub_at_dub_100_adds_the_input_under_the_play_head_with_5_ms_ramps" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 1000u64 {                                                   // play positions 0 … 999
+        s.step(mut io)
+        k = k + 1u64
+    }
+    // overdub 1 V for 2000 samples, starting while position 1000 is heard
+    setk(mut io, K_DUB, 100.0f32)
+    setk(mut io, K_REC, 1.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 1.0f32)
+    k = 0u64
+    while k < 2000u64 {
+        s.step(mut io)
+        assert s.st == example.rack.mod_lo.ST_OVERDUB && s.lr == LR
+        // the loop keeps playing (the write comes after the read: the old audio is heard)
+        assert near(io.o[OUT], b(1000i64 + k.to_i64()), 1.0e-6)
+        // the write head stays exactly under the play head: it has just written the index that was read
+        assert s.w == 1000u64 + k + 1u64 && s.ri == (1000u64 + k).to_f64()
+        k = k + 1u64
+    }
+    assert s.display()[0] == DUB
+    setk(mut io, K_REC, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 1.0f32)                     // still 1 V during the 5 ms fade-out
+    k = 0u64
+    while k < 240u64 {
+        s.step(mut io)
+        assert s.st == example.rack.mod_lo.ST_PLAY
+        k = k + 1u64
+    }
+    assert s.gd < 1.0e-9                                                  // 240 steps of 1/240 (X7), up to rounding
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    // play on to the loop start, then check the whole buffer through the output
+    while s.p != 0.0 {
+        s.step(mut io)
+    }
+    let q = 0u64
+    while q < LR {
+        s.step(mut io)
+        // gd: 1/240 … 1 over positions 1000 … 1239, 1 until 2999, then 239/240 … 0 over 3000 … 3239
+        let add = if q < 1000u64 { 0.0 }
+            else if q < 1240u64 { (q - 999u64).to_f64() / 240.0 }
+            else if q < 3000u64 { 1.0 }
+            else if q < 3240u64 { (3239u64 - q).to_f64() / 240.0 }
+            else { 0.0 }
+        assert near(io.o[OUT], b(q.to_i64()) + add, 2.0e-6)
+        q = q + 1u64
+    }
+}
+
+test "lo_overdub_below_dub_100_attenuates_the_old_audio_by_the_dub_value" {
+    // DUB 50: B = B · (1 − gd · (1 − 0.5)) + gd · in
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    s.step(mut io)                                                        // position 0 played
+    setk(mut io, K_DUB, 50.0f32)
+    setk(mut io, K_REC, 1.0f32)
+    example.rack.testkit.patch_in(mut io, IN, -2.0f32)
+    let k = 0u64
+    while k < LR - 1u64 {                                                 // positions 1 … 4799
+        s.step(mut io)
+        k = k + 1u64
+    }
+    assert s.st == example.rack.mod_lo.ST_OVERDUB && s.p == 0.0
+    setk(mut io, K_DUB, 100.0f32)                                         // keep everything from here on
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    let q = 0u64
+    while q < LR {
+        s.step(mut io)                                                    // second pass: reads what the first pass wrote
+        let gd = if q == 0u64 { 0.0 } else if q < 241u64 { q.to_f64() / 240.0 } else { 1.0 }
+        assert near(io.o[OUT], b(q.to_i64()) * (1.0 - gd * 0.5) + gd * -2.0, 2.0e-6)
+        q = q + 1u64
+    }
+    // a second layer at DUB 100 with 0 V input changes nothing
+    q = 0u64
+    while q < LR {
+        s.step(mut io)
+        let gd = if q == 0u64 { 0.0 } else if q < 241u64 { q.to_f64() / 240.0 } else { 1.0 }
+        assert near(io.o[OUT], b(q.to_i64()) * (1.0 - gd * 0.5) + gd * -2.0, 2.0e-6)
+        q = q + 1u64
+    }
+}
+
+test "lo_dub_below_0_5_starts_a_new_take_that_replaces_the_loop" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 300u64 {
+        s.step(mut io)
+        k = k + 1u64
+    }
+    assert io.o[OUT] != 0.0f32
+    // DUB 0.4 (< 0.5): recOn erases the loop; playback stops at once, without a fade
+    setk(mut io, K_DUB, 0.4f32)
+    setk(mut io, K_REC, 1.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 2.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_RECORD && s.lr == 0u64 && s.w == 1u64 && s.gp == 0.0
+    assert io.o[OUT] == 0.0f32
+    k = 1u64
+    while k < 100u64 {
+        s.step(mut io)
+        k = k + 1u64
+    }
+    setk(mut io, K_REC, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    k = 0u64
+    while k < 300u64 {
+        s.step(mut io)
+        assert s.lr == 100u64
+        assert near(io.o[OUT], gp_at(k) * 2.0, 1.0e-6)                    // the new take: 100 samples of 2 V
+        k = k + 1u64
+    }
+    // DUB 0.5 and above overdubs
+    setk(mut io, K_DUB, 0.5f32)
+    setk(mut io, K_REC, 1.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_OVERDUB && s.lr == 100u64
+    // with nothing recorded, recOn starts a take whatever DUB says
+    let e = example.rack.mod_lo.State.new(FS)
+    let eio = io_whole()
+    setk(mut eio, K_DUB, 100.0f32)
+    setk(mut eio, K_REC, 1.0f32)
+    e.step(mut eio)
+    assert e.st == example.rack.mod_lo.ST_RECORD
+}
+
+test "lo_recording_ends_by_itself_after_10_seconds" {
+    // fs = 1 kHz keeps the 10 s buffer at 10000 samples; N_trig = ceil(0.001 · 1000) = 1
+    let s = example.rack.mod_lo.State.new(1000.0)
+    assert s.nmax == 10000u64
+    let io = io_whole()
+    setk(mut io, K_REC, 1.0f32)
+    let i = 0u64
+    while i < 10000u64 {
+        example.rack.testkit.patch_in(mut io, IN, (i.to_f64() * SLOPE).to_f32())
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32
+        if i < 9999u64 { assert s.st == example.rack.mod_lo.ST_RECORD }
+        i = i + 1u64
+    }
+    // the take ended on the sample that filled the buffer; playback starts although RECORD is still ON
+    assert s.st == example.rack.mod_lo.ST_PLAY && s.lr == 10000u64 && s.p == 0.0
+    assert near(s.display()[2], 10.0, 1.0e-6)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    let k = 0u64
+    while k < 20000u64 {
+        s.step(mut io)
+        let g = std.f64.min((k.to_f64() + 1.0) / 5.0, 1.0)                // 5 ms = 5 samples at 1 kHz
+        assert near(io.o[OUT], g * (k % 10000u64).to_f64() * SLOPE, 1.0e-6)
+        assert io.o[END] == (if k % 10000u64 == 9999u64 { 10.0f32 } else { 0.0f32 })
+        assert s.st == example.rack.mod_lo.ST_PLAY
+        k = k + 1u64
+    }
+    // a new take needs recOn to go false and true again
+    setk(mut io, K_REC, 0.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_PLAY && s.lr == 10000u64
+    setk(mut io, K_REC, 1.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_RECORD && s.lr == 0u64
+}
+
+test "lo_play_gate_stops_with_a_5_ms_fade_freezes_the_position_and_restarts_on_a_rising_edge" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 10.0f32)
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 1000u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], gp_at(k) * b(k.to_i64()), 1.0e-6)
+        k = k + 1u64
+    }
+    // gate low: linear fade-out over 240 samples while the loop keeps running, then frozen and silent
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 0.0f32)
+    k = 0u64
+    while k < 240u64 {
+        s.step(mut io)
+        let g = 1.0 - (k.to_f64() + 1.0) / 240.0
+        assert near(io.o[OUT], std.f64.max(g, 0.0) * b(1000i64 + k.to_i64()), 2.0e-6)
+        k = k + 1u64
+    }
+    let frozen = s.p
+    assert s.gp < 1.0e-9 && frozen >= 1239.0 && frozen <= 1240.0
+    k = 0u64
+    while k < 5000u64 {
+        s.step(mut io)
+        assert std.f32.abs(io.o[OUT]) < 1.0e-9f32 && s.p == frozen && io.o[END] == 0.0f32
+        k = k + 1u64
+    }
+    // rising edge: restart at the beginning of the slice with a 5 ms fade-in
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 10.0f32)
+    k = 0u64
+    while k < 600u64 {
+        s.step(mut io)
+        assert near(io.o[OUT], std.f64.min(s.gp, 1.0) * b(k.to_i64()), 1.0e-6)
+        if k < 239u64 { assert example.rack.testkit.approx(s.gp, (k.to_f64() + 1.0) / 240.0, 1.0e-6) }
+        if k >= 240u64 { assert s.gp == 1.0 }
+        k = k + 1u64
+    }
+    // a retrigger while playing jumps back to the start (PLAY patched only)
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 0.5f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 10.0f32)
+    s.step(mut io)
+    assert s.p == 1.0
+    // in reverse the restart is at the end of the slice
+    setk(mut io, K_REV, 1.0f32)
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 0.0f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, PLAY_IN, 10.0f32)
+    s.step(mut io)
+    assert s.ri == 0.0 && s.p == 1.0                                      // a + Ls − 0 = 4800 = index 0 of the ring
+    s.step(mut io)
+    assert s.ri == 4799.0
+}
+
+test "lo_mix_crossfades_the_input_and_the_loop" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    let k = 0u64
+    while k < 1000u64 {
+        s.step(mut io)
+        k = k + 1u64
+    }
+    example.rack.testkit.patch_in(mut io, IN, -3.0f32)
+    setk(mut io, K_MIX, 50.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 0.5 * -3.0 + 0.5 * b(1000i64), 1.0e-6)
+    setk(mut io, K_MIX, 0.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == -3.0f32
+    setk(mut io, K_MIX, 100.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], b(1002i64), 1.0e-6)
+    // while recording the loop share is silent: only the dry share passes
+    setk(mut io, K_MIX, 25.0f32)
+    setk(mut io, K_REC, 1.0f32)
+    s.step(mut io)
+    assert near(io.o[OUT], 0.75 * -3.0, 1.0e-6)
+}
+
+test "lo_reset_empties_the_looper_and_extreme_settings_stay_finite" {
+    let s = example.rack.mod_lo.State.new(FS)
+    let io = io_whole()
+    record_ramp(mut s, mut io, LR)
+    setk(mut io, K_REC, 0.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_lo.ST_PLAY
+    s.reset(1u32)                                                         // sample-rate change or NaN rule: the recording is gone
+    assert s.st == example.rack.mod_lo.ST_EMPTY && s.lr == 0u64 && s.p == 0.0 && s.gp == 0.0
+    s.step(mut io)
+    assert io.o[OUT] == 0.0f32 && s.st == example.rack.mod_lo.ST_EMPTY
+    // random knob positions, gates and noise through record, play and overdub
+    let rng = example.rack.dsp.Rng.new(61u32)
+    let i = 0u32
+    while i < 60000u32 {
+        if i % 1500u32 == 0u32 {
+            setk(mut io, K_START, (100.0 * rng.rnd()).to_f32())
+            setk(mut io, K_LEN, (5.0 + 95.0 * rng.rnd()).to_f32())
+            setk(mut io, K_SPEED, (25.0 + 375.0 * rng.rnd()).to_f32())
+            setk(mut io, K_FADE, (100.0 * rng.rnd()).to_f32())
+            setk(mut io, K_DUB, if rng.rnd() < 0.5 { 0.0f32 } else { 60.0f32 })
+            setk(mut io, K_REV, if rng.rnd() < 0.5 { 0.0f32 } else { 1.0f32 })
+            setk(mut io, K_REC, if rng.rnd() < 0.4 { 1.0f32 } else { 0.0f32 })
+            example.rack.testkit.patch_in(mut io, PLAY_IN, if rng.rnd() < 0.7 { 10.0f32 } else { 0.0f32 })
+        }
+        example.rack.testkit.patch_in(mut io, IN, (5.0 * rng.rnd2()).to_f32())
+        example.rack.testkit.patch_in(mut io, SPEED_IN, (6.0 * rng.rnd2()).to_f32())
+        s.step(mut io)
+        assert example.rack.testkit.is_finite(io.o[OUT]) && std.f32.abs(io.o[OUT]) < 100.0f32
+        assert io.o[END] == 0.0f32 || io.o[END] == 10.0f32
+        assert s.p >= 0.0 && s.w <= s.nmax && s.lr <= s.nmax
+        if s.st == example.rack.mod_lo.ST_PLAY || s.st == example.rack.mod_lo.ST_OVERDUB {
+            assert s.lr >= 64u64 && s.ri >= 0.0 && s.ri < s.lr.to_f64()
+        }
+        if s.st == example.rack.mod_lo.ST_OVERDUB { assert s.w < s.lr }
+        i = i + 1u32
+    }
+}

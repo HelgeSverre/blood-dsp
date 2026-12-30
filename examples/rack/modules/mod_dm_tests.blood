@@ -1,0 +1,665 @@
+namespace example.rack.mod_dm_tests
+
+// DRUM (THUMP) against docs/design/rack/modules-extended.md § THUMP.
+
+priv const DM: u64 = example.rack.tables.M_DM
+priv const TRIG: u64 = example.rack.tables.DM_IN_TRIG
+priv const ACC: u64 = example.rack.tables.DM_IN_ACC
+priv const VOCT: u64 = example.rack.tables.DM_IN_VOCT
+priv const OUT: u64 = example.rack.tables.DM_OUT_OUT
+priv const K_TUNE: u64 = example.rack.tables.DM_K_TUNE
+priv const K_DECAY: u64 = example.rack.tables.DM_K_DECAY
+priv const K_PUNCH: u64 = example.rack.tables.DM_K_PUNCH
+priv const K_SNAP: u64 = example.rack.tables.DM_K_SNAP
+priv const K_TONE: u64 = example.rack.tables.DM_K_TONE
+priv const K_LEVEL: u64 = example.rack.tables.DM_K_LEVEL
+priv const K_TYPE: u64 = example.rack.tables.DM_K_TYPE
+priv const FS: f64 = 48000.0
+priv const KICK: f32 = 0.0f32
+priv const SNARE: f32 = 1.0f32
+priv const HAT: f32 = 2.0f32
+priv const RH: [f64; 6] = [1.000, 1.342, 1.689, 2.137, 2.561, 3.104]
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, DM, i, v)
+}
+
+priv fn io_type(ty: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(DM)
+    setk(mut io, K_TYPE, ty)
+    io
+}
+
+/// One sample with the trigger input at `trig` volts.
+priv fn tick(mut s: example.rack.mod_dm.State, mut io: example.rack.engine.Io, trig: f32) {
+    example.rack.testkit.patch_in(mut io, TRIG, trig)
+    s.step(mut io)
+}
+
+/// A hit: one sample with TRIG high. The trigger is released by the following `run`.
+priv fn hit(mut s: example.rack.mod_dm.State, mut io: example.rack.engine.Io) {
+    tick(mut s, mut io, 10.0f32)
+}
+
+priv fn run(mut s: example.rack.mod_dm.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        tick(mut s, mut io, 0.0f32)
+        i = i + 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Reference: the algorithm of the spec written out step by step, without any caching.
+// ----------------------------------------------------------------------------
+
+priv struct Ref {
+    e1: f64
+    e2: f64
+    ep: f64
+    ec: f64
+    ph1: f64
+    ph2: f64
+    phh: [f64; 6]
+    gv: f64
+    lp: f64
+    svf: example.rack.dsp.Svf
+    tp: i32
+    rng: example.rack.dsp.Rng
+    h: bool
+}
+
+priv fn Ref.new(seed: u32, ty: i32) -> Ref {
+    Ref {
+        e1: 0.0, e2: 0.0, ep: 0.0, ec: 0.0, ph1: 0.0, ph2: 0.0, phh: [0.0; 6], gv: 0.6, lp: 0.0,
+        svf: example.rack.dsp.Svf.new(), tp: ty, rng: example.rack.dsp.Rng.for_module("dm", seed, 0u32), h: false,
+    }
+}
+
+priv fn Ref.step(mut r: Ref, io: example.rack.engine.Io) -> f64 {
+    let fs = FS
+    let ty = std.f32.round(io.k[K_TYPE]).to_i32()
+    // 1
+    if ty != r.tp {
+        r.e1 = 0.0
+        r.e2 = 0.0
+        r.ep = 0.0
+        r.ec = 0.0
+        r.lp = 0.0
+        r.svf = example.rack.dsp.Svf.new()
+        r.tp = ty
+    }
+    // 2
+    let was = r.h
+    let tv = io.v[TRIG].to_f64()
+    if tv > 2.0 { r.h = true } else if tv < 1.0 { r.h = false }
+    if r.h && !was {
+        r.e1 = 1.0
+        r.e2 = 1.0
+        r.ep = 1.0
+        r.ec = 1.0
+        r.ph1 = 0.0
+        r.ph2 = 0.0
+        r.gv = 0.6 + 0.4 * example.rack.dsp.clamp(io.v[ACC].to_f64() / 10.0, 0.0, 1.0)
+    }
+    // 3
+    let pv = io.k[K_TUNE].to_f64() / 12.0 + example.rack.dsp.clamp(io.v[VOCT].to_f64(), -5.0, 5.0)
+    let dc = io.u[K_DECAY].to_f64()
+    let pn = io.u[K_PUNCH].to_f64()
+    let sn = io.u[K_SNAP].to_f64()
+    let tn = io.u[K_TONE].to_f64()
+    let nz = r.rng.rnd2()
+    // 4
+    let x = 0.0
+    let t1 = 0.0
+    let t2 = 0.0
+    let tpp: f64 = 0.025
+    let tc: f64 = 0.002
+    let metal = 0.0
+    let i = 0u64
+    while i < 6u64 {
+        let d = std.f64.min(400.0 * std.f64.pow(2.0, pv) * RH[i] / fs, 0.45)
+        metal = metal + example.rack.dsp.sqr(r.phh[i], 0.5, d)
+        r.phh[i] = example.rack.dsp.frac(r.phh[i] + d)
+        i = i + 1u64
+    }
+    metal = metal / 6.0
+    if ty == 0i32 {
+        t1 = 0.05 * std.f64.pow(20.0, dc)
+        t2 = t1
+        let f = std.f64.min(55.0 * std.f64.pow(2.0, pv) * (1.0 + 6.0 * pn * r.ep), 0.45 * fs)
+        let body = std.f64.sin(example.rack.dsp.TAU * r.ph1) * r.e1
+        r.ph1 = example.rack.dsp.frac(r.ph1 + f / fs)
+        let click = 0.5 * sn * nz * r.ec
+        let fc = std.f64.min(200.0 * std.f64.pow(100.0, tn), 0.45 * fs)
+        r.lp = r.lp + (1.0 - std.f64.exp(-example.rack.dsp.TAU * fc / fs)) * (body + click - r.lp)
+        x = r.lp
+    } else if ty == 1i32 {
+        t1 = 0.04 * std.f64.pow(10.0, dc)
+        t2 = 0.5 * t1
+        tpp = 0.012
+        let f1 = std.f64.min(185.0 * std.f64.pow(2.0, pv) * (1.0 + 0.5 * pn * r.ep), 0.45 * fs)
+        let f2 = std.f64.min(1.62 * f1, 0.45 * fs)
+        let tone = (0.6 * std.f64.sin(example.rack.dsp.TAU * r.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * r.ph2)) * r.e2
+        r.ph1 = example.rack.dsp.frac(r.ph1 + f1 / fs)
+        r.ph2 = example.rack.dsp.frac(r.ph2 + f2 / fs)
+        let fc = std.f64.min(1000.0 * std.f64.pow(6.0, tn), 0.45 * fs)
+        let hp = r.svf.step(nz, example.rack.dsp.SvfCoef.new(fc, 0.7071, fs)).high
+        x = (1.0 - 0.5 * sn) * tone + (0.4 + 0.6 * sn) * hp * r.e1
+    } else {
+        t1 = 0.02 * std.f64.pow(25.0, dc)
+        t2 = t1
+        tc = 0.005
+        let src = (1.0 - sn) * metal + sn * nz
+        let fc = std.f64.min(3000.0 * std.f64.pow(4.0, tn), 0.45 * fs)
+        let hp = r.svf.step(src, example.rack.dsp.SvfCoef.new(fc, 1.0, fs)).high
+        x = 1.5 * hp * r.e1 * (1.0 + 2.0 * pn * r.ec)
+    }
+    // 5
+    let out = 10.0 * std.f64.tanh(5.0 * 1.25 * io.u[K_LEVEL].to_f64() * r.gv * x / 10.0)
+    // 6
+    r.e1 = r.e1 * std.f64.exp(-1.0 / (t1 * fs))
+    r.e2 = r.e2 * std.f64.exp(-1.0 / (t2 * fs))
+    r.ep = r.ep * std.f64.exp(-1.0 / (tpp * fs))
+    r.ec = r.ec * std.f64.exp(-1.0 / (tc * fs))
+    out
+}
+
+/// Runs module and reference side by side through hits, knob moves, accent and V/OCT changes.
+priv fn compare_with_reference(ty: f32, seed: u32) -> f32 {
+    let s = example.rack.mod_dm.State.new(FS)
+    s.reset(seed)
+    let r = Ref.new(seed, ty.to_i32())
+    let io = io_type(ty)
+    let knobs = example.rack.dsp.Rng.new(seed + 100u32)
+    let peak = 0.0f32
+    let n = 0u32
+    while n < 48000u32 {
+        // a hit every 0.15 s, 3 ms long; accent and pitch CV change between hits, knobs every 0.05 s
+        example.rack.testkit.patch_in(mut io, TRIG, if n % 7200u32 < 144u32 && n >= 100u32 { 10.0f32 } else { 0.0f32 })
+        if n % 7200u32 == 50u32 {
+            example.rack.testkit.patch_in(mut io, ACC, (12.0 * knobs.rnd()).to_f32())
+        }
+        if n % 2400u32 == 0u32 && n > 0u32 {
+            setk(mut io, K_TUNE, (12.0 * knobs.rnd2()).to_f32())
+            setk(mut io, K_DECAY, (100.0 * knobs.rnd()).to_f32())
+            setk(mut io, K_PUNCH, (100.0 * knobs.rnd()).to_f32())
+            setk(mut io, K_SNAP, (100.0 * knobs.rnd()).to_f32())
+            setk(mut io, K_TONE, (100.0 * knobs.rnd()).to_f32())
+            setk(mut io, K_LEVEL, (100.0 * knobs.rnd()).to_f32())
+        }
+        if n > 20000u32 {                                                 // a pitch envelope on V/OCT, beyond ±5 V at times
+            example.rack.testkit.patch_in(mut io, VOCT, (6.0 * std.f64.sin(n.to_f64() * 0.001)).to_f32())
+        }
+        let want = r.step(io)
+        s.step(mut io)
+        assert near(io.o[OUT], want, 2.0e-5)
+        assert io.trace[0] == io.o[OUT]
+        if std.f32.abs(io.o[OUT]) > peak { peak = std.f32.abs(io.o[OUT]) }
+        n = n + 1u32
+    }
+    peak
+}
+
+test "dm_kick_matches_the_spec_algorithm_sample_for_sample" {
+    assert compare_with_reference(KICK, 1u32) > 1.0f32
+}
+
+test "dm_snare_matches_the_spec_algorithm_sample_for_sample" {
+    assert compare_with_reference(SNARE, 2u32) > 1.0f32
+}
+
+test "dm_hat_matches_the_spec_algorithm_sample_for_sample" {
+    assert compare_with_reference(HAT, 3u32) > 0.5f32
+}
+
+// ----------------------------------------------------------------------------
+// Numbers from the spec
+// ----------------------------------------------------------------------------
+
+test "dm_nothing_patched_is_0_v_for_every_type" {
+    let ty = 0u32
+    while ty < 3u32 {
+        let s = example.rack.mod_dm.State.new(FS)
+        let io = io_type(ty.to_f32())
+        let i = 0u32
+        while i < 2000u32 {
+            s.step(mut io)
+            assert io.o[OUT] == 0.0f32 && io.trace[0] == 0.0f32
+            i = i + 1u32
+        }
+        let d = s.display()
+        assert d[0] == ty.to_f32() && d[1] == 0.0f32 && near(d[2], 0.6, 1.0e-7)
+        ty = ty + 1u32
+    }
+}
+
+/// Frequency of the KICK / SNARE sine 1 on the next sample, from its phase step.
+priv fn sine_hz(mut s: example.rack.mod_dm.State, mut io: example.rack.engine.Io) -> f64 {
+    let p0 = s.ph1
+    tick(mut s, mut io, 0.0f32)
+    example.rack.dsp.frac(s.ph1 - p0 + 1.0) * FS
+}
+
+test "dm_kick_pitch_sweeps_from_f0_times_1_plus_6_punch_with_a_25_ms_time_constant" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)                                                // PUNCH 60, TUNE 0: 55 Hz · (1 + 3.6) = 253 Hz
+    let p0 = s.ph1
+    hit(mut s, mut io)
+    assert p0 == 0.0
+    assert example.rack.testkit.approx(s.ph1 * FS, 253.0, 1.0e-3)        // the hit sample: ep = 1
+    // after n more samples ep = exp(−(n + 1) / (0.025 · fs))
+    run(mut s, mut io, 1199u64)                                           // 25 ms after the hit
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 55.0 * (1.0 + 3.6 * std.f64.exp(-1.0)), 1.0e-3)
+    assert example.rack.testkit.approx(s.ep, std.f64.exp(-1201.0 / 1200.0), 1.0e-9)
+    run(mut s, mut io, 24000u64)
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 55.0, 1.0e-3)      // settles at f0
+    // PUNCH 100: start at 7 · f0; PUNCH 0: no sweep
+    setk(mut io, K_PUNCH, 100.0f32)
+    hit(mut s, mut io)
+    assert example.rack.testkit.approx(s.ph1 * FS, 385.0, 1.0e-3)
+    setk(mut io, K_PUNCH, 0.0f32)
+    run(mut s, mut io, 10u64)
+    hit(mut s, mut io)
+    assert example.rack.testkit.approx(s.ph1 * FS, 55.0, 1.0e-3)
+}
+
+test "dm_tune_and_v_oct_shift_the_pitch_and_v_oct_is_followed_during_the_hit" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_PUNCH, 0.0f32)
+    hit(mut s, mut io)
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 55.0, 1.0e-3)
+    setk(mut io, K_TUNE, 12.0f32)                                         // +12 st = one octave
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 110.0, 1.0e-3)
+    setk(mut io, K_TUNE, -12.0f32)
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 27.5, 1.0e-3)
+    setk(mut io, K_TUNE, 7.0f32)
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 55.0 * std.f64.pow(2.0, 7.0 / 12.0), 1.0e-3)
+    setk(mut io, K_TUNE, 0.0f32)
+    example.rack.testkit.patch_in(mut io, VOCT, 2.0f32)                   // 1 V/octave, not sampled
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 220.0, 1.0e-3)
+    example.rack.testkit.patch_in(mut io, VOCT, -1.0f32)
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 27.5, 1.0e-3)
+    example.rack.testkit.patch_in(mut io, VOCT, 9.0f32)                   // limited to ±5 V inside the module
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 55.0 * 32.0, 1.0e-3)
+    example.rack.testkit.patch_in(mut io, VOCT, -9.0f32)
+    assert example.rack.testkit.approx(sine_hz(mut s, mut io), 55.0 / 32.0, 1.0e-3)
+    // SNARE: 185 Hz base, sweep start f0 · (1 + 0.5 · pn), 12 ms time constant, second sine at 1.62 · f1
+    let n = example.rack.mod_dm.State.new(FS)
+    let nio = io_type(SNARE)                                              // PUNCH 60: 185 · 1.3 = 240.5 Hz
+    hit(mut n, mut nio)
+    assert example.rack.testkit.approx(n.ph1 * FS, 240.5, 1.0e-3)
+    assert example.rack.testkit.approx(n.ph2 * FS, 1.62 * 240.5, 1.0e-3)
+    run(mut n, mut nio, 575u64)                                           // 12 ms after the hit
+    assert example.rack.testkit.approx(sine_hz(mut n, mut nio), 185.0 * (1.0 + 0.3 * std.f64.exp(-1.0)), 1.0e-3)
+    // HAT: six squares at 400 Hz · RH[i]; they run in every type and are not reset by a hit
+    let h = example.rack.mod_dm.State.new(FS)
+    let hio = io_type(KICK)
+    run(mut h, mut hio, 999u64)
+    hit(mut h, mut hio)
+    let i = 0u64
+    while i < 6u64 {
+        assert example.rack.testkit.approx(h.phh[i], example.rack.dsp.frac(1000.0 * 400.0 * RH[i] / FS), 1.0e-9)
+        i = i + 1u64
+    }
+}
+
+test "dm_all_frequencies_are_limited_to_0_45_fs" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_TUNE, 12.0f32)
+    setk(mut io, K_PUNCH, 100.0f32)
+    example.rack.testkit.patch_in(mut io, VOCT, 5.0f32)                   // 55 · 64 · 7 = 24.6 kHz → 21.6 kHz
+    hit(mut s, mut io)
+    assert example.rack.testkit.approx(s.ph1, 0.45, 1.0e-12)
+    let p = s.phh
+    tick(mut s, mut io, 0.0f32)
+    // 400 · 64 · RH: 25.6 kHz and up → every HAT partial sits at the limit
+    let i = 0u64
+    while i < 6u64 {
+        assert example.rack.testkit.approx(example.rack.dsp.frac(s.phh[i] - p[i] + 1.0), 0.45, 1.0e-12)
+        i = i + 1u64
+    }
+    let n = example.rack.mod_dm.State.new(FS)
+    let nio = io_type(SNARE)
+    setk(mut nio, K_TUNE, 12.0f32)
+    example.rack.testkit.patch_in(mut nio, VOCT, 5.0f32)                  // f1 = 185 · 64 · 1.3 = 15.4 kHz, f2 limited
+    hit(mut n, mut nio)
+    assert example.rack.testkit.approx(n.ph1 * FS, 185.0 * 64.0 * 1.3, 1.0e-2)
+    assert example.rack.testkit.approx(n.ph2, 0.45, 1.0e-12)
+}
+
+/// e1, e2, ep, ec of a hit after `n` further samples, for a type and DECAY setting.
+priv fn envelopes_after(ty: f32, decay: f32, n: u64) -> [f64; 4] {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(ty)
+    setk(mut io, K_DECAY, decay)
+    hit(mut s, mut io)
+    run(mut s, mut io, n - 1u64)                                          // n decays in total, the hit sample included
+    [s.e1, s.e2, s.ep, s.ec]
+}
+
+test "dm_decay_time_constants_per_type" {
+    // an envelope with time constant τ is e^−1 after τ · fs samples
+    let e = std.f64.exp(-1.0)
+    // KICK: τ1 = 0.05 · 20^dc: 50 ms, 224 ms (default), 1.0 s; τp = 25 ms; τc = 2 ms
+    assert example.rack.testkit.approx(envelopes_after(KICK, 0.0f32, 2400u64)[0], e, 1.0e-9)
+    assert example.rack.testkit.approx(envelopes_after(KICK, 100.0f32, 48000u64)[0], e, 1.0e-9)
+    let k50 = envelopes_after(KICK, 50.0f32, 10733u64)                   // 0.05 · sqrt(20) = 0.2236 s
+    assert example.rack.testkit.approx(0.05 * std.f64.sqrt(20.0), 0.224, 5.0e-4)
+    assert example.rack.testkit.approx(k50[0], e, 1.0e-4)
+    assert k50[1] == k50[0]                                               // KICK: τ2 = τ1
+    let kp = envelopes_after(KICK, 50.0f32, 1200u64)
+    assert example.rack.testkit.approx(kp[2], e, 1.0e-9)                  // pitch envelope 25 ms
+    assert example.rack.testkit.approx(envelopes_after(KICK, 50.0f32, 96u64)[3], e, 1.0e-9)      // click 2 ms
+    // SNARE: τ1 = 0.04 · 10^dc: 40 ms, 126 ms (default), 400 ms; τ2 = τ1 / 2; τp = 12 ms; τc = 2 ms
+    let s0 = envelopes_after(SNARE, 0.0f32, 1920u64)
+    assert example.rack.testkit.approx(s0[0], e, 1.0e-9)
+    assert example.rack.testkit.approx(s0[1], e * e, 1.0e-9)              // the tone decays twice as fast
+    assert example.rack.testkit.approx(envelopes_after(SNARE, 100.0f32, 19200u64)[0], e, 1.0e-9)
+    assert example.rack.testkit.approx(0.04 * std.f64.sqrt(10.0), 0.126, 5.0e-4)
+    assert example.rack.testkit.approx(envelopes_after(SNARE, 50.0f32, 6072u64)[0], e, 1.0e-4)   // 0.1265 s
+    assert example.rack.testkit.approx(envelopes_after(SNARE, 50.0f32, 576u64)[2], e, 1.0e-9)    // pitch 12 ms
+    assert example.rack.testkit.approx(envelopes_after(SNARE, 50.0f32, 96u64)[3], e, 1.0e-9)
+    // HAT: τ1 = 0.02 · 25^dc: 20 ms, 100 ms (default), 500 ms; τc = 5 ms; τp = 25 ms
+    assert example.rack.testkit.approx(envelopes_after(HAT, 0.0f32, 960u64)[0], e, 1.0e-9)
+    assert example.rack.testkit.approx(envelopes_after(HAT, 50.0f32, 4800u64)[0], e, 1.0e-6)
+    assert example.rack.testkit.approx(envelopes_after(HAT, 100.0f32, 24000u64)[0], e, 1.0e-9)
+    let h = envelopes_after(HAT, 50.0f32, 240u64)
+    assert example.rack.testkit.approx(h[3], e, 1.0e-9)                   // attack emphasis 5 ms
+    assert h[1] == h[0]
+    assert example.rack.testkit.approx(envelopes_after(HAT, 50.0f32, 1200u64)[2], e, 1.0e-9)
+}
+
+test "dm_decay_changed_during_a_hit_changes_the_remaining_rate_from_the_next_sample" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_DECAY, 100.0f32)
+    hit(mut s, mut io)
+    run(mut s, mut io, 999u64)
+    let e0 = s.e1
+    assert example.rack.testkit.approx(e0, std.f64.exp(-1000.0 / 48000.0), 1.0e-9)
+    setk(mut io, K_DECAY, 0.0f32)                                         // 1 s → 50 ms
+    run(mut s, mut io, 2400u64)
+    assert example.rack.testkit.approx(s.e1, e0 * std.f64.exp(-1.0), 1.0e-9)
+}
+
+test "dm_accent_is_sampled_at_the_trigger_as_0_6_plus_0_4_times_v_over_10" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    hit(mut s, mut io)
+    assert s.gv == 0.6                                                    // unpatched: 0.6
+    run(mut s, mut io, 10u64)
+    example.rack.testkit.patch_in(mut io, ACC, 10.0f32)
+    run(mut s, mut io, 10u64)
+    assert s.gv == 0.6                                                    // read only on the trigger sample
+    hit(mut s, mut io)
+    assert s.gv == 1.0
+    example.rack.testkit.patch_in(mut io, ACC, 5.0f32)
+    run(mut s, mut io, 10u64)
+    assert s.gv == 1.0
+    hit(mut s, mut io)
+    assert example.rack.testkit.approx(s.gv, 0.8, 1.0e-12)
+    example.rack.testkit.patch_in(mut io, ACC, 12.0f32)                   // clamped
+    run(mut s, mut io, 10u64)
+    hit(mut s, mut io)
+    assert s.gv == 1.0
+    example.rack.testkit.patch_in(mut io, ACC, -3.0f32)
+    run(mut s, mut io, 10u64)
+    hit(mut s, mut io)
+    assert s.gv == 0.6
+    assert example.rack.testkit.approx(20.0 * std.f64.log10(1.0 / 0.6), 4.4, 0.05)     // +4.4 dB
+    assert near(s.display()[2], 0.6, 1.0e-7)
+}
+
+/// Peak of one KICK hit (0.25 s) with no click and an open tone filter.
+priv fn kick_peak(level: f32, accent: f32) -> f64 {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_SNAP, 0.0f32)
+    setk(mut io, K_TONE, 100.0f32)
+    setk(mut io, K_DECAY, 100.0f32)
+    setk(mut io, K_PUNCH, 0.0f32)
+    setk(mut io, K_LEVEL, level)
+    example.rack.testkit.patch_in(mut io, ACC, accent)
+    hit(mut s, mut io)
+    assert io.o[OUT] == 0.0f32                                            // the phase starts at 0: the waveform starts at 0 V
+    let pk = 0.0
+    let i = 0u32
+    while i < 12000u32 {
+        tick(mut s, mut io, 0.0f32)
+        let a = std.f64.abs(io.o[OUT].to_f64())
+        if a > pk { pk = a }
+        i = i + 1u32
+    }
+    pk
+}
+
+test "dm_level_and_the_10_v_soft_limiter_set_the_peak" {
+    // LEVEL 100 %, full accent: 6.25 V before the saturator, 10 · tanh(0.625) = 5.55 V after it
+    let full = kick_peak(100.0f32, 10.0f32)
+    assert full < 10.0 * std.f64.tanh(0.625) && full > 5.45
+    // LEVEL 80 %, full accent: 5 V before the saturator → 10 · tanh(0.5) = 4.62 V
+    let l80 = kick_peak(80.0f32, 10.0f32)
+    assert l80 < 10.0 * std.f64.tanh(0.5) && l80 > 4.55
+    // no accent: 0.6 of the drive
+    let soft = kick_peak(80.0f32, 0.0f32)
+    assert soft < 10.0 * std.f64.tanh(0.3) && soft > 2.86
+    assert kick_peak(0.0f32, 10.0f32) == 0.0
+}
+
+test "dm_changing_type_stops_the_sound_and_the_next_trigger_plays_the_new_type" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_DECAY, 100.0f32)
+    hit(mut s, mut io)
+    run(mut s, mut io, 500u64)
+    assert std.f32.abs(io.o[OUT]) > 0.5f32 && s.e1 > 0.9
+    setk(mut io, K_TYPE, SNARE)
+    tick(mut s, mut io, 0.0f32)
+    assert s.e1 == 0.0 && s.e2 == 0.0 && s.ep == 0.0 && s.ec == 0.0
+    assert io.o[OUT] == 0.0f32                                            // all envelopes 0: the sound stops at once
+    run(mut s, mut io, 1000u64)
+    assert io.o[OUT] == 0.0f32
+    assert s.display()[0] == SNARE
+    hit(mut s, mut io)
+    run(mut s, mut io, 200u64)
+    assert s.e1 > 0.9 && std.f32.abs(io.o[OUT]) > 0.01f32
+    assert s.tp == 1i32
+}
+
+test "dm_retrigger_restarts_envelopes_and_sine_phases_but_not_the_noise_or_the_hat_oscillators" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(SNARE)
+    hit(mut s, mut io)
+    let first: [f32; 64] = [0.0f32; 64]
+    let i = 0u64
+    while i < 64u64 {
+        tick(mut s, mut io, 0.0f32)
+        first[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    run(mut s, mut io, 300u64)
+    assert s.e1 < 1.0 && s.ph1 != 0.0
+    let hat_phase = s.phh[0]
+    hit(mut s, mut io)
+    // on the hit sample: phases were 0 and envelopes 1, then one step of advance and decay
+    assert example.rack.testkit.approx(s.e1, std.f64.exp(-1.0 / (0.04 * std.f64.sqrt(10.0) * FS)), 1.0e-9)
+    assert example.rack.testkit.approx(s.ph1 * FS, 240.5, 1.0e-3)
+    assert example.rack.testkit.approx(example.rack.dsp.frac(s.phh[0] - hat_phase + 1.0), 400.0 / FS, 1.0e-12)
+    // the noise sequence does not restart at a hit: the second hit differs from the first
+    let diff = 0.0f32
+    i = 0u64
+    while i < 64u64 {
+        tick(mut s, mut io, 0.0f32)
+        diff = diff + std.f32.abs(io.o[OUT] - first[i])
+        i = i + 1u64
+    }
+    assert diff > 0.5f32
+    // a held gate does not retrigger; a new edge needs the input to fall below 1 V first
+    let g = example.rack.mod_dm.State.new(FS)
+    let gio = io_type(KICK)
+    tick(mut g, mut gio, 10.0f32)
+    let e_after_one = g.e1
+    tick(mut g, mut gio, 10.0f32)
+    assert g.e1 < e_after_one
+    tick(mut g, mut gio, 1.5f32)
+    tick(mut g, mut gio, 10.0f32)
+    assert g.e1 < e_after_one                                             // 1.5 V did not release the Schmitt trigger
+    tick(mut g, mut gio, 0.5f32)
+    tick(mut g, mut gio, 2.5f32)
+    assert g.e1 == e_after_one
+}
+
+/// 0.2 s of one hit of `ty` after `reset(seed)`.
+priv fn render(ty: f32, seed: u32, snap: f32) -> Vec<f32> {
+    let s = example.rack.mod_dm.State.new(FS)
+    s.reset(seed)
+    let io = io_type(ty)
+    setk(mut io, K_SNAP, snap)
+    let out = Vec.filled<f32>(9600u64, 0.0f32)
+    hit(mut s, mut io)
+    let i = 0u64
+    while i < 9600u64 {
+        tick(mut s, mut io, 0.0f32)
+        out[i] = io.o[OUT]
+        i = i + 1u64
+    }
+    out
+}
+
+test "dm_noise_is_seeded_per_patch_and_snap_sets_its_share" {
+    let a = render(SNARE, 1u32, 30.0f32)
+    let b = render(SNARE, 1u32, 30.0f32)
+    let c = render(SNARE, 2u32, 30.0f32)
+    let same = true
+    let differs = false
+    let i = 0u64
+    while i < 9600u64 {
+        if a[i] != b[i] { same = false }
+        if a[i] != c[i] { differs = true }
+        i = i + 1u64
+    }
+    assert same && differs
+    // KICK click level is 0.5 · sn: at SNAP 0 the kick has no noise at all (seed-independent)
+    let k1 = render(KICK, 1u32, 0.0f32)
+    let k2 = render(KICK, 2u32, 0.0f32)
+    let k3 = render(KICK, 2u32, 100.0f32)
+    let kick_same = true
+    let click = false
+    i = 0u64
+    while i < 9600u64 {
+        if k1[i] != k2[i] { kick_same = false }
+        if k2[i] != k3[i] { click = true }
+        i = i + 1u64
+    }
+    assert kick_same && click
+    // HAT at SNAP 0 is the square-wave cluster only (no noise): seed-independent too
+    let h1 = render(HAT, 1u32, 0.0f32)
+    let h2 = render(HAT, 2u32, 0.0f32)
+    let hat_same = true
+    i = 0u64
+    while i < 9600u64 {
+        if h1[i] != h2[i] { hat_same = false }
+        i = i + 1u64
+    }
+    assert hat_same && example.rack.testkit.peak(h1) > 0.3f32
+}
+
+test "dm_tone_moves_the_filter_corner_of_each_type" {
+    // HAT at SNAP 0: partials at 400 Hz · RH and their odd harmonics through a high-pass at
+    // 3 kHz · 4^tn. The 400 Hz fundamental is far below the corner at any setting, and more so at TONE 100.
+    let dark = example.rack.mod_dm.State.new(FS)
+    let bright = example.rack.mod_dm.State.new(FS)
+    let dio = io_type(HAT)
+    let bio = io_type(HAT)
+    setk(mut dio, K_SNAP, 0.0f32)
+    setk(mut bio, K_SNAP, 0.0f32)
+    setk(mut dio, K_DECAY, 100.0f32)
+    setk(mut bio, K_DECAY, 100.0f32)
+    setk(mut dio, K_PUNCH, 0.0f32)
+    setk(mut bio, K_PUNCH, 0.0f32)
+    setk(mut dio, K_TONE, 0.0f32)                                         // 3 kHz
+    setk(mut bio, K_TONE, 100.0f32)                                       // 12 kHz
+    let d = Vec.filled<f32>(4800u64, 0.0f32)
+    let b = Vec.filled<f32>(4800u64, 0.0f32)
+    hit(mut dark, mut dio)
+    hit(mut bright, mut bio)
+    let i = 0u64
+    while i < 4800u64 {
+        tick(mut dark, mut dio, 0.0f32)
+        tick(mut bright, mut bio, 0.0f32)
+        d[i] = dio.o[OUT]
+        b[i] = bio.o[OUT]
+        i = i + 1u64
+    }
+    let d400 = example.rack.testkit.tone_amplitude(d, 400.0, FS)
+    let b400 = example.rack.testkit.tone_amplitude(b, 400.0, FS)
+    // 12 dB/octave, two octaves between the corners: 24 dB less of the 400 Hz partial, and a few dB
+    // more from the frequency warping of the 12 kHz corner at 48 kHz (measured: 28 dB)
+    assert d400 > 0.001 && b400 < d400 / 12.0 && b400 > d400 / 40.0
+    // KICK: the low-pass at 200 Hz · 100^tn smooths the click: TONE 0 leaves far less noise than TONE 100
+    let lo = render_kick_click(0.0f32)
+    let hi = render_kick_click(100.0f32)
+    assert hi > 4.0 * lo && lo > 0.0
+}
+
+/// RMS of the sample-to-sample difference over the first 2 ms of a KICK at SNAP 100, TUNE −12,
+/// PUNCH 0: the 27.5 Hz body hardly moves in that time, so this measures the click.
+priv fn render_kick_click(tone: f32) -> f64 {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = io_type(KICK)
+    setk(mut io, K_SNAP, 100.0f32)
+    setk(mut io, K_PUNCH, 0.0f32)
+    setk(mut io, K_TUNE, -12.0f32)
+    setk(mut io, K_TONE, tone)
+    hit(mut s, mut io)
+    // high-pass the output with a first difference: the 27.5 Hz body all but vanishes, the click stays
+    let acc = 0.0
+    let prev = io.o[OUT].to_f64()
+    let i = 0u32
+    while i < 96u32 {
+        tick(mut s, mut io, 0.0f32)
+        let dlt = io.o[OUT].to_f64() - prev
+        acc = acc + dlt * dlt
+        prev = io.o[OUT].to_f64()
+        i = i + 1u32
+    }
+    std.f64.sqrt(acc / 96.0)
+}
+
+test "dm_output_stays_inside_10_v_and_finite_at_every_extreme_and_reset_restores_the_initial_state" {
+    let s = example.rack.mod_dm.State.new(FS)
+    let io = example.rack.testkit.default_io(DM)
+    let rng = example.rack.dsp.Rng.new(71u32)
+    let i = 0u32
+    while i < 90000u32 {
+        if i % 3000u32 == 0u32 {
+            setk(mut io, K_TYPE, (rng.next_u32() % 3u32).to_f32())
+            setk(mut io, K_TUNE, if rng.rnd() < 0.5 { -12.0f32 } else { 12.0f32 })
+            setk(mut io, K_DECAY, if rng.rnd() < 0.5 { 0.0f32 } else { 100.0f32 })
+            setk(mut io, K_PUNCH, if rng.rnd() < 0.5 { 0.0f32 } else { 100.0f32 })
+            setk(mut io, K_SNAP, if rng.rnd() < 0.5 { 0.0f32 } else { 100.0f32 })
+            setk(mut io, K_TONE, if rng.rnd() < 0.5 { 0.0f32 } else { 100.0f32 })
+            setk(mut io, K_LEVEL, 100.0f32)
+            example.rack.testkit.patch_in(mut io, ACC, 12.0f32)
+        }
+        example.rack.testkit.patch_in(mut io, VOCT, (12.0 * rng.rnd2()).to_f32())
+        tick(mut s, mut io, if i % 200u32 < 20u32 { 10.0f32 } else { 0.0f32 })      // 240 hits per second
+        assert example.rack.testkit.is_finite(io.o[OUT])
+        assert std.f32.abs(io.o[OUT]) <= 10.0f32                          // the soft limiter's ceiling
+        assert s.ph1 >= 0.0 && s.ph1 < 1.0 && s.ph2 >= 0.0 && s.ph2 < 1.0
+        i = i + 1u32
+    }
+    s.reset(1u32)
+    assert s.e1 == 0.0 && s.e2 == 0.0 && s.ep == 0.0 && s.ec == 0.0 && s.gv == 0.6
+    assert s.ph1 == 0.0 && s.ph2 == 0.0 && s.phh[5] == 0.0
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == 0.0f32
+}

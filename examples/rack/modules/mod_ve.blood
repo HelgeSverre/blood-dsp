@@ -1,0 +1,148 @@
+// DISPLAY mod=ve: d0=knob-only base cutoff fb = 20 · 1000^u(ve.cut), Hz, 20..20000; d1=knob-only Q = 0.5 · 100^u(ve.res), 0.5..50; d2=selected response S(ve.mode), index, 0 LOW / 1 BAND / 2 HIGH; d3=running cutoff fc incl. CUTOFF CV and V/OCT tracking, Hz, 10..20000 (extra, e.g. for a marker); trace0=none (draw 20·log10|H(f)| of the S5 SVF for fc = d0, Q = d1 and response d2 over 20 Hz..20 kHz log, +22 dB..−42 dB: with g = tan(π·fc/fs), k = 1/d1 and z = e^(j2πf/fs), or the analog prototype s = j·f/fc: LOW 1/(s²+k·s+1), BAND s/(s²+k·s+1), HIGH s²/(s²+k·s+1)); trace1=none; text T1="LOW" / "BAND" / "HIGH" from S(ve.mode); T2="CUT " + K(ve.cut) as an integer
+namespace example.rack.mod_ve
+
+// VCF (VESSEL) · multimode filter
+// Two-input resonant filter with low, band and high modes.
+//
+// Spec: docs/design/rack/modules-core.md § VESSEL (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ve_tests.blood`.
+//
+//   controls  VE_K_CUT 0..100 (20 · 1000^u Hz), VE_K_RES 0..100 (Q = 0.5 · 100^r), VE_K_DRIVE 0..100
+//             (0..+24 dB into 10 V · tanh), VE_K_ENV −100..100 (octaves per volt of CUTOFF / 100),
+//             VE_K_KEY 0..100 % (octaves per volt of V/OCT), VE_K_IN2 0..100 %, VE_K_MODE LOW / BAND / HIGH
+//   inputs    VE_IN_IN1 (unity), VE_IN_IN2 (gain l2), VE_IN_CUT, VE_IN_RES, VE_IN_VOCT
+//   outputs   VE_OUT_OUT
+//
+// "Coefficients computed every sample" (Algorithm step 5): the coefficient set is a pure function
+// of (fc, Q), so it is recomputed on every sample where fc or Q differs from the previous sample
+// and reused otherwise. The result is bit-identical to recomputing unconditionally.
+
+priv const K_CUT: u64 = example.rack.tables.VE_K_CUT
+priv const K_RES: u64 = example.rack.tables.VE_K_RES
+priv const K_DRIVE: u64 = example.rack.tables.VE_K_DRIVE
+priv const K_ENV: u64 = example.rack.tables.VE_K_ENV
+priv const K_KEY: u64 = example.rack.tables.VE_K_KEY
+priv const K_IN2: u64 = example.rack.tables.VE_K_IN2
+priv const K_MODE: u64 = example.rack.tables.VE_K_MODE
+priv const IN_1: u64 = example.rack.tables.VE_IN_IN1
+priv const IN_2: u64 = example.rack.tables.VE_IN_IN2
+priv const IN_CUT: u64 = example.rack.tables.VE_IN_CUT
+priv const IN_RES: u64 = example.rack.tables.VE_IN_RES
+priv const IN_VOCT: u64 = example.rack.tables.VE_IN_VOCT
+priv const OUT: u64 = example.rack.tables.VE_OUT_OUT
+
+priv const LN_10: f64 = 2.302585092994046
+priv const LN_100: f64 = 4.605170185988092
+priv const LN_1000: f64 = 6.907755278982137
+
+pub struct State {
+    pub fs: f64
+    /// Upper cutoff limit min(20 kHz, 0.45 · fs).
+    fc_max: f64
+    adaa: example.rack.dsp.Adaa
+    svf: example.rack.dsp.Svf
+    coef: example.rack.dsp.SvfCoef
+    /// Cutoff and Q the coefficient set `coef` belongs to.
+    pub fc: f64
+    pub q: f64
+    // Cached control mappings (recomputed when their input changes).
+    drive_u: f32
+    gd: f64
+    cut_u: f32
+    fb: f64
+    oct_c: f64
+    oct_mul: f64
+    r_c: f64
+    q_c: f64
+    // Knob values of the last sample for `display()`.
+    res_u: f32
+    mode: i32
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let fc_max = if 0.45 * sample_rate < 20000.0 { 0.45 * sample_rate } else { 20000.0 }
+    State {
+        fs: sample_rate
+        fc_max
+        adaa: example.rack.dsp.Adaa.new()
+        svf: example.rack.dsp.Svf.new()
+        coef: example.rack.dsp.SvfCoef.new(1000.0, 0.5, sample_rate)
+        fc: 1000.0
+        q: 0.5
+        drive_u: 0.0f32
+        gd: 1.0
+        cut_u: 0.0f32
+        fb: 20.0
+        oct_c: 0.0
+        oct_mul: 1.0
+        r_c: 0.0
+        q_c: 0.5
+        res_u: 0.0f32
+        mode: 0i32
+    }
+}
+
+/// Initial state of the spec: ADAA state xp = 0, SVF states ic1 = ic2 = 0. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.adaa = example.rack.dsp.Adaa.new()
+    s.svf = example.rack.dsp.Svf.new()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Mix
+    let x = io.v[IN_1].to_f64() + io.u[K_IN2].to_f64() * io.v[IN_2].to_f64()
+
+    // 2. Drive into the anti-aliased ±10 V saturator
+    let du = io.u[K_DRIVE]
+    if du != s.drive_u {
+        s.drive_u = du
+        s.gd = std.f64.exp(LN_10 * 24.0 * du.to_f64() / 20.0)
+    }
+    let xs = 10.0 * s.adaa.step(s.gd * x / 10.0)
+
+    // 3. Cutoff
+    let cu = io.u[K_CUT]
+    if cu != s.cut_u {
+        s.cut_u = cu
+        s.fb = 20.0 * std.f64.exp(LN_1000 * cu.to_f64())
+    }
+    let oct = (io.k[K_ENV].to_f64() / 100.0) * io.v[IN_CUT].to_f64() + io.u[K_KEY].to_f64() * io.v[IN_VOCT].to_f64()
+    if oct != s.oct_c {
+        s.oct_c = oct
+        s.oct_mul = std.f64.exp2(oct)
+    }
+    let fc = example.rack.dsp.clamp(s.fb * s.oct_mul, 10.0, s.fc_max)
+
+    // 4. Resonance
+    let ru = io.u[K_RES]
+    let r = example.rack.dsp.clamp(ru.to_f64() + io.v[IN_RES].to_f64() / 10.0, 0.0, 1.0)
+    if r != s.r_c {
+        s.r_c = r
+        s.q_c = 0.5 * std.f64.exp(LN_100 * r)
+    }
+    let q = s.q_c
+
+    // 5. SVF
+    if fc != s.fc || q != s.q {
+        s.fc = fc
+        s.q = q
+        s.coef = example.rack.dsp.SvfCoef.new(fc, q, s.fs)
+    }
+    let out = s.svf.step(xs, s.coef)
+
+    // 6. Output tap
+    let mode = io.s(K_MODE)
+    let y = if mode <= 0i32 { out.low } else if mode == 1i32 { out.band } else { out.high }
+    io.o[OUT] = y.to_f32()
+    s.res_u = ru
+    s.mode = mode
+}
+
+/// Display state for the UI (see the DISPLAY line at the top of this file). RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    let q_knob = 0.5 * std.f64.exp(LN_100 * s.res_u.to_f64())
+    [s.fb.to_f32(), q_knob.to_f32(), s.mode.to_f32(), s.fc.to_f32()]
+}

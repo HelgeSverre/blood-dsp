@@ -1,0 +1,123 @@
+// DISPLAY mod=ch: d0=modulation phase φ, cycles, 0..1; d1=modulation frequency f after CV, Hz, 0.05..10; d2=modulation amplitude A, seconds, 0..0.004; d3=number of voices nv, 1..4; trace0=O(ch.outl) per sample, volts, −5..+5 (window 0.1 s, blue); trace1=none (the module has one trace channel); text T1=constant "WIDE"; T2=none
+namespace example.rack.mod_ch
+
+// CHORUS (LYMPH) · stereo chorus
+// Up to four modulated delay taps of one delay line; the right channel is a quarter cycle ahead.
+//
+// Spec: docs/design/rack/modules-extended.md § LYMPH (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ch_tests.blood`.
+//
+//   controls  CH_K_RATE 0..100 (f = 0.05 · 200^r Hz), CH_K_DEPTH 0..100 (A = 0.004·u s),
+//             CH_K_VOICES stepped 1..4 (gain 1/sqrt(nv) each, 20 ms smoothing), CH_K_MIX 0..100 %
+//   inputs    CH_IN_IN, CH_IN_RATE (V / 10)
+//   outputs   CH_OUT_OUTL, CH_OUT_OUTR = (1 − mx)·in + mx·voice sum
+//   traces    io.trace[0] = OUT L
+//
+// Voice j: centre delay D_j = 10, 14, 18, 22 ms, phase offset θ_j = 0, 0.5, 0.25, 0.75 cycles;
+// the right channel adds 0.25. Every offset is a multiple of a quarter cycle, so the eight
+// modulators sin(2π·(φ + θ)) are ±sin(2π·φ) and ±cos(2π·φ): one `sin_cos` per sample.
+// "vg = their targets at initialisation": the first sample after `new` / `reset` sets the four
+// voice gains to their targets without smoothing. The frequency is cached against r.
+
+/// Centre delays D_j in seconds.
+priv const DJ: [f64; 4] = [0.010, 0.014, 0.018, 0.022]
+
+pub struct State {
+    pub fs: f64
+    line: example.rack.dsp.Delay
+    /// Modulation phase in [0, 1).
+    pub phi: f64
+    /// Voice gains.
+    pub vg: [f64; 4]
+    fresh: bool
+    vg_a: f64
+    c_r: f64
+    c_f: f64
+    amp: f64
+    nv: i32
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        line: example.rack.dsp.Delay.new(0.050, sample_rate)
+        phi: 0.0
+        vg: [0.0; 4]
+        fresh: true
+        vg_a: example.rack.dsp.smooth_coeff(0.020, sample_rate)
+        c_r: -1.0
+        c_f: 0.05
+        amp: 0.0
+        nv: 2i32
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.line.clear()
+    s.phi = 0.0
+    s.vg = [0.0; 4]
+    s.fresh = true
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let x = io.v[example.rack.tables.CH_IN_IN].to_f64()
+    // 1. Rate
+    let r = example.rack.dsp.clamp(
+        io.u[example.rack.tables.CH_K_RATE].to_f64() + io.v[example.rack.tables.CH_IN_RATE].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    if r != s.c_r {
+        s.c_r = r
+        s.c_f = example.rack.dsp.exp_taper(r, 0.05, 10.0)
+    }
+    // 2. Voice gains
+    let nv = io.s(example.rack.tables.CH_K_VOICES)
+    if nv < 1i32 { nv = 1i32 }
+    if nv > 4i32 { nv = 4i32 }
+    s.nv = nv
+    let on_gain = 1.0 / std.f64.sqrt(nv.to_f64())
+    // 3. Depth
+    let amp = 0.004 * io.u[example.rack.tables.CH_K_DEPTH].to_f64()
+    s.amp = amp
+    // 4 – 5. Voice reads and sums
+    let (sn, cs) = std.f64.sin_cos(example.rack.dsp.TAU * s.phi)
+    let wl = 0.0
+    let wr = 0.0
+    let j = 0i32
+    while j < 4i32 {
+        let ju = j.to_u64()
+        let target = if j < nv { on_gain } else { 0.0 }
+        if s.fresh {
+            s.vg[ju] = target
+        } else {
+            s.vg[ju] = s.vg[ju] + s.vg_a * (target - s.vg[ju])
+        }
+        let g = s.vg[ju]
+        if !(g < 1.0e-4 && target == 0.0) {
+            // sin(2π·(φ + θ_j)) and sin(2π·(φ + θ_j + 0.25)) for θ = 0, 0.5, 0.25, 0.75
+            let ml = if j == 0i32 { sn } else if j == 1i32 { -sn } else if j == 2i32 { cs } else { -cs }
+            let mr = if j == 0i32 { cs } else if j == 1i32 { -cs } else if j == 2i32 { -sn } else { sn }
+            let dj = DJ[ju]
+            wl = wl + g * s.line.read_hermite((dj + amp * ml) * s.fs)
+            wr = wr + g * s.line.read_hermite((dj + amp * mr) * s.fs)
+        }
+        j = j + 1i32
+    }
+    s.fresh = false
+    // 6. Write
+    s.line.write(x)
+    // 7. Outputs
+    let mx = io.u[example.rack.tables.CH_K_MIX].to_f64()
+    let ol = ((1.0 - mx) * x + mx * wl).to_f32()
+    io.o[example.rack.tables.CH_OUT_OUTL] = ol
+    io.o[example.rack.tables.CH_OUT_OUTR] = ((1.0 - mx) * x + mx * wr).to_f32()
+    io.trace[0] = ol
+    // 8. Advance
+    s.phi = example.rack.dsp.frac(s.phi + s.c_f / s.fs)
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.phi.to_f32(), s.c_f.to_f32(), s.amp.to_f32(), s.nv.to_f32()]
+}

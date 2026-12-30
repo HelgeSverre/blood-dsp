@@ -1,0 +1,223 @@
+namespace example.rack.mod_pu_tests
+
+// MIDI>CV (PULSE) against docs/design/rack/modules-core.md § PULSE.
+
+priv const PU: u64 = example.rack.tables.M_PU
+priv const PITCH: u64 = example.rack.tables.PU_OUT_PITCH
+priv const GATE: u64 = example.rack.tables.PU_OUT_GATE
+priv const VEL: u64 = example.rack.tables.PU_OUT_VEL
+priv const CLK: u64 = example.rack.tables.PU_OUT_CLK
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+test "pu_before_the_first_note_c3_gate_low_velocity_100" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    s.step(mut io)
+    // PITCH = −1 V (note 48, C3), GATE = 0 V, VEL = 10 · 100 / 127 = 7.87 V, CLOCK = 0 V (stopped)
+    assert near(io.o[PITCH], -1.0, 1.0e-6)
+    assert io.o[GATE] == 0.0f32
+    assert near(io.o[VEL], 7.874, 1.0e-3)
+    assert io.o[CLK] == 0.0f32
+    assert s.display()[0] == 48.0f32 && s.display()[1] == 0.0f32
+}
+
+test "pu_note_on_off_pitch_gate_velocity_one_volt_per_octave" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    s.note_on(60i32, 127i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 0.0, 1.0e-6)          // MIDI 60 = C4 = 0 V, GLIDE 0 changes pitch in one sample
+    assert io.o[GATE] == 10.0f32
+    assert near(io.o[VEL], 10.0, 1.0e-6)
+    assert io.trace[0] == 10.0f32                   // the display traces the gate
+    s.note_off(60i32)
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32
+    assert near(io.o[PITCH], 0.0, 1.0e-6)          // the note keeps its value after release
+    s.note_on(72i32, 1i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 1.0, 1.0e-6)          // one octave up = +1 V
+    assert near(io.o[VEL], 10.0 / 127.0, 1.0e-6)   // lowest velocity = 0.08 V
+    s.note_on(0i32, 64i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], -5.0, 1.0e-6)
+    s.note_on(127i32, 64i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 67.0 / 12.0, 1.0e-6)  // MIDI 127 = +5.58 V
+}
+
+test "pu_last_note_priority_and_legato_gate" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    s.note_on(60i32, 100i32)
+    s.note_on(64i32, 50i32)
+    s.note_on(67i32, 90i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 7.0 / 12.0, 1.0e-6)
+    assert io.o[GATE] == 10.0f32
+    assert near(io.o[VEL], 10.0 * 90.0 / 127.0, 1.0e-5)
+    // releasing the newest note returns to the previous held note without a gate edge;
+    // the velocity is unchanged
+    s.note_off(67i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 4.0 / 12.0, 1.0e-6)
+    assert io.o[GATE] == 10.0f32
+    assert near(io.o[VEL], 10.0 * 90.0 / 127.0, 1.0e-5)
+    // releasing a note that is not the newest changes nothing
+    s.note_off(60i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 4.0 / 12.0, 1.0e-6)
+    assert io.o[GATE] == 10.0f32
+    s.note_off(64i32)
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32
+    // a repeated note-on moves the note to the end of the list instead of duplicating it
+    s.note_on(60i32, 100i32)
+    s.note_on(62i32, 100i32)
+    s.note_on(60i32, 100i32)
+    assert s.held_n == 2u64
+    s.note_off(60i32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 2.0 / 12.0, 1.0e-6)
+}
+
+test "pu_more_than_16_held_notes_forgets_the_oldest" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    let n = 40i32
+    while n < 57i32 {            // 17 notes: 40 … 56
+        s.note_on(n, 100i32)
+        n = n + 1i32
+    }
+    assert s.held_n == 16u64
+    // note 40 was forgotten: its note-off is ignored and the gate stays high
+    s.note_off(40i32)
+    assert s.held_n == 16u64
+    n = 56i32
+    while n > 41i32 {
+        s.note_off(n)
+        n = n - 1i32
+    }
+    s.step(mut io)
+    assert io.o[GATE] == 10.0f32
+    assert near(io.o[PITCH], (41.0 - 60.0) / 12.0, 1.0e-6)
+    s.note_off(41i32)
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32
+}
+
+test "pu_glide_time_constant_exponential_taper" {
+    let fs = 48000.0
+    let s = example.rack.mod_pu.State.new(fs)
+    let io = example.rack.testkit.default_io(PU)
+    // GLIDE 50 %: τ = 0.001 s · 1000^0.5 = 31.62 ms
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_GLIDE, 50.0f32)
+    s.note_on(60i32, 100i32)     // the first note glides from C3 (−1 V) to 0 V
+    let tau = 0.001 * std.f64.pow(1000.0, 0.5)
+    let n = std.f64.round(tau * fs).to_u32()
+    let i = 0u32
+    while i < n { s.step(mut io); i = i + 1u32 }
+    // after one time constant 1/e of the distance is left
+    assert near(io.o[PITCH], -std.f64.exp(-1.0), 2.0e-3)
+    // GLIDE 100 %: τ = 1 s
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_GLIDE, 100.0f32)
+    let t = example.rack.mod_pu.State.new(fs)
+    t.note_on(72i32, 100i32)     // −1 V → +1 V
+    i = 0u32
+    while i < 48000u32 { t.step(mut io); i = i + 1u32 }
+    assert near(io.o[PITCH], 1.0 - 2.0 * std.f64.exp(-1.0), 2.0e-3)
+}
+
+test "pu_octave_offset_and_smoothed_bend_range" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    s.note_on(60i32, 100i32)
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_OCT, 2.0f32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 2.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_OCT, -2.0f32)
+    s.step(mut io)
+    assert near(io.o[PITCH], -2.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_OCT, 0.0f32)
+    // BEND 2 st (default): full bend up = +2/12 V, smoothed with 5 ms
+    s.bend(1.0)
+    let i = 0u32
+    while i < 240u32 { s.step(mut io); i = i + 1u32 }
+    assert near(io.o[PITCH], (2.0 / 12.0) * (1.0 - std.f64.exp(-1.0)), 1.0e-4)
+    while i < 4800u32 { s.step(mut io); i = i + 1u32 }
+    assert near(io.o[PITCH], 2.0 / 12.0, 1.0e-5)
+    // BEND 12 st: full bend down = −1 V; values outside −1 … +1 are clamped
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_BEND, 12.0f32)
+    s.bend(-3.0)
+    i = 0u32
+    while i < 4800u32 { s.step(mut io); i = i + 1u32 }
+    assert near(io.o[PITCH], -1.0, 1.0e-5)
+    // BEND 0 st: the wheel does nothing
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_BEND, 0.0f32)
+    s.step(mut io)
+    assert near(io.o[PITCH], 0.0, 1.0e-6)
+}
+
+test "pu_clock_output_fifty_percent_duty_divided_by_clk_div" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    // transport stopped: 0 V
+    io.run = false
+    io.tick = 3u64
+    io.phi16 = 0.1
+    s.step(mut io)
+    assert io.o[CLK] == 0.0f32
+    // CLK DIV 2 (default): pos = ((tick mod 2) + phi16) / 2, high while pos < 0.5
+    io.run = true
+    io.tick = 0u64
+    io.phi16 = 0.0
+    s.step(mut io)
+    assert io.o[CLK] == 10.0f32          // the first sample after RUN rises immediately
+    assert s.display()[2] == 1.0f32
+    io.phi16 = 0.99
+    s.step(mut io)
+    assert io.o[CLK] == 10.0f32          // pos = 0.495
+    io.tick = 1u64
+    io.phi16 = 0.0
+    s.step(mut io)
+    assert io.o[CLK] == 0.0f32           // pos = 0.5
+    io.tick = 2u64
+    s.step(mut io)
+    assert io.o[CLK] == 10.0f32          // next period
+    // CLK DIV 1: sixteenth notes
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_DIV, 1.0f32)
+    io.tick = 7u64
+    io.phi16 = 0.49
+    s.step(mut io)
+    assert io.o[CLK] == 10.0f32
+    io.phi16 = 0.5
+    s.step(mut io)
+    assert io.o[CLK] == 0.0f32
+    // CLK DIV 8: half notes, high for ticks 0 … 3
+    example.rack.testkit.set_k(mut io, PU, example.rack.tables.PU_K_DIV, 8.0f32)
+    io.tick = 11u64      // 11 mod 8 = 3
+    io.phi16 = 0.9
+    s.step(mut io)
+    assert io.o[CLK] == 10.0f32
+    io.tick = 12u64
+    io.phi16 = 0.0
+    s.step(mut io)
+    assert io.o[CLK] == 0.0f32
+}
+
+test "pu_reset_returns_to_the_initial_state" {
+    let s = example.rack.mod_pu.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PU)
+    s.note_on(70i32, 30i32)
+    s.bend(1.0)
+    s.step(mut io)
+    s.reset(1u32)
+    s.step(mut io)
+    assert near(io.o[PITCH], -1.0, 1.0e-6)
+    assert io.o[GATE] == 0.0f32
+    assert near(io.o[VEL], 7.874, 1.0e-3)
+    assert s.held_n == 0u64
+}

@@ -1,0 +1,432 @@
+namespace example.rack.engine_tests
+
+// Engine core against docs/design/rack/rack-system.md sections 2, 3, 5.3, 7.2 and 8.
+
+priv const FS: f64 = 48000.0
+
+priv fn out_of(full: str) -> u64 {
+    match example.rack.patch.find_output(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn in_of(full: str) -> u64 {
+    match example.rack.patch.find_input(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn param_of(full: str) -> u32 {
+    match example.rack.patch.find_param(full) { .Some(i) => i, .None => 9999u32 }
+}
+
+priv fn ctl_of(full: str) -> u64 {
+    match example.rack.patch.find_control(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+/// An engine running `patch`, every smoother at its target.
+priv fn engine_with(patch: example.rack.patch.Patch) -> example.rack.engine.Engine {
+    let eng = example.rack.engine.Engine.new(FS)
+    eng.apply_plan(patch.build_plan())
+    eng
+}
+
+/// The test patch of phase 1: the default patch with the VCO patched straight into DRAIN
+/// (`ar.saw > dr.inl` replaces `bl.outl > dr.inl`). PULSE still drives the VCO's V/OCT.
+priv fn vco_to_drain_patch() -> example.rack.patch.Patch {
+    let p = example.rack.patch.Patch.default()
+    let _ = p.connect(out_of("ar.saw"), in_of("dr.inl"))
+    let _ = p.disconnect(in_of("dr.inr"))
+    p
+}
+
+test "engine_starts_on_the_default_patch_plan" {
+    let eng = example.rack.engine.Engine.new(FS)
+    assert eng.plan.n_order == 14u32
+    assert eng.plan.order[0] == example.rack.tables.M_PU.to_u8()
+    assert eng.plan.order[13] == example.rack.tables.M_DR.to_u8()
+    // every control at its catalogue default
+    assert eng.param(example.rack.tables.P_TEMPO) == 96.0
+    assert eng.param(example.rack.tables.P_RUN) == 0.0
+    assert eng.param(param_of("dr.level")) == 80.0
+    assert eng.param(param_of("ar.rng")) == 2.0
+    assert eng.control_value(ctl_of("ve.cut")) == 58.0f32
+}
+
+test "unpatched_inputs_read_zero_volts" {
+    // a VCO alone in the rack: V/OCT, FM and PWM read 0 V, so it runs at C4
+    let p = example.rack.patch.Patch.empty()
+    assert p.place(example.rack.tables.M_AR, 0u64, 0u64)
+    let eng = example.rack.engine.Engine.new(FS)
+    eng.set_param(param_of("ar.drift"), 0.0)
+    eng.apply_plan(p.build_plan())
+    eng.reset()                                          // smoothers at their targets
+    let i = 0u32
+    while i < 100u32 { let _ = eng.tick(); i = i + 1u32 }
+    assert example.rack.testkit.approx(eng.mods.ar.freq, 261.626, 1.0e-9)
+    // DRAIN with nothing patched: silence at the host
+    let q = example.rack.patch.Patch.empty()
+    assert q.place(example.rack.tables.M_DR, 1u64, 72u64)
+    eng.apply_plan(q.build_plan())
+    let (l, r) = eng.tick()
+    assert l == 0.0f32 && r == 0.0f32
+    // an empty rack is silent too
+    eng.apply_plan(example.rack.patch.Patch.empty().build_plan())
+    let (l2, r2) = eng.tick()
+    assert l2 == 0.0f32 && r2 == 0.0f32
+}
+
+test "feedback_cable_is_delayed_by_exactly_one_sample" {
+    // VCO self-FM: ar.saw > ar.fm is a cycle of one module, so the cable is delayed.
+    // With FM at 100 % the oscillator must behave exactly like a reference whose FM input is
+    // its own SAW output of the previous sample (0 V on the first sample).
+    let p = example.rack.patch.Patch.empty()
+    assert p.place(example.rack.tables.M_AR, 0u64, 0u64)
+    assert p.connect(out_of("ar.saw"), in_of("ar.fm"))
+    let plan = p.build_plan()
+    assert p.is_delayed(plan, 0u64)
+    let eng = example.rack.engine.Engine.new(FS)
+    eng.set_param(param_of("ar.drift"), 0.0)
+    eng.set_param(param_of("ar.fm"), 100.0)
+    eng.apply_plan(plan)
+    eng.reset()                                          // smoothers at their targets
+
+    let one = example.rack.mod_ar.State.new(FS)        // reference: one sample of delay
+    let two = example.rack.mod_ar.State.new(FS)        // wrong: two samples of delay
+    let io = example.rack.testkit.default_io(example.rack.tables.M_AR)
+    example.rack.testkit.set_k(mut io, example.rack.tables.M_AR, example.rack.tables.AR_K_DRIFT, 0.0f32)
+    example.rack.testkit.set_k(mut io, example.rack.tables.M_AR, example.rack.tables.AR_K_FM, 100.0f32)
+    let saw = out_of("ar.saw")
+    let prev1 = 0.0f32
+    let prev2a = 0.0f32
+    let prev2b = 0.0f32
+    let two_differs = false
+    let i = 0u32
+    while i < 4800u32 {
+        let _ = eng.tick()
+        example.rack.testkit.patch_in(mut io, example.rack.tables.AR_IN_FM, prev1)
+        one.step(mut io)
+        prev1 = io.o[example.rack.tables.AR_OUT_SAW]
+        assert eng.out_volts(saw) == prev1
+        example.rack.testkit.patch_in(mut io, example.rack.tables.AR_IN_FM, prev2b)
+        two.step(mut io)
+        prev2b = prev2a
+        prev2a = io.o[example.rack.tables.AR_OUT_SAW]
+        if prev2a != prev1 { two_differs = true }
+        i = i + 1u32
+    }
+    assert two_differs
+}
+
+test "direct_cables_are_read_in_the_same_sample" {
+    // PULSE > VCO > DRAIN: the VCO sees this sample's pitch, DRAIN this sample's saw.
+    let p = vco_to_drain_patch()
+    let eng = example.rack.engine.Engine.new(FS)
+    eng.set_param(param_of("ar.drift"), 0.0)
+    eng.set_param(param_of("dr.level"), 100.0)
+    eng.apply_plan(p.build_plan())
+    eng.reset()                                          // smoothers at their targets
+    eng.note_on(72i32, 100i32)           // +1 V
+    let (l, r) = eng.tick()
+    assert eng.out_volts(out_of("pu.pitch")) == 1.0f32
+    assert example.rack.testkit.approx(eng.mods.ar.freq, 523.252, 1.0e-6)      // first sample already an octave up
+    // host = volts × master / 10 in the same sample; IN R is normalled to IN L
+    assert example.rack.testkit.approx(l.to_f64(), eng.out_volts(out_of("ar.saw")).to_f64() / 10.0, 1.0e-6)
+    assert l == r
+}
+
+test "vco_to_drain_test_patch_gives_audible_unclipped_audio_at_the_played_pitch" {
+    let p = vco_to_drain_patch()
+    let eng = engine_with(p)
+    eng.set_param(param_of("ar.drift"), 0.0)
+    eng.reset()
+    eng.note_on(69i32, 100i32)           // A4
+    let n = 48000u64
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        let (l, r) = eng.tick()
+        assert example.rack.testkit.is_finite(l) && example.rack.testkit.is_finite(r)
+        assert l == r
+        xs[i] = l
+        i = i + 1u64
+    }
+    // ±5 V saw at MASTER 80 % (0.64) = ±0.32: clearly audible, far from full scale
+    let pk = example.rack.testkit.peak(xs.view_of())
+    assert pk > 0.25f32 && pk < 0.33f32
+    // the fundamental sits at the played note: A4 = 261.626 · 2^(9/12) = 440.0007 Hz
+    let fund = example.rack.testkit.tone_amplitude(xs.view_of(), 440.0007, FS)
+    assert example.rack.testkit.approx(fund, 0.32 * 2.0 / example.rack.dsp.PI, 0.01)
+    assert example.rack.testkit.tone_amplitude(xs.view_of(), 415.3, FS) < 0.01
+    // with DRAIN muted the host output fades to silence
+    eng.set_param(param_of("dr.mute"), 1.0)
+    i = 0u64
+    while i < 4800u64 { let _ = eng.tick(); i = i + 1u64 }
+    let (ml, _mr) = eng.tick()
+    assert std.f32.abs(ml) < 1.0e-4f32
+}
+
+test "default_patch_with_notes_stays_finite_for_one_second" {
+    let eng = example.rack.engine.Engine.new(FS)
+    eng.set_param(example.rack.tables.P_RUN, 1.0)
+    let i = 0u32
+    while i < 48000u32 {
+        if i == 0u32 { eng.note_on(60i32, 100i32) }
+        if i == 12000u32 { eng.note_on(67i32, 127i32) }
+        if i == 20000u32 { eng.bend(1.0f32) }
+        if i == 24000u32 { eng.note_off(67i32) }
+        if i == 36000u32 { eng.note_off(60i32) }
+        if i == 40000u32 { eng.note_on(36i32, 1i32) }
+        let (l, r) = eng.tick()
+        assert example.rack.testkit.is_finite(l) && example.rack.testkit.is_finite(r)
+        assert std.f32.abs(l) <= 1.0f32 && std.f32.abs(r) <= 1.0f32
+        i = i + 1u32
+    }
+    // every jack is finite and inside the ±12 V limit
+    let j = 0u64
+    while j < example.rack.tables.OUT_COUNT {
+        let v = eng.out_volts(j)
+        assert example.rack.testkit.is_finite(v) && std.f32.abs(v) <= 12.0f32
+        j = j + 1u64
+    }
+    assert eng.nan_resets == 0u32
+    assert eng.note_events == 5u32                       // three note-ons, two note-offs
+}
+
+test "nan_rule_resets_the_module_and_zeroes_its_outputs_for_that_sample" {
+    let p = vco_to_drain_patch()
+    let eng = engine_with(p)
+    eng.note_on(60i32, 100i32)
+    let i = 0u32
+    while i < 100u32 { let _ = eng.tick(); i = i + 1u32 }
+    assert eng.out_volts(out_of("ar.saw")) != 0.0f32
+    eng.mods.ar.phi = std.f64.NAN                       // poison the oscillator state
+    let (l, r) = eng.tick()
+    assert eng.nan_resets == 1u32
+    assert eng.out_volts(out_of("ar.saw")) == 0.0f32
+    assert eng.out_volts(out_of("ar.pul")) == 0.0f32
+    assert eng.out_volts(out_of("ar.tri")) == 0.0f32
+    assert l == 0.0f32 && r == 0.0f32
+    assert eng.mods.ar.phi == 0.0                        // back to the initial state
+    // the module continues normally on the next sample; the smoothers kept their values
+    let _ = eng.tick()
+    let (l2, _r2) = eng.tick()
+    assert example.rack.testkit.is_finite(l2) && l2 != 0.0f32
+    assert eng.nan_resets == 1u32
+    assert eng.control_value(ctl_of("ar.width")) == 50.0f32
+}
+
+test "every_output_is_limited_to_12_volts" {
+    let eng = example.rack.engine.Engine.new(FS)
+    eng.set_param(param_of("pu.glide"), 100.0)
+    eng.reset()
+    eng.mods.pu.pv = 100.0                               // far outside the legal range, decaying slowly
+    let _ = eng.tick()
+    assert eng.out_volts(out_of("pu.pitch")) == 12.0f32
+    eng.mods.pu.pv = -100.0
+    let _ = eng.tick()
+    assert eng.out_volts(out_of("pu.pitch")) == -12.0f32
+    assert eng.nan_resets == 0u32
+}
+
+test "knobs_are_smoothed_with_5_ms_and_switches_are_not" {
+    let eng = example.rack.engine.Engine.new(FS)
+    let level = ctl_of("dr.level")
+    assert eng.control_value(level) == 80.0f32
+    eng.set_param(param_of("dr.level"), 0.0)
+    eng.set_param(param_of("ar.rng"), 4.0)              // stepper
+    eng.set_param(param_of("pu.oct"), -2.0)             // stepped knob
+    eng.set_param(param_of("dr.mono"), 1.0)             // toggle
+    let _ = eng.tick()
+    // stepped knobs, selectors, steppers and toggles take effect on the next sample
+    assert eng.control_value(ctl_of("ar.rng")) == 4.0f32
+    assert eng.control_value(ctl_of("pu.oct")) == -2.0f32
+    assert eng.control_value(ctl_of("dr.mono")) == 1.0f32
+    let i = 1u32
+    while i < 240u32 { let _ = eng.tick(); i = i + 1u32 }
+    // one time constant (5 ms = 240 samples): 1/e of the way is left
+    assert example.rack.testkit.approx(eng.control_value(level).to_f64(), 80.0 * std.f64.exp(-1.0), 1.0e-2)
+    // values are clamped to the control range; stepped values are rounded
+    eng.set_param(param_of("dr.level"), 500.0)
+    assert eng.param(param_of("dr.level")) == 100.0
+    eng.set_param(param_of("ar.rng"), 2.6)
+    assert eng.param(param_of("ar.rng")) == 3.0
+    eng.set_param(param_of("dr.level"), std.f64.NAN)
+    assert eng.param(param_of("dr.level")) == 100.0
+    // controls of an unmounted module follow at once (their values outlive the panel)
+    eng.set_param(param_of("lg.th"), 10.0)
+    assert eng.control_value(ctl_of("lg.th")) == 10.0f32
+    // `reset` sets every smoother to its target
+    eng.reset()
+    assert eng.control_value(level) == 100.0f32
+}
+
+test "transport_counts_sixteenth_notes_and_pulse_emits_the_divided_clock" {
+    let eng = example.rack.engine.Engine.new(FS)
+    let clk = out_of("pu.clk")
+    let _ = eng.tick()
+    assert !eng.run && eng.out_volts(clk) == 0.0f32      // stopped: CLOCK stays at 0 V
+    eng.set_param(example.rack.tables.P_RUN, 1.0)
+    // 96 BPM: 6.4 sixteenth notes per second. CLK DIV 2: 3.2 Hz, rising edges at 0, 0.3125, 0.625, 0.9375 s
+    let rising = 0u32
+    let high = 0u32
+    let was = false
+    let i = 0u32
+    while i < 48000u32 {
+        let _ = eng.tick()
+        let h = eng.out_volts(clk) > 5.0f32
+        if i == 0u32 { assert h }                          // the first rising edge coincides with transport start
+        if h && !was { rising = rising + 1u32 }
+        if h { high = high + 1u32 }
+        was = h
+        i = i + 1u32
+    }
+    assert eng.run && eng.tick == 6u64
+    assert example.rack.testkit.approx(eng.phi16, 0.4, 1.0e-6)
+    assert rising == 4u32
+    // 50 % duty: three full high halves of 7500 samples and 3000 samples of the fourth
+    assert high >= 25490u32 && high <= 25510u32
+    // stop: CLOCK goes to 0 V, the position is kept; restart: the position starts over
+    eng.set_param(example.rack.tables.P_RUN, 0.0)
+    let _ = eng.tick()
+    assert !eng.run && eng.out_volts(clk) == 0.0f32 && eng.tick == 6u64
+    eng.set_param(example.rack.tables.P_RUN, 1.0)
+    let _ = eng.tick()
+    assert eng.run && eng.tick == 0u64 && eng.out_volts(clk) == 10.0f32
+    // TEMPO 192: twice as fast
+    eng.set_param(example.rack.tables.P_TEMPO, 192.0)
+    eng.reset()
+    i = 0u32
+    while i < 48000u32 { let _ = eng.tick(); i = i + 1u32 }
+    assert eng.tick == 12u64
+}
+
+test "plan_swap_resets_mounted_modules_and_silences_ejected_ones" {
+    let p = vco_to_drain_patch()
+    let eng = engine_with(p)
+    let saw = out_of("ar.saw")
+    let i = 0u32
+    while i < 1000u32 { let _ = eng.tick(); i = i + 1u32 }
+    let phi_before = eng.mods.ar.phi
+    assert phi_before > 0.0 && eng.out_volts(saw) != 0.0f32
+    // a cable change does not touch module state
+    assert p.connect(out_of("ar.tri"), in_of("dr.probe"))
+    eng.apply_plan(p.build_plan())
+    assert eng.mods.ar.phi == phi_before
+    // eject: the outputs no longer exist
+    assert p.eject(example.rack.tables.M_AR)
+    eng.apply_plan(p.build_plan())
+    assert eng.out_volts(saw) == 0.0f32
+    let (l, _r) = eng.tick()
+    assert l == 0.0f32
+    // mount again: the module starts from its initial state with its stored control values
+    eng.set_param(param_of("ar.width"), 20.0)
+    assert p.mount(example.rack.tables.M_AR, .None).is_some()
+    eng.apply_plan(p.build_plan())
+    assert eng.mods.ar.phi == 0.0
+    assert eng.control_value(ctl_of("ar.width")) == 20.0f32
+    // eject + mount between two audio blocks still resets (the mount generation changed)
+    i = 0u32
+    while i < 500u32 { let _ = eng.tick(); i = i + 1u32 }
+    assert eng.mods.ar.phi > 0.0
+    assert p.eject(example.rack.tables.M_AR)
+    assert p.mount(example.rack.tables.M_AR, .None).is_some()
+    eng.apply_plan(p.build_plan())
+    assert eng.mods.ar.phi == 0.0
+    // loading a patch (new epoch) resets every module and stops the clock position
+    eng.note_on(72i32, 100i32)
+    let _ = eng.tick()
+    assert eng.mods.pu.gate
+    p.load_default()
+    eng.apply_plan(p.build_plan())
+    assert !eng.mods.pu.gate && eng.mods.pu.note == 48i32
+    assert eng.tick == 0u64 && eng.phi16 == 0.0
+}
+
+test "note_events_are_discarded_while_pulse_is_ejected" {
+    let p = example.rack.patch.Patch.default()
+    assert p.eject(example.rack.tables.M_PU)
+    let eng = engine_with(p)
+    eng.note_on(60i32, 100i32)
+    eng.bend(1.0f32)
+    eng.mod_wheel(0.5f32)
+    let _ = eng.tick()
+    assert !eng.mods.pu.gate
+    assert eng.out_volts(out_of("pu.gate")) == 0.0f32
+    eng.all_notes_off()
+    assert eng.note_events == 1u32
+}
+
+test "prepare_reallocates_for_a_new_sample_rate_and_keeps_parameters_and_plan" {
+    let p = vco_to_drain_patch()
+    let eng = engine_with(p)
+    eng.set_param(param_of("ar.drift"), 0.0)
+    eng.set_param(param_of("ar.tune"), 12.0)
+    eng.prepare(96000.0)
+    assert eng.sample_rate == 96000.0 && eng.mods.ar.fs == 96000.0
+    assert eng.plan.n_order == 14u32
+    assert eng.param(param_of("ar.tune")) == 12.0
+    let i = 0u32
+    while i < 10u32 { let _ = eng.tick(); i = i + 1u32 }
+    // C3 (note 48 before the first event) + 12 st = C4 at any sample rate
+    assert example.rack.testkit.approx(eng.mods.ar.freq, 261.626 / 2.0 * 2.0, 1.0e-6)
+    let t = eng.telemetry()
+    assert t.sample_rate == 96000.0f32 && t.trace_rate == 48000.0f32    // traces store every 2nd sample
+    assert t.slot(example.rack.tables.M_PU, 0u64) == 48.0f32
+    assert example.rack.testkit.approx(t.slot(example.rack.tables.M_AR, 0u64).to_f64(), 261.626, 1.0e-3)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_engine_budget0(mut eng: example.rack.engine.Engine, frames: u32) -> (f32, bool) {
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u32
+    while i < frames {
+        let (l, r) = eng.tick()
+        if !example.rack.testkit.is_finite(l) || !example.rack.testkit.is_finite(r) { ok = false }
+        if std.f32.abs(l) > peak { peak = std.f32.abs(l) }
+        i = i + 1u32
+    }
+    let t = eng.telemetry()
+    if t.plan_serial == 0u32 { ok = false }
+    (peak, ok)
+}
+
+test "engine_budget0_rt_tick_and_telemetry_with_a_patched_rack" {
+    let eng = engine_with(vco_to_drain_patch())
+    eng.set_param(example.rack.tables.P_RUN, 1.0)
+    eng.note_on(57i32, 110i32)
+    let (peak, ok) = run_engine_budget0(mut eng, 4096u32)
+    assert ok
+    assert peak > 0.1f32
+}
+
+test "engine_restores_the_stored_register_of_random_seq_on_every_reset_and_hands_tempo_to_modules" {
+    let mu = example.rack.tables.M_MU
+    let p = example.rack.patch.Patch.default()
+    if !p.is_mounted(mu) {
+        assert p.eject(example.rack.tables.M_CL)
+        assert p.mount(mu, .None) != .None
+    }
+    // a loaded patch (new epoch) carries its register
+    p.mu_bits = 0x1234u16
+    p.epoch = p.epoch + 1u32
+    let eng = engine_with(p)
+    assert eng.mods.mu.bits() == 0x1234u16
+    // a full reset keeps the patch's pattern, not the module default
+    eng.mods.mu.set_bits(0xFFFFu16)
+    eng.reset()
+    assert eng.mods.mu.bits() == 0x1234u16
+    // eject + mount: the register is stored with the patch, the DSP state is not
+    assert p.eject(mu)
+    eng.apply_plan(p.build_plan())
+    assert p.mount(mu, .None) != .None
+    eng.apply_plan(p.build_plan())
+    assert eng.mods.mu.bits() == 0x1234u16
+
+    // Io.bpm is the smoothed TEMPO while the transport is stopped
+    eng.set_param(example.rack.tables.P_TEMPO, 150.0)
+    let i = 0u64
+    while i < 4800u64 {
+        let _ = eng.tick()
+        i = i + 1u64
+    }
+    assert !eng.run
+    assert example.rack.testkit.approx(eng.io.bpm.to_f64(), 150.0, 0.01)
+}

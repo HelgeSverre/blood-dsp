@@ -1,0 +1,635 @@
+// DISPLAY mod=pl: d0=pitch f0 after the clamp, Hz, 8..min(10000, 0.2·fs) (trace window = 2/d0 s limited to 0.004..0.25 s); d1=running engine S(pl.eng), index, 0..7 (engine number E = d1 + 1); d2=envelope gain em·fi (decay envelope or drone, incl. the 5 ms engine fade-in), 0..1; d3=gain G = u(pl.level) · LEVEL CV, 0..1; trace0=O(pl.out), volts, draw ±5 V full height (SWARM and CHORD can reach about ±8 V); trace1=none; text T1="<d1 + 1> <engine name>" with names TWIN SAW, FOLDED, IRON FM, THROAT, HARMONIC, CHORD, SWARM, PLUCK (classic skin: engine 3 = 2-OP FM, engine 4 = FORMANT); T2="D<K(pl.dens)> C<K(pl.col)> F<K(pl.flow)>" with the knob values rounded to integers
+namespace example.rack.mod_pl
+
+// MACRO OSC (PLATELET) · multi model oscillator
+// Eight-engine digital oscillator shaped by three macro controls.
+//
+// Spec: docs/design/rack/modules-core.md § PLATELET (implemented in full, all eight engines).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_pl_tests.blood`.
+//
+//   controls  PL_K_FREQ ±24 st, PL_K_DENS (a), PL_K_COL (b), PL_K_FLOW (c), PL_K_LEVEL, PL_K_DECAY,
+//             PL_K_FM (β, modulator = internal sub oscillator), PL_K_SUB (sb), PL_K_ENG stepper 0..7
+//   inputs    PL_IN_VOCT, PL_IN_TRIG (a cable switches the decay envelope on), PL_IN_COL, PL_IN_FLOW,
+//             PL_IN_DENS (macro CVs, + V / 10), PL_IN_LVL (0..10 V, normalled to +10 V, multiplicative)
+//   outputs   PL_OUT_OUT, PL_OUT_AUX (sub sine), both decimated from 2 · fs (S9)
+//   traces    io.trace[0] = O(pl.out)
+//
+// Efficiency: everything that depends only on the controls (pitch, envelope coefficient, the
+// per-engine derived values) is computed once per sample and only when its inputs changed; the
+// two subsamples do the oscillator work only.
+//
+// Readings of the spec where it leaves room (also listed in the implementation report):
+//   · First sample after `reset`: the selected engine is initialised ("selected"), which for PLUCK
+//     with TRIG unpatched plucks the string; `fi` keeps its initial value 1 (no fade-in). Every
+//     later engine change sets `fi` = 0.
+//   · S4 limits an oscillator's increment to d ≤ 0.45. The master increment is ≤ 0.2 by
+//     construction; the derived increments of TWIN SAW (second saw), CHORD (voices up to 4 × inc)
+//     and SWARM are limited to 0.45 for both the polyBLEP and the phase advance.
+//   · HARMONIC evaluates sin(2π·frac(h·φ)) for h = 1 … 12 with the recurrence
+//     sin(hθ) = 2·cos θ·sin((h−1)θ) − sin((h−2)θ), which is the same value.
+
+priv const K_FREQ: u64 = example.rack.tables.PL_K_FREQ
+priv const K_DENS: u64 = example.rack.tables.PL_K_DENS
+priv const K_COL: u64 = example.rack.tables.PL_K_COL
+priv const K_FLOW: u64 = example.rack.tables.PL_K_FLOW
+priv const K_LEVEL: u64 = example.rack.tables.PL_K_LEVEL
+priv const K_DECAY: u64 = example.rack.tables.PL_K_DECAY
+priv const K_FM: u64 = example.rack.tables.PL_K_FM
+priv const K_SUB: u64 = example.rack.tables.PL_K_SUB
+priv const K_ENG: u64 = example.rack.tables.PL_K_ENG
+priv const IN_VOCT: u64 = example.rack.tables.PL_IN_VOCT
+priv const IN_TRIG: u64 = example.rack.tables.PL_IN_TRIG
+priv const IN_COL: u64 = example.rack.tables.PL_IN_COL
+priv const IN_FLOW: u64 = example.rack.tables.PL_IN_FLOW
+priv const IN_DENS: u64 = example.rack.tables.PL_IN_DENS
+priv const IN_LVL: u64 = example.rack.tables.PL_IN_LVL
+priv const OUT_OUT: u64 = example.rack.tables.PL_OUT_OUT
+priv const OUT_AUX: u64 = example.rack.tables.PL_OUT_AUX
+
+priv const TAU: f64 = example.rack.dsp.TAU
+priv const PI: f64 = example.rack.dsp.PI
+priv const LN_800: f64 = 6.684611727667927
+priv const LN_100: f64 = 4.605170185988092
+priv const LN_10: f64 = 2.302585092994046
+/// S4: largest phase increment of a band-limited oscillator.
+priv const D_MAX: f64 = 0.45
+
+// Engine indices (S(pl.eng); the engine number E of the spec is index + 1).
+pub const ENG_TWIN: i32 = 0i32
+pub const ENG_FOLDED: i32 = 1i32
+pub const ENG_FM: i32 = 2i32
+pub const ENG_THROAT: i32 = 3i32
+pub const ENG_HARMONIC: i32 = 4i32
+pub const ENG_CHORD: i32 = 5i32
+pub const ENG_SWARM: i32 = 6i32
+pub const ENG_PLUCK: i32 = 7i32
+
+// Envelope stages.
+pub const EST_IDLE: u8 = 0u8
+pub const EST_ATTACK: u8 = 1u8
+pub const EST_DECAY: u8 = 2u8
+
+/// IRON FM modulator ratios.
+pub const RATIOS: [f64; 8] = [0.5, 1.0, 1.414, 2.0, 3.0, 3.5, 5.0, 7.0]
+/// THROAT vowels A, E, I, O, U: first formant in Hz.
+priv const VOWEL_F1: [f64; 5] = [730.0, 530.0, 270.0, 570.0, 300.0]
+/// THROAT vowels A, E, I, O, U: second formant in Hz.
+priv const VOWEL_F2: [f64; 5] = [1090.0, 1840.0, 2290.0, 840.0, 870.0]
+/// CHORD table, semitones above the root, 4 notes per chord type q = 0 … 7.
+pub const CHORDS: [u8; 32] = [
+    0u8, 7u8, 12u8, 19u8, // fifth
+    0u8, 5u8, 7u8, 12u8,  // sus4
+    0u8, 3u8, 7u8, 12u8,  // minor
+    0u8, 3u8, 7u8, 10u8,  // minor 7
+    0u8, 3u8, 10u8, 14u8, // minor 9
+    0u8, 4u8, 11u8, 14u8, // major 9
+    0u8, 4u8, 7u8, 11u8,  // major 7
+    0u8, 4u8, 7u8, 12u8,  // major
+]
+/// SWARM detune offsets; voice 3 is the centre voice.
+pub const SWARM_OFF: [f64; 7] = [-1.00, -0.63, -0.21, 0.0, 0.19, 0.67, 0.94]
+
+pub struct State {
+    pub fs: f64
+    /// Core rate fs2 = 2 · fs.
+    fs2: f64
+    /// Upper pitch limit min(10 kHz, 0.2 · fs).
+    f_max: f64
+    // ---- common state ----
+    /// Master phase φ.
+    pub phi: f64
+    /// Sub phase φs.
+    pub phis: f64
+    pub env: f64
+    pub est: u8
+    /// Envelope mix `em` (cross-fade between envelope and drone).
+    pub em: f64
+    /// Engine fade-in gain `fi`.
+    pub fi: f64
+    dec_out: example.rack.dsp.Decim2
+    dec_aux: example.rack.dsp.Decim2
+    rng0: example.rack.dsp.Rng
+    rng1: example.rack.dsp.Rng
+    trig: example.rack.dsp.Schmitt
+    /// Engine of the previous sample, −1 before the first sample after a reset.
+    pub eng: i32
+    // ---- constants of the sample rate ----
+    atk_inc: f64
+    em_coef: f64
+    fi_inc: f64
+    // ---- per-sample values, cached ----
+    pitch_c: f64
+    hz: f64
+    /// f0 of the last sample in Hz.
+    pub f0: f64
+    decay_u: f32
+    env_mul: f64
+    /// Gain G of the last sample.
+    pub gain: f64
+    // Inputs the engine preparation was last run for.
+    dirty: bool
+    p_a: f64
+    p_b: f64
+    p_c: f64
+    p_f0: f64
+    p_beta: f64
+    p_dec: f32
+    // Macros and FM index of this sample.
+    a: f64
+    b: f64
+    c: f64
+    beta: f64
+    // ---- engine 1 TWIN SAW ----
+    phi2: f64
+    r2: f64
+    // ---- engine 3 IRON FM ----
+    phim: f64
+    m1: f64
+    m2: f64
+    pub ratio: f64
+    fm_index: f64
+    fm_fb: f64
+    // ---- engine 2 FOLDED ----
+    fold: f64
+    // ---- engine 4 THROAT ----
+    w1: f64
+    w2: f64
+    win_exp: f64
+    // ---- engine 5 HARMONIC ----
+    /// Harmonic amplitudes A_h / norm, h = 1 … 12.
+    pub harm: [f64; 12]
+    // ---- engines 6 CHORD (4 voices) and 7 SWARM (7 voices) ----
+    pub psi: [f64; 7]
+    vratio: [f64; 7]
+    chord_key: i32
+    swarm_a: f64
+    swarm_norm: f64
+    hp_z: f64
+    hp_k: f64
+    hp_f0: f64
+    hp_c: f64
+    // ---- engine 8 PLUCK ----
+    string: example.rack.dsp.Delay
+    hist: example.rack.dsp.Delay
+    lp_s: f64
+    lp_e: f64
+    /// Burst counter nb (subsamples of noise left).
+    pub nb: u32
+    last_v: f64
+    a_e: f64
+    a_b: f64
+    lp_p: f64
+    g_loop: f64
+    comb: u64
+    fx_c: f64
+    dr_c: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    let fs2 = 2.0 * sample_rate
+    State {
+        fs: sample_rate
+        fs2
+        f_max: if 0.2 * sample_rate < 10000.0 { 0.2 * sample_rate } else { 10000.0 }
+        phi: 0.0
+        phis: 0.0
+        env: 0.0
+        est: EST_IDLE
+        em: 1.0
+        fi: 1.0
+        dec_out: example.rack.dsp.Decim2.new()
+        dec_aux: example.rack.dsp.Decim2.new()
+        rng0: example.rack.dsp.Rng.for_module("pl", 1u32, 0u32)
+        rng1: example.rack.dsp.Rng.for_module("pl", 1u32, 1u32)
+        trig: example.rack.dsp.Schmitt.new()
+        eng: -1i32
+        atk_inc: 1.0 / (0.001 * sample_rate)
+        em_coef: example.rack.dsp.smooth_coeff(0.005, sample_rate)
+        fi_inc: 1.0 / (0.005 * sample_rate)
+        pitch_c: 0.0
+        hz: example.rack.dsp.C4_HZ
+        f0: example.rack.dsp.C4_HZ
+        decay_u: -1.0f32
+        env_mul: 0.0
+        gain: 0.0
+        dirty: true
+        p_a: 0.0
+        p_b: 0.0
+        p_c: 0.0
+        p_f0: 0.0
+        p_beta: 0.0
+        p_dec: 0.0f32
+        a: 0.0
+        b: 0.0
+        c: 0.0
+        beta: 0.0
+        phi2: 0.0
+        r2: 1.0
+        phim: 0.0
+        m1: 0.0
+        m2: 0.0
+        ratio: 1.0
+        fm_index: 0.0
+        fm_fb: 0.0
+        fold: 0.0
+        w1: 1.0
+        w2: 1.0
+        win_exp: 1.0
+        harm: [0.0; 12]
+        psi: [0.0; 7]
+        vratio: [1.0; 7]
+        chord_key: -1i32
+        swarm_a: -1.0
+        swarm_norm: 0.6
+        hp_z: 0.0
+        hp_k: 0.0
+        hp_f0: 0.0
+        hp_c: -1.0
+        string: example.rack.dsp.Delay.new(0.06, fs2)
+        hist: example.rack.dsp.Delay.new(0.06, fs2)
+        lp_s: 0.0
+        lp_e: 0.0
+        nb: 0u32
+        last_v: 0.0
+        a_e: 0.0
+        a_b: 0.0
+        lp_p: 0.0
+        g_loop: 0.0
+        comb: 1u64
+        fx_c: 0.0
+        dr_c: 4.0
+    }
+}
+
+/// Initial state of the spec: φ = φs = 0, env = 0 (IDLE), em = 1, fi = 1, decimators and string
+/// cleared, generators re-seeded (stream 0 SWARM phases, stream 1 PLUCK noise). The engine state
+/// is initialised on the next sample, when the selected engine is known. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    s.phi = 0.0
+    s.phis = 0.0
+    s.env = 0.0
+    s.est = EST_IDLE
+    s.em = 1.0
+    s.fi = 1.0
+    s.dec_out.reset()
+    s.dec_aux.reset()
+    s.rng0 = example.rack.dsp.Rng.for_module("pl", seed, 0u32)
+    s.rng1 = example.rack.dsp.Rng.for_module("pl", seed, 1u32)
+    s.trig = example.rack.dsp.Schmitt.new()
+    s.eng = -1i32
+    s.dirty = true
+    s.string.clear()
+    s.hist.clear()
+    s.lp_s = 0.0
+    s.lp_e = 0.0
+    s.nb = 0u32
+}
+
+/// Sets the state of engine `eng` to its initial values (Algorithm step 4).
+priv fn State.init_engine(mut s: State, eng: i32, voct: f64) {
+    if eng == ENG_TWIN {
+        s.phi2 = 0.0
+    } else if eng == ENG_FM {
+        s.phim = 0.0
+        s.m1 = 0.0
+        s.m2 = 0.0
+    } else if eng == ENG_CHORD {
+        s.psi = [0.0; 7]
+    } else if eng == ENG_SWARM {
+        let j = 0u64
+        while j < 7u64 {
+            s.psi[j] = s.rng0.rnd()
+            j = j + 1u64
+        }
+        s.hp_z = 0.0
+    } else if eng == ENG_PLUCK {
+        s.string.clear()
+        s.hist.clear()
+        s.lp_s = 0.0
+        s.lp_e = 0.0
+        s.nb = 0u32
+        s.last_v = voct
+    }
+    // Derived-value caches of the voice engines belong to the engine that filled them.
+    s.chord_key = -1i32
+    s.swarm_a = -1.0
+    s.hp_c = -1.0
+    s.fx_c = 0.0
+}
+
+/// Per-sample preparation: the values an engine derives from a, b, c, f0, β and DECAY.
+priv fn State.prepare(mut s: State, eng: i32, dec_u: f32) {
+    let a = s.a
+    let b = s.b
+    let c = s.c
+    let f0 = s.f0
+    if eng == ENG_TWIN {
+        s.r2 = std.f64.exp2(a * a * a)
+    } else if eng == ENG_FOLDED {
+        s.fold = 0.5 * PI * (1.0 + 5.0 * b)
+    } else if eng == ENG_FM {
+        s.ratio = RATIOS[std.f64.floor(std.f64.min(a * 8.0, 7.0)).to_u64()]
+        s.fm_index = 6.0 * b * b
+        s.fm_fb = 1.5 * c * 0.5
+    } else if eng == ENG_THROAT {
+        let v = 4.0 * b
+        let fi = std.f64.floor(std.f64.min(v, 3.999))
+        let t = v - fi
+        let i = fi.to_u64()
+        let lim = 0.2 * s.fs
+        let f1 = std.f64.min(VOWEL_F1[i] + t * (VOWEL_F1[i + 1u64] - VOWEL_F1[i]), lim)
+        let f2 = std.f64.min(VOWEL_F2[i] + t * (VOWEL_F2[i + 1u64] - VOWEL_F2[i]), lim)
+        s.w1 = TAU * f1 / f0
+        s.w2 = TAU * f2 / f0
+        s.win_exp = 1.0 + 4.0 * a
+    } else if eng == ENG_HARMONIC {
+        let hc = 1.0 + 11.0 * b
+        let wd = 0.5 + 12.0 * a * a
+        let lim = 0.45 * s.fs
+        let sum = 0.0
+        let h = 0u64
+        while h < 12u64 {
+            let hf = (h + 1u64).to_f64()
+            let dh = hf - hc
+            let amp = std.f64.exp(-(dh * dh) / wd) * (if (h & 1u64) == 0u64 { 1.0 } else { 1.0 - c })
+            if hf * f0 * (1.0 + s.beta) > lim { amp = 0.0 }
+            s.harm[h] = amp
+            sum = sum + amp
+            h = h + 1u64
+        }
+        let inv = 1.0 / std.f64.max(sum, 1.0e-6)
+        h = 0u64
+        while h < 12u64 {
+            s.harm[h] = s.harm[h] * inv
+            h = h + 1u64
+        }
+    } else if eng == ENG_CHORD {
+        let q = std.f64.floor(std.f64.min(a * 8.0, 7.0)).to_i32()
+        let ninv = std.f64.floor(std.f64.min(c * 4.0, 3.0)).to_i32()
+        let key = q * 4i32 + ninv
+        if key != s.chord_key {
+            s.chord_key = key
+            let j = 0u64
+            while j < 4u64 {
+                let st = CHORDS[q.to_u64() * 4u64 + j].to_f64() + (if j.to_i32() < ninv { 12.0 } else { 0.0 })
+                s.vratio[j] = std.f64.exp2(st / 12.0)
+                j = j + 1u64
+            }
+        }
+    } else if eng == ENG_SWARM {
+        if a != s.swarm_a {
+            s.swarm_a = a
+            let sp = a * a
+            let j = 0u64
+            while j < 7u64 {
+                s.vratio[j] = std.f64.exp2(sp * SWARM_OFF[j] / 12.0)
+                j = j + 1u64
+            }
+        }
+        s.swarm_norm = 0.6 / std.f64.sqrt(1.0 + 6.0 * b * b)
+        if f0 != s.hp_f0 || c != s.hp_c {
+            s.hp_f0 = f0
+            s.hp_c = c
+            let fc = std.f64.min(0.25 * f0 * std.f64.exp2(4.0 * c), 0.45 * s.fs2)
+            let g = std.f64.tan(PI * fc / s.fs2)
+            s.hp_k = g / (1.0 + g)
+        }
+    } else {
+        // PLUCK
+        let lim = 0.45 * s.fs2
+        let fe = std.f64.min(f0 * std.f64.exp2(1.0 + 6.0 * a), lim)
+        s.a_e = 1.0 - std.f64.exp(-TAU * fe / s.fs2)
+        let fb = std.f64.min(f0 * std.f64.exp2(1.0 + 6.0 * b), lim)
+        s.a_b = 1.0 - std.f64.exp(-TAU * fb / s.fs2)
+        s.lp_p = 1.0 - s.a_b
+        let t60 = 0.1 * std.f64.exp(LN_100 * dec_u.to_f64())
+        s.g_loop = std.f64.min(std.f64.exp(LN_10 * (-3.0 / (t60 * f0))), 0.9999)
+        let m = example.rack.dsp.round_away((0.02 + 0.48 * c) * s.fs2 / f0)
+        s.comb = if m < 1.0 { 1u64 } else { m.to_u64() }
+        s.fx_c = 0.0
+    }
+}
+
+/// Engine 6 and 7 voice: band-limited saw of voice j, then its phase advances.
+priv fn State.voice_saw(mut s: State, j: u64, inc: f64) -> f64 {
+    let d = std.f64.min(s.vratio[j] * inc, D_MAX)
+    let y = example.rack.dsp.saw(s.psi[j], d)
+    s.psi[j] = example.rack.dsp.frac(s.psi[j] + d)
+    y
+}
+
+/// Output y of engine `eng` for one subsample (Algorithm step 7.3). `inc` is the master increment.
+priv fn State.engine(mut s: State, eng: i32, inc: f64, s_sub: f64) -> f64 {
+    let phi = s.phi
+    if eng == ENG_FM {
+        let m = std.f64.sin(TAU * s.phim + s.fm_fb * (s.m1 + s.m2))
+        s.m2 = s.m1
+        s.m1 = m
+        let y = std.f64.sin(TAU * phi + s.fm_index * m)
+        s.phim = example.rack.dsp.frac(s.phim + s.ratio * inc)
+        return y
+    }
+    if eng == ENG_TWIN {
+        let d2 = std.f64.min(s.r2 * inc, D_MAX)
+        let th2 = example.rack.dsp.frac(s.phi2 + s.c)
+        let y = (1.0 - s.b) * 0.5 * (example.rack.dsp.saw(phi, inc) + example.rack.dsp.saw(th2, d2))
+            + s.b * example.rack.dsp.sqr(phi, 0.5, inc)
+        s.phi2 = example.rack.dsp.frac(s.phi2 + d2)
+        return y
+    }
+    if eng == ENG_FOLDED {
+        let x = std.f64.sin(TAU * phi) + s.a * std.f64.sin(TAU * example.rack.dsp.frac(2.0 * phi) + PI * s.c)
+        return std.f64.sin(s.fold * x)
+    }
+    if eng == ENG_THROAT {
+        let win = std.f64.pow(1.0 - phi, s.win_exp)
+        let burst = 0.6 * std.f64.sin(s.w1 * phi) + 0.4 * std.f64.sin(s.w2 * phi)
+        return (1.0 - 0.5 * s.c) * win * burst + 0.5 * s.c * std.f64.sin(TAU * phi)
+    }
+    if eng == ENG_HARMONIC {
+        let (sn, cs) = std.f64.sin_cos(TAU * phi)
+        let two_c = 2.0 * cs
+        let prev = 0.0
+        let cur = sn
+        let acc = s.harm[0] * sn
+        let h = 1u64
+        while h < 12u64 {
+            let next = two_c * cur - prev
+            prev = cur
+            cur = next
+            acc = acc + s.harm[h] * next
+            h = h + 1u64
+        }
+        return acc
+    }
+    if eng == ENG_CHORD {
+        let b = s.b
+        let sum = 0.0
+        let j = 0u64
+        while j < 4u64 {
+            let sine = if b < 1.0 { (1.0 - b) * std.f64.sin(TAU * s.psi[j]) } else { 0.0 }
+            if b > 0.0 {
+                sum = sum + sine + b * s.voice_saw(j, inc)
+            } else {
+                sum = sum + sine
+                s.psi[j] = example.rack.dsp.frac(s.psi[j] + std.f64.min(s.vratio[j] * inc, D_MAX))
+            }
+            j = j + 1u64
+        }
+        return 0.35 * sum
+    }
+    if eng == ENG_SWARM {
+        let side = 0.0
+        let centre = 0.0
+        let j = 0u64
+        while j < 7u64 {
+            let v = s.voice_saw(j, inc)
+            if j == 3u64 { centre = v } else { side = side + v }
+            j = j + 1u64
+        }
+        let mix = s.swarm_norm * (centre + s.b * side)
+        let v = (mix - s.hp_z) * s.hp_k
+        let lp = v + s.hp_z
+        s.hp_z = lp + v
+        return mix - lp
+    }
+    // PLUCK
+    let n = 0.0
+    if s.nb > 0u32 {
+        n = 0.5 * s.rng1.rnd2()
+        s.nb = s.nb - 1u32
+    }
+    s.lp_e = s.lp_e + s.a_e * (n - s.lp_e)
+    let ex = s.lp_e - s.hist.tap(s.comb)
+    s.hist.write(s.lp_e)
+    let fx = std.f64.max(s.f0 * (1.0 + s.beta * s_sub), 20.0)
+    if fx != s.fx_c {
+        s.fx_c = fx
+        let w = TAU * fx / s.fs2
+        let dlp = std.f64.atan2(s.lp_p * std.f64.sin(w), 1.0 - s.lp_p * std.f64.cos(w)) / w
+        s.dr_c = std.f64.max(s.fs2 / fx - dlp, 4.0)
+    }
+    let r = s.string.read_hermite(s.dr_c)
+    s.lp_s = s.lp_s + s.a_b * (r - s.lp_s)
+    s.string.write(ex + s.g_loop * s.lp_s)
+    r
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Macros
+    s.a = example.rack.dsp.clamp(io.u[K_DENS].to_f64() + io.v[IN_DENS].to_f64() / 10.0, 0.0, 1.0)
+    s.b = example.rack.dsp.clamp(io.u[K_COL].to_f64() + io.v[IN_COL].to_f64() / 10.0, 0.0, 1.0)
+    s.c = example.rack.dsp.clamp(io.u[K_FLOW].to_f64() + io.v[IN_FLOW].to_f64() / 10.0, 0.0, 1.0)
+    let es = io.s(K_ENG)
+    let eng = if es < 0i32 { 0i32 } else if es > 7i32 { 7i32 } else { es }
+
+    // 2. Pitch
+    let voct = io.v[IN_VOCT].to_f64()
+    let pitch = voct + io.k[K_FREQ].to_f64() / 12.0
+    if pitch != s.pitch_c || s.eng < 0i32 {
+        s.pitch_c = pitch
+        s.hz = example.rack.dsp.pitch_hz(pitch)
+    }
+    let f0 = example.rack.dsp.clamp(s.hz, if eng == ENG_PLUCK { 20.0 } else { 8.0 }, s.f_max)
+    s.f0 = f0
+
+    // 3. Gain
+    let lvl = if io.patched(IN_LVL) { example.rack.dsp.clamp(io.v[IN_LVL].to_f64() / 10.0, 0.0, 1.0) } else { 1.0 }
+    let gain = io.u[K_LEVEL].to_f64() * lvl
+    s.gain = gain
+    s.beta = io.u[K_FM].to_f64()
+    let sb = io.u[K_SUB].to_f64()
+
+    // 4. Engine change
+    let selected = eng != s.eng
+    if selected {
+        if s.eng >= 0i32 { s.fi = 0.0 }
+        s.eng = eng
+        s.init_engine(eng, voct)
+        s.dirty = true
+    }
+    s.fi = std.f64.min(1.0, s.fi + s.fi_inc)
+
+    // 5. Trigger
+    let tr = s.trig.update(io.v[IN_TRIG].to_f64())
+    let trig_patched = io.patched(IN_TRIG)
+
+    // 6. Envelope
+    if tr { s.est = EST_ATTACK }
+    if s.est == EST_ATTACK {
+        s.env = s.env + s.atk_inc
+        if s.env >= 1.0 {
+            s.env = 1.0
+            s.est = EST_DECAY
+        }
+    } else if s.est == EST_DECAY {
+        let du = io.u[K_DECAY]
+        if du != s.decay_u {
+            s.decay_u = du
+            s.env_mul = std.f64.exp(-1.0 / (0.005 * std.f64.exp(LN_800 * du.to_f64()) * s.fs))
+        }
+        s.env = s.env * s.env_mul
+        if s.env < 1.0e-5 {
+            s.env = 0.0
+            s.est = EST_IDLE
+        }
+    }
+    let e_t = if trig_patched && eng != ENG_PLUCK { s.env } else { 1.0 }
+    s.em = s.em + s.em_coef * (e_t - s.em)
+
+    // Engine 8, step 1 and 2: pluck condition
+    if eng == ENG_PLUCK {
+        let pluck = if trig_patched { tr } else { selected || std.f64.abs(voct - s.last_v) >= 1.0 / 24.0 }
+        if pluck {
+            s.nb = example.rack.dsp.round_away(s.fs2 / f0).to_u32()
+            s.last_v = voct
+        }
+    }
+
+    // Derived engine values, only when their inputs changed
+    let dec_u = io.u[K_DECAY]
+    if s.dirty || s.a != s.p_a || s.b != s.p_b || s.c != s.p_c || f0 != s.p_f0 || s.beta != s.p_beta || dec_u != s.p_dec {
+        s.dirty = false
+        s.p_a = s.a
+        s.p_b = s.b
+        s.p_c = s.c
+        s.p_f0 = f0
+        s.p_beta = s.beta
+        s.p_dec = dec_u
+        s.prepare(eng, dec_u)
+    }
+
+    // 7. Two subsamples at fs2
+    let amp = 5.0 * gain * s.em * s.fi
+    let dry = 1.0 - 0.5 * sb
+    let wet = 0.5 * sb
+    let base = f0 / s.fs2
+    let sub_inc = 0.5 * base
+
+    let sub_a = std.f64.sin(TAU * s.phis)
+    s.phis = example.rack.dsp.frac(s.phis + sub_inc)
+    let inc_a = std.f64.max(base * (1.0 + s.beta * sub_a), 0.0)
+    let y_a = s.engine(eng, inc_a, sub_a)
+    s.phi = example.rack.dsp.frac(s.phi + inc_a)
+
+    let sub_b = std.f64.sin(TAU * s.phis)
+    s.phis = example.rack.dsp.frac(s.phis + sub_inc)
+    let inc_b = std.f64.max(base * (1.0 + s.beta * sub_b), 0.0)
+    let y_b = s.engine(eng, inc_b, sub_b)
+    s.phi = example.rack.dsp.frac(s.phi + inc_b)
+
+    // 8. Decimate to fs
+    let out = s.dec_out.push2(amp * (dry * y_a + wet * sub_a), amp * (dry * y_b + wet * sub_b)).to_f32()
+    let aux = s.dec_aux.push2(amp * sub_a, amp * sub_b).to_f32()
+    io.o[OUT_OUT] = out
+    io.o[OUT_AUX] = aux
+    io.trace[0] = out
+}
+
+/// Display state for the UI (see the DISPLAY line at the top of this file). RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    let eng = if s.eng < 0i32 { 0i32 } else { s.eng }
+    [s.f0.to_f32(), eng.to_f32(), (s.em * s.fi).to_f32(), s.gain.to_f32()]
+}

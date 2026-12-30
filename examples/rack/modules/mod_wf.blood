@@ -1,0 +1,90 @@
+// DISPLAY mod=wf: d0=folder gain g after CV, 1..8; d1=symmetry sy after CV, −1..+1; d2=unused (0); d3=unused (0); trace0=O(wf.out) per sample, volts, −5..+5 (window 0.02 s, red); trace1=none (the module has one trace channel); text T1=constant "FOLD"; T2=none
+namespace example.rack.mod_wf
+
+// FOLDER (PLASMA) · wavefolder
+// Sine-shaped folding curve F(s) = sin((π / 2) · (g · s + sy)) at 4× oversampling.
+//
+// Spec: docs/design/rack/modules-extended.md § PLASMA (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_wf_tests.blood`.
+//
+//   controls  WF_K_FOLD 0..100 (g = 1 + 7·fo), WF_K_SYM −100..100, WF_K_LEVEL 0..100 % (1.25·u),
+//             WF_K_CV 0..100 % (attenuator of the FOLD input only)
+//   inputs    WF_IN_IN (normalised as V / 5), WF_IN_FOLD (am · V / 10), WF_IN_SYM (V / 5)
+//   outputs   WF_OUT_OUT = 5 · 1.25 · u(level) · HP1(10 Hz)(decimated fold)
+//   traces    io.trace[0] = OUT
+//
+// Anti-aliasing: X6 (`example.rack.dsp.Os4`, 63-tap FIR, up and down). g and sy are read once
+// per sample and held for the four subsamples.
+// Latency: the spec quotes 15.5 samples (62 subsamples / 4). The X6 algorithm as defined reads the
+// decimator after the fourth subsample, which puts the centre of the FIR pair at 59 subsamples =
+// 14.75 samples; that is what this module (and `Os4`) does, see `mod_wf_tests.blood`.
+
+priv const HALF_PI: f64 = 1.57079632679489661923
+
+pub struct State {
+    pub fs: f64
+    os: example.rack.dsp.Os4
+    /// LP1 inside the 10 Hz DC blocker.
+    dc: example.rack.dsp.Lp1
+    dc_a: f64
+    /// Folder gain and symmetry of the last sample (display).
+    pub g: f64
+    pub sy: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        os: example.rack.dsp.Os4.new()
+        dc: example.rack.dsp.Lp1.new()
+        dc_a: example.rack.dsp.lp1_coeff(10.0, sample_rate)
+        g: 1.0
+        sy: 0.0
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.os.reset()
+    s.dc = example.rack.dsp.Lp1.new()
+    s.g = 1.0
+    s.sy = 0.0
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Controls, once per sample
+    let fo = example.rack.dsp.clamp(
+        io.u[example.rack.tables.WF_K_FOLD].to_f64()
+            + io.u[example.rack.tables.WF_K_CV].to_f64() * io.v[example.rack.tables.WF_IN_FOLD].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    let g = 1.0 + 7.0 * fo
+    let sy = example.rack.dsp.clamp(
+        io.k[example.rack.tables.WF_K_SYM].to_f64() / 100.0 + io.v[example.rack.tables.WF_IN_SYM].to_f64() / 5.0,
+        -1.0,
+        1.0,
+    )
+    s.g = g
+    s.sy = sy
+    // 2 – 3. Normalise and upsample
+    let sub = s.os.up(io.v[example.rack.tables.WF_IN_IN].to_f64() / 5.0)
+    // 4. Fold each subsample
+    let k = 0u64
+    while k < 4u64 {
+        sub[k] = std.f64.sin(HALF_PI * (g * sub[k] + sy))
+        k = k + 1u64
+    }
+    // 5. Decimate
+    let y = s.os.down(sub)
+    // 6. DC blocker
+    let yd = s.dc.step_hp(y, s.dc_a)
+    // 7. Output gain
+    let out = (5.0 * 1.25 * io.u[example.rack.tables.WF_K_LEVEL].to_f64() * yd).to_f32()
+    io.o[example.rack.tables.WF_OUT_OUT] = out
+    io.trace[0] = out
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.g.to_f32(), s.sy.to_f32(), 0.0f32, 0.0f32]
+}

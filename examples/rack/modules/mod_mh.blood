@@ -1,0 +1,185 @@
+// DISPLAY mod=mh: d0=master position M = n + psi, clock periods, 0..32 (wraps at 32; integer at every clock edge); d1=rate exponent k, integer, -2..+2 (all ratios are multiplied by 2^k); d2=HOLD state, 0 or 1 (1 = outputs frozen); d3=clock period in samples (measured period P while CLOCK is patched, 60 fs / bpm while free-running); trace0=O(mh.o1), volts, -5..+5; trace1=O(mh.o2), volts, -5..+5; trace2=O(mh.o3), volts, -5..+5; trace3=O(mh.o4), volts, -5..+5 (four bands of 7 px stacked top to bottom, 4.0 s window, colour slot blue); text T1=constant "x4 SYNC"; T2=none (ratio readouts are RAT_LABEL[K(mh.r<i>)] = "/8","/4","/2","x1","x2","x3","x4","x8")
+namespace example.rack.mod_mh
+
+// MOD HUB (PACEMAKER) · clocked modulation x4
+// Four clock-synced modulation outputs, each with its own ratio and shape.
+//
+// Spec: docs/design/rack/modules-extended.md § PACEMAKER (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_mh_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     MH_K_R1       mh.r1      stepped knob  0 .. 7           default 1
+//     MH_K_R2       mh.r2      stepped knob  0 .. 7           default 2
+//     MH_K_R3       mh.r3      stepped knob  0 .. 7           default 3
+//     MH_K_R4       mh.r4      stepped knob  0 .. 7           default 5
+//     MH_K_S1       mh.s1      knob          0 .. 100         default 0
+//     MH_K_S2       mh.s2      knob          0 .. 100         default 33
+//     MH_K_S3       mh.s3      knob          0 .. 100         default 66
+//     MH_K_S4       mh.s4      knob          0 .. 100         default 100
+//   inputs    io.v[..] volts, io.patched(i)
+//     MH_IN_CLK     mh.clk     CLOCK    clock
+//     MH_IN_RST     mh.rst     RESET    gate
+//     MH_IN_HOLD    mh.hold    HOLD     gate
+//     MH_IN_RATE    mh.rate    RATE     cv
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     MH_OUT_O1     mh.o1      OUT 1    cv
+//     MH_OUT_O2     mh.o2      OUT 2    cv
+//     MH_OUT_O3     mh.o3      OUT 3    cv
+//     MH_OUT_O4     mh.o4      OUT 4    cv
+//   traces    io.trace[0..4] (the signal the display draws, one value per sample)
+
+//
+// The internal clock runs at `io.bpm`, the smoothed TEMPO of the transport, whether or not the
+// transport runs.
+
+priv const CLK: u64 = example.rack.tables.MH_IN_CLK
+priv const RST: u64 = example.rack.tables.MH_IN_RST
+priv const HOLD: u64 = example.rack.tables.MH_IN_HOLD
+priv const RATE: u64 = example.rack.tables.MH_IN_RATE
+/// RATIO 1 … 4 are controls R1 … R1 + 3, SHAPE 1 … 4 are S1 … S1 + 3, OUT 1 … 4 are O1 … O1 + 3.
+priv const R1: u64 = example.rack.tables.MH_K_R1
+priv const S1: u64 = example.rack.tables.MH_K_S1
+priv const O1: u64 = example.rack.tables.MH_OUT_O1
+
+/// Cycles per clock period of the eight RATIO positions.
+pub const RAT: [f64; 8] = [0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 8.0]
+/// 2^k for k = −2 … +2.
+priv const POW2: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0]
+
+pub struct State {
+    pub fs: f64
+    pub trig_n: u32
+    /// Clock count, 0 … 31.
+    pub n: u32
+    /// Phase inside the clock period, 0 … 1.
+    pub psi: f64
+    pub meter: example.rack.dsp.ClockMeter
+    /// Reset guard, samples.
+    pub rg: u32
+    /// Rate exponent, −2 … +2.
+    pub k: i32
+    /// Output memories, volts.
+    pub y: [f64; 4]
+    pub clk: example.rack.dsp.Schmitt
+    pub rst: example.rack.dsp.Schmitt
+    pub hold: example.rack.dsp.Schmitt
+    /// Internal clock: phase increment per sample (bpm / (60 · fs)).
+    pub inc: f64
+    pub ext: bool
+}
+
+priv fn default_inc(fs: f64) -> f64 {
+    example.rack.tables.TEMPO_DEFAULT.to_f64() / (60.0 * fs)
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        trig_n: example.rack.dsp.n_trig(sample_rate)
+        n: 0u32
+        psi: 0.0
+        meter: example.rack.dsp.ClockMeter.new(example.rack.dsp.round_away(0.5 * sample_rate))
+        rg: 0u32
+        k: 0i32
+        y: [0.0; 4]
+        clk: example.rack.dsp.Schmitt.new()
+        rst: example.rack.dsp.Schmitt.new()
+        hold: example.rack.dsp.Schmitt.new()
+        inc: default_inc(sample_rate)
+        ext: false
+    }
+}
+
+/// Initial state of the spec: position 0, period 0.5 s, rate exponent 0, outputs 0 V. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.n = 0u32
+    s.psi = 0.0
+    s.meter = example.rack.dsp.ClockMeter.new(example.rack.dsp.round_away(0.5 * s.fs))
+    s.rg = 0u32
+    s.k = 0i32
+    s.y = [0.0; 4]
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.rst = example.rack.dsp.Schmitt.new()
+    s.hold = example.rack.dsp.Schmitt.new()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // Tempo of the internal clock.
+    s.inc = io.bpm.to_f64() / (60.0 * s.fs)
+
+    // 1. Rate exponent: quantised to 2.5 V steps with 0.05 steps of hysteresis
+    let e = example.rack.dsp.clamp(io.v[RATE].to_f64(), -5.0, 5.0) / 2.5
+    if std.f64.abs(e - s.k.to_f64()) > 0.55 {
+        s.k = example.rack.dsp.round_away(e).to_i32()
+    }
+    let m = POW2[(s.k + 2i32).to_u64()]
+
+    // 2. Clock: hard phase lock to the external clock, or free-running at the transport tempo
+    let ck = s.clk.update(io.v[CLK].to_f64())
+    s.ext = io.patched(CLK)
+    if s.ext {
+        s.meter.step(ck)
+        if ck && s.rg == 0u32 {
+            s.n = (s.n + 1u32) & 31u32
+            s.psi = 0.0
+        } else {
+            let next = s.psi + 1.0 / s.meter.p
+            s.psi = if next < 1.0 { next } else { 1.0 }
+        }
+    } else {
+        s.psi = s.psi + s.inc
+        if s.psi >= 1.0 {
+            s.psi = s.psi - 1.0
+            s.n = (s.n + 1u32) & 31u32
+        }
+    }
+
+    // 3. Reset: a clock edge in the same sample or within the next 1 ms belongs to the reset
+    if s.rst.update(io.v[RST].to_f64()) {
+        s.n = 0u32
+        s.psi = 0.0
+        s.rg = s.trig_n
+    }
+
+    // 4-6. Candidate outputs from the master position, unless HOLD is high
+    s.hold.update(io.v[HOLD].to_f64())
+    if !s.hold.h {
+        let pos = (s.n.to_f64() + s.psi) * m
+        let i = 0u64
+        while i < 4u64 {
+            let r = io.s(R1 + i)
+            let ratio = RAT[if r < 0i32 { 0u64 } else if r > 7i32 { 7u64 } else { r.to_u64() }]
+            s.y[i] = 5.0 * example.rack.dsp.morph(example.rack.dsp.frac(pos * ratio), io.u[S1 + i].to_f64())
+            i = i + 1u64
+        }
+    }
+
+    // 7. Outputs
+    let j = 0u64
+    while j < 4u64 {
+        let o = s.y[j].to_f32()
+        io.o[O1 + j] = o
+        io.trace[j] = o
+        j = j + 1u64
+    }
+
+    // 8. Reset guard
+    if s.rg > 0u32 {
+        s.rg = s.rg - 1u32
+    }
+}
+
+/// Display state for the UI. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [
+        (s.n.to_f64() + s.psi).to_f32(),
+        s.k.to_f32(),
+        if s.hold.h { 1.0f32 } else { 0.0f32 },
+        (if s.ext { s.meter.p } else { 1.0 / s.inc }).to_f32(),
+    ]
+}

@@ -1,0 +1,402 @@
+namespace example.rack.mod_qz_tests
+
+// QUANTIZER (TYPING) against docs/design/rack/modules-extended.md § TYPING.
+
+priv const QZ: u64 = example.rack.tables.M_QZ
+priv const ROOT: u64 = example.rack.tables.QZ_K_ROOT
+priv const TR: u64 = example.rack.tables.QZ_K_TR
+priv const SCALE: u64 = example.rack.tables.QZ_K_SCALE
+priv const IN: u64 = example.rack.tables.QZ_IN_IN
+priv const TRIG: u64 = example.rack.tables.QZ_IN_TRIG
+priv const CHG: u64 = example.rack.tables.QZ_OUT_CHG
+priv const OUT: u64 = example.rack.tables.QZ_OUT_OUT
+
+priv const CHROMA: f32 = 0.0f32
+priv const MAJOR: f32 = 1.0f32
+priv const MINOR: f32 = 2.0f32
+priv const PENTA: f32 = 3.0f32
+priv const WHOLE: f32 = 4.0f32
+priv const FIFTH: f32 = 5.0f32
+
+// The scale tables of the spec, written out again so that a wrong table in the module is caught.
+priv const T_LEN: [u64; 6] = [12u64, 7u64, 7u64, 5u64, 6u64, 2u64]
+priv const T_ALL: [i32; 39] = [
+    0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32, 11i32,
+    0i32, 2i32, 4i32, 5i32, 7i32, 9i32, 11i32,
+    0i32, 2i32, 3i32, 5i32, 7i32, 8i32, 10i32,
+    0i32, 2i32, 4i32, 7i32, 9i32,
+    0i32, 2i32, 4i32, 6i32, 8i32, 10i32,
+    0i32, 7i32,
+]
+priv const T_OFF: [u64; 6] = [0u64, 12u64, 19u64, 26u64, 31u64, 37u64]
+
+/// Algorithm step 4 as the spec words it: all candidates 12·k + t for k in {o − 1, o, o + 1},
+/// the smallest distance wins, the lower candidate on an exact tie.
+priv fn nearest_ref(sv: f64, scale: u64) -> i32 {
+    let o = std.f64.floor(sv / 12.0).to_i32()
+    let best = 0i32
+    let bd = 1.0e9
+    let k = o - 1i32
+    while k <= o + 1i32 {
+        let i = 0u64
+        while i < T_LEN[scale] {
+            let c = 12i32 * k + T_ALL[T_OFF[scale] + i]
+            let d = std.f64.abs(sv - c.to_f64())
+            if d < bd || (d == bd && c < best) {
+                bd = d
+                best = c
+            }
+            i = i + 1u64
+        }
+        k = k + 1i32
+    }
+    best
+}
+
+/// The note (semitones from C4, TRANSP 0) a fresh module gives for `volts`.
+priv fn fresh_note(scale: f32, root: f32, volts: f32) -> f64 {
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, scale)
+    example.rack.testkit.set_k(mut io, QZ, ROOT, root)
+    example.rack.testkit.patch_in(mut io, IN, volts)
+    s.step(mut io)
+    assert io.o[CHG] == 0.0f32                      // the very first assignment does not fire
+    12.0 * io.o[OUT].to_f64()
+}
+
+priv fn is_note(got: f64, want: f64) -> bool {
+    example.rack.testkit.approx(got, want, 1.0e-4)
+}
+
+/// One sample at `semis` semitones; returns the output note in semitones.
+priv fn feed(mut s: example.rack.mod_qz.State, mut io: example.rack.engine.Io, semis: f64) -> f64 {
+    example.rack.testkit.patch_in(mut io, IN, (semis / 12.0).to_f32())
+    s.step(mut io)
+    12.0 * io.o[OUT].to_f64()
+}
+
+test "qz_nothing_patched_is_c4_and_change_stays_low" {
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    let i = 0u64
+    while i < 200u64 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32 && io.o[CHG] == 0.0f32 && io.trace[0] == 0.0f32
+        i = i + 1u64
+    }
+    let d = s.display()
+    assert d[0] == 1.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32 && d[3] == 0.0f32     // MAJOR, C4, root C
+    // TRANSP shifts the resting note: +7 st = 7/12 V
+    example.rack.testkit.set_k(mut io, QZ, TR, 7.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(io.o[OUT].to_f64(), 7.0 / 12.0, 1.0e-6)
+}
+
+test "qz_scale_tables_exact_semitones_map_to_the_listed_notes" {
+    // input semitone 0 … 11 → output note, fresh state (no hysteresis), ties to the lower note.
+    // k / 12 V is exact in f32 only for k = 0, 3, 6, 9; an input semitone that lies exactly between
+    // two scale notes is checked only there (the other ties: see the two tests below).
+    let tie_major = 0x54Au32        // 1, 3, 6, 8, 10
+    let tie_minor = 0xA52u32        // 1, 4, 6, 9, 11
+    let tie_penta = 0x10Au32        // 1, 3, 8
+    let tie_whole = 0xAAAu32        // every odd semitone
+    let major: [f64; 12] = [0.0, 0.0, 2.0, 2.0, 4.0, 5.0, 5.0, 7.0, 7.0, 9.0, 9.0, 11.0]
+    let minor: [f64; 12] = [0.0, 0.0, 2.0, 3.0, 3.0, 5.0, 5.0, 7.0, 8.0, 8.0, 10.0, 10.0]
+    let penta: [f64; 12] = [0.0, 0.0, 2.0, 2.0, 4.0, 4.0, 7.0, 7.0, 7.0, 9.0, 9.0, 12.0]
+    let whole: [f64; 12] = [0.0, 0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0, 8.0, 8.0, 10.0, 10.0]
+    let fifth: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 12.0, 12.0]
+    let k = 0u64
+    while k < 12u64 {
+        let v = (k.to_f64() / 12.0).to_f32()
+        let exact = k % 3u64 == 0u64
+        let bit = 1u32 << k.to_u32()
+        assert is_note(fresh_note(CHROMA, 0.0f32, v), k.to_f64())
+        if exact || (tie_major & bit) == 0u32 {
+            assert is_note(fresh_note(MAJOR, 0.0f32, v), major[k])
+            // one and two octaves away the pattern repeats
+            assert is_note(fresh_note(MAJOR, 0.0f32, v + 2.0f32), major[k] + 24.0)
+        }
+        if exact || (tie_minor & bit) == 0u32 {
+            assert is_note(fresh_note(MINOR, 0.0f32, v), minor[k])
+            assert is_note(fresh_note(MINOR, 0.0f32, v - 3.0f32), minor[k] - 36.0)
+        }
+        if exact || (tie_penta & bit) == 0u32 { assert is_note(fresh_note(PENTA, 0.0f32, v), penta[k]) }
+        if exact || (tie_whole & bit) == 0u32 { assert is_note(fresh_note(WHOLE, 0.0f32, v), whole[k]) }
+        assert is_note(fresh_note(FIFTH, 0.0f32, v), fifth[k])
+        k = k + 1u64
+    }
+}
+
+test "qz_nearest_note_matches_the_three_octave_candidate_search_of_the_spec" {
+    // volts = j / 64 is exact in f32 and gives semitones in steps of 3/16, which hit exact
+    // midpoints (1.5, 4.5, …) as well as values between them
+    let scale = 0u64
+    while scale < 6u64 {
+        let root = 0u64
+        while root < 12u64 {
+            let j = -640i64
+            while j <= 640i64 {
+                let v = j.to_f64() / 64.0
+                let want = nearest_ref(12.0 * v - root.to_f64(), scale) + root.to_i32()
+                assert is_note(fresh_note(scale.to_f32(), root.to_f32(), v.to_f32()), want.to_f64())
+                j = j + 7i64
+            }
+            root = root + 5u64
+        }
+        scale = scale + 1u64
+    }
+}
+
+test "qz_exact_midpoints_choose_the_lower_note_and_fifth_errs_by_up_to_3_5_semitones" {
+    assert is_note(fresh_note(CHROMA, 0.0f32, 0.125f32), 1.0)           // 1.5 st → 1
+    assert is_note(fresh_note(CHROMA, 0.0f32, -0.125f32), -2.0)         // −1.5 st → −2
+    assert is_note(fresh_note(MAJOR, 0.0f32, 0.25f32), 2.0)             // 3 st: 2 or 4 → 2
+    assert is_note(fresh_note(MAJOR, 0.0f32, -0.25f32), -3.0)           // −3 st is A (9 − 12): in the scale
+    assert is_note(fresh_note(MAJOR, 0.0f32, 0.5f32), 5.0)              // 6 st: 5 or 7 → 5
+    // (every voltage of this test is exact in f32, so the ties are exact)
+    // FIFTH with ROOT 1: 0.375 V = 4.5 st = 3.5 above the root, the largest error: root or fifth → root
+    assert is_note(fresh_note(FIFTH, 1.0f32, 0.375f32), 1.0)
+    assert is_note(fresh_note(FIFTH, 0.0f32, 0.3f32), 7.0)              // 3.6 st → 7
+    // 0.875 V = 10.5 st = 9.5 above the root: fifth (8) or the root above (13) → the fifth
+    assert is_note(fresh_note(FIFTH, 1.0f32, 0.875f32), 8.0)
+    assert is_note(fresh_note(FIFTH, 0.0f32, -0.2f32), 0.0)             // −2.4 st: −5 or 0 → 0
+    assert is_note(fresh_note(FIFTH, 0.0f32, -0.25f32), -5.0)           // −3 st: −5 (2 away) beats 0 (3 away)
+    assert is_note(fresh_note(PENTA, 0.0f32, 0.875f32), 9.0)            // 10.5 st: 9 or 12 → 9
+    assert is_note(fresh_note(WHOLE, 0.0f32, 0.75f32), 8.0)             // 9 st: 8 or 10 → 8
+    assert is_note(fresh_note(MINOR, 0.0f32, 0.75f32), 8.0)             // 9 st: 8 or 10 → 8
+    assert is_note(fresh_note(MINOR, 0.0f32, -0.25f32), -4.0)           // −3 st: −4 (8 − 12) or −2 → −4
+}
+
+test "qz_root_moves_the_scale_and_the_input_is_limited_to_10_v" {
+    // ROOT 2 (D), MAJOR = D E F# G A B C#. 0 V (C) lies between B (−1) and C# (+1): the lower, B
+    assert is_note(fresh_note(MAJOR, 2.0f32, 0.0f32), -1.0)
+    assert is_note(fresh_note(MAJOR, 2.0f32, 0.25f32), 2.0)             // D# (3): D (2) or E (4) → D
+    assert is_note(fresh_note(MAJOR, 2.0f32, 0.75f32), 9.0)             // A is in D major
+    assert is_note(fresh_note(MAJOR, 2.0f32, 1.0f32), 11.0)             // C5 (12): B (11) or C# (13) → B
+    assert is_note(fresh_note(MAJOR, 2.0f32, 0.5f32), 6.0)              // F# is in D major
+    // ROOT 9 (A), MINOR = A B C D E F G: all white keys
+    assert is_note(fresh_note(MINOR, 9.0f32, 0.0f32), 0.0)
+    assert is_note(fresh_note(MINOR, 9.0f32, 0.5f32), 5.0)              // F# (6): F (5) or G (7) → F
+    assert is_note(fresh_note(MINOR, 9.0f32, 0.75f32), 9.0)             // A, the root
+    assert is_note(fresh_note(MINOR, 9.0f32, 0.25f32), 2.0)             // D# (3): D (2) or E (4) → D
+    // ROOT 7 (G), FIFTH = G and D
+    assert is_note(fresh_note(FIFTH, 7.0f32, 0.0f32), 2.0)              // C: D (2) is 2 away, G below (−5) is 5 away
+    // ±12 V is treated as ±10 V: OUT −10 … +10 V before TRANSP
+    assert is_note(fresh_note(CHROMA, 0.0f32, 12.0f32), 120.0)
+    assert is_note(fresh_note(CHROMA, 0.0f32, -12.0f32), -120.0)
+    assert is_note(fresh_note(MAJOR, 0.0f32, 10.0f32), 120.0)
+    // with TRANSP ±12 the output reaches ±11 V
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, TR, 12.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 12.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(io.o[OUT].to_f64(), 11.0, 1.0e-5)
+    example.rack.testkit.set_k(mut io, QZ, TR, -12.0f32)
+    example.rack.testkit.patch_in(mut io, IN, -12.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(io.o[OUT].to_f64(), -11.0, 1.0e-5)
+}
+
+test "qz_hysteresis_needs_0_1_semitone_past_the_midpoint_in_both_directions" {
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, CHROMA)
+    assert is_note(feed(mut s, mut io, 0.0), 0.0)
+    assert is_note(feed(mut s, mut io, 0.45), 0.0)
+    assert is_note(feed(mut s, mut io, 0.55), 0.0)          // past the midpoint, but only by 0.05
+    assert is_note(feed(mut s, mut io, 0.59), 0.0)
+    assert is_note(feed(mut s, mut io, 0.61), 1.0)          // 0.11 past the midpoint
+    assert is_note(feed(mut s, mut io, 0.55), 1.0)
+    assert is_note(feed(mut s, mut io, 0.45), 1.0)          // back below the midpoint by 0.05: kept
+    assert is_note(feed(mut s, mut io, 0.41), 1.0)
+    assert is_note(feed(mut s, mut io, 0.39), 0.0)
+    // a jump to 1.5 (exactly between 1 and 2): the nearest note is the lower one, 1, and it is
+    // far enough from the current note 0 (1.5 − 0.5 = 1.0 > 0.2)
+    assert is_note(feed(mut s, mut io, 1.5), 1.0)
+    // from note 2, the same input keeps note 2: an exact midpoint never moves the current note
+    assert is_note(feed(mut s, mut io, 2.0), 2.0)
+    assert is_note(feed(mut s, mut io, 1.5), 2.0)
+    // MAJOR: the midpoint between E (4) and F (5) is 4.5; between C (0) and D (2) it is 1.0
+    let m = example.rack.mod_qz.State.new(48000.0)
+    let mio = example.rack.testkit.default_io(QZ)
+    assert is_note(feed(mut m, mut mio, 0.0), 0.0)
+    assert is_note(feed(mut m, mut mio, 1.0), 0.0)          // exact midpoint: the current note stays
+    assert is_note(feed(mut m, mut mio, 1.09), 0.0)
+    assert is_note(feed(mut m, mut mio, 1.11), 2.0)
+    assert is_note(feed(mut m, mut mio, 1.0), 2.0)          // exact midpoint again: now D stays
+    assert is_note(feed(mut m, mut mio, 0.91), 2.0)
+    assert is_note(feed(mut m, mut mio, 0.89), 0.0)
+}
+
+test "qz_slow_glide_is_a_staircase_stepping_0_1_semitone_after_each_midpoint" {
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, CHROMA)
+    // up from 0 to 12 semitones in steps of 0.001, then down again
+    let pulses = 0u64
+    let last_chg = false
+    let i = 0u64
+    while i <= 24000u64 {
+        let up = i <= 12000u64
+        let semis = if up { i.to_f64() * 0.001 } else { (24000u64 - i).to_f64() * 0.001 }
+        let note = feed(mut s, mut io, semis)
+        // going up the step to n happens at n − 0.5 + 0.1; going down the step to n at n + 0.5 − 0.1
+        let want = if up { std.f64.floor(semis + 0.4) } else { std.f64.ceil(semis - 0.4) }
+        let edge = if up { example.rack.dsp.frac(semis + 0.4) } else { example.rack.dsp.frac(semis - 0.4) }
+        if edge > 0.01 && edge < 0.99 { assert is_note(note, want) }
+        let chg = io.o[CHG] == 10.0f32
+        if chg && !last_chg { pulses = pulses + 1u64 }
+        last_chg = chg
+        i = i + 1u64
+    }
+    // 12 steps up and 12 steps down, each with its own CHANGE trigger (1000 samples apart)
+    assert pulses == 24u64
+}
+
+test "qz_change_is_a_1_ms_trigger_on_note_changes_only" {
+    let fs = 48000.0
+    let s = example.rack.mod_qz.State.new(fs)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, CHROMA)
+    assert is_note(feed(mut s, mut io, 3.0), 3.0)
+    assert io.o[CHG] == 0.0f32                               // first assignment
+    // a new note: +10 V for ceil(0.001 · fs) = 48 samples, starting in the sample of the change
+    assert is_note(feed(mut s, mut io, 5.0), 5.0)
+    assert io.o[CHG] == 10.0f32 && s.display()[3] == 1.0f32
+    let high = 1u64
+    let i = 0u64
+    while i < 200u64 {
+        s.step(mut io)
+        if io.o[CHG] == 10.0f32 { high = high + 1u64 } else { assert io.o[CHG] == 0.0f32 }
+        i = i + 1u64
+    }
+    assert high == 48u64
+    // TRANSP changes the voltage but never fires
+    example.rack.testkit.set_k(mut io, QZ, TR, -5.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(io.o[OUT].to_f64(), 0.0, 1.0e-6) && io.o[CHG] == 0.0f32
+    example.rack.testkit.set_k(mut io, QZ, TR, 12.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(io.o[OUT].to_f64(), 17.0 / 12.0, 1.0e-6) && io.o[CHG] == 0.0f32
+    // input wobble inside the same note does not fire
+    assert is_note(feed(mut s, mut io, 5.3), 17.0) && io.o[CHG] == 0.0f32
+    // at 44.1 kHz the pulse is ceil(44.1) = 45 samples
+    let t = example.rack.mod_qz.State.new(44100.0)
+    let tio = example.rack.testkit.default_io(QZ)
+    let _ = feed(mut t, mut tio, 0.0)
+    let _ = feed(mut t, mut tio, 4.0)
+    high = 1u64
+    i = 0u64
+    while i < 200u64 {
+        t.step(mut tio)
+        if tio.o[CHG] == 10.0f32 { high = high + 1u64 }
+        i = i + 1u64
+    }
+    assert high == 45u64
+}
+
+test "qz_root_or_scale_change_requantises_at_once_and_fires_when_the_note_differs" {
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, CHROMA)
+    assert is_note(feed(mut s, mut io, 3.0), 3.0)            // D# (0.25 V, exact)
+    // MAJOR: D# is not in the scale any more → re-quantised (D or E, the lower) and CHANGE fires
+    example.rack.testkit.set_k(mut io, QZ, SCALE, MAJOR)
+    s.step(mut io)
+    assert is_note(12.0 * io.o[OUT].to_f64(), 2.0) && io.o[CHG] == 10.0f32
+    assert s.display()[0] == 1.0f32
+    let i = 0u64
+    while i < 100u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    assert io.o[CHG] == 0.0f32
+    // ROOT 1 (C# major = C# D# F F# G# A# C): D is not in the scale → D#, the input itself; fires
+    example.rack.testkit.set_k(mut io, QZ, ROOT, 1.0f32)
+    s.step(mut io)
+    assert is_note(12.0 * io.o[OUT].to_f64(), 3.0) && io.o[CHG] == 10.0f32
+    assert s.display()[2] == 1.0f32 && s.display()[1] == 3.0f32
+    i = 0u64
+    while i < 100u64 {
+        s.step(mut io)
+        i = i + 1u64
+    }
+    // a scale change that keeps the note in the scale and nearest: nothing happens
+    example.rack.testkit.set_k(mut io, QZ, SCALE, PENTA)
+    s.step(mut io)
+    assert is_note(12.0 * io.o[OUT].to_f64(), 3.0) && io.o[CHG] == 0.0f32
+    // ROOT back to C with PENTA (C D E G A): D# is out → D or E, the lower; fires
+    example.rack.testkit.set_k(mut io, QZ, ROOT, 0.0f32)
+    s.step(mut io)
+    assert is_note(12.0 * io.o[OUT].to_f64(), 2.0) && io.o[CHG] == 10.0f32
+}
+
+test "qz_trig_patched_samples_on_rising_edges_and_holds_between_them" {
+    let s = example.rack.mod_qz.State.new(48000.0)
+    let io = example.rack.testkit.default_io(QZ)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, CHROMA)
+    assert is_note(feed(mut s, mut io, 4.0), 4.0)            // followed continuously
+    // TRIG patched, no trigger yet: the held input is the last followed value
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    assert is_note(feed(mut s, mut io, 9.0), 4.0)
+    let i = 0u64
+    while i < 500u64 {
+        assert is_note(feed(mut s, mut io, 9.0 - i.to_f64() * 0.01), 4.0)
+        assert io.o[CHG] == 0.0f32
+        i = i + 1u64
+    }
+    // rising edge (above 2.0 V): IN is sampled in that sample
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    assert is_note(feed(mut s, mut io, 7.0), 7.0)
+    assert io.o[CHG] == 10.0f32
+    // held while TRIG stays high and after it falls
+    assert is_note(feed(mut s, mut io, 2.0), 7.0)
+    example.rack.testkit.patch_in(mut io, TRIG, 0.0f32)
+    assert is_note(feed(mut s, mut io, 2.0), 7.0)
+    // ROOT, SCALE and TRANSP are still heard between triggers
+    example.rack.testkit.set_k(mut io, QZ, TR, 2.0f32)
+    assert is_note(feed(mut s, mut io, 2.0), 9.0)
+    example.rack.testkit.set_k(mut io, QZ, TR, 0.0f32)
+    example.rack.testkit.set_k(mut io, QZ, SCALE, FIFTH)
+    assert is_note(feed(mut s, mut io, 2.0), 7.0)            // G is in FIFTH
+    example.rack.testkit.set_k(mut io, QZ, SCALE, WHOLE)
+    assert is_note(feed(mut s, mut io, 2.0), 6.0)            // 7 is not in WHOLE: 6 or 8 → 6
+    // next trigger
+    example.rack.testkit.patch_in(mut io, TRIG, 10.0f32)
+    assert is_note(feed(mut s, mut io, 2.0), 2.0)
+    // TRIG unpatched again: IN is followed
+    io.in_mask = 1u32 << IN.to_u32()
+    io.v[TRIG] = 0.0f32
+    assert is_note(feed(mut s, mut io, 10.0), 10.0)
+    // module reset: held input 0 V, no note, no trigger on the next assignment
+    s.reset(1u32)
+    assert is_note(feed(mut s, mut io, 6.0), 6.0) && io.o[CHG] == 0.0f32
+}
+
+test "qz_every_setting_gives_a_finite_note_inside_11_v" {
+    let scale = 0u64
+    while scale < 6u64 {
+        let s = example.rack.mod_qz.State.new(48000.0)
+        let io = example.rack.testkit.default_io(QZ)
+        example.rack.testkit.set_k(mut io, QZ, SCALE, scale.to_f32())
+        let i = 0u64
+        while i < 5000u64 {
+            example.rack.testkit.set_k(mut io, QZ, ROOT, (i % 12u64).to_f32())
+            example.rack.testkit.set_k(mut io, QZ, TR, (i % 25u64).to_f32() - 12.0f32)
+            let v = (12.0 * std.f64.sin(i.to_f64() * 0.37)).to_f32()
+            example.rack.testkit.patch_in(mut io, IN, v)
+            s.step(mut io)
+            // ±10 V limited input, at most 3.5 semitones of quantisation error, ±12 semitones of TRANSP
+            assert example.rack.testkit.is_finite(io.o[OUT]) && std.f32.abs(io.o[OUT]) <= 11.2917f32
+            assert io.o[CHG] == 0.0f32 || io.o[CHG] == 10.0f32
+            // the note before TRANSP is in the scale: within 6 semitones of the limited input
+            let note = s.display()[1].to_f64()
+            let lim = 12.0 * example.rack.dsp.clamp(v.to_f64(), -10.0, 10.0)
+            assert std.f64.abs(note - lim) <= 6.0 + 1.0e-6
+            i = i + 1u64
+        }
+        scale = scale + 1u64
+    }
+}

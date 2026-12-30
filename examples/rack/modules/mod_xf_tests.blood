@@ -1,0 +1,161 @@
+namespace example.rack.mod_xf_tests
+
+// XFADE (SEPTUM) against docs/design/rack/modules-extended.md § SEPTUM.
+
+priv const XF: u64 = example.rack.tables.M_XF
+priv const CV: u64 = example.rack.tables.XF_IN_CV
+priv const INA: u64 = example.rack.tables.XF_IN_INA
+priv const INB: u64 = example.rack.tables.XF_IN_INB
+priv const MIX: u64 = example.rack.tables.XF_OUT_OUT
+priv const PANL: u64 = example.rack.tables.XF_OUT_PANL
+priv const PANR: u64 = example.rack.tables.XF_OUT_PANR
+priv const R2: f64 = 0.70710678118654752440
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, XF, i, v)
+}
+
+priv fn io_ab(a: f32, b: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(XF)
+    example.rack.testkit.patch_in(mut io, INA, a)
+    example.rack.testkit.patch_in(mut io, INB, b)
+    io
+}
+
+test "xf_nothing_patched_is_silent" {
+    let s = example.rack.mod_xf.State.new(48000.0)
+    let io = example.rack.testkit.default_io(XF)
+    s.step(mut io)
+    assert io.o[MIX] == 0.0f32 && io.o[PANL] == 0.0f32 && io.o[PANR] == 0.0f32 && io.trace[0] == 0.0f32
+    assert s.display()[0] == 0.5f32
+}
+
+test "xf_crossfade_law_at_0_50_and_100_percent" {
+    let s = example.rack.mod_xf.State.new(48000.0)
+    let io = io_ab(3.0f32, -2.0f32)
+    // 0 %: A only, exactly
+    setk(mut io, example.rack.tables.XF_K_FADE, 0.0f32)
+    s.step(mut io)
+    assert io.o[MIX] == 3.0f32
+    assert io.o[PANL] == 3.0f32 && io.o[PANR] == 0.0f32                  // hard left
+    // 100 %: B only, exactly
+    setk(mut io, example.rack.tables.XF_K_FADE, 100.0f32)
+    s.step(mut io)
+    assert io.o[MIX] == -2.0f32
+    assert io.o[PANL] == 0.0f32 && io.o[PANR] == 3.0f32                  // hard right (pan source is A)
+    // 50 %: each source at 0.7071
+    setk(mut io, example.rack.tables.XF_K_FADE, 50.0f32)
+    s.step(mut io)
+    assert near(io.o[MIX], R2 * 3.0 + R2 * -2.0, 1.0e-6)
+    assert near(io.o[PANL], R2 * 3.0, 1.0e-6) && near(io.o[PANR], R2 * 3.0, 1.0e-6)
+    assert io.trace[0] == io.o[MIX]
+    // 25 %: cos(π / 8) · A + sin(π / 8) · B
+    setk(mut io, example.rack.tables.XF_K_FADE, 25.0f32)
+    s.step(mut io)
+    assert near(io.o[MIX], 0.92387953251128676 * 3.0 + 0.38268343236508977 * -2.0, 1.0e-6)
+    assert near(s.display()[0], 0.25, 1.0e-7)
+}
+
+test "xf_gains_keep_constant_power_and_identical_sources_are_3_db_louder_at_the_centre" {
+    let s = example.rack.mod_xf.State.new(48000.0)
+    let io = io_ab(4.0f32, 4.0f32)
+    let k = 0u32
+    while k <= 100u32 {
+        setk(mut io, example.rack.tables.XF_K_FADE, k.to_f32())
+        s.step(mut io)
+        let l = io.o[PANL].to_f64()
+        let r = io.o[PANR].to_f64()
+        assert example.rack.testkit.approx(l * l + r * r, 16.0, 1.0e-5)   // gl² + gr² = 1
+        assert near(io.o[MIX], l + r, 1.0e-6)                              // A = B: MIX = (gl + gr) · A
+        k = k + 1u32
+    }
+    setk(mut io, example.rack.tables.XF_K_FADE, 50.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(20.0 * std.f64.log10(io.o[MIX].to_f64() / 4.0), 3.0103, 1.0e-4)
+}
+
+test "xf_cv_moves_the_position_through_the_attenuator_and_is_clamped" {
+    let s = example.rack.mod_xf.State.new(48000.0)
+    let io = io_ab(5.0f32, 0.0f32)                                        // MIX = gl · 5 shows the position
+    // CV AMT 0 %: no effect
+    example.rack.testkit.patch_in(mut io, CV, 5.0f32)
+    s.step(mut io)
+    assert near(io.o[MIX], 5.0 * R2, 1.0e-6) && s.x == 0.5
+    // CV AMT 100 %: ±5 V sweeps the full range from the centre
+    setk(mut io, example.rack.tables.XF_K_CV, 100.0f32)
+    s.step(mut io)
+    assert s.x == 1.0 && io.o[MIX] == 0.0f32
+    example.rack.testkit.patch_in(mut io, CV, -5.0f32)
+    s.step(mut io)
+    assert s.x == 0.0 && io.o[MIX] == 5.0f32
+    // x = u(fade) + am · V / 10: 0.5 + 0.5 · 4 / 10 = 0.7
+    setk(mut io, example.rack.tables.XF_K_CV, 50.0f32)
+    example.rack.testkit.patch_in(mut io, CV, 4.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.x, 0.7, 1.0e-7)
+    assert near(io.o[MIX], 5.0 * std.f64.cos(example.rack.dsp.PI * 0.7 / 2.0), 1.0e-6)
+    // FADE 20 %, CV −1 V at 100 %: 0.2 − 0.1 = 0.1
+    setk(mut io, example.rack.tables.XF_K_CV, 100.0f32)
+    setk(mut io, example.rack.tables.XF_K_FADE, 20.0f32)
+    example.rack.testkit.patch_in(mut io, CV, -1.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.x, 0.1, 1.0e-7)
+    // beyond the ends: clamped, no inversion or overshoot
+    example.rack.testkit.patch_in(mut io, CV, 12.0f32)
+    s.step(mut io)
+    assert s.x == 1.0 && io.o[MIX] == 0.0f32 && io.o[PANR] == 5.0f32
+    example.rack.testkit.patch_in(mut io, CV, -12.0f32)
+    s.step(mut io)
+    assert s.x == 0.0 && io.o[MIX] == 5.0f32 && io.o[PANR] == 0.0f32
+}
+
+test "xf_pan_source_is_a_when_patched_else_b" {
+    let s = example.rack.mod_xf.State.new(48000.0)
+    // only IN A: MIX fades A out, the pan outputs pan A
+    let io = example.rack.testkit.default_io(XF)
+    example.rack.testkit.patch_in(mut io, INA, 2.0f32)
+    setk(mut io, example.rack.tables.XF_K_FADE, 25.0f32)
+    s.step(mut io)
+    assert near(io.o[MIX], 2.0 * 0.92387953251128676, 1.0e-6)
+    assert near(io.o[PANL], 2.0 * 0.92387953251128676, 1.0e-6) && near(io.o[PANR], 2.0 * 0.38268343236508977, 1.0e-6)
+    // only IN B: MIX fades B in, the pan outputs pan B
+    let iob = example.rack.testkit.default_io(XF)
+    example.rack.testkit.patch_in(mut iob, INB, -4.0f32)
+    setk(mut iob, example.rack.tables.XF_K_FADE, 25.0f32)
+    s.step(mut iob)
+    assert near(iob.o[MIX], -4.0 * 0.38268343236508977, 1.0e-6)
+    assert near(iob.o[PANL], -4.0 * 0.92387953251128676, 1.0e-6) && near(iob.o[PANR], -4.0 * 0.38268343236508977, 1.0e-6)
+    // both: the pan outputs carry A only, also when A is at 0 V
+    let both = io_ab(0.0f32, 5.0f32)
+    s.step(mut both)
+    assert both.o[PANL] == 0.0f32 && both.o[PANR] == 0.0f32
+    assert near(both.o[MIX], 5.0 * R2, 1.0e-6)
+}
+
+test "xf_audio_rate_cv_and_extreme_inputs_stay_finite" {
+    let s = example.rack.mod_xf.State.new(48000.0)
+    let io = io_ab(0.0f32, 0.0f32)
+    setk(mut io, example.rack.tables.XF_K_CV, 100.0f32)
+    let rng = example.rack.dsp.Rng.new(11u32)
+    let i = 0u32
+    while i < 5000u32 {
+        let a = 12.0 * rng.rnd2()
+        let b = 12.0 * rng.rnd2()
+        example.rack.testkit.patch_in(mut io, INA, a.to_f32())
+        example.rack.testkit.patch_in(mut io, INB, b.to_f32())
+        example.rack.testkit.patch_in(mut io, CV, (12.0 * rng.rnd2()).to_f32())
+        s.step(mut io)
+        assert s.x >= 0.0 && s.x <= 1.0
+        // per-sample gains: the output is the formula of this sample's position
+        let gl = if s.x >= 1.0 { 0.0 } else { std.f64.cos(example.rack.dsp.PI * s.x / 2.0) }
+        let gr = if s.x >= 1.0 { 1.0 } else { std.f64.sin(example.rack.dsp.PI * s.x / 2.0) }
+        assert near(io.o[MIX], gl * io.v[INA].to_f64() + gr * io.v[INB].to_f64(), 1.0e-5)
+        assert example.rack.testkit.is_finite(io.o[MIX]) && std.f32.abs(io.o[MIX]) <= 17.0f32
+        assert std.f32.abs(io.o[PANL]) <= 12.0f32 && std.f32.abs(io.o[PANR]) <= 12.0f32
+        i = i + 1u32
+    }
+}

@@ -1,0 +1,983 @@
+namespace example.rack.ui
+
+// Module displays (rack-system.md section 11; the "Display" section of every module in
+// modules-core.md and modules-extended.md).
+//
+// Toolkit:
+//   draw_display_text   text slots T1 (top left) and T2 (top right)
+//   plot_trace          recorded signal from the TraceBank: window, volt range, min/max columns
+//   plot_samples        a window of 160 samples in −1 … +1 (the schematic model), optional fill
+//   plot_bars           a row of bars with fill, outline and solid masks
+//   plot_marker         the dot that marks a running phase on a static curve
+//   curves from formulas are computed into a path directly (filter response, envelope, LFO cycle)
+//
+// A display is "live" when its module's DSP documents what it exports (a `// DISPLAY mod=<id>:`
+// line at the top of modules/mod_<id>.blood, mirrored in `display_is_live`) and the audio thread
+// has run. Otherwise it shows what the panel values and cables alone determine: the mock-up's
+// schematic model (`ui_sim.blood`).
+
+/// Modules wired to their DSP's display exports: every module that has a display documents
+/// them in a `// DISPLAY mod=<id>:` line at the top of modules/mod_<id>.blood (MIDI>CV, VCO and
+/// SCOPE OUT in their header comment). Kept as a function so that a module whose DSP is not
+/// ready can be switched back to the schematic model alone.
+priv fn display_is_live(ty: u64) -> bool {
+    example.rack.tables.MOD_HAS_DISPLAY[ty]
+}
+
+/// Samples of the fine trace ring kept free behind the writer. A display reads the window
+/// that ends at its latched position (`latch_displays`) for a few frames, so the window must
+/// still be in the ring 85 ms later (4096 samples at 48 kHz); longer windows use the coarse ring.
+priv const TRACE_GUARD: u64 = 4096u64
+
+priv fn map_y(v: f32, lo: f32, hi: f32, top: f32, bottom: f32) -> f32 {
+    let t = blood_dsp_core.math.clamp_f32((v - lo) / (hi - lo), 0.0f32, 1.0f32)
+    bottom - t * (bottom - top)
+}
+
+/// Draws the `n` trace samples that end just before absolute index `end` of channel `ring`
+/// into the plot area `r`, mapping `lo … hi` volts to its full height (values outside are
+/// clipped to the edge). With more samples than pixel columns each column draws the minimum
+/// and maximum of its samples (rack-system.md section 11). Short windows come from the
+/// full-rate ring, long ones from the (min, max) ring.
+priv fn plot_trace(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    tb: example.rack.engine.TraceBank,
+    ring: u64,
+    r: blood_dsp_ui.scene.Rect,
+    end: u64,
+    n: u64,
+    lo: f32,
+    hi: f32,
+    color: blood_dsp_ui.scene.Color,
+) {
+    if n < 2u64 || r.w < 2.0f32 { return }
+    let top = r.y
+    let bottom = r.y + r.h
+    let cols = std.f32.floor(r.w).to_u64()
+    c.begin_path()
+    // one read per fine sample is enough up to ~0.25 s; keep a guard band behind the writer
+    if n <= example.rack.engine.TRACE_FINE_LEN - TRACE_GUARD {
+        let have = if end < n { end } else { n }
+        let first = end - have
+        if n <= cols {
+            let i = 0u64
+            while i < n {
+                let v = if i + have >= n { tb.fine_at(ring, first + (i + have - n)) } else { 0.0f32 }
+                let x = r.x + r.w * i.to_f32() / (n - 1u64).to_f32()
+                let y = map_y(v, lo, hi, top, bottom)
+                if i == 0u64 { c.move_to(x, y) } else { c.line_to(x, y) }
+                i = i + 1u64
+            }
+        } else {
+            let col = 0u64
+            while col < cols {
+                let a = col * n / cols
+                let b = (col + 1u64) * n / cols
+                let span = if b > a { b - a } else { 1u64 }
+                let step = if span > 16u64 { span / 16u64 } else { 1u64 }
+                let vmin = 1.0e9f32
+                let vmax = -1.0e9f32
+                let i = a
+                while i < a + span {
+                    let v = if i + have >= n { tb.fine_at(ring, first + (i + have - n)) } else { 0.0f32 }
+                    if v < vmin { vmin = v }
+                    if v > vmax { vmax = v }
+                    i = i + step
+                }
+                let x = r.x + r.w * col.to_f32() / (cols - 1u64).to_f32()
+                let y_hi = map_y(vmax, lo, hi, top, bottom)
+                let y_lo = map_y(vmin, lo, hi, top, bottom)
+                if col == 0u64 { c.move_to(x, y_hi) } else { c.line_to(x, y_hi) }
+                if y_lo != y_hi { c.line_to(x, y_lo) }
+                col = col + 1u64
+            }
+        }
+    } else {
+        let cells_total = end / example.rack.engine.TRACE_COARSE_DIV
+        let want = n / example.rack.engine.TRACE_COARSE_DIV
+        let cap = example.rack.engine.TRACE_COARSE_LEN - 4u64
+        let cells = if want > cap { cap } else { want }
+        if cells < 2u64 { return }
+        let have = if cells_total < cells { cells_total } else { cells }
+        let first = cells_total - have
+        let points = if cells < cols { cells } else { cols }
+        let col = 0u64
+        while col < points {
+            let a = col * cells / points
+            let b = (col + 1u64) * cells / points
+            let span = if b > a { b - a } else { 1u64 }
+            let vmin = 1.0e9f32
+            let vmax = -1.0e9f32
+            let i = a
+            while i < a + span {
+                let (clo, chi) = if i + have >= cells { tb.coarse_at(ring, first + (i + have - cells)) } else { (0.0f32, 0.0f32) }
+                if clo < vmin { vmin = clo }
+                if chi > vmax { vmax = chi }
+                i = i + 1u64
+            }
+            let x = r.x + r.w * col.to_f32() / (points - 1u64).to_f32()
+            let y_hi = map_y(vmax, lo, hi, top, bottom)
+            let y_lo = map_y(vmin, lo, hi, top, bottom)
+            if col == 0u64 { c.move_to(x, y_hi) } else { c.line_to(x, y_hi) }
+            if y_lo != y_hi { c.line_to(x, y_lo) }
+            col = col + 1u64
+        }
+    }
+    c.stroke_path(color, 1.5f32, true)
+}
+
+/// The mock-up's `P()`: 160 samples in −1 … +1 drawn across display `r` (3 px side margins)
+/// between the rows `y0` and `y1`. `fill` closes the curve down to row `y1` at 30 % opacity.
+priv fn plot_samples(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    r: blood_dsp_ui.scene.Rect,
+    a: [f32; 160],
+    y0: f32,
+    y1: f32,
+    color: blood_dsp_ui.scene.Color,
+    fill: bool,
+) {
+    let mid = r.y + (y0 + y1) * 0.5f32
+    let amp = (y1 - y0) * 0.5f32
+    let x0 = r.x + 3.0f32
+    let span = r.w - 6.0f32
+    let pass = if fill { 0u32 } else { 1u32 }
+    while pass < 2u32 {
+        c.begin_path()
+        let i = 0u64
+        while i < SIM_N {
+            let x = x0 + i.to_f32() / (SIM_NF - 1.0f32) * span
+            let y = mid - clamp1(a[i]) * amp
+            if i == 0u64 { c.move_to(x, y) } else { c.line_to(x, y) }
+            i = i + 1u64
+        }
+        if pass == 0u32 {
+            c.line_to(x0 + span, r.y + y1)
+            c.line_to(x0, r.y + y1)
+            c.close_path()
+            c.fill_path_solid(fade(color, 0.3f32))
+        } else {
+            c.stroke_path(color, 1.5f32, true)
+        }
+        pass = pass + 1u32
+    }
+}
+
+/// A row of `n` bars of equal width with their bottom on row 51 (3 px side margins, 2 px
+/// apart): bar i is `3 + 30 · h[i]` px high and filled at 30 %; bit i of `outline` strokes
+/// it, bit i of `solid` fills it at 100 %.
+priv fn plot_bars(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    r: blood_dsp_ui.scene.Rect,
+    n: u64,
+    h: [f32; 16],
+    outline: u32,
+    solid: u32,
+    color: blood_dsp_ui.scene.Color,
+) {
+    if n == 0u64 { return }
+    let count = if n > 16u64 { 16u64 } else { n }
+    let bw = (r.w - 6.0f32) / count.to_f32()
+    let i = 0u64
+    while i < count {
+        let hh = 3.0f32 + 30.0f32 * blood_dsp_core.math.clamp_f32(h[i], 0.0f32, 1.0f32)
+        let bar = rect(r.x + 3.0f32 + i.to_f32() * bw, r.y + 51.0f32 - hh, bw - 2.0f32, hh)
+        let bit = 1u32 << i.to_u32()
+        c.fill_rrect(bar, fade(color, if (solid & bit) != 0u32 { 1.0f32 } else { 0.3f32 }), 0.0f32)
+        if (outline & bit) != 0u32 { c.stroke_rrect(bar, color, 0.0f32, 1.5f32) }
+        i = i + 1u64
+    }
+}
+
+/// Marker dot for a running phase on a static curve.
+priv fn plot_marker(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, y: f32, color: blood_dsp_ui.scene.Color) {
+    c.fill_circle(x, y, 3.5f32, col_glass())
+    c.fill_circle(x, y, 2.5f32, color)
+}
+
+/// T1 (top left) and T2 (top right) of a display: 15 px VT323 in a 14 px line, 2 px from the top, 6 px from the sides.
+priv fn draw_display_text(
+    mut c: blood_dsp_ui.canvas.Canvas2D,
+    r: blood_dsp_ui.scene.Rect,
+    t1: str,
+    t2: str,
+    color: blood_dsp_ui.scene.Color,
+) {
+    txt(mut c, r.x + 6.0f32, r.y + 2.0f32, 14.0f32, t1, 15.0f32, color, blood_dsp_ui.canvas.FONT_VT323, blood_dsp_ui.canvas.ALIGN_LEFT, 0.0f32)
+    txt(mut c, r.x + r.w - 6.0f32, r.y + 2.0f32, 14.0f32, t2, 15.0f32, color, blood_dsp_ui.canvas.FONT_VT323, blood_dsp_ui.canvas.ALIGN_RIGHT, 0.0f32)
+}
+
+/// S10: shape(p, k) = p for |k| < 0.001, else (1 − exp(−k·p)) / (1 − exp(−k)).
+priv fn curve_shape(p: f32, k: f32) -> f32 {
+    if std.f32.abs(k) < 0.001f32 { return p }
+    (1.0f32 - std.f32.exp(-k * p)) / (1.0f32 - std.f32.exp(-k))
+}
+
+// ============================================================================
+// DRAIN's signal path
+// ============================================================================
+
+/// Main-input lists for DRAIN's signal-path text (modules-core.md § DRAIN, Display; mock-up `MAIN`):
+/// "<module> <input> <input> …", inputs in the order tried.
+priv const MAIN_INPUTS: [str; 25] = [
+    "dr probe inl inr", "ve in1 in2", "bo ina inb", "ma in", "cl in", "le in", "bl inl inr", "su in",
+    "cp ina inb", "di in1 in2 in3", "qv in4 in3 in2 in1", "pg in", "rm x y", "mx in1 in2 in3 in4",
+    "xf ina inb", "wf in", "cr in", "co in", "ch in", "lo in", "sw in in1 in2 in3 in4", "ns in",
+    "qz in", "ef in", "ad ina inb",
+]
+
+/// Walks upstream from DRAIN: at each module the first patched jack of its main-input list,
+/// at most 6 steps. Module names joined by " > ", the source first.
+priv fn signal_chain(patch: example.rack.patch.Patch) -> str {
+    let names = Vec.with_capacity<str>(6u64)
+    let m = example.rack.tables.M_DR
+    let step = 0u64
+    while step < 6u64 {
+        let found = false
+        let e = 0u64
+        while e < 25u64 && !found {
+            let parts = MAIN_INPUTS[e].split(" ")
+            if parts[0] == example.rack.tables.MOD_ID[m] {
+                let k = 1u64
+                while k < parts.len() && !found {
+                    let full = "${example.rack.tables.MOD_ID[m]}.${parts[k]}"
+                    if example.rack.patch.find_input(full) is .Some(input) {
+                        if patch.cable_into(input) is .Some(ci) {
+                            m = example.rack.tables.OUT_MOD[patch.cables[ci].from.to_u64()].to_u64()
+                            names.push(module_name(m))
+                            found = true
+                        }
+                    }
+                    k = k + 1u64
+                }
+                if !found { e = 25u64 }
+            }
+            e = e + 1u64
+        }
+        if !found { break }
+        step = step + 1u64
+    }
+    let out = ""
+    let i = names.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(names[i])
+        if i > 0u64 { out.push(" > ") }
+    }
+    out
+}
+
+/// DRAIN algorithm step 7: the scope window ends `n` samples after the most recent rising zero
+/// crossing (a sample below 0 V followed by one at or above 0 V, after the signal was below
+/// −0.05 V) that leaves a full window before the newest sample. Without such a crossing in
+/// the recorded history the window is the most recent `n` samples.
+priv fn scope_window_end(tb: example.rack.engine.TraceBank, ring: u64, pos: u64, n: u64) -> u64 {
+    let history = example.rack.engine.TRACE_FINE_LEN - TRACE_GUARD
+    if n + 2u64 >= history || pos < n + 2u64 { return pos }
+    let oldest = if pos > history { pos - history } else { 0u64 }
+    let i = pos - n
+    while i > oldest + 1u64 {
+        if tb.fine_at(ring, i) >= 0.0f32 && tb.fine_at(ring, i - 1u64) < 0.0f32 {
+            // walk back through the negative excursion: it must have reached −0.05 V
+            let j = i - 1u64
+            let armed = false
+            while j > oldest {
+                let v = tb.fine_at(ring, j)
+                if v >= 0.0f32 { break }
+                if v < -0.05f32 {
+                    armed = true
+                    break
+                }
+                j = j - 1u64
+            }
+            if armed { return i + n }
+        }
+        i = i - 1u64
+    }
+    pos
+}
+
+// ============================================================================
+// Generic trace displays
+// ============================================================================
+
+/// A display that is one trace: colour slot, window in seconds, volt range, and what the
+/// schematic model draws instead (output index inside the module; `SIM_TEST` feeds the test
+/// sine into its unpatched inputs, `SIM_UNIPOLAR` also maps 0 … 1 to the full height).
+@derive(Copy)
+priv struct TraceDisplay {
+    pub color: u32
+    pub window: f32
+    pub lo: f32
+    pub hi: f32
+    pub sim_out: u64
+    pub sim_mode: u32
+}
+
+priv const SIM_SIG: u32 = 0u32
+priv const SIM_TEST: u32 = 1u32
+priv const SIM_UNIPOLAR: u32 = 2u32
+
+priv fn td(color: u32, window: f32, lo: f32, hi: f32, sim_out: u64, sim_mode: u32) -> TraceDisplay {
+    TraceDisplay { color, window, lo, hi, sim_out, sim_mode }
+}
+
+/// The trace displays of the module specs (`window` 0 = not a plain trace display).
+priv fn trace_display(ty: u64) -> TraceDisplay {
+    if ty == example.rack.tables.M_CL { return td(0u32, 0.1f32, -5.0f32, 5.0f32, example.rack.tables.CL_OUT_OUTL, SIM_TEST) }
+    if ty == example.rack.tables.M_LE { return td(1u32, 0.5f32, -5.0f32, 5.0f32, example.rack.tables.LE_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_BL { return td(0u32, 0.1f32, -5.0f32, 5.0f32, example.rack.tables.BL_OUT_OUTL, SIM_TEST) }
+    if ty == example.rack.tables.M_PL { return td(1u32, 0.25f32, -5.0f32, 5.0f32, example.rack.tables.PL_OUT_OUT, SIM_SIG) }
+    if ty == example.rack.tables.M_MA { return td(0u32, 0.25f32, -5.0f32, 5.0f32, example.rack.tables.MA_OUT_OUT, SIM_SIG) }
+    if ty == example.rack.tables.M_SU { return td(2u32, 2.0f32, -10.0f32, 10.0f32, example.rack.tables.SU_OUT_OUT, SIM_SIG) }
+    if ty == example.rack.tables.M_DI { return td(2u32, 0.5f32, -10.0f32, 10.0f32, example.rack.tables.DI_OUT_OUT1, SIM_TEST) }
+    if ty == example.rack.tables.M_QV { return td(0u32, 0.1f32, -5.0f32, 5.0f32, example.rack.tables.QV_OUT_OUT1, SIM_TEST) }
+    if ty == example.rack.tables.M_LG { return td(1u32, 2.0f32, 0.0f32, 10.0f32, example.rack.tables.LG_OUT_AND, SIM_TEST) }
+    if ty == example.rack.tables.M_NS { return td(2u32, 2.0f32, -5.0f32, 5.0f32, example.rack.tables.NS_OUT_SH, SIM_SIG) }
+    if ty == example.rack.tables.M_CD { return td(1u32, 4.0f32, 0.0f32, 10.0f32, example.rack.tables.CD_OUT_DN, SIM_SIG) }
+    if ty == example.rack.tables.M_QZ { return td(1u32, 2.0f32, -2.0f32, 2.0f32, example.rack.tables.QZ_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_SW { return td(0u32, 0.5f32, -5.0f32, 5.0f32, example.rack.tables.SW_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_PG { return td(0u32, 0.5f32, -5.0f32, 5.0f32, example.rack.tables.PG_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_EF { return td(1u32, 2.0f32, 0.0f32, 10.0f32, example.rack.tables.EF_OUT_ENV, SIM_UNIPOLAR) }
+    if ty == example.rack.tables.M_MX { return td(0u32, 0.1f32, -5.0f32, 5.0f32, example.rack.tables.MX_OUT_OUTL, SIM_TEST) }
+    if ty == example.rack.tables.M_XF { return td(0u32, 0.1f32, -5.0f32, 5.0f32, example.rack.tables.XF_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_WF { return td(0u32, 0.02f32, -5.0f32, 5.0f32, example.rack.tables.WF_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_CR { return td(0u32, 0.02f32, -5.0f32, 5.0f32, example.rack.tables.CR_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_CO { return td(1u32, 0.5f32, -5.0f32, 5.0f32, example.rack.tables.CO_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_CH { return td(2u32, 0.1f32, -5.0f32, 5.0f32, example.rack.tables.CH_OUT_OUTL, SIM_TEST) }
+    if ty == example.rack.tables.M_LO { return td(0u32, 0.5f32, -5.0f32, 5.0f32, example.rack.tables.LO_OUT_OUT, SIM_TEST) }
+    if ty == example.rack.tables.M_DM { return td(0u32, 0.25f32, -5.0f32, 5.0f32, example.rack.tables.DM_OUT_OUT, SIM_SIG) }
+    td(0u32, 0.0f32, -5.0f32, 5.0f32, 0u64, SIM_SIG)
+}
+
+/// Window of a live trace display in seconds: the spec's fixed window, or the one that follows
+/// the module's frequency or times (MACRO OSC 2 / f0, RESONATOR 4 / f0, FUNCTION 2 · (Tr + Tf)).
+priv fn trace_window(ui: RackUiState, telem: example.rack.engine.Telemetry, ty: u64, fixed: f32) -> f32 {
+    if ty == example.rack.tables.M_PL {
+        let f0 = live_or(dslot(ui, ty, 0u64), 261.626f32 * std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.PL_K_FREQ) / 12.0f32))
+        return blood_dsp_core.math.clamp_f32(2.0f32 / f0, 0.004f32, 0.25f32)
+    }
+    if ty == example.rack.tables.M_MA {
+        let f0 = live_or(dslot(ui, ty, 0u64), 261.626f32 * std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.MA_K_PITCH) / 12.0f32))
+        return blood_dsp_core.math.clamp_f32(4.0f32 / f0, 0.004f32, 0.25f32)
+    }
+    if ty == example.rack.tables.M_SU {
+        // d1 = 2 · (Tr + Tf) including the TIME input; the knob-only value until it is published
+        let tr = 0.001f32 * std.f32.pow(10000.0f32, ku(ui, ty, example.rack.tables.SU_K_RISE))
+        let tf = 0.001f32 * std.f32.pow(10000.0f32, ku(ui, ty, example.rack.tables.SU_K_FALL))
+        return blood_dsp_core.math.clamp_f32(live_or(dslot(ui, ty, 1u64), 2.0f32 * (tr + tf)), 0.02f32, 2.0f32)
+    }
+    fixed
+}
+
+/// A telemetry value when it is a usable frequency, else the knob-only value.
+priv fn live_or(v: f32, fallback: f32) -> f32 {
+    if v > 0.01f32 { v } else { fallback }
+}
+
+/// T1 and T2 of the trace displays.
+priv fn trace_texts(ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry, ty: u64, live: bool) -> (str, str) {
+    if ty == example.rack.tables.M_CL {
+        // d0 = frozen (the lamp or the FREEZE input); the lamp alone before audio has run
+        let frozen = if live { dslot(ui, ty, 0u64) >= 0.5f32 } else { ks(ui, ty, example.rack.tables.CL_K_FRZ) != 0i64 }
+        return (if frozen { "FROZEN" } else { "GRAINS" }, "")
+    }
+    if ty == example.rack.tables.M_LE {
+        // d0 = the current delay time in ms (clock sync and TIME CV included)
+        if live && dslot(ui, ty, 0u64) >= 1.0f32 {
+            let ms = std.f32.round(dslot(ui, ty, 0u64)).to_i64()
+            return ("${ms}ms", "")
+        }
+        return (ktext(ui, ty, example.rack.tables.LE_K_TIME), "")
+    }
+    if ty == example.rack.tables.M_BL { return (ktext(ui, ty, example.rack.tables.BL_K_MODE), "") }
+    if ty == example.rack.tables.M_PL {
+        // d1 = the running engine (it follows the stepper after the engine's fade)
+        let chosen = ks(ui, ty, example.rack.tables.PL_K_ENG)
+        let running = std.f32.round(dslot(ui, ty, 1u64)).to_i64()
+        let e = if live && running >= 0i64 && running < 8i64 { running } else { chosen }
+        let d = ks(ui, ty, example.rack.tables.PL_K_DENS)
+        let c = ks(ui, ty, example.rack.tables.PL_K_COL)
+        let f = ks(ui, ty, example.rack.tables.PL_K_FLOW)
+        let eng_ci = example.rack.tables.MOD_CTL0[ty].to_u64() + example.rack.tables.PL_K_ENG
+        return ("${e + 1i64} ${example.rack.format_control(eng_ci, e.to_f64())}", "D${d} C${c} F${f}")
+    }
+    if ty == example.rack.tables.M_MA { return (ktext(ui, ty, example.rack.tables.MA_K_MODE), "") }
+    if ty == example.rack.tables.M_SU {
+        // d0 = mode: 0 ONE SHOT, 1 CYCLE, 2 SLEW
+        if live {
+            let mode = std.f32.round(dslot(ui, ty, 0u64)).to_i64()
+            return (if mode == 2i64 { "SLEW" } else if mode == 1i64 { "CYCLE" } else { "ONE SHOT" }, "")
+        }
+        if patch.cable_into(example.rack.tables.MOD_IN0[ty].to_u64() + example.rack.tables.SU_IN_IN).is_some() { return ("SLEW", "") }
+        return (if ks(ui, ty, example.rack.tables.SU_K_CYC) != 0i64 { "CYCLE" } else { "ONE SHOT" }, "")
+    }
+    if ty == example.rack.tables.M_DI { return ("CH 1", "") }
+    if ty == example.rack.tables.M_QV { return ("CH 1", "") }
+    if ty == example.rack.tables.M_LG { return ("AND", "") }
+    if ty == example.rack.tables.M_NS { return ("S&H", "") }
+    if ty == example.rack.tables.M_CD {
+        let d = ks(ui, ty, example.rack.tables.CD_K_DIV)
+        let m = ks(ui, ty, example.rack.tables.CD_K_MUL)
+        return ("/N", "/${d} x${m}")
+    }
+    if ty == example.rack.tables.M_QZ { return (ktext(ui, ty, example.rack.tables.QZ_K_SCALE), "") }
+    if ty == example.rack.tables.M_SW {
+        if !live { return ("4 > 1", "") }
+        // d0 = active step a, 0-based
+        let step = std.f32.round(dslot(ui, ty, 0u64)).to_i64() + 1i64
+        return ("4 > 1", "STEP ${step}")
+    }
+    if ty == example.rack.tables.M_PG { return ("GATE", "") }
+    if ty == example.rack.tables.M_EF { return ("ENV", "") }
+    if ty == example.rack.tables.M_MX { return ("LEFT", "") }
+    if ty == example.rack.tables.M_XF { return ("A / B", "") }
+    if ty == example.rack.tables.M_WF { return ("FOLD", "") }
+    if ty == example.rack.tables.M_CR {
+        let bits = ks(ui, ty, example.rack.tables.CR_K_BITS)
+        return ("${bits} BIT", "")
+    }
+    if ty == example.rack.tables.M_CO {
+        let ratio = ks(ui, ty, example.rack.tables.CO_K_RATIO)
+        return ("${ratio}:1", "")
+    }
+    if ty == example.rack.tables.M_CH { return ("WIDE", "") }
+    if ty == example.rack.tables.M_LO {
+        if !live { return ("LOOP", "") }
+        // d0 = mode: 0 EMPTY, 1 RECORD, 2 PLAY, 3 OVERDUB
+        let mode = std.f32.round(dslot(ui, ty, 0u64)).to_i64()
+        return ("LOOP", if mode == 1i64 { "REC" } else if mode == 2i64 { "PLAY" } else if mode == 3i64 { "DUB" } else { "EMPTY" })
+    }
+    if ty == example.rack.tables.M_DM { return (ktext(ui, ty, example.rack.tables.DM_K_TYPE), "") }
+    ("", "")
+}
+
+priv fn render_trace_display(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    ty: u64,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let d = trace_display(ty)
+    let color = col_display(d.color)
+    if live {
+        let rate = if telem.trace_rate > 1000.0f32 { telem.trace_rate } else { 48000.0f32 }
+        let n = (trace_window(ui, telem, ty, d.window) * rate).to_u64()
+        let plot = rect(r.x + 3.0f32, r.y + 17.0f32, r.w - 6.0f32, r.h - 21.0f32)
+        plot_trace(mut ui.canvas, tb, example.rack.tables.MOD_TRACE0[ty].to_u64(), plot, dpos(ui, ty), n, d.lo, d.hi, color)
+    } else {
+        let out = example.rack.tables.MOD_OUT0[ty].to_u64() + d.sim_out
+        let a = if d.sim_mode == SIM_SIG { sim_sig(mut ui, patch, telem, out) } else { sim_test(mut ui, patch, telem, out) }
+        if d.sim_mode == SIM_UNIPOLAR {
+            let i = 0u64
+            while i < SIM_N {
+                a[i] = a[i] * 2.0f32 - 1.0f32
+                i = i + 1u64
+            }
+        }
+        plot_samples(mut ui.canvas, r, a, 17.0f32, r.h - 4.0f32, color, false)
+    }
+    let (t1, t2) = trace_texts(ui, patch, telem, ty, live)
+    draw_display_text(mut ui.canvas, r, t1, t2, color)
+}
+
+// ============================================================================
+// Displays with their own picture
+// ============================================================================
+
+/// MIDI>CV. Gold. T1 note name; T2 GATE / CLK * / CLK / IDLE; trace: GATE over the most
+/// recent 2.0 s in the lower part of the display (0 V at the bottom, +10 V at the top).
+priv fn render_pu(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let ty = example.rack.tables.M_PU
+    let color = col_display(1u32)
+    let note = dslot(ui, ty, 0u64).to_i32()
+    let gate = dslot(ui, ty, 1u64) >= 0.5f32
+    let clk = dslot(ui, ty, 2u64) >= 0.5f32
+    let running = telem.run || ui.vals[example.rack.tables.P_RUN.to_u64()] >= 0.5
+    let t2 = if gate { "GATE" } else if running { if clk { "CLK *" } else { "CLK" } } else { "IDLE" }
+    if live {
+        let rate = if telem.trace_rate > 1000.0f32 { telem.trace_rate } else { 48000.0f32 }
+        let plot = rect(r.x + 3.0f32, r.y + 30.0f32, r.w - 6.0f32, r.h - 34.0f32)
+        plot_trace(mut ui.canvas, tb, example.rack.tables.MOD_TRACE0[ty].to_u64(), plot, dpos(ui, ty), (2.0f32 * rate).to_u64(), 0.0f32, 10.0f32, color)
+    } else {
+        let a = sim_sig(mut ui, patch, telem, example.rack.tables.MOD_OUT0[ty].to_u64() + example.rack.tables.PU_OUT_GATE)
+        plot_samples(mut ui.canvas, r, a, 30.0f32, r.h - 4.0f32, color, false)
+    }
+    draw_display_text(mut ui.canvas, r, example.rack.note_name(note), t2, color)
+}
+
+/// VCO. Red. Trace: the output that feeds the oldest cable leaving the module (SAW when none),
+/// window = 2 periods limited to 0.004 … 1.0 s, ±5 V full height. T1 its label, T2 the RANGE.
+priv fn render_ar(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let ty = example.rack.tables.M_AR
+    let color = col_display(0u32)
+    let o0 = example.rack.tables.MOD_OUT0[ty].to_u64()
+    let traced = 0u64
+    let i = 0u64
+    while i < patch.cables.len() {
+        let from = patch.cables[i].from.to_u64()
+        if example.rack.tables.OUT_MOD[from].to_u64() == ty {
+            traced = from - o0
+            break
+        }
+        i = i + 1u64
+    }
+    if live {
+        let rate = if telem.trace_rate > 1000.0f32 { telem.trace_rate } else { 48000.0f32 }
+        let window = blood_dsp_core.math.clamp_f32(2.0f32 / live_or(dslot(ui, ty, 0u64), 261.626f32), 0.004f32, 1.0f32)
+        let plot = rect(r.x + 3.0f32, r.y + 17.0f32, r.w - 6.0f32, r.h - 21.0f32)
+        plot_trace(mut ui.canvas, tb, example.rack.tables.MOD_TRACE0[ty].to_u64() + traced, plot, dpos(ui, ty), (window * rate).to_u64(), -5.0f32, 5.0f32, color)
+    } else {
+        let a = sim_sig(mut ui, patch, telem, o0 + traced)
+        plot_samples(mut ui.canvas, r, a, 17.0f32, r.h - 4.0f32, color, false)
+    }
+    draw_display_text(mut ui.canvas, r, example.rack.tables.OUT_LABEL[o0 + traced], ktext(ui, ty, example.rack.tables.AR_K_RNG), color)
+}
+
+/// VCF. Red. Magnitude response of the selected output from the knob-only cutoff and Q:
+/// 20 Hz … 20 kHz logarithmic across the width, +22 dB at the text baseline to −42 dB at the
+/// bottom, filled below the curve at 30 %. T1 the mode, T2 "CUT <value>".
+priv fn render_ve(mut ui: RackUiState, telem: example.rack.engine.Telemetry, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_VE
+    let color = col_display(0u32)
+    let fc = 20.0f32 * std.f32.pow(1000.0f32, ku(ui, ty, example.rack.tables.VE_K_CUT))
+    let q = 0.5f32 * std.f32.pow(100.0f32, ku(ui, ty, example.rack.tables.VE_K_RES))
+    let mode = ks(ui, ty, example.rack.tables.VE_K_MODE)
+    let top = 17.0f32
+    let pass = 0u32
+    while pass < 2u32 {
+        ui.canvas.begin_path()
+        let x = 0.0f32
+        let first = true
+        while x <= r.w {
+            let w = 20.0f32 * std.f32.pow(1000.0f32, x / r.w) / fc
+            let w2 = w * w
+            let den = (1.0f32 - w2) * (1.0f32 - w2) + w2 / (q * q)
+            let num = if mode == 0i64 { 1.0f32 } else if mode == 1i64 { w2 } else { w2 * w2 }
+            let db = 10.0f32 * std.f32.log10(num / den + 1.0e-9f32)
+            let y = blood_dsp_core.math.clamp_f32(top + (22.0f32 - db) / 64.0f32 * (r.h - top), top, r.h)
+            if first { ui.canvas.move_to(r.x + x, r.y + y) } else { ui.canvas.line_to(r.x + x, r.y + y) }
+            first = false
+            x = x + 2.0f32
+        }
+        if pass == 0u32 {
+            ui.canvas.line_to(r.x + r.w, r.y + r.h)
+            ui.canvas.line_to(r.x, r.y + r.h)
+            ui.canvas.close_path()
+            ui.canvas.fill_path_solid(fade(color, 0.3f32))
+        } else {
+            ui.canvas.stroke_path(color, 1.5f32, true)
+        }
+        pass = pass + 1u32
+    }
+    if live && dslot(ui, ty, 3u64) >= 10.0f32 {
+        // d3 = the running cutoff (CUTOFF CV and V/OCT tracking included): a tick on the frequency axis
+        let x = blood_dsp_core.math.clamp_f32(std.f32.log10(dslot(ui, ty, 3u64) / 20.0f32) / 3.0f32, 0.0f32, 1.0f32) * r.w
+        ui.canvas.line(r.x + x, r.y + r.h - 7.0f32, r.x + x, r.y + r.h - 1.5f32, color, 1.5f32)
+    }
+    let cut = ks(ui, ty, example.rack.tables.VE_K_CUT)
+    draw_display_text(mut ui.canvas, r, ktext(ui, ty, example.rack.tables.VE_K_MODE), "CUT ${cut}", color)
+}
+
+/// Widths of the attack, decay and release stages as fractions of the display: they share 75 %
+/// in proportion to their times, each at least 4 % (the sustain plateau takes the other 25 %).
+priv fn adsr_widths(ta: f32, td: f32, tr: f32) -> (f32, f32, f32) {
+    let sum = ta + td + tr
+    let a = 0.75f32 * ta / sum
+    let d = 0.75f32 * td / sum
+    let r = 0.75f32 * tr / sum
+    let pass = 0u32
+    while pass < 3u32 {
+        // raise the stages below the minimum and take the difference from the ones above it
+        let short = (if a < 0.04f32 { 0.04f32 - a } else { 0.0f32 }) + (if d < 0.04f32 { 0.04f32 - d } else { 0.0f32 }) + (if r < 0.04f32 { 0.04f32 - r } else { 0.0f32 })
+        if short <= 0.0f32 { break }
+        let room = (if a > 0.04f32 { a - 0.04f32 } else { 0.0f32 }) + (if d > 0.04f32 { d - 0.04f32 } else { 0.0f32 }) + (if r > 0.04f32 { r - 0.04f32 } else { 0.0f32 })
+        let k = if room > 0.0f32 { short / room } else { 0.0f32 }
+        a = if a < 0.04f32 { 0.04f32 } else { a - (a - 0.04f32) * k }
+        d = if d < 0.04f32 { 0.04f32 } else { d - (d - 0.04f32) * k }
+        r = if r < 0.04f32 { 0.04f32 } else { r - (r - 0.04f32) * k }
+        pass = pass + 1u32
+    }
+    (a, d, r)
+}
+
+/// ADSR. Gold. The envelope shape from the current knob values (not the running output):
+/// attack, decay, a sustain plateau of 25 % and release, drawn with the CURVE and scaled by
+/// LEVEL, the area under it filled at 30 %. T1 the speed. Live: a dot at the running stage and phase.
+priv fn render_ox(mut ui: RackUiState, telem: example.rack.engine.Telemetry, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_OX
+    let color = col_display(1u32)
+    let spd = ks(ui, ty, example.rack.tables.OX_K_SPD)
+    let t0 = if spd == 0i64 { 0.0005f32 } else if spd == 1i64 { 0.002f32 } else { 0.010f32 }
+    let ta = t0 * std.f32.pow(2000.0f32, ku(ui, ty, example.rack.tables.OX_K_ATK))
+    let tdec = t0 * std.f32.pow(2000.0f32, ku(ui, ty, example.rack.tables.OX_K_DEC))
+    let tr = t0 * std.f32.pow(2000.0f32, ku(ui, ty, example.rack.tables.OX_K_REL))
+    let sl = ku(ui, ty, example.rack.tables.OX_K_SUS)
+    let lv = ku(ui, ty, example.rack.tables.OX_K_LEVEL)
+    let k = 6.0f32 * kv(ui, ty, example.rack.tables.OX_K_CURVE) / 100.0f32
+    let (wa, wd, wr) = adsr_widths(ta, tdec, tr)
+    let x0 = r.x + 3.0f32
+    let span = r.w - 6.0f32
+    let base = r.y + 50.0f32
+    let height = 31.0f32
+    // stage boundaries as fractions of the width: attack, decay, plateau, release
+    let b1 = wa
+    let b2 = wa + wd
+    let b3 = wa + wd + 0.25f32
+    let steps = 96u64
+    let pass = 0u32
+    while pass < 2u32 {
+        ui.canvas.begin_path()
+        let i = 0u64
+        while i <= steps {
+            let u = i.to_f32() / steps.to_f32()
+            let e = adsr_value(u, b1, b2, b3, sl, k)
+            let x = x0 + u * span
+            let y = base - e * lv * height
+            if i == 0u64 { ui.canvas.move_to(x, y) } else { ui.canvas.line_to(x, y) }
+            i = i + 1u64
+        }
+        if pass == 0u32 {
+            ui.canvas.line_to(x0 + span, base)
+            ui.canvas.line_to(x0, base)
+            ui.canvas.close_path()
+            ui.canvas.fill_path_solid(fade(color, 0.3f32))
+        } else {
+            ui.canvas.stroke_path(color, 1.5f32, true)
+        }
+        pass = pass + 1u32
+    }
+    if live {
+        // d0 = stage (0 idle, 1 attack, 2 decay, 3 sustain, 4 release), d1 = stage phase 0 … 1
+        let st = dslot(ui, ty, 0u64).to_i64()
+        let p = blood_dsp_core.math.clamp_f32(dslot(ui, ty, 1u64), 0.0f32, 1.0f32)
+        if st >= 1i64 && st <= 4i64 {
+            let u = if st == 1i64 { b1 * p } else if st == 2i64 { b1 + (b2 - b1) * p } else if st == 3i64 { (b2 + b3) * 0.5f32 } else { b3 + (1.0f32 - b3) * p }
+            plot_marker(mut ui.canvas, x0 + u * span, base - adsr_value(u, b1, b2, b3, sl, k) * lv * height, color)
+        }
+    }
+    draw_display_text(mut ui.canvas, r, ktext(ui, ty, example.rack.tables.OX_K_SPD), "", color)
+}
+
+/// Envelope value at fraction `u` of the picture.
+priv fn adsr_value(u: f32, b1: f32, b2: f32, b3: f32, sl: f32, k: f32) -> f32 {
+    if u < b1 { return curve_shape(u / b1, k) }
+    if u < b2 { return sl + (1.0f32 - sl) * (1.0f32 - curve_shape((u - b1) / (b2 - b1), k)) }
+    if u < b3 { return sl }
+    sl * (1.0f32 - curve_shape((u - b3) / (1.0f32 - b3), k))
+}
+
+/// LFO waveform w at read phase q (TIDE algorithm steps 4 and 5).
+priv fn lfo_wave(q: f32, shape_u: f32) -> f32 {
+    let sh = std.f32.min(3.0f32 * shape_u, 2.999f32)
+    let n = std.f32.floor(sh)
+    let t = sh - n
+    let w0 = std.f32.sin(TAU * q)
+    let w1 = 1.0f32 - 4.0f32 * std.f32.abs(fr(q + 0.25f32) - 0.5f32)
+    let w2 = 1.0f32 - 2.0f32 * q
+    let w3 = if q < 0.5f32 { 1.0f32 } else { -1.0f32 }
+    if n < 0.5f32 { return (1.0f32 - t) * w0 + t * w1 }
+    if n < 1.5f32 { return (1.0f32 - t) * w1 + t * w2 }
+    (1.0f32 - t) * w2 + t * w3
+}
+
+/// LFO. Blue. T1 the knob rate in Hz. One cycle of the current waveform over q = 0 … 1 from
+/// SHAPE, DEPTH and PHASE (a static picture). Live: a marker at the running phase.
+priv fn render_ti(mut ui: RackUiState, telem: example.rack.engine.Telemetry, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_TI
+    let color = col_display(2u32)
+    let sh = ku(ui, ty, example.rack.tables.TI_K_SHAPE)
+    let dp = ku(ui, ty, example.rack.tables.TI_K_DEPTH)
+    let po = kv(ui, ty, example.rack.tables.TI_K_PHASE) / 360.0f32
+    let a = [0.0f32; 160]
+    let i = 0u64
+    while i < SIM_N {
+        a[i] = dp * lfo_wave(fr(i.to_f32() / (SIM_NF - 1.0f32) * 0.9999f32 + po), sh)
+        i = i + 1u64
+    }
+    plot_samples(mut ui.canvas, r, a, 17.0f32, r.h - 4.0f32, color, false)
+    if live {
+        // d0 = running phase φ, 0 … 1
+        let phi = fr(dslot(ui, ty, 0u64))
+        let mid = r.y + (17.0f32 + r.h - 4.0f32) * 0.5f32
+        let amp = (r.h - 21.0f32) * 0.5f32
+        plot_marker(mut ui.canvas, r.x + 3.0f32 + phi * (r.w - 6.0f32), mid - clamp1(dp * lfo_wave(fr(phi + po), sh)) * amp, color)
+    }
+    draw_display_text(mut ui.canvas, r, ktext(ui, ty, example.rack.tables.TI_K_RATE), "", color)
+}
+
+/// RANDOM SEQ's register and loop length: the running ones (d0, d1) once audio has run, the
+/// panel's before.
+priv fn mu_state(ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry, live: bool) -> (u64, u64) {
+    let ty = example.rack.tables.M_MU
+    let n_knob = ks(ui, ty, example.rack.tables.MU_K_STEPS).to_u64()
+    if !live { return (mu_panel_register(ui, patch), n_knob) }
+    let n = std.f32.round(dslot(ui, ty, 1u64)).to_u64()
+    (blood_dsp_core.math.clamp_f32(dslot(ui, ty, 0u64), 0.0f32, 65535.0f32).to_u64(), if n >= 2u64 && n <= 16u64 { n } else { n_knob })
+}
+
+/// RANDOM SEQ. Gold. T1 "LOOP <n>", T2 LOCKED / DRIFTING / RANDOM. n bars: bar i is the
+/// register value i clocks from now; all filled at 30 %, bar 0 (the current value) outlined.
+priv fn render_mu(mut ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_MU
+    let color = col_display(1u32)
+    let (reg, n) = mu_state(ui, patch, telem, live)
+    let h = [0.0f32; 16]
+    let i = 0u64
+    while i < n && i < 16u64 {
+        h[i] = mu_value(reg, n, i).to_f32() / 255.0f32
+        i = i + 1u64
+    }
+    plot_bars(mut ui.canvas, r, n, h, 1u32, 0u32, color)
+    let chance = ks(ui, ty, example.rack.tables.MU_K_CHANCE)
+    let t2 = if chance == 0i64 { "LOCKED" } else if chance > 60i64 { "RANDOM" } else { "DRIFTING" }
+    draw_display_text(mut ui.canvas, r, "LOOP ${n}", t2, color)
+}
+
+/// 8 STEP. Gold. T1 "8 STEPS". Eight bars: height from the step's pitch, filled at 30 %; the
+/// steps whose gate switch is on are outlined. Live: the active step is filled at 100 %.
+priv fn render_sq(mut ui: RackUiState, telem: example.rack.engine.Telemetry, r: blood_dsp_ui.scene.Rect, live: bool) {
+    let ty = example.rack.tables.M_SQ
+    let color = col_display(1u32)
+    let h = [0.0f32; 16]
+    let gates = 0u32
+    let i = 0u64
+    while i < 8u64 {
+        h[i] = kv(ui, ty, example.rack.tables.SQ_K_P1 + i) / 24.0f32
+        if ks(ui, ty, example.rack.tables.SQ_K_G0 + i) != 0i64 { gates = gates | (1u32 << i.to_u32()) }
+        i = i + 1u64
+    }
+    // d0 = active step a, 0 … 7
+    let active = if live { 1u32 << (dslot(ui, ty, 0u64).to_u32() & 7u32) } else { 0u32 }
+    plot_bars(mut ui.canvas, r, 8u64, h, gates, active, color)
+    draw_display_text(mut ui.canvas, r, "8 STEPS", "", color)
+}
+
+/// MOD HUB. Blue. T1 "x4 SYNC". Four traces stacked top to bottom, one per output, each in
+/// its own band of 7 px: window 4.0 s, ±5 V per band.
+priv fn render_mh(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let ty = example.rack.tables.M_MH
+    let color = col_display(2u32)
+    let rate = if telem.trace_rate > 1000.0f32 { telem.trace_rate } else { 48000.0f32 }
+    let n = 0u64
+    while n < 4u64 {
+        let y0 = 15.0f32 + 9.0f32 * n.to_f32()
+        if live {
+            let band = rect(r.x + 3.0f32, r.y + y0, r.w - 6.0f32, 7.0f32)
+            plot_trace(mut ui.canvas, tb, example.rack.tables.MOD_TRACE0[ty].to_u64() + n, band, dpos(ui, ty), (4.0f32 * rate).to_u64(), -5.0f32, 5.0f32, color)
+        } else {
+            let a = sim_sig(mut ui, patch, telem, example.rack.tables.MOD_OUT0[ty].to_u64() + n)
+            plot_samples(mut ui.canvas, r, a, y0, y0 + 7.0f32, color, false)
+        }
+        n = n + 1u64
+    }
+    draw_display_text(mut ui.canvas, r, "x4 SYNC", "", color)
+}
+
+/// SCOPE OUT oscilloscope (376 × 150): grid of one centre line, two lines at ± half scale and
+/// seven vertical divisions; the trace of algorithm step 7; T1 signal path, T2 "<TIME>x <note>".
+priv fn render_scope(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let dr = example.rack.tables.M_DR
+    let color = col_display(0u32)
+    let grid = col_grid()
+    ui.canvas.line(r.x, r.y + 84.5f32, r.x + r.w, r.y + 84.5f32, grid, 1.0f32)
+    ui.canvas.line(r.x, r.y + 51.5f32, r.x + r.w, r.y + 51.5f32, grid, 1.0f32)
+    ui.canvas.line(r.x, r.y + 117.5f32, r.x + r.w, r.y + 117.5f32, grid, 1.0f32)
+    let gx = 47.0f32
+    while gx < r.w {
+        ui.canvas.line(r.x + gx + 0.5f32, r.y + 18.0f32, r.x + gx + 0.5f32, r.y + r.h, grid, 1.0f32)
+        gx = gx + 47.0f32
+    }
+
+    let c0 = example.rack.tables.MOD_CTL0[dr].to_u64()
+    let time = ctl_value(ui, c0 + example.rack.tables.DR_K_TIME)
+    let gain = ctl_value(ui, c0 + example.rack.tables.DR_K_GAIN).to_f32() / 100.0f32
+    // reference note: PULSE's note and OCTAVE; C3 (130.813 Hz) when PULSE is not mounted
+    let pu = example.rack.tables.M_PU
+    let has_pu = patch.is_mounted(pu)
+    let note = if has_pu { telem.slot(pu, 0u64).to_i32() } else { 48i32 }   // not latched: it changes only with a note
+    let i0 = example.rack.tables.MOD_IN0[dr].to_u64()
+    let probe = patch.cable_into(i0 + example.rack.tables.DR_IN_PROBE).is_some()
+    let any = probe
+        || patch.cable_into(i0 + example.rack.tables.DR_IN_INL).is_some()
+        || patch.cable_into(i0 + example.rack.tables.DR_IN_INR).is_some()
+    if live {
+        let rate = if telem.trace_rate > 1000.0f32 { telem.trace_rate } else { 48000.0f32 }
+        let oct = if has_pu { ctl_value(ui, example.rack.tables.MOD_CTL0[pu].to_u64() + example.rack.tables.PU_K_OCT) } else { 0.0 }
+        let fref = example.rack.dsp.pitch_hz((note - 60i32).to_f64() / 12.0 + oct)
+        let window = blood_dsp_core.math.clamp_f64(time / fref, 0.0, 1.0).to_f32()
+        let n = (window * rate).to_u64()
+        let ring = example.rack.tables.MOD_TRACE0[dr].to_u64()
+        let end = scope_window_end(tb, ring, dpos(ui, dr), n)
+        // full display height = ±10 V at SCOPE 100 %
+        let span = if gain > 0.001f32 { 10.0f32 / gain } else { 1.0e6f32 }
+        let plot = rect(r.x + 3.0f32, r.y + 20.0f32, r.w - 6.0f32, r.h - 24.0f32)
+        plot_trace(mut ui.canvas, tb, ring, plot, end, n, -span, span, color)
+    } else {
+        let a = scope_model(mut ui, patch, telem)
+        let i = 0u64
+        while i < SIM_N {
+            a[i] = a[i] * gain
+            i = i + 1u64
+        }
+        plot_samples(mut ui.canvas, r, a, 20.0f32, r.h - 4.0f32, color, false)
+    }
+
+    if ui.chain_rev != patch.rev {
+        ui.chain_text = signal_chain(patch)
+        ui.chain_rev = patch.rev
+    }
+    let t1 = if !any { "NO SIGNAL" } else if probe { "PROBE: ${ui.chain_text}" } else { ui.chain_text.clone() }
+    let times = std.f64.round(time).to_i64()
+    let t2 = "${times}x ${example.rack.note_name(note)}"
+    draw_display_text(mut ui.canvas, r, t1, t2, color)
+}
+
+/// What the schematic model sends to the scope: PROBE wins over the stereo pair.
+priv fn scope_model(mut ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry) -> [f32; 160] {
+    let dr = example.rack.tables.M_DR
+    let (hp, pr) = sim_in(mut ui, patch, telem, dr, example.rack.tables.DR_IN_PROBE)
+    if hp { return pr }
+    let (hl, l) = sim_in(mut ui, patch, telem, dr, example.rack.tables.DR_IN_INL)
+    let (hr, rr) = sim_in(mut ui, patch, telem, dr, example.rack.tables.DR_IN_INR)
+    let o = [0.0f32; 160]
+    if !hl && !hr { return o }
+    let div = if hl && hr { 2.0f32 } else { 1.0f32 }
+    let i = 0u64
+    while i < SIM_N {
+        o[i] = ((if hl { l[i] } else { 0.0f32 }) + (if hr { rr[i] } else { 0.0f32 })) / div
+        i = i + 1u64
+    }
+    o
+}
+
+/// SCOPE OUT level meter (200 × 46): 20 segments, segment i lit at −60 + 3 · i dBFS RMS;
+/// gold, red when more than 16 are lit. T1 MUTED / LEVEL, T2 "<level>%".
+priv fn render_meter(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    r: blood_dsp_ui.scene.Rect,
+    live: bool,
+) {
+    let dr = example.rack.tables.M_DR
+    draw_glass(mut ui.canvas, r)
+    let c0 = example.rack.tables.MOD_CTL0[dr].to_u64()
+    let muted = ctl_value(ui, c0 + example.rack.tables.DR_K_MUTE) >= 0.5
+    let level = ctl_value(ui, c0 + example.rack.tables.DR_K_LEVEL)
+    let lit = 0u32
+    if live {
+        let ms = dslot(ui, dr, 0u64).to_f64()
+        let db = 10.0 * std.f64.log10(if ms > 1.0e-12 { ms } else { 1.0e-12 })
+        let i = 1u32
+        while i <= 20u32 {
+            if db >= -60.0 + 3.0 * i.to_f64() { lit = i }
+            i = i + 1u32
+        }
+    } else if !muted {
+        // the mock-up's meter: round(rms of the scope window · level · 30), at most 20
+        let a = scope_model(mut ui, patch, telem)
+        let sum = 0.0f32
+        let i = 0u64
+        while i < SIM_N {
+            sum = sum + a[i] * a[i]
+            i = i + 1u64
+        }
+        let v = std.f32.round(std.f32.sqrt(sum / SIM_NF) * level.to_f32() / 100.0f32 * 30.0f32)
+        lit = if v > 20.0f32 { 20u32 } else if v < 0.0f32 { 0u32 } else { v.to_u32() }
+    }
+    let color = col_display(if lit > 16u32 { 0u32 } else { 1u32 })
+    let s = 0u32
+    while s < 20u32 {
+        let seg = rect(r.x + 5.0f32 + s.to_f32() * 9.6f32, r.y + 20.0f32, 7.0f32, 20.0f32)
+        if s < lit {
+            ui.canvas.fill_rrect(seg, color, 0.0f32)
+        } else {
+            ui.canvas.stroke_rrect(seg.inset(0.5f32), col_grid(), 0.0f32, 1.0f32)
+        }
+        s = s + 1u32
+    }
+    draw_display_text(mut ui.canvas, r, if muted { "MUTED" } else { "LEVEL" }, "${std.f64.round(level).to_i64()}%", color)
+}
+
+// ============================================================================
+// Dispatch
+// ============================================================================
+
+priv fn render_display(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+    ty: u64,
+    o: example.rack.layout.Pt,
+) {
+    if example.rack.layout.display_count(ty) == 0u64 { return }
+    let r = example.rack.layout.display_rect(ty, o, 0u64)
+    let live = ui.sim.live && display_is_live(ty)
+    draw_glass(mut ui.canvas, r)
+    ui.canvas.save()
+    ui.canvas.clip_rrect(r.inset(1.5f32), 2.5f32)
+    if ty == example.rack.tables.M_PU {
+        render_pu(mut ui, patch, telem, tb, r, live)
+    } else if ty == example.rack.tables.M_AR {
+        render_ar(mut ui, patch, telem, tb, r, live)
+    } else if ty == example.rack.tables.M_VE {
+        render_ve(mut ui, telem, r, live)
+    } else if ty == example.rack.tables.M_OX {
+        render_ox(mut ui, telem, r, live)
+    } else if ty == example.rack.tables.M_TI {
+        render_ti(mut ui, telem, r, live)
+    } else if ty == example.rack.tables.M_MU {
+        render_mu(mut ui, patch, telem, r, live)
+    } else if ty == example.rack.tables.M_SQ {
+        render_sq(mut ui, telem, r, live)
+    } else if ty == example.rack.tables.M_MH {
+        render_mh(mut ui, patch, telem, tb, r, live)
+    } else if ty == example.rack.tables.M_DR {
+        render_scope(mut ui, patch, telem, tb, r, live)
+    } else if trace_display(ty).window > 0.0f32 {
+        render_trace_display(mut ui, patch, telem, tb, ty, r, live)
+    }
+    ui.canvas.restore()
+
+    if ty == example.rack.tables.M_DR {
+        render_meter(mut ui, patch, telem, example.rack.layout.display_rect(ty, o, 1u64), live)
+        let tag = example.rack.layout.drain_host_tag(o)
+        txt(
+            mut ui.canvas, tag.cx(), tag.y, 12.0f32, "TO HOST · STEREO", 9.0f32, col_text(),
+            blood_dsp_ui.canvas.FONT_CHAKRA_SEMIBOLD, blood_dsp_ui.canvas.ALIGN_CENTER, 0.1f32,
+        )
+    }
+}

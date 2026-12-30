@@ -1,0 +1,102 @@
+// DISPLAY mod=ti: d0=running phase φ before the PHASE offset, cycles, 0..1 (marker x = frac(d0 + K(ti.phase)/360)); d1=actual frequency incl. RATE CV and SLOW, Hz, 0.005..20; d2=current waveform value w, -1..1; d3=BI output, volts, -5..5; trace0=none (static picture: draw w(q) for q = 0..1 with example.rack.dsp.morph(frac(q + K(ti.phase)/360), u(ti.shape)) scaled by u(ti.depth)); trace1=none; text T1=0.05 · 400^(K(ti.rate)/100) with two decimals + "Hz" (knob only, no SLOW, no CV); T2=none
+namespace example.rack.mod_ti
+
+// LFO (TIDE) · low frequency osc
+// Slow oscillator that morphs between four shapes.
+//
+// Spec: docs/design/rack/modules-core.md § TIDE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ti_tests.blood`.
+//
+//   controls  TI_K_RATE 0..100 (0.05 · 400^r Hz), TI_K_SHAPE 0..100 (sine > triangle > falling saw
+//             > square), TI_K_DEPTH 0..100 %, TI_K_PHASE 0..360°, TI_K_SLOW toggle (× 0.1)
+//   inputs    TI_IN_RATE (r = clamp(u + V / 10, 0, 1)), TI_IN_RESET (rising edge: φ = 0)
+//   outputs   TI_OUT_UNI 10 · dp · (0.5 + 0.5 w), TI_OUT_BI 5 · dp · w
+//
+// The morph of Algorithm steps 4 and 5 is `example.rack.dsp.morph` (X5 is the same definition).
+
+priv const K_RATE: u64 = example.rack.tables.TI_K_RATE
+priv const K_SHAPE: u64 = example.rack.tables.TI_K_SHAPE
+priv const K_DEPTH: u64 = example.rack.tables.TI_K_DEPTH
+priv const K_PHASE: u64 = example.rack.tables.TI_K_PHASE
+priv const K_SLOW: u64 = example.rack.tables.TI_K_SLOW
+priv const IN_RATE: u64 = example.rack.tables.TI_IN_RATE
+priv const IN_RESET: u64 = example.rack.tables.TI_IN_RESET
+priv const OUT_UNI: u64 = example.rack.tables.TI_OUT_UNI
+priv const OUT_BI: u64 = example.rack.tables.TI_OUT_BI
+
+/// ln(400): 400^r = exp(LN_400 · r).
+priv const LN_400: f64 = 5.991464547107982
+
+pub struct State {
+    pub fs: f64
+    /// Running phase φ in [0, 1).
+    pub phi: f64
+    /// Frequency of the last sample in Hz (rate, CV and SLOW applied).
+    pub freq: f64
+    /// Waveform value w of the last sample.
+    pub w: f64
+    /// BI output of the last sample in volts.
+    pub bi: f64
+    reset_in: example.rack.dsp.Schmitt
+    // 0.05 · 400^r is recomputed only when r changes.
+    r_c: f64
+    f_c: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        phi: 0.0
+        freq: 0.0
+        w: 0.0
+        bi: 0.0
+        reset_in: example.rack.dsp.Schmitt.new()
+        r_c: -1.0
+        f_c: 0.05
+    }
+}
+
+/// Initial state of the spec: φ = 0, Schmitt state low. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.phi = 0.0
+    s.freq = 0.0
+    s.w = 0.0
+    s.bi = 0.0
+    s.reset_in = example.rack.dsp.Schmitt.new()
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Reset
+    if s.reset_in.update(io.v[IN_RESET].to_f64()) {
+        s.phi = 0.0
+    }
+    // 2. Rate
+    let r = example.rack.dsp.clamp(io.u[K_RATE].to_f64() + io.v[IN_RATE].to_f64() / 10.0, 0.0, 1.0)
+    if r != s.r_c {
+        s.r_c = r
+        s.f_c = 0.05 * std.f64.exp(LN_400 * r)
+    }
+    let f = if io.on(K_SLOW) { 0.1 * s.f_c } else { s.f_c }
+    // 3. Read phase
+    let q = example.rack.dsp.frac(s.phi + io.k[K_PHASE].to_f64() / 360.0)
+    // 4, 5. Waveforms and morph
+    let w = example.rack.dsp.morph(q, io.u[K_SHAPE].to_f64())
+    // 6. Outputs
+    let dp = io.u[K_DEPTH].to_f64()
+    let bi = 5.0 * dp * w
+    io.o[OUT_BI] = bi.to_f32()
+    io.o[OUT_UNI] = (10.0 * dp * (0.5 + 0.5 * w)).to_f32()
+    s.freq = f
+    s.w = w
+    s.bi = bi
+    // 7. Advance
+    s.phi = example.rack.dsp.frac(s.phi + f / s.fs)
+}
+
+/// Display state for the UI (see the DISPLAY line at the top of this file). RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.phi.to_f32(), s.freq.to_f32(), s.w.to_f32(), s.bi.to_f32()]
+}

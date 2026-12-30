@@ -1,0 +1,280 @@
+namespace example.rack.mod_ef_tests
+
+// ENV FOLLOW (STETHO) against docs/design/rack/modules-extended.md § STETHO.
+
+priv const EF: u64 = example.rack.tables.M_EF
+priv const IN: u64 = example.rack.tables.EF_IN_IN
+priv const ENV: u64 = example.rack.tables.EF_OUT_ENV
+priv const INV: u64 = example.rack.tables.EF_OUT_INV
+priv const GATE: u64 = example.rack.tables.EF_OUT_GATE
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, EF, i, v)
+}
+
+priv fn run(mut s: example.rack.mod_ef.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+/// Io with unity input gain (0 dB is at u = 1/3) and the fastest rise and fall.
+priv fn io_unity_fast() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(EF)
+    setk(mut io, example.rack.tables.EF_K_GAIN, 100.0f32 / 3.0f32)
+    setk(mut io, example.rack.tables.EF_K_RISE, 0.0f32)
+    setk(mut io, example.rack.tables.EF_K_FALL, 0.0f32)
+    io
+}
+
+test "ef_nothing_patched_is_0_v_with_the_gate_low" {
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = example.rack.testkit.default_io(EF)
+    run(mut s, mut io, 100u64)
+    assert io.o[ENV] == 0.0f32 && io.o[INV] == 0.0f32 && io.o[GATE] == 0.0f32
+    assert io.trace[0] == 0.0f32
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32
+    assert near(d[2], 3.0, 1.0e-6)                                   // THRESH 30 % = 3.0 V
+}
+
+test "ef_dc_5_v_at_gain_50_gives_a_10_v_envelope_and_minus_10_v_at_inv" {
+    // GAIN 50: −12 + 36 · 0.5 = +6 dB; 5 V · 10^(6/20) = 9.976 V. Full-wave: −5 V gives the same.
+    let want = 5.0 * std.f64.pow(10.0, 6.0 / 20.0)
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = example.rack.testkit.default_io(EF)
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    run(mut s, mut io, 4800u64)
+    assert near(io.o[ENV], want, 1.0e-5)
+    assert near(io.o[ENV], 9.976, 1.0e-3)
+    assert io.o[INV] == -io.o[ENV]
+    assert io.o[GATE] == 10.0f32
+    assert io.trace[0] == io.o[ENV]
+    let neg = example.rack.mod_ef.State.new(FS)
+    example.rack.testkit.patch_in(mut io, IN, -5.0f32)
+    run(mut neg, mut io, 4800u64)
+    assert near(io.o[ENV], want, 1.0e-5)
+}
+
+test "ef_gain_is_minus_12_to_plus_24_db_and_the_rectifier_is_limited_to_10_v" {
+    let io = example.rack.testkit.default_io(EF)
+    example.rack.testkit.patch_in(mut io, IN, 1.0f32)
+    setk(mut io, example.rack.tables.EF_K_GAIN, 0.0f32)
+    let a = example.rack.mod_ef.State.new(FS)
+    run(mut a, mut io, 9600u64)
+    assert near(io.o[ENV], std.f64.pow(10.0, -12.0 / 20.0), 1.0e-6)   // 0.2512 V
+    setk(mut io, example.rack.tables.EF_K_GAIN, 75.0f32)
+    let b = example.rack.mod_ef.State.new(FS)
+    run(mut b, mut io, 9600u64)
+    assert near(io.o[ENV], std.f64.pow(10.0, 15.0 / 20.0), 1.0e-5)    // +15 dB = 5.623 V
+    // GAIN 100 = +24 dB: 1 V would give 15.85 V; the clamp holds the envelope at exactly 10 V
+    setk(mut io, example.rack.tables.EF_K_GAIN, 100.0f32)
+    let c = example.rack.mod_ef.State.new(FS)
+    run(mut c, mut io, 9600u64)
+    assert near(io.o[ENV], 10.0, 1.0e-6)
+    assert io.o[ENV] <= 10.0f32 && io.o[INV] >= -10.0f32
+}
+
+test "ef_rise_is_a_one_pole_with_tau_0_0005_times_400_pow_u" {
+    // unity gain, 4 V step: e[n] = 4 · (1 − (1 − ar)^n), ar = 1 − exp(−1 / (τr · fs))
+    let us: [f32; 3] = [0.0f32, 10.0f32, 100.0f32]
+    let taus: [f64; 3] = [0.0005, 0.0005 * std.f64.pow(400.0, 0.1), 0.2]
+    assert example.rack.testkit.approx(taus[1], 0.00091, 1.0e-5)       // default 0.91 ms
+    let k = 0u64
+    while k < 3u64 {
+        let s = example.rack.mod_ef.State.new(FS)
+        let io = io_unity_fast()
+        setk(mut io, example.rack.tables.EF_K_RISE, us[k])
+        example.rack.testkit.patch_in(mut io, IN, 4.0f32)
+        let ar = 1.0 - std.f64.exp(-1.0 / (taus[k] * FS))
+        s.step(mut io)
+        assert example.rack.testkit.approx(s.e, 4.0 * ar, 1.0e-6)
+        let n = std.f64.floor(taus[k] * FS).to_u64() + 10u64
+        run(mut s, mut io, n - 1u64)
+        assert example.rack.testkit.approx(s.e, 4.0 * (1.0 - std.f64.pow(1.0 - ar, n.to_f64())), 1.0e-5)
+        // after about one time constant the envelope is at 63 % of the step
+        assert s.e > 4.0 * 0.62 && s.e < 4.0 * 0.80
+        k = k + 1u64
+    }
+}
+
+test "ef_fall_is_a_one_pole_with_tau_0_005_times_400_pow_u" {
+    let us: [f32; 3] = [0.0f32, 50.0f32, 100.0f32]
+    let taus: [f64; 3] = [0.005, 0.1, 2.0]
+    let k = 0u64
+    while k < 3u64 {
+        let s = example.rack.mod_ef.State.new(FS)
+        let io = io_unity_fast()
+        setk(mut io, example.rack.tables.EF_K_FALL, us[k])
+        example.rack.testkit.patch_in(mut io, IN, 8.0f32)
+        run(mut s, mut io, 2000u64)
+        let e0 = s.e
+        assert example.rack.testkit.approx(e0, 8.0, 1.0e-5)
+        example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+        // one time constant later the envelope is at e0 / e
+        let n = (taus[k] * FS).to_u64()
+        run(mut s, mut io, n)
+        assert example.rack.testkit.approx(s.e, e0 * std.f64.exp(-1.0), 1.0e-4)
+        k = k + 1u64
+    }
+}
+
+test "ef_rise_and_fall_are_separate_branches" {
+    // slow rise, fast fall: the rising branch must use τr and the falling branch τf
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = io_unity_fast()
+    setk(mut io, example.rack.tables.EF_K_RISE, 100.0f32)             // 200 ms
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    run(mut s, mut io, 480u64)                                        // 10 ms: 5 · (1 − e^−0.05) = 0.2439
+    assert example.rack.testkit.approx(s.e, 5.0 * (1.0 - std.f64.exp(-0.05)), 1.0e-4)
+    let e0 = s.e
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    run(mut s, mut io, 240u64)                                        // 5 ms = one fall time constant
+    assert example.rack.testkit.approx(s.e, e0 * std.f64.exp(-1.0), 1.0e-5)
+}
+
+test "ef_gate_turns_on_above_vth_and_off_below_0_7_vth" {
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = io_unity_fast()                                          // THRESH 30 %: Vth = 3.0 V, off below 2.1 V
+    let levels: [f32; 8] = [2.9f32, 3.1f32, 2.5f32, 2.15f32, 2.05f32, 2.5f32, 2.95f32, 3.05f32]
+    let gates: [bool; 8] = [false, true, true, true, false, false, false, true]
+    let k = 0u64
+    while k < 8u64 {
+        example.rack.testkit.patch_in(mut io, IN, levels[k])
+        run(mut s, mut io, 4800u64)
+        assert near(io.o[ENV], levels[k].to_f64(), 1.0e-4)
+        assert (io.o[GATE] == 10.0f32) == gates[k]
+        assert (io.o[GATE] == 0.0f32) == !gates[k]
+        assert (s.display()[1] == 1.0f32) == gates[k]
+        k = k + 1u64
+    }
+    // THRESH 80 %: Vth = 8 V, off below 5.6 V
+    setk(mut io, example.rack.tables.EF_K_TH, 80.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 7.9f32)
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 0.0f32
+    example.rack.testkit.patch_in(mut io, IN, 8.1f32)
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 10.0f32
+    example.rack.testkit.patch_in(mut io, IN, 5.7f32)
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 10.0f32
+    example.rack.testkit.patch_in(mut io, IN, 5.5f32)
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 0.0f32
+}
+
+test "ef_thresh_0_uses_a_0_05_v_floor" {
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = io_unity_fast()
+    setk(mut io, example.rack.tables.EF_K_TH, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 0.04f32)                // below the floor
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 0.0f32
+    assert near(s.display()[2], 0.05, 1.0e-7)
+    example.rack.testkit.patch_in(mut io, IN, 0.06f32)
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 10.0f32
+    example.rack.testkit.patch_in(mut io, IN, 0.04f32)                // 0.035 … 0.05: hysteresis holds
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 10.0f32
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)                 // silence: low
+    run(mut s, mut io, 4800u64)
+    assert io.o[GATE] == 0.0f32
+}
+
+/// Peak-to-peak ripple of the envelope of a 5 V sine at `hz` in steady state.
+priv fn ripple(fall: f32, hz: f64) -> (f64, f64) {
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = example.rack.testkit.default_io(EF)
+    setk(mut io, example.rack.tables.EF_K_FALL, fall)
+    let lo = 100.0
+    let hi = -100.0
+    let i = 0u64
+    while i < 480000u64 {
+        let x = 5.0 * std.f64.sin(example.rack.dsp.TAU * hz * i.to_f64() / FS)
+        example.rack.testkit.patch_in(mut io, IN, x.to_f32())
+        s.step(mut io)
+        if i >= 470400u64 {                                            // the last 0.2 s
+            if s.e < lo { lo = s.e }
+            if s.e > hi { hi = s.e }
+        }
+        i = i + 1u64
+    }
+    (lo, hi)
+}
+
+test "ef_sine_ripple_shrinks_as_fall_is_raised" {
+    let (lo0, hi0) = ripple(0.0f32, 50.0)
+    let (lo50, hi50) = ripple(50.0f32, 50.0)
+    let (lo100, hi100) = ripple(100.0f32, 50.0)
+    // FALL at minimum (5 ms) against a 10 ms half-period: the envelope swings 5.75 … 9.63 V
+    assert hi0 > 9.5 && hi0 < 9.8 && lo0 > 5.5 && lo0 < 6.0
+    // FALL 50 (100 ms): about 10 % ripple; FALL 100 (2 s): under 1 %
+    assert hi50 - lo50 < 1.2 && hi50 - lo50 > 0.3
+    assert hi100 - lo100 < 0.08
+    assert hi0 - lo0 > hi50 - lo50 && hi50 - lo50 > hi100 - lo100
+    assert lo100 > 9.0
+}
+
+/// Number of gate changes in the last 0.2 s of a 1 s, 5 V, 50 Hz sine with FALL at minimum.
+priv fn gate_toggles(thresh: f32) -> u32 {
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = example.rack.testkit.default_io(EF)
+    setk(mut io, example.rack.tables.EF_K_FALL, 0.0f32)
+    setk(mut io, example.rack.tables.EF_K_TH, thresh)
+    let n = 0u32
+    let prev = false
+    let i = 0u64
+    while i < 48000u64 {
+        let x = 5.0 * std.f64.sin(example.rack.dsp.TAU * 50.0 * i.to_f64() / FS)
+        example.rack.testkit.patch_in(mut io, IN, x.to_f32())
+        s.step(mut io)
+        if i >= 38400u64 && s.gt != prev { n = n + 1u32 }
+        prev = s.gt
+        i = i + 1u64
+    }
+    n
+}
+
+test "ef_fall_at_minimum_lets_a_50_hz_ripple_toggle_the_gate_when_thresh_is_inside_the_ripple" {
+    // The ripple is 5.75 … 9.63 V. THRESH 90 % (on above 9.0 V, off below 6.3 V) lies inside it:
+    // the gate toggles twice per half-wave (100 Hz · 0.2 s · 2 = 40 changes). At the default
+    // THRESH 30 % (off below 2.1 V) the envelope never falls far enough: the gate stays high.
+    assert gate_toggles(90.0f32) == 40u32
+    assert gate_toggles(30.0f32) == 0u32
+}
+
+test "ef_extreme_settings_stay_finite_and_inside_0_to_10_v" {
+    let s = example.rack.mod_ef.State.new(FS)
+    let io = example.rack.testkit.default_io(EF)
+    let rng = example.rack.dsp.Rng.new(7u32)
+    let combo = 0u32
+    while combo < 16u32 {
+        setk(mut io, example.rack.tables.EF_K_GAIN, if (combo & 1u32) == 0u32 { 0.0f32 } else { 100.0f32 })
+        setk(mut io, example.rack.tables.EF_K_TH, if (combo & 2u32) == 0u32 { 0.0f32 } else { 100.0f32 })
+        setk(mut io, example.rack.tables.EF_K_RISE, if (combo & 4u32) == 0u32 { 0.0f32 } else { 100.0f32 })
+        setk(mut io, example.rack.tables.EF_K_FALL, if (combo & 8u32) == 0u32 { 0.0f32 } else { 100.0f32 })
+        let i = 0u32
+        while i < 2000u32 {
+            example.rack.testkit.patch_in(mut io, IN, (12.0 * rng.rnd2()).to_f32())
+            s.step(mut io)
+            assert example.rack.testkit.is_finite(io.o[ENV])
+            assert io.o[ENV] >= 0.0f32 && io.o[ENV] <= 10.0f32
+            assert io.o[INV] == -io.o[ENV]
+            assert io.o[GATE] == 0.0f32 || io.o[GATE] == 10.0f32
+            i = i + 1u32
+        }
+        combo = combo + 1u32
+    }
+    // reset returns to the initial state
+    s.reset(1u32)
+    assert s.e == 0.0 && !s.gt
+}

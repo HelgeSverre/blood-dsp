@@ -1,0 +1,284 @@
+namespace example.rack.rack_tests
+
+// Shared / audio pair: parameters, plan hand-over, telemetry, traces and the state payload.
+
+priv fn out_of(full: str) -> u64 {
+    match example.rack.patch.find_output(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn in_of(full: str) -> u64 {
+    match example.rack.patch.find_input(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn param_of(full: str) -> u32 {
+    match example.rack.patch.find_param(full) { .Some(i) => i, .None => 9999u32 }
+}
+
+priv fn plain(s: example.rack.RackShared, id: u32) -> f64 {
+    match s.get_param_plain(id) { .Some(v) => v, .None => -9999.0 }
+}
+
+/// The real audio path of one host block: parameter and plan sync, per-sample engine tick with
+/// trace capture, telemetry publish. Must not allocate or copy buffers.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_block_budget0(mut a: example.rack.RackAudio, frames: u32) -> (f32, bool) {
+    a.begin_block()
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u32
+    while i < frames {
+        let (l, r) = a.tick()
+        if !example.rack.testkit.is_finite(l) || !example.rack.testkit.is_finite(r) { ok = false }
+        if std.f32.abs(l) > 1.0f32 || std.f32.abs(r) > 1.0f32 { ok = false }
+        if std.f32.abs(l) > peak { peak = std.f32.abs(l) }
+        i = i + 1u32
+    }
+    a.end_block(frames)
+    (peak, ok)
+}
+
+test "rack_budget0_full_audio_path_with_a_patched_rack" {
+    let (shared, audio) = example.rack.create_pair()
+    audio.engine.prepare(48000.0)
+
+    // Block 1: the default patch with a held note sounds.
+    audio.engine.note_on(60i32, 100i32)
+    let (p1, ok1) = run_block_budget0(mut audio, 512u32)
+    assert ok1
+    assert p1 > 0.0f32
+
+    // The UI patches the VCO straight into DRAIN, opens MASTER and starts the clock:
+    // parameter changes and a new plan cross to the audio thread in the next block.
+    assert shared.patch.connect(out_of("ar.saw"), in_of("dr.inl"))
+    assert shared.patch.connect(out_of("ar.tri"), in_of("dr.probe"))
+    assert shared.patch.connect(out_of("ar.pul"), in_of("ar.pwm"))       // feedback cable (delayed)
+    assert shared.publish_plan_if_changed()
+    assert !shared.publish_plan_if_changed()                              // nothing new to publish
+    assert shared.set_param_plain(param_of("dr.level"), 100.0)
+    assert shared.set_param_plain(param_of("ar.pwm"), 30.0)
+    assert shared.set_param_plain(example.rack.tables.P_RUN, 1.0)
+
+    let sizes: [u32; 8] = [1u32, 17u32, 64u32, 127u32, 256u32, 512u32, 1000u32, 4096u32]
+    let peak = 0.0f32
+    let k = 0u64
+    while k < 8u64 {
+        let (p, ok) = run_block_budget0(mut audio, sizes[k])
+        assert ok
+        if p > peak { peak = p }
+        k = k + 1u64
+    }
+    assert peak > 0.3f32 && peak <= 0.5f32                                // ±5 V at MASTER 100 %
+    assert audio.engine.plan.serial == shared.patch.rev
+    assert audio.engine.param(param_of("ar.pwm")) == 30.0
+    assert audio.engine.run
+
+    // Telemetry reached the UI side.
+    assert shared.poll_telemetry()
+    let t = shared.last_telem
+    assert t.plan_serial == shared.patch.rev
+    assert t.run && t.sample_rate == 48000.0f32 && t.trace_rate == 48000.0f32
+    assert t.slot(example.rack.tables.M_PU, 0u64) == 60.0f32              // note
+    assert t.slot(example.rack.tables.M_PU, 1u64) == 1.0f32               // gate
+    assert example.rack.testkit.approx(t.slot(example.rack.tables.M_AR, 0u64).to_f64(), 261.626, 1.0)
+    assert t.slot(example.rack.tables.M_DR, 0u64) > 0.001f32              // meter
+    assert t.peak_l > 0.3f32
+
+    // The trace rings hold what the displays draw: SAW on the VCO, TRI on the scope (PROBE).
+    let total = 512u64 + 1u64 + 17u64 + 64u64 + 127u64 + 256u64 + 512u64 + 1000u64 + 4096u64
+    let ar0 = example.rack.tables.MOD_TRACE0[example.rack.tables.M_AR].to_u64()
+    let dr0 = example.rack.tables.MOD_TRACE0[example.rack.tables.M_DR].to_u64()
+    let pu0 = example.rack.tables.MOD_TRACE0[example.rack.tables.M_PU].to_u64()
+    let saw_now = audio.engine.out_volts(out_of("ar.saw"))
+    let tri_now = audio.engine.out_volts(out_of("ar.tri"))
+    std.sync.Shared.with(shared.traces, { tb =>
+        assert tb.pos() == total
+        assert tb.fine_at(ar0, total - 1u64) == saw_now
+        assert tb.fine_at(ar0 + 2u64, total - 1u64) == tri_now
+        assert tb.fine_at(dr0, total - 1u64) == tri_now
+        assert tb.fine_at(pu0, total - 1u64) == 10.0f32
+        // coarse cells carry the (min, max) of 64 samples each
+        let (lo, hi) = tb.coarse_at(pu0, total / 64u64 - 1u64)
+        assert lo == 10.0f32 && hi == 10.0f32
+        let (slo, shi) = tb.coarse_at(ar0, total / 64u64 - 1u64)
+        assert slo < shi && slo >= -5.0f32 && shi <= 5.0f32
+    })
+
+    audio.destroy()
+    shared.destroy()
+}
+
+test "rack_parameters_cross_from_the_store_to_the_engine" {
+    let (shared, audio) = example.rack.create_pair()
+    // defaults on both sides
+    assert plain(shared, example.rack.tables.P_TEMPO) == 96.0
+    assert plain(shared, param_of("dr.level")) == 80.0
+    assert plain(shared, param_of("ve.env")) == 40.0                      // bipolar knob −100 … 100
+    assert plain(shared, param_of("mu.bit1")) == 1.0
+    assert shared.get_param_plain(9999u32).is_none()
+    assert !shared.set_param_plain(9999u32, 1.0)
+    audio.begin_block()
+    assert audio.engine.param(param_of("ve.env")) == 40.0
+    // every host parameter round-trips through the normalised store within float precision
+    let id = 0u32
+    while id < example.rack.PARAM_COUNT {
+        let (lo, hi, def_v, stepped) = example.rack.param_bounds(id)
+        assert hi > lo && def_v >= lo && def_v <= hi
+        assert shared.set_param_plain(id, hi)
+        assert example.rack.testkit.approx(plain(shared, id), hi, 1.0e-4)
+        assert shared.set_param_plain(id, lo)
+        assert example.rack.testkit.approx(plain(shared, id), lo, 1.0e-4)
+        let mid = if stepped { std.f64.round(lo + (hi - lo) * 0.5) } else { lo + (hi - lo) * 0.25 }
+        assert shared.set_param_plain(id, mid)
+        assert example.rack.testkit.approx(plain(shared, id), mid, 1.0e-3)
+        id = id + 1u32
+    }
+    audio.begin_block()
+    id = 0u32
+    while id < example.rack.PARAM_COUNT {
+        assert example.rack.testkit.approx(audio.engine.param(id), plain(shared, id), 1.0e-3)
+        id = id + 1u32
+    }
+    audio.destroy()
+    shared.destroy()
+}
+
+test "rack_state_payload_round_trips_parameters_and_patch" {
+    let (a, a_audio) = example.rack.create_pair()
+    assert a.set_param_plain(param_of("ar.tune"), 7.0)
+    assert a.set_param_plain(param_of("ar.rng"), 4.0)
+    assert a.set_param_plain(param_of("dr.level"), 55.0)
+    assert a.set_param_plain(param_of("dr.mute"), 1.0)
+    assert a.set_param_plain(param_of("ve.env"), -100.0)
+    assert a.set_param_plain(param_of("sq.g3"), 1.0)
+    assert a.set_param_plain(example.rack.tables.P_TEMPO, 133.0)
+    assert a.set_param_plain(example.rack.tables.P_RUN, 1.0)
+    assert a.patch.eject(example.rack.tables.M_CL)
+    assert a.mount(example.rack.tables.M_LG, .None) == .Some(0u64)
+    assert a.patch.connect(out_of("ar.tri"), in_of("dr.probe"))
+    assert a.patch.connect(out_of("le.wet"), in_of("ve.in2"))
+    a.patch.cable_opacity = 40.0f32
+    a.patch.slack = 150.0f32
+    a.patch.kbd_octave = 1i32
+    a.patch.seed = 42u32
+    a.patch.mu_bits = 0xF00Fu16
+    let payload = example.rack.encode_state_payload(a)
+    assert payload.len() > example.rack.PARAM_COUNT.to_u64() * 4u64
+
+    let (b, b_audio) = example.rack.create_pair()
+    assert example.rack.decode_state_payload(mut b, payload.view_of())
+    // parameters
+    assert plain(b, param_of("ar.tune")) == 7.0
+    assert plain(b, param_of("ar.rng")) == 4.0
+    assert plain(b, param_of("dr.level")) == 55.0
+    assert plain(b, param_of("dr.mute")) == 1.0
+    assert plain(b, param_of("ve.env")) == -100.0
+    assert plain(b, param_of("sq.g3")) == 1.0
+    assert plain(b, example.rack.tables.P_TEMPO) == 133.0
+    assert plain(b, param_of("pu.glide")) == 0.0                          // untouched ones keep their defaults
+    assert plain(b, example.rack.tables.P_RUN) == 0.0                     // a loaded state always starts stopped
+    // patch
+    assert b.patch.dropped == 0u32
+    assert b.patch.slots.len() == a.patch.slots.len() && b.patch.cables.len() == a.patch.cables.len()
+    let i = 0u64
+    while i < a.patch.slots.len() { assert b.patch.slots[i] == a.patch.slots[i]; i = i + 1u64 }
+    i = 0u64
+    while i < a.patch.cables.len() { assert b.patch.cables[i] == a.patch.cables[i]; i = i + 1u64 }
+    assert !b.patch.is_mounted(example.rack.tables.M_CL) && b.patch.is_mounted(example.rack.tables.M_LG)
+    assert b.patch.cable_opacity == 40.0f32 && b.patch.slack == 150.0f32
+    assert b.patch.kbd_octave == 1i32 && b.patch.seed == 42u32 && b.patch.mu_bits == 0xF00Fu16
+    // the audio thread gets the restored plan and parameters at its next block
+    b_audio.begin_block()
+    assert b_audio.engine.plan.serial == b.patch.rev
+    assert b_audio.engine.plan.seed == 42u32
+    assert !b_audio.engine.plan.is_mounted(example.rack.tables.M_CL)
+    assert b_audio.engine.plan.in_src[in_of("dr.probe")] == out_of("ar.tri").to_u16()
+    assert b_audio.engine.plan.in_src[in_of("ve.in2")] == (out_of("le.wet").to_u16() | example.rack.engine.SRC_DELAYED)
+    assert b_audio.engine.param(param_of("dr.level")) == 55.0
+    // encoding the restored state gives the same bytes
+    let again = example.rack.encode_state_payload(b)
+    assert again.len() == payload.len()
+    i = 0u64
+    while i < payload.len() { assert again[i] == payload[i]; i = i + 1u64 }
+
+    // damaged payloads are refused and change nothing
+    let rev = b.patch.rev
+    assert !example.rack.decode_state_payload(mut b, payload.view_of()[0u64..4u64])
+    assert !example.rack.decode_state_payload(mut b, payload.view_of()[0u64..(payload.len() - 3u64)])
+    let wrong = payload.clone()
+    wrong[example.rack.PARAM_COUNT.to_u64() * 4u64 + 8u64] = 250u8        // patch format version
+    assert !example.rack.decode_state_payload(mut b, wrong.view_of())
+    assert b.patch.rev == rev && plain(b, param_of("ar.tune")) == 7.0
+
+    // a payload from a build with fewer parameters: the missing ones take their defaults
+    let short = Vec.with_capacity<u8>(64u64)
+    short.push(1u8); short.push(0u8); short.push(0u8); short.push(0u8)    // one parameter
+    let bits = (150.0f32).to_bits()
+    short.push((bits & 0xFFu32).to_u8())
+    short.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    short.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    short.push(((bits >> 24u32) & 0xFFu32).to_u8())
+    let pbytes = example.rack.patch.Patch.default().encode()
+    short.push(pbytes.len().to_u8()); short.push(0u8); short.push(0u8); short.push(0u8)
+    i = 0u64
+    while i < pbytes.len() { short.push(pbytes[i]); i = i + 1u64 }
+    assert example.rack.decode_state_payload(mut b, short.view_of())
+    assert plain(b, example.rack.tables.P_TEMPO) == 150.0
+    assert plain(b, param_of("ar.tune")) == 0.0
+    assert b.patch.cables.len() == 12u64 && b.patch.slots.len() == 14u64
+
+    a_audio.destroy()
+    b_audio.destroy()
+    a.destroy()
+    b.destroy()
+}
+
+test "rack_host_parameter_text" {
+    let level = (param_of("dr.level") - example.rack.tables.CTL_PARAM_BASE).to_u64()
+    assert example.rack.format_control(level, 80.0) == "80%"
+    assert example.rack.format_host_param_value(param_of("ar.tune"), 7.0) == "+7st"       // bipolar: explicit +
+    assert example.rack.format_host_param_value(param_of("ar.tune"), -3.0) == "-3st"
+    assert example.rack.format_host_param_value(param_of("ar.tune"), 0.0) == "0st"
+    assert example.rack.format_host_param_value(param_of("ar.rng"), 2.0) == "8'"
+    assert example.rack.format_host_param_value(param_of("pl.eng"), 2.0) == "2-OP FM"     // classic skin label
+    assert example.rack.format_host_param_value(param_of("ve.mode"), 1.0) == "BAND"
+    assert example.rack.format_host_param_value(param_of("dr.mute"), 1.0) == "ON"
+    assert example.rack.format_host_param_value(param_of("le.time"), 38.0) == "405ms"
+    assert example.rack.format_host_param_value(param_of("ti.rate"), 30.0) == "0.30Hz"
+    assert example.rack.format_host_param_value(param_of("qz.root"), 10.0) == "A#"
+    assert example.rack.format_host_param_value(param_of("mh.r1"), 1.0) == "/4"
+    assert example.rack.format_host_param_value(example.rack.tables.P_TEMPO, 96.0) == "96 BPM"
+    assert example.rack.format_host_param_value(example.rack.tables.P_RUN, 1.0) == "ON"
+    assert example.rack.parse_param_value(param_of("ve.mode"), "HIGH") == .Some(2.0)
+    assert example.rack.parse_param_value(param_of("ar.tune"), "+7st") == .Some(7.0)
+    assert example.rack.parse_param_value(param_of("ar.tune"), "-99") == .Some(-12.0)
+    assert example.rack.parse_param_value(param_of("dr.level"), "55.5%") == .Some(55.5)
+    assert example.rack.parse_param_value(example.rack.tables.P_RUN, "ON") == .Some(1.0)
+    assert example.rack.parse_param_value(param_of("dr.level"), "loud").is_none()
+    assert example.rack.note_name(60i32) == "C4" && example.rack.note_name(48i32) == "C3"
+    assert example.rack.note_name(61i32) == "C#4" && example.rack.note_name(0i32) == "C-1"
+}
+
+test "every_parameter_text_round_trips_through_parse" {
+    // value > text > value > text must be stable for every host parameter (hosts and
+    // clap-validator rely on it), including readouts that show a derived quantity.
+    let id = 0u32
+    while id < example.rack.PARAM_COUNT {
+        let (lo, hi, _, _) = example.rack.param_bounds(id)
+        let k = 0u32
+        while k <= 16u32 {
+            let norm = k.to_f32() / 16.0f32
+            let plain = example.rack.denormalize_norm(id, norm)
+            let text = example.rack.format_host_param_value(id, plain)
+            match example.rack.parse_param_value(id, text) {
+                .Some(back) => {
+                    assert back >= lo && back <= hi
+                    let again = example.rack.denormalize_norm(id, example.rack.normalize_plain(id, back))
+                    assert example.rack.format_host_param_value(id, again) == text
+                }
+                .None => { assert false }
+            }
+            k = k + 1u32
+        }
+        id = id + 1u32
+    }
+}

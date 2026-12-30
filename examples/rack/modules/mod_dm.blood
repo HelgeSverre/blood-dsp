@@ -1,0 +1,261 @@
+// DISPLAY mod=dm: d0=sound model in use tp, 0 = KICK, 1 = SNARE, 2 = HAT (−1 before the first sample); d1=main envelope e1, 0..1 (1 at a hit); d2=hit gain gv, 0.6..1.0 (accent of the last hit); d3=pitch envelope ep, 0..1; trace0=O(dm.out) per sample, volts, −5..+5 (window 0.25 s, red); trace1=none (the module has one trace channel); text T1=type name by S(dm.type) from the control value: 0 "KICK", 1 "SNARE", 2 "HAT"; T2=none
+namespace example.rack.mod_dm
+
+// DRUM (THUMP) · drum voice
+// Synthesised kick (swept sine + click), snare (two sines + high-passed noise) and hi-hat
+// (six inharmonic polyBLEP squares + noise through a high-pass).
+//
+// Spec: docs/design/rack/modules-extended.md § THUMP (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_dm_tests.blood`.
+//
+//   controls  DM_K_TUNE −12..12 st, DM_K_DECAY 0..100, DM_K_PUNCH 0..100, DM_K_SNAP 0..100,
+//             DM_K_TONE 0..100, DM_K_LEVEL 0..100 % (1.25·u), DM_K_TYPE selector KICK / SNARE / HAT
+//   inputs    DM_IN_TRIG (rising edge = hit), DM_IN_ACC (sampled at the hit: gv = 0.6 + 0.4·V/10),
+//             DM_IN_VOCT (1 V/octave, followed continuously, limited to ±5 V)
+//   outputs   DM_OUT_OUT = sat(5 · 1.25 · u(level) · gv · x, 10)
+//   traces    io.trace[0] = OUT
+//
+// "previous type tp = S(dm.type)" at initialisation: tp starts at −1 and takes the selector
+// value on the first sample without the type-change clear (the state is already clear).
+// Cached against the value they were computed from, so nothing transcendental but the model's
+// own sines runs while the knobs rest: 2^pv, the four envelope decay factors, the KICK low-pass
+// coefficient and the SNARE / HAT filter coefficients.
+
+/// HAT frequency ratios (H1).
+priv const RH: [f64; 6] = [1.000, 1.342, 1.689, 2.137, 2.561, 3.104]
+
+pub struct State {
+    pub fs: f64
+    /// Envelopes: main, secondary, pitch, click / attack.
+    pub e1: f64
+    pub e2: f64
+    pub ep: f64
+    pub ec: f64
+    /// Sine phases.
+    pub ph1: f64
+    pub ph2: f64
+    /// Six square-wave phases (run continuously in every type).
+    pub phh: [f64; 6]
+    /// Hit gain.
+    pub gv: f64
+    lp: example.rack.dsp.Lp1
+    svf: example.rack.dsp.Svf
+    /// Previous type; −1 = not yet read.
+    pub tp: i32
+    rng: example.rack.dsp.Rng
+    h_trig: example.rack.dsp.Schmitt
+    // caches
+    c_pv: f64
+    c_pitch: f64
+    c_dec_ty: i32
+    c_dec_u: f32
+    c_k1: f64
+    c_k2: f64
+    c_kp: f64
+    c_kc: f64
+    c_tone_ty: i32
+    c_tone_u: f32
+    c_lp_a: f64
+    c_svf: example.rack.dsp.SvfCoef
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        e1: 0.0
+        e2: 0.0
+        ep: 0.0
+        ec: 0.0
+        ph1: 0.0
+        ph2: 0.0
+        phh: [0.0; 6]
+        gv: 0.6
+        lp: example.rack.dsp.Lp1.new()
+        svf: example.rack.dsp.Svf.new()
+        tp: -1i32
+        rng: example.rack.dsp.Rng.for_module("dm", 1u32, 0u32)
+        h_trig: example.rack.dsp.Schmitt.new()
+        c_pv: 0.0
+        c_pitch: 1.0
+        c_dec_ty: -1i32
+        c_dec_u: -1.0f32
+        c_k1: 0.0
+        c_k2: 0.0
+        c_kp: 0.0
+        c_kc: 0.0
+        c_tone_ty: -1i32
+        c_tone_u: -1.0f32
+        c_lp_a: 1.0
+        c_svf: example.rack.dsp.SvfCoef.new(1000.0, 0.7071, sample_rate)
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    s.e1 = 0.0
+    s.e2 = 0.0
+    s.ep = 0.0
+    s.ec = 0.0
+    s.ph1 = 0.0
+    s.ph2 = 0.0
+    s.phh = [0.0; 6]
+    s.gv = 0.6
+    s.lp = example.rack.dsp.Lp1.new()
+    s.svf = example.rack.dsp.Svf.new()
+    s.tp = -1i32
+    s.rng = example.rack.dsp.Rng.for_module("dm", seed, 0u32)
+    s.h_trig = example.rack.dsp.Schmitt.new()
+}
+
+/// Per-sample decay factor exp(−1 / (τ · fs)).
+priv fn decay(tau: f64, fs: f64) -> f64 {
+    std.f64.exp(-1.0 / (tau * fs))
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let fs = s.fs
+    let f_lim = 0.45 * fs
+    let ty = io.s(example.rack.tables.DM_K_TYPE)
+
+    // 1. Type change
+    if ty != s.tp {
+        if s.tp >= 0i32 {
+            s.e1 = 0.0
+            s.e2 = 0.0
+            s.ep = 0.0
+            s.ec = 0.0
+            s.lp = example.rack.dsp.Lp1.new()
+            s.svf = example.rack.dsp.Svf.new()
+        }
+        s.tp = ty
+    }
+
+    // 2. Trigger
+    if s.h_trig.update(io.v[example.rack.tables.DM_IN_TRIG].to_f64()) {
+        s.e1 = 1.0
+        s.e2 = 1.0
+        s.ep = 1.0
+        s.ec = 1.0
+        s.ph1 = 0.0
+        s.ph2 = 0.0
+        s.gv = 0.6 + 0.4 * example.rack.dsp.clamp(io.v[example.rack.tables.DM_IN_ACC].to_f64() / 10.0, 0.0, 1.0)
+    }
+
+    // 3. Pitch, parameters, noise
+    let pv = io.k[example.rack.tables.DM_K_TUNE].to_f64() / 12.0
+        + example.rack.dsp.clamp(io.v[example.rack.tables.DM_IN_VOCT].to_f64(), -5.0, 5.0)
+    if pv != s.c_pv {
+        s.c_pv = pv
+        s.c_pitch = std.f64.exp2(pv)
+    }
+    let pitch = s.c_pitch
+    let u_dc = io.u[example.rack.tables.DM_K_DECAY]
+    let pn = io.u[example.rack.tables.DM_K_PUNCH].to_f64()
+    let sn = io.u[example.rack.tables.DM_K_SNAP].to_f64()
+    let u_tn = io.u[example.rack.tables.DM_K_TONE]
+    let nz = s.rng.rnd2()
+
+    // Time constants of the selected type (step 6), cached
+    if ty != s.c_dec_ty || u_dc != s.c_dec_u {
+        s.c_dec_ty = ty
+        s.c_dec_u = u_dc
+        let dc = u_dc.to_f64()
+        if ty == 1i32 {
+            let t1 = 0.04 * std.f64.pow(10.0, dc)
+            s.c_k1 = decay(t1, fs)
+            s.c_k2 = decay(0.5 * t1, fs)
+            s.c_kp = decay(0.012, fs)
+            s.c_kc = decay(0.002, fs)
+        } else if ty == 2i32 {
+            let t1 = 0.02 * std.f64.pow(25.0, dc)
+            s.c_k1 = decay(t1, fs)
+            s.c_k2 = s.c_k1
+            s.c_kp = decay(0.025, fs)
+            s.c_kc = decay(0.005, fs)
+        } else {
+            let t1 = 0.05 * std.f64.pow(20.0, dc)
+            s.c_k1 = decay(t1, fs)
+            s.c_k2 = s.c_k1
+            s.c_kp = decay(0.025, fs)
+            s.c_kc = decay(0.002, fs)
+        }
+    }
+    // Filter of the selected type, cached
+    if ty != s.c_tone_ty || u_tn != s.c_tone_u {
+        s.c_tone_ty = ty
+        s.c_tone_u = u_tn
+        let tn = u_tn.to_f64()
+        if ty == 1i32 {
+            s.c_svf = example.rack.dsp.SvfCoef.new(std.f64.min(1000.0 * std.f64.pow(6.0, tn), f_lim), 0.7071, fs)
+        } else if ty == 2i32 {
+            s.c_svf = example.rack.dsp.SvfCoef.new(std.f64.min(3000.0 * std.f64.pow(4.0, tn), f_lim), 1.0, fs)
+        } else {
+            s.c_lp_a = example.rack.dsp.lp1_coeff(std.f64.min(200.0 * std.f64.pow(100.0, tn), f_lim), fs)
+        }
+    }
+
+    // 4. Model output
+    let x = 0.0
+    if ty == 2i32 {
+        // HAT
+        let base = 400.0 * pitch / fs
+        let metal = 0.0
+        let i = 0u64
+        while i < 6u64 {
+            let d = std.f64.min(base * RH[i], 0.45)
+            metal = metal + example.rack.dsp.sqr(s.phh[i], 0.5, d)
+            s.phh[i] = example.rack.dsp.frac(s.phh[i] + d)
+            i = i + 1u64
+        }
+        metal = metal / 6.0
+        let src = (1.0 - sn) * metal + sn * nz
+        let hp = s.svf.step(src, s.c_svf).high
+        x = 1.5 * hp * s.e1 * (1.0 + 2.0 * pn * s.ec)
+    } else {
+        // H1 phase advance only: the six oscillators run in every type
+        let base = 400.0 * pitch / fs
+        let i = 0u64
+        while i < 6u64 {
+            s.phh[i] = example.rack.dsp.frac(s.phh[i] + std.f64.min(base * RH[i], 0.45))
+            i = i + 1u64
+        }
+        if ty == 1i32 {
+            // SNARE
+            let f1 = std.f64.min(185.0 * pitch * (1.0 + 0.5 * pn * s.ep), f_lim)
+            let f2 = std.f64.min(1.62 * f1, f_lim)
+            let tone = 0.0
+            if s.e2 != 0.0 {
+                tone = (0.6 * std.f64.sin(example.rack.dsp.TAU * s.ph1) + 0.4 * std.f64.sin(example.rack.dsp.TAU * s.ph2)) * s.e2
+            }
+            s.ph1 = example.rack.dsp.frac(s.ph1 + f1 / fs)
+            s.ph2 = example.rack.dsp.frac(s.ph2 + f2 / fs)
+            let hp = s.svf.step(nz, s.c_svf).high
+            x = (1.0 - 0.5 * sn) * tone + (0.4 + 0.6 * sn) * hp * s.e1
+        } else {
+            // KICK
+            let f = std.f64.min(55.0 * pitch * (1.0 + 6.0 * pn * s.ep), f_lim)
+            let body = 0.0
+            if s.e1 != 0.0 {
+                body = std.f64.sin(example.rack.dsp.TAU * s.ph1) * s.e1
+            }
+            s.ph1 = example.rack.dsp.frac(s.ph1 + f / fs)
+            let click = 0.5 * sn * nz * s.ec
+            x = s.lp.step(body + click, s.c_lp_a)
+        }
+    }
+
+    // 5. Output through the ±10 V soft limiter
+    let drive = 5.0 * 1.25 * io.u[example.rack.tables.DM_K_LEVEL].to_f64() * s.gv * x
+    let out = if drive == 0.0 { 0.0f32 } else { example.rack.dsp.sat(drive, 10.0).to_f32() }
+    io.o[example.rack.tables.DM_OUT_OUT] = out
+    io.trace[0] = out
+
+    // 6. Envelope decay
+    s.e1 = s.e1 * s.c_k1
+    s.e2 = s.e2 * s.c_k2
+    s.ep = s.ep * s.c_kp
+    s.ec = s.ec * s.c_kc
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.tp.to_f32(), s.e1.to_f32(), s.gv.to_f32(), s.ep.to_f32()]
+}

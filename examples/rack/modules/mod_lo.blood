@@ -1,0 +1,261 @@
+// DISPLAY mod=lo: d0=mode st, 0 = EMPTY, 1 = RECORD, 2 = PLAY, 3 = OVERDUB; d1=play position inside the slice p / Ls, 0..1 (0 while EMPTY or RECORD); d2=recorded length in seconds, 0..10 (while RECORD: the length recorded so far); d3=play gain gp, 0..1; trace0=O(lo.out) per sample, volts, −5..+5 (window 0.5 s, red); trace1=none (the module has one trace channel); text T1=constant "LOOP"; T2=by d0: 0 "EMPTY", 1 "REC", 2 "PLAY", 3 "DUB" (lamps: S(lo.rec) and S(lo.rev) from the control values)
+namespace example.rack.mod_lo
+
+// LOOPER (GRAFT) · sample looper
+// Records up to 10 s and loops a slice of it: start, length, speed, reverse, loop-point
+// cross-fade, overdub, END trigger.
+//
+// Spec: docs/design/rack/modules-extended.md § GRAFT (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_lo_tests.blood`.
+//
+//   controls  LO_K_START 0..100 (a = u·Lr), LO_K_LEN 5..100 (Ls = max(K/100·Lr, 64)),
+//             LO_K_SPEED 25..400 % (× 2^V(speed), limited to 1/16 … 8), LO_K_FADE 0..100
+//             (F = 0.5·u·Ls), LO_K_DUB 0..100 (< 0.5: new take; else overdub, old audio × u),
+//             LO_K_MIX 0..100 %, LO_K_REC toggle (OR with the REC jack), LO_K_REV toggle
+//   inputs    LO_IN_IN, LO_IN_REC (gate), LO_IN_PLAY (gate; unpatched = always playing),
+//             LO_IN_SPEED (1 V/octave)
+//   outputs   LO_OUT_END (1 ms trigger at each wrap), LO_OUT_OUT = (1 − mx)·in + mx·loop
+//   traces    io.trace[0] = OUT
+//
+// Overdub start: the table says w = floor(ri) when recOn rises. `ri` is "the last read index";
+// it is taken from the read of the same sample (the write happens after the reads), so that the
+// input of sample n lands on the buffer position heard in sample n and, as the spec requires,
+// "with SPEED 100 %, REVERSE off, START 0 and LENGTH 100 it stays exactly under the play head".
+// (Using the ri of the previous sample would lay every overdub one sample early.)
+//
+// Buffer: floor(10 · fs) samples, allocated in `new`, stored as f32 like the delay lines of S6
+// (1.9 MB at 48 kHz). It is never cleared on the audio thread: a take starts with Lr = 0 and
+// every read and overdub write stays inside the Lr samples that this take has written, so old
+// content can never be heard. `reset` is therefore O(1).
+
+pub const ST_EMPTY: u8 = 0u8
+pub const ST_RECORD: u8 = 1u8
+pub const ST_PLAY: u8 = 2u8
+pub const ST_OVERDUB: u8 = 3u8
+
+/// A take shorter than this is discarded; also the shortest slice.
+priv const MIN_LEN: u64 = 64u64
+/// Play and overdub gain ramp time (X7).
+priv const RAMP_T: f64 = 0.005
+
+pub struct State {
+    pub fs: f64
+    buf: Vec<f32>
+    /// Usable buffer length Nmax = floor(10 · fs).
+    pub nmax: u64
+    /// Recorded length in samples.
+    pub lr: u64
+    /// Mode: ST_EMPTY, ST_RECORD, ST_PLAY, ST_OVERDUB.
+    pub st: u8
+    /// Write index.
+    pub w: u64
+    /// Slice position in samples, 0 ≤ p < Ls.
+    pub p: f64
+    /// Last read index (position in the recording), 0 ≤ ri < Lr.
+    pub ri: f64
+    /// Play gain.
+    pub gp: f64
+    /// Overdub gain.
+    pub gd: f64
+    /// Previous record request.
+    pub rp: bool
+    trig: example.rack.dsp.TrigPulse
+    h_rec: example.rack.dsp.Schmitt
+    h_play: example.rack.dsp.Schmitt
+    /// An overdub has begun and its write index is not set yet (see `step`, overdub write).
+    dub_arm: bool
+    /// Slice length of the last playing sample (display).
+    ls: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let nmax = std.f64.floor(10.0 * sample_rate).to_u64()
+    State {
+        fs: sample_rate
+        buf: Vec.filled<f32>(nmax, 0.0f32)
+        nmax
+        lr: 0u64
+        st: ST_EMPTY
+        w: 0u64
+        p: 0.0
+        ri: 0.0
+        gp: 0.0
+        gd: 0.0
+        rp: false
+        trig: example.rack.dsp.TrigPulse.new()
+        h_rec: example.rack.dsp.Schmitt.new()
+        h_play: example.rack.dsp.Schmitt.new()
+        dub_arm: false
+        ls: 0.0
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.lr = 0u64
+    s.st = ST_EMPTY
+    s.w = 0u64
+    s.p = 0.0
+    s.ri = 0.0
+    s.gp = 0.0
+    s.gd = 0.0
+    s.rp = false
+    s.trig = example.rack.dsp.TrigPulse.new()
+    s.h_rec = example.rack.dsp.Schmitt.new()
+    s.h_play = example.rack.dsp.Schmitt.new()
+    s.dub_arm = false
+    s.ls = 0.0
+}
+
+/// x mod n for real x and n > 0: always in [0, n).
+priv fn fmod_pos(x: f64, n: f64) -> f64 {
+    let r = x - std.f64.floor(x / n) * n
+    if r < 0.0 { return r + n }
+    if r >= n { return r - n }
+    r
+}
+
+/// Circular Hermite read R(i) of the recording (a ring of length Lr ≥ 4) at a fractional index.
+priv fn State.read(s: State, i: f64) -> f64 {
+    let jf = std.f64.floor(i)
+    let t = i - jf
+    let n = s.lr
+    let j0 = example.rack.dsp.mod_i(jf.to_i64(), n.to_i64()).to_u64()
+    let jm = if j0 == 0u64 { n - 1u64 } else { j0 - 1u64 }
+    let j1 = if j0 + 1u64 >= n { j0 + 1u64 - n } else { j0 + 1u64 }
+    let j2 = if j1 + 1u64 >= n { j1 + 1u64 - n } else { j1 + 1u64 }
+    let ym = s.buf[jm].to_f64()
+    let y0 = s.buf[j0].to_f64()
+    let y1 = s.buf[j1].to_f64()
+    let y2 = s.buf[j2].to_f64()
+    let c1 = 0.5 * (y1 - ym)
+    let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    ((c3 * t + c2) * t + c1) * t + y0
+}
+
+/// Start of a new take (transition table, row 1).
+priv fn State.begin_take(mut s: State) {
+    s.st = ST_RECORD
+    s.lr = 0u64
+    s.w = 0u64
+    s.gp = 0.0
+    s.gd = 0.0
+    s.dub_arm = false
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let x = io.v[example.rack.tables.LO_IN_IN].to_f64()
+
+    // 1. Requests and mode transitions
+    let _ = s.h_rec.update(io.v[example.rack.tables.LO_IN_REC].to_f64())
+    let play_edge = s.h_play.update(io.v[example.rack.tables.LO_IN_PLAY].to_f64())
+    let play_patched = io.patched(example.rack.tables.LO_IN_PLAY)
+    let rec_on = io.on(example.rack.tables.LO_K_REC) || s.h_rec.h
+    let play_on = if play_patched { s.h_play.h } else { true }
+    if rec_on != s.rp {
+        if rec_on {
+            if s.st == ST_EMPTY || io.k[example.rack.tables.LO_K_DUB] < 0.5f32 {
+                s.begin_take()
+            } else if s.st == ST_PLAY {
+                // w = floor(ri) is taken after this sample's read, see the overdub write below
+                s.st = ST_OVERDUB
+                s.dub_arm = true
+            }
+        } else if s.st == ST_RECORD {
+            s.lr = s.w
+            if s.lr < MIN_LEN {
+                s.st = ST_EMPTY
+                s.lr = 0u64
+            } else {
+                s.st = ST_PLAY
+                s.p = 0.0
+            }
+        } else if s.st == ST_OVERDUB {
+            s.st = ST_PLAY
+        }
+        s.rp = rec_on
+    }
+
+    let y = 0.0
+    if s.st == ST_RECORD {
+        // 2. Record
+        s.buf[s.w] = x.to_f32()
+        s.w = s.w + 1u64
+        if s.w >= s.nmax {
+            s.lr = s.nmax
+            s.st = ST_PLAY
+            s.p = 0.0
+        }
+    } else if s.st != ST_EMPTY {
+        // 4. Slice
+        let lrf = s.lr.to_f64()
+        let a = io.u[example.rack.tables.LO_K_START].to_f64() * lrf
+        let ls = std.f64.max(io.k[example.rack.tables.LO_K_LEN].to_f64() / 100.0 * lrf, 64.0)
+        let f = 0.5 * io.u[example.rack.tables.LO_K_FADE].to_f64() * ls
+        s.ls = ls
+        if s.p >= ls { s.p = fmod_pos(s.p, ls) }
+        // 5. Retrigger
+        if play_patched && play_edge { s.p = 0.0 }
+        // 6. Read
+        let rev = io.on(example.rack.tables.LO_K_REV)
+        let pos = a + (if rev { ls - s.p } else { s.p })
+        let main = s.read(pos)
+        s.ri = fmod_pos(pos, lrf)
+        let yl = main
+        if f >= 1.0 && s.p > ls - f {
+            let t = (s.p - (ls - f)) / f
+            let q = s.p - ls
+            let pre = s.read(a + (if rev { ls - q } else { q }))
+            yl = example.rack.dsp.ep_l(t) * main + example.rack.dsp.ep_r(t) * pre
+        }
+        // 7. Play gain
+        s.gp = example.rack.dsp.ramp(s.gp, if play_on { 1.0 } else { 0.0 }, RAMP_T, s.fs)
+        y = s.gp * yl
+        // 8. Advance
+        if play_on || s.gp > 0.0 {
+            let sp = example.rack.dsp.clamp(
+                io.k[example.rack.tables.LO_K_SPEED].to_f64() / 100.0
+                    * std.f64.exp2(io.v[example.rack.tables.LO_IN_SPEED].to_f64()),
+                0.0625,
+                8.0,
+            )
+            s.p = s.p + sp
+            if s.p >= ls {
+                s.p = s.p - ls
+                s.trig.fire(s.fs)
+            }
+        }
+        // Overdub write, after the reads of this sample
+        s.gd = example.rack.dsp.ramp(s.gd, if s.st == ST_OVERDUB { 1.0 } else { 0.0 }, RAMP_T, s.fs)
+        if s.gd > 0.0 {
+            if s.dub_arm {
+                s.dub_arm = false
+                let wi = std.f64.floor(s.ri).to_u64()
+                s.w = if wi < s.lr { wi } else { 0u64 }
+            }
+            let kd = io.u[example.rack.tables.LO_K_DUB].to_f64()
+            s.buf[s.w] = (s.buf[s.w].to_f64() * (1.0 - s.gd * (1.0 - kd)) + s.gd * x).to_f32()
+            s.w = s.w + 1u64
+            if s.w >= s.lr { s.w = 0u64 }
+        }
+    }
+
+    // 9. Outputs
+    let mx = io.u[example.rack.tables.LO_K_MIX].to_f64()
+    let out = ((1.0 - mx) * x + mx * y).to_f32()
+    io.o[example.rack.tables.LO_OUT_OUT] = out
+    io.o[example.rack.tables.LO_OUT_END] = s.trig.step().to_f32()
+    io.trace[0] = out
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    let playing = s.st == ST_PLAY || s.st == ST_OVERDUB
+    let n = if s.st == ST_RECORD { s.w } else { s.lr }
+    [
+        s.st.to_f32(),
+        if playing && s.ls > 0.0 { (s.p / s.ls).to_f32() } else { 0.0f32 },
+        (n.to_f64() / s.fs).to_f32(),
+        s.gp.to_f32(),
+    ]
+}

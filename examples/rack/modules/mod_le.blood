@@ -1,0 +1,218 @@
+// DISPLAY mod=le: d0=current delay time ds, milliseconds, 10 … 2000 (free mode 40 … 1000); d1=clock lock, 1 when CLOCK SYNC is on and a clock period has been measured (the time follows the clock), else 0; d2=measured clock period P, milliseconds (0 until two clock edges were seen); d3=sync ratio index 0 … 7 into [1/4, 1/3, 1/2, 2/3, 3/4, 1, 3/2, 2] (meaningful while d1=1); trace0=O(le.out) in volts, draw ±5 V full height over the last 0.5 s; text T1="<round(d0)>ms"; T2=none
+namespace example.rack.mod_le
+
+// TAPE DLY (LEECH) · tape delay
+// Echo with feedback, wobble and wear, like a worn tape loop.
+//
+// Spec: docs/design/rack/modules-core.md § LEECH (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_le_tests.blood`.
+//
+//   controls  LE_K_TIME   knob 0..100    free: Td = 0.040 + 0.960 · tu s; sync: ratio index floor(min(8·tu, 7))
+//             LE_K_FEED   knob 0..100 %  feedback gain 1.1 · fu
+//             LE_K_WOB    knob 0..100    wow 0.6 Hz ±2.0 ms · wb, flutter 7.3 Hz ±0.15 ms · wb
+//             LE_K_AGE    knob 0..100    low-pass 14000 · 0.05^ag Hz, high-pass 20 · 10^ag Hz, hiss 0.025 · ag² V
+//             LE_K_DRIVE  knob 0..100    record gain 0 … +18 dB into the ±10 V saturator
+//             LE_K_MIX    knob 0..100 %  dry/wet at OUT
+//             LE_K_SYNC   toggle         delay time = clock period × ratio
+//   inputs    LE_IN_IN, LE_IN_TIME (tu = clamp(u + V/10, 0, 1)), LE_IN_FEED (fu likewise), LE_IN_CLK
+//   outputs   LE_OUT_WET (filtered tape playback), LE_OUT_OUT ((1 − mx) · in + mx · playback)
+//   traces    io.trace[0] = O(le.out)
+//
+// Notes:
+//   - The clock period meter is `example.rack.dsp.ClockMeter` (X2), which is step 2 word for word.
+//   - Filter coefficients (AGE) and the record gain (DRIVE) are recomputed when their knob value
+//     changes, not every sample; the wow and flutter sines are skipped while WOBBLE is exactly 0
+//     (dm = 0 either way, the phases keep running). The results are identical.
+//   - One random number (hiss) is drawn every sample, also with AGE at 0, so the hiss sequence
+//     does not depend on the AGE history.
+
+/// Tape buffer length in seconds.
+pub const TAPE_SECONDS: f64 = 2.5
+/// Initial smoothed delay: the default TIME (0.040 + 0.960 · 0.38).
+pub const DS_INITIAL: f64 = 0.4048
+/// Sync ratios of Algorithm step 3.
+pub const RATIO: [f64; 8] = [0.25, 0.3333333333333333, 0.5, 0.6666666666666666, 0.75, 1.0, 1.5, 2.0]
+
+pub struct State {
+    pub fs: f64
+    pub tape: example.rack.dsp.Delay
+    /// Smoothed delay time `ds` in seconds.
+    pub ds: f64
+    /// Wow and flutter phases.
+    pub pw: f64
+    pub pf: f64
+    /// Delay modulation `dm` of the last sample in seconds.
+    pub dm: f64
+    /// Playback filter states.
+    pub lp_t: f64
+    pub hp_t: f64
+    /// `ct`, `edges` and `P` (samples).
+    pub clock_meter: example.rack.dsp.ClockMeter
+    clk: example.rack.dsp.Schmitt
+    pub rng: example.rack.dsp.Rng
+    a_ds: f64
+    inc_w: f64
+    inc_f: f64
+    // Caches
+    key_age: f32
+    a_lp: f64
+    a_hp: f64
+    hiss_amp: f64
+    key_drive: f32
+    gd: f64
+    // Display
+    locked: bool
+    ratio_ix: u32
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let s = State {
+        fs: sample_rate
+        tape: example.rack.dsp.Delay.new(TAPE_SECONDS, sample_rate)
+        ds: DS_INITIAL
+        pw: 0.0
+        pf: 0.0
+        dm: 0.0
+        lp_t: 0.0
+        hp_t: 0.0
+        clock_meter: example.rack.dsp.ClockMeter.new(0.0)
+        clk: example.rack.dsp.Schmitt.new()
+        rng: example.rack.dsp.Rng.new(1u32)
+        a_ds: example.rack.dsp.smooth_coeff(0.15, sample_rate)
+        inc_w: 0.6 / sample_rate
+        inc_f: 7.3 / sample_rate
+        key_age: -1.0f32
+        a_lp: 0.0
+        a_hp: 0.0
+        hiss_amp: 0.0
+        key_drive: -1.0f32
+        gd: 1.0
+        locked: false
+        ratio_ix: 0u32
+    }
+    s.reset(1u32)
+    s
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    s.tape.clear()
+    s.ds = DS_INITIAL
+    s.pw = 0.0
+    s.pf = 0.0
+    s.dm = 0.0
+    s.lp_t = 0.0
+    s.hp_t = 0.0
+    s.clock_meter = example.rack.dsp.ClockMeter.new(0.0)
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.rng = example.rack.dsp.Rng.for_module("le", seed, 0u32)
+    s.locked = false
+    s.ratio_ix = 0u32
+}
+
+/// Step 3, free mode: Tt = 0.040 + 0.960 · tu seconds.
+pub fn free_time(tu: f64) -> f64 {
+    0.040 + 0.960 * tu
+}
+
+/// Step 3, sync mode: ratio index floor(min(8 · tu, 7)).
+pub fn ratio_index(tu: f64) -> u32 {
+    let x = 8.0 * tu
+    std.f64.floor(if x < 7.0 { x } else { 7.0 }).to_u32()
+}
+
+/// Step 3, sync mode: Tt = (P / fs) · RATIO[index], halved until ≤ 2.0 s, at least 0.010 s.
+pub fn sync_time(period_samples: f64, fs: f64, tu: f64) -> f64 {
+    let tt = (period_samples / fs) * RATIO[ratio_index(tu).to_u64()]
+    while tt > 2.0 {
+        tt = tt / 2.0
+    }
+    if tt < 0.010 { 0.010 } else { tt }
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Controls
+    let tu = example.rack.dsp.clamp(
+        io.u[example.rack.tables.LE_K_TIME].to_f64() + io.v[example.rack.tables.LE_IN_TIME].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    let fu = example.rack.dsp.clamp(
+        io.u[example.rack.tables.LE_K_FEED].to_f64() + io.v[example.rack.tables.LE_IN_FEED].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    let wb = io.u[example.rack.tables.LE_K_WOB].to_f64()
+    let u_age = io.u[example.rack.tables.LE_K_AGE]
+    if u_age != s.key_age {
+        s.key_age = u_age
+        let ag = u_age.to_f64()
+        let fl = 14000.0 * std.f64.pow(0.05, ag)
+        let fl_max = 0.45 * s.fs
+        s.a_lp = example.rack.dsp.lp1_coeff(if fl < fl_max { fl } else { fl_max }, s.fs)
+        s.a_hp = example.rack.dsp.lp1_coeff(20.0 * std.f64.pow(10.0, ag), s.fs)
+        s.hiss_amp = 0.025 * ag * ag
+    }
+    let u_drive = io.u[example.rack.tables.LE_K_DRIVE]
+    if u_drive != s.key_drive {
+        s.key_drive = u_drive
+        s.gd = std.f64.pow(10.0, 18.0 * u_drive.to_f64() / 20.0)
+    }
+
+    // 2. Clock period
+    let ck = s.clk.update(io.v[example.rack.tables.LE_IN_CLK].to_f64())
+    s.clock_meter.step(ck)
+
+    // 3. Target delay time
+    s.locked = io.on(example.rack.tables.LE_K_SYNC) && s.clock_meter.measured()
+    let tt = if s.locked {
+        s.ratio_ix = ratio_index(tu)
+        sync_time(s.clock_meter.p, s.fs, tu)
+    } else {
+        free_time(tu)
+    }
+
+    // 4. Tape inertia (150 ms)
+    s.ds = s.ds + s.a_ds * (tt - s.ds)
+
+    // 5. Wow and flutter
+    s.pw = example.rack.dsp.frac(s.pw + s.inc_w)
+    s.pf = example.rack.dsp.frac(s.pf + s.inc_f)
+    let dm = if wb > 0.0 {
+        wb * (0.0020 * std.f64.sin(example.rack.dsp.TAU * s.pw) + 0.00015 * std.f64.sin(example.rack.dsp.TAU * s.pf))
+    } else {
+        0.0
+    }
+
+    s.dm = dm
+
+    // 6. Read
+    let d = (s.ds + dm) * s.fs
+    let r = s.tape.read_hermite(if d > 4.0 { d } else { 4.0 })
+
+    // 7. Playback filter
+    s.lp_t = s.lp_t + s.a_lp * (r - s.lp_t)
+    s.hp_t = s.hp_t + s.a_hp * (s.lp_t - s.hp_t)
+    let w = s.lp_t - s.hp_t
+
+    // 8. Record
+    let x = io.v[example.rack.tables.LE_IN_IN].to_f64()
+    let hiss = s.hiss_amp * s.rng.rnd2()
+    s.tape.write(example.rack.dsp.sat(s.gd * x + 1.1 * fu * w + hiss, 10.0))
+
+    // 9. Outputs
+    let mx = io.u[example.rack.tables.LE_K_MIX].to_f64()
+    let out = (1.0 - mx) * x + mx * w
+    io.o[example.rack.tables.LE_OUT_WET] = w.to_f32()
+    io.o[example.rack.tables.LE_OUT_OUT] = out.to_f32()
+    io.trace[0] = out.to_f32()
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    let p_ms = if s.clock_meter.measured() { 1000.0 * s.clock_meter.p / s.fs } else { 0.0 }
+    [
+        (1000.0 * s.ds).to_f32(),
+        if s.locked { 1.0f32 } else { 0.0f32 },
+        p_ms.to_f32(),
+        s.ratio_ix.to_f32(),
+    ]
+}

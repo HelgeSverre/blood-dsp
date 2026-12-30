@@ -1,0 +1,402 @@
+namespace example.rack.mod_sq_tests
+
+// 8 STEP (DRIP) against docs/design/rack/modules-extended.md § DRIP.
+
+priv const SQ: u64 = example.rack.tables.M_SQ
+priv const P1: u64 = example.rack.tables.SQ_K_P1
+priv const G0: u64 = example.rack.tables.SQ_K_G0
+priv const CLK: u64 = example.rack.tables.SQ_IN_CLK
+priv const RST: u64 = example.rack.tables.SQ_IN_RST
+priv const GATE: u64 = example.rack.tables.SQ_OUT_GATE
+priv const CV: u64 = example.rack.tables.SQ_OUT_CV
+
+// Catalogue defaults: pitches in semitones and gate switches of the eight steps.
+priv const PIT: [f64; 8] = [0.0, 12.0, 7.0, 3.0, 0.0, 10.0, 7.0, 5.0]
+priv const GAT: [bool; 8] = [true, true, true, false, true, true, false, true]
+
+priv fn near(a: f32, b: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, 1.0e-6)
+}
+
+priv fn patched_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(SQ)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+    io
+}
+
+/// One clock period of `period` samples, high for the first `high`. Returns the number of
+/// samples GATE was high; asserts that the CV is `semis` / 12 V in every sample.
+priv fn clock(mut s: example.rack.mod_sq.State, mut io: example.rack.engine.Io, period: u64, high: u64, semis: f64) -> u64 {
+    let gate_n = 0u64
+    let i = 0u64
+    while i < period {
+        io.v[CLK] = if i < high { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        assert near(io.o[CV], semis / 12.0)
+        assert io.o[GATE] == 0.0f32 || io.o[GATE] == 10.0f32
+        if io.o[GATE] == 10.0f32 {
+            assert i < high                              // GATE is never high while the clock is low
+            gate_n = gate_n + 1u64
+        }
+        i = i + 1u64
+    }
+    gate_n
+}
+
+test "sq_no_clock_rests_on_step_1_with_gate_low" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SQ)
+    s.step(mut io)
+    assert io.o[CV] == 0.0f32 && io.o[GATE] == 0.0f32
+    // the pitch of step 1 is heard at once: 5 st = 5/12 V
+    example.rack.testkit.set_k(mut io, SQ, P1, 5.0f32)
+    let i = 0u64
+    while i < 500u64 {
+        s.step(mut io)
+        assert near(io.o[CV], 5.0 / 12.0) && io.o[GATE] == 0.0f32
+        i = i + 1u64
+    }
+    example.rack.testkit.set_k(mut io, SQ, P1, 24.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 2.0)
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && d[2] == 0.0f32
+}
+
+test "sq_default_pattern_cv_in_semitones_and_gates_follow_the_switches" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    let total = 0u64
+    // three passes through the eight steps: the first clock plays step 1
+    let c = 0u64
+    while c < 24u64 {
+        let a = c % 8u64
+        let g = clock(mut s, mut io, 100u64, 50u64, PIT[a])
+        // the gate repeats the clock pulse (50 samples) on steps whose switch is ON; rests are silent
+        assert g == (if GAT[a] { 50u64 } else { 0u64 })
+        assert s.display()[0] == a.to_f32() && s.display()[1] == 1.0f32
+        total = total + g
+        c = c + 1u64
+    }
+    assert total == 3u64 * 6u64 * 50u64
+}
+
+test "sq_gate_has_the_pulse_width_of_the_clock_and_consecutive_steps_give_separate_gates" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    // pulse widths 30 % and 90 %
+    assert clock(mut s, mut io, 100u64, 30u64, PIT[0]) == 30u64
+    assert io.o[GATE] == 0.0f32                                       // low between two active steps
+    assert clock(mut s, mut io, 100u64, 90u64, PIT[1]) == 90u64
+    assert io.o[GATE] == 0.0f32
+    assert clock(mut s, mut io, 100u64, 1u64, PIT[2]) == 1u64
+    // a clock that stays high holds GATE high on an active step and never advances
+    io.v[CLK] = 0.0f32
+    s.step(mut io)
+    let g = clock(mut s, mut io, 5000u64, 5000u64, PIT[3])            // step 4: gate switch OFF
+    assert g == 0u64
+    io.v[CLK] = 0.0f32
+    s.step(mut io)
+    g = clock(mut s, mut io, 5000u64, 5000u64, PIT[4])                // step 5: ON
+    assert g == 5000u64 && s.display()[0] == 4.0f32 && s.display()[2] == 1.0f32
+}
+
+test "sq_pitch_and_gate_changes_on_the_active_step_are_heard_on_the_next_sample" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    io.v[CLK] = 10.0f32
+    s.step(mut io)                                                    // step 1 playing, clock high
+    assert io.o[GATE] == 10.0f32 && io.o[CV] == 0.0f32
+    example.rack.testkit.set_k(mut io, SQ, P1, 19.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 19.0 / 12.0) && io.o[GATE] == 10.0f32
+    example.rack.testkit.set_k(mut io, SQ, G0, 0.0f32)
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32
+    example.rack.testkit.set_k(mut io, SQ, G0, 1.0f32)
+    s.step(mut io)
+    assert io.o[GATE] == 10.0f32
+    // knobs of other steps do not matter
+    example.rack.testkit.set_k(mut io, SQ, P1 + 1u64, 3.0f32)
+    example.rack.testkit.set_k(mut io, SQ, G0 + 1u64, 0.0f32)
+    s.step(mut io)
+    assert near(io.o[CV], 19.0 / 12.0) && io.o[GATE] == 10.0f32
+    // every step reads its own knob: 0 … 24 st = 0 … 2 V in semitone steps
+    let k = 0u64
+    while k < 8u64 {
+        example.rack.testkit.set_k(mut io, SQ, P1 + k, (3u64 * k + 1u64).to_f32())
+        k = k + 1u64
+    }
+    io.v[CLK] = 0.0f32
+    s.step(mut io)
+    k = 1u64
+    while k < 9u64 {
+        let _ = clock(mut s, mut io, 20u64, 10u64, (3u64 * (k % 8u64) + 1u64).to_f64())
+        k = k + 1u64
+    }
+}
+
+test "sq_all_gate_switches_off_gate_stays_low_and_cv_still_steps" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    let k = 0u64
+    while k < 8u64 {
+        example.rack.testkit.set_k(mut io, SQ, G0 + k, 0.0f32)
+        k = k + 1u64
+    }
+    let c = 0u64
+    while c < 16u64 {
+        assert clock(mut s, mut io, 40u64, 20u64, PIT[c % 8u64]) == 0u64
+        c = c + 1u64
+    }
+    // all ON: every step gives a gate
+    k = 0u64
+    while k < 8u64 {
+        example.rack.testkit.set_k(mut io, SQ, G0 + k, 1.0f32)
+        k = k + 1u64
+    }
+    c = 0u64
+    while c < 16u64 {
+        assert clock(mut s, mut io, 40u64, 20u64, PIT[c % 8u64]) == 20u64
+        c = c + 1u64
+    }
+}
+
+test "sq_reset_shows_step_1_at_once_and_the_next_clock_plays_it" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    let c = 0u64
+    while c < 3u64 {
+        let _ = clock(mut s, mut io, 200u64, 100u64, PIT[c])
+        c = c + 1u64
+    }
+    // reset alone, 200 samples after the clock edge: CV of step 1 at once, GATE low until the next clock
+    io.v[RST] = 10.0f32
+    s.step(mut io)
+    assert near(io.o[CV], PIT[0] / 12.0) && io.o[GATE] == 0.0f32
+    assert s.display()[0] == 0.0f32 && s.display()[1] == 0.0f32
+    io.v[RST] = 0.0f32
+    let i = 0u64
+    while i < 300u64 {
+        s.step(mut io)
+        assert io.o[GATE] == 0.0f32
+        i = i + 1u64
+    }
+    // the next clock plays step 1 (it does not skip to step 2), then step 2
+    assert clock(mut s, mut io, 200u64, 100u64, PIT[0]) == 100u64
+    assert clock(mut s, mut io, 200u64, 100u64, PIT[1]) == 100u64
+    // a reset while the clock is still high, more than 1 ms after its edge: armed, so GATE drops
+    io.v[CLK] = 10.0f32
+    i = 0u64
+    while i < 60u64 {
+        s.step(mut io)                                                // step 3 playing
+        i = i + 1u64
+    }
+    assert io.o[GATE] == 10.0f32 && near(io.o[CV], PIT[2] / 12.0)
+    io.v[RST] = 10.0f32
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32 && near(io.o[CV], PIT[0] / 12.0)
+}
+
+test "sq_reset_with_or_up_to_1_ms_after_a_clock_edge_plays_step_1_with_that_clock" {
+    // N_trig = 48 samples at 48 kHz
+    let delays: [u64; 4] = [0u64, 10u64, 48u64, 49u64]
+    let k = 0u64
+    while k < 4u64 {
+        let s = example.rack.mod_sq.State.new(48000.0)
+        let io = patched_io()
+        let c = 0u64
+        while c < 2u64 {
+            let _ = clock(mut s, mut io, 200u64, 100u64, PIT[c])
+            c = c + 1u64
+        }
+        // the third clock edge, the reset `delays[k]` samples later, the clock still high
+        let d = 0u64
+        while d <= delays[k] {
+            io.v[CLK] = 10.0f32
+            io.v[RST] = if d == delays[k] { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            d = d + 1u64
+        }
+        assert near(io.o[CV], PIT[0] / 12.0)
+        io.v[RST] = 0.0f32
+        if delays[k] <= 48u64 {
+            // step 1 is played by that clock: GATE high now, and the next clock plays step 2
+            assert io.o[GATE] == 10.0f32 && s.display()[1] == 1.0f32
+            io.v[CLK] = 0.0f32
+            s.step(mut io)
+            assert clock(mut s, mut io, 200u64, 100u64, PIT[1]) == 100u64
+        } else {
+            // armed: GATE low, and the next clock plays step 1
+            assert io.o[GATE] == 0.0f32 && s.display()[1] == 0.0f32
+            io.v[CLK] = 0.0f32
+            s.step(mut io)
+            assert clock(mut s, mut io, 200u64, 100u64, PIT[0]) == 100u64
+        }
+        k = k + 1u64
+    }
+}
+
+test "sq_a_reset_every_third_clock_makes_a_three_step_cycle" {
+    // "Shorter cycles are made by sending a divided clock to RESET": reset together with every 3rd edge
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    let c = 0u64
+    while c < 12u64 {
+        let i = 0u64
+        while i < 100u64 {
+            io.v[CLK] = if i < 50u64 { 10.0f32 } else { 0.0f32 }
+            io.v[RST] = if c % 3u64 == 0u64 && i < 50u64 { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            assert near(io.o[CV], PIT[c % 3u64] / 12.0)
+            assert io.o[GATE] == (if i < 50u64 { 10.0f32 } else { 0.0f32 })     // steps 1 … 3 are all ON
+            i = i + 1u64
+        }
+        c = c + 1u64
+    }
+    // module reset: armed on step 1
+    s.reset(1u32)
+    assert s.display()[0] == 0.0f32 && s.display()[1] == 0.0f32 && s.display()[2] == 0.0f32
+}
+
+test "sq_schmitt_levels_and_bounded_outputs" {
+    let s = example.rack.mod_sq.State.new(48000.0)
+    let io = patched_io()
+    // 1.9 V is not a clock; 2.1 V is; GATE follows the Schmitt state (high until below 1.0 V)
+    io.v[CLK] = 1.9f32
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32 && s.display()[1] == 0.0f32
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert io.o[GATE] == 10.0f32 && s.display()[1] == 1.0f32
+    io.v[CLK] = 1.5f32
+    s.step(mut io)
+    assert io.o[GATE] == 10.0f32
+    io.v[CLK] = 0.9f32
+    s.step(mut io)
+    assert io.o[GATE] == 0.0f32
+    // a wild clock and reset: CV stays inside 0 … 2 V, GATE at 0 or 10 V
+    let i = 0u64
+    while i < 20000u64 {
+        io.v[CLK] = (12.0 * std.f64.sin(i.to_f64() * 0.7)).to_f32()
+        io.v[RST] = (12.0 * std.f64.sin(i.to_f64() * 0.013)).to_f32()
+        s.step(mut io)
+        assert io.o[CV] >= 0.0f32 && io.o[CV] <= 2.0f32
+        assert io.o[GATE] == 0.0f32 || io.o[GATE] == 10.0f32
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// Engine level: the twelve utility / clock / sequence modules of this group in one patch
+// (cp, di, qv, lg, ns, cd, qz, sw, mh, sq, pg, rm), driven by PULSE's clock and heard through
+// the VCO and DRAIN. Checks that they run inside the real engine without allocating, without
+// tripping the NaN rule, and that the patch does what its cables say.
+// ============================================================================
+
+priv fn out_of(full: str) -> u64 {
+    match example.rack.patch.find_output(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn in_of(full: str) -> u64 {
+    match example.rack.patch.find_input(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn param_of(full: str) -> u32 {
+    match example.rack.patch.find_param(full) { .Some(i) => i, .None => 9999u32 }
+}
+
+priv fn group_patch() -> example.rack.patch.Patch {
+    let p = example.rack.patch.Patch.empty()
+    let ids: [str; 15] = ["pu", "ar", "dr", "cp", "di", "qv", "lg", "ns", "cd", "qz", "sw", "mh", "sq", "pg", "rm"]
+    let i = 0u64
+    while i < 15u64 {
+        let ty = match example.rack.patch.find_module(ids[i]) { .Some(t) => t, .None => 9999u64 }
+        assert p.mount(ty, .None).is_some()
+        i = i + 1u64
+    }
+    // clock: PULSE → divider → sequencer; the sequencer plays the quantised VCO through the LPG
+    assert p.connect(out_of("pu.clk"), in_of("cd.clk"))
+    assert p.connect(out_of("pu.clk"), in_of("sq.clk"))
+    assert p.connect(out_of("sq.cv"), in_of("qz.in"))
+    assert p.connect(out_of("qz.out"), in_of("ar.voct"))
+    assert p.connect(out_of("ar.saw"), in_of("pg.in"))
+    assert p.connect(out_of("sq.gate"), in_of("pg.strike"))
+    // ring modulator (Y from the hub through the attenuverter), quad VCA chain, multiple, output
+    assert p.connect(out_of("pg.out"), in_of("rm.x"))
+    assert p.connect(out_of("pu.clk"), in_of("mh.clk"))
+    assert p.connect(out_of("mh.o3"), in_of("di.in1"))
+    assert p.connect(out_of("di.out2"), in_of("rm.y"))
+    assert p.connect(out_of("rm.out"), in_of("qv.in1"))
+    assert p.connect(out_of("ns.noise"), in_of("qv.in2"))
+    assert p.connect(out_of("mh.o1"), in_of("qv.cv2"))
+    assert p.connect(out_of("qv.out4"), in_of("cp.ina"))
+    assert p.connect(out_of("cp.a1"), in_of("dr.inl"))
+    assert p.connect(out_of("cp.b2"), in_of("dr.inr"))
+    // logic and switch: divided clocks combined, the XOR steps the switch between noise sources
+    assert p.connect(out_of("cd.d2"), in_of("lg.a"))
+    assert p.connect(out_of("cd.mn"), in_of("lg.b"))
+    assert p.connect(out_of("lg.xor"), in_of("sw.clk"))
+    assert p.connect(out_of("cd.d4"), in_of("sw.rst"))
+    assert p.connect(out_of("ns.sh"), in_of("sw.in1"))
+    assert p.connect(out_of("mh.o2"), in_of("sw.in2"))
+    assert p.connect(out_of("sw.out"), in_of("ns.in"))               // feedback cable (delayed)
+    assert p.connect(out_of("cd.dn"), in_of("ns.clk"))
+    assert p.connect(out_of("sw.out"), in_of("mh.rate"))
+    p
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_group_budget0(mut eng: example.rack.engine.Engine, frames: u64) -> (f32, bool, u32) {
+    let peak = 0.0f32
+    let ok = true
+    let gate_rises = 0u32
+    let gate_was = false
+    let gate_out = out_of_gate()
+    let i = 0u64
+    while i < frames {
+        let (l, r) = eng.tick()
+        if !example.rack.testkit.is_finite(l) || !example.rack.testkit.is_finite(r) { ok = false }
+        if std.f32.abs(l) > peak { peak = std.f32.abs(l) }
+        let g = eng.out_volts(gate_out) > 5.0f32
+        if g && !gate_was { gate_rises = gate_rises + 1u32 }
+        gate_was = g
+        i = i + 1u64
+    }
+    let _ = eng.telemetry()
+    (peak, ok, gate_rises)
+}
+
+/// Global output index of `sq.gate` (first output of the 8 STEP module).
+priv fn out_of_gate() -> u64 {
+    example.rack.tables.MOD_OUT0[example.rack.tables.M_SQ].to_u64() + example.rack.tables.SQ_OUT_GATE
+}
+
+test "sq_group_patch_runs_in_the_engine_without_allocating_or_nan_resets" {
+    let patch = group_patch()
+    let eng = example.rack.engine.Engine.new(48000.0)
+    eng.apply_plan(patch.build_plan())
+    eng.set_param(param_of("dr.level"), 100.0)
+    eng.set_param(param_of("pu.div"), 1.0)                           // sixteenth notes
+    eng.set_param(example.rack.tables.P_TEMPO, 200.0)
+    eng.set_param(example.rack.tables.P_RUN, 1.0)
+    assert out_of_gate() == out_of("sq.gate")
+    // 2 s at 200 bpm: 13.33 sixteenth notes per second → 27 clocks; the default pattern has 6 gates per 8 steps
+    let (peak, ok, gates) = run_group_budget0(mut eng, 96000u64)
+    assert ok
+    assert eng.nan_resets == 0u32
+    assert peak > 0.05f32 && peak <= 1.0f32                          // the struck VCO reaches DRAIN
+    assert gates >= 19u32 && gates <= 21u32                          // 27 clocks: steps 1 … 27 with rests on 4 and 7
+    // every output of the group is inside the ±12 V limit and finite
+    let t = eng.telemetry()
+    assert t.slot(example.rack.tables.M_SQ, 1u64) == 1.0f32          // the sequencer was started by a clock
+    assert t.slot(example.rack.tables.M_CD, 3u64) > 3000.0f32        // the divider measured the clock: 3600 samples
+    assert t.slot(example.rack.tables.M_CD, 3u64) < 3700.0f32
+    let o = 0u64
+    while o < example.rack.tables.OUT_COUNT {
+        let v = eng.out_volts(o)
+        assert example.rack.testkit.is_finite(v) && std.f32.abs(v) <= 12.0f32
+        o = o + 1u64
+    }
+}

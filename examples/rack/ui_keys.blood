@@ -1,0 +1,167 @@
+namespace example.rack.ui
+
+// Keyboard bed (rack-system.md section 10.2): 61 keys C1–C6, octave steppers, pitch and mod
+// wheels. Notes, bend and mod leave as MIDI messages through `midi_queue`, the same path host
+// MIDI takes (`RackShared.gui_pop_midi` → the shim's MIDI ring → `handle_midi1`).
+
+/// Releases the note the on-screen keyboard holds.
+priv fn keys_release(mut ui: RackUiState) {
+    if ui.held_note < 0i32 { return }
+    push_midi(mut ui, 0x80u8, ui.held_note, 0i32)
+    ui.held_note = -1i32
+}
+
+/// DEFAULT PATCH: held note released, wheels back to rest (the octave is reset with the patch).
+priv fn keys_reset(mut ui: RackUiState) {
+    keys_release(mut ui)
+    if ui.pb != 50i32 {
+        ui.pb = 50i32
+        send_bend(mut ui)
+    }
+    if ui.mw != 0i32 {
+        ui.mw = 0i32
+        send_mod(mut ui)
+    }
+}
+
+/// Pointer down on key `k`: noteOn with the velocity of the vertical position inside the key.
+priv fn keys_press(mut ui: RackUiState, patch: example.rack.patch.Patch, k: u64, y: f32) {
+    keys_release(mut ui)
+    let note = example.rack.layout.key_note(k, patch.kbd_octave)
+    if note < 0i32 || note > 127i32 { return }
+    push_midi(mut ui, 0x90u8, note, example.rack.layout.key_velocity(k, y))
+    ui.held_note = note
+    ui.drag_kind = HIT_KEY
+    ui.drag_id = k.to_u32()
+    ui.status = "NOTE ${example.rack.note_name(note)}"
+}
+
+/// The pointer leaving the key releases the note (one note per pointer, no glissando).
+priv fn keys_drag(mut ui: RackUiState, x: f32, y: f32) {
+    if ui.held_note < 0i32 { return }
+    let on_key = match example.rack.layout.key_at(x, y) {
+        .Some(k) => k.to_u32() == ui.drag_id
+        .None => false
+    }
+    if !on_key { keys_release(mut ui) }
+}
+
+/// bend((pb − 50) / 50) as a 14-bit pitch-bend message.
+priv fn send_bend(mut ui: RackUiState) {
+    let b14 = 8192i32 + (ui.pb - 50i32) * 8192i32 / 50i32
+    let v = if b14 < 0i32 { 0i32 } else if b14 > 16383i32 { 16383i32 } else { b14 }
+    push_midi(mut ui, 0xE0u8, v & 0x7Fi32, (v >> 7i32) & 0x7Fi32)
+}
+
+/// mod(mw / 100) as controller 1.
+priv fn send_mod(mut ui: RackUiState) {
+    push_midi(mut ui, 0xB0u8, 1i32, (ui.mw * 127i32 + 50i32) / 100i32)
+}
+
+/// Vertical drag on a wheel: 32 px = the full range, upward raises.
+priv fn wheel_drag(mut ui: RackUiState, which: u32, y: f32) {
+    let raw = std.f64.round(ui.drag_start_val + (ui.drag_start_y - y).to_f64() * 100.0 / 32.0)
+    let v = (if raw < 0.0 { 0.0 } else if raw > 100.0 { 100.0 } else { raw }).to_i32()
+    if which == 0u32 {
+        if v == ui.pb { return }
+        ui.pb = v
+        send_bend(mut ui)
+        let shown = v - 50i32
+        ui.status = if shown > 0i32 { "PITCH BEND: +${shown}" } else { "PITCH BEND: ${shown}" }
+    } else {
+        if v == ui.mw { return }
+        ui.mw = v
+        send_mod(mut ui)
+        ui.status = "MOD WHEEL: ${v}"
+    }
+}
+
+/// The pitch wheel springs back to 50 on release; the mod wheel stays.
+priv fn wheel_release(mut ui: RackUiState, which: u32) {
+    if which != 0u32 || ui.pb == 50i32 { return }
+    ui.pb = 50i32
+    send_bend(mut ui)
+}
+
+priv fn render_wheel(mut ui: RackUiState, which: u64, value: i32, caption: str) {
+    let w = example.rack.layout.wheel_rect(which)
+    text_mu(mut ui.canvas, w.cx(), example.rack.layout.KEYBED_CAPTION_TOP, caption, blood_dsp_ui.canvas.ALIGN_CENTER)
+    let active = ui.drag_kind == HIT_WHEEL && ui.drag_id == which.to_u32()
+    let hot = is_hot(ui, HIT_WHEEL, which.to_u32(), 0i32)
+    ui.canvas.fill_rrect(w, col_on_accent(), 4.0f32)
+    // rest mark of the pitch wheel: the centre of its travel
+    if which == 0u64 { ui.canvas.line(w.x + 4.0f32, w.cy() + 0.5f32, w.x + w.w - 4.0f32, w.cy() + 0.5f32, white(0.12f32), 1.0f32) }
+    inset_border(mut ui.canvas, w, if active { col_accent2() } else if hot { col_muted() } else { col_line() }, 4.0f32, 1.0f32)
+    let thumb = example.rack.layout.wheel_thumb(which, value)
+    ui.canvas.fill_rrect(thumb, if active { col_white() } else { col_bone() }, 2.0f32)
+    ui.canvas.line(thumb.x + 3.0f32, thumb.cy(), thumb.x + thumb.w - 3.0f32, thumb.cy(), black(0.35f32), 1.0f32)
+    add_hit(mut ui, w, HIT_WHEEL, which.to_u32(), 0i32)
+}
+
+priv fn render_keybed(mut ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry) {
+    let bed = example.rack.layout.keybed_rect()
+    ui.canvas.fill_rrect_bottom(bed, col_dark(), 10.0f32)
+    ui.canvas.stroke_rrect_bottom(bed.inset(1.0f32), col_on_accent(), 9.0f32, 2.0f32)
+
+    // OCTAVE steppers and the range text
+    let cap_top = example.rack.layout.KEYBED_CAPTION_TOP
+    text_mu(mut ui.canvas, example.rack.layout.OCTAVE_CX, cap_top, "OCTAVE", blood_dsp_ui.canvas.ALIGN_CENTER)
+    let down = example.rack.layout.octave_button(false)
+    let up = example.rack.layout.octave_button(true)
+    draw_stepper(mut ui.canvas, down, false, is_hot(ui, HIT_OCTAVE, 0u32, -1i32), is_down(ui, HIT_OCTAVE, 0u32, -1i32))
+    draw_stepper(mut ui.canvas, up, true, is_hot(ui, HIT_OCTAVE, 0u32, 1i32), is_down(ui, HIT_OCTAVE, 0u32, 1i32))
+    add_hit(mut ui, down, HIT_OCTAVE, 0u32, -1i32)
+    add_hit(mut ui, up, HIT_OCTAVE, 0u32, 1i32)
+    let base = example.rack.layout.key_note(0u64, patch.kbd_octave)
+    txt(
+        mut ui.canvas, example.rack.layout.OCTAVE_CX, example.rack.layout.OCTAVE_TEXT_TOP, 11.0f32,
+        "${example.rack.note_name(base)}–${example.rack.note_name(base + 60i32)}", 9.0f32, col_text(),
+        blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, blood_dsp_ui.canvas.ALIGN_CENTER, 0.0f32,
+    )
+
+    render_wheel(mut ui, 0u64, ui.pb, "PB")
+    render_wheel(mut ui, 1u64, ui.mw, "MW")
+
+    // a key is "on" while MIDI>CV holds its note (or the pointer holds it, before audio answers)
+    let pu = example.rack.tables.M_PU
+    let sounding = if patch.is_mounted(pu) && telem.slot(pu, 1u64) >= 0.5f32 { telem.slot(pu, 0u64).to_i32() } else { -1i32 }
+    // whites first so that sharps paint and hit-test on top
+    let pass = 0u32
+    while pass < 2u32 {
+        let k = 0u64
+        while k < example.rack.layout.KEY_COUNT {
+            let is_black = example.rack.layout.key_is_black(k)
+            if is_black == (pass == 1u32) {
+                let r = example.rack.layout.key_rect(k)
+                let note = example.rack.layout.key_note(k, patch.kbd_octave)
+                let on = note == sounding || note == ui.held_note
+                let hot = is_hot(ui, HIT_KEY, k.to_u32(), 0i32)
+                if is_black {
+                    // 0 2px 3px rgba(0,0,0,.5) onto the white keys
+                    ui.canvas.fill_rrect_bottom(rect(r.x - 1.5f32, r.y, r.w + 3.0f32, r.h + 3.5f32), black(0.18f32), 4.5f32)
+                    ui.canvas.fill_rrect_bottom(rect(r.x, r.y, r.w, r.h + 2.0f32), black(0.3f32), 3.0f32)
+                    ui.canvas.fill_rrect_bottom(r, if on { col_accent() } else { rgb(26u8, 18u8, 20u8) }, 3.0f32)     // #1A1214
+                    if !on {
+                        // a soft sheen down the front of the key
+                        ui.canvas.fill_rrect_bottom(rect(r.x + 3.0f32, r.y + 1.0f32, r.w - 6.0f32, r.h - 6.0f32), white(if hot { 0.16f32 } else { 0.07f32 }), 2.0f32)
+                    }
+                    ui.canvas.stroke_rrect_bottom(r.inset(0.5f32), rgb(10u8, 5u8, 6u8), 2.5f32, 1.0f32)
+                } else {
+                    ui.canvas.fill_rrect_bottom(r, if on { col_accent() } else { col_bone() }, 4.0f32)
+                    if hot && !on { ui.canvas.fill_rrect_bottom(r, black(0.08f32), 4.0f32) }
+                    ui.canvas.stroke_rrect_bottom(r.inset(0.5f32), rgb(10u8, 5u8, 6u8), 3.5f32, 1.0f32)
+                    if k % 12u64 == 0u64 {
+                        txt(
+                            mut ui.canvas, r.cx(), r.y + r.h - 13.0f32, 8.0f32, example.rack.note_name(note), 8.0f32,
+                            if on { col_on_accent() } else { rgb(90u8, 58u8, 56u8) },                                  // #5A3A38
+                            blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM, blood_dsp_ui.canvas.ALIGN_CENTER, 0.0f32,
+                        )
+                    }
+                }
+                add_hit(mut ui, r, HIT_KEY, k.to_u32(), 0i32)
+            }
+            k = k + 1u64
+        }
+        pass = pass + 1u32
+    }
+}

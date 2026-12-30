@@ -1,0 +1,115 @@
+// DISPLAY mod=sw: d0=active step a, integer, 0..3 (0-based; the panel shows a + 1); d1=number of steps n = K(sw.steps), integer, 2..4; d2=1 when a step has been started by a clock (pos >= 0), 0 while armed; d3=unused (0); trace0=O(sw.out), volts, draw -5..+5 over a 0.5 s window (colour slot red); text T1=constant "4 > 1"; T2="STEP " + integer (d0 + 1) (the RANDOM lamp is the toggle value of control sw.rnd)
+namespace example.rack.mod_sw
+
+// SEQ SWITCH (SHUNT) · 4 to 1 and 1 to 4
+// Clocked switch routing four inputs to one output and one input to four.
+//
+// Spec: docs/design/rack/modules-extended.md § SHUNT (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_sw_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     SW_K_STEPS    sw.steps   stepped knob  2 .. 4           default 4
+//     SW_K_RND      sw.rnd     toggle        0 .. 1           default 0
+//   inputs    io.v[..] volts, io.patched(i)
+//     SW_IN_CLK     sw.clk     CLOCK    clock
+//     SW_IN_RST     sw.rst     RESET    gate
+//     SW_IN_IN      sw.in      IN       audio
+//     SW_IN_IN1     sw.in1     IN 1     audio
+//     SW_IN_IN2     sw.in2     IN 2     audio
+//     SW_IN_IN3     sw.in3     IN 3     audio
+//     SW_IN_IN4     sw.in4     IN 4     audio
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     SW_OUT_OUT    sw.out     OUT      audio
+//     SW_OUT_OUT1   sw.out1    OUT 1    audio
+//     SW_OUT_OUT2   sw.out2    OUT 2    audio
+//     SW_OUT_OUT3   sw.out3    OUT 3    audio
+//     SW_OUT_OUT4   sw.out4    OUT 4    audio
+//   traces    io.trace[0..1] (the signal the display draws, one value per sample)
+
+priv const CLK: u64 = example.rack.tables.SW_IN_CLK
+priv const RST: u64 = example.rack.tables.SW_IN_RST
+/// IN 1 … IN 4 are inputs IN1 … IN1 + 3 and OUT 1 … OUT 4 are outputs OUT1 … OUT1 + 3.
+priv const IN1: u64 = example.rack.tables.SW_IN_IN1
+priv const OUT1: u64 = example.rack.tables.SW_OUT_OUT1
+
+pub struct State {
+    pub fs: f64
+    pub trig_n: u32
+    pub counter: example.rack.dsp.StepCounter
+    pub rng: example.rack.dsp.Rng
+    pub clk: example.rack.dsp.Schmitt
+    pub rst: example.rack.dsp.Schmitt
+    /// Active step and step count of the last sample (display only).
+    pub a: i32
+    pub n: i32
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        trig_n: example.rack.dsp.n_trig(sample_rate)
+        counter: example.rack.dsp.StepCounter.new()
+        rng: example.rack.dsp.Rng.for_module("sw", 1u32, 0u32)
+        clk: example.rack.dsp.Schmitt.new()
+        rst: example.rack.dsp.Schmitt.new()
+        a: 0i32
+        n: 4i32
+    }
+}
+
+/// Initial state of the spec; the generator is re-seeded from the patch seed (stream 0). RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    s.counter = example.rack.dsp.StepCounter.new()
+    s.rng = example.rack.dsp.Rng.for_module("sw", seed, 0u32)
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.rst = example.rack.dsp.Schmitt.new()
+    s.a = 0i32
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Step count and edges
+    let k = io.s(example.rack.tables.SW_K_STEPS)
+    let n = if k < 2i32 { 2i32 } else if k > 4i32 { 4i32 } else { k }
+    let ck = s.clk.update(io.v[CLK].to_f64())
+    let rs = s.rst.update(io.v[RST].to_f64())
+    // 2. Step counter (X3) with the module's own next() rule
+    if s.counter.advance(ck, rs, s.trig_n) {
+        let pos = s.counter.pos
+        if pos < 0i32 {
+            s.counter.pos = 0i32
+        } else {
+            let c = pos % n
+            if io.on(example.rack.tables.SW_K_RND) {
+                // one of the other n − 1 steps: never the same step twice in a row
+                let jump = std.f64.floor(s.rng.rnd() * (n - 1i32).to_f64()).to_i32()
+                s.counter.pos = (c + 1i32 + jump) % n
+            } else {
+                s.counter.pos = (c + 1i32) % n
+            }
+        }
+    }
+    // 3. Active step
+    let a = s.counter.active() % n
+    s.a = a
+    s.n = n
+    let au = a.to_u64()
+    // 4. 4-to-1 section
+    let y = io.v[IN1 + au]
+    io.o[example.rack.tables.SW_OUT_OUT] = y
+    io.trace[0] = y
+    // 5. 1-to-4 section: inactive outputs are exactly 0 V
+    let x = io.v[example.rack.tables.SW_IN_IN]
+    io.o[OUT1] = if a == 0i32 { x } else { 0.0f32 }
+    io.o[OUT1 + 1u64] = if a == 1i32 { x } else { 0.0f32 }
+    io.o[OUT1 + 2u64] = if a == 2i32 { x } else { 0.0f32 }
+    io.o[OUT1 + 3u64] = if a == 3i32 { x } else { 0.0f32 }
+}
+
+/// Display state for the UI. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.a.to_f32(), s.n.to_f32(), if s.counter.pos >= 0i32 { 1.0f32 } else { 0.0f32 }, 0.0f32]
+}

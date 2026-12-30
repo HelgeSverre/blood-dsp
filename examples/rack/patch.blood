@@ -1,0 +1,678 @@
+namespace example.rack.patch
+
+// Patch state of the Rack (`caps: []`, UI / main thread only): rack layout, cables and the
+// global UI settings, plus the compiler that turns it into the audio thread's evaluation plan.
+// Spec: docs/design/rack/rack-system.md sections 4.2, 6.1, 7.1, 13 and 14.
+//
+// Control values are NOT part of this struct: they are host parameters (one per control,
+// `example.rack.tables`), live in the `ParamStore` and are saved next to the patch in the
+// plugin state payload (`example.rack.encode_state_payload`).
+
+/// Version byte of `Patch.encode`.
+pub const PATCH_FORMAT_VERSION: u8 = 1u8
+/// MUTATION's initial register, bit 0 first: 1 0 1 1 0 0 1 0 1 1 0 1 0 0 0 1.
+pub const MU_BITS_DEFAULT: u16 = 0x8B4Du16
+
+/// A mounted module: type, row (0 or 1) and the HP index of its left edge.
+@derive(Copy, Eq)
+pub struct Slot {
+    pub ty: u8
+    pub row: u8
+    pub hp0: u8
+}
+
+/// A cable from a global output index to a global input index.
+@derive(Copy, Eq)
+pub struct Cable {
+    pub from: u16
+    pub to: u16
+}
+
+/// A maximal run of free HP in a row.
+@derive(Copy, Eq)
+pub struct Gap {
+    pub row: u8
+    pub hp0: u8
+    pub hp: u8
+}
+
+pub struct Patch {
+    /// Rack layout in mount order.
+    pub slots: Vec<Slot>
+    /// Cables in creation order (drawing order and lane of inter-row cables).
+    pub cables: Vec<Cable>
+    /// CABLES header knob (`hd.op`), 20 … 100 %. Visual only.
+    pub cable_opacity: f32
+    /// SLACK header knob (`hd.slack`), 0 … 200 %. Visual only.
+    pub slack: f32
+    /// On-screen keyboard octave, −1 … +1.
+    pub kbd_octave: i32
+    /// `globals.seed`: patch seed of every random generator.
+    pub seed: u32
+    /// MUTATION's 16-bit register, bit 0 first. Stored with the patch because the user edits it.
+    pub mu_bits: u16
+    /// Per type: incremented at every mount (see `Plan.mount_gen`).
+    pub mount_gen: [u8; 64]
+    /// Incremented when a whole patch is loaded (see `Plan.epoch`).
+    pub epoch: u32
+    /// Incremented by every change; becomes `Plan.serial`.
+    pub rev: u32
+    /// Entries dropped by the last `decode` (unknown ids, overlaps, illegal cables).
+    pub dropped: u32
+}
+
+// ── Catalogue lookups by id ("ar", "ar.voct", "pu.pitch", "ar.tune") ──────────────────────────
+
+pub fn find_module(id: str) -> Option<u64> {
+    let i = 0u64
+    while i < example.rack.tables.MOD_COUNT {
+        if example.rack.tables.MOD_ID[i] == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn split_ref(full: str) -> Option<(u64, str)> {
+    let parts = full.split(".")
+    if parts.len() != 2u64 { return .None }
+    match find_module(parts[0]) {
+        .Some(m) => .Some((m, parts[1].clone()))
+        .None => .None
+    }
+}
+
+/// Global input index of `"<module>.<jack>"`.
+pub fn find_input(full: str) -> Option<u64> {
+    let (m, key) = match split_ref(full) { .Some(r) => r, .None => return .None }
+    let i0 = example.rack.tables.MOD_IN0[m].to_u64()
+    let n = example.rack.tables.MOD_NIN[m].to_u64()
+    let j = 0u64
+    while j < n {
+        if example.rack.tables.IN_ID[i0 + j] == key { return .Some(i0 + j) }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Global output index of `"<module>.<jack>"`.
+pub fn find_output(full: str) -> Option<u64> {
+    let (m, key) = match split_ref(full) { .Some(r) => r, .None => return .None }
+    let o0 = example.rack.tables.MOD_OUT0[m].to_u64()
+    let n = example.rack.tables.MOD_NOUT[m].to_u64()
+    let j = 0u64
+    while j < n {
+        if example.rack.tables.OUT_ID[o0 + j] == key { return .Some(o0 + j) }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Global control index of `"<module>.<control>"`.
+pub fn find_control(full: str) -> Option<u64> {
+    let (m, key) = match split_ref(full) { .Some(r) => r, .None => return .None }
+    let c0 = example.rack.tables.MOD_CTL0[m].to_u64()
+    let n = example.rack.tables.MOD_NCTL[m].to_u64()
+    let j = 0u64
+    while j < n {
+        if example.rack.tables.CTL_ID[c0 + j] == key { return .Some(c0 + j) }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Host parameter id of `"<module>.<control>"`.
+pub fn find_param(full: str) -> Option<u32> {
+    match find_control(full) {
+        .Some(c) => .Some(example.rack.tables.CTL_PARAM_BASE + c.to_u32())
+        .None => .None
+    }
+}
+
+// ── Construction ──────────────────────────────────────────────────────────────────────────────
+
+/// An empty rack with default global settings.
+pub fn Patch.empty() -> Patch {
+    Patch {
+        slots: Vec.with_capacity<Slot>(example.rack.tables.MOD_COUNT)
+        cables: Vec.with_capacity<Cable>(example.rack.tables.IN_COUNT)
+        cable_opacity: example.rack.tables.CABLE_OPACITY_DEFAULT
+        slack: example.rack.tables.SLACK_DEFAULT
+        kbd_octave: 0i32
+        seed: 1u32
+        mu_bits: MU_BITS_DEFAULT
+        mount_gen: [0u8; 64]
+        epoch: 0u32
+        rev: 0u32
+        dropped: 0u32
+    }
+}
+
+/// The built-in default state: default rack, default 12 cables (rack-system.md section 13.5).
+pub fn Patch.default() -> Patch {
+    let p = Patch.empty()
+    p.fill_default()
+    p.rev = 1u32
+    p
+}
+
+priv fn Patch.fill_default(mut p: Patch) {
+    p.slots.clear()
+    p.cables.clear()
+    let i = 0u64
+    while i < example.rack.tables.DEFAULT_RACK_COUNT {
+        let _ = p.place(
+            example.rack.tables.DEFAULT_RACK_MOD[i].to_u64(),
+            example.rack.tables.DEFAULT_RACK_ROW[i].to_u64(),
+            example.rack.tables.DEFAULT_RACK_HP0[i].to_u64(),
+        )
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < example.rack.tables.DEFAULT_CABLE_COUNT {
+        let _ = p.connect(
+            example.rack.tables.DEFAULT_CABLE_FROM[i].to_u64(),
+            example.rack.tables.DEFAULT_CABLE_TO[i].to_u64(),
+        )
+        i = i + 1u64
+    }
+    p.cable_opacity = example.rack.tables.CABLE_OPACITY_DEFAULT
+    p.slack = example.rack.tables.SLACK_DEFAULT
+    p.kbd_octave = 0i32
+    p.seed = 1u32
+    p.mu_bits = MU_BITS_DEFAULT
+}
+
+@overflow(wrap)
+priv fn Patch.touch(mut p: Patch) {
+    p.rev = p.rev + 1u32
+}
+
+/// DEFAULT PATCH (section 9): default rack and cables; every module restarts from its initial state.
+/// The caller also returns every control to its default.
+@overflow(wrap)
+pub fn Patch.load_default(mut p: Patch) {
+    p.fill_default()
+    p.epoch = p.epoch + 1u32
+    p.dropped = 0u32
+    p.touch()
+}
+
+// ── Rack layout (sections 4.2 and 14) ─────────────────────────────────────────────────────────
+
+pub fn Patch.slot_of(p: Patch, ty: u64) -> Option<Slot> {
+    let i = 0u64
+    while i < p.slots.len() {
+        if p.slots[i].ty.to_u64() == ty { return .Some(p.slots[i]) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Patch.is_mounted(p: Patch, ty: u64) -> bool {
+    p.slot_of(ty).is_some()
+}
+
+/// The free stretches of rail: row 0 left to right, then row 1 left to right ("first gap" order).
+pub fn Patch.gaps(p: Patch) -> Vec<Gap> {
+    let out = Vec.with_capacity<Gap>(16u64)
+    let row = 0u64
+    while row < example.rack.tables.ROW_COUNT {
+        let at = 0u64
+        while at < example.rack.tables.ROW_HP {
+            // the module with the lowest hp0 at or after `at` in this row
+            let next_hp0 = example.rack.tables.ROW_HP
+            let next_end = example.rack.tables.ROW_HP
+            let i = 0u64
+            while i < p.slots.len() {
+                let s = p.slots[i]
+                if s.row.to_u64() == row && s.hp0.to_u64() >= at && s.hp0.to_u64() < next_hp0 {
+                    next_hp0 = s.hp0.to_u64()
+                    next_end = next_hp0 + example.rack.tables.MOD_HP[s.ty.to_u64()].to_u64()
+                }
+                i = i + 1u64
+            }
+            if next_hp0 > at {
+                out.push(Gap { row: row.to_u8(), hp0: at.to_u8(), hp: (next_hp0 - at).to_u8() })
+            }
+            at = next_end
+        }
+        row = row + 1u64
+    }
+    out
+}
+
+/// The gap a module of `hp` HP would go into: the targeted gap `(row, hp0)` if it still exists
+/// and is wide enough, otherwise the first gap that is wide enough.
+pub fn Patch.fit(p: Patch, hp: u64, target: Option<(u64, u64)>) -> Option<Gap> {
+    let gaps = p.gaps()
+    if target is .Some(t) {
+        let i = 0u64
+        while i < gaps.len() {
+            let g = gaps[i]
+            if g.row.to_u64() == t.0 && g.hp0.to_u64() == t.1 && g.hp.to_u64() >= hp { return .Some(g) }
+            i = i + 1u64
+        }
+    }
+    let i = 0u64
+    while i < gaps.len() {
+        if gaps[i].hp.to_u64() >= hp { return .Some(gaps[i]) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn Patch.is_free(p: Patch, row: u64, hp0: u64, hp: u64) -> bool {
+    if row >= example.rack.tables.ROW_COUNT || hp0 + hp > example.rack.tables.ROW_HP { return false }
+    let i = 0u64
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        let a = s.hp0.to_u64()
+        let b = a + example.rack.tables.MOD_HP[s.ty.to_u64()].to_u64()
+        if s.row.to_u64() == row && hp0 < b && a < hp0 + hp { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Mounts type `ty` with its left edge at `(row, hp0)`. False when the type is unknown, already
+/// mounted, or the position is occupied or outside the rack.
+@overflow(wrap)
+pub fn Patch.place(mut p: Patch, ty: u64, row: u64, hp0: u64) -> bool {
+    if ty >= example.rack.tables.MOD_COUNT || p.is_mounted(ty) { return false }
+    if !p.is_free(row, hp0, example.rack.tables.MOD_HP[ty].to_u64()) { return false }
+    p.slots.push(Slot { ty: ty.to_u8(), row: row.to_u8(), hp0: hp0.to_u8() })
+    p.mount_gen[ty] = p.mount_gen[ty] + 1u8
+    p.touch()
+    true
+}
+
+/// Mount (section 14.2): into the targeted gap if it fits, else the first gap that fits.
+/// Returns the row it went into, or `.None` when nothing changed.
+pub fn Patch.mount(mut p: Patch, ty: u64, target: Option<(u64, u64)>) -> Option<u64> {
+    if ty >= example.rack.tables.MOD_COUNT || p.is_mounted(ty) { return .None }
+    let gap = match p.fit(example.rack.tables.MOD_HP[ty].to_u64(), target) { .Some(g) => g, .None => return .None }
+    if p.place(ty, gap.row.to_u64(), gap.hp0.to_u64()) { .Some(gap.row.to_u64()) } else { .None }
+}
+
+/// Eject (section 14.3): removes the module and every cable that starts or ends at one of its jacks.
+pub fn Patch.eject(mut p: Patch, ty: u64) -> bool {
+    if !p.is_mounted(ty) { return false }
+    let kept = Vec.with_capacity<Slot>(example.rack.tables.MOD_COUNT)
+    let i = 0u64
+    while i < p.slots.len() {
+        if p.slots[i].ty.to_u64() != ty { kept.push(p.slots[i]) }
+        i = i + 1u64
+    }
+    p.slots = move kept
+    let cables = Vec.with_capacity<Cable>(example.rack.tables.IN_COUNT)
+    i = 0u64
+    while i < p.cables.len() {
+        let c = p.cables[i]
+        if example.rack.tables.OUT_MOD[c.from.to_u64()].to_u64() != ty
+            && example.rack.tables.IN_MOD[c.to.to_u64()].to_u64() != ty
+        {
+            cables.push(c)
+        }
+        i = i + 1u64
+    }
+    p.cables = move cables
+    p.touch()
+    true
+}
+
+// ── Cables (section 6.1) ──────────────────────────────────────────────────────────────────────
+
+/// Index in `cables` of the cable into global input `input`.
+pub fn Patch.cable_into(p: Patch, input: u64) -> Option<u64> {
+    let i = 0u64
+    while i < p.cables.len() {
+        if p.cables[i].to.to_u64() == input { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// True when at least one cable leaves global output `output`.
+pub fn Patch.output_used(p: Patch, output: u64) -> bool {
+    let i = 0u64
+    while i < p.cables.len() {
+        if p.cables[i].from.to_u64() == output { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn Patch.remove_cable_at(mut p: Patch, index: u64) {
+    let kept = Vec.with_capacity<Cable>(example.rack.tables.IN_COUNT)
+    let i = 0u64
+    while i < p.cables.len() {
+        if i != index { kept.push(p.cables[i]) }
+        i = i + 1u64
+    }
+    p.cables = move kept
+}
+
+/// Add / replace: any cable into `input` is removed and (output, input) is appended.
+/// False when a jack is unknown or its module is not mounted.
+pub fn Patch.connect(mut p: Patch, output: u64, input: u64) -> bool {
+    if output >= example.rack.tables.OUT_COUNT || input >= example.rack.tables.IN_COUNT { return false }
+    if !p.is_mounted(example.rack.tables.OUT_MOD[output].to_u64()) { return false }
+    if !p.is_mounted(example.rack.tables.IN_MOD[input].to_u64()) { return false }
+    if p.cable_into(input) is .Some(old) {
+        p.remove_cable_at(old)
+    }
+    p.cables.push(Cable { from: output.to_u16(), to: input.to_u16() })
+    p.touch()
+    true
+}
+
+/// Remove the cable into `input`. False when the input has none.
+pub fn Patch.disconnect(mut p: Patch, input: u64) -> bool {
+    match p.cable_into(input) {
+        .Some(i) => {
+            p.remove_cable_at(i)
+            p.touch()
+            true
+        }
+        .None => false
+    }
+}
+
+/// UNPLUG ALL.
+pub fn Patch.clear_cables(mut p: Patch) {
+    p.cables.clear()
+    p.touch()
+}
+
+// ── Evaluation plan (section 7.1) ─────────────────────────────────────────────────────────────
+
+priv fn has_bit(mask: u64, i: u64) -> bool {
+    ((mask >> i) & 1u64) == 1u64
+}
+
+/// Compiles the patch into the audio thread's evaluation plan:
+///   1–5  cables that close a feedback cycle are marked "delayed": in every strongly connected
+///        component with a cycle, the cables entering its module with the lowest rack position
+///        from inside the component; repeated until no cycle is left,
+///   6    Kahn's topological sort over the direct cables, lowest rack position first.
+/// Deterministic: the same rack and cable list always give the same plan.
+pub fn Patch.build_plan(p: Patch) -> example.rack.engine.Plan {
+    let plan = example.rack.engine.Plan.empty()
+    plan.serial = p.rev
+    plan.epoch = p.epoch
+    plan.seed = p.seed
+    plan.mu_bits = p.mu_bits
+    plan.mount_gen = p.mount_gen
+
+    let n_mod = example.rack.tables.MOD_COUNT
+    let mounted = 0u64
+    let pos: [u32; 64] = [0u32; 64]
+    let i = 0u64
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        mounted = mounted | (1u64 << s.ty.to_u64())
+        pos[s.ty.to_u64()] = s.row.to_u32() * 256u32 + s.hp0.to_u32()
+        i = i + 1u64
+    }
+    plan.mounted = mounted
+
+    let nc = p.cables.len()
+    let delayed = Vec.filled<bool>(nc, false)
+
+    // Steps 2–5: break every cycle.
+    let pass = 0u64
+    while pass <= nc {
+        let reach: [u64; 64] = [0u64; 64]
+        let c = 0u64
+        while c < nc {
+            if !delayed[c] {
+                let a = example.rack.tables.OUT_MOD[p.cables[c].from.to_u64()].to_u64()
+                let b = example.rack.tables.IN_MOD[p.cables[c].to.to_u64()].to_u64()
+                reach[a] = reach[a] | (1u64 << b)
+            }
+            c = c + 1u64
+        }
+        // transitive closure (Warshall on bit rows): reach[i] = modules reachable over ≥ 1 direct cable
+        let k = 0u64
+        while k < n_mod {
+            let j = 0u64
+            while j < n_mod {
+                if has_bit(reach[j], k) { reach[j] = reach[j] | reach[k] }
+                j = j + 1u64
+            }
+            k = k + 1u64
+        }
+        let changed = false
+        let seen = 0u64
+        let m = 0u64
+        while m < n_mod {
+            if has_bit(mounted, m) && !has_bit(seen, m) && has_bit(reach[m], m) {
+                // the strongly connected component of m, and its module with the lowest rack position
+                let scc = 0u64
+                let low = m
+                let q = 0u64
+                while q < n_mod {
+                    if has_bit(reach[m], q) && has_bit(reach[q], m) {
+                        scc = scc | (1u64 << q)
+                        if pos[q] < pos[low] { low = q }
+                    }
+                    q = q + 1u64
+                }
+                seen = seen | scc
+                c = 0u64
+                while c < nc {
+                    if !delayed[c] {
+                        let a = example.rack.tables.OUT_MOD[p.cables[c].from.to_u64()].to_u64()
+                        let b = example.rack.tables.IN_MOD[p.cables[c].to.to_u64()].to_u64()
+                        if b == low && has_bit(scc, a) {
+                            delayed[c] = true
+                            changed = true
+                        }
+                    }
+                    c = c + 1u64
+                }
+            }
+            m = m + 1u64
+        }
+        if !changed { break }
+        pass = pass + 1u64
+    }
+
+    // Step 6: Kahn's algorithm over the direct cables, lowest rack position first.
+    let preds: [u64; 64] = [0u64; 64]
+    let c = 0u64
+    while c < nc {
+        let cab = p.cables[c]
+        let a = example.rack.tables.OUT_MOD[cab.from.to_u64()].to_u64()
+        let b = example.rack.tables.IN_MOD[cab.to.to_u64()].to_u64()
+        if !delayed[c] { preds[b] = preds[b] | (1u64 << a) }
+        plan.in_src[cab.to.to_u64()] = if delayed[c] { cab.from | example.rack.engine.SRC_DELAYED } else { cab.from }
+        let in_local = cab.to.to_u64() - example.rack.tables.MOD_IN0[b].to_u64()
+        let out_local = cab.from.to_u64() - example.rack.tables.MOD_OUT0[a].to_u64()
+        plan.in_mask[b] = plan.in_mask[b] | (1u8 << in_local.to_u8())
+        plan.out_mask[a] = plan.out_mask[a] | (1u8 << out_local.to_u8())
+        c = c + 1u64
+    }
+    let remaining = mounted
+    let n_order = 0u64
+    while remaining != 0u64 {
+        let pick = n_mod
+        let fallback = n_mod
+        let m = 0u64
+        while m < n_mod {
+            if has_bit(remaining, m) {
+                if fallback == n_mod || pos[m] < pos[fallback] { fallback = m }
+                if (preds[m] & remaining) == 0u64 && (pick == n_mod || pos[m] < pos[pick]) { pick = m }
+            }
+            m = m + 1u64
+        }
+        // `pick` always exists once the cycles are broken; `fallback` only guards termination.
+        let take = if pick < n_mod { pick } else { fallback }
+        plan.order[n_order] = take.to_u8()
+        n_order = n_order + 1u64
+        remaining = remaining ^ (1u64 << take)
+    }
+    plan.n_order = n_order.to_u32()
+    plan
+}
+
+/// True when cable `index` of the cable list is delayed in the plan built from this patch.
+pub fn Patch.is_delayed(p: Patch, plan: example.rack.engine.Plan, index: u64) -> bool {
+    if index >= p.cables.len() { return false }
+    (plan.in_src[p.cables[index].to.to_u64()] & example.rack.engine.SRC_DELAYED) != 0u16
+        && plan.in_src[p.cables[index].to.to_u64()] != example.rack.engine.SRC_NONE
+}
+
+// ── Serialisation (binary form of the patch of section 13; ids, not indices) ──────────────────
+//
+//   u8  PATCH_FORMAT_VERSION
+//   f32 cable_opacity   f32 slack   i8 kbd_octave   u32 seed   u16 mu_bits
+//   u8  module count, then per module:  2 bytes type id (ASCII), u8 row, u8 hp0
+//   u8  cable count,  then per cable:   2 bytes module id, u8 output index in the module,
+//                                       2 bytes module id, u8 input index in the module
+// All integers little endian. Type ids are stored as text so that a patch survives a catalogue
+// that grows or is reordered.
+
+priv fn put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+priv fn put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn put_id(mut out: Vec<u8>, ty: u64) {
+    let id: [u8] = example.rack.tables.MOD_ID[ty]
+    out.push(id[0])
+    out.push(id[1])
+}
+
+pub fn Patch.encode(p: Patch) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64 + p.slots.len() * 4u64 + p.cables.len() * 6u64)
+    out.push(PATCH_FORMAT_VERSION)
+    put_u32(mut out, p.cable_opacity.to_bits())
+    put_u32(mut out, p.slack.to_bits())
+    out.push((p.kbd_octave + 1i32).to_u8())
+    put_u32(mut out, p.seed)
+    put_u16(mut out, p.mu_bits)
+    out.push(p.slots.len().to_u8())
+    let i = 0u64
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        put_id(mut out, s.ty.to_u64())
+        out.push(s.row)
+        out.push(s.hp0)
+        i = i + 1u64
+    }
+    out.push(p.cables.len().to_u8())
+    i = 0u64
+    while i < p.cables.len() {
+        let c = p.cables[i]
+        let a = example.rack.tables.OUT_MOD[c.from.to_u64()].to_u64()
+        let b = example.rack.tables.IN_MOD[c.to.to_u64()].to_u64()
+        put_id(mut out, a)
+        out.push((c.from.to_u64() - example.rack.tables.MOD_OUT0[a].to_u64()).to_u8())
+        put_id(mut out, b)
+        out.push((c.to.to_u64() - example.rack.tables.MOD_IN0[b].to_u64()).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn get_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn get_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn module_by_bytes(c0: u8, c1: u8) -> Option<u64> {
+    let i = 0u64
+    while i < example.rack.tables.MOD_COUNT {
+        let id: [u8] = example.rack.tables.MOD_ID[i]
+        if id[0] == c0 && id[1] == c1 { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn finite_or(x: f32, fallback: f32) -> f32 {
+    if x == x && (x - x) == 0.0f32 { x } else { fallback }
+}
+
+/// Decodes `bytes` into `p` (replacing layout, cables and globals) following the load rules of
+/// section 13.1: a module with an unknown type, a type that is already present, or a position
+/// that overlaps another module or exceeds HP 100 is dropped together with its cables; a cable
+/// that names a module that is not mounted or an unknown jack, or that is a second cable into
+/// the same input, is dropped; out-of-range globals are clamped. `p.dropped` counts the drops.
+/// Returns false (and leaves `p` untouched) when the bytes are not a patch of this version.
+@overflow(wrap)
+pub fn Patch.decode(mut p: Patch, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 17u64 || bytes[0] != PATCH_FORMAT_VERSION { return false }
+    let n_slots = bytes[16].to_u64()
+    let cables_at = 17u64 + n_slots * 4u64
+    if n < cables_at + 1u64 { return false }
+    let n_cables = bytes[cables_at].to_u64()
+    if n < cables_at + 1u64 + n_cables * 6u64 { return false }
+
+    p.slots.clear()
+    p.cables.clear()
+    p.dropped = 0u32
+    p.cable_opacity = blood_dsp_core.math.clamp_f32(
+        finite_or(std.f32.from_bits(get_u32(bytes, 1u64)), example.rack.tables.CABLE_OPACITY_DEFAULT),
+        example.rack.tables.CABLE_OPACITY_MIN,
+        example.rack.tables.CABLE_OPACITY_MAX,
+    )
+    p.slack = blood_dsp_core.math.clamp_f32(
+        finite_or(std.f32.from_bits(get_u32(bytes, 5u64)), example.rack.tables.SLACK_DEFAULT),
+        example.rack.tables.SLACK_MIN,
+        example.rack.tables.SLACK_MAX,
+    )
+    let oct = bytes[9].to_i32() - 1i32
+    p.kbd_octave = if oct < -1i32 { -1i32 } else if oct > 1i32 { 1i32 } else { oct }
+    p.seed = get_u32(bytes, 10u64)
+    p.mu_bits = get_u16(bytes, 14u64)
+
+    let i = 0u64
+    while i < n_slots {
+        let at = 17u64 + i * 4u64
+        let ok = match module_by_bytes(bytes[at], bytes[at + 1u64]) {
+            .Some(ty) => p.place(ty, bytes[at + 2u64].to_u64(), bytes[at + 3u64].to_u64())
+            .None => false
+        }
+        if !ok { p.dropped = p.dropped + 1u32 }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n_cables {
+        let at = cables_at + 1u64 + i * 6u64
+        let ok = match (module_by_bytes(bytes[at], bytes[at + 1u64]), module_by_bytes(bytes[at + 3u64], bytes[at + 4u64])) {
+            (.Some(a), .Some(b)) => {
+                let ol = bytes[at + 2u64].to_u64()
+                let il = bytes[at + 5u64].to_u64()
+                if ol < example.rack.tables.MOD_NOUT[a].to_u64() && il < example.rack.tables.MOD_NIN[b].to_u64() {
+                    let input = example.rack.tables.MOD_IN0[b].to_u64() + il
+                    if p.cable_into(input).is_some() {
+                        false
+                    } else {
+                        p.connect(example.rack.tables.MOD_OUT0[a].to_u64() + ol, input)
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false
+        }
+        if !ok { p.dropped = p.dropped + 1u32 }
+        i = i + 1u64
+    }
+    p.epoch = p.epoch + 1u32
+    p.touch()
+    true
+}

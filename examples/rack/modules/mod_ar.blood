@@ -1,0 +1,121 @@
+namespace example.rack.mod_ar
+
+// VCO (ARTERY) · analog oscillator
+// Analog-style oscillator with saw, pulse and triangle outputs.
+//
+// Spec: docs/design/rack/modules-core.md § ARTERY (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ar_tests.blood`.
+//
+//   controls  AR_K_TUNE ±12 st, AR_K_FINE ±50 ct, AR_K_WIDTH 5..95 %, AR_K_FM 0..100 %,
+//             AR_K_PWM 0..100 %, AR_K_DRIFT 0..100 %, AR_K_RNG stepper 32' 16' 8' 4' 2'
+//   inputs    AR_IN_VOCT (1 V/oct), AR_IN_FM (exponential FM), AR_IN_PWM (±5 V = ±50 points)
+//   outputs   AR_OUT_SAW, AR_OUT_PUL, AR_OUT_TRI, each ±5 V, all sharing one phase
+//   traces    io.trace[0..3] = SAW, PULSE, TRI: the UI draws the one that feeds the oldest
+//             cable leaving the module (SAW when none is patched)
+//   display   [0] oscillator frequency in Hz (the display window is 2 periods), [1..3] unused
+
+pub struct State {
+    pub fs: f64
+    /// Phase in [0, 1).
+    pub phi: f64
+    /// Frequency of the last sample in Hz (after the clamp).
+    pub freq: f64
+    // Drift: two linearly interpolated random sequences (periods 1.0 s and 0.13 s).
+    n1: u64
+    n2: u64
+    a1: f64
+    b1: f64
+    a2: f64
+    b2: f64
+    len1: u64
+    len2: u64
+    rng: example.rack.dsp.Rng
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let n1 = example.rack.dsp.round_away(1.0 * sample_rate).to_u64()
+    let n2 = example.rack.dsp.round_away(0.13 * sample_rate).to_u64()
+    State {
+        fs: sample_rate
+        phi: 0.0
+        freq: example.rack.dsp.C4_HZ
+        n1: 0u64
+        n2: 0u64
+        a1: 0.0
+        b1: 0.0
+        a2: 0.0
+        b2: 0.0
+        len1: if n1 < 1u64 { 1u64 } else { n1 }
+        len2: if n2 < 1u64 { 1u64 } else { n2 }
+        rng: example.rack.dsp.Rng.for_module("ar", 1u32, 0u32)
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    s.phi = 0.0
+    s.freq = example.rack.dsp.C4_HZ
+    s.n1 = 0u64
+    s.n2 = 0u64
+    s.a1 = 0.0
+    s.b1 = 0.0
+    s.a2 = 0.0
+    s.b2 = 0.0
+    s.rng = example.rack.dsp.Rng.for_module("ar", seed, 0u32)
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Drift
+    if s.n1 == 0u64 {
+        s.a1 = s.b1
+        s.b1 = s.rng.rnd2()
+    }
+    let l1 = s.a1 + (s.b1 - s.a1) * s.n1.to_f64() / s.len1.to_f64()
+    s.n1 = (s.n1 + 1u64) % s.len1
+    if s.n2 == 0u64 {
+        s.a2 = s.b2
+        s.b2 = s.rng.rnd2()
+    }
+    let l2 = s.a2 + (s.b2 - s.a2) * s.n2.to_f64() / s.len2.to_f64()
+    s.n2 = (s.n2 + 1u64) % s.len2
+    let drift_ct = 20.0 * io.u[example.rack.tables.AR_K_DRIFT].to_f64() * (0.6 * l1 + 0.4 * l2)
+
+    // 2. Pitch sum in volts
+    let p = io.v[example.rack.tables.AR_IN_VOCT].to_f64()
+        + (io.s(example.rack.tables.AR_K_RNG) - 2i32).to_f64()
+        + io.k[example.rack.tables.AR_K_TUNE].to_f64() / 12.0
+        + io.k[example.rack.tables.AR_K_FINE].to_f64() / 1200.0
+        + io.u[example.rack.tables.AR_K_FM].to_f64() * io.v[example.rack.tables.AR_IN_FM].to_f64()
+        + drift_ct / 1200.0
+
+    // 3. Frequency, 0.1 Hz … min(20 kHz, 0.45 · fs)
+    let f_max = if 0.45 * s.fs < 20000.0 { 0.45 * s.fs } else { 20000.0 }
+    let f = example.rack.dsp.clamp(example.rack.dsp.pitch_hz(p), 0.1, f_max)
+    let d = f / s.fs
+    s.freq = f
+
+    // 4. Pulse width
+    let w = example.rack.dsp.clamp(
+        io.k[example.rack.tables.AR_K_WIDTH].to_f64() / 100.0
+            + io.u[example.rack.tables.AR_K_PWM].to_f64() * io.v[example.rack.tables.AR_IN_PWM].to_f64() / 10.0,
+        0.05,
+        0.95,
+    )
+
+    // 5. Outputs
+    let saw = (5.0 * example.rack.dsp.saw(s.phi, d)).to_f32()
+    let pul = (5.0 * example.rack.dsp.sqr(s.phi, w, d)).to_f32()
+    let tri = (5.0 * example.rack.dsp.tri(s.phi, d)).to_f32()
+    io.o[example.rack.tables.AR_OUT_SAW] = saw
+    io.o[example.rack.tables.AR_OUT_PUL] = pul
+    io.o[example.rack.tables.AR_OUT_TRI] = tri
+    io.trace[0] = saw
+    io.trace[1] = pul
+    io.trace[2] = tri
+
+    // 6. Advance
+    s.phi = example.rack.dsp.frac(s.phi + d)
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.freq.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+}

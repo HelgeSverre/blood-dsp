@@ -1,0 +1,110 @@
+// DISPLAY mod=lg: d0=logic value A after the comparator, 0 or 1; d1=logic value B after the comparator, 0 or 1; d2=threshold Vt, volts, 0.5..9.5 (hysteresis is Vt +/- 0.25 V); d3=unused (0); trace0=O(lg.and), volts, draw 0..+10 with 0 V at the bottom over a 2.0 s window (colour slot gold); text T1=constant "AND"; T2=none
+namespace example.rack.mod_lg
+
+// LOGIC (SYNAPSE) · and or xor not
+// Combines two gates with AND, OR, XOR and NOT.
+//
+// Spec: docs/design/rack/modules-extended.md § SYNAPSE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_lg_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     LG_K_TH       lg.th      knob          0 .. 100 %       default 50
+//     LG_K_SLEW     lg.slew    knob          0 .. 100         default 0
+//   inputs    io.v[..] volts, io.patched(i)
+//     LG_IN_A       lg.a       A        gate
+//     LG_IN_B       lg.b       B        gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     LG_OUT_AND    lg.and     AND      gate
+//     LG_OUT_OR     lg.or      OR       gate
+//     LG_OUT_XOR    lg.xor     XOR      gate
+//     LG_OUT_NOT    lg.not     NOT A    gate
+//   traces    io.trace[0..1] (the signal the display draws, one value per sample)
+
+priv const TH: u64 = example.rack.tables.LG_K_TH
+priv const SLEW: u64 = example.rack.tables.LG_K_SLEW
+/// Fixed hysteresis around the threshold, volts.
+priv const HYST: f64 = 0.25
+
+pub struct State {
+    pub fs: f64
+    /// Comparator states.
+    pub ha: bool
+    pub hb: bool
+    /// Smoothing states in volts: AND, OR, XOR, NOT A.
+    pub y: [f64; 4]
+    /// Threshold of the last sample (display only).
+    pub vt: f64
+    // Smoothing coefficient, recomputed only when u(SMOOTH) moves.
+    slew_u: f32
+    slew_a: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State { fs: sample_rate, ha: false, hb: false, y: [0.0; 4], vt: 5.0, slew_u: -1.0f32, slew_a: 1.0 }
+}
+
+/// Initial state of the spec: both comparators false, smoothing states 0 V. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.ha = false
+    s.hb = false
+    s.y = [0.0; 4]
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Threshold 0.5 … 9.5 V
+    let vt = 0.5 + 9.0 * io.u[TH].to_f64()
+    s.vt = vt
+    // 2-3. Comparators with ±0.25 V of hysteresis
+    let a = io.v[example.rack.tables.LG_IN_A].to_f64()
+    if a > vt + HYST {
+        s.ha = true
+    } else if a < vt - HYST {
+        s.ha = false
+    }
+    let b = io.v[example.rack.tables.LG_IN_B].to_f64()
+    if b > vt + HYST {
+        s.hb = true
+    } else if b < vt - HYST {
+        s.hb = false
+    }
+    // 4. Targets
+    let t_and = example.rack.dsp.gate_v(s.ha && s.hb)
+    let t_or = example.rack.dsp.gate_v(s.ha || s.hb)
+    let t_xor = example.rack.dsp.gate_v(s.ha != s.hb)
+    let t_not = example.rack.dsp.gate_v(!s.ha)
+    // 5. Smoothing: none below 0.5, else a one-pole with τ = 0.1 ms · 1000^u
+    if io.k[SLEW] < 0.5f32 {
+        s.y[0] = t_and
+        s.y[1] = t_or
+        s.y[2] = t_xor
+        s.y[3] = t_not
+    } else {
+        let u = io.u[SLEW]
+        if u != s.slew_u {
+            s.slew_u = u
+            s.slew_a = example.rack.dsp.smooth_coeff(example.rack.dsp.exp_taper(u.to_f64(), 0.0001, 0.1), s.fs)
+        }
+        let k = s.slew_a
+        s.y[0] = s.y[0] + k * (t_and - s.y[0])
+        s.y[1] = s.y[1] + k * (t_or - s.y[1])
+        s.y[2] = s.y[2] + k * (t_xor - s.y[2])
+        s.y[3] = s.y[3] + k * (t_not - s.y[3])
+    }
+    // 6. Outputs
+    let o_and = s.y[0].to_f32()
+    io.o[example.rack.tables.LG_OUT_AND] = o_and
+    io.o[example.rack.tables.LG_OUT_OR] = s.y[1].to_f32()
+    io.o[example.rack.tables.LG_OUT_XOR] = s.y[2].to_f32()
+    io.o[example.rack.tables.LG_OUT_NOT] = s.y[3].to_f32()
+    io.trace[0] = o_and
+}
+
+/// Display state for the UI. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [if s.ha { 1.0f32 } else { 0.0f32 }, if s.hb { 1.0f32 } else { 0.0f32 }, s.vt.to_f32(), 0.0f32]
+}

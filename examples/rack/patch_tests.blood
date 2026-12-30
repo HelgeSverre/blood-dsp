@@ -1,0 +1,320 @@
+namespace example.rack.patch_tests
+
+// Patch model and plan compiler against docs/design/rack/rack-system.md sections 4.2, 6.1, 7, 13, 14.
+
+priv fn out_of(full: str) -> u64 {
+    match example.rack.patch.find_output(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn in_of(full: str) -> u64 {
+    match example.rack.patch.find_input(full) { .Some(i) => i, .None => 9999u64 }
+}
+
+priv fn mod_of(id: str) -> u64 {
+    match example.rack.patch.find_module(id) { .Some(i) => i, .None => 9999u64 }
+}
+
+/// Evaluation order as text: "pu ar ma …".
+priv fn order_text(plan: example.rack.engine.Plan) -> str {
+    let out = ""
+    let i = 0u64
+    while i < plan.n_order.to_u64() {
+        if i > 0u64 { out.push(" ") }
+        out.push(example.rack.tables.MOD_ID[plan.order[i].to_u64()])
+        i = i + 1u64
+    }
+    out
+}
+
+/// The delayed cables of a plan as text: "le.wet>ve.in2 …" in cable-list order.
+priv fn delayed_text(p: example.rack.patch.Patch, plan: example.rack.engine.Plan) -> str {
+    let out = ""
+    let i = 0u64
+    while i < p.cables.len() {
+        if p.is_delayed(plan, i) {
+            let c = p.cables[i]
+            let a = example.rack.tables.OUT_MOD[c.from.to_u64()].to_u64()
+            let b = example.rack.tables.IN_MOD[c.to.to_u64()].to_u64()
+            if out.len() > 0u64 { out.push(" ") }
+            out.push(example.rack.tables.MOD_ID[a])
+            out.push(".")
+            out.push(example.rack.tables.OUT_ID[c.from.to_u64()])
+            out.push(">")
+            out.push(example.rack.tables.MOD_ID[b])
+            out.push(".")
+            out.push(example.rack.tables.IN_ID[c.to.to_u64()])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+test "catalogue_lookups_by_id" {
+    assert mod_of("pu") == example.rack.tables.M_PU
+    assert mod_of("b4") == 37u64
+    assert example.rack.patch.find_module("zz").is_none()
+    assert out_of("pu.pitch") == 0u64
+    assert in_of("ar.voct") == 0u64
+    // control ids and jack ids are separate namespaces: ve.cut is a knob and an input jack
+    assert example.rack.patch.find_control("ve.cut").is_some()
+    assert example.rack.patch.find_input("ve.cut").is_some()
+    assert example.rack.patch.find_output("ve.cut").is_none()
+    assert example.rack.patch.find_input("ar").is_none()
+    assert example.rack.patch.find_param("pu.glide") == .Some(example.rack.tables.CTL_PARAM_BASE)
+    // one host parameter per control, transport first
+    assert example.rack.tables.PARAM_COUNT == 204u32
+    assert example.rack.tables.MOD_COUNT == 38u64 && example.rack.tables.CTL_COUNT == 202u64
+    assert example.rack.tables.IN_COUNT == 114u64 && example.rack.tables.OUT_COUNT == 83u64
+}
+
+test "default_patch_is_the_mockups_rack_and_12_cables" {
+    let p = example.rack.patch.Patch.default()
+    assert p.slots.len() == 14u64
+    assert p.cables.len() == 12u64
+    // row 0: PULSE 0, ARTERY 8, PLATELET 20, MARROW 36, VESSEL 48, BODY 60, CLOT 68, LEECH 80
+    assert p.slot_of(mod_of("pu")) == .Some(example.rack.patch.Slot { ty: 0u8, row: 0u8, hp0: 0u8 })
+    assert p.slot_of(mod_of("le")) == .Some(example.rack.patch.Slot { ty: 7u8, row: 0u8, hp0: 80u8 })
+    // row 1: OXYGEN 0, TIDE 12, MUTATION 20, SUTURE 36, BLEED 60, DRAIN 72
+    assert p.slot_of(mod_of("dr")) == .Some(example.rack.patch.Slot { ty: 13u8, row: 1u8, hp0: 72u8 })
+    assert !p.is_mounted(mod_of("cp"))
+    // first and last cable of the list
+    assert p.cables[0] == example.rack.patch.Cable { from: out_of("pu.pitch").to_u16(), to: in_of("ar.voct").to_u16() }
+    assert p.cables[11] == example.rack.patch.Cable { from: out_of("bl.outr").to_u16(), to: in_of("dr.inr").to_u16() }
+    assert p.cable_opacity == 80.0f32 && p.slack == 100.0f32 && p.kbd_octave == 0i32 && p.seed == 1u32
+    assert p.mu_bits == 0x8B4Du16
+    // the default rack uses 180 HP: two gaps, 8 HP in row 0 and 12 HP in row 1
+    let gaps = p.gaps()
+    assert gaps.len() == 2u64
+    assert gaps[0] == example.rack.patch.Gap { row: 0u8, hp0: 92u8, hp: 8u8 }
+    assert gaps[1] == example.rack.patch.Gap { row: 1u8, hp0: 48u8, hp: 12u8 }
+}
+
+test "plan_order_of_the_default_patch_matches_worked_example_1" {
+    let p = example.rack.patch.Patch.default()
+    let plan = p.build_plan()
+    assert order_text(plan) == "pu ar ma cl ox ti pl ve bo le mu su bl dr"
+    assert delayed_text(p, plan) == ""            // no cycle: no cable is delayed
+    assert plan.n_order == 14u32
+    assert plan.seed == 1u32
+    // every cable is in the plan; every other input is unpatched
+    assert plan.in_src[in_of("ar.voct")] == out_of("pu.pitch").to_u16()
+    assert plan.in_src[in_of("dr.inr")] == out_of("bl.outr").to_u16()
+    let patched = 0u64
+    let i = 0u64
+    while i < example.rack.tables.IN_COUNT {
+        if plan.in_src[i] != example.rack.engine.SRC_NONE { patched = patched + 1u64 }
+        i = i + 1u64
+    }
+    assert patched == 12u64
+    // patched() / patchedOut() masks: ve has IN 1 and IN 2 patched, pu's PITCH and GATE are used
+    assert plan.in_mask[mod_of("ve")] == 3u8
+    assert plan.out_mask[mod_of("pu")] == 3u8
+    assert plan.in_mask[mod_of("ma")] == 0u8 && plan.out_mask[mod_of("ma")] == 0u8
+    assert plan.is_mounted(mod_of("dr")) && !plan.is_mounted(mod_of("cp"))
+}
+
+test "feedback_cycle_gets_one_delayed_cable_at_the_lowest_rack_position_worked_example_2" {
+    let p = example.rack.patch.Patch.default()
+    // le.wet into ve.in2 replaces pl.out>ve.in2 and closes the cycle ve → bo → le → ve
+    assert p.connect(out_of("le.wet"), in_of("ve.in2"))
+    assert p.cables.len() == 12u64
+    let plan = p.build_plan()
+    assert order_text(plan) == "pu ar ma ve cl ox bo le ti pl mu su bl dr"
+    // exactly one cable is delayed: the one entering VESSEL (lowest rack position of the cycle)
+    assert delayed_text(p, plan) == "le.wet>ve.in2"
+    assert plan.in_src[in_of("ve.in2")] == (out_of("le.wet").to_u16() | example.rack.engine.SRC_DELAYED)
+    assert plan.in_src[in_of("ve.in1")] == out_of("ar.saw").to_u16()       // from outside the cycle: direct
+    assert plan.in_src[in_of("bo.ina")] == out_of("ve.out").to_u16()
+    assert plan.in_src[in_of("le.in")] == out_of("bo.out").to_u16()
+    // deterministic: the same rack and cable list give the same plan
+    let again = p.build_plan()
+    assert order_text(again) == order_text(plan) && delayed_text(p, again) == delayed_text(p, plan)
+}
+
+test "self_cable_and_nested_cycles_are_broken_one_pass_at_a_time" {
+    // a cable from a module to itself is a cycle of one
+    let p = example.rack.patch.Patch.default()
+    assert p.connect(out_of("ar.saw"), in_of("ar.fm"))
+    let plan = p.build_plan()
+    assert delayed_text(p, plan) == "ar.saw>ar.fm"
+    assert order_text(plan) == "pu ar ma cl ox ti pl ve bo le mu su bl dr"
+
+    // two cycles sharing BODY: ve → bo → ve and bo → le → bo
+    let q = example.rack.patch.Patch.default()
+    q.clear_cables()
+    assert q.connect(out_of("ve.out"), in_of("bo.ina"))
+    assert q.connect(out_of("bo.out"), in_of("le.in"))
+    assert q.connect(out_of("le.wet"), in_of("bo.inb"))
+    assert q.connect(out_of("bo.out"), in_of("ve.in1"))
+    let qp = q.build_plan()
+    // pass 1: the component {ve, bo, le} is cut at ve (0,48); pass 2: {bo, le} is cut at bo (0,60)
+    assert delayed_text(q, qp) == "le.wet>bo.inb bo.out>ve.in1"
+    // ve, bo and le are now a chain; modules without cables keep their rack position order
+    assert order_text(qp) == "pu ar pl ma ve bo cl le ox ti mu su bl dr"
+}
+
+test "cables_one_per_input_any_number_per_output" {
+    let p = example.rack.patch.Patch.default()
+    let rev = p.rev
+    // an output feeds any number of cables
+    assert p.connect(out_of("pu.pitch"), in_of("ma.voct"))
+    assert p.cables.len() == 13u64 && p.rev != rev
+    assert p.output_used(out_of("pu.pitch")) && !p.output_used(out_of("pu.vel"))
+    // an input accepts exactly one: the old cable is replaced and the new one goes to the end
+    assert p.connect(out_of("pu.vel"), in_of("ar.voct"))
+    assert p.cables.len() == 13u64
+    assert p.cables[12] == example.rack.patch.Cable { from: out_of("pu.vel").to_u16(), to: in_of("ar.voct").to_u16() }
+    assert p.cable_into(in_of("ar.voct")) == .Some(12u64)
+    // remove
+    assert p.disconnect(in_of("ar.voct"))
+    assert !p.disconnect(in_of("ar.voct"))
+    assert p.cables.len() == 12u64
+    // jacks of unmounted modules cannot be patched
+    assert !p.connect(out_of("cp.a1"), in_of("ar.voct"))
+    assert !p.connect(out_of("pu.pitch"), in_of("cp.ina"))
+    assert !p.connect(999u64, 0u64)
+    p.clear_cables()
+    assert p.cables.len() == 0u64
+    assert order_text(p.build_plan()) == "pu ar pl ma ve bo cl le ox ti mu su bl dr"
+}
+
+test "eject_removes_the_module_and_its_cables_and_leaves_a_gap" {
+    let p = example.rack.patch.Patch.default()
+    assert p.eject(mod_of("ar"))
+    assert !p.is_mounted(mod_of("ar"))
+    assert p.slots.len() == 13u64
+    // pu.pitch>ar.voct and ar.saw>ve.in1 are gone, the other ten stay in order
+    assert p.cables.len() == 10u64
+    assert p.cable_into(in_of("ar.voct")).is_none()
+    assert p.cable_into(in_of("ve.in1")).is_none()
+    assert p.cables[0] == example.rack.patch.Cable { from: out_of("pu.pitch").to_u16(), to: in_of("pl.voct").to_u16() }
+    let plan = p.build_plan()
+    assert order_text(plan) == "pu ma cl ox ti pl ve bo le mu su bl dr"
+    assert plan.in_src[in_of("ve.in1")] == example.rack.engine.SRC_NONE
+    assert plan.in_src[in_of("ar.voct")] == example.rack.engine.SRC_NONE
+    assert !plan.is_mounted(mod_of("ar"))
+    // other modules do not move; the freed 12 HP are a gap at HP 8
+    let gaps = p.gaps()
+    assert gaps.len() == 3u64
+    assert gaps[0] == example.rack.patch.Gap { row: 0u8, hp0: 8u8, hp: 12u8 }
+    assert !p.eject(mod_of("ar"))
+    // ejecting a neighbour merges the free HP into one gap
+    assert p.eject(mod_of("pu"))
+    assert p.gaps()[0] == example.rack.patch.Gap { row: 0u8, hp0: 0u8, hp: 20u8 }
+}
+
+test "mount_goes_into_the_targeted_gap_or_the_first_gap_that_fits" {
+    let p = example.rack.patch.Patch.default()
+    // LOGIC (8 HP), no target: first gap = row 0, HP 92
+    assert p.mount(mod_of("lg"), .None) == .Some(0u64)
+    assert p.slot_of(mod_of("lg")) == .Some(example.rack.patch.Slot { ty: mod_of("lg").to_u8(), row: 0u8, hp0: 92u8 })
+    assert p.mount_gen[mod_of("lg")] == 1u8
+    // already mounted: nothing happens
+    assert p.mount(mod_of("lg"), .None).is_none()
+    // BUF MULT (4 HP) targeted at the row 1 gap: left edge at the left edge of the gap
+    assert p.mount(mod_of("cp"), .Some((1u64, 48u64))) == .Some(1u64)
+    assert p.slot_of(mod_of("cp")) == .Some(example.rack.patch.Slot { ty: mod_of("cp").to_u8(), row: 1u8, hp0: 48u8 })
+    // the rest of that gap stays a gap (8 HP at HP 52)
+    let gaps = p.gaps()
+    assert gaps.len() == 1u64
+    assert gaps[0] == example.rack.patch.Gap { row: 1u8, hp0: 52u8, hp: 8u8 }
+    // QUAD VCA (16 HP) fits nowhere
+    assert p.mount(mod_of("qv"), .None).is_none()
+    assert p.fit(16u64, .None).is_none()
+    // a target that is too narrow falls back to the first gap that fits
+    assert p.eject(mod_of("lg"))
+    assert p.mount(mod_of("ns"), .Some((1u64, 99u64))) == .Some(0u64)
+    // a new module has no cables and is evaluated by rack position
+    assert p.cables.len() == 12u64
+    assert order_text(p.build_plan()) == "pu ar ma cl ns ox ti pl ve bo le mu su cp bl dr"
+    // mounting again bumps the generation so the audio thread resets the module
+    assert p.eject(mod_of("ns"))
+    assert p.mount(mod_of("ns"), .None) == .Some(0u64)
+    assert p.mount_gen[mod_of("ns")] == 2u8
+}
+
+test "patch_encode_decode_round_trip" {
+    let p = example.rack.patch.Patch.default()
+    assert p.eject(mod_of("cl"))
+    assert p.mount(mod_of("di"), .None) == .Some(0u64)
+    assert p.connect(out_of("ar.tri"), in_of("dr.probe"))
+    assert p.connect(out_of("le.wet"), in_of("ve.in2"))
+    p.cable_opacity = 40.0f32
+    p.slack = 150.0f32
+    p.kbd_octave = -1i32
+    p.seed = 0xDEAD_BEEFu32
+    p.mu_bits = 0x1234u16
+    let bytes = p.encode()
+
+    let q = example.rack.patch.Patch.default()
+    let epoch = q.epoch
+    assert q.decode(bytes.view_of())
+    assert q.dropped == 0u32
+    assert q.epoch != epoch                       // a loaded patch resets every module
+    assert q.slots.len() == p.slots.len() && q.cables.len() == p.cables.len()
+    let i = 0u64
+    while i < p.slots.len() { assert q.slots[i] == p.slots[i]; i = i + 1u64 }
+    i = 0u64
+    while i < p.cables.len() { assert q.cables[i] == p.cables[i]; i = i + 1u64 }
+    assert q.cable_opacity == 40.0f32 && q.slack == 150.0f32 && q.kbd_octave == -1i32
+    assert q.seed == 0xDEAD_BEEFu32 && q.mu_bits == 0x1234u16
+    assert order_text(q.build_plan()) == order_text(p.build_plan())
+    assert delayed_text(q, q.build_plan()) == "le.wet>ve.in2"
+    assert q.build_plan().seed == 0xDEAD_BEEFu32
+}
+
+test "patch_decode_drops_illegal_entries_and_rejects_foreign_bytes" {
+    let p = example.rack.patch.Patch.default()
+    let good = p.encode()
+    // not a patch: wrong version, truncated
+    let q = example.rack.patch.Patch.default()
+    let rev = q.rev
+    let bad = good.clone()
+    bad[0] = 99u8
+    assert !q.decode(bad.view_of())
+    assert !q.decode(good.view_of()[0u64..20u64])
+    assert !q.decode(good.view_of()[0u64..(good.len() - 1u64)])
+    assert q.rev == rev && q.slots.len() == 14u64          // untouched
+
+    // module 2 (pl at row 0, HP 20) moved onto ARTERY (HP 8 … 19): dropped together with its cables
+    let overlap = good.clone()
+    overlap[17u64 + 2u64 * 4u64 + 3u64] = 10u8
+    assert q.decode(overlap.view_of())
+    assert !q.is_mounted(mod_of("pl"))
+    assert q.slots.len() == 13u64
+    assert q.cables.len() == 9u64                          // pu.pitch>pl.voct, pl.out>ve.in2, ti.bi>pl.flow
+    assert q.dropped == 4u32
+
+    // unknown type id, a position beyond HP 100, a row that does not exist
+    let odd = good.clone()
+    odd[17u64] = 122u8                                     // "zu"
+    odd[17u64 + 4u64 + 3u64] = 95u8                        // ar (12 HP) at HP 95
+    odd[17u64 + 3u64 * 4u64 + 2u64] = 2u8                  // ma in row 2
+    assert q.decode(odd.view_of())
+    assert !q.is_mounted(mod_of("pu")) && !q.is_mounted(mod_of("ar")) && !q.is_mounted(mod_of("ma"))
+    assert q.slots.len() == 11u64
+
+    // a second cable into the same input is dropped; out-of-range globals are clamped
+    let dup = good.clone()
+    let cables_at = 17u64 + 14u64 * 4u64
+    // cable 1 (pu.pitch>pl.voct) rewritten to end at ar.voct like cable 0
+    dup[cables_at + 1u64 + 6u64 + 3u64] = 97u8             // 'a'
+    dup[cables_at + 1u64 + 6u64 + 4u64] = 114u8            // 'r'
+    dup[cables_at + 1u64 + 6u64 + 5u64] = 0u8
+    dup[9] = 9u8                                           // kbd octave +8
+    assert q.decode(dup.view_of())
+    assert q.cables.len() == 11u64 && q.dropped == 1u32
+    assert q.kbd_octave == 1i32
+}
+
+test "default_patch_button_restores_the_default_state" {
+    let p = example.rack.patch.Patch.default()
+    assert p.eject(mod_of("dr"))
+    p.clear_cables()
+    p.slack = 0.0f32
+    let epoch = p.epoch
+    p.load_default()
+    assert p.slots.len() == 14u64 && p.cables.len() == 12u64 && p.slack == 100.0f32
+    assert p.epoch != epoch
+    assert order_text(p.build_plan()) == "pu ar ma cl ox ti pl ve bo le mu su bl dr"
+}

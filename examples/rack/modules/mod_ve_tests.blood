@@ -1,0 +1,322 @@
+namespace example.rack.mod_ve_tests
+
+// VCF (VESSEL) against docs/design/rack/modules-core.md § VESSEL.
+
+priv const VE: u64 = example.rack.tables.M_VE
+priv const OUT: u64 = example.rack.tables.VE_OUT_OUT
+priv const IN1: u64 = example.rack.tables.VE_IN_IN1
+priv const IN2: u64 = example.rack.tables.VE_IN_IN2
+priv const CUT: u64 = example.rack.tables.VE_K_CUT
+priv const RES: u64 = example.rack.tables.VE_K_RES
+priv const DRIVE: u64 = example.rack.tables.VE_K_DRIVE
+priv const MODE: u64 = example.rack.tables.VE_K_MODE
+priv const FS: f64 = 48000.0
+
+priv fn near(a: f64, b: f64, rel: f64) -> bool {
+    std.f64.abs(a - b) <= rel * std.f64.abs(b)
+}
+
+priv fn set(mut io: example.rack.engine.Io, k: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, VE, k, v)
+}
+
+/// Defaults with DRIVE 0 (gd = 1).
+priv fn io_clean() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(VE)
+    set(mut io, DRIVE, 0.0f32)
+    io
+}
+
+/// Steady-state gain for a 0.1 V sine of `freq` Hz at IN 1 (1 s to settle, 1 s measured).
+priv fn gain_at(mut io: example.rack.engine.Io, freq: f64) -> f64 {
+    let s = example.rack.mod_ve.State.new(FS)
+    let n = 48000u64
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let w = example.rack.dsp.TAU * freq / FS
+    let i = 0u64
+    while i < 2u64 * n {
+        example.rack.testkit.patch_in(mut io, IN1, (0.1 * std.f64.sin(w * i.to_f64())).to_f32())
+        s.step(mut io)
+        if i >= n { xs[i - n] = io.o[OUT] }
+        i = i + 1u64
+    }
+    example.rack.testkit.tone_amplitude(xs.view_of(), freq, FS) / 0.1
+}
+
+/// |H(f)| of the S5 TPT SVF (bilinear transform of the analog prototype, pre-warped at fc),
+/// times the cos(π·f/fs) of the half-sample ADAA stage in its linear range.
+priv fn svf_mag(mode: i32, freq: f64, fc: f64, q: f64) -> f64 {
+    let w = std.f64.tan(example.rack.dsp.PI * freq / FS) / std.f64.tan(example.rack.dsp.PI * fc / FS)
+    let k = 1.0 / q
+    let den = std.f64.sqrt((1.0 - w * w) * (1.0 - w * w) + k * k * w * w)
+    let num = if mode == 0i32 { 1.0 } else if mode == 1i32 { w } else { w * w }
+    std.f64.cos(example.rack.dsp.PI * freq / FS) * num / den
+}
+
+/// Runs a constant voltage through the LOW response until it settles; returns OUT.
+priv fn dc_out(mut io: example.rack.engine.Io) -> f64 {
+    let s = example.rack.mod_ve.State.new(FS)
+    let i = 0u32
+    while i < 48000u32 {
+        s.step(mut io)
+        i = i + 1u32
+    }
+    io.o[OUT].to_f64()
+}
+
+test "ve_cutoff_knob_is_20_hz_times_1000_pow_u_clamped_to_0_45_fs" {
+    let s = example.rack.mod_ve.State.new(FS)
+    let io = example.rack.testkit.default_io(VE)
+    s.step(mut io)
+    // default CUTOFF 58: 20 · 1000^0.58 = 1099.1 Hz ("1.1 kHz at the default")
+    assert near(s.fc, 1099.08, 1.0e-4)
+    assert near(s.display()[0].to_f64(), 1099.08, 1.0e-4)
+    set(mut io, CUT, 0.0f32)
+    s.step(mut io)
+    assert near(s.fc, 20.0, 1.0e-9)
+    set(mut io, CUT, 50.0f32)
+    s.step(mut io)
+    assert near(s.fc, 632.4555, 1.0e-6)
+    set(mut io, CUT, 100.0f32)
+    s.step(mut io)
+    assert near(s.fc, 20000.0, 1.0e-9)                 // min(20 kHz, 21.6 kHz)
+    let lo = example.rack.mod_ve.State.new(32000.0)
+    lo.step(mut io)
+    assert near(lo.fc, 14400.0, 1.0e-9)                // 0.45 · fs
+}
+
+test "ve_resonance_is_q_0_5_times_100_pow_r_and_all_responses_have_gain_q_at_fc" {
+    let fc = 20.0 * std.f64.pow(1000.0, 0.58)
+    // RES 35 (default): Q = 0.5 · 100^0.35 = 2.50594
+    let q = 0.5 * std.f64.pow(100.0, 0.35)
+    assert near(q, 2.50594, 1.0e-5)
+    let adaa = std.f64.cos(example.rack.dsp.PI * fc / FS)
+    let m = 0u64
+    while m < 3u64 {
+        let io = io_clean()
+        set(mut io, MODE, m.to_f32())
+        assert near(gain_at(mut io, fc), q * adaa, 0.01)
+        m = m + 1u64
+    }
+    // RES 0: Q = 0.5 (−6 dB at fc); RES 80: Q = 19.9
+    let io0 = io_clean()
+    set(mut io0, RES, 0.0f32)
+    assert near(gain_at(mut io0, fc), 0.5 * adaa, 0.01)
+    let io80 = io_clean()
+    set(mut io80, RES, 80.0f32)
+    assert near(gain_at(mut io80, fc), 0.5 * std.f64.pow(100.0, 0.8) * adaa, 0.02)
+    // RES CV: r = clamp(u + V / 10, 0, 1)
+    let s = example.rack.mod_ve.State.new(FS)
+    let io = io_clean()
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_RES, 5.0f32)
+    s.step(mut io)
+    assert near(s.q, 0.5 * std.f64.pow(100.0, 0.85), 1.0e-6)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_RES, 10.0f32)
+    s.step(mut io)
+    assert near(s.q, 50.0, 1.0e-9)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_RES, -5.0f32)
+    s.step(mut io)
+    assert near(s.q, 0.5, 1.0e-9)
+    // the display reports the knob-only Q (CV not included)
+    assert near(s.display()[1].to_f64(), q, 1.0e-5)
+}
+
+test "ve_low_band_high_are_12_db_per_octave_svf_responses" {
+    let fc = 20.0 * std.f64.pow(1000.0, 0.58)
+    let q = 0.5 * std.f64.pow(100.0, 0.35)
+    let freqs: [f64; 4] = [fc / 8.0, fc / 2.0, 2.0 * fc, 8.0 * fc]
+    let m = 0u64
+    while m < 3u64 {
+        let j = 0u64
+        while j < 4u64 {
+            let io = io_clean()
+            set(mut io, MODE, m.to_f32())
+            let g = gain_at(mut io, freqs[j])
+            assert near(g, svf_mag(m.to_i32(), freqs[j], fc, q), 0.02)
+            j = j + 1u64
+        }
+        m = m + 1u64
+    }
+    // shape checks in plain numbers: LOW passes fc/8 at unity and is about −36 dB at 8·fc,
+    // HIGH is the mirror, BAND falls 6 dB/octave on both sides (about −18 dB three octaves away)
+    let io_l = io_clean()
+    assert near(gain_at(mut io_l, fc / 8.0), 1.0, 0.03)
+    let io_l2 = io_clean()
+    let l_hi = gain_at(mut io_l2, 8.0 * fc)
+    assert l_hi < 0.02 && l_hi > 0.008
+    let io_h = io_clean()
+    set(mut io_h, MODE, 2.0f32)
+    let h_lo = gain_at(mut io_h, fc / 8.0)
+    assert h_lo < 0.02 && h_lo > 0.012
+    let io_b = io_clean()
+    set(mut io_b, MODE, 1.0f32)
+    let b_lo = gain_at(mut io_b, fc / 8.0)
+    assert b_lo > 0.11 && b_lo < 0.14
+}
+
+test "ve_drive_is_0_to_24_db_into_a_10_v_tanh_and_in2_has_its_own_gain" {
+    // LOW has unity gain at DC, so a constant input settles at 10 · tanh(gd · x / 10).
+    let io = io_clean()
+    example.rack.testkit.patch_in(mut io, IN1, 5.0f32)
+    // DRIVE 0 (gd = 1): 10 · tanh(0.5) = 4.62117 (a ±5 V signal loses 0.7 dB)
+    assert near(dc_out(mut io), 4.62117, 1.0e-4)
+    // DRIVE 50: gd = 10^(12 / 20) = 3.98107, 10 · tanh(1.990536) = 9.63328
+    set(mut io, DRIVE, 50.0f32)
+    assert near(dc_out(mut io), 10.0 * std.f64.tanh(0.5 * 3.98107), 1.0e-4)
+    // DRIVE 100: gd = 15.8489, a hot input is a near-square of ±10 V
+    set(mut io, DRIVE, 100.0f32)
+    assert near(dc_out(mut io), 10.0 * std.f64.tanh(0.5 * 15.8489), 1.0e-4)
+    example.rack.testkit.patch_in(mut io, IN1, -5.0f32)
+    let neg = dc_out(mut io)
+    assert neg < -9.99 && neg >= -10.0
+    // small signals: unity at DRIVE 0, +24 dB at DRIVE 100
+    example.rack.testkit.patch_in(mut io, IN1, 0.01f32)
+    assert near(dc_out(mut io), 10.0 * std.f64.tanh(0.015849), 1.0e-3)
+    // default DRIVE 20: gd = 10^(4.8 / 20) = 1.737801
+    let io_d = example.rack.testkit.default_io(VE)
+    example.rack.testkit.patch_in(mut io_d, IN1, 1.0f32)
+    assert near(dc_out(mut io_d), 10.0 * std.f64.tanh(0.1737801), 1.0e-4)
+    // IN 2 at gain l2 = u(ve.in2) (default 60 %), IN 1 at unity: x = 1 + 0.6 · 5 = 4
+    let io2 = io_clean()
+    example.rack.testkit.patch_in(mut io2, IN2, 5.0f32)
+    assert near(dc_out(mut io2), 10.0 * std.f64.tanh(0.3), 1.0e-4)
+    example.rack.testkit.patch_in(mut io2, IN1, 1.0f32)
+    assert near(dc_out(mut io2), 10.0 * std.f64.tanh(0.4), 1.0e-4)
+    set(mut io2, example.rack.tables.VE_K_IN2, 0.0f32)
+    assert near(dc_out(mut io2), 10.0 * std.f64.tanh(0.1), 1.0e-4)
+}
+
+test "ve_cutoff_cv_attenuverter_and_keyboard_tracking_are_in_octaves_per_volt" {
+    let fb = 20.0 * std.f64.pow(1000.0, 0.58)
+    let s = example.rack.mod_ve.State.new(FS)
+    let io = example.rack.testkit.default_io(VE)
+    // ENV AMT 40 (default): 0.4 octaves per volt. 2.5 V = one octave up.
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_CUT, 2.5f32)
+    s.step(mut io)
+    assert near(s.fc, 2.0 * fb, 1.0e-5)
+    // the display keeps the knob-only cutoff and reports the running one separately
+    assert near(s.display()[0].to_f64(), fb, 1.0e-4) && near(s.display()[3].to_f64(), 2.0 * fb, 1.0e-4)
+    // ENV AMT 100: 1 octave per volt; −100: a rising voltage lowers the cutoff
+    set(mut io, example.rack.tables.VE_K_ENV, 100.0f32)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_CUT, 2.0f32)
+    s.step(mut io)
+    assert near(s.fc, 4.0 * fb, 1.0e-5)
+    set(mut io, example.rack.tables.VE_K_ENV, -100.0f32)
+    s.step(mut io)
+    assert near(s.fc, fb / 4.0, 1.0e-5)
+    set(mut io, example.rack.tables.VE_K_ENV, 0.0f32)
+    s.step(mut io)
+    assert near(s.fc, fb, 1.0e-6)
+    // TRACK 50 % (default): 0.5 octaves per volt of V/OCT; 100 %: the cutoff follows the pitch
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_VOCT, 2.0f32)
+    s.step(mut io)
+    assert near(s.fc, 2.0 * fb, 1.0e-5)
+    set(mut io, example.rack.tables.VE_K_KEY, 100.0f32)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_VOCT, -3.0f32)
+    s.step(mut io)
+    assert near(s.fc, fb / 8.0, 1.0e-5)
+    set(mut io, example.rack.tables.VE_K_KEY, 0.0f32)
+    s.step(mut io)
+    assert near(s.fc, fb, 1.0e-6)
+    // both paths add; the result is clamped to 10 Hz … min(20 kHz, 0.45 · fs)
+    set(mut io, example.rack.tables.VE_K_KEY, 100.0f32)
+    set(mut io, example.rack.tables.VE_K_ENV, 100.0f32)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_CUT, 1.0f32)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_VOCT, 1.0f32)
+    s.step(mut io)
+    assert near(s.fc, 4.0 * fb, 1.0e-5)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_CUT, 12.0f32)
+    s.step(mut io)
+    assert near(s.fc, 20000.0, 1.0e-9)
+    example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_CUT, -12.0f32)
+    s.step(mut io)
+    assert near(s.fc, 10.0, 1.0e-9)
+    // a measured response confirms the shifted cutoff: gain Q at 2 · fb with 2.5 V at ENV AMT 40
+    let io_m = io_clean()
+    set(mut io_m, MODE, 1.0f32)
+    example.rack.testkit.patch_in(mut io_m, example.rack.tables.VE_IN_CUT, 2.5f32)
+    let q = 0.5 * std.f64.pow(100.0, 0.35)
+    assert near(gain_at(mut io_m, 2.0 * fb), q * std.f64.cos(example.rack.dsp.PI * 2.0 * fb / FS), 0.01)
+}
+
+test "ve_unpatched_is_silent_and_mode_switch_shares_one_state" {
+    let s = example.rack.mod_ve.State.new(FS)
+    let io = example.rack.testkit.default_io(VE)
+    set(mut io, RES, 100.0f32)
+    let i = 0u32
+    while i < 4800u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32               // no self-oscillation
+        i = i + 1u32
+    }
+    // LOW + HIGH + k · BAND = input of the filter (the three taps come from one state)
+    let a = example.rack.mod_ve.State.new(FS)
+    let b = example.rack.mod_ve.State.new(FS)
+    let c = example.rack.mod_ve.State.new(FS)
+    let io_l = io_clean()
+    let io_b = io_clean()
+    let io_h = io_clean()
+    set(mut io_b, MODE, 1.0f32)
+    set(mut io_h, MODE, 2.0f32)
+    let k = 1.0 / (0.5 * std.f64.pow(100.0, 0.35))
+    let rng = example.rack.dsp.Rng.new(5u32)
+    let prev = 0.0
+    i = 0u32
+    while i < 2000u32 {
+        let x = 0.2 * rng.rnd2()
+        example.rack.testkit.patch_in(mut io_l, IN1, x.to_f32())
+        example.rack.testkit.patch_in(mut io_b, IN1, x.to_f32())
+        example.rack.testkit.patch_in(mut io_h, IN1, x.to_f32())
+        a.step(mut io_l)
+        b.step(mut io_b)
+        c.step(mut io_h)
+        let xf = x.to_f32().to_f64()
+        // ADAA in its linear range is the mean of this and the previous input sample
+        let xs = 10.0 * std.f64.tanh(0.5 * (xf + prev) / 10.0)
+        let sum = io_l.o[OUT].to_f64() + io_h.o[OUT].to_f64() + k * io_b.o[OUT].to_f64()
+        assert example.rack.testkit.approx(sum, xs, 2.0e-4)
+        prev = xf
+        i = i + 1u32
+    }
+    // switching the selector changes the tap on the next sample
+    set(mut io_l, MODE, 2.0f32)
+    example.rack.testkit.patch_in(mut io_l, IN1, 0.1f32)
+    example.rack.testkit.patch_in(mut io_h, IN1, 0.1f32)
+    a.step(mut io_l)
+    c.step(mut io_h)
+    assert io_l.o[OUT] == io_h.o[OUT]
+    assert a.display()[2] == 2.0f32
+}
+
+test "ve_stays_finite_under_audio_rate_modulation_at_extreme_settings" {
+    let s = example.rack.mod_ve.State.new(FS)
+    let io = example.rack.testkit.default_io(VE)
+    set(mut io, RES, 100.0f32)
+    set(mut io, DRIVE, 100.0f32)
+    set(mut io, example.rack.tables.VE_K_ENV, 100.0f32)
+    set(mut io, example.rack.tables.VE_K_KEY, 100.0f32)
+    set(mut io, example.rack.tables.VE_K_IN2, 100.0f32)
+    let rng = example.rack.dsp.Rng.new(11u32)
+    let m = 0u64
+    while m < 3u64 {
+        set(mut io, MODE, m.to_f32())
+        let i = 0u32
+        while i < 96000u32 {
+            example.rack.testkit.patch_in(mut io, IN1, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, IN2, (12.0 * std.f64.sin(0.3 * i.to_f64())).to_f32())
+            example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_CUT, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_VOCT, (5.0 * std.f64.sin(0.9 * i.to_f64())).to_f32())
+            example.rack.testkit.patch_in(mut io, example.rack.tables.VE_IN_RES, (12.0 * rng.rnd2()).to_f32())
+            s.step(mut io)
+            // ±10 V into the filter, gain at most Q = 50 (the engine limits to ±12 V afterwards)
+            assert example.rack.testkit.is_finite(io.o[OUT]) && std.f32.abs(io.o[OUT]) < 2000.0f32
+            i = i + 1u32
+        }
+        m = m + 1u64
+    }
+    // reset clears the filter: silence with silent inputs
+    s.reset(1u32)
+    let quiet = example.rack.testkit.default_io(VE)
+    s.step(mut quiet)
+    assert quiet.o[OUT] == 0.0f32
+}

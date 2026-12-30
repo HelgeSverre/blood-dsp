@@ -1,0 +1,611 @@
+namespace example.rack.mod_bl_tests
+
+// REVERB (BLEED) against docs/design/rack/modules-core.md § BLEED. fs = 48000.
+
+priv const BL: u64 = example.rack.tables.M_BL
+priv const K_SIZE: u64 = example.rack.tables.BL_K_SIZE
+priv const K_DECAY: u64 = example.rack.tables.BL_K_DECAY
+priv const K_SHIM: u64 = example.rack.tables.BL_K_SHIM
+priv const K_DAMP: u64 = example.rack.tables.BL_K_DAMP
+priv const K_PRE: u64 = example.rack.tables.BL_K_PRE
+priv const K_MIX: u64 = example.rack.tables.BL_K_MIX
+priv const K_MODE: u64 = example.rack.tables.BL_K_MODE
+priv const INL: u64 = example.rack.tables.BL_IN_INL
+priv const INR: u64 = example.rack.tables.BL_IN_INR
+priv const DEC: u64 = example.rack.tables.BL_IN_DEC
+priv const FRZ: u64 = example.rack.tables.BL_IN_FRZ
+priv const OUTL: u64 = example.rack.tables.BL_OUT_OUTL
+priv const OUTR: u64 = example.rack.tables.BL_OUT_OUTR
+priv const FS: f64 = 48000.0
+priv const TAU: f64 = example.rack.dsp.TAU
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+/// Wet only, plain network: SIZE 100, DECAY 50, SHIMMER 0, DAMP 0, PRE DLY 0, MIX 100, PLATE, IN L patched.
+priv fn wet_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(BL)
+    example.rack.testkit.set_k(mut io, BL, K_SIZE, 100.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_DECAY, 50.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_SHIM, 0.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_DAMP, 0.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_PRE, 0.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_MIX, 100.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_MODE, 0.0f32)
+    example.rack.testkit.patch_in(mut io, INL, 0.0f32)
+    io
+}
+
+priv fn run(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+/// A sine burst of `n` samples at IN L, then IN L back to 0 V.
+priv fn burst(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, freq: f64, amp: f64, n: u64) {
+    let i = 0u64
+    while i < n {
+        io.v[INL] = (amp * std.f64.sin(TAU * freq * i.to_f64() / FS)).to_f32()
+        s.step(mut io)
+        i = i + 1u64
+    }
+    io.v[INL] = 0.0f32
+}
+
+/// Σ (L² + R²) of the outputs over `n` samples.
+priv fn energy(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, n: u64) -> f64 {
+    let e = 0.0
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        let l = io.o[OUTL].to_f64()
+        let r = io.o[OUTR].to_f64()
+        e = e + l * l + r * r
+        i = i + 1u64
+    }
+    e
+}
+
+priv fn db(ratio: f64) -> f64 {
+    10.0 * std.f64.log10(ratio)
+}
+
+/// Decay time measured on the tail of a 200 ms burst of noise below `freq` Hz (two one-pole
+/// low-passes, so that it excites many modes of the network but nothing the 16 kHz damping
+/// filter touches): the level drop between two 0.4 s windows whose centres are 1 s apart is
+/// 60 dB / T60.
+priv fn measured_t60(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, freq: f64) -> f64 {
+    let rng = example.rack.dsp.Rng.new(11u32)
+    let a = example.rack.dsp.lp1_coeff(freq, FS)
+    let y1 = 0.0
+    let y2 = 0.0
+    let i = 0u64
+    while i < 9600u64 {
+        y1 = y1 + a * (4.0 * rng.rnd2() - y1)
+        y2 = y2 + a * (y1 - y2)
+        io.v[INL] = y2.to_f32()
+        s.step(mut io)
+        i = i + 1u64
+    }
+    io.v[INL] = 0.0f32
+    run(mut s, mut io, 14400u64)
+    let ea = energy(mut s, mut io, 19200u64)
+    run(mut s, mut io, 28800u64)
+    let eb = energy(mut s, mut io, 19200u64)
+    60.0 / db(ea / eb)
+}
+
+test "bl_hadamard_is_the_sylvester_matrix_over_sqrt_8_and_keeps_energy" {
+    // column j of H8 / sqrt(8): entry i is (−1)^popcount(i & j) / sqrt(8)
+    let j = 0u64
+    while j < 8u64 {
+        let e: [f64; 8] = [0.0; 8]
+        e[j] = 1.0
+        let f = example.rack.mod_bl.hadamard8(e)
+        let i = 0u64
+        while i < 8u64 {
+            let bits = i & j
+            let pop = (bits & 1u64) + ((bits >> 1u64) & 1u64) + ((bits >> 2u64) & 1u64)
+            let want = if pop % 2u64 == 0u64 { 0.35355339059327373 } else { -0.35355339059327373 }
+            assert example.rack.testkit.approx(f[i], want, 1.0e-15)
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    // H2n = [[Hn, Hn], [Hn, −Hn]]: row 1 alternates, row 4 is ++++−−−−
+    let f = example.rack.mod_bl.hadamard8([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    let r = 0.35355339059327373
+    assert example.rack.testkit.approx(f[0], 36.0 * r, 1.0e-12)
+    assert example.rack.testkit.approx(f[1], -4.0 * r, 1.0e-12)
+    assert example.rack.testkit.approx(f[2], -8.0 * r, 1.0e-12)
+    assert example.rack.testkit.approx(f[4], -16.0 * r, 1.0e-12)
+    // orthonormal: energy in = energy out, and applying it twice gives the input back
+    let ein = 204.0
+    let eout = 0.0
+    let i = 0u64
+    while i < 8u64 {
+        eout = eout + f[i] * f[i]
+        i = i + 1u64
+    }
+    assert example.rack.testkit.approx(eout, ein, 1.0e-9)
+    let back = example.rack.mod_bl.hadamard8(f)
+    assert example.rack.testkit.approx(back[0], 1.0, 1.0e-12) && example.rack.testkit.approx(back[7], 8.0, 1.0e-12)
+}
+
+test "bl_decay_ranges_per_mode_and_diffuser_lengths" {
+    // T60 = Tmin · (Tmax / Tmin)^dc: PLATE 0.3 … 12 s, HALL 0.6 … 30 s, VOID 2 … 120 s
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(0.0, 0u64), 0.3, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(1.0, 0u64), 12.0, 1.0e-9)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(0.5, 0u64), 1.897367, 1.0e-6)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(0.0, 1u64), 0.6, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(1.0, 1u64), 30.0, 1.0e-9)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(0.0, 2u64), 2.0, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(1.0, 2u64), 120.0, 1.0e-9)
+    assert example.rack.testkit.approx(example.rack.mod_bl.decay_time(0.5, 2u64), 15.491933, 1.0e-6)
+    // diffuser delays rounded to whole samples: 4.77 3.59 12.73 9.31 | 5.03 3.89 11.87 9.79 ms
+    let s = example.rack.mod_bl.State.new(FS)
+    let want: [u64; 8] = [229u64, 172u64, 611u64, 447u64, 241u64, 187u64, 570u64, 470u64]
+    let i = 0u64
+    while i < 8u64 {
+        assert s.diff_len[i] == want[i]
+        i = i + 1u64
+    }
+    // at a very low rate a diffuser never gets shorter than one sample
+    let tiny = example.rack.mod_bl.State.new(1200.0)
+    assert tiny.diff_len[1] == 4u64 && tiny.diff_len[0] == 6u64
+    // display defaults: PLATE, not frozen, T60 of DECAY 60 = 0.3 · 40^0.6 = 2.743 s, input gain 1
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 0.0f32 && near(d[2], 2.7433, 1.0e-3) && d[3] == 1.0f32
+}
+
+test "bl_mix_0_is_the_dry_input_and_inputs_normal_to_each_other" {
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = example.rack.testkit.default_io(BL)
+    example.rack.testkit.set_k(mut io, BL, K_MIX, 0.0f32)
+    // nothing patched: silence
+    s.step(mut io)
+    assert io.o[OUTL] == 0.0f32 && io.o[OUTR] == 0.0f32
+    // only IN L: both channels carry it
+    example.rack.testkit.patch_in(mut io, INL, 2.5f32)
+    s.step(mut io)
+    assert io.o[OUTL] == 2.5f32 && io.o[OUTR] == 2.5f32
+    // both: independent
+    example.rack.testkit.patch_in(mut io, INR, -1.5f32)
+    s.step(mut io)
+    assert io.o[OUTL] == 2.5f32 && io.o[OUTR] == -1.5f32
+    // only IN R
+    let io2 = example.rack.testkit.default_io(BL)
+    example.rack.testkit.set_k(mut io2, BL, K_MIX, 0.0f32)
+    example.rack.testkit.patch_in(mut io2, INR, 4.0f32)
+    s.step(mut io2)
+    assert io2.o[OUTL] == 4.0f32 && io2.o[OUTR] == 4.0f32
+    // MIX 35 (default): (1 − 0.35) · dry + 0.35 · wet; right after a reset the wet part is still 0
+    let s3 = example.rack.mod_bl.State.new(FS)
+    let io3 = example.rack.testkit.default_io(BL)
+    example.rack.testkit.patch_in(mut io3, INL, 2.0f32)
+    s3.step(mut io3)
+    assert near(io3.o[OUTL], 1.3, 1.0e-6) && near(io3.o[OUTR], 1.3, 1.0e-6)
+    assert io3.trace[0] == io3.o[OUTL]
+}
+
+/// Sum of an output over samples [a, b) after an impulse of 1 V at IN L in sample 0.
+priv fn arrival(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, a: u64, b: u64, upto: u64) -> (f64, f64, u64) {
+    let sum_l = 0.0
+    let sum_r = 0.0
+    let first = 0u64
+    let n = 0u64
+    while n < upto {
+        io.v[INL] = if n == 0u64 { 1.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        if first == 0u64 && (io.o[OUTL] != 0.0f32 || io.o[OUTR] != 0.0f32) { first = n }
+        if n >= a && n < b {
+            sum_l = sum_l + io.o[OUTL].to_f64()
+            sum_r = sum_r + io.o[OUTR].to_f64()
+        }
+        n = n + 1u64
+    }
+    (sum_l, sum_r, first)
+}
+
+test "bl_impulse_path_predelay_diffuser_gain_line_lengths_and_output_signs" {
+    // Impulse at sample 0 → pre-delay 1 sample → the direct path of four allpasses has the gain
+    // (−0.625)^4 = 0.152588 → injected with 0.5 → line 0 (PLATE 21.3 ms = 1022.4 samples ± 0.08 ms
+    // modulation) → wet = 0.25 · line output. Line 0 has the signs L +, R +.
+    let direct = 0.25 * 0.5 * 0.152587890625
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    let (l0, r0, first) = arrival(mut s, mut io, 1010u64, 1040u64, 1040u64)
+    assert first >= 1018u64 && first <= 1029u64                   // 1 + 1022.4 ± 3.84, interpolated
+    assert example.rack.testkit.approx(l0, direct, direct * 0.02)
+    assert example.rack.testkit.approx(r0, direct, direct * 0.02)
+    // Line 1 (25.7 ms = 1233.6 samples) is fed by the right diffuser chain and has L −, R +.
+    // With only IN L patched the right channel carries the same impulse.
+    let s1 = example.rack.mod_bl.State.new(FS)
+    let io1 = wet_io()
+    let (l1, r1, _) = arrival(mut s1, mut io1, 1226u64, 1246u64, 1246u64)
+    assert example.rack.testkit.approx(l1, -direct, direct * 0.02)
+    assert example.rack.testkit.approx(r1, direct, direct * 0.02)
+    // Both jacks patched and IN R silent: odd lines get nothing, so line 1 stays quiet
+    let s2 = example.rack.mod_bl.State.new(FS)
+    let io2 = wet_io()
+    example.rack.testkit.patch_in(mut io2, INR, 0.0f32)
+    let (l2, r2, _) = arrival(mut s2, mut io2, 1226u64, 1246u64, 1246u64)
+    assert l2 == 0.0 && r2 == 0.0
+    // SIZE 0: lengths × 0.3 → line 0 = 6.39 ms = 306.7 samples
+    let s3 = example.rack.mod_bl.State.new(FS)
+    let io3 = wet_io()
+    example.rack.testkit.set_k(mut io3, BL, K_SIZE, 0.0f32)
+    let (l3, _, first3) = arrival(mut s3, mut io3, 295u64, 320u64, 320u64)
+    assert first3 >= 302u64 && first3 <= 313u64
+    assert example.rack.testkit.approx(l3, direct, direct * 0.02)
+    // HALL: line 0 = 43.7 ms = 2097.6 samples ± 12 (0.25 ms); VOID: 97.3 ms = 4670.4 ± 43.2 (0.90 ms)
+    let s4 = example.rack.mod_bl.State.new(FS)
+    let io4 = wet_io()
+    example.rack.testkit.set_k(mut io4, BL, K_MODE, 1.0f32)
+    let (_, _, first4) = arrival(mut s4, mut io4, 0u64, 0u64, 2200u64)
+    assert first4 >= 2085u64 && first4 <= 2112u64
+    let s5 = example.rack.mod_bl.State.new(FS)
+    let io5 = wet_io()
+    example.rack.testkit.set_k(mut io5, BL, K_MODE, 2.0f32)
+    let (_, _, first5) = arrival(mut s5, mut io5, 0u64, 0u64, 4800u64)
+    assert first5 >= 4627u64 && first5 <= 4716u64
+    assert s5.display()[0] == 2.0f32
+}
+
+test "bl_pre_delay_is_0_25s_times_the_knob" {
+    let s0 = example.rack.mod_bl.State.new(FS)
+    let io0 = wet_io()
+    let (_, _, base) = arrival(mut s0, mut io0, 0u64, 0u64, 1100u64)
+    // PRE DLY 100: 12000 samples instead of 1; PRE DLY 50: 6000
+    let s1 = example.rack.mod_bl.State.new(FS)
+    let io1 = wet_io()
+    example.rack.testkit.set_k(mut io1, BL, K_PRE, 100.0f32)
+    let (_, _, late) = arrival(mut s1, mut io1, 0u64, 0u64, 13200u64)
+    let s2 = example.rack.mod_bl.State.new(FS)
+    let io2 = wet_io()
+    example.rack.testkit.set_k(mut io2, BL, K_PRE, 50.0f32)
+    let (_, _, mid) = arrival(mut s2, mut io2, 0u64, 0u64, 7200u64)
+    // (± 2 samples: the line modulation has moved on a little by then)
+    assert late - base >= 11997u64 && late - base <= 12001u64
+    assert mid - base >= 5997u64 && mid - base <= 6001u64
+}
+
+test "bl_line_lengths_follow_size_and_mode_with_50ms_smoothing_and_gains_give_t60" {
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = example.rack.testkit.default_io(BL)                  // SIZE 65: sz = 0.3 + 0.7 · 0.65 = 0.755
+    let sz = 0.3 + 0.7 * 0.65f32.to_f64()
+    s.step(mut io)
+    let i = 0u64
+    while i < 8u64 {
+        // initialised to the targets, no glide after a reset
+        assert example.rack.testkit.approx(s.len[i], example.rack.mod_bl.FDN_MS[i] * sz, 1.0e-12)
+        // g_i = 10^(−3 · (len_i / 1000) / T60), T60 = 0.3 · 40^0.6
+        let t60 = 0.3 * std.f64.pow(40.0, 0.6f32.to_f64())
+        assert example.rack.testkit.approx(s.g[i], std.f64.pow(10.0, -3.0 * (s.len[i] / 1000.0) / t60), 1.0e-12)
+        i = i + 1u64
+    }
+    // HALL: the lengths glide with a 50 ms time constant (2400 samples → 1/e of the way left)
+    let old0 = s.len[0]
+    example.rack.testkit.set_k(mut io, BL, K_MODE, 1.0f32)
+    run(mut s, mut io, 2400u64)
+    let target0 = 43.7 * sz
+    assert example.rack.testkit.approx(s.len[0], target0 - (target0 - old0) * std.f64.exp(-1.0), 1.0e-6)
+    run(mut s, mut io, 96000u64)
+    i = 0u64
+    while i < 8u64 {
+        assert example.rack.testkit.approx(s.len[i], example.rack.mod_bl.FDN_MS[8u64 + i] * sz, 1.0e-9)
+        let t60 = 0.6 * std.f64.pow(50.0, 0.6f32.to_f64())
+        assert example.rack.testkit.approx(s.g[i], std.f64.pow(10.0, -3.0 * (s.len[i] / 1000.0) / t60), 1.0e-12)
+        i = i + 1u64
+    }
+    assert near(s.display()[2], 0.6 * std.f64.pow(50.0, 0.6f32.to_f64()), 1.0e-3)
+    // SIZE 0 and VOID: 0.3 × the VOID table
+    example.rack.testkit.set_k(mut io, BL, K_MODE, 2.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_SIZE, 0.0f32)
+    run(mut s, mut io, 96000u64)
+    assert example.rack.testkit.approx(s.len[7], 223.7 * 0.3, 1.0e-9)
+    assert example.rack.testkit.approx(s.len[0], 97.3 * 0.3, 1.0e-9)
+}
+
+test "bl_line_modulation_runs_at_0_10_plus_0_07_i_hz_from_phase_i_over_8" {
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    let n = 150000u64
+    run(mut s, mut io, n)
+    let i = 0u64
+    while i < 8u64 {
+        let ph = i.to_f64() / 8.0 + n.to_f64() * (0.10 + 0.07 * i.to_f64()) / FS
+        assert example.rack.testkit.approx(s.lfo_s[i], std.f64.sin(TAU * ph), 1.0e-9)
+        i = i + 1u64
+    }
+}
+
+test "bl_decay_time_matches_t60_in_every_mode_and_does_not_depend_on_size" {
+    // PLATE, DECAY 50: T60 = sqrt(0.3 · 12) = 1.897 s
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    let t = measured_t60(mut s, mut io, 500.0)
+    assert example.rack.testkit.approx(t, 1.897, 0.095)
+    // the same with SIZE 0 (lines 0.3 × as long, gains compensate)
+    let s2 = example.rack.mod_bl.State.new(FS)
+    let io2 = wet_io()
+    example.rack.testkit.set_k(mut io2, BL, K_SIZE, 0.0f32)
+    let t2 = measured_t60(mut s2, mut io2, 500.0)
+    assert example.rack.testkit.approx(t2, 1.897, 0.095)
+    // HALL, DECAY 30: 0.6 · 50^0.3 = 1.940 s
+    let s3 = example.rack.mod_bl.State.new(FS)
+    let io3 = wet_io()
+    example.rack.testkit.set_k(mut io3, BL, K_MODE, 1.0f32)
+    example.rack.testkit.set_k(mut io3, BL, K_DECAY, 30.0f32)
+    let t3 = measured_t60(mut s3, mut io3, 500.0)
+    assert example.rack.testkit.approx(t3, 1.940, 0.097)
+    // VOID, DECAY 0: 2.0 s
+    let s4 = example.rack.mod_bl.State.new(FS)
+    let io4 = wet_io()
+    example.rack.testkit.set_k(mut io4, BL, K_MODE, 2.0f32)
+    example.rack.testkit.set_k(mut io4, BL, K_DECAY, 0.0f32)
+    let t4 = measured_t60(mut s4, mut io4, 500.0)
+    assert example.rack.testkit.approx(t4, 2.0, 0.10)
+    // PLATE, DECAY 20: 0.3 · 40^0.2 = 0.627 s is far shorter; DECAY 20 + 3 V at DECAY is dc = 0.5 again
+    let s5 = example.rack.mod_bl.State.new(FS)
+    let io5 = wet_io()
+    example.rack.testkit.set_k(mut io5, BL, K_DECAY, 20.0f32)
+    example.rack.testkit.patch_in(mut io5, DEC, 3.0f32)
+    let t5 = measured_t60(mut s5, mut io5, 500.0)
+    assert example.rack.testkit.approx(t5, 1.897, 0.095)
+    assert near(s5.display()[2], 1.897367, 1.0e-3)
+    // the CV clamps: −5 V on DECAY 20 → dc = 0 → 0.3 s
+    io5.v[DEC] = -5.0f32
+    s5.step(mut io5)
+    assert near(s5.display()[2], 0.3, 1.0e-6)
+    io5.v[DEC] = 10.0f32
+    s5.step(mut io5)
+    assert near(s5.display()[2], 12.0, 1.0e-5)
+}
+
+test "bl_damp_is_a_feedback_low_pass_16k_to_500hz" {
+    // coefficient: a = 1 − exp(−2π · fd / fs), fd = 16000 · 32^(−u)
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.ad, 1.0 - std.f64.exp(-TAU * 16000.0 / FS), 1.0e-12)
+    example.rack.testkit.set_k(mut io, BL, K_DAMP, 100.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.ad, 1.0 - std.f64.exp(-TAU * 500.0 / FS), 1.0e-9)
+    example.rack.testkit.set_k(mut io, BL, K_DAMP, 40.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.ad, 1.0 - std.f64.exp(-TAU * 4000.0 / FS), 1.0e-6)     // 16000 · 32^−0.4 = 4000
+    // at 96 kHz the cutoff is still 16 kHz; at 22.05 kHz it is limited to 0.45 · fs
+    let lo = example.rack.mod_bl.State.new(22050.0)
+    let io_lo = wet_io()
+    lo.step(mut io_lo)
+    assert example.rack.testkit.approx(lo.ad, 1.0 - std.f64.exp(-TAU * 0.45), 1.0e-12)
+    // a 4 kHz tail dies much faster with DAMP 100 than with DAMP 0; a 150 Hz tail hardly cares
+    let a = example.rack.mod_bl.State.new(FS)
+    let io_a = wet_io()
+    let b = example.rack.mod_bl.State.new(FS)
+    let io_b = wet_io()
+    example.rack.testkit.set_k(mut io_b, BL, K_DAMP, 100.0f32)
+    burst(mut a, mut io_a, 4000.0, 0.2, 9600u64)
+    burst(mut b, mut io_b, 4000.0, 0.2, 9600u64)
+    run(mut a, mut io_a, 9600u64)
+    run(mut b, mut io_b, 9600u64)
+    let ea = energy(mut a, mut io_a, 9600u64)
+    let eb = energy(mut b, mut io_b, 9600u64)
+    assert db(ea / eb) > 30.0
+    let c = example.rack.mod_bl.State.new(FS)
+    let io_c = wet_io()
+    let d = example.rack.mod_bl.State.new(FS)
+    let io_d = wet_io()
+    example.rack.testkit.set_k(mut io_d, BL, K_DAMP, 100.0f32)
+    burst(mut c, mut io_c, 150.0, 0.2, 9600u64)
+    burst(mut d, mut io_d, 150.0, 0.2, 9600u64)
+    run(mut c, mut io_c, 9600u64)
+    run(mut d, mut io_d, 9600u64)
+    let ec = energy(mut c, mut io_c, 9600u64)
+    let ed = energy(mut d, mut io_d, 9600u64)
+    assert db(ec / ed) < 6.0
+}
+
+test "bl_shimmer_moves_the_tail_up_by_octaves" {
+    // 500 Hz burst, long decay. SHIMMER 0: no 1 kHz in the tail. SHIMMER 100: lines 0 and 4 feed
+    // back their octave-up copies, so 1 kHz (and 2 kHz after two passes) appear.
+    let a = example.rack.mod_bl.State.new(FS)
+    let io_a = wet_io()
+    example.rack.testkit.set_k(mut io_a, BL, K_DECAY, 80.0f32)
+    let b = example.rack.mod_bl.State.new(FS)
+    let io_b = wet_io()
+    example.rack.testkit.set_k(mut io_b, BL, K_DECAY, 80.0f32)
+    example.rack.testkit.set_k(mut io_b, BL, K_SHIM, 100.0f32)
+    burst(mut a, mut io_a, 500.0, 1.0, 24000u64)
+    burst(mut b, mut io_b, 500.0, 1.0, 24000u64)
+    let ta = Vec.with_capacity<f32>(48000u64)
+    let tb = Vec.with_capacity<f32>(48000u64)
+    let i = 0u64
+    while i < 48000u64 {
+        a.step(mut io_a)
+        b.step(mut io_b)
+        ta.push(io_a.o[OUTL])
+        tb.push(io_b.o[OUTL])
+        i = i + 1u64
+    }
+    let a500 = example.rack.testkit.tone_amplitude(ta.view_of(), 500.0, FS)
+    let a1k = example.rack.testkit.tone_amplitude(ta.view_of(), 1000.0, FS)
+    let b1k = example.rack.testkit.tone_amplitude(tb.view_of(), 1000.0, FS)
+    let b2k = example.rack.testkit.tone_amplitude(tb.view_of(), 2000.0, FS)
+    let a2k = example.rack.testkit.tone_amplitude(ta.view_of(), 2000.0, FS)
+    assert a500 > 0.005
+    assert a1k < 0.02 * a500                                      // a linear reverb adds no octave
+    assert b1k > 20.0 * a1k && b1k > 0.1 * a500
+    assert b2k > 20.0 * a2k
+    // the shifters do not raise the level: the shimmered tail is not louder than the plain one
+    assert example.rack.testkit.peak(tb.view_of()) < 1.5f32 * example.rack.testkit.peak(ta.view_of())
+}
+
+test "bl_freeze_holds_the_tail_mutes_the_network_input_in_5ms_and_passes_dry" {
+    // DAMP 100 and SHIMMER 100 would eat the tail; FREEZE switches both off and sets the gain to 1
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    example.rack.testkit.set_k(mut io, BL, K_DECAY, 0.0f32)       // T60 0.3 s when not frozen
+    example.rack.testkit.set_k(mut io, BL, K_DAMP, 100.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_SHIM, 100.0f32)
+    burst(mut s, mut io, 200.0, 0.2, 9600u64)
+    example.rack.testkit.patch_in(mut io, FRZ, 10.0f32)
+    run(mut s, mut io, 240u64)
+    assert example.rack.testkit.approx(s.ig, std.f64.exp(-1.0), 1.0e-6)      // 5 ms fade of the input gain
+    assert s.display()[1] == 1.0f32
+    run(mut s, mut io, 4560u64)
+    assert s.ig < 1.0e-8
+    let e1 = energy(mut s, mut io, 48000u64)
+    run(mut s, mut io, 4u64 * 48000u64)
+    let e2 = energy(mut s, mut io, 48000u64)
+    assert e1 > 1.0
+    assert db(e1 / e2) < 1.0 && db(e1 / e2) > -0.5                // 5 s later: still there (0.3 s T60 would be −1000 dB)
+    // new input is not added to the network while frozen …
+    let s2 = example.rack.mod_bl.State.new(FS)
+    let io2 = wet_io()
+    example.rack.testkit.patch_in(mut io2, FRZ, 10.0f32)
+    run(mut s2, mut io2, 4800u64)
+    burst(mut s2, mut io2, 200.0, 5.0, 9600u64)
+    assert energy(mut s2, mut io2, 48000u64) < 1.0e-9
+    // … but still passes dry at the MIX setting
+    example.rack.testkit.set_k(mut io2, BL, K_MIX, 35.0f32)
+    io2.v[INL] = 2.0f32
+    s2.step(mut io2)
+    assert near(io2.o[OUTL], 0.65 * 2.0, 1.0e-4)
+    // FREEZE low again: decay resumes from the held state (T60 0.3 s: gone after 1.5 s)
+    io.v[FRZ] = 0.0f32
+    run(mut s, mut io, 72000u64)
+    assert s.display()[1] == 0.0f32 && s.ig > 0.999
+    assert energy(mut s, mut io, 4800u64) < 1.0e-9 * e1
+    // the gate is a Schmitt input
+    io.v[FRZ] = 1.9f32
+    s.step(mut io)
+    assert s.display()[1] == 0.0f32
+    io.v[FRZ] = 2.1f32
+    s.step(mut io)
+    assert s.display()[1] == 1.0f32
+    io.v[FRZ] = 1.1f32
+    s.step(mut io)
+    assert s.display()[1] == 1.0f32
+    io.v[FRZ] = 0.9f32
+    s.step(mut io)
+    assert s.display()[1] == 0.0f32
+}
+
+test "bl_mono_input_gives_two_decorrelated_outputs_and_no_input_gives_silence" {
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    // nothing ever played: exact silence
+    run(mut s, mut io, 1000u64)
+    assert io.o[OUTL] == 0.0f32 && io.o[OUTR] == 0.0f32
+    // noise burst into IN L only
+    let rng = example.rack.dsp.Rng.new(5u32)
+    let i = 0u64
+    while i < 4800u64 {
+        io.v[INL] = rng.rnd2().to_f32()
+        s.step(mut io)
+        i = i + 1u64
+    }
+    io.v[INL] = 0.0f32
+    run(mut s, mut io, 9600u64)
+    let ll = 0.0
+    let rr = 0.0
+    let lr = 0.0
+    i = 0u64
+    while i < 48000u64 {
+        s.step(mut io)
+        let l = io.o[OUTL].to_f64()
+        let r = io.o[OUTR].to_f64()
+        ll = ll + l * l
+        rr = rr + r * r
+        lr = lr + l * r
+        i = i + 1u64
+    }
+    assert ll > 1.0e-4 && rr > 1.0e-4
+    assert db(ll / rr) < 6.0 && db(ll / rr) > -6.0                // about equally loud
+    assert std.f64.abs(lr / std.f64.sqrt(ll * rr)) < 0.4          // and not the same signal
+    // with both inputs unplugged the tail decays to nothing (PLATE DECAY 50: 1.9 s → 5 s is −158 dB)
+    io.in_mask = 0u32
+    run(mut s, mut io, 5u64 * 48000u64)
+    assert energy(mut s, mut io, 4800u64) < 1.0e-12 * ll
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_bl.State, mut io: example.rack.engine.Io, n: u64) -> (f32, bool) {
+    let rng = example.rack.dsp.Rng.new(2024u32)
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[INL] = (12.0 * rng.rnd2()).to_f32()
+        io.v[INR] = (12.0 * rng.rnd2()).to_f32()
+        io.v[DEC] = 10.0f32
+        io.v[FRZ] = if (i / 40000u64) % 3u64 == 2u64 { 10.0f32 } else { 0.0f32 }
+        if i % 24000u64 == 0u64 {
+            // SIZE and mode jumps while sounding
+            io.u[K_SIZE] = if (i / 24000u64) % 2u64 == 0u64 { 1.0f32 } else { 0.0f32 }
+            io.k[K_MODE] = ((i / 24000u64) % 3u64).to_f32()
+        }
+        s.step(mut io)
+        let l = io.o[OUTL]
+        let r = io.o[OUTR]
+        if !example.rack.testkit.is_finite(l) || !example.rack.testkit.is_finite(r) { ok = false }
+        if std.f32.abs(l) > peak { peak = std.f32.abs(l) }
+        if std.f32.abs(r) > peak { peak = std.f32.abs(r) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+test "bl_extreme_settings_longest_decay_full_shimmer_stay_finite_and_bounded_without_allocating" {
+    // VOID, DECAY 100 (+10 V CV), SHIMMER 100, DAMP 0, MIX 100, ±12 V noise on both inputs
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = example.rack.testkit.default_io(BL)
+    example.rack.testkit.set_k(mut io, BL, K_MODE, 2.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_DECAY, 100.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_SHIM, 100.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_DAMP, 0.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_PRE, 100.0f32)
+    example.rack.testkit.set_k(mut io, BL, K_MIX, 100.0f32)
+    io.in_mask = 0xFu32
+    let (peak, ok) = run_budget0(mut s, mut io, 6u64 * 48000u64)
+    assert ok
+    assert peak > 1.0f32
+    // every line holds at most ±12 V (the saturator), so |wet| ≤ 0.25 · 8 · 12 = 24 V
+    assert peak <= 24.0f32
+    // SHIMMER 0, PLATE
+    example.rack.testkit.set_k(mut io, BL, K_SHIM, 0.0f32)
+    let (peak2, ok2) = run_budget0(mut s, mut io, 3u64 * 48000u64)
+    assert ok2 && peak2 <= 24.0f32
+}
+
+test "bl_reset_clears_every_buffer_and_behaves_like_a_fresh_module" {
+    let s = example.rack.mod_bl.State.new(FS)
+    let io = wet_io()
+    example.rack.testkit.set_k(mut io, BL, K_SHIM, 60.0f32)
+    burst(mut s, mut io, 700.0, 3.0, 30000u64)
+    s.reset(1u32)
+    assert s.ig == 1.0 && s.psi == 0.0
+    let fresh = example.rack.mod_bl.State.new(FS)
+    let io_a = wet_io()
+    let io_b = wet_io()
+    // silence in, silence out: nothing is left in any buffer
+    run(mut s, mut io_a, 20000u64)
+    assert io_a.o[OUTL] == 0.0f32 && io_a.o[OUTR] == 0.0f32
+    s.reset(1u32)
+    let i = 0u64
+    while i < 30000u64 {
+        let x = (2.0 * std.f64.sin(i.to_f64() * 0.02)).to_f32()
+        io_a.v[INL] = x
+        io_b.v[INL] = x
+        s.step(mut io_a)
+        fresh.step(mut io_b)
+        assert io_a.o[OUTL] == io_b.o[OUTL] && io_a.o[OUTR] == io_b.o[OUTR]
+        i = i + 1u64
+    }
+}

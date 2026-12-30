@@ -1,0 +1,389 @@
+namespace example.rack.mod_ox_tests
+
+// ADSR (OXYGEN) against docs/design/rack/modules-core.md § OXYGEN.
+// At 48 kHz: T = T0 · 2000^u. u = 0 gives T0 (FAST 24, MED 96, SLOW 480 samples);
+// u = 0.5 on FAST gives 0.0005 · sqrt(2000) = 22.36 ms = 1073.31 samples.
+
+priv const OX: u64 = example.rack.tables.M_OX
+priv const ENV: u64 = example.rack.tables.OX_OUT_ENV
+priv const INV: u64 = example.rack.tables.OX_OUT_INV
+priv const END: u64 = example.rack.tables.OX_OUT_END
+priv const GATE: u64 = example.rack.tables.OX_IN_GATE
+priv const RETRIG: u64 = example.rack.tables.OX_IN_RETRIG
+priv const LVL: u64 = example.rack.tables.OX_IN_LVL
+priv const ATK: u64 = example.rack.tables.OX_K_ATK
+priv const DEC: u64 = example.rack.tables.OX_K_DEC
+priv const SUS: u64 = example.rack.tables.OX_K_SUS
+priv const REL: u64 = example.rack.tables.OX_K_REL
+priv const SPD: u64 = example.rack.tables.OX_K_SPD
+priv const CURVE: u64 = example.rack.tables.OX_K_CURVE
+
+priv const HALF: f64 = 1073.3126
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn set(mut io: example.rack.engine.Io, k: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, OX, k, v)
+}
+
+priv fn run(mut s: example.rack.mod_ox.State, mut io: example.rack.engine.Io, n: u32) {
+    let i = 0u32
+    while i < n {
+        s.step(mut io)
+        i = i + 1u32
+    }
+}
+
+/// Steps until the stage differs from `stage`; returns the number of samples taken (at most `limit`).
+priv fn run_while(mut s: example.rack.mod_ox.State, mut io: example.rack.engine.Io, stage: u8, limit: u32) -> u32 {
+    let n = 0u32
+    while s.st == stage && n < limit {
+        s.step(mut io)
+        n = n + 1u32
+    }
+    n
+}
+
+/// ATK, DEC and REL at 50 (1073.31 samples each on FAST), linear, SUS 70.
+priv fn io_half() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(OX)
+    set(mut io, ATK, 50.0f32)
+    set(mut io, DEC, 50.0f32)
+    set(mut io, REL, 50.0f32)
+    io
+}
+
+test "ox_nothing_patched_stays_at_zero" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = example.rack.testkit.default_io(OX)
+    let i = 0u32
+    while i < 2000u32 {
+        s.step(mut io)
+        assert io.o[ENV] == 0.0f32 && io.o[INV] == 0.0f32 && io.o[END] == 0.0f32
+        i = i + 1u32
+    }
+    assert s.st == example.rack.mod_ox.ST_IDLE
+    assert s.display()[0] == 0.0f32
+}
+
+test "ox_linear_attack_decay_sustain_release_with_total_stage_times" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = io_half()
+    example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+    // ATTACK: linear ramp 0 → 10 V in 1073.31 samples (the gate sample is the first step)
+    run(mut s, mut io, 500u32)
+    assert s.st == example.rack.mod_ox.ST_ATTACK
+    assert near(io.o[ENV], 10.0 * 500.0 / HALF, 1.0e-3)
+    assert near(io.o[INV], -10.0 * 500.0 / HALF, 1.0e-3)
+    assert near(s.display()[1], 500.0 / HALF, 1.0e-4) && s.display()[0] == 1.0f32
+    let n_atk = 500u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 100000u32)
+    assert n_atk == 1074u32                                  // ceil(1073.31)
+    assert io.o[ENV] == 10.0f32 && s.st == example.rack.mod_ox.ST_DECAY
+    // DECAY: 1 → Sl = 0.7 in 1073.31 samples
+    run(mut s, mut io, 500u32)
+    assert near(io.o[ENV], 10.0 * (0.7 + 0.3 * (1.0 - 500.0 / HALF)), 1.0e-3)
+    let n_dec = 500u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_DECAY, 100000u32)
+    assert n_dec == 1074u32
+    // SUSTAIN: holds Sl and follows the knob
+    run(mut s, mut io, 5000u32)
+    assert s.st == example.rack.mod_ox.ST_SUSTAIN && near(io.o[ENV], 7.0, 1.0e-5)
+    assert io.o[END] == 0.0f32
+    set(mut io, SUS, 40.0f32)
+    s.step(mut io)
+    assert near(io.o[ENV], 4.0, 1.0e-5)
+    set(mut io, SUS, 70.0f32)
+    s.step(mut io)
+    // RELEASE: gate falls, 0.7 → 0 in 1073.31 samples (the gate-fall sample is the first step)
+    example.rack.testkit.patch_in(mut io, GATE, 0.0f32)
+    run(mut s, mut io, 500u32)
+    assert s.st == example.rack.mod_ox.ST_RELEASE
+    assert near(io.o[ENV], 7.0 * (1.0 - 500.0 / HALF), 1.0e-3)
+    assert io.o[END] == 0.0f32
+    let n_rel = 500u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_RELEASE, 100000u32)
+    assert n_rel == 1074u32
+    // END: a 1 ms trigger (48 samples of +10 V) starting on the sample the release completes
+    assert io.o[ENV] == 0.0f32 && io.o[END] == 10.0f32 && s.st == example.rack.mod_ox.ST_IDLE
+    let high = 1u32
+    let i = 0u32
+    while i < 200u32 {
+        s.step(mut io)
+        if io.o[END] == 10.0f32 { high = high + 1u32 } else { assert io.o[END] == 0.0f32 }
+        assert io.o[ENV] == 0.0f32
+        i = i + 1u32
+    }
+    assert high == 48u32
+}
+
+test "ox_speed_selector_sets_the_base_time_and_knobs_span_a_factor_2000" {
+    // ATK 0: Ta = T0 = 0.5 ms / 2 ms / 10 ms = 24 / 96 / 480 samples
+    let want: [u32; 3] = [24u32, 96u32, 480u32]
+    let sp = 0u64
+    while sp < 3u64 {
+        let s = example.rack.mod_ox.State.new(48000.0)
+        let io = example.rack.testkit.default_io(OX)
+        set(mut io, ATK, 0.0f32)
+        set(mut io, SPD, sp.to_f32())
+        example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+        s.step(mut io)
+        let n = 1u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 100000u32)
+        assert n == want[sp] || n == want[sp] + 1u32
+        sp = sp + 1u64
+    }
+    assert example.rack.mod_ox.base_time(0i32) == 0.0005
+    assert example.rack.mod_ox.base_time(1i32) == 0.002
+    assert example.rack.mod_ox.base_time(2i32) == 0.010
+    // ATK 100 on FAST: 0.0005 · 2000 = 1 s
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = example.rack.testkit.default_io(OX)
+    set(mut io, ATK, 100.0f32)
+    example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+    s.step(mut io)
+    let n = 1u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 200000u32)
+    assert n >= 47999u32 && n <= 48002u32
+    // default ATK 4 on FAST: 0.0005 · 2000^0.04 = 0.678 ms = 32.5 samples
+    let s2 = example.rack.mod_ox.State.new(48000.0)
+    let io2 = example.rack.testkit.default_io(OX)
+    example.rack.testkit.patch_in(mut io2, GATE, 10.0f32)
+    s2.step(mut io2)
+    assert 1u32 + run_while(mut s2, mut io2, example.rack.mod_ox.ST_ATTACK, 1000u32) == 33u32
+    // REL 100 on SLOW: 20 s; after 1 s of a linear release from 1.0·Sl the level dropped by 1/20
+    let s3 = example.rack.mod_ox.State.new(48000.0)
+    let io3 = example.rack.testkit.default_io(OX)
+    set(mut io3, SPD, 2.0f32)
+    set(mut io3, ATK, 0.0f32)
+    set(mut io3, DEC, 0.0f32)
+    set(mut io3, SUS, 100.0f32)
+    set(mut io3, REL, 100.0f32)
+    example.rack.testkit.patch_in(mut io3, GATE, 10.0f32)
+    run(mut s3, mut io3, 2000u32)
+    assert near(io3.o[ENV], 10.0, 1.0e-6)
+    example.rack.testkit.patch_in(mut io3, GATE, 0.0f32)
+    run(mut s3, mut io3, 48000u32)
+    assert near(io3.o[ENV], 10.0 * (1.0 - 1.0 / 20.0), 1.0e-3)
+}
+
+test "ox_curve_plus_100_is_a_truncated_exponential_and_minus_100_its_mirror" {
+    // SLOW, ATK 0: 480 samples; after 240 samples p = 0.5.
+    // shape(0.5, 6) = (1 − e^−3) / (1 − e^−6) = 0.952574; shape(0.5, −6) = 0.047426
+    let curves: [f32; 3] = [100.0f32, -100.0f32, 0.0f32]
+    let want: [f64; 3] = [0.952574, 0.047426, 0.5]
+    let c = 0u64
+    while c < 3u64 {
+        let s = example.rack.mod_ox.State.new(48000.0)
+        let io = example.rack.testkit.default_io(OX)
+        set(mut io, SPD, 2.0f32)
+        set(mut io, ATK, 0.0f32)
+        set(mut io, DEC, 0.0f32)
+        set(mut io, REL, 0.0f32)
+        set(mut io, SUS, 20.0f32)
+        set(mut io, CURVE, curves[c])
+        example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+        run(mut s, mut io, 240u32)
+        assert near(io.o[ENV], 10.0 * want[c], 2.0e-4)
+        assert near(io.o[ENV], 10.0 * example.rack.dsp.env_shape(0.5, 6.0 * curves[c].to_f64() / 100.0), 2.0e-4)
+        // the attack ends at exactly 10 V after the full stage time whatever the curve
+        let n = 240u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 10000u32)
+        assert (n == 480u32 || n == 481u32) && io.o[ENV] == 10.0f32
+        // decay: e = Sl + (1 − Sl) · (1 − shape(p)); halfway 0.2 + 0.8 · (1 − shape(0.5))
+        run(mut s, mut io, 240u32)
+        assert near(io.o[ENV], 10.0 * (0.2 + 0.8 * (1.0 - want[c])), 5.0e-3)
+        run(mut s, mut io, 2000u32)
+        assert near(io.o[ENV], 2.0, 1.0e-5)
+        // release: e = e0 · (1 − shape(p))
+        example.rack.testkit.patch_in(mut io, GATE, 0.0f32)
+        run(mut s, mut io, 240u32)
+        assert near(io.o[ENV], 2.0 * (1.0 - want[c]), 2.0e-4)
+        c = c + 1u64
+    }
+}
+
+test "ox_retrig_with_gate_low_is_a_one_shot_attack_release" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = io_half()
+    // a 1 ms trigger at RETRIG, GATE unpatched
+    example.rack.testkit.patch_in(mut io, RETRIG, 10.0f32)
+    run(mut s, mut io, 48u32)
+    example.rack.testkit.patch_in(mut io, RETRIG, 0.0f32)
+    assert s.st == example.rack.mod_ox.ST_ATTACK
+    let n_atk = 48u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 100000u32)
+    assert n_atk == 1074u32
+    // the decay stage and the sustain level are skipped: release from 1.0
+    assert s.st == example.rack.mod_ox.ST_RELEASE && io.o[ENV] == 10.0f32
+    run(mut s, mut io, 500u32)
+    assert near(io.o[ENV], 10.0 * (1.0 - 500.0 / HALF), 1.0e-3)
+    let n_rel = 500u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_RELEASE, 100000u32)
+    assert n_rel == 1074u32
+    assert io.o[END] == 10.0f32 && io.o[ENV] == 0.0f32
+}
+
+test "ox_new_attack_starts_from_the_current_level_and_interrupted_release_fires_no_end" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = io_half()
+    example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+    run(mut s, mut io, 4000u32)
+    assert s.st == example.rack.mod_ox.ST_SUSTAIN
+    example.rack.testkit.patch_in(mut io, GATE, 0.0f32)
+    let end_seen = false
+    let i = 0u32
+    while i < 537u32 {
+        s.step(mut io)
+        if io.o[END] != 0.0f32 { end_seen = true }
+        i = i + 1u32
+    }
+    let e_rel = io.o[ENV].to_f64() / 10.0                     // about 0.35
+    assert example.rack.testkit.approx(e_rel, 0.7 * (1.0 - 537.0 / HALF), 1.0e-4)
+    // new gate during RELEASE: attack from the current level over the full attack time
+    example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+    i = 0u32
+    while i < 537u32 {
+        s.step(mut io)
+        if io.o[END] != 0.0f32 { end_seen = true }
+        assert io.o[ENV].to_f64() / 10.0 >= e_rel - 1.0e-6    // no reset to 0
+        i = i + 1u32
+    }
+    assert near(io.o[ENV], 10.0 * (e_rel + (1.0 - e_rel) * 537.0 / HALF), 1.0e-3)
+    let n = 537u32 + run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 100000u32)
+    assert n == 1074u32
+    // RETRIG during the held gate restarts the attack from the current level, then decays (gate high)
+    run(mut s, mut io, 600u32)
+    assert s.st == example.rack.mod_ox.ST_DECAY
+    let e_dec = io.o[ENV].to_f64() / 10.0
+    example.rack.testkit.patch_in(mut io, RETRIG, 10.0f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_ox.ST_ATTACK
+    assert near(io.o[ENV], 10.0 * (e_dec + (1.0 - e_dec) / HALF), 1.0e-3)
+    run_while(mut s, mut io, example.rack.mod_ox.ST_ATTACK, 100000u32)
+    assert s.st == example.rack.mod_ox.ST_DECAY
+    i = 0u32
+    while i < 6000u32 {
+        s.step(mut io)
+        if io.o[END] != 0.0f32 { end_seen = true }
+        i = i + 1u32
+    }
+    assert !end_seen
+    // gate released during ATTACK: the release starts at once from the current level, full release time
+    let s2 = example.rack.mod_ox.State.new(48000.0)
+    let io2 = io_half()
+    example.rack.testkit.patch_in(mut io2, GATE, 10.0f32)
+    run(mut s2, mut io2, 300u32)
+    let e_a = io2.o[ENV].to_f64() / 10.0
+    example.rack.testkit.patch_in(mut io2, GATE, 0.0f32)
+    run(mut s2, mut io2, 500u32)
+    assert s2.st == example.rack.mod_ox.ST_RELEASE
+    assert near(io2.o[ENV], 10.0 * e_a * (1.0 - 500.0 / HALF), 1.0e-3)
+    assert 500u32 + run_while(mut s2, mut io2, example.rack.mod_ox.ST_RELEASE, 100000u32) == 1074u32
+}
+
+test "ox_level_knob_and_velocity_latch_the_level_input_at_attack_start" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = example.rack.testkit.default_io(OX)
+    set(mut io, SUS, 100.0f32)
+    // VEL 0 %: the LEVEL input has no effect
+    example.rack.testkit.patch_in(mut io, LVL, 2.0f32)
+    example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+    run(mut s, mut io, 2000u32)
+    assert near(io.o[ENV], 10.0, 1.0e-5)
+    // LEVEL knob applies at once
+    set(mut io, example.rack.tables.OX_K_LEVEL, 50.0f32)
+    s.step(mut io)
+    assert near(io.o[ENV], 5.0, 1.0e-5) && near(io.o[INV], -5.0, 1.0e-5)
+    set(mut io, example.rack.tables.OX_K_LEVEL, 100.0f32)
+    // VEL 100 %: peak factor = latched level. The latch (0.2) was taken at the attack start.
+    set(mut io, example.rack.tables.OX_K_VEL, 100.0f32)
+    s.step(mut io)
+    assert near(io.o[ENV], 2.0, 1.0e-5)
+    // a change of the LEVEL input during the note has no effect …
+    example.rack.testkit.patch_in(mut io, LVL, 5.0f32)
+    run(mut s, mut io, 100u32)
+    assert near(io.o[ENV], 2.0, 1.0e-5)
+    // … until the next attack start (RETRIG)
+    example.rack.testkit.patch_in(mut io, RETRIG, 10.0f32)
+    run(mut s, mut io, 2000u32)
+    assert near(io.o[ENV], 5.0, 1.0e-5)
+    // VEL 50 %: (1 − 0.5) + 0.5 · 0.5 = 0.75
+    set(mut io, example.rack.tables.OX_K_VEL, 50.0f32)
+    s.step(mut io)
+    assert near(io.o[ENV], 7.5, 1.0e-5)
+    // the latch is clamped to 0 … 1 and is 1 when LEVEL is unpatched
+    set(mut io, example.rack.tables.OX_K_VEL, 100.0f32)
+    example.rack.testkit.patch_in(mut io, LVL, 12.0f32)
+    example.rack.testkit.patch_in(mut io, RETRIG, 0.0f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, RETRIG, 10.0f32)
+    run(mut s, mut io, 2000u32)
+    assert near(io.o[ENV], 10.0, 1.0e-5)
+    example.rack.testkit.patch_in(mut io, LVL, -3.0f32)
+    example.rack.testkit.patch_in(mut io, RETRIG, 0.0f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, RETRIG, 10.0f32)
+    run(mut s, mut io, 2000u32)
+    assert io.o[ENV] == 0.0f32
+    let s2 = example.rack.mod_ox.State.new(48000.0)
+    let io2 = example.rack.testkit.default_io(OX)
+    set(mut io2, SUS, 100.0f32)
+    set(mut io2, example.rack.tables.OX_K_VEL, 100.0f32)
+    example.rack.testkit.patch_in(mut io2, GATE, 10.0f32)
+    run(mut s2, mut io2, 2000u32)
+    assert near(io2.o[ENV], 10.0, 1.0e-5)
+}
+
+test "ox_gate_uses_schmitt_thresholds_2_v_and_1_v" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = example.rack.testkit.default_io(OX)
+    example.rack.testkit.patch_in(mut io, GATE, 1.9f32)
+    run(mut s, mut io, 100u32)
+    assert s.st == example.rack.mod_ox.ST_IDLE && io.o[ENV] == 0.0f32
+    example.rack.testkit.patch_in(mut io, GATE, 2.1f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_ox.ST_ATTACK
+    run(mut s, mut io, 5000u32)
+    assert s.st == example.rack.mod_ox.ST_SUSTAIN
+    // 1.5 V is inside the hysteresis band: still high
+    example.rack.testkit.patch_in(mut io, GATE, 1.5f32)
+    run(mut s, mut io, 100u32)
+    assert s.st == example.rack.mod_ox.ST_SUSTAIN
+    example.rack.testkit.patch_in(mut io, GATE, 0.9f32)
+    s.step(mut io)
+    assert s.st == example.rack.mod_ox.ST_RELEASE
+}
+
+test "ox_time_knob_change_during_a_stage_keeps_the_phase_and_extremes_stay_bounded" {
+    let s = example.rack.mod_ox.State.new(48000.0)
+    let io = io_half()
+    example.rack.testkit.patch_in(mut io, GATE, 10.0f32)
+    run(mut s, mut io, 400u32)
+    let p = s.p
+    let e = io.o[ENV]
+    // ATK 50 → 0 (24 samples): the phase is kept and continues at the new rate, no jump
+    set(mut io, ATK, 0.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.p, p + 1.0 / 24.0, 1.0e-9)
+    assert near(io.o[ENV], e.to_f64() + 10.0 / 24.0, 1.0e-3)
+    // random gates, triggers and knob jumps: ENV stays finite in 0 … 10 V, INV = −ENV, END is 0 or 10 V
+    let rng = example.rack.dsp.Rng.new(99u32)
+    let i = 0u32
+    while i < 144000u32 {
+        if (i % 97u32) == 0u32 {
+            set(mut io, ATK, (100.0 * rng.rnd() * rng.rnd()).to_f32())
+            set(mut io, DEC, (100.0 * rng.rnd() * rng.rnd()).to_f32())
+            set(mut io, REL, (100.0 * rng.rnd() * rng.rnd()).to_f32())
+            set(mut io, SUS, (100.0 * rng.rnd()).to_f32())
+            set(mut io, CURVE, (100.0 * rng.rnd2()).to_f32())
+            set(mut io, SPD, std.f64.floor(3.0 * rng.rnd()).to_f32())
+            example.rack.testkit.patch_in(mut io, GATE, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, RETRIG, (12.0 * rng.rnd2()).to_f32())
+            example.rack.testkit.patch_in(mut io, LVL, (12.0 * rng.rnd2()).to_f32())
+        }
+        s.step(mut io)
+        assert example.rack.testkit.is_finite(io.o[ENV])
+        assert io.o[ENV] >= 0.0f32 && io.o[ENV] <= 10.0001f32
+        assert io.o[INV] == -io.o[ENV]
+        assert io.o[END] == 0.0f32 || io.o[END] == 10.0f32
+        i = i + 1u32
+    }
+    // reset returns to the initial state
+    s.reset(1u32)
+    assert s.st == example.rack.mod_ox.ST_IDLE && s.e == 0.0 && s.p == 0.0 && s.lat == 1.0
+}

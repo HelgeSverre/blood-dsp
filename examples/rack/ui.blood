@@ -1,0 +1,915 @@
+namespace example.rack.ui
+
+// Rack GUI, `classic` skin (`caps: []`, Canvas2D command stream, 1440 × 860).
+// Design: docs/design/rack/ClassicRack.dc.html (look) and rack-system.md (behaviour).
+//
+// Files (all in this namespace; `priv` helpers are shared between them):
+//   ui.blood          state, palette, hit list, parameters, frame entry, pointer and key handling
+//   ui_draw.blood     skin primitives: text, borders, buttons, lamps, knobs, jacks, plugs, screws, rails
+//   ui_rack.blood     header, rails and frames, gaps, module panels, cables
+//   ui_display.blood  display toolkit (text slots, trace plot, sample plot, bars, curves) and every module's display
+//   ui_sim.blood      schematic signal model of the mock-up: what a display shows before audio has run
+//   ui_keys.blood     keyboard bed: keys, octave steppers, pitch and mod wheels
+//   ui_picker.blood   module picker: filter rule, cards with panel miniatures, search field, scrolling
+//
+// Structure:
+//   * ALL geometry comes from `example.rack.layout` (which derives it from the generated
+//     tables with the mock-up's rules). Nothing here computes a panel coordinate itself.
+//   * `build_canvas` draws one frame and records a hit rectangle for everything clickable;
+//     `handle_pointer` / `handle_key` look the pointer up in those rectangles. Later hits win,
+//     so the picker's backdrop simply covers the rack's hits while it is open.
+//   * Hover and pressed states come from the same list: `hover` is the hit under the pointer
+//     in the previous frame, `down_*` the hit the button went down on.
+//   * Patch edits go through `example.rack.patch.Patch`; the caller (`RackShared`) publishes
+//     the new plan to the audio thread when `patch.rev` changed.
+//   * Control values are host parameters: read from and written to the `ParamStore`.
+//   * Displays read `Telemetry` (display state) and the `TraceBank` (recorded signals).
+//   * Repaint: the frame is rebuilt at the host's timer rate and hashed; an unchanged frame is
+//     skipped (`build_canvas` returns false), a changed one is diffed against the previous
+//     command stream by the native canvas, which repaints only the dirty region.
+
+pub const GUI_W: u32 = 1440u32
+pub const GUI_H: u32 = 860u32
+
+pub const HIT_NONE: u32 = 0u32
+pub const HIT_KNOB: u32 = 1u32          // id = host parameter id
+pub const HIT_HEADER_KNOB: u32 = 2u32   // id = 1 CABLES, 2 SLACK (TEMPO is a HIT_KNOB)
+pub const HIT_SELECTOR: u32 = 3u32      // id = control index, opt = option
+pub const HIT_TOGGLE: u32 = 4u32        // id = control index
+pub const HIT_STEPPER: u32 = 5u32       // id = control index, opt = −1 / +1
+pub const HIT_JACK_IN: u32 = 6u32       // id = global input index
+pub const HIT_JACK_OUT: u32 = 7u32      // id = global output index
+pub const HIT_EJECT: u32 = 8u32         // id = module type
+pub const HIT_RUN: u32 = 9u32
+pub const HIT_UNPLUG: u32 = 10u32
+pub const HIT_DEFAULT_PATCH: u32 = 11u32
+pub const HIT_KEYS: u32 = 12u32
+pub const HIT_ADD_MODULE: u32 = 13u32
+pub const HIT_GAP_ADD: u32 = 14u32      // id = row, opt = hp0 of the gap
+pub const HIT_KEY: u32 = 15u32          // id = key index 0 … 60
+pub const HIT_WHEEL: u32 = 16u32        // id = 0 pitch, 1 mod
+pub const HIT_OCTAVE: u32 = 17u32       // opt = −1 / +1
+pub const HIT_PK_BACKDROP: u32 = 20u32
+pub const HIT_PK_PANEL: u32 = 21u32
+pub const HIT_PK_CLOSE: u32 = 22u32
+pub const HIT_PK_CHIP: u32 = 23u32      // id = chip index (0 = ALL)
+pub const HIT_PK_CARD: u32 = 24u32      // id = module type, opt = 1 when it can be mounted
+pub const HIT_PK_SEARCH: u32 = 25u32
+pub const HIT_PK_CLEAR: u32 = 26u32
+pub const HIT_PK_SCROLL: u32 = 27u32    // scroll bar track / thumb
+pub const HIT_PK_GRID: u32 = 28u32
+
+priv const PI: f32 = 3.14159265f32
+/// Longest search text the picker accepts.
+priv const QUERY_MAX: u64 = 40u64
+
+/// MIDI message from the on-screen keyboard to the audio thread (the shim drains `pop_midi`).
+@derive(Copy)
+pub struct UiMidiEvent {
+    pub status: u8
+    pub d1: u8
+    pub d2: u8
+}
+
+@derive(Copy)
+priv struct Hit {
+    pub box: blood_dsp_ui.scene.Rect
+    pub kind: u32
+    pub id: u32
+    pub opt: i32
+}
+
+priv fn no_hit() -> Hit {
+    Hit { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), kind: HIT_NONE, id: 0u32, opt: 0i32 }
+}
+
+pub struct RackUiState {
+    pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub last_hash: u64
+    /// Counts built frames; drives the pending-cable pulse and the search caret.
+    pub frame: u32
+    /// Plain value of every host parameter, refreshed from the store at the start of each frame.
+    pub vals: Vec<f64>
+    /// The output jack a cable is hanging from (global output index), or −1 (section 6.2).
+    pub pending: i32
+    /// Text of the most recent action (status line 2); empty shows the hint.
+    pub status: str
+    /// The knob that takes arrow keys: kind and id of its hit, or `HIT_NONE`.
+    pub focus_kind: u32
+    pub focus_id: u32
+    pub mx: f32
+    pub my: f32
+    pub drag_kind: u32
+    pub drag_id: u32
+    pub drag_start_y: f32
+    pub drag_start_val: f64
+    /// The hit the pointer went down on (pressed look), `HIT_NONE` after the release.
+    pub down_kind: u32
+    pub down_id: u32
+    pub down_opt: i32
+    /// The hit under the pointer in the previous frame (hover look).
+    priv hover: Hit
+    /// KEYS setting: the keyboard bed is shown (default on, section 9).
+    pub keys_shown: bool
+    /// Pitch wheel 0 … 100 (rest 50) and mod wheel 0 … 100: performance state, not part of the patch.
+    pub pb: i32
+    pub mw: i32
+    /// The note the on-screen keyboard holds (one per pointer), or −1.
+    pub held_note: i32
+    /// Module picker (section 15): open flag, targeted gap (row, hp0; −1 = none), search text,
+    /// selected chip (0 = ALL), scroll offset and the module types shown (catalogue order).
+    pub picker_open: bool
+    pub picker_row: i32
+    pub picker_hp0: i32
+    pub picker_query: str
+    pub picker_cat: u32
+    pub picker_scroll: f32
+    pub picker_cards: Vec<u8>
+    /// Type mounted by the last gesture, or −1: the caller clears its trace rings before the
+    /// new plan is published (`take_mounted`).
+    pub mounted_ty: i32
+    /// RANDOM SEQ's running register as the lamps showed it in the last frame, or −1 while the
+    /// lamps show the toggle parameters (before audio has run).
+    pub mu_shown: i32
+    /// Per module type: the trace position and the four display slots its display draws. Live
+    /// displays are refreshed in turns (`latch_displays`) so that one frame repaints one band.
+    priv disp_pos: Vec<u64>
+    priv disp_slots: Vec<f32>
+    priv disp_rev: u32
+    priv disp_live: bool
+    // DRAIN's signal-path text, rebuilt when the patch changes
+    chain_text: str
+    chain_rev: u32
+    priv hits: Vec<Hit>
+    priv sim: Sim
+    pub midi_queue: Vec<UiMidiEvent>
+}
+
+pub fn RackUiState.new() -> RackUiState {
+    RackUiState {
+        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        last_hash: 0u64
+        frame: 0u32
+        vals: Vec.filled<f64>(example.rack.PARAM_COUNT.to_u64(), 0.0)
+        pending: -1i32
+        status: ""
+        focus_kind: HIT_NONE
+        focus_id: 0u32
+        mx: -1.0f32
+        my: -1.0f32
+        drag_kind: HIT_NONE
+        drag_id: 0u32
+        drag_start_y: 0.0f32
+        drag_start_val: 0.0
+        down_kind: HIT_NONE
+        down_id: 0u32
+        down_opt: 0i32
+        hover: no_hit()
+        keys_shown: true
+        pb: 50i32
+        mw: 0i32
+        held_note: -1i32
+        picker_open: false
+        picker_row: -1i32
+        picker_hp0: -1i32
+        picker_query: ""
+        picker_cat: 0u32
+        picker_scroll: 0.0f32
+        picker_cards: Vec.with_capacity<u8>(example.rack.tables.MOD_COUNT)
+        mounted_ty: -1i32
+        mu_shown: -1i32
+        disp_pos: Vec.filled<u64>(example.rack.tables.MOD_COUNT, 0u64)
+        disp_slots: Vec.filled<f32>(example.rack.tables.MOD_COUNT * 4u64, 0.0f32)
+        disp_rev: 0xFFFF_FFFFu32
+        disp_live: false
+        chain_text: ""
+        chain_rev: 0u32
+        hits: Vec.with_capacity<Hit>(1024u64)
+        sim: sim_new()
+        midi_queue: Vec.with_capacity<UiMidiEvent>(64u64)
+    }
+}
+
+pub fn RackUiState.pop_midi(mut ui: RackUiState) -> Option<UiMidiEvent> {
+    if ui.midi_queue.len() == 0u64 { return .None }
+    let ev = ui.midi_queue[0]
+    let i = 1u64
+    while i < ui.midi_queue.len() {
+        ui.midi_queue[i - 1u64] = ui.midi_queue[i]
+        i = i + 1u64
+    }
+    let _ = ui.midi_queue.pop() ?? ev
+    .Some(ev)
+}
+
+/// Number of hit rectangles of the last frame, and hit `i` as (box, kind, id, opt). For tests.
+pub fn RackUiState.hit_count(ui: RackUiState) -> u64 {
+    ui.hits.len()
+}
+
+pub fn RackUiState.hit_info(ui: RackUiState, i: u64) -> (blood_dsp_ui.scene.Rect, u32, u32, i32) {
+    let h = ui.hits[i]
+    (h.box, h.kind, h.id, h.opt)
+}
+
+/// What a press at (x, y) would land on: (kind, id, opt) of the topmost hit.
+pub fn RackUiState.hit_at(ui: RackUiState, x: f32, y: f32) -> (u32, u32, i32) {
+    let h = find_hit(ui, x, y)
+    (h.kind, h.id, h.opt)
+}
+
+/// The type mounted since the last call (its trace rings still hold the previous instance's signal).
+pub fn RackUiState.take_mounted(mut ui: RackUiState) -> Option<u64> {
+    if ui.mounted_ty < 0i32 { return .None }
+    let ty = ui.mounted_ty.to_u64()
+    ui.mounted_ty = -1i32
+    .Some(ty)
+}
+
+priv fn push_midi(mut ui: RackUiState, status: u8, d1: i32, d2: i32) {
+    if ui.midi_queue.len() >= 64u64 { return }
+    let a = if d1 < 0i32 { 0i32 } else if d1 > 127i32 { 127i32 } else { d1 }
+    let b = if d2 < 0i32 { 0i32 } else if d2 > 127i32 { 127i32 } else { d2 }
+    ui.midi_queue.push(UiMidiEvent { status, d1: a.to_u8(), d2: b.to_u8() })
+}
+
+// ============================================================================
+// Classic skin palette (rack-system.md section 12; mock-up CSS)
+// ============================================================================
+
+priv fn rgb(r: u8, g: u8, b: u8) -> blood_dsp_ui.scene.Color { blood_dsp_ui.scene.Color.rgb(r, g, b) }
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> blood_dsp_ui.scene.Color { blood_dsp_ui.scene.Color.rgba(r, g, b, a) }
+priv fn fade(c: blood_dsp_ui.scene.Color, alpha: f32) -> blood_dsp_ui.scene.Color { blood_dsp_ui.canvas.fade(c, alpha) }
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect { blood_dsp_ui.scene.Rect.new(x, y, w, h) }
+/// White and black at an opacity (CSS `rgba(255,255,255,a)` / `rgba(0,0,0,a)`).
+priv fn white(alpha: f32) -> blood_dsp_ui.scene.Color { fade(rgb(255u8, 255u8, 255u8), alpha) }
+priv fn black(alpha: f32) -> blood_dsp_ui.scene.Color { fade(rgb(0u8, 0u8, 0u8), alpha) }
+
+priv fn col_window() -> blood_dsp_ui.scene.Color { rgb(20u8, 21u8, 23u8) }          // #141517
+priv fn col_text() -> blood_dsp_ui.scene.Color { rgb(240u8, 240u8, 240u8) }         // --tx #F0F0F0
+priv fn col_muted() -> blood_dsp_ui.scene.Color { rgb(180u8, 183u8, 188u8) }        // --mu #B4B7BC
+priv fn col_line() -> blood_dsp_ui.scene.Color { rgb(85u8, 88u8, 93u8) }            // --ln #55585D
+priv fn col_button() -> blood_dsp_ui.scene.Color { rgb(43u8, 44u8, 48u8) }          // --bg #2B2C30
+priv fn col_panel() -> blood_dsp_ui.scene.Color { rgb(30u8, 31u8, 34u8) }           // --pn #1E1F22
+priv fn col_dark() -> blood_dsp_ui.scene.Color { rgb(12u8, 13u8, 14u8) }            // --dk #0C0D0E
+priv fn col_accent() -> blood_dsp_ui.scene.Color { rgb(242u8, 179u8, 61u8) }        // --ac #F2B33D
+priv fn col_accent2() -> blood_dsp_ui.scene.Color { rgb(124u8, 216u8, 255u8) }      // --a2 #7CD8FF
+priv fn col_on_accent() -> blood_dsp_ui.scene.Color { rgb(20u8, 5u8, 6u8) }         // #140506
+priv fn col_glass() -> blood_dsp_ui.scene.Color { rgb(12u8, 3u8, 4u8) }             // #0C0304
+priv fn col_rail() -> blood_dsp_ui.scene.Color { rgb(180u8, 184u8, 189u8) }         // #B4B8BD
+priv fn col_rail_hole() -> blood_dsp_ui.scene.Color { rgb(16u8, 17u8, 19u8) }       // #101113
+priv fn col_cheek() -> blood_dsp_ui.scene.Color { rgb(44u8, 45u8, 49u8) }           // #2C2D31
+priv fn col_lamp() -> blood_dsp_ui.scene.Color { rgb(42u8, 43u8, 47u8) }            // #2A2B2F
+priv fn col_readout() -> blood_dsp_ui.scene.Color { rgb(14u8, 14u8, 16u8) }         // #0E0E10
+priv fn col_nut() -> blood_dsp_ui.scene.Color { rgb(201u8, 205u8, 210u8) }          // #C9CDD2
+priv fn col_bone() -> blood_dsp_ui.scene.Color { rgb(239u8, 227u8, 213u8) }         // #EFE3D5
+priv fn col_grid() -> blood_dsp_ui.scene.Color { rgb(58u8, 42u8, 44u8) }            // #3A2A2C
+priv fn col_black() -> blood_dsp_ui.scene.Color { rgb(0u8, 0u8, 0u8) }
+priv fn col_white() -> blood_dsp_ui.scene.Color { rgb(255u8, 255u8, 255u8) }
+
+/// Panel face by classic finish: aluminium, black, cream, blue, mustard.
+priv fn col_face(finish: u8) -> blood_dsp_ui.scene.Color {
+    if finish == example.rack.tables.FINISH_ALUMINIUM { return rgb(187u8, 190u8, 195u8) }    // #BBBEC3
+    if finish == example.rack.tables.FINISH_CREAM { return rgb(229u8, 222u8, 201u8) }        // #E5DEC9
+    if finish == example.rack.tables.FINISH_BLUE { return rgb(40u8, 70u8, 106u8) }           // #28466A
+    if finish == example.rack.tables.FINISH_MUSTARD { return rgb(214u8, 169u8, 58u8) }       // #D6A93A
+    rgb(29u8, 29u8, 32u8)                                                                    // #1D1D20
+}
+
+/// Dark ink on aluminium, cream and mustard panels; light text on black and blue panels.
+priv fn is_inked(finish: u8) -> bool {
+    finish == example.rack.tables.FINISH_ALUMINIUM || finish == example.rack.tables.FINISH_CREAM || finish == example.rack.tables.FINISH_MUSTARD
+}
+
+/// Title colour (`--pi`).
+priv fn col_panel_ink(finish: u8) -> blood_dsp_ui.scene.Color {
+    if finish == example.rack.tables.FINISH_ALUMINIUM { return rgb(20u8, 20u8, 22u8) }       // #141416
+    if finish == example.rack.tables.FINISH_CREAM { return rgb(27u8, 26u8, 22u8) }           // #1B1A16
+    if finish == example.rack.tables.FINISH_MUSTARD { return rgb(23u8, 20u8, 10u8) }         // #17140A
+    rgb(242u8, 242u8, 242u8)                                                                 // #F2F2F2
+}
+
+/// Subtitle and HP text colour (`--ps`).
+priv fn col_panel_sub(finish: u8) -> blood_dsp_ui.scene.Color {
+    if finish == example.rack.tables.FINISH_ALUMINIUM { return rgb(58u8, 60u8, 64u8) }       // #3A3C40
+    if finish == example.rack.tables.FINISH_CREAM { return rgb(74u8, 70u8, 56u8) }           // #4A4638
+    if finish == example.rack.tables.FINISH_MUSTARD { return rgb(74u8, 60u8, 16u8) }         // #4A3C10
+    rgb(196u8, 198u8, 202u8)                                                                 // #C4C6CA
+}
+
+/// Label colour of knobs, toggles, tags and input jacks.
+priv fn col_label(finish: u8) -> blood_dsp_ui.scene.Color {
+    if is_inked(finish) { rgb(20u8, 20u8, 22u8) } else { col_text() }
+}
+
+/// Cable, plug and stub colour by the source output's signal type (section 12.3).
+priv fn col_cable(sig: u8) -> blood_dsp_ui.scene.Color {
+    if sig == example.rack.tables.SIG_PITCH { return rgb(244u8, 196u8, 48u8) }               // #F4C430
+    if sig == example.rack.tables.SIG_CV { return rgb(47u8, 125u8, 225u8) }                  // #2F7DE1
+    if sig == example.rack.tables.SIG_GATE { return rgb(241u8, 241u8, 241u8) }               // #F1F1F1
+    if sig == example.rack.tables.SIG_CLOCK { return rgb(59u8, 181u8, 74u8) }                // #3BB54A
+    rgb(229u8, 52u8, 43u8)                                                                   // #E5342B
+}
+
+/// Display colour slots 0, 1, 2 ("red", "gold", "blue" in the module specs).
+priv fn col_display(slot: u32) -> blood_dsp_ui.scene.Color {
+    if slot == 1u32 { return rgb(255u8, 184u8, 77u8) }                                       // #FFB84D
+    if slot == 2u32 { return rgb(242u8, 242u8, 242u8) }                                      // #F2F2F2
+    rgb(124u8, 255u8, 155u8)                                                                 // #7CFF9B
+}
+
+// ============================================================================
+// Hit list, hover and pressed state
+// ============================================================================
+
+priv fn add_hit(mut ui: RackUiState, box: blood_dsp_ui.scene.Rect, kind: u32, id: u32, opt: i32) {
+    ui.hits.push(Hit { box, kind, id, opt })
+}
+
+priv fn find_hit(ui: RackUiState, px: f32, py: f32) -> Hit {
+    let i = ui.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ui.hits[i].box.contains(px, py) { return ui.hits[i] }
+    }
+    no_hit()
+}
+
+/// The pointer rests on this element (and nothing is being dragged).
+priv fn is_hot(ui: RackUiState, kind: u32, id: u32, opt: i32) -> bool {
+    ui.drag_kind == HIT_NONE && ui.hover.kind == kind && ui.hover.id == id && ui.hover.opt == opt
+}
+
+/// The pointer button is held on this element.
+priv fn is_down(ui: RackUiState, kind: u32, id: u32, opt: i32) -> bool {
+    ui.down_kind == kind && ui.down_id == id && ui.down_opt == opt
+}
+
+// ============================================================================
+// Parameters
+// ============================================================================
+
+priv fn sync_values(mut ui: RackUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>) {
+    let i = 0u32
+    while i < example.rack.PARAM_COUNT {
+        let norm = std.sync.Shared.with(store, { st => st.get_normalized(i.to_u64()) })
+        ui.vals[i.to_u64()] = example.rack.denormalize_norm(i, norm)
+        i = i + 1u32
+    }
+}
+
+/// Writes a host parameter (clamped to its range, rounded to an integer panel unit as the
+/// mock-up does after every gesture). Returns true when the value changed.
+priv fn write_param(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    id: u32,
+    raw: f64,
+) -> bool {
+    let (lo, hi, _, _) = example.rack.param_bounds(id)
+    let v = blood_dsp_core.math.clamp_f64(std.f64.round(raw), lo, hi)
+    if std.f64.abs(ui.vals[id.to_u64()] - v) < 0.0005 { return false }
+    ui.vals[id.to_u64()] = v
+    let norm = example.rack.normalize_plain(id, v)
+    std.sync.Shared.with(store, { st => st.set_normalized_from(id.to_u64(), norm, .PluginUi) })
+    true
+}
+
+priv fn param_of(ci: u64) -> u32 {
+    example.rack.tables.CTL_PARAM_BASE + ci.to_u32()
+}
+
+priv fn ctl_value(ui: RackUiState, ci: u64) -> f64 {
+    ui.vals[param_of(ci).to_u64()]
+}
+
+priv fn ctl_norm(ui: RackUiState, ci: u64) -> f32 {
+    let lo = example.rack.tables.CTL_MIN[ci].to_f64()
+    let hi = example.rack.tables.CTL_MAX[ci].to_f64()
+    if hi <= lo { return 0.0f32 }
+    blood_dsp_core.math.clamp_f64((ctl_value(ui, ci) - lo) / (hi - lo), 0.0, 1.0).to_f32()
+}
+
+/// Panel value K of control `local` of module type `ty`.
+priv fn kv(ui: RackUiState, ty: u64, local: u64) -> f32 {
+    ctl_value(ui, example.rack.tables.MOD_CTL0[ty].to_u64() + local).to_f32()
+}
+
+/// Normalised value u of control `local` of module type `ty`.
+priv fn ku(ui: RackUiState, ty: u64, local: u64) -> f32 {
+    ctl_norm(ui, example.rack.tables.MOD_CTL0[ty].to_u64() + local)
+}
+
+/// Integer value S of a selector, stepper, toggle or stepped knob.
+priv fn ks(ui: RackUiState, ty: u64, local: u64) -> i64 {
+    std.f64.round(ctl_value(ui, example.rack.tables.MOD_CTL0[ty].to_u64() + local)).to_i64()
+}
+
+/// Readout text of control `local` of module type `ty` (option name for selectors and steppers).
+priv fn ktext(ui: RackUiState, ty: u64, local: u64) -> str {
+    let ci = example.rack.tables.MOD_CTL0[ty].to_u64() + local
+    example.rack.format_control(ci, ctl_value(ui, ci))
+}
+
+priv fn module_name(ty: u64) -> str {
+    example.rack.tables.MOD_NAME[ty]
+}
+
+/// "<MODULE> <JACK>" as used in the status texts.
+priv fn jack_text(is_output: bool, index: u64) -> str {
+    let m = if is_output { example.rack.tables.OUT_MOD[index] } else { example.rack.tables.IN_MOD[index] }
+    let name = module_name(m.to_u64())
+    let jack = if is_output { example.rack.tables.OUT_LABEL[index] } else { example.rack.tables.IN_LABEL[index] }
+    "${name} ${jack}"
+}
+
+// ============================================================================
+// Frame
+// ============================================================================
+
+priv fn render_all(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    tb: example.rack.engine.TraceBank,
+) {
+    ui.canvas.fill_rrect(rect(0.0f32, 0.0f32, example.rack.layout.CANVAS_W, example.rack.layout.CANVAS_H), col_window(), 0.0f32)
+    render_frames(mut ui, patch)
+    render_gaps(mut ui, patch)
+    ui.mu_shown = -1i32
+    sim_begin(mut ui.sim, tb.pos() > 0u64)
+    latch_displays(mut ui, patch, telem, tb.pos())
+    let i = 0u64
+    while i < patch.slots.len() {
+        render_module(mut ui, patch, telem, tb, patch.slots[i])
+        i = i + 1u64
+    }
+    render_cables(mut ui, patch)
+    render_header(mut ui, patch, telem)
+    if ui.keys_shown {
+        render_keybed(mut ui, patch, telem)
+    } else {
+        render_third_rail(mut ui, patch)
+    }
+    if ui.picker_open { render_picker(mut ui, patch) }
+}
+
+/// Display slot `k` of module type `ty` as latched for this frame.
+priv fn dslot(ui: RackUiState, ty: u64, k: u64) -> f32 {
+    ui.disp_slots[ty * 4u64 + k]
+}
+
+/// Trace position the display of module type `ty` draws up to.
+priv fn dpos(ui: RackUiState, ty: u64) -> u64 {
+    ui.disp_pos[ty]
+}
+
+/// Refresh group of a mounted module's display: its row, and whether it is the tall SCOPE OUT.
+priv fn display_group(slot: example.rack.patch.Slot) -> u64 {
+    slot.row.to_u64() * 2u64 + (if slot.ty.to_u64() == example.rack.tables.M_DR { 1u64 } else { 0u64 })
+}
+
+/// Takes over fresh telemetry and trace positions for the displays whose turn it is.
+///
+/// The native canvas repaints one rectangle per frame: the union of everything that changed.
+/// With audio running every display changes on every frame, and displays sit in both rows, so
+/// refreshing them all at once would repaint nearly the whole rack 60 times a second. They are
+/// therefore refreshed in turns: the displays of row 1, those of row 2, and SCOPE OUT (taller
+/// than a row of standard displays) form up to four groups, and each frame one group takes
+/// fresh data. The repainted rectangle is then one band of displays, and each display still
+/// refreshes 15 to 30 times a second. Everything is taken over at once while no audio has run,
+/// on the first live frame and whenever the patch changed.
+priv fn latch_displays(mut ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry, pos: u64) {
+    let present = [false; 4]
+    let i = 0u64
+    while i < patch.slots.len() {
+        if example.rack.tables.MOD_HAS_DISPLAY[patch.slots[i].ty.to_u64()] { present[display_group(patch.slots[i])] = true }
+        i = i + 1u64
+    }
+    let groups = 0u64
+    let g = 0u64
+    while g < 4u64 {
+        if present[g] { groups = groups + 1u64 }
+        g = g + 1u64
+    }
+    let all = !ui.sim.live || !ui.disp_live || ui.disp_rev != patch.rev || groups <= 1u64
+    // the group whose turn it is: the (frame mod groups)-th present one
+    let turn = 0u64
+    if !all {
+        let want = ui.frame.to_u64() % groups
+        let seen = 0u64
+        g = 0u64
+        while g < 4u64 {
+            if present[g] {
+                if seen == want { turn = g }
+                seen = seen + 1u64
+            }
+            g = g + 1u64
+        }
+    }
+    i = 0u64
+    while i < patch.slots.len() {
+        let ty = patch.slots[i].ty.to_u64()
+        if all || display_group(patch.slots[i]) == turn {
+            ui.disp_pos[ty] = pos
+            let k = 0u64
+            while k < 4u64 {
+                ui.disp_slots[ty * 4u64 + k] = telem.slot(ty, k)
+                k = k + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    ui.disp_rev = patch.rev
+    ui.disp_live = ui.sim.live
+}
+
+priv fn cursor_for(kind: u32) -> u32 {
+    if kind == HIT_NONE || kind == HIT_PK_BACKDROP || kind == HIT_PK_PANEL || kind == HIT_PK_GRID {
+        return blood_dsp_ui.canvas.CURSOR_ARROW
+    }
+    if kind == HIT_KNOB || kind == HIT_HEADER_KNOB || kind == HIT_WHEEL || kind == HIT_PK_SCROLL {
+        return blood_dsp_ui.canvas.CURSOR_UP_DOWN
+    }
+    blood_dsp_ui.canvas.CURSOR_HAND
+}
+
+/// Builds the frame. Returns false when nothing changed since the last frame.
+pub fn RackUiState.build_canvas(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    traces: std.sync.Shared<example.rack.engine.TraceBank>,
+) -> bool {
+    sync_values(mut ui, store)
+    // a pending cable whose module was ejected is put away (section 14.3)
+    if ui.pending >= 0i32 && !patch.is_mounted(example.rack.tables.OUT_MOD[ui.pending.to_u64()].to_u64()) {
+        ui.pending = -1i32
+    }
+    ui.frame = if ui.frame >= 0x3FFF_FFFFu32 { 0u32 } else { ui.frame + 1u32 }
+    ui.hover = find_hit(ui, ui.mx, ui.my)
+    // a disabled picker card gives no hover feedback and keeps the default cursor
+    if ui.hover.kind == HIT_PK_CARD && ui.hover.opt == 0i32 { ui.hover.kind = HIT_PK_GRID }
+    ui.hits.clear()
+    ui.canvas.clear(GUI_W, GUI_H)
+    std.sync.Shared.with(traces, { tb => render_all(mut ui, patch, telem, tb) })
+
+    let kind = if ui.drag_kind != HIT_NONE { ui.drag_kind } else { ui.hover.kind }
+    ui.canvas.cursor = cursor_for(kind)
+    let h = ui.canvas.content_hash()
+    if h == ui.last_hash { return false }
+    ui.last_hash = h
+    true
+}
+
+// ============================================================================
+// Interaction (rack-system.md sections 5.2, 6.3, 9, 10.2, 14, 15)
+// ============================================================================
+
+priv fn header_knob_value(patch: example.rack.patch.Patch, id: u32) -> f64 {
+    if id == 1u32 { patch.cable_opacity.to_f64() } else { patch.slack.to_f64() }
+}
+
+priv fn header_knob_range(id: u32) -> (f64, f64, f64) {
+    if id == 1u32 {
+        return (example.rack.tables.CABLE_OPACITY_MIN.to_f64(), example.rack.tables.CABLE_OPACITY_MAX.to_f64(), example.rack.tables.CABLE_OPACITY_DEFAULT.to_f64())
+    }
+    (example.rack.tables.SLACK_MIN.to_f64(), example.rack.tables.SLACK_MAX.to_f64(), example.rack.tables.SLACK_DEFAULT.to_f64())
+}
+
+/// Sets CABLES (1) or SLACK (2): visual patch settings, not host parameters.
+priv fn set_header_knob(mut ui: RackUiState, mut patch: example.rack.patch.Patch, id: u32, raw: f64) {
+    let (lo, hi, _) = header_knob_range(id)
+    let v = blood_dsp_core.math.clamp_f64(std.f64.round(raw), lo, hi)
+    if std.f64.abs(header_knob_value(patch, id) - v) < 0.0005 { return }
+    let shown = v.to_i64()
+    if id == 1u32 {
+        patch.cable_opacity = v.to_f32()
+        ui.status = "RACK CABLES: ${shown}%"
+    } else {
+        patch.slack = v.to_f32()
+        ui.status = "RACK SLACK: ${shown}%"
+    }
+}
+
+/// Sets a knob parameter and writes "<MODULE> <LABEL>: <value>" to the status line.
+priv fn set_knob(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    id: u32,
+    raw: f64,
+) {
+    if !write_param(mut ui, store, id, raw) { return }
+    let v = ui.vals[id.to_u64()]
+    if id == example.rack.tables.P_TEMPO {
+        ui.status = "RACK TEMPO: ${v.to_i64()}"
+        return
+    }
+    if id < example.rack.tables.CTL_PARAM_BASE { return }
+    let ci = (id - example.rack.tables.CTL_PARAM_BASE).to_u64()
+    let name = module_name(example.rack.tables.CTL_MOD[ci].to_u64())
+    ui.status = "${name} ${example.rack.tables.CTL_NAME[ci]}: ${example.rack.format_control(ci, v)}"
+}
+
+priv fn knob_value(ui: RackUiState, patch: example.rack.patch.Patch, kind: u32, id: u32) -> f64 {
+    if kind == HIT_HEADER_KNOB { header_knob_value(patch, id) } else { ui.vals[id.to_u64()] }
+}
+
+priv fn knob_range(kind: u32, id: u32) -> (f64, f64, f64) {
+    if kind == HIT_HEADER_KNOB { return header_knob_range(id) }
+    let (lo, hi, def_v, _) = example.rack.param_bounds(id)
+    (lo, hi, def_v)
+}
+
+priv fn apply_knob(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut patch: example.rack.patch.Patch,
+    kind: u32,
+    id: u32,
+    raw: f64,
+) {
+    if kind == HIT_HEADER_KNOB {
+        set_header_knob(mut ui, mut patch, id, raw)
+    } else {
+        set_knob(mut ui, store, id, raw)
+    }
+}
+
+/// DEFAULT PATCH (section 9): default rack and cables, every control of every type at its
+/// default, transport stopped, no pending cable, picker closed, keyboard octave, wheels and
+/// held note reset. The KEYS setting is kept.
+priv fn load_default_patch(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut patch: example.rack.patch.Patch,
+) {
+    patch.load_default()
+    let i = 0u32
+    while i < example.rack.PARAM_COUNT {
+        let (_, _, def_v, _) = example.rack.param_bounds(i)
+        let _ = write_param(mut ui, store, i, def_v)
+        i = i + 1u32
+    }
+    ui.pending = -1i32
+    ui.focus_kind = HIT_NONE
+    picker_close(mut ui)
+    keys_reset(mut ui)
+    ui.status = "DEFAULT PATCH LOADED"
+}
+
+/// Jack gestures of section 6.3.
+priv fn click_jack(mut ui: RackUiState, mut patch: example.rack.patch.Patch, is_output: bool, index: u64) {
+    if is_output {
+        if ui.pending == index.to_i32() {
+            ui.pending = -1i32
+            ui.status = "CABLE PUT AWAY"
+        } else {
+            ui.pending = index.to_i32()
+            ui.status = ""
+        }
+        return
+    }
+    if ui.pending >= 0i32 {
+        let from = ui.pending.to_u64()
+        if patch.connect(from, index) {
+            ui.status = "${jack_text(true, from)} > ${jack_text(false, index)}"
+        }
+        ui.pending = -1i32
+        return
+    }
+    if patch.disconnect(index) {
+        ui.status = "UNPLUGGED ${jack_text(false, index)}"
+    } else {
+        ui.status = "PICK AN OUTPUT FIRST"
+    }
+}
+
+/// Status text of a toggle press: "<MODULE> <LABEL>: ON / OFF"; RANDOM SEQ's bit lamps read
+/// "<MODULE> BIT <n>: 1 / 0" (section 9).
+priv fn toggle_status(ui: RackUiState, ci: u64, on: bool) -> str {
+    let ty = example.rack.tables.CTL_MOD[ci].to_u64()
+    let name = module_name(ty)
+    let local = ci - example.rack.tables.MOD_CTL0[ty].to_u64()
+    if ty == example.rack.tables.M_MU && local >= example.rack.tables.MU_K_BIT1 && local <= example.rack.tables.MU_K_BIT8 {
+        // A lamp press inverts the register bit the lamp shows. The toggle parameter is only the
+        // button (every change is one press): once the register has moved the two differ.
+        let i = local - example.rack.tables.MU_K_BIT1
+        let now = if ui.mu_shown >= 0i32 { ((ui.mu_shown.to_u64() >> i) & 1u64) == 0u64 } else { on }
+        let bit = if now { "1" } else { "0" }
+        return "${name} BIT ${i + 1u64}: ${bit}"
+    }
+    let state = if on { "ON" } else { "OFF" }
+    "${name} ${example.rack.tables.CTL_NAME[ci]}: ${state}"
+}
+
+pub fn RackUiState.handle_pointer(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut patch: example.rack.patch.Patch,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    sync_values(mut ui, store)
+    ui.mx = x
+    ui.my = y
+    if kind == blood_dsp_ui.canvas.PTR_MOVE { return }
+
+    if kind == blood_dsp_ui.canvas.PTR_SCROLL {
+        if ui.picker_open { picker_scroll_by(mut ui, -delta) }
+        return
+    }
+
+    if kind == blood_dsp_ui.canvas.PTR_UP {
+        if ui.drag_kind == HIT_KEY { keys_release(mut ui) }
+        if ui.drag_kind == HIT_WHEEL { wheel_release(mut ui, ui.drag_id) }
+        ui.drag_kind = HIT_NONE
+        ui.down_kind = HIT_NONE
+        return
+    }
+
+    if kind == blood_dsp_ui.canvas.PTR_DRAG {
+        // vertical drag: 140 px upward = min to max; Shift multiplies the speed by 0.25
+        if ui.drag_kind == HIT_KNOB || ui.drag_kind == HIT_HEADER_KNOB {
+            let (lo, hi, _) = knob_range(ui.drag_kind, ui.drag_id)
+            let fine = if (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32 { 0.25 } else { 1.0 }
+            let raw = ui.drag_start_val + (ui.drag_start_y - y).to_f64() * (hi - lo) / 140.0 * fine
+            apply_knob(mut ui, store, mut patch, ui.drag_kind, ui.drag_id, raw)
+        } else if ui.drag_kind == HIT_WHEEL {
+            wheel_drag(mut ui, ui.drag_id, y)
+        } else if ui.drag_kind == HIT_KEY {
+            keys_drag(mut ui, x, y)
+        } else if ui.drag_kind == HIT_PK_SCROLL {
+            picker_drag_thumb(mut ui, y)
+        }
+        return
+    }
+
+    if kind != blood_dsp_ui.canvas.PTR_DOWN && kind != blood_dsp_ui.canvas.PTR_DOUBLE_CLICK { return }
+    let hit = find_hit(ui, x, y)
+    if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK && (hit.kind == HIT_KNOB || hit.kind == HIT_HEADER_KNOB) {
+        // double-click resets a knob to its default
+        let (_, _, def_v) = knob_range(hit.kind, hit.id)
+        apply_knob(mut ui, store, mut patch, hit.kind, hit.id, def_v)
+        return
+    }
+    // Everything else takes the second press of a fast double click as one more press, so that
+    // steppers, keys and lamps do not lose every other click.
+    ui.down_kind = hit.kind
+    ui.down_id = hit.id
+    ui.down_opt = hit.opt
+
+    if hit.kind >= HIT_PK_BACKDROP {
+        picker_pointer_down(mut ui, mut patch, hit, y)
+        return
+    }
+    if hit.kind == HIT_KNOB || hit.kind == HIT_HEADER_KNOB {
+        ui.drag_kind = hit.kind
+        ui.drag_id = hit.id
+        ui.drag_start_y = y
+        ui.drag_start_val = knob_value(ui, patch, hit.kind, hit.id)
+        ui.focus_kind = hit.kind
+        ui.focus_id = hit.id
+        return
+    }
+    if hit.kind == HIT_SELECTOR {
+        let ci = hit.id.to_u64()
+        if write_param(mut ui, store, param_of(ci), hit.opt.to_f64()) {
+            let name = module_name(example.rack.tables.CTL_MOD[ci].to_u64())
+            ui.status = "${name}: ${example.rack.format_control(ci, hit.opt.to_f64())}"
+        }
+        return
+    }
+    if hit.kind == HIT_TOGGLE {
+        let ci = hit.id.to_u64()
+        let on = ctl_value(ui, ci) < 0.5
+        if write_param(mut ui, store, param_of(ci), if on { 1.0 } else { 0.0 }) {
+            ui.status = toggle_status(ui, ci, on)
+        }
+        return
+    }
+    if hit.kind == HIT_STEPPER {
+        // "−" and "+" move through the list and wrap around at both ends
+        let ci = hit.id.to_u64()
+        let n = example.rack.tables.CTL_NOPT[ci].to_i64()
+        if n > 0i64 {
+            let cur = std.f64.round(ctl_value(ui, ci)).to_i64()
+            let next = (cur + hit.opt.to_i64() + n) % n
+            if write_param(mut ui, store, param_of(ci), next.to_f64()) {
+                let name = module_name(example.rack.tables.CTL_MOD[ci].to_u64())
+                let prefix = example.rack.tables.CTL_TAG_PREFIX[ci].trim()
+                let what = if prefix.len() > 0u64 { prefix } else { "SCALE" }
+                ui.status = "${name} ${what}: ${example.rack.format_control(ci, next.to_f64())}"
+            }
+        }
+        return
+    }
+    if hit.kind == HIT_JACK_OUT {
+        click_jack(mut ui, mut patch, true, hit.id.to_u64())
+        return
+    }
+    if hit.kind == HIT_JACK_IN {
+        click_jack(mut ui, mut patch, false, hit.id.to_u64())
+        return
+    }
+    if hit.kind == HIT_EJECT {
+        let ty = hit.id.to_u64()
+        if patch.eject(ty) {
+            if ui.pending >= 0i32 && example.rack.tables.OUT_MOD[ui.pending.to_u64()].to_u64() == ty { ui.pending = -1i32 }
+            if ui.focus_kind == HIT_KNOB && ui.focus_id >= example.rack.tables.CTL_PARAM_BASE
+                && example.rack.tables.CTL_MOD[(ui.focus_id - example.rack.tables.CTL_PARAM_BASE).to_u64()].to_u64() == ty
+            {
+                ui.focus_kind = HIT_NONE
+            }
+            ui.status = "${module_name(ty)} EJECTED"
+        }
+        return
+    }
+    if hit.kind == HIT_RUN {
+        let run = ui.vals[example.rack.tables.P_RUN.to_u64()] < 0.5
+        let _ = write_param(mut ui, store, example.rack.tables.P_RUN, if run { 1.0 } else { 0.0 })
+        ui.status = if run { "CLOCK RUNNING" } else { "CLOCK STOPPED" }
+        return
+    }
+    if hit.kind == HIT_KEYS {
+        // hiding the bed releases the held on-screen note; the wheels keep their values
+        if ui.keys_shown { keys_release(mut ui) }
+        ui.keys_shown = !ui.keys_shown
+        return
+    }
+    if hit.kind == HIT_ADD_MODULE {
+        picker_open_at(mut ui, -1i32, -1i32)
+        return
+    }
+    if hit.kind == HIT_GAP_ADD {
+        picker_open_at(mut ui, hit.id.to_i32(), hit.opt)
+        return
+    }
+    if hit.kind == HIT_KEY {
+        keys_press(mut ui, patch, hit.id.to_u64(), y)
+        return
+    }
+    if hit.kind == HIT_WHEEL {
+        ui.drag_kind = HIT_WHEEL
+        ui.drag_id = hit.id
+        ui.drag_start_y = y
+        ui.drag_start_val = if hit.id == 0u32 { ui.pb.to_f64() } else { ui.mw.to_f64() }
+        return
+    }
+    if hit.kind == HIT_OCTAVE {
+        let next = patch.kbd_octave + hit.opt
+        patch.kbd_octave = if next < -1i32 { -1i32 } else if next > 1i32 { 1i32 } else { next }
+        return
+    }
+    if hit.kind == HIT_UNPLUG {
+        if ui.pending >= 0i32 {
+            ui.pending = -1i32
+            ui.status = "CABLE PUT AWAY"
+        } else {
+            patch.clear_cables()
+            ui.status = "ALL CABLES UNPLUGGED"
+        }
+        return
+    }
+    if hit.kind == HIT_DEFAULT_PATCH {
+        load_default_patch(mut ui, store, mut patch)
+    }
+}
+
+/// Arrow Up / Right: +1 panel unit on the focused knob; Arrow Down / Left: −1. Escape puts a
+/// pending cable away. While the picker is open every key goes to it (search text, Backspace,
+/// Escape, arrows to scroll, Enter to mount the first card that can be mounted).
+/// Returns true when the key was used.
+pub fn RackUiState.handle_key(
+    mut ui: RackUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut patch: example.rack.patch.Patch,
+    kind: u32,
+    codepoint: u32,
+    modifiers: u32,
+) -> bool {
+    let _ = modifiers
+    if ui.picker_open { return picker_key(mut ui, mut patch, kind, codepoint) }
+    if kind == blood_dsp_ui.canvas.KEY_ESCAPE {
+        if ui.pending < 0i32 { return false }
+        ui.pending = -1i32
+        ui.status = "CABLE PUT AWAY"
+        return true
+    }
+    let step: f64 = if kind == blood_dsp_ui.canvas.KEY_UP || kind == blood_dsp_ui.canvas.KEY_RIGHT {
+        1.0
+    } else if kind == blood_dsp_ui.canvas.KEY_DOWN || kind == blood_dsp_ui.canvas.KEY_LEFT {
+        -1.0
+    } else {
+        0.0
+    }
+    if step == 0.0 || !(ui.focus_kind == HIT_KNOB || ui.focus_kind == HIT_HEADER_KNOB) { return false }
+    sync_values(mut ui, store)
+    let cur = knob_value(ui, patch, ui.focus_kind, ui.focus_id)
+    apply_knob(mut ui, store, mut patch, ui.focus_kind, ui.focus_id, cur + step)
+    true
+}

@@ -1,0 +1,137 @@
+// DISPLAY mod=pg: d0=openness v of the vactrol model, 0..1 (amplifier gain = d0 squared); d1=low-pass cutoff fc, Hz, 30..18000 (limited to 0.45 fs); d2=1 while a strike pulse runs (2 ms), else 0; d3=target openness x, 0..1; trace0=O(pg.out) after the output limit, volts, draw -5..+5 over a 0.5 s window (colour slot red); text T1=constant "GATE"; T2=none
+namespace example.rack.mod_pg
+
+// LPG (MEMBRANE) · low pass gate
+// Combined amplifier and filter that opens and closes together.
+//
+// Spec: docs/design/rack/modules-extended.md § MEMBRANE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_pg_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     PG_K_LEVEL    pg.level   knob          0 .. 100         default 70
+//     PG_K_DECAY    pg.decay   knob          0 .. 100         default 50
+//     PG_K_MODE     pg.mode    knob          0 .. 100         default 60
+//     PG_K_CV       pg.cv      knob          0 .. 100 %       default 100
+//   inputs    io.v[..] volts, io.patched(i)
+//     PG_IN_IN      pg.in      IN       audio
+//     PG_IN_CV      pg.cv      CV       cv
+//     PG_IN_STRIKE  pg.strike  STRIKE   gate
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     PG_OUT_OUT    pg.out     OUT      audio
+//   traces    io.trace[0..1] (the signal the display draws, one value per sample)
+
+priv const IN: u64 = example.rack.tables.PG_IN_IN
+priv const CV: u64 = example.rack.tables.PG_IN_CV
+priv const STRIKE: u64 = example.rack.tables.PG_IN_STRIKE
+priv const LN_600: f64 = 6.396929655216146
+/// Opening time constant of the vactrol model, seconds.
+priv const TAU_OPEN: f64 = 0.0005
+priv const FILTER_Q: f64 = 0.7071
+
+pub struct State {
+    pub fs: f64
+    /// Openness 0 … 1.
+    pub v: f64
+    /// Strike counter, samples.
+    pub sk: u32
+    pub svf: example.rack.dsp.Svf
+    pub strike: example.rack.dsp.Schmitt
+    /// Target openness and cutoff of the last sample (display only).
+    pub x: f64
+    pub fc: f64
+    // Derived values, recomputed only when their source moves.
+    sk_len: u32
+    a_open: f64
+    decay_u: f32
+    td: f64
+    coef_v: f64
+    coef: example.rack.dsp.SvfCoef
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        v: 0.0
+        sk: 0u32
+        svf: example.rack.dsp.Svf.new()
+        strike: example.rack.dsp.Schmitt.new()
+        x: 0.0
+        fc: 30.0
+        sk_len: std.f64.ceil(0.002 * sample_rate).to_u32()
+        a_open: example.rack.dsp.smooth_coeff(TAU_OPEN, sample_rate)
+        decay_u: -1.0f32
+        td: 0.1
+        coef_v: 0.0
+        coef: example.rack.dsp.SvfCoef.new(30.0, FILTER_Q, sample_rate)
+    }
+}
+
+/// Initial state of the spec: closed, no strike, filter cleared. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.v = 0.0
+    s.sk = 0u32
+    s.svf = example.rack.dsp.Svf.new()
+    s.strike = example.rack.dsp.Schmitt.new()
+    s.x = 0.0
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. OPEN and the attenuated CV
+    let op = io.u[example.rack.tables.PG_K_LEVEL].to_f64()
+    let cvn = io.u[example.rack.tables.PG_K_CV].to_f64() * io.v[CV].to_f64() / 10.0
+    // 2. Target openness
+    let edge = s.strike.update(io.v[STRIKE].to_f64())
+    let x = if io.patched(STRIKE) {
+        if edge {
+            s.sk = s.sk_len
+        }
+        let rest = example.rack.dsp.clamp(cvn, 0.0, 1.0)
+        if s.sk > 0u32 {
+            s.sk = s.sk - 1u32
+            if op > rest { op } else { rest }
+        } else {
+            rest
+        }
+    } else {
+        example.rack.dsp.clamp(op + cvn, 0.0, 1.0)
+    }
+    s.x = x
+    // 3. Vactrol: opens with τ = 0.5 ms, closes with τ = Td · (1.5 − v), Td = 10 ms · 100^u(DECAY)
+    if x > s.v {
+        s.v = s.v + s.a_open * (x - s.v)
+    } else if x < s.v {
+        let u = io.u[example.rack.tables.PG_K_DECAY]
+        if u != s.decay_u {
+            s.decay_u = u
+            s.td = example.rack.dsp.exp_taper(u.to_f64(), 0.010, 1.0)
+        }
+        let tau = s.td * (1.5 - s.v)
+        s.v = s.v + (1.0 - std.f64.exp(-1.0 / (tau * s.fs))) * (x - s.v)
+    }
+    let v = s.v
+    // 4. Amplifier
+    let a = v * v * io.v[IN].to_f64()
+    // 5. Filter: fc = 30 Hz · 600^v, limited to 0.45 · fs; runs every sample
+    if v != s.coef_v {
+        s.coef_v = v
+        let fc_raw = 30.0 * std.f64.exp(v * LN_600)
+        s.fc = if fc_raw < 0.45 * s.fs { fc_raw } else { 0.45 * s.fs }
+        s.coef = example.rack.dsp.SvfCoef.new(s.fc, FILTER_Q, s.fs)
+    }
+    let lp = s.svf.step(a, s.coef).low
+    // 6. COLOUR cross-fade between the amplifier and the low-pass output
+    let col = io.u[example.rack.tables.PG_K_MODE].to_f64()
+    let out = (1.0 - col) * a + col * lp
+    io.o[example.rack.tables.PG_OUT_OUT] = out.to_f32()
+    io.trace[0] = example.rack.dsp.clamp(out, -12.0, 12.0).to_f32()
+}
+
+/// Display state for the UI. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.v.to_f32(), s.fc.to_f32(), if s.sk > 0u32 { 1.0f32 } else { 0.0f32 }, s.x.to_f32()]
+}

@@ -1,0 +1,300 @@
+namespace example.rack.mod_sw_tests
+
+// SEQ SWITCH (SHUNT) against docs/design/rack/modules-extended.md § SHUNT.
+
+priv const SW: u64 = example.rack.tables.M_SW
+priv const STEPS: u64 = example.rack.tables.SW_K_STEPS
+priv const RND: u64 = example.rack.tables.SW_K_RND
+priv const CLK: u64 = example.rack.tables.SW_IN_CLK
+priv const RST: u64 = example.rack.tables.SW_IN_RST
+priv const IN: u64 = example.rack.tables.SW_IN_IN
+priv const IN1: u64 = example.rack.tables.SW_IN_IN1
+priv const OUT: u64 = example.rack.tables.SW_OUT_OUT
+priv const OUT1: u64 = example.rack.tables.SW_OUT_OUT1
+
+/// CLOCK and RESET patched (low), IN = 7 V, IN 1 … IN 4 = 1, 2, 3, 4 V.
+priv fn patched_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(SW)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 7.0f32)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.patch_in(mut io, IN1 + i, (i + 1u64).to_f32())
+        i = i + 1u64
+    }
+    io
+}
+
+/// The active step (0-based) read from the outputs; asserts that both sections agree with it.
+priv fn active(io: example.rack.engine.Io) -> u64 {
+    let a = (io.o[OUT] - 1.0f32).to_u64()
+    assert io.o[OUT] == (a + 1u64).to_f32()                  // 4-to-1: OUT carries IN (a + 1)
+    let i = 0u64
+    while i < 4u64 {
+        // 1-to-4: IN on the active output, exactly 0 V on the others
+        assert io.o[OUT1 + i] == (if i == a { 7.0f32 } else { 0.0f32 })
+        i = i + 1u64
+    }
+    assert io.trace[0] == io.o[OUT]
+    a
+}
+
+/// One clock pulse of 10 samples (the edge is the first); returns the active step after it.
+priv fn clock(mut s: example.rack.mod_sw.State, mut io: example.rack.engine.Io) -> u64 {
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    let a = active(io)
+    let i = 0u64
+    while i < 9u64 {
+        io.v[CLK] = if i < 4u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        assert active(io) == a
+        i = i + 1u64
+    }
+    a
+}
+
+/// `n` low samples (so that a following reset is more than 1 ms after the last clock edge).
+priv fn idle(mut s: example.rack.mod_sw.State, mut io: example.rack.engine.Io, n: u64) {
+    io.v[CLK] = 0.0f32
+    io.v[RST] = 0.0f32
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+test "sw_no_clock_step_1_stays_active" {
+    let s = example.rack.mod_sw.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SW)
+    s.step(mut io)
+    // nothing patched: every output is 0 V
+    let j = 0u64
+    while j < 5u64 {
+        assert io.o[j] == 0.0f32
+        j = j + 1u64
+    }
+    // OUT carries IN 1 and OUT 1 carries IN
+    example.rack.testkit.patch_in(mut io, IN, -3.5f32)
+    example.rack.testkit.patch_in(mut io, IN1, 2.25f32)
+    example.rack.testkit.patch_in(mut io, IN1 + 1u64, 9.0f32)
+    let i = 0u64
+    while i < 1000u64 {
+        s.step(mut io)
+        assert io.o[OUT] == 2.25f32
+        assert io.o[OUT1] == -3.5f32 && io.o[OUT1 + 1u64] == 0.0f32 && io.o[OUT1 + 2u64] == 0.0f32 && io.o[OUT1 + 3u64] == 0.0f32
+        i = i + 1u64
+    }
+    let d = s.display()
+    assert d[0] == 0.0f32 && d[1] == 4.0f32 && d[2] == 0.0f32           // "STEP 1", 4 steps, armed
+}
+
+test "sw_clock_steps_in_order_and_the_first_clock_keeps_step_1" {
+    let n = 2u64
+    while n <= 4u64 {
+        let s = example.rack.mod_sw.State.new(48000.0)
+        let io = patched_io()
+        example.rack.testkit.set_k(mut io, SW, STEPS, n.to_f32())
+        s.step(mut io)
+        assert active(io) == 0u64
+        // the first clock moves from "armed" to step 1, the second selects step 2, …
+        let c = 0u64
+        while c < 25u64 {
+            assert clock(mut s, mut io) == c % n
+            assert s.display()[0] == (c % n).to_f32() && s.display()[1] == n.to_f32() && s.display()[2] == 1.0f32
+            c = c + 1u64
+        }
+        n = n + 1u64
+    }
+}
+
+test "sw_switching_is_instantaneous_and_an_unpatched_selected_input_is_0_v" {
+    let s = example.rack.mod_sw.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SW)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    example.rack.testkit.patch_in(mut io, IN1, 1.5f32)
+    example.rack.testkit.patch_in(mut io, IN1 + 2u64, -2.5f32)       // IN 2 and IN 4 unpatched
+    let want: [f32; 4] = [1.5f32, 0.0f32, -2.5f32, 0.0f32]
+    let c = 0u64
+    while c < 8u64 {
+        // the new routing applies from the sample of the clock edge
+        io.v[CLK] = 10.0f32
+        s.step(mut io)
+        assert io.o[OUT] == want[c % 4u64]
+        assert io.o[OUT1 + (c % 4u64)] == 5.0f32
+        io.v[CLK] = 0.0f32
+        s.step(mut io)
+        assert io.o[OUT] == want[c % 4u64]
+        c = c + 1u64
+    }
+}
+
+test "sw_reset_selects_step_1_and_the_next_clock_keeps_it" {
+    let s = example.rack.mod_sw.State.new(48000.0)
+    let io = patched_io()
+    let _ = clock(mut s, mut io)
+    let _ = clock(mut s, mut io)
+    assert clock(mut s, mut io) == 2u64
+    idle(mut s, mut io, 100u64)
+    // reset alone (more than 1 ms after the clock): step 1 at once, armed
+    io.v[RST] = 10.0f32
+    s.step(mut io)
+    assert active(io) == 0u64 && s.display()[2] == 0.0f32
+    io.v[RST] = 0.0f32
+    s.step(mut io)
+    // the next clock keeps step 1 (it does not skip to step 2), the one after selects step 2
+    assert clock(mut s, mut io) == 0u64
+    assert clock(mut s, mut io) == 1u64
+}
+
+test "sw_reset_together_with_or_within_1_ms_after_a_clock_makes_it_the_clock_of_step_1" {
+    // N_trig = 48 samples at 48 kHz
+    let delays: [u64; 4] = [0u64, 20u64, 48u64, 49u64]
+    let k = 0u64
+    while k < 4u64 {
+        let s = example.rack.mod_sw.State.new(48000.0)
+        let io = patched_io()
+        let _ = clock(mut s, mut io)
+        assert clock(mut s, mut io) == 1u64
+        idle(mut s, mut io, 100u64)
+        // a clock edge (it selects step 3), the reset `delays[k]` samples later
+        let d = 0u64
+        while d <= delays[k] {
+            io.v[CLK] = 10.0f32
+            io.v[RST] = if d == delays[k] { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            if d < delays[k] { assert active(io) == 2u64 }
+            d = d + 1u64
+        }
+        assert active(io) == 0u64
+        idle(mut s, mut io, 100u64)
+        // in time: that clock was the clock of step 1, so the next one selects step 2.
+        // too late (49 samples): the switch is armed and the next clock plays step 1.
+        assert clock(mut s, mut io) == (if delays[k] <= 48u64 { 1u64 } else { 0u64 })
+        k = k + 1u64
+    }
+}
+
+test "sw_steps_lowered_below_the_active_step_wraps_on_the_next_sample" {
+    let s = example.rack.mod_sw.State.new(48000.0)
+    let io = patched_io()
+    let c = 0u64
+    while c < 4u64 {
+        let _ = clock(mut s, mut io)
+        c = c + 1u64
+    }
+    assert active(io) == 3u64
+    // pos = 3: STEPS 3 → 3 mod 3 = step 1; STEPS 2 → 3 mod 2 = step 2
+    example.rack.testkit.set_k(mut io, SW, STEPS, 3.0f32)
+    s.step(mut io)
+    assert active(io) == 0u64
+    example.rack.testkit.set_k(mut io, SW, STEPS, 2.0f32)
+    s.step(mut io)
+    assert active(io) == 1u64
+    // the next clock continues from there: (1 + 1) mod 2 = step 1
+    assert clock(mut s, mut io) == 0u64
+    assert clock(mut s, mut io) == 1u64
+    // steps above n are never selected
+    example.rack.testkit.set_k(mut io, SW, STEPS, 3.0f32)
+    c = 0u64
+    while c < 30u64 {
+        assert clock(mut s, mut io) < 3u64
+        c = c + 1u64
+    }
+}
+
+test "sw_random_never_repeats_a_step_and_follows_stream_0_of_the_seed" {
+    let n = 2u64
+    while n <= 4u64 {
+        let s = example.rack.mod_sw.State.new(48000.0)
+        s.reset(1234u32)
+        let r = example.rack.dsp.Rng.for_module("sw", 1234u32, 0u32)
+        let io = patched_io()
+        example.rack.testkit.set_k(mut io, SW, STEPS, n.to_f32())
+        example.rack.testkit.set_k(mut io, SW, RND, 1.0f32)
+        // the first clock lands on step 1 without drawing a random number
+        let prev = clock(mut s, mut io)
+        assert prev == 0u64
+        let jumps: [u64; 4] = [0u64; 4]
+        let visits: [u64; 4] = [0u64; 4]
+        let c = 0u64
+        while c < 3000u64 {
+            let a = clock(mut s, mut io)
+            assert a != prev && a < n
+            // next = (c + 1 + floor(rnd() · (n − 1))) mod n, one number per clock edge
+            let want = (prev + 1u64 + std.f64.floor(r.rnd() * (n - 1u64).to_f64()).to_u64()) % n
+            assert a == want
+            jumps[(a + n - prev) % n] = jumps[(a + n - prev) % n] + 1u64
+            visits[a] = visits[a] + 1u64
+            prev = a
+            c = c + 1u64
+        }
+        // each of the other n − 1 steps is equally likely
+        let j = 1u64
+        while j < n {
+            let expect = 3000u64 / (n - 1u64)
+            assert jumps[j] + 150u64 >= expect && jumps[j] <= expect + 150u64
+            j = j + 1u64
+        }
+        let v = 0u64
+        while v < n {
+            assert visits[v] + 200u64 >= 3000u64 / n && visits[v] <= 3000u64 / n + 200u64
+            v = v + 1u64
+        }
+        n = n + 1u64
+    }
+}
+
+test "sw_random_with_two_steps_alternates_and_random_off_draws_nothing" {
+    let s = example.rack.mod_sw.State.new(48000.0)
+    let io = patched_io()
+    example.rack.testkit.set_k(mut io, SW, STEPS, 2.0f32)
+    example.rack.testkit.set_k(mut io, SW, RND, 1.0f32)
+    let c = 0u64
+    while c < 50u64 {
+        assert clock(mut s, mut io) == c % 2u64
+        c = c + 1u64
+    }
+    // RANDOM OFF: the generator is not advanced by clocks
+    let t = example.rack.mod_sw.State.new(48000.0)
+    t.reset(5u32)
+    let tio = patched_io()
+    c = 0u64
+    while c < 20u64 {
+        let _ = clock(mut t, mut tio)
+        c = c + 1u64
+    }
+    assert t.rng.x == example.rack.dsp.Rng.for_module("sw", 5u32, 0u32).x
+    // module reset: armed on step 1, generator re-seeded
+    example.rack.testkit.set_k(mut tio, SW, RND, 1.0f32)
+    let _ = clock(mut t, mut tio)
+    assert t.rng.x != example.rack.dsp.Rng.for_module("sw", 5u32, 0u32).x
+    t.reset(5u32)
+    assert t.rng.x == example.rack.dsp.Rng.for_module("sw", 5u32, 0u32).x
+    assert t.display()[0] == 0.0f32 && t.display()[2] == 0.0f32
+}
+
+test "sw_passes_full_range_signals_unchanged_and_finite" {
+    let s = example.rack.mod_sw.State.new(48000.0)
+    let io = example.rack.testkit.default_io(SW)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    let i = 0u64
+    while i < 4000u64 {
+        let x = (12.0 * std.f64.sin(i.to_f64() * 0.11)).to_f32()
+        example.rack.testkit.patch_in(mut io, IN, x)
+        let j = 0u64
+        while j < 4u64 {
+            example.rack.testkit.patch_in(mut io, IN1 + j, -x * (j + 1u64).to_f32() * 0.25f32)
+            j = j + 1u64
+        }
+        io.v[CLK] = if i % 7u64 < 3u64 { 10.0f32 } else { 0.0f32 }      // a fast clock
+        s.step(mut io)
+        let a = s.display()[0].to_u64()
+        assert io.o[OUT] == io.v[IN1 + a] && io.o[OUT1 + a] == x
+        assert example.rack.testkit.is_finite(io.o[OUT]) && std.f32.abs(io.o[OUT]) <= 12.0f32
+        i = i + 1u64
+    }
+}

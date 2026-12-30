@@ -1,0 +1,158 @@
+// DISPLAY mod=ns: d0=held value h before the slew, volts, -10..+10; d1=phase of the internal clock, 0..1 (frozen while CLOCK is patched); d2=1 when CLOCK is patched (external clock), else 0; d3=1 once the first value was captured, else 0; trace0=O(ns.sh), volts, draw -5..+5 over a 2.0 s window (colour slot blue); text T1=constant "S&H"; T2=none
+namespace example.rack.mod_ns
+
+// NOISE S&H (FEVER) · noise + s&h
+// Coloured noise source and a clocked sample and hold.
+//
+// Spec: docs/design/rack/modules-extended.md § FEVER (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Shared DSP helpers: `examples/rack/dsp.blood`.
+// Tests: `examples/rack/modules/mod_ns_tests.blood`.
+//
+// Index constants live in `example.rack.tables`:
+//   controls  io.k[..] panel value (smoothed for knobs), io.u[..] normalised 0..1
+//     NS_K_COL      ns.col     knob          0 .. 100         default 0
+//     NS_K_RATE     ns.rate    knob          0 .. 100         default 40
+//     NS_K_SLEW     ns.slew    knob          0 .. 100         default 0
+//     NS_K_LEVEL    ns.level   knob          0 .. 100 %       default 80
+//   inputs    io.v[..] volts, io.patched(i)
+//     NS_IN_IN      ns.in      IN       cv
+//     NS_IN_CLK     ns.clk     CLOCK    clock
+//   outputs   io.o[..] volts (the engine applies the ±12 V limit), io.patched_out(i)
+//     NS_OUT_NOISE  ns.noise   NOISE    audio
+//     NS_OUT_SH     ns.sh      S&H      cv
+//   traces    io.trace[0..1] (the signal the display draws, one value per sample)
+
+priv const COL: u64 = example.rack.tables.NS_K_COL
+priv const RATE: u64 = example.rack.tables.NS_K_RATE
+priv const SLEW: u64 = example.rack.tables.NS_K_SLEW
+priv const LEVEL: u64 = example.rack.tables.NS_K_LEVEL
+priv const IN: u64 = example.rack.tables.NS_IN_IN
+priv const CLK: u64 = example.rack.tables.NS_IN_CLK
+
+pub struct State {
+    pub fs: f64
+    pub rng: example.rack.dsp.Rng
+    /// Colour filter state.
+    pub nl: f64
+    /// Internal clock phase.
+    pub phi: f64
+    /// Held value and slewed value, volts.
+    pub h: f64
+    pub hs: f64
+    pub clk: example.rack.dsp.Schmitt
+    /// A value has been captured (display only).
+    pub captured: bool
+    /// CLOCK was patched in the last sample (display only).
+    pub ext: bool
+    // Coefficients, recomputed only when their knob moves.
+    col_u: f32
+    col_a: f64
+    col_gain: f64
+    rate_u: f32
+    rate_inc: f64
+    slew_u: f32
+    slew_a: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        rng: example.rack.dsp.Rng.for_module("ns", 1u32, 0u32)
+        nl: 0.0
+        phi: 0.0
+        h: 0.0
+        hs: 0.0
+        clk: example.rack.dsp.Schmitt.new()
+        captured: false
+        ext: false
+        col_u: -1.0f32
+        col_a: 1.0
+        col_gain: 1.0
+        rate_u: -1.0f32
+        rate_inc: 0.0
+        slew_u: -1.0f32
+        slew_a: 1.0
+    }
+}
+
+/// Initial state of the spec; the generator is re-seeded from the patch seed (stream 0). RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    s.rng = example.rack.dsp.Rng.for_module("ns", seed, 0u32)
+    s.nl = 0.0
+    s.phi = 0.0
+    s.h = 0.0
+    s.hs = 0.0
+    s.clk = example.rack.dsp.Schmitt.new()
+    s.captured = false
+    s.ext = false
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. White noise
+    let w = s.rng.rnd2()
+    // 2. Colour: white below 0.5, else LP1 at fc = 20 kHz · 0.001^u with the white-noise RMS restored
+    let nc = if io.k[COL] < 0.5f32 {
+        s.nl = w
+        w
+    } else {
+        let u = io.u[COL]
+        if u != s.col_u {
+            s.col_u = u
+            let fc_raw = example.rack.dsp.exp_taper(u.to_f64(), 20000.0, 20.0)
+            let fc = if fc_raw < 0.45 * s.fs { fc_raw } else { 0.45 * s.fs }
+            s.col_a = example.rack.dsp.lp1_coeff(fc, s.fs)
+            s.col_gain = std.f64.sqrt((2.0 - s.col_a) / s.col_a)
+        }
+        s.nl = s.nl + s.col_a * (w - s.nl)
+        example.rack.dsp.clamp(s.nl * s.col_gain, -2.0, 2.0)
+    }
+    // 3. Level
+    let nz = 5.0 * io.u[LEVEL].to_f64() * nc
+    io.o[example.rack.tables.NS_OUT_NOISE] = nz.to_f32()
+    // 4. Sample event: external clock edge, or the internal clock at 0.5 Hz · 400^u
+    let edge = s.clk.update(io.v[CLK].to_f64())
+    s.ext = io.patched(CLK)
+    let ev = if s.ext {
+        edge
+    } else {
+        let u = io.u[RATE]
+        if u != s.rate_u {
+            s.rate_u = u
+            s.rate_inc = example.rack.dsp.exp_taper(u.to_f64(), 0.5, 200.0) / s.fs
+        }
+        s.phi = s.phi + s.rate_inc
+        if s.phi >= 1.0 {
+            s.phi = s.phi - 1.0
+            true
+        } else {
+            false
+        }
+    }
+    // 5. Capture: IN at unity gain, or the module's own noise
+    if ev {
+        s.h = if io.patched(IN) { io.v[IN].to_f64() } else { nz }
+        s.captured = true
+    }
+    // 6. Slew: none below 0.5, else a one-pole with τ = 1 ms · 1000^u
+    if io.k[SLEW] < 0.5f32 {
+        s.hs = s.h
+    } else {
+        let u = io.u[SLEW]
+        if u != s.slew_u {
+            s.slew_u = u
+            s.slew_a = example.rack.dsp.smooth_coeff(example.rack.dsp.exp_taper(u.to_f64(), 0.001, 1.0), s.fs)
+        }
+        s.hs = s.hs + s.slew_a * (s.h - s.hs)
+    }
+    // 7. Output
+    let sh = s.hs.to_f32()
+    io.o[example.rack.tables.NS_OUT_SH] = sh
+    io.trace[0] = sh
+}
+
+/// Display state for the UI. RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.h.to_f32(), s.phi.to_f32(), if s.ext { 1.0f32 } else { 0.0f32 }, if s.captured { 1.0f32 } else { 0.0f32 }]
+}

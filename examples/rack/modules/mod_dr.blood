@@ -1,0 +1,87 @@
+namespace example.rack.mod_dr
+
+// SCOPE OUT (DRAIN) · scope line output
+// Oscilloscope and stereo output to the host.
+//
+// Spec: docs/design/rack/modules-core.md § DRAIN (implemented in full; algorithm step 7, the
+// scope window and trigger, runs in the UI at each refresh as the spec says).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_dr_tests.blood`.
+//
+//   controls  DR_K_TIME   stepped knob 1..8   scope window in periods of the reference note (UI)
+//             DR_K_GAIN   knob 0..200 %       scope vertical gain (UI)
+//             DR_K_LEVEL  knob 0..100 %       master gain u² (quadratic taper)
+//             DR_K_MUTE   toggle              host output fades to silence in 5 ms
+//             DR_K_MONO   toggle              both host channels carry (L + R) / 2
+//   inputs    DR_IN_INL, DR_IN_INR (normalled to each other), DR_IN_PROBE (scope only)
+//   outputs   none; `io.host_l` / `io.host_r` = volts × master gain / 10, limited to ±1.0
+//   trace     io.trace[0] = scope source (PROBE when patched, else (L + R) / 2 after MONO)
+//   display   [0] meter state `ms` (mean square of the host output, 300 ms integration),
+//             [1] mute gain `mg`, [2..3] unused
+
+pub struct State {
+    pub fs: f64
+    /// Mute gain, 1 = open.
+    pub mg: f64
+    /// Meter state: mean square of the host output.
+    pub ms: f64
+    mute_a: f64
+    meter_a: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        mg: 1.0
+        ms: 0.0
+        mute_a: example.rack.dsp.smooth_coeff(0.005, sample_rate)
+        meter_a: example.rack.dsp.smooth_coeff(0.3, sample_rate)
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.mg = 1.0
+    s.ms = 0.0
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Inputs with normalling
+    let l = io.v[example.rack.tables.DR_IN_INL].to_f64()
+    let r = io.v[example.rack.tables.DR_IN_INR].to_f64()
+    let has_l = io.patched(example.rack.tables.DR_IN_INL)
+    let has_r = io.patched(example.rack.tables.DR_IN_INR)
+    if has_l && !has_r {
+        r = l
+    } else if has_r && !has_l {
+        l = r
+    }
+    // 2. Mono
+    if io.on(example.rack.tables.DR_K_MONO) {
+        let m = 0.5 * (l + r)
+        l = m
+        r = m
+    }
+    // 3. Mute gain (5 ms)
+    let mute_target = if io.on(example.rack.tables.DR_K_MUTE) { 0.0 } else { 1.0 }
+    s.mg = s.mg + s.mute_a * (mute_target - s.mg)
+    // 4. Master
+    let u = io.u[example.rack.tables.DR_K_LEVEL].to_f64()
+    let gain = u * u * s.mg / 10.0
+    let hl = example.rack.dsp.clamp(l * gain, -1.0, 1.0)
+    let hr = example.rack.dsp.clamp(r * gain, -1.0, 1.0)
+    io.host_l = hl.to_f32()
+    io.host_r = hr.to_f32()
+    // 5. Meter (300 ms)
+    s.ms = s.ms + s.meter_a * (0.5 * (hl * hl + hr * hr) - s.ms)
+    // 6. Scope source
+    let sc = if io.patched(example.rack.tables.DR_IN_PROBE) {
+        io.v[example.rack.tables.DR_IN_PROBE].to_f64()
+    } else {
+        0.5 * (l + r)
+    }
+    io.trace[0] = sc.to_f32()
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.ms.to_f32(), s.mg.to_f32(), 0.0f32, 0.0f32]
+}

@@ -1,0 +1,376 @@
+namespace example.rack.mod_ns_tests
+
+// NOISE S&H (FEVER) against docs/design/rack/modules-extended.md § FEVER.
+
+priv const NS: u64 = example.rack.tables.M_NS
+priv const COL: u64 = example.rack.tables.NS_K_COL
+priv const RATE: u64 = example.rack.tables.NS_K_RATE
+priv const SLEW: u64 = example.rack.tables.NS_K_SLEW
+priv const LEVEL: u64 = example.rack.tables.NS_K_LEVEL
+priv const IN: u64 = example.rack.tables.NS_IN_IN
+priv const CLK: u64 = example.rack.tables.NS_IN_CLK
+priv const NOISE: u64 = example.rack.tables.NS_OUT_NOISE
+priv const SH: u64 = example.rack.tables.NS_OUT_SH
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+/// Number of sample events in `n` samples, counted as changes of the S&H output
+/// (two consecutive noise values are never equal).
+priv fn count_events(mut s: example.rack.mod_ns.State, mut io: example.rack.engine.Io, n: u64) -> u64 {
+    let events = 0u64
+    let prev = io.o[SH]
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        if io.o[SH] != prev { events = events + 1u64 }
+        prev = io.o[SH]
+        i = i + 1u64
+    }
+    events
+}
+
+/// One external clock pulse: a high sample (the edge) and a low sample.
+priv fn clock_pulse(mut s: example.rack.mod_ns.State, mut io: example.rack.engine.Io) {
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    s.step(mut io)
+}
+
+test "ns_white_noise_is_5_v_times_level_times_rnd2_of_stream_0" {
+    let s = example.rack.mod_ns.State.new(48000.0)
+    s.reset(1u32)
+    let io = example.rack.testkit.default_io(NS)
+    let r = example.rack.dsp.Rng.for_module("ns", 1u32, 0u32)
+    let sum = 0.0
+    let sq = 0.0
+    let n = 48000u64
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        // LEVEL 80 % (default): ±4 V
+        let want = 5.0 * (0.8f32).to_f64() * r.rnd2()
+        assert near(io.o[NOISE], want, 1.0e-5)
+        assert std.f32.abs(io.o[NOISE]) <= 4.0001f32
+        sum = sum + io.o[NOISE].to_f64()
+        sq = sq + io.o[NOISE].to_f64() * io.o[NOISE].to_f64()
+        i = i + 1u64
+    }
+    // uniform in ±4 V: mean 0, RMS 4 / sqrt(3) = 2.309 V
+    assert std.f64.abs(sum / n.to_f64()) < 0.05
+    assert example.rack.testkit.approx(std.f64.sqrt(sq / n.to_f64()), 2.3094, 0.03)
+}
+
+test "ns_level_scales_the_noise_and_0_percent_silences_both_outputs" {
+    let s = example.rack.mod_ns.State.new(48000.0)
+    let io = example.rack.testkit.default_io(NS)
+    example.rack.testkit.set_k(mut io, NS, LEVEL, 100.0f32)
+    example.rack.testkit.set_k(mut io, NS, RATE, 100.0f32)
+    let peak = 0.0f32
+    let i = 0u64
+    while i < 20000u64 {
+        s.step(mut io)
+        if std.f32.abs(io.o[NOISE]) > peak { peak = std.f32.abs(io.o[NOISE]) }
+        i = i + 1u64
+    }
+    assert peak > 4.95f32 && peak <= 5.0f32
+    example.rack.testkit.set_k(mut io, NS, LEVEL, 0.0f32)
+    i = 0u64
+    while i < 20000u64 {
+        s.step(mut io)
+        assert io.o[NOISE] == 0.0f32
+        // the first capture after the change takes at most one RATE period (240 samples at 200 Hz)
+        if i > 300u64 { assert io.o[SH] == 0.0f32 }
+        i = i + 1u64
+    }
+}
+
+test "ns_colour_is_a_one_pole_low_pass_with_the_white_rms_restored" {
+    // Reference: fc = min(20 kHz · 0.001^u, 0.45 fs), a = 1 − exp(−2π fc / fs),
+    // nc = clamp(nl · sqrt((2 − a) / a), −2, +2), output 5 · u(LEVEL) · nc.
+    let rates: [f64; 3] = [48000.0, 48000.0, 32000.0]
+    let cols: [f32; 3] = [50.0f32, 100.0f32, 1.0f32]
+    // corner frequencies: 20000 · 0.001^0.5 = 632.46 Hz; 20 Hz; 18665 Hz limited to 0.45 · 32000 = 14400 Hz
+    let fcs: [f64; 3] = [632.456, 20.0, 14400.0]
+    let c = 0u64
+    while c < 3u64 {
+        let fs = rates[c]
+        let s = example.rack.mod_ns.State.new(fs)
+        s.reset(42u32)
+        let io = example.rack.testkit.default_io(NS)
+        example.rack.testkit.set_k(mut io, NS, COL, cols[c])
+        example.rack.testkit.set_k(mut io, NS, LEVEL, 100.0f32)
+        let r = example.rack.dsp.Rng.for_module("ns", 42u32, 0u32)
+        let a = 1.0 - std.f64.exp(-example.rack.dsp.TAU * fcs[c] / fs)
+        let g = std.f64.sqrt((2.0 - a) / a)
+        let nl = 0.0
+        let sq = 0.0
+        let n = 400000u64
+        let i = 0u64
+        while i < n {
+            s.step(mut io)
+            nl = nl + a * (r.rnd2() - nl)
+            let want = 5.0 * example.rack.dsp.clamp(nl * g, -2.0, 2.0)
+            assert near(io.o[NOISE], want, 2.0e-3)
+            assert std.f32.abs(io.o[NOISE]) <= 10.0f32      // the clamp bounds dark noise at ±10 V
+            sq = sq + io.o[NOISE].to_f64() * io.o[NOISE].to_f64()
+            i = i + 1u64
+        }
+        // 632 Hz: the RMS is the white-noise RMS of ±5 V (2.887 V) again
+        if c == 0u64 {
+            assert example.rack.testkit.approx(std.f64.sqrt(sq / n.to_f64()), 2.8868, 0.12)
+        }
+        c = c + 1u64
+    }
+}
+
+test "ns_colour_below_0_5_is_white_and_dark_noise_loses_its_highs" {
+    let fs = 48000.0
+    let n = 96000u64
+    let s = example.rack.mod_ns.State.new(fs)
+    let io = example.rack.testkit.default_io(NS)
+    example.rack.testkit.set_k(mut io, NS, LEVEL, 100.0f32)
+    // mean squared sample-to-sample difference: 2 · σ² for white noise (σ² = 25 / 3), far less when dark
+    let cols: [f32; 3] = [0.4f32, 50.0f32, 100.0f32]
+    let msd: [f64; 3] = [0.0; 3]
+    let c = 0u64
+    while c < 3u64 {
+        example.rack.testkit.set_k(mut io, NS, COL, cols[c])
+        let prev = 0.0
+        let acc = 0.0
+        let i = 0u64
+        while i < n {
+            s.step(mut io)
+            let x = io.o[NOISE].to_f64()
+            acc = acc + (x - prev) * (x - prev)
+            prev = x
+            i = i + 1u64
+        }
+        msd[c] = acc / n.to_f64()
+        c = c + 1u64
+    }
+    assert example.rack.testkit.approx(msd[0], 2.0 * 25.0 / 3.0, 0.5)
+    assert msd[1] < 0.1 * msd[0]
+    assert msd[2] < 0.1 * msd[1]
+}
+
+test "ns_internal_clock_runs_at_0_5_hz_times_400_pow_u" {
+    let fs = 48000.0
+    let s = example.rack.mod_ns.State.new(fs)
+    let io = example.rack.testkit.default_io(NS)
+    // before the first sample event S&H is 0 V; RATE 40 (default) = 5.4928 Hz → first event after 8739 samples
+    let i = 0u64
+    while i < 8700u64 {
+        s.step(mut io)
+        assert io.o[SH] == 0.0f32
+        i = i + 1u64
+    }
+    assert s.display()[3] == 0.0f32
+    // 10 s more: floor((8700 + 480000) · 5.4928 / 48000) = 55 events
+    assert count_events(mut s, mut io, 480000u64) == 55u64
+    assert s.display()[3] == 1.0f32 && s.display()[2] == 0.0f32
+    // RATE 100: 200 Hz → 200 events per second; RATE 0: 0.5 Hz → 2 events in 4.5 s
+    example.rack.testkit.set_k(mut io, NS, RATE, 100.0f32)
+    let e200 = count_events(mut s, mut io, 48000u64)
+    assert e200 >= 199u64 && e200 <= 201u64
+    example.rack.testkit.set_k(mut io, NS, RATE, 0.0f32)
+    s.reset(1u32)
+    s.step(mut io)                                   // S&H back at 0 V
+    assert count_events(mut s, mut io, 215999u64) == 2u64
+    // RATE 50: 0.5 · 20 = 10 Hz
+    example.rack.testkit.set_k(mut io, NS, RATE, 50.0f32)
+    s.reset(1u32)
+    s.step(mut io)
+    let e10 = count_events(mut s, mut io, 479999u64)
+    assert e10 >= 99u64 && e10 <= 100u64
+}
+
+test "ns_sample_and_hold_captures_its_own_noise_and_holds_it" {
+    let s = example.rack.mod_ns.State.new(48000.0)
+    let io = example.rack.testkit.default_io(NS)
+    example.rack.testkit.set_k(mut io, NS, RATE, 100.0f32)
+    let held = 0.0f32
+    let changes = 0u32
+    let i = 0u64
+    while i < 48000u64 {
+        s.step(mut io)
+        if io.o[SH] != held {
+            // the new value is the NOISE output of this very sample
+            assert io.o[SH] == io.o[NOISE]
+            held = io.o[SH]
+            changes = changes + 1u32
+        }
+        assert io.trace[0] == io.o[SH]
+        i = i + 1u64
+    }
+    assert changes >= 199u32
+    assert example.rack.testkit.approx(s.display()[0].to_f64(), held.to_f64(), 1.0e-6)
+}
+
+test "ns_external_clock_samples_in_at_unity_gain_and_ignores_rate" {
+    let s = example.rack.mod_ns.State.new(48000.0)
+    let io = example.rack.testkit.default_io(NS)
+    example.rack.testkit.set_k(mut io, NS, RATE, 100.0f32)
+    example.rack.testkit.set_k(mut io, NS, LEVEL, 10.0f32)          // LEVEL does not scale IN
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 7.25f32)
+    // no edge: nothing is captured, however long (RATE is ignored while CLOCK is patched)
+    let i = 0u64
+    while i < 48000u64 {
+        s.step(mut io)
+        assert io.o[SH] == 0.0f32
+        i = i + 1u64
+    }
+    assert s.display()[2] == 1.0f32
+    // Schmitt levels: 1.9 V is not high; 2.1 V is; the edge captures in the same sample
+    example.rack.testkit.patch_in(mut io, CLK, 1.9f32)
+    s.step(mut io)
+    assert io.o[SH] == 0.0f32
+    example.rack.testkit.patch_in(mut io, CLK, 2.1f32)
+    s.step(mut io)
+    assert io.o[SH] == 7.25f32
+    // held while the input moves; a clock that only falls to 1.5 V does not re-arm
+    example.rack.testkit.patch_in(mut io, IN, -9.5f32)
+    s.step(mut io)
+    assert io.o[SH] == 7.25f32
+    example.rack.testkit.patch_in(mut io, CLK, 1.5f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    s.step(mut io)
+    assert io.o[SH] == 7.25f32
+    // below 1.0 V re-arms; the next edge captures the new input
+    example.rack.testkit.patch_in(mut io, CLK, 0.9f32)
+    s.step(mut io)
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    s.step(mut io)
+    assert io.o[SH] == -9.5f32
+    // IN unpatched with an external clock: the noise is captured
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    s.step(mut io)
+    io.in_mask = 1u32 << CLK.to_u32()
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    s.step(mut io)
+    assert io.o[SH] == io.o[NOISE] && io.o[SH] != -9.5f32
+    assert std.f32.abs(io.o[SH]) <= 0.5f32                          // LEVEL 10 %: ±0.5 V
+}
+
+test "ns_in_patched_without_clock_is_sampled_at_the_rate_frequency" {
+    let s = example.rack.mod_ns.State.new(48000.0)
+    let io = example.rack.testkit.default_io(NS)
+    example.rack.testkit.set_k(mut io, NS, RATE, 100.0f32)           // 200 Hz: an event every 240 samples
+    let changes = 0u32
+    let prev = 0.0f32
+    let i = 0u64
+    while i < 48000u64 {
+        // a slow ramp from 0 to 8 V
+        let x = (8.0 * i.to_f64() / 48000.0).to_f32()
+        example.rack.testkit.patch_in(mut io, IN, x)
+        s.step(mut io)
+        if io.o[SH] != prev {
+            assert io.o[SH] == x                                     // captured at unity gain, same sample
+            prev = io.o[SH]
+            changes = changes + 1u32
+        }
+        i = i + 1u64
+    }
+    assert changes >= 199u32 && changes <= 200u32
+    // unpatching CLOCK later keeps the held value and the phase is not reset
+    let phase = s.phi
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    s.step(mut io)
+    assert io.o[SH] == prev && s.phi == phase
+}
+
+test "ns_slew_is_a_one_pole_with_tau_1_ms_times_1000_pow_u" {
+    let fs = 48000.0
+    // SLEW 50: τ = 31.623 ms; SLEW 100: 1 s; SLEW 0.4: off
+    let knobs: [f32; 2] = [50.0f32, 100.0f32]
+    let taus: [f64; 2] = [0.031623, 1.0]
+    let c = 0u64
+    while c < 2u64 {
+        let s = example.rack.mod_ns.State.new(fs)
+        let io = example.rack.testkit.default_io(NS)
+        example.rack.testkit.set_k(mut io, NS, SLEW, knobs[c])
+        example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+        example.rack.testkit.patch_in(mut io, IN, 8.0f32)
+        s.step(mut io)
+        example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+        let n = 1u64
+        while n <= 6000u64 {
+            s.step(mut io)                                           // n = 1 is the capture sample
+            assert near(io.o[SH], 8.0 * (1.0 - std.f64.exp(-n.to_f64() / (taus[c] * fs))), 1.0e-3)
+            n = n + 1u64
+        }
+        assert example.rack.testkit.approx(s.display()[0].to_f64(), 8.0, 1.0e-6)   // the held value itself
+        c = c + 1u64
+    }
+    let s = example.rack.mod_ns.State.new(fs)
+    let io = example.rack.testkit.default_io(NS)
+    example.rack.testkit.set_k(mut io, NS, SLEW, 0.4f32)
+    example.rack.testkit.patch_in(mut io, IN, 8.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    s.step(mut io)
+    assert io.o[SH] == 8.0f32
+}
+
+test "ns_seed_makes_the_noise_reproducible_and_different_per_patch" {
+    let a = example.rack.mod_ns.State.new(48000.0)
+    let b = example.rack.mod_ns.State.new(48000.0)
+    let io_a = example.rack.testkit.default_io(NS)
+    let io_b = example.rack.testkit.default_io(NS)
+    a.reset(7u32)
+    b.reset(8u32)
+    let first: [f32; 64] = [0.0f32; 64]
+    let differ = 0u32
+    let i = 0u64
+    while i < 64u64 {
+        a.step(mut io_a)
+        b.step(mut io_b)
+        first[i] = io_a.o[NOISE]
+        if io_a.o[NOISE] != io_b.o[NOISE] { differ = differ + 1u32 }
+        i = i + 1u64
+    }
+    assert differ > 60u32
+    // reset with the same seed: the same sequence, phase and held value back at their initial values
+    let j = 0u64
+    while j < 30000u64 {
+        a.step(mut io_a)
+        j = j + 1u64
+    }
+    a.reset(7u32)
+    assert a.phi == 0.0 && a.h == 0.0 && a.hs == 0.0 && a.nl == 0.0
+    i = 0u64
+    while i < 64u64 {
+        a.step(mut io_a)
+        assert io_a.o[NOISE] == first[i]
+        i = i + 1u64
+    }
+}
+
+test "ns_extreme_settings_stay_finite_and_inside_10_v" {
+    let rates: [f64; 3] = [22050.0, 48000.0, 192000.0]
+    let knobs: [f32; 3] = [0.0f32, 50.0f32, 100.0f32]
+    let r = 0u64
+    while r < 3u64 {
+        let c = 0u64
+        while c < 27u64 {
+            let s = example.rack.mod_ns.State.new(rates[r])
+            let io = example.rack.testkit.default_io(NS)
+            example.rack.testkit.set_k(mut io, NS, COL, knobs[c % 3u64])
+            example.rack.testkit.set_k(mut io, NS, RATE, knobs[(c / 3u64) % 3u64])
+            example.rack.testkit.set_k(mut io, NS, SLEW, knobs[(c / 9u64) % 3u64])
+            example.rack.testkit.set_k(mut io, NS, LEVEL, 100.0f32)
+            let i = 0u64
+            while i < 3000u64 {
+                s.step(mut io)
+                assert example.rack.testkit.is_finite(io.o[NOISE]) && std.f32.abs(io.o[NOISE]) <= 10.0f32
+                assert example.rack.testkit.is_finite(io.o[SH]) && std.f32.abs(io.o[SH]) <= 10.0f32
+                i = i + 1u64
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+}

@@ -33,6 +33,7 @@ PURE_PACKAGES = [
     ROOT / "examples" / "awakth",
     ROOT / "examples" / "jt4000_editor",
     ROOT / "examples" / "bloody",
+    ROOT / "examples" / "rack",
 ]
 
 ALL_SOURCE_DIRS = [

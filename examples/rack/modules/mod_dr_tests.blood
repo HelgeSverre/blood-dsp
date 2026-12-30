@@ -1,0 +1,131 @@
+namespace example.rack.mod_dr_tests
+
+// SCOPE OUT (DRAIN) against docs/design/rack/modules-core.md § DRAIN.
+
+priv const DR: u64 = example.rack.tables.M_DR
+priv const INL: u64 = example.rack.tables.DR_IN_INL
+priv const INR: u64 = example.rack.tables.DR_IN_INR
+priv const PROBE: u64 = example.rack.tables.DR_IN_PROBE
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+test "dr_nothing_patched_is_silent" {
+    let s = example.rack.mod_dr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(DR)
+    s.step(mut io)
+    assert io.host_l == 0.0f32 && io.host_r == 0.0f32 && io.trace[0] == 0.0f32
+    assert s.display()[0] == 0.0f32
+}
+
+test "dr_master_gain_is_quadratic_volts_over_ten" {
+    let s = example.rack.mod_dr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(DR)
+    example.rack.testkit.patch_in(mut io, INL, 5.0f32)
+    example.rack.testkit.patch_in(mut io, INR, -5.0f32)
+    // MASTER 80 % (default): gain 0.8² = 0.64; ±5 V → ±0.32
+    s.step(mut io)
+    assert near(io.host_l, 0.32, 1.0e-6)
+    assert near(io.host_r, -0.32, 1.0e-6)
+    // MASTER 100 %: ±5 V is −6 dBFS, ±10 V is full scale, more is hard-limited at ±1.0
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_LEVEL, 100.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 0.5, 1.0e-6)
+    example.rack.testkit.patch_in(mut io, INL, 10.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 1.0, 1.0e-6)
+    example.rack.testkit.patch_in(mut io, INL, 12.0f32)
+    example.rack.testkit.patch_in(mut io, INR, -12.0f32)
+    s.step(mut io)
+    assert io.host_l == 1.0f32 && io.host_r == -1.0f32
+    // MASTER 50 %: −12 dB; MASTER 0 %: silence
+    example.rack.testkit.patch_in(mut io, INL, 10.0f32)
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_LEVEL, 50.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 0.25, 1.0e-6)
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_LEVEL, 0.0f32)
+    s.step(mut io)
+    assert io.host_l == 0.0f32
+}
+
+test "dr_input_normalling_and_mono" {
+    let s = example.rack.mod_dr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(DR)
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_LEVEL, 100.0f32)
+    // only IN L patched: both host channels carry it
+    example.rack.testkit.patch_in(mut io, INL, 4.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 0.4, 1.0e-6) && near(io.host_r, 0.4, 1.0e-6)
+    // only IN R patched
+    let io2 = example.rack.testkit.default_io(DR)
+    example.rack.testkit.set_k(mut io2, DR, example.rack.tables.DR_K_LEVEL, 100.0f32)
+    example.rack.testkit.patch_in(mut io2, INR, -2.0f32)
+    s.step(mut io2)
+    assert near(io2.host_l, -0.2, 1.0e-6) && near(io2.host_r, -0.2, 1.0e-6)
+    // both patched: independent; MONO: (L + R) / 2 on both
+    example.rack.testkit.patch_in(mut io, INR, 2.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 0.4, 1.0e-6) && near(io.host_r, 0.2, 1.0e-6)
+    assert near(io.trace[0], 3.0, 1.0e-6)             // scope = (L + R) / 2
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_MONO, 1.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 0.3, 1.0e-6) && near(io.host_r, 0.3, 1.0e-6)
+}
+
+test "dr_mute_fades_in_5_ms_and_the_scope_keeps_running" {
+    let fs = 48000.0
+    let s = example.rack.mod_dr.State.new(fs)
+    let io = example.rack.testkit.default_io(DR)
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_LEVEL, 100.0f32)
+    example.rack.testkit.patch_in(mut io, INL, 10.0f32)
+    s.step(mut io)
+    assert near(io.host_l, 1.0, 1.0e-6)
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_MUTE, 1.0f32)
+    let i = 0u32
+    while i < 240u32 { s.step(mut io); i = i + 1u32 }          // one time constant
+    assert near(io.host_l, std.f64.exp(-1.0), 1.0e-4)
+    assert near(io.trace[0], 10.0, 1.0e-6)                     // the scope is not muted
+    while i < 9600u32 { s.step(mut io); i = i + 1u32 }
+    assert std.f32.abs(io.host_l) < 1.0e-6f32
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_MUTE, 0.0f32)
+    i = 0u32
+    while i < 240u32 { s.step(mut io); i = i + 1u32 }
+    assert near(io.host_l, 1.0 - std.f64.exp(-1.0), 1.0e-4)
+    assert near(s.display()[1], 1.0 - std.f64.exp(-1.0), 1.0e-4)
+}
+
+test "dr_probe_feeds_the_scope_and_never_the_host" {
+    let s = example.rack.mod_dr.State.new(48000.0)
+    let io = example.rack.testkit.default_io(DR)
+    example.rack.testkit.patch_in(mut io, PROBE, 7.5f32)
+    s.step(mut io)
+    assert io.host_l == 0.0f32 && io.host_r == 0.0f32
+    assert near(io.trace[0], 7.5, 1.0e-6)
+    // with the stereo pair patched too, PROBE still wins on the scope
+    example.rack.testkit.patch_in(mut io, INL, 2.0f32)
+    s.step(mut io)
+    assert near(io.trace[0], 7.5, 1.0e-6)
+    assert near(io.host_l, 0.128, 1.0e-6)
+}
+
+test "dr_meter_integrates_the_mean_square_of_the_host_output" {
+    let fs = 48000.0
+    let s = example.rack.mod_dr.State.new(fs)
+    let io = example.rack.testkit.default_io(DR)
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_LEVEL, 100.0f32)
+    example.rack.testkit.patch_in(mut io, INL, 5.0f32)        // host 0.5 on both channels
+    let n = (0.3 * fs).to_u32()
+    let i = 0u32
+    while i < n { s.step(mut io); i = i + 1u32 }               // 300 ms = one time constant
+    assert near(s.display()[0], 0.25 * (1.0 - std.f64.exp(-1.0)), 1.0e-4)
+    while i < 240000u32 { s.step(mut io); i = i + 1u32 }
+    assert near(s.display()[0], 0.25, 1.0e-4)                  // −6 dBFS RMS
+    // the meter reads after mute: it falls to 0 while muted
+    example.rack.testkit.set_k(mut io, DR, example.rack.tables.DR_K_MUTE, 1.0f32)
+    i = 0u32
+    while i < 240000u32 { s.step(mut io); i = i + 1u32 }
+    assert s.display()[0] < 1.0e-4f32
+    s.reset(1u32)
+    assert s.ms == 0.0 && s.mg == 1.0
+}

@@ -1,0 +1,88 @@
+// DISPLAY mod=bo: d0=amplifier gain ga after the CV law, linear, 0..1; d1=last OUT value, volts, -12..12 (before the engine limit); d2=EXPO lamp, 0 or 1; d3=SOFT CLIP lamp, 0 or 1; trace0=none (the module has no display); trace1=none; text T1=none; T2=none
+namespace example.rack.mod_bo
+
+// VCA MIX (BODY) · dual vca mixer
+// Mixes two inputs and shapes their level from a control signal.
+//
+// Spec: docs/design/rack/modules-core.md § BODY (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_bo_tests.blood`.
+//
+//   controls  BO_K_LA / BO_K_LB input gains 0..100 %, BO_K_GAIN master 0..100 % (80 % = unity,
+//             gm = 1.25 · u), BO_K_CV CV depth, BO_K_EXP toggle (exponential law, 60 dB span),
+//             BO_K_CLIP toggle (sat(y, 8))
+//   inputs    BO_IN_INA, BO_IN_INB (DC-coupled), BO_IN_CV (0..10 V, normalled to +10 V)
+//   outputs   BO_OUT_OUT
+//
+// BODY has no DSP state; the struct only keeps the values `display()` reports.
+
+priv const K_LA: u64 = example.rack.tables.BO_K_LA
+priv const K_LB: u64 = example.rack.tables.BO_K_LB
+priv const K_GAIN: u64 = example.rack.tables.BO_K_GAIN
+priv const K_CV: u64 = example.rack.tables.BO_K_CV
+priv const K_EXP: u64 = example.rack.tables.BO_K_EXP
+priv const K_CLIP: u64 = example.rack.tables.BO_K_CLIP
+priv const IN_A: u64 = example.rack.tables.BO_IN_INA
+priv const IN_B: u64 = example.rack.tables.BO_IN_INB
+priv const IN_CV: u64 = example.rack.tables.BO_IN_CV
+priv const OUT: u64 = example.rack.tables.BO_OUT_OUT
+
+/// ln(1000): 1000^x = exp(LN_1000 · x).
+priv const LN_1000: f64 = 6.907755278982137
+
+pub struct State {
+    pub fs: f64
+    /// Amplifier gain of the last sample (after the linear / exponential law).
+    pub ga: f64
+    /// OUT of the last sample in volts.
+    pub out: f64
+    pub expo: bool
+    pub clip: bool
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State { fs: sample_rate, ga: 1.0, out: 0.0, expo: false, clip: false }
+}
+
+/// Initial state of the spec (BODY has none). RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.ga = 1.0
+    s.out = 0.0
+    s.expo = false
+    s.clip = false
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Mix
+    let mix = io.u[K_LA].to_f64() * io.v[IN_A].to_f64() + io.u[K_LB].to_f64() * io.v[IN_B].to_f64()
+    // 2. Control value (CV normalled to +10 V)
+    let cvn = if io.patched(IN_CV) { example.rack.dsp.clamp(io.v[IN_CV].to_f64() / 10.0, 0.0, 1.0) } else { 1.0 }
+    let am = io.u[K_CV].to_f64()
+    let ctl = (1.0 - am) + am * cvn
+    // 3. Amplifier law
+    let expo = io.on(K_EXP)
+    let ga = if !expo || ctl >= 1.0 {
+        ctl
+    } else if ctl <= 0.0 {
+        0.0
+    } else {
+        (std.f64.exp(LN_1000 * ctl) - 1.0) / 999.0
+    }
+    // 4. Master gain
+    let y = mix * 1.25 * io.u[K_GAIN].to_f64() * ga
+    // 5. Soft clip
+    let clip = io.on(K_CLIP)
+    let out = if clip { example.rack.dsp.sat(y, 8.0) } else { y }
+    io.o[OUT] = out.to_f32()
+    s.ga = ga
+    s.out = out
+    s.expo = expo
+    s.clip = clip
+}
+
+/// Display state for the UI (see the DISPLAY line at the top of this file). RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.ga.to_f32(), s.out.to_f32(), if s.expo { 1.0f32 } else { 0.0f32 }, if s.clip { 1.0f32 } else { 0.0f32 }]
+}

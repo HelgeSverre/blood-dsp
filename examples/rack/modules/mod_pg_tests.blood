@@ -1,0 +1,324 @@
+namespace example.rack.mod_pg_tests
+
+// LPG (MEMBRANE) against docs/design/rack/modules-extended.md § MEMBRANE.
+
+priv const PG: u64 = example.rack.tables.M_PG
+priv const OPEN: u64 = example.rack.tables.PG_K_LEVEL
+priv const DECAY: u64 = example.rack.tables.PG_K_DECAY
+priv const COLOUR: u64 = example.rack.tables.PG_K_MODE
+priv const CVAMT: u64 = example.rack.tables.PG_K_CV
+priv const IN: u64 = example.rack.tables.PG_IN_IN
+priv const CV: u64 = example.rack.tables.PG_IN_CV
+priv const STRIKE: u64 = example.rack.tables.PG_IN_STRIKE
+priv const OUT: u64 = example.rack.tables.PG_OUT_OUT
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a, b, tol)
+}
+
+priv fn run(mut s: example.rack.mod_pg.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+/// Amplitude at `freq` of the output for a 5 V sine input, measured over 0.5 s after 0.25 s of settling.
+priv fn sine_gain(mut s: example.rack.mod_pg.State, mut io: example.rack.engine.Io, freq: f64) -> f64 {
+    let fs = s.fs
+    let n = 24000u64
+    let xs = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < 12000u64 + n {
+        example.rack.testkit.patch_in(mut io, IN, (5.0 * std.f64.sin(example.rack.dsp.TAU * freq * i.to_f64() / fs)).to_f32())
+        s.step(mut io)
+        if i >= 12000u64 { xs[i - 12000u64] = io.o[OUT] }
+        i = i + 1u64
+    }
+    example.rack.testkit.tone_amplitude(xs.view_of(), freq, fs) / 5.0
+}
+
+test "pg_rests_at_open_gain_is_openness_squared_cutoff_30_hz_times_600_pow_v" {
+    let s = example.rack.mod_pg.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.set_k(mut io, PG, COLOUR, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 2.0f32)
+    run(mut s, mut io, 4800u64)
+    // OPEN 70 % (default): v = 0.7, gain 0.49, cutoff 30 · 600^0.7 = 2641 Hz
+    assert near(s.v, 0.7, 1.0e-6)
+    assert near(io.o[OUT].to_f64(), 0.98, 1.0e-5)
+    assert near(s.display()[0].to_f64(), 0.7, 1.0e-6)
+    assert near(s.display()[1].to_f64(), 2641.4, 1.0)
+    assert near(io.trace[0].to_f64(), 0.98, 1.0e-5)
+    // OPEN 100: unity gain, 18 kHz; OPEN 50: gain 0.25, 30 · sqrt(600) = 734.8 Hz
+    example.rack.testkit.set_k(mut io, PG, OPEN, 100.0f32)
+    run(mut s, mut io, 4800u64)
+    assert near(io.o[OUT].to_f64(), 2.0, 1.0e-5) && near(s.display()[1].to_f64(), 18000.0, 1.0)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 50.0f32)
+    run(mut s, mut io, 480000u64)
+    assert near(io.o[OUT].to_f64(), 0.5, 1.0e-4) && near(s.display()[1].to_f64(), 734.85, 0.5)
+    // OPEN 0: closed, 30 Hz, exact silence once the tail has gone
+    example.rack.testkit.set_k(mut io, PG, OPEN, 0.0f32)
+    example.rack.testkit.set_k(mut io, PG, DECAY, 0.0f32)
+    run(mut s, mut io, 48000u64)
+    assert std.f32.abs(io.o[OUT]) < 1.0e-6f32
+}
+
+test "pg_closed_gate_is_exact_silence" {
+    let s = example.rack.mod_pg.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 0.0f32)
+    let i = 0u64
+    while i < 2000u64 {
+        example.rack.testkit.patch_in(mut io, IN, (12.0 * std.f64.sin(i.to_f64() * 0.3)).to_f32())
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32 && s.v == 0.0
+        i = i + 1u64
+    }
+    assert s.display()[1] == 30.0f32
+}
+
+test "pg_opens_with_a_time_constant_of_half_a_millisecond" {
+    let fs = 48000.0
+    let s = example.rack.mod_pg.State.new(fs)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 100.0f32)
+    // target 1 from v = 0: v(n) = 1 − exp(−n / (0.0005 · fs))
+    let n = 1u64
+    while n <= 240u64 {
+        s.step(mut io)
+        assert near(s.v, 1.0 - std.f64.exp(-n.to_f64() / (0.0005 * fs)), 1.0e-9)
+        n = n + 1u64
+    }
+    // 0.5 ms = 24 samples: 63.2 %; checked again on a fresh module
+    let t = example.rack.mod_pg.State.new(fs)
+    run(mut t, mut io, 24u64)
+    assert near(t.v, 0.63212, 1.0e-5)
+    // at 96 kHz the same time constant takes 48 samples
+    let u = example.rack.mod_pg.State.new(96000.0)
+    run(mut u, mut io, 48u64)
+    assert near(u.v, 0.63212, 1.0e-5)
+}
+
+test "pg_closes_with_tau_td_times_1_5_minus_v_and_td_from_10_ms_to_1_s" {
+    let fs = 48000.0
+    // DECAY 0, 50, 100, 25 → Td = 10 ms, 100 ms, 1 s, 31.62 ms
+    let knobs: [f32; 4] = [0.0f32, 50.0f32, 100.0f32, 25.0f32]
+    let tds: [f64; 4] = [0.010, 0.100, 1.0, 0.0316228]
+    let c = 0u64
+    while c < 4u64 {
+        let s = example.rack.mod_pg.State.new(fs)
+        let io = example.rack.testkit.default_io(PG)
+        example.rack.testkit.set_k(mut io, PG, DECAY, knobs[c])
+        example.rack.testkit.set_k(mut io, PG, OPEN, 100.0f32)
+        run(mut s, mut io, 4800u64)
+        assert near(s.v, 1.0, 1.0e-9)
+        example.rack.testkit.set_k(mut io, PG, OPEN, 0.0f32)
+        // reference: the level-dependent one-pole of the spec, evaluated per sample
+        let v = s.v
+        let half_at = 0u64
+        let n = 1u64
+        while n <= 48000u64 {
+            s.step(mut io)
+            v = v + (1.0 - std.f64.exp(-1.0 / (tds[c] * (1.5 - v) * fs))) * (0.0 - v)
+            assert near(s.v, v, 1.0e-6)
+            if half_at == 0u64 && s.v <= 0.5 { half_at = n }
+            n = n + 1u64
+        }
+        // closing is slower near closed. From fully open, half way takes
+        // ∫ τ(v) / v dv from 0.5 to 1 = Td · (1.5 · ln 2 − 0.5) = 0.540 · Td
+        if c < 3u64 {
+            let t_half = half_at.to_f64() / fs
+            assert t_half > 0.52 * tds[c] && t_half < 0.56 * tds[c]
+        }
+        c = c + 1u64
+    }
+}
+
+test "pg_strike_is_a_2_ms_pulse_that_reaches_98_percent_of_open_then_decays" {
+    let fs = 48000.0
+    let s = example.rack.mod_pg.State.new(fs)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.patch_in(mut io, STRIKE, 0.0f32)
+    // STRIKE patched, CV unpatched: closed at rest, whatever OPEN says
+    run(mut s, mut io, 1000u64)
+    assert s.v == 0.0 && s.display()[3] == 0.0f32
+    // a trigger: 2 ms = 96 samples at the opening rate towards OPEN (0.7)
+    io.v[STRIKE] = 10.0f32
+    let n = 1u64
+    while n <= 96u64 {
+        s.step(mut io)
+        assert near(s.v, 0.7 * (1.0 - std.f64.exp(-n.to_f64() / 24.0)), 1.0e-6)
+        assert s.display()[3] == 0.7f32
+        n = n + 1u64
+    }
+    assert near(s.v / 0.7, 0.9817, 1.0e-4)                           // 1 − e^−4
+    assert s.display()[2] == 0.0f32                                  // the pulse is over
+    // after the pulse the target is the CV level (0): the openness falls, although STRIKE is still high
+    let peak = s.v
+    s.step(mut io)
+    assert s.v < peak && s.display()[3] == 0.0f32
+    run(mut s, mut io, 4800u64)                                      // 100 ms with DECAY 50 (Td = 100 ms)
+    assert s.v < 0.5 * peak && s.v > 0.05 * peak
+    // a held gate is one strike only
+    run(mut s, mut io, 96000u64)
+    assert s.v < 1.0e-6
+    // the pulse length follows the sample rate: ceil(0.002 · 44100) = 89 samples
+    let t = example.rack.mod_pg.State.new(44100.0)
+    run(mut t, mut io, 1u64)
+    let rising = 1u64
+    let last = t.v
+    while rising < 200u64 {
+        t.step(mut io)
+        if t.v <= last { break }
+        last = t.v
+        rising = rising + 1u64
+    }
+    assert rising == 89u64
+}
+
+test "pg_strikes_accumulate_and_open_0_makes_them_silent" {
+    let s = example.rack.mod_pg.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.set_k(mut io, PG, DECAY, 100.0f32)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 100.0f32)
+    example.rack.testkit.patch_in(mut io, STRIKE, 10.0f32)
+    run(mut s, mut io, 30u64)                                        // strike cut short …
+    let v1 = s.v
+    io.v[STRIKE] = 0.0f32
+    run(mut s, mut io, 1u64)
+    io.v[STRIKE] = 10.0f32                                           // … by a second one: restarts the 2 ms
+    run(mut s, mut io, 96u64)
+    assert s.v > v1 && s.v > 0.98
+    // OPEN 0: strikes have no effect
+    let t = example.rack.mod_pg.State.new(48000.0)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 0.0f32)
+    io.v[STRIKE] = 0.0f32
+    run(mut t, mut io, 10u64)
+    io.v[STRIKE] = 10.0f32
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    let i = 0u64
+    while i < 500u64 {
+        t.step(mut io)
+        assert t.v == 0.0 && io.o[OUT] == 0.0f32
+        i = i + 1u64
+    }
+}
+
+test "pg_cv_adds_to_open_without_strike_and_sets_the_rest_level_with_strike" {
+    let s = example.rack.mod_pg.State.new(48000.0)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.set_k(mut io, PG, DECAY, 0.0f32)
+    // STRIKE unpatched: x = clamp(op + am · V / 10, 0, 1)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 30.0f32)
+    example.rack.testkit.patch_in(mut io, CV, 4.0f32)
+    run(mut s, mut io, 9600u64)
+    assert near(s.v, 0.7, 1.0e-6)
+    example.rack.testkit.set_k(mut io, PG, CVAMT, 50.0f32)           // CV AMT 50 %: 0.3 + 0.2
+    run(mut s, mut io, 48000u64)
+    assert near(s.v, 0.5, 1.0e-6)
+    example.rack.testkit.set_k(mut io, PG, CVAMT, 0.0f32)            // CV AMT 0: OPEN alone
+    run(mut s, mut io, 48000u64)
+    assert near(s.v, 0.3, 1.0e-6)
+    example.rack.testkit.set_k(mut io, PG, CVAMT, 100.0f32)
+    io.v[CV] = 12.0f32                                               // clamped at fully open
+    run(mut s, mut io, 9600u64)
+    assert near(s.v, 1.0, 1.0e-6)
+    io.v[CV] = -12.0f32                                              // negative CV closes; clamped at 0
+    run(mut s, mut io, 96000u64)
+    assert s.v < 1.0e-9 && s.display()[3] == 0.0f32
+    // STRIKE patched: the CV alone sets the resting openness, OPEN only the strike peak
+    example.rack.testkit.patch_in(mut io, STRIKE, 0.0f32)
+    io.v[CV] = 5.0f32
+    run(mut s, mut io, 9600u64)
+    assert near(s.v, 0.5, 1.0e-6)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 90.0f32)
+    io.v[STRIKE] = 10.0f32
+    run(mut s, mut io, 96u64)
+    assert near(s.v, 0.5 + 0.4 * 0.981684, 1.0e-5)                   // from 0.5 towards 0.9
+    run(mut s, mut io, 48000u64)
+    assert near(s.v, 0.5, 1.0e-6)                                    // back to the CV level
+    // a strike below the rest level changes nothing: x = max(x, op)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 20.0f32)
+    io.v[STRIKE] = 0.0f32
+    run(mut s, mut io, 10u64)
+    io.v[STRIKE] = 10.0f32
+    run(mut s, mut io, 96u64)
+    assert near(s.v, 0.5, 1.0e-6)
+}
+
+test "pg_colour_blends_the_amplifier_with_a_12_db_low_pass_at_q_0_707" {
+    let fs = 48000.0
+    // OPEN 70: gain 0.49, cutoff 2641 Hz
+    let s = example.rack.mod_pg.State.new(fs)
+    let io = example.rack.testkit.default_io(PG)
+    // COLOUR 0: the amplifier alone, full bandwidth
+    example.rack.testkit.set_k(mut io, PG, COLOUR, 0.0f32)
+    assert near(sine_gain(mut s, mut io, 100.0), 0.49, 0.002)
+    assert near(sine_gain(mut s, mut io, 10000.0), 0.49, 0.002)
+    // COLOUR 100: the low-pass alone: flat in the pass band, −3 dB (gain Q = 0.7071) at fc, 12 dB/octave above
+    example.rack.testkit.set_k(mut io, PG, COLOUR, 100.0f32)
+    assert near(sine_gain(mut s, mut io, 100.0), 0.49, 0.002)
+    assert near(sine_gain(mut s, mut io, 2641.4), 0.49 * 0.7071, 0.004)
+    let g5 = sine_gain(mut s, mut io, 5282.8)
+    let g10 = sine_gain(mut s, mut io, 10565.6)
+    assert g5 < 0.49 * 0.26 && g5 > 0.49 * 0.18                      // about −12 dB one octave above
+    assert g10 < 0.3 * g5                                            // and at least −10 dB more for the next
+    // COLOUR 50: the linear mix. At fc the low-pass is −3 dB and 90° behind: |0.5 + 0.5 · (−j · 0.7071)| = 0.6124
+    example.rack.testkit.set_k(mut io, PG, COLOUR, 50.0f32)
+    assert near(sine_gain(mut s, mut io, 2641.4), 0.49 * 0.6124, 0.004)
+    // far above fc the mix is half of the amplifier signal
+    assert near(sine_gain(mut s, mut io, 20000.0), 0.49 * 0.5, 0.01)
+    // DC passes both paths: the module is DC-coupled
+    example.rack.testkit.patch_in(mut io, IN, 3.0f32)
+    run(mut s, mut io, 48000u64)
+    assert near(io.o[OUT].to_f64(), 0.49 * 3.0, 1.0e-4)
+}
+
+test "pg_cutoff_is_limited_to_0_45_fs_and_the_filter_state_survives_closing" {
+    let s = example.rack.mod_pg.State.new(32000.0)
+    let io = example.rack.testkit.default_io(PG)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 100.0f32)
+    run(mut s, mut io, 3200u64)
+    assert near(s.display()[1].to_f64(), 14400.0, 0.01)              // 18 kHz limited to 0.45 · 32 kHz
+    let t = example.rack.mod_pg.State.new(22050.0)
+    example.rack.testkit.set_k(mut io, PG, OPEN, 95.0f32)            // 30 · 600^0.95 = 13073 Hz > 9922.5 Hz
+    run(mut t, mut io, 3200u64)
+    assert near(t.display()[1].to_f64(), 9922.5, 0.01)
+    // module reset: closed, no strike, filter cleared
+    t.reset(1u32)
+    assert t.v == 0.0 && t.svf.ic1 == 0.0 && t.svf.ic2 == 0.0 && t.sk == 0u32
+}
+
+test "pg_audio_rate_cv_and_extreme_settings_stay_finite_and_bounded" {
+    let rates: [f64; 2] = [22050.0, 96000.0]
+    let knobs: [f32; 3] = [0.0f32, 50.0f32, 100.0f32]
+    let r = 0u64
+    while r < 2u64 {
+        let c = 0u64
+        while c < 81u64 {
+            let s = example.rack.mod_pg.State.new(rates[r])
+            let io = example.rack.testkit.default_io(PG)
+            example.rack.testkit.set_k(mut io, PG, OPEN, knobs[c % 3u64])
+            example.rack.testkit.set_k(mut io, PG, DECAY, knobs[(c / 3u64) % 3u64])
+            example.rack.testkit.set_k(mut io, PG, COLOUR, knobs[(c / 9u64) % 3u64])
+            example.rack.testkit.set_k(mut io, PG, CVAMT, knobs[(c / 27u64) % 3u64])
+            if c % 2u64 == 0u64 { example.rack.testkit.patch_in(mut io, STRIKE, 0.0f32) }
+            let i = 0u64
+            while i < 3000u64 {
+                // a full-range square at IN, an audio-rate full-range CV and fast strikes
+                example.rack.testkit.patch_in(mut io, IN, if i % 16u64 < 8u64 { 12.0f32 } else { -12.0f32 })
+                example.rack.testkit.patch_in(mut io, CV, (12.0 * std.f64.sin(i.to_f64() * 1.3)).to_f32())
+                io.v[STRIKE] = if i % 50u64 < 5u64 { 10.0f32 } else { 0.0f32 }
+                s.step(mut io)
+                assert example.rack.testkit.is_finite(io.o[OUT]) && std.f32.abs(io.o[OUT]) <= 30.0f32
+                assert s.v >= 0.0 && s.v <= 1.0
+                assert std.f32.abs(io.trace[0]) <= 12.0f32
+                i = i + 1u64
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+}

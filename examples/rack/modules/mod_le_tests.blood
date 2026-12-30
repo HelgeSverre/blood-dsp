@@ -1,0 +1,598 @@
+namespace example.rack.mod_le_tests
+
+// TAPE DLY (LEECH) against docs/design/rack/modules-core.md § LEECH. fs = 48000.
+// TIME 0 is 40 ms = 1920 samples; the tests set `ds` directly where they do not test the inertia.
+
+priv const LE: u64 = example.rack.tables.M_LE
+priv const K_TIME: u64 = example.rack.tables.LE_K_TIME
+priv const K_FEED: u64 = example.rack.tables.LE_K_FEED
+priv const K_WOB: u64 = example.rack.tables.LE_K_WOB
+priv const K_AGE: u64 = example.rack.tables.LE_K_AGE
+priv const K_DRIVE: u64 = example.rack.tables.LE_K_DRIVE
+priv const K_MIX: u64 = example.rack.tables.LE_K_MIX
+priv const K_SYNC: u64 = example.rack.tables.LE_K_SYNC
+priv const IN: u64 = example.rack.tables.LE_IN_IN
+priv const TIME: u64 = example.rack.tables.LE_IN_TIME
+priv const FEED: u64 = example.rack.tables.LE_IN_FEED
+priv const CLK: u64 = example.rack.tables.LE_IN_CLK
+priv const WET: u64 = example.rack.tables.LE_OUT_WET
+priv const OUT: u64 = example.rack.tables.LE_OUT_OUT
+priv const FS: f64 = 48000.0
+priv const TAU: f64 = example.rack.dsp.TAU
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+/// A clean 40 ms delay: TIME 0, REPEAT 0, WOBBLE 0, AGE 0, DRIVE 0, MIX 100 %, IN patched.
+priv fn clean_io() -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(LE)
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_FEED, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_WOB, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_AGE, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_DRIVE, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_MIX, 100.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    io
+}
+
+/// State with the tape already running at 40 ms (no glide from the default time).
+priv fn state_40ms() -> example.rack.mod_le.State {
+    let s = example.rack.mod_le.State.new(FS)
+    s.ds = 0.040
+    s
+}
+
+priv fn run(mut s: example.rack.mod_le.State, mut io: example.rack.engine.Io, n: u64) {
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+/// |H| of the one-pole low-pass with cutoff `fc` at `f` (S5: a = 1 − exp(−2π · fc / fs)).
+priv fn lp_mag(fc: f64, f: f64) -> f64 {
+    let a = 1.0 - std.f64.exp(-TAU * fc / FS)
+    let b = 1.0 - a
+    a / std.f64.sqrt(1.0 - 2.0 * b * std.f64.cos(TAU * f / FS) + b * b)
+}
+
+/// |H| of HP1 = x − LP1(x).
+priv fn hp_mag(fc: f64, f: f64) -> f64 {
+    let a = 1.0 - std.f64.exp(-TAU * fc / FS)
+    let b = 1.0 - a
+    b * 2.0 * std.f64.sin(0.5 * TAU * f / FS) / std.f64.sqrt(1.0 - 2.0 * b * std.f64.cos(TAU * f / FS) + b * b)
+}
+
+/// Feeds a 1 kHz burst of `amp` volts for 1920 samples (one delay length), then silence, and
+/// returns the WET output of `total` samples.
+priv fn burst_response(mut s: example.rack.mod_le.State, mut io: example.rack.engine.Io, amp: f64, total: u64) -> Vec<f32> {
+    let wet = Vec.with_capacity<f32>(total)
+    let n = 0u64
+    while n < total {
+        io.v[IN] = if n < 1920u64 { (amp * std.f64.sin(TAU * 1000.0 * n.to_f64() / FS)).to_f32() } else { 0.0f32 }
+        s.step(mut io)
+        wet.push(io.o[WET])
+        n = n + 1u64
+    }
+    wet
+}
+
+/// 1 kHz amplitude in the middle 960 samples (20 cycles) of repeat `r` (1 = first echo).
+priv fn repeat_amp(wet: Vec<f32>, r: u64) -> f64 {
+    let a = r * 1920u64 + 480u64
+    example.rack.testkit.tone_amplitude(wet.view_of()[a..a + 960u64], 1000.0, FS)
+}
+
+test "le_time_taper_is_linear_40ms_to_1s_and_the_display_shows_ds_in_ms" {
+    assert example.rack.testkit.approx(example.rack.mod_le.free_time(0.0), 0.040, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.free_time(0.5), 0.520, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.free_time(1.0), 1.000, 1.0e-12)
+    // default TIME 38: 40 + 9.6 · 38 = 404.8 ms; the tape starts there and stays
+    let s = example.rack.mod_le.State.new(FS)
+    assert near(s.display()[0], 404.8, 1.0e-3)
+    let io = example.rack.testkit.default_io(LE)
+    run(mut s, mut io, 4800u64)
+    assert near(s.display()[0], 404.8, 1.0e-3)
+    assert s.display()[1] == 0.0f32 && s.display()[2] == 0.0f32
+    // the tape buffer is 2.5 s (S6: ceil(2.5 · fs) + 4 samples)
+    assert s.tape.len() == 120004u64
+}
+
+test "le_impulse_comes_back_after_exactly_the_delay_time" {
+    let s = state_40ms()
+    let io = clean_io()
+    io.v[IN] = 1.0f32
+    s.step(mut io)
+    assert io.o[WET] == 0.0f32
+    io.v[IN] = 0.0f32
+    let peak = 0.0f32
+    let peak_at = 0u64
+    let n = 1u64
+    while n < 4000u64 {
+        s.step(mut io)
+        if n < 1900u64 {
+            assert io.o[WET] == 0.0f32                     // nothing before the echo (AGE 0: no hiss)
+        }
+        if std.f32.abs(io.o[WET]) > peak {
+            peak = std.f32.abs(io.o[WET])
+            peak_at = n
+        }
+        n = n + 1u64
+    }
+    assert peak_at == 1920u64                              // 0.040 s · 48000
+    // level: sat(1, 10) = 10 · tanh(0.1) through the first sample of the 14 kHz low-pass
+    // (a = 1 − exp(−2π · 14000 / 48000) = 0.840) and of the 20 Hz high-pass (1 − a_h)
+    let a_l = 1.0 - std.f64.exp(-TAU * 14000.0 / FS)
+    let a_h = 1.0 - std.f64.exp(-TAU * 20.0 / FS)
+    assert near(peak, 10.0 * std.f64.tanh(0.1) * a_l * (1.0 - a_h), 2.0e-3)
+    // TIME 50: 520 ms = 24960 samples
+    let s2 = example.rack.mod_le.State.new(FS)
+    s2.ds = 0.520
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_TIME, 50.0f32)
+    io2.v[IN] = 1.0f32
+    s2.step(mut io2)
+    io2.v[IN] = 0.0f32
+    peak = 0.0f32
+    peak_at = 0u64
+    n = 1u64
+    while n < 26000u64 {
+        s2.step(mut io2)
+        if std.f32.abs(io2.o[WET]) > peak {
+            peak = std.f32.abs(io2.o[WET])
+            peak_at = n
+        }
+        n = n + 1u64
+    }
+    assert peak_at == 24960u64
+}
+
+test "le_each_repeat_is_scaled_by_1_1_times_feed_and_filtered_once_more" {
+    // AGE 0: low-pass 14 kHz, high-pass 20 Hz. REPEAT 50 %: fb = 0.55
+    let s = state_40ms()
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_FEED, 50.0f32)
+    let wet = burst_response(mut s, mut io, 0.1, 5u64 * 1920u64)
+    let h = lp_mag(14000.0, 1000.0) * hp_mag(20.0, 1000.0)
+    let r1 = repeat_amp(wet, 1u64)
+    let r2 = repeat_amp(wet, 2u64)
+    let r3 = repeat_amp(wet, 3u64)
+    assert example.rack.testkit.approx(r1, 0.1 * h, 0.1 * h * 0.01)          // first echo: filtered once
+    assert example.rack.testkit.approx(r2 / r1, 0.55 * h, 0.55 * h * 0.01)   // every further pass: fb · filter
+    assert example.rack.testkit.approx(r3 / r2, 0.55 * h, 0.55 * h * 0.01)
+    // REPEAT 20 % + 3 V at the REPEAT input: fu = 0.5 again
+    let s2 = state_40ms()
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_FEED, 20.0f32)
+    example.rack.testkit.patch_in(mut io2, FEED, 3.0f32)
+    let wet2 = burst_response(mut s2, mut io2, 0.1, 3u64 * 1920u64)
+    assert example.rack.testkit.approx(repeat_amp(wet2, 2u64) / repeat_amp(wet2, 1u64), 0.55 * h, 0.55 * h * 0.01)
+    // REPEAT 0: one echo only
+    let s3 = state_40ms()
+    let io3 = clean_io()
+    let wet3 = burst_response(mut s3, mut io3, 0.1, 3u64 * 1920u64)
+    assert repeat_amp(wet3, 1u64) > 0.09
+    assert repeat_amp(wet3, 2u64) < 1.0e-4               // only the tail of the 20 Hz high-pass is left
+}
+
+test "le_age_moves_the_repeat_filters_14k_to_700hz_and_20_to_200hz" {
+    // AGE 100: low-pass 14000 · 0.05 = 700 Hz, high-pass 20 · 10 = 200 Hz
+    let s = state_40ms()
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_AGE, 100.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_FEED, 50.0f32)
+    let wet = burst_response(mut s, mut io, 1.0, 3u64 * 1920u64)
+    let h = lp_mag(700.0, 1000.0) * hp_mag(200.0, 1000.0)
+    assert h > 0.5 && h < 0.6                                   // 0.573 · 0.981
+    let r1 = repeat_amp(wet, 1u64)
+    let r2 = repeat_amp(wet, 2u64)
+    assert example.rack.testkit.approx(r1, h, h * 0.03)        // 1 V burst: hiss (0.025 V) is 30 dB below
+    assert example.rack.testkit.approx(r2 / r1, 0.55 * h, 0.55 * h * 0.04)
+    // AGE 50: 14000 · 0.05^0.5 = 3130 Hz, 20 · 10^0.5 = 63.2 Hz
+    let s2 = state_40ms()
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_AGE, 50.0f32)
+    let wet2 = burst_response(mut s2, mut io2, 1.0, 2u64 * 1920u64)
+    let h2 = lp_mag(3130.495, 1000.0) * hp_mag(63.2456, 1000.0)
+    assert example.rack.testkit.approx(repeat_amp(wet2, 1u64), h2, h2 * 0.02)
+}
+
+test "le_hiss_is_0_025_ag_squared_times_rnd2_of_stream_0_recorded_on_the_tape" {
+    let s = state_40ms()
+    s.reset(31u32)
+    s.ds = 0.040
+    let reference = example.rack.dsp.Rng.for_module("le", 31u32, 0u32)
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_AGE, 100.0f32)
+    let n = 0u64
+    while n < 1000u64 {
+        s.step(mut io)
+        // nothing has come back yet (40 ms), so the tape holds sat(hiss, 10) of this sample
+        let want = example.rack.dsp.sat(0.025 * reference.rnd2(), 10.0)
+        assert example.rack.testkit.approx(s.tape.tap(1u64), want, 1.0e-8)
+        n = n + 1u64
+    }
+    // it is audible at WET with no input once it comes back …
+    run(mut s, mut io, 2000u64)
+    let p = 0.0f32
+    n = 0u64
+    while n < 4800u64 {
+        s.step(mut io)
+        if std.f32.abs(io.o[WET]) > p { p = std.f32.abs(io.o[WET]) }
+        n = n + 1u64
+    }
+    assert p > 0.001f32 && p < 0.025f32
+    // … and AGE 60 gives 0.025 · 0.36 = 0.009 V peak on the tape
+    let s2 = state_40ms()
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_AGE, 60.0f32)
+    let peak = 0.0
+    n = 0u64
+    while n < 1900u64 {
+        s2.step(mut io2)
+        let x = std.f64.abs(s2.tape.tap(1u64))
+        if x > peak { peak = x }
+        n = n + 1u64
+    }
+    assert peak <= 0.009 + 1.0e-6 && peak > 0.0088
+    // AGE 0: no hiss at all; the generator still advances once per sample
+    let s3 = state_40ms()
+    s3.reset(31u32)
+    let io3 = clean_io()
+    run(mut s3, mut io3, 5000u64)
+    assert io3.o[WET] == 0.0f32 && s3.tape.tap(1u64) == 0.0
+    let r3 = example.rack.dsp.Rng.for_module("le", 31u32, 0u32)
+    n = 0u64
+    while n < 5000u64 {
+        let _ = r3.next_u32()
+        n = n + 1u64
+    }
+    assert s3.rng.x == r3.x
+}
+
+test "le_drive_is_0_to_18_db_into_the_10v_saturator" {
+    // DRIVE 100: gd = 10^(18 / 20) = 7.943. A 0.01 V burst comes back 7.943 times louder
+    let s = state_40ms()
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_DRIVE, 100.0f32)
+    let wet = burst_response(mut s, mut io, 0.01, 2u64 * 1920u64)
+    let h = lp_mag(14000.0, 1000.0) * hp_mag(20.0, 1000.0)
+    assert example.rack.testkit.approx(repeat_amp(wet, 1u64), 0.01 * 7.943282 * h, 0.0794 * 0.01)
+    // DRIVE 50: +9 dB = 2.818
+    let s2 = state_40ms()
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_DRIVE, 50.0f32)
+    let wet2 = burst_response(mut s2, mut io2, 0.01, 2u64 * 1920u64)
+    assert example.rack.testkit.approx(repeat_amp(wet2, 1u64), 0.01 * 2.818383 * h, 0.0282 * 0.01)
+    // a DC level far above the ceiling is recorded as 10 · tanh(gd · x / 10) < 10 V
+    let s3 = state_40ms()
+    let io3 = clean_io()
+    example.rack.testkit.set_k(mut io3, LE, K_DRIVE, 100.0f32)
+    io3.v[IN] = 10.0f32
+    s3.step(mut io3)
+    assert example.rack.testkit.approx(s3.tape.tap(1u64), 10.0 * std.f64.tanh(7.943282), 1.0e-5)
+    io3.v[IN] = 2.0f32
+    example.rack.testkit.set_k(mut io3, LE, K_DRIVE, 0.0f32)
+    s3.step(mut io3)
+    assert example.rack.testkit.approx(s3.tape.tap(1u64), 10.0 * std.f64.tanh(0.2), 1.0e-6)
+}
+
+test "le_mix_is_a_linear_dry_wet_crossfade_at_out_and_wet_is_always_the_tape" {
+    let s = state_40ms()
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_MIX, 30.0f32)
+    let n = 0u64
+    while n < 6000u64 {
+        let x = (3.0 * std.f64.sin(TAU * 440.0 * n.to_f64() / FS)).to_f32()
+        io.v[IN] = x
+        s.step(mut io)
+        assert near(io.o[OUT], 0.7 * x.to_f64() + 0.3 * io.o[WET].to_f64(), 1.0e-5)
+        assert io.trace[0] == io.o[OUT]
+        n = n + 1u64
+    }
+    assert std.f32.abs(io.o[WET]) > 0.01f32
+    example.rack.testkit.set_k(mut io, LE, K_MIX, 0.0f32)
+    io.v[IN] = 1.25f32
+    s.step(mut io)
+    assert io.o[OUT] == 1.25f32                             // MIX 0 %: the dry input
+    assert io.o[WET] != 0.0f32                              // WET still carries the repeats
+    example.rack.testkit.set_k(mut io, LE, K_MIX, 100.0f32)
+    s.step(mut io)
+    assert io.o[OUT] == io.o[WET]
+}
+
+test "le_tape_inertia_glides_the_time_with_a_150ms_time_constant" {
+    let s = state_40ms()
+    let io = clean_io()
+    run(mut s, mut io, 10u64)
+    assert near(s.display()[0], 40.0, 1.0e-3)
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 100.0f32)     // target 1.0 s
+    run(mut s, mut io, 7200u64)                                   // 150 ms: 1 − 1/e of the way
+    assert example.rack.testkit.approx(s.ds, 1.0 - 0.96 * std.f64.exp(-1.0), 1.0e-4)
+    run(mut s, mut io, 2u64 * 7200u64)                            // 450 ms: within 5 %
+    assert example.rack.testkit.approx(s.ds, 1.0 - 0.96 * std.f64.exp(-3.0), 1.0e-4)
+    // the TIME input adds V / 10 to the knob: TIME 0 + 5 V → tu 0.5 → 520 ms; clamped at ±
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 0.0f32)
+    example.rack.testkit.patch_in(mut io, TIME, 5.0f32)
+    run(mut s, mut io, 150000u64)
+    assert example.rack.testkit.approx(s.ds, 0.520, 1.0e-6)
+    io.v[TIME] = 10.0f32
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 80.0f32)      // 0.8 + 1.0 → clamp 1 → 1.0 s
+    run(mut s, mut io, 150000u64)
+    assert example.rack.testkit.approx(s.ds, 1.0, 1.0e-6)
+    io.v[TIME] = -5.0f32
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 20.0f32)      // 0.2 − 0.5 → clamp 0 → 40 ms
+    run(mut s, mut io, 200000u64)
+    assert example.rack.testkit.approx(s.ds, 0.040, 1.0e-6)
+}
+
+test "le_wobble_is_wow_0_6hz_2ms_plus_flutter_7_3hz_0_15ms_scaled_by_the_knob" {
+    let s = state_40ms()
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_WOB, 100.0f32)
+    let hi = 0.0
+    let lo = 0.0
+    let n = 1u64
+    while n <= 96000u64 {
+        s.step(mut io)
+        let t = n.to_f64() / FS
+        let want = 0.0020 * std.f64.sin(TAU * 0.6 * t) + 0.00015 * std.f64.sin(TAU * 7.3 * t)
+        assert example.rack.testkit.approx(s.dm, want, 1.0e-9)
+        if s.dm > hi { hi = s.dm }
+        if s.dm < lo { lo = s.dm }
+        n = n + 1u64
+    }
+    assert hi > 0.0021 && hi <= 0.00215 && lo < -0.0021 && lo >= -0.00215
+    // WOBBLE 50: half the depth; WOBBLE 0: none (the phases keep running)
+    example.rack.testkit.set_k(mut io, LE, K_WOB, 50.0f32)
+    s.step(mut io)
+    let t = 96001.0 / FS
+    assert example.rack.testkit.approx(s.dm, 0.5 * (0.0020 * std.f64.sin(TAU * 0.6 * t) + 0.00015 * std.f64.sin(TAU * 7.3 * t)), 1.0e-9)
+    example.rack.testkit.set_k(mut io, LE, K_WOB, 0.0f32)
+    s.step(mut io)
+    assert s.dm == 0.0
+    assert example.rack.testkit.approx(s.pw, example.rack.dsp.frac(0.6 * 96002.0 / FS), 1.0e-9)
+    assert example.rack.testkit.approx(s.pf, example.rack.dsp.frac(7.3 * 96002.0 / FS), 1.0e-9)
+}
+
+test "le_wobble_bends_the_pitch_of_the_repeats" {
+    // a steady 1 kHz tone through a wobbling tape is frequency-modulated: its 1 kHz bin drops
+    let s = state_40ms()
+    let io = clean_io()
+    let s2 = state_40ms()
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_WOB, 100.0f32)
+    let a = Vec.with_capacity<f32>(48000u64)
+    let b = Vec.with_capacity<f32>(48000u64)
+    let n = 0u64
+    while n < 52800u64 {
+        let x = std.f64.sin(TAU * 1000.0 * n.to_f64() / FS).to_f32()
+        io.v[IN] = x
+        io2.v[IN] = x
+        s.step(mut io)
+        s2.step(mut io2)
+        if n >= 4800u64 {
+            a.push(io.o[WET])
+            b.push(io2.o[WET])
+        }
+        n = n + 1u64
+    }
+    let steady = example.rack.testkit.tone_amplitude(a.view_of(), 1000.0, FS)
+    let wobbled = example.rack.testkit.tone_amplitude(b.view_of(), 1000.0, FS)
+    assert steady > 0.9
+    assert wobbled < 0.5 * steady
+    assert example.rack.testkit.peak(b.view_of()) > 0.9f32       // same level, other pitch
+}
+
+test "le_sync_ratio_table_halving_above_2s_and_10ms_floor" {
+    // ratio index floor(min(8 · tu, 7)) into [1/4, 1/3, 1/2, 2/3, 3/4, 1, 3/2, 2]
+    assert example.rack.mod_le.ratio_index(0.0) == 0u32
+    assert example.rack.mod_le.ratio_index(0.124) == 0u32
+    assert example.rack.mod_le.ratio_index(0.126) == 1u32
+    assert example.rack.mod_le.ratio_index(0.5) == 4u32
+    assert example.rack.mod_le.ratio_index(0.874) == 6u32
+    assert example.rack.mod_le.ratio_index(0.876) == 7u32
+    assert example.rack.mod_le.ratio_index(1.0) == 7u32
+    let p = 24000.0                                               // 0.5 s clock
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.0), 0.125, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.13), 0.5 / 3.0, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.26), 0.25, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.38), 1.0 / 3.0, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.51), 0.375, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.63), 0.5, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 0.76), 0.75, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(p, FS, 1.0), 1.0, 1.0e-12)
+    // 3 s clock × 2 = 6 s → 3 s → 1.5 s; 2 s clock × 1 = 2.0 s stays (not above 2.0)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(144000.0, FS, 1.0), 1.5, 1.0e-12)
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(96000.0, FS, 0.63), 2.0, 1.0e-12)
+    // 20 ms clock × 1/4 = 5 ms → held at 10 ms
+    assert example.rack.testkit.approx(example.rack.mod_le.sync_time(960.0, FS, 0.0), 0.010, 1.0e-12)
+}
+
+/// Runs `n` samples with a clock of `period` samples (+10 V for the first 10 samples of each period).
+priv fn run_clocked(mut s: example.rack.mod_le.State, mut io: example.rack.engine.Io, n: u64, period: u64, phase0: u64) {
+    let i = 0u64
+    while i < n {
+        io.v[CLK] = if (phase0 + i) % period < 10u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        i = i + 1u64
+    }
+}
+
+test "le_clock_sync_locks_the_time_to_the_measured_period_times_the_ratio" {
+    let s = example.rack.mod_le.State.new(FS)
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 50.0f32)      // free 520 ms; sync index 4 = 3/4
+    example.rack.testkit.set_k(mut io, LE, K_SYNC, 1.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    // fewer than two edges: the free-mode time is used
+    run_clocked(mut s, mut io, 12000u64, 12000u64, 0u64)          // one edge at sample 0
+    assert s.display()[1] == 0.0f32
+    assert s.ds > 0.4048                                          // gliding towards 520 ms
+    // second edge: period 12000 samples = 0.25 s; target 0.25 · 3/4 = 187.5 ms
+    run_clocked(mut s, mut io, 200000u64, 12000u64, 12000u64)
+    assert s.display()[1] == 1.0f32 && s.display()[3] == 4.0f32
+    assert near(s.display()[2], 250.0, 1.0e-3)
+    assert example.rack.testkit.approx(s.ds, 0.1875, 1.0e-6)
+    assert near(s.display()[0], 187.5, 1.0e-3)
+    // TIME 100: ratio 2 → 500 ms
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 100.0f32)
+    run_clocked(mut s, mut io, 204000u64, 12000u64, 8000u64)
+    assert example.rack.testkit.approx(s.ds, 0.5, 1.0e-6)
+    // clock stopped: the last measured period is kept
+    io.v[CLK] = 0.0f32
+    run(mut s, mut io, 100000u64)
+    assert example.rack.testkit.approx(s.ds, 0.5, 1.0e-6)
+    assert s.display()[1] == 1.0f32
+    // CLOCK SYNC off: free time again (1.0 s), the period stays measured
+    example.rack.testkit.set_k(mut io, LE, K_SYNC, 0.0f32)
+    run(mut s, mut io, 200000u64)
+    assert example.rack.testkit.approx(s.ds, 1.0, 1.0e-6)
+    assert s.display()[1] == 0.0f32 && near(s.display()[2], 250.0, 1.0e-3)
+    // … and it is measured with sync off too: a new 0.1 s clock takes effect at once when sync goes on
+    run_clocked(mut s, mut io, 24000u64, 4800u64, 0u64)
+    example.rack.testkit.set_k(mut io, LE, K_SYNC, 1.0f32)
+    s.step(mut io)
+    assert s.display()[1] == 1.0f32 && near(s.display()[2], 100.0, 1.0e-3)
+}
+
+test "le_clock_is_a_schmitt_input_and_the_period_is_edge_to_edge" {
+    let s = example.rack.mod_le.State.new(FS)
+    let io = clean_io()
+    example.rack.testkit.patch_in(mut io, CLK, 1.9f32)
+    run(mut s, mut io, 100u64)
+    assert s.clock_meter.edges == 0u32                            // 1.9 V is not an edge
+    io.v[CLK] = 2.1f32
+    s.step(mut io)
+    assert s.clock_meter.edges == 1u32
+    io.v[CLK] = 1.5f32                                            // not below 1.0 V
+    run(mut s, mut io, 50u64)
+    io.v[CLK] = 2.1f32
+    run(mut s, mut io, 50u64)
+    assert s.clock_meter.edges == 1u32
+    io.v[CLK] = 0.0f32
+    run(mut s, mut io, 99u64)
+    io.v[CLK] = 5.0f32
+    s.step(mut io)
+    assert s.clock_meter.edges == 2u32
+    assert s.clock_meter.p == 200.0                               // 50 + 50 + 99 + 1 samples after the first edge
+}
+
+/// Peak and RMS of WET over `n` samples with the input held at 0 V.
+priv fn wet_stats(mut s: example.rack.mod_le.State, mut io: example.rack.engine.Io, n: u64) -> (f64, f64) {
+    io.v[IN] = 0.0f32
+    let peak = 0.0
+    let sq = 0.0
+    let i = 0u64
+    while i < n {
+        s.step(mut io)
+        let w = io.o[WET].to_f64()
+        if std.f64.abs(w) > peak { peak = std.f64.abs(w) }
+        sq = sq + w * w
+        i = i + 1u64
+    }
+    (peak, std.f64.sqrt(sq / n.to_f64()))
+}
+
+test "le_repeat_below_91_percent_decays_and_above_regenerates_bounded_at_10v" {
+    // REPEAT 45 % (default): fb = 0.495; 40 ms loop; after 2 s (50 passes) the echo is gone
+    let s = state_40ms()
+    let io = clean_io()
+    example.rack.testkit.set_k(mut io, LE, K_FEED, 45.0f32)
+    let _ = burst_response(mut s, mut io, 5.0, 1920u64)
+    let (_, rms_a) = wet_stats(mut s, mut io, 96000u64)
+    let (peak_b, _) = wet_stats(mut s, mut io, 4800u64)
+    assert rms_a > 0.01
+    assert peak_b < 1.0e-9
+    // REPEAT 100 %: fb = 1.1, loop gain above 1 at 1 kHz: the burst keeps circulating, bounded
+    let s2 = state_40ms()
+    let io2 = clean_io()
+    example.rack.testkit.set_k(mut io2, LE, K_FEED, 100.0f32)
+    let _ = burst_response(mut s2, mut io2, 1.0, 1920u64)
+    let (peak1, _) = wet_stats(mut s2, mut io2, 5u64 * 48000u64)
+    let (peak2, rms2) = wet_stats(mut s2, mut io2, 48000u64)
+    assert peak1 <= 10.0 && peak2 <= 10.0
+    assert rms2 > 0.5                                             // still there after 5 s
+    // REPEAT 90 %: fb = 0.99, times the filters < 1: decays
+    let s3 = state_40ms()
+    let io3 = clean_io()
+    example.rack.testkit.set_k(mut io3, LE, K_FEED, 90.0f32)
+    let _ = burst_response(mut s3, mut io3, 1.0, 1920u64)
+    let (_, rms_early) = wet_stats(mut s3, mut io3, 48000u64)
+    let _ = wet_stats(mut s3, mut io3, 8u64 * 48000u64)
+    let (_, rms_late) = wet_stats(mut s3, mut io3, 48000u64)
+    assert rms_late < 0.2 * rms_early
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_budget0(mut s: example.rack.mod_le.State, mut io: example.rack.engine.Io, n: u64) -> (f32, bool) {
+    let rng = example.rack.dsp.Rng.new(99u32)
+    let peak = 0.0f32
+    let ok = true
+    let i = 0u64
+    while i < n {
+        io.v[IN] = (12.0 * rng.rnd2()).to_f32()
+        io.v[TIME] = (10.0 * std.f64.sin(i.to_f64() * 0.0005)).to_f32()
+        io.v[FEED] = 10.0f32
+        io.v[CLK] = if (i / 7u64) % 2u64 == 0u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        let w = io.o[WET]
+        let o = io.o[OUT]
+        if !example.rack.testkit.is_finite(w) || !example.rack.testkit.is_finite(o) { ok = false }
+        if std.f32.abs(w) > peak { peak = std.f32.abs(w) }
+        i = i + 1u64
+    }
+    (peak, ok)
+}
+
+test "le_extreme_settings_max_feedback_stay_finite_and_bounded_without_allocating" {
+    let s = example.rack.mod_le.State.new(FS)
+    let io = example.rack.testkit.default_io(LE)
+    example.rack.testkit.set_k(mut io, LE, K_FEED, 100.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_WOB, 100.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_AGE, 100.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_DRIVE, 100.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_MIX, 100.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_SYNC, 1.0f32)
+    io.in_mask = 0xFu32
+    let (peak, ok) = run_budget0(mut s, mut io, 4u64 * 48000u64)
+    assert ok
+    assert peak > 1.0f32
+    assert peak <= 20.0f32          // the tape holds ±10 V; the high-pass can add its own state on top
+    // free mode, AGE 0 (brightest loop), minimum time
+    example.rack.testkit.set_k(mut io, LE, K_SYNC, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_AGE, 0.0f32)
+    example.rack.testkit.set_k(mut io, LE, K_TIME, 0.0f32)
+    let (peak2, ok2) = run_budget0(mut s, mut io, 4u64 * 48000u64)
+    assert ok2 && peak2 <= 20.0f32
+}
+
+test "le_reset_clears_the_tape_and_reseeds_the_hiss" {
+    let s = example.rack.mod_le.State.new(FS)
+    let io = example.rack.testkit.default_io(LE)
+    example.rack.testkit.set_k(mut io, LE, K_FEED, 100.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    example.rack.testkit.patch_in(mut io, CLK, 10.0f32)
+    run(mut s, mut io, 48000u64)
+    s.reset(9u32)
+    assert s.ds == 0.4048 && s.pw == 0.0 && s.pf == 0.0 && s.lp_t == 0.0 && s.hp_t == 0.0
+    assert s.clock_meter.edges == 0u32
+    assert example.rack.testkit.peak(s.tape.buf.view_of()) == 0.0f32
+    let fresh = example.rack.mod_le.State.new(FS)
+    fresh.reset(9u32)
+    let io_a = example.rack.testkit.default_io(LE)
+    let io_b = example.rack.testkit.default_io(LE)
+    let i = 0u64
+    while i < 30000u64 {
+        let x = if i < 100u64 { 3.0f32 } else { 0.0f32 }
+        io_a.v[IN] = x
+        io_b.v[IN] = x
+        s.step(mut io_a)
+        fresh.step(mut io_b)
+        assert io_a.o[WET] == io_b.o[WET] && io_a.o[OUT] == io_b.o[OUT]
+        i = i + 1u64
+    }
+}

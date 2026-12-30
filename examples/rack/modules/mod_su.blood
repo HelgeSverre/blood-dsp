@@ -1,0 +1,270 @@
+// DISPLAY mod=su: d0=mode, enum, 0 ONE SHOT / 1 CYCLE / 2 SLEW; d1=trace window 2·(Tr+Tf) limited to 0.02 … 2.0, seconds; d2=function stage, enum, 0 IDLE / 1 RISE / 2 FALL (0 in slew mode); d3=function value y, 0 … 1 (slew mode: slew value ys in volts, −12 … +12); trace0=O(su.out) in volts, draw −10 … +10 V full height over the last d1 seconds; text T1="SLEW" if d0=2, "CYCLE" if d0=1, else "ONE SHOT"; T2=none
+namespace example.rack.mod_su
+
+// FUNCTION (SUTURE) · slew function generator
+// Rise and fall generator that also smooths any signal patched in.
+//
+// Spec: docs/design/rack/modules-core.md § SUTURE (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_su_tests.blood`.
+//
+//   controls  SU_K_RISE / SU_K_FALL  knob 0..100     T = 0.001 s · 10000^u (1 ms … 10 s)
+//             SU_K_CURVE             knob −100..100  function: k = 6·K/100 for shape(p, k);
+//                                                    slew: cs = |K|/100, linear → exponential
+//             SU_K_LEVEL             knob 0..100 %   function: 100 % = 10 V peak; slew: unity
+//             SU_K_OFFSET            knob −100..100  DC offset 5 V · K/100
+//             SU_K_CYC               toggle          function restarts when it ends
+//   inputs    SU_IN_IN (a cable selects slew mode), SU_IN_TRIG (rising edge starts the rise),
+//             SU_IN_TIME (both times × 2^(−V))
+//   outputs   SU_OUT_END (function: 1 ms trigger at the end of the fall; slew: +10 V while
+//             |IN − ys| < 1 mV), SU_OUT_OUT
+//   traces    io.trace[0] = O(su.out)
+//
+// Readings of the spec that are not spelled out there:
+//   - One stage is evaluated per sample (start conditions, then RISE or FALL or IDLE). The sample
+//     that ends the rise outputs y = 1 and the fall starts with the next sample, so a cycle is
+//     exactly Tr + Tf long as the Edge cases section says.
+//   - The Schmitt trigger of TRIG follows the jack in slew mode too (its edges are discarded), so
+//     a gate that is already high when IN is unplugged does not start the function.
+//   - Coefficients that depend only on RISE, FALL, CURVE and TIME are recomputed when one of
+//     those values changes, not every sample. The results are identical.
+
+priv const ST_IDLE: u8 = 0u8
+priv const ST_RISE: u8 = 1u8
+priv const ST_FALL: u8 = 2u8
+
+pub struct State {
+    pub fs: f64
+    /// `sm`: true = slew mode (IN patched).
+    pub sm: bool
+    /// `st`: ST_IDLE, ST_RISE or ST_FALL.
+    pub st: u8
+    /// Function value, 0 … 1.
+    pub y: f64
+    /// Stage phase, 0 … 1.
+    pub p: f64
+    /// Value the running rise started from.
+    pub y0: f64
+    /// Slew value in volts.
+    pub ys: f64
+    /// Previous CYCLE state.
+    pub cp: bool
+    trig: example.rack.dsp.Schmitt
+    pulse: example.rack.dsp.TrigPulse
+
+    // Coefficient cache (keys are the raw f32 inputs).
+    key_rise: f32
+    key_fall: f32
+    key_time: f32
+    key_curve: f32
+    /// Tr and Tf in seconds, after the TIME input and the clamp.
+    pub tr: f64
+    pub tf: f64
+    /// 1 / (T · fs): phase increment of a function stage.
+    inc_r: f64
+    inc_f: f64
+    /// 10 / (T · fs): linear slew step in volts.
+    lin_r: f64
+    lin_f: f64
+    /// 1 − exp(−3 / (T · fs)): exponential slew coefficient.
+    exp_r: f64
+    exp_f: f64
+    /// Shape constant k and 1 / (1 − exp(−k)).
+    k: f64
+    k_norm: f64
+    /// Display mode (0 ONE SHOT, 1 CYCLE, 2 SLEW).
+    disp_mode: u8
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let s = State {
+        fs: sample_rate
+        sm: false
+        st: ST_IDLE
+        y: 0.0
+        p: 0.0
+        y0: 0.0
+        ys: 0.0
+        cp: false
+        trig: example.rack.dsp.Schmitt.new()
+        pulse: example.rack.dsp.TrigPulse.new()
+        key_rise: -1.0f32
+        key_fall: -1.0f32
+        key_time: 0.0f32
+        key_curve: 0.0f32
+        tr: 0.0
+        tf: 0.0
+        inc_r: 0.0
+        inc_f: 0.0
+        lin_r: 0.0
+        lin_f: 0.0
+        exp_r: 0.0
+        exp_f: 0.0
+        k: 0.0
+        k_norm: 0.0
+        disp_mode: 0u8
+    }
+    s.reset(1u32)
+    s
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.sm = false
+    s.st = ST_IDLE
+    s.y = 0.0
+    s.p = 0.0
+    s.y0 = 0.0
+    s.ys = 0.0
+    s.cp = false
+    s.trig = example.rack.dsp.Schmitt.new()
+    s.pulse = example.rack.dsp.TrigPulse.new()
+    s.disp_mode = 0u8
+    // Catalogue defaults (RISE 30, FALL 55, TIME unpatched, CURVE 0) so that `display()` is
+    // right before the first sample; `step` replaces them as soon as a value differs.
+    s.key_time = 0.0f32
+    s.set_rise(0.30f32)
+    s.set_fall(0.55f32)
+    s.set_curve(0.0f32)
+}
+
+/// T = clamp(0.001 · 10000^u · 2^(−V(time)), 0.0005, 60) seconds.
+priv fn stage_time(u: f32, v_time: f32) -> f64 {
+    let m = std.f64.exp2(-v_time.to_f64())
+    example.rack.dsp.clamp(0.001 * std.f64.pow(10000.0, u.to_f64()) * m, 0.0005, 60.0)
+}
+
+priv fn State.set_rise(mut s: State, u: f32) {
+    s.key_rise = u
+    s.tr = stage_time(u, s.key_time)
+    let n = s.tr * s.fs
+    s.inc_r = 1.0 / n
+    s.lin_r = 10.0 / n
+    s.exp_r = 1.0 - std.f64.exp(-3.0 / n)
+}
+
+priv fn State.set_fall(mut s: State, u: f32) {
+    s.key_fall = u
+    s.tf = stage_time(u, s.key_time)
+    let n = s.tf * s.fs
+    s.inc_f = 1.0 / n
+    s.lin_f = 10.0 / n
+    s.exp_f = 1.0 - std.f64.exp(-3.0 / n)
+}
+
+priv fn State.set_curve(mut s: State, panel: f32) {
+    s.key_curve = panel
+    s.k = 6.0 * panel.to_f64() / 100.0
+    s.k_norm = if std.f64.abs(s.k) < 0.001 { 1.0 } else { 1.0 / (1.0 - std.f64.exp(-s.k)) }
+}
+
+/// shape(p, k) of S10 with the cached normalisation.
+priv fn State.shape(s: State, p: f64) -> f64 {
+    if std.f64.abs(s.k) < 0.001 { return p }
+    (1.0 - std.f64.exp(-s.k * p)) * s.k_norm
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Times
+    let u_rise = io.u[example.rack.tables.SU_K_RISE]
+    let u_fall = io.u[example.rack.tables.SU_K_FALL]
+    let v_time = io.v[example.rack.tables.SU_IN_TIME]
+    if v_time != s.key_time {
+        s.key_time = v_time
+        s.set_rise(u_rise)
+        s.set_fall(u_fall)
+    } else {
+        if u_rise != s.key_rise { s.set_rise(u_rise) }
+        if u_fall != s.key_fall { s.set_fall(u_fall) }
+    }
+    let curve = io.k[example.rack.tables.SU_K_CURVE]
+    if curve != s.key_curve { s.set_curve(curve) }
+
+    // 2. Mode
+    let v_in = io.v[example.rack.tables.SU_IN_IN].to_f64()
+    let now = io.patched(example.rack.tables.SU_IN_IN)
+    if now && !s.sm {
+        s.ys = v_in
+    }
+    if s.sm && !now {
+        s.st = ST_IDLE
+        s.y = 0.0
+        s.cp = false
+    }
+    s.sm = now
+
+    let tg = s.trig.update(io.v[example.rack.tables.SU_IN_TRIG].to_f64())
+    let lv = io.u[example.rack.tables.SU_K_LEVEL].to_f64()
+    let of = 5.0 * io.k[example.rack.tables.SU_K_OFFSET].to_f64() / 100.0
+    let cy = io.on(example.rack.tables.SU_K_CYC)
+
+    if s.sm {
+        // 3. Slew mode
+        let e = v_in - s.ys
+        let rising = e > 0.0
+        let cs = std.f64.abs(s.key_curve.to_f64()) / 100.0
+        let step_v = if rising { s.lin_r } else { s.lin_f }
+        let ae = std.f64.abs(e)
+        let mag = if ae < step_v { ae } else { step_v }
+        let dl = if e > 0.0 { mag } else if e < 0.0 { -mag } else { 0.0 }
+        let de = e * (if rising { s.exp_r } else { s.exp_f })
+        s.ys = s.ys + (1.0 - cs) * dl + cs * de
+        let out = lv * s.ys + of
+        io.o[example.rack.tables.SU_OUT_OUT] = out.to_f32()
+        io.o[example.rack.tables.SU_OUT_END] = if std.f64.abs(v_in - s.ys) < 0.001 { 10.0f32 } else { 0.0f32 }
+        io.trace[0] = out.to_f32()
+        s.disp_mode = 2u8
+        return
+    }
+
+    // 4. Function mode
+    if s.st == ST_IDLE && (tg || (cy && !s.cp)) {
+        s.st = ST_RISE
+        s.p = 0.0
+        s.y0 = s.y
+    } else if s.st == ST_FALL && tg {
+        s.st = ST_RISE
+        s.p = 0.0
+        s.y0 = s.y
+    }
+    s.cp = cy
+    if s.st == ST_RISE {
+        s.p = s.p + s.inc_r
+        if s.p >= 1.0 {
+            s.y = 1.0
+            s.st = ST_FALL
+            s.p = 0.0
+        } else {
+            s.y = s.y0 + (1.0 - s.y0) * s.shape(s.p)
+        }
+    } else if s.st == ST_FALL {
+        s.p = s.p + s.inc_f
+        if s.p >= 1.0 {
+            s.y = 0.0
+            s.pulse.fire(s.fs)
+            s.p = 0.0
+            if cy {
+                s.st = ST_RISE
+                s.y0 = 0.0
+            } else {
+                s.st = ST_IDLE
+            }
+        } else {
+            s.y = 1.0 - s.shape(s.p)
+        }
+    } else {
+        s.y = 0.0
+    }
+    let out = 10.0 * lv * s.y + of
+    io.o[example.rack.tables.SU_OUT_OUT] = out.to_f32()
+    io.o[example.rack.tables.SU_OUT_END] = s.pulse.step().to_f32()
+    io.trace[0] = out.to_f32()
+    s.disp_mode = if cy { 1u8 } else { 0u8 }
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    let window = example.rack.dsp.clamp(2.0 * (s.tr + s.tf), 0.02, 2.0)
+    if s.sm {
+        return [2.0f32, window.to_f32(), 0.0f32, s.ys.to_f32()]
+    }
+    [s.disp_mode.to_f32(), window.to_f32(), s.st.to_f32(), s.y.to_f32()]
+}

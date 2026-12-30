@@ -1,0 +1,493 @@
+namespace example.rack.mod_mh_tests
+
+// MOD HUB (PACEMAKER) against docs/design/rack/modules-extended.md § PACEMAKER.
+
+priv const MH: u64 = example.rack.tables.M_MH
+priv const R1: u64 = example.rack.tables.MH_K_R1
+priv const S1: u64 = example.rack.tables.MH_K_S1
+priv const CLK: u64 = example.rack.tables.MH_IN_CLK
+priv const RST: u64 = example.rack.tables.MH_IN_RST
+priv const HOLD: u64 = example.rack.tables.MH_IN_HOLD
+priv const RATE: u64 = example.rack.tables.MH_IN_RATE
+priv const O1: u64 = example.rack.tables.MH_OUT_O1
+
+/// Cycles per clock of the eight RATIO positions "/8 /4 /2 x1 x2 x3 x4 x8" (written out again).
+priv const RATIOS: [f64; 8] = [0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 8.0]
+/// Clock period of the tests, samples.
+priv const P: u64 = 1000u64
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn sine(phase: f64) -> f64 {
+    5.0 * std.f64.sin(example.rack.dsp.TAU * example.rack.dsp.frac(phase))
+}
+
+/// CLOCK patched (low); all four outputs sine at ratio index `ratio`.
+priv fn sine_io(ratio: u64) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(MH)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.set_k(mut io, MH, R1 + i, ratio.to_f32())
+        example.rack.testkit.set_k(mut io, MH, S1 + i, 0.0f32)
+        i = i + 1u64
+    }
+    io
+}
+
+/// `n` samples of one clock period: the first of them is the rising edge.
+priv fn period(mut s: example.rack.mod_mh.State, mut io: example.rack.engine.Io, n: u64) {
+    let j = 0u64
+    while j < n {
+        io.v[CLK] = if j < 10u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        j = j + 1u64
+    }
+}
+
+/// Runs `clocks` full periods of P samples (so the module is locked, with n = clocks mod 32).
+priv fn lock(mut s: example.rack.mod_mh.State, mut io: example.rack.engine.Io, clocks: u64) {
+    let c = 0u64
+    while c < clocks {
+        period(mut s, mut io, P)
+        c = c + 1u64
+    }
+}
+
+test "mh_every_ratio_is_phase_locked_to_the_clock_over_the_32_clock_wrap" {
+    let pass = 0u64
+    while pass < 2u64 {
+        let s = example.rack.mod_mh.State.new(48000.0)
+        let io = sine_io(0u64)
+        let i = 0u64
+        while i < 4u64 {
+            example.rack.testkit.set_k(mut io, MH, R1 + i, (pass * 4u64 + i).to_f32())
+            i = i + 1u64
+        }
+        // edge e (1-based) sets the master position to M = e mod 32 exactly; between edges it
+        // rises by 1 / P per sample (P measured from the second edge on)
+        let e = 1u64
+        while e <= 70u64 {
+            let j = 0u64
+            while j < P {
+                io.v[CLK] = if j < 500u64 { 10.0f32 } else { 0.0f32 }
+                s.step(mut io)
+                if e >= 2u64 {
+                    let m = (e % 32u64).to_f64() + j.to_f64() / P.to_f64()
+                    i = 0u64
+                    while i < 4u64 {
+                        assert near(io.o[O1 + i], sine(m * RATIOS[pass * 4u64 + i]), 1.0e-4)
+                        assert io.trace[i] == io.o[O1 + i]
+                        i = i + 1u64
+                    }
+                    if j == 0u64 { assert s.psi == 0.0 && s.n.to_u64() == e % 32u64 }
+                }
+                j = j + 1u64
+            }
+            e = e + 1u64
+        }
+        assert example.rack.testkit.approx(s.display()[3].to_f64(), 1000.0, 1.0e-6)
+        pass = pass + 1u64
+    }
+}
+
+test "mh_default_ratios_are_div4_div2_x1_x3" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = example.rack.testkit.default_io(MH)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.set_k(mut io, MH, S1 + i, 0.0f32)
+        i = i + 1u64
+    }
+    lock(mut s, mut io, 5u64)
+    period(mut s, mut io, 251u64)                                // the 6th edge and 250 samples: M = 6.25
+    assert near(io.o[O1], sine(6.25 * 0.25), 1.0e-4)
+    assert near(io.o[O1 + 1u64], sine(6.25 * 0.5), 1.0e-4)
+    assert near(io.o[O1 + 2u64], 5.0, 1.0e-4)                    // x1: a quarter cycle after the edge
+    assert near(io.o[O1 + 3u64], -5.0, 1.0e-4)                   // x3: three quarters of a cycle
+}
+
+test "mh_shapes_morph_sine_triangle_saw_square" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(3u64)                                       // x1 on all four outputs
+    example.rack.testkit.set_k(mut io, MH, S1 + 1u64, 33.33333f32)
+    example.rack.testkit.set_k(mut io, MH, S1 + 2u64, 66.66667f32)
+    example.rack.testkit.set_k(mut io, MH, S1 + 3u64, 100.0f32)
+    lock(mut s, mut io, 3u64)
+    // X5 limits the shape position to 2.999, so SHAPE 100 is 99.9 % square + 0.1 % saw:
+    // 5 · (±0.999 + 0.001 · (1 − 2q))
+    // phase 0.1: sine 5·sin(36°), triangle 1 − 4·|0.35 − 0.5| = 0.4, falling saw 0.8, square +1
+    period(mut s, mut io, 101u64)
+    assert near(io.o[O1], 2.93893, 1.0e-3)
+    assert near(io.o[O1 + 1u64], 2.0, 1.0e-3)
+    assert near(io.o[O1 + 2u64], 4.0, 1.0e-3)
+    assert near(io.o[O1 + 3u64], 5.0 * (0.999 + 0.001 * 0.8), 1.0e-4)
+    // phase 0.25: all peaks but the saw
+    lock(mut s, mut io, 1u64)
+    period(mut s, mut io, 251u64)
+    assert near(io.o[O1], 5.0, 1.0e-3) && near(io.o[O1 + 1u64], 5.0, 1.0e-3)
+    assert near(io.o[O1 + 2u64], 2.5, 1.0e-3) && near(io.o[O1 + 3u64], 4.9975, 1.0e-4)
+    // phase 0.75
+    lock(mut s, mut io, 1u64)
+    period(mut s, mut io, 751u64)
+    assert near(io.o[O1], -5.0, 1.0e-3) && near(io.o[O1 + 1u64], -5.0, 1.0e-3)
+    assert near(io.o[O1 + 2u64], -2.5, 1.0e-3) && near(io.o[O1 + 3u64], -4.9975, 1.0e-4)
+    // halfway shapes are linear cross-fades of the two neighbours:
+    // 16.67 = (sine + triangle) / 2, 50 = (triangle + saw) / 2, 83.33 = (saw + square) / 2
+    example.rack.testkit.set_k(mut io, MH, S1, 16.666667f32)
+    example.rack.testkit.set_k(mut io, MH, S1 + 1u64, 50.0f32)
+    example.rack.testkit.set_k(mut io, MH, S1 + 2u64, 83.333333f32)
+    lock(mut s, mut io, 1u64)
+    period(mut s, mut io, 101u64)                                // phase 0.1
+    assert near(io.o[O1], 0.5 * 2.93893 + 0.5 * 2.0, 1.0e-3)
+    assert near(io.o[O1 + 1u64], 0.5 * 2.0 + 0.5 * 4.0, 1.0e-3)
+    assert near(io.o[O1 + 2u64], 0.5 * 4.0 + 0.5 * 5.0, 1.0e-3)
+    lock(mut s, mut io, 1u64)
+    period(mut s, mut io, 751u64)                                // phase 0.75
+    assert near(io.o[O1 + 1u64], 0.5 * -5.0 + 0.5 * -2.5, 1.0e-3)
+    assert near(io.o[O1 + 2u64], 0.5 * -2.5 + 0.5 * -5.0, 1.0e-3)
+    // the square is high for the first half of the cycle and low for the second, the saw falls
+    lock(mut s, mut io, 1u64)
+    let j = 0u64
+    while j < P {
+        io.v[CLK] = if j < 10u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        if j < 499u64 { assert io.o[O1 + 3u64] > 4.994f32 && io.o[O1 + 3u64] <= 5.0f32 }
+        if j > 500u64 { assert io.o[O1 + 3u64] < -4.994f32 && io.o[O1 + 3u64] >= -5.0f32 }
+        // OUT 3 (SHAPE 83.33) is half falling saw (+1 … −1 over the cycle), half square
+        if j != 500u64 {
+            let q = j.to_f64() / P.to_f64()
+            assert near(io.o[O1 + 2u64], 2.5 * (1.0 - 2.0 * q) + (if j < 500u64 { 2.5 } else { -2.5 }), 1.0e-3)
+        }
+        j = j + 1u64
+    }
+}
+
+test "mh_clock_patched_but_not_running_uses_half_a_second_and_waits_at_the_period_end" {
+    let fs = 48000.0
+    let s = example.rack.mod_mh.State.new(fs)
+    let io = sine_io(3u64)                                       // x1 …
+    example.rack.testkit.set_k(mut io, MH, R1 + 1u64, 1.0f32)   // … and /4 on OUT 2
+    assert s.meter.p == 24000.0                                  // P0 = round(0.5 · fs)
+    // ψ rises by 1 / 24000 per sample: after k samples OUT 1 = 5 · sin(2π · k / 24000)
+    let k = 1u64
+    while k <= 24000u64 {
+        s.step(mut io)
+        if k % 100u64 == 0u64 { assert near(io.o[O1], sine(k.to_f64() / 24000.0), 1.0e-3) }
+        k = k + 1u64
+    }
+    assert near(io.o[O1 + 1u64], 5.0, 1.0e-3)                    // /4 at M = 1: a quarter cycle
+    assert s.display()[3] == 24000.0f32
+    // the period is over and no edge came: the position waits at M = 1 (R · m cycles done)
+    k = 0u64
+    while k < 5000u64 {
+        s.step(mut io)
+        assert s.psi == 1.0 && s.n == 0u32
+        assert near(io.o[O1], 0.0, 1.0e-3) && near(io.o[O1 + 1u64], 5.0, 1.0e-3)
+        k = k + 1u64
+    }
+    // the first period after the first edge still uses 0.5 s; from the second edge on the measured period
+    period(mut s, mut io, 600u64)
+    assert s.n == 1u32 && example.rack.testkit.approx(s.psi, 599.0 / 24000.0, 1.0e-9)
+    period(mut s, mut io, 301u64)
+    assert s.n == 2u32 && example.rack.testkit.approx(s.psi, 0.5, 1.0e-9)
+    assert s.display()[3] == 600.0f32
+}
+
+test "mh_late_edge_pauses_at_the_period_end_without_a_jump" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(1u64)                                       // /4 on all outputs
+    lock(mut s, mut io, 5u64)                                    // n = 5, P = 1000
+    // a late edge: period 6 lasts 1500 samples. After 1000 the position waits at M = 7.
+    period(mut s, mut io, P)
+    assert s.n == 6u32 && example.rack.testkit.approx(s.psi, 0.999, 1.0e-9)
+    let k = 0u64
+    while k < 500u64 {
+        io.v[CLK] = 0.0f32
+        s.step(mut io)
+        assert s.psi == 1.0 && s.n == 6u32
+        assert near(io.o[O1], -5.0, 1.0e-4)                      // /4 at M = 7: three quarters of a cycle
+        k = k + 1u64
+    }
+    // the edge arrives: M = 7 exactly, the same position → no jump
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    assert s.n == 7u32 && s.psi == 0.0
+    assert near(io.o[O1], -5.0, 1.0e-4)
+    // the new period (1500 samples) is used from here on: 750 samples later M = 7.5
+    assert s.display()[3] == 1500.0f32
+    k = 0u64
+    while k < 750u64 {
+        io.v[CLK] = 0.0f32
+        s.step(mut io)
+        k = k + 1u64
+    }
+    assert example.rack.testkit.approx(s.psi, 0.5, 1.0e-9)
+    assert near(io.o[O1], sine(7.5 * 0.25), 1.0e-4)
+}
+
+test "mh_early_edge_jumps_to_the_next_integer_position" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(3u64)                                       // x1
+    lock(mut s, mut io, 4u64)
+    period(mut s, mut io, 400u64)                                // the 5th edge and 399 samples: M = 5.399
+    assert s.n == 5u32 && example.rack.testkit.approx(s.psi, 0.399, 1.0e-9)
+    assert near(io.o[O1], sine(5.399), 1.0e-4)
+    // the next edge comes 600 samples early
+    io.v[CLK] = 10.0f32
+    s.step(mut io)
+    assert s.n == 6u32 && s.psi == 0.0
+    assert near(io.o[O1], 0.0, 1.0e-4)                           // the outputs step by the skipped phase
+    assert s.display()[3] == 400.0f32 && s.display()[0] == 6.0f32
+}
+
+test "mh_reset_sets_the_phase_to_0_and_owns_a_clock_edge_within_1_ms" {
+    // N_trig = 48: the reset guard blocks clock edges up to 47 samples after the reset
+    let delays: [u64; 4] = [0u64, 20u64, 47u64, 48u64]
+    let k = 0u64
+    while k < 4u64 {
+        let s = example.rack.mod_mh.State.new(48000.0)
+        let io = sine_io(3u64)
+        example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+        lock(mut s, mut io, 9u64)
+        period(mut s, mut io, 300u64)                            // M = 10.299
+        assert s.n == 10u32
+        // reset edge, then a clock edge `delays[k]` samples later (0 = the same sample)
+        let d = 0u64
+        while d <= delays[k] {
+            io.v[RST] = 10.0f32
+            io.v[CLK] = if d == delays[k] { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            if d == 0u64 && delays[k] > 0u64 {
+                // the phase of all four outputs is 0 in the sample of the reset
+                assert s.n == 0u32 && s.psi == 0.0 && s.display()[0] == 0.0f32
+                let i = 0u64
+                while i < 4u64 {
+                    assert io.o[O1 + i] == 0.0f32
+                    i = i + 1u64
+                }
+            }
+            d = d + 1u64
+        }
+        if delays[k] < 48u64 {
+            // the clock of the reset: n stays 0
+            assert s.n == 0u32
+            if delays[k] == 0u64 { assert s.psi == 0.0 }
+        } else {
+            // 1 ms later it is the next clock
+            assert s.n == 1u32 && s.psi == 0.0
+        }
+        k = k + 1u64
+    }
+}
+
+test "mh_hold_freezes_the_outputs_while_the_phases_keep_running" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(3u64)
+    example.rack.testkit.set_k(mut io, MH, R1 + 1u64, 5.0f32)   // OUT 2 at x3
+    example.rack.testkit.patch_in(mut io, HOLD, 0.0f32)
+    example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+    lock(mut s, mut io, 3u64)
+    period(mut s, mut io, 200u64)
+    let y1 = io.o[O1]
+    let y2 = io.o[O1 + 1u64]
+    assert near(y1, sine(4.199), 1.0e-4) && near(y2, sine(3.0 * 4.199), 1.0e-4)
+    // HOLD high (above 2.0 V): the outputs keep their voltages, ψ and n go on
+    let j = 200u64
+    while j < 2700u64 {
+        io.v[HOLD] = 5.0f32
+        io.v[CLK] = if j % P < 10u64 { 10.0f32 } else { 0.0f32 }
+        s.step(mut io)
+        assert io.o[O1] == y1 && io.o[O1 + 1u64] == y2
+        j = j + 1u64
+    }
+    assert s.n == 6u32 && example.rack.testkit.approx(s.psi, 0.699, 1.0e-9)
+    assert s.display()[2] == 1.0f32
+    // RESET during HOLD resets the phases but not the held voltages
+    io.v[RST] = 10.0f32
+    s.step(mut io)
+    assert s.n == 0u32 && s.psi == 0.0 && io.o[O1] == y1
+    io.v[RST] = 0.0f32
+    // release (below 1.0 V): the outputs rejoin the clock position
+    io.v[HOLD] = 0.5f32
+    s.step(mut io)
+    assert near(io.o[O1], sine(0.001), 1.0e-4) && near(io.o[O1 + 1u64], sine(0.003), 1.0e-4)
+    assert s.display()[2] == 0.0f32
+}
+
+test "mh_rate_multiplies_all_ratios_by_a_power_of_two" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(3u64)
+    example.rack.testkit.set_k(mut io, MH, R1 + 1u64, 0.0f32)   // OUT 2 at /8
+    example.rack.testkit.patch_in(mut io, RATE, 0.0f32)
+    lock(mut s, mut io, 2u64)
+    // −5 V ×1/4, −2.5 V ×1/2, 0 V ×1, +2.5 V ×2, +5 V ×4; beyond ±5 V the voltage is limited
+    let volts: [f32; 7] = [-12.0f32, -5.0f32, -2.5f32, 0.0f32, 2.5f32, 5.0f32, 12.0f32]
+    let mult: [f64; 7] = [0.25, 0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    let c = 0u64
+    while c < 7u64 {
+        io.v[RATE] = volts[c]
+        lock(mut s, mut io, 1u64)
+        period(mut s, mut io, 131u64)                            // M = n + 0.13
+        let m = s.n.to_f64() + 0.13
+        // the phase is recomputed from M, so the output stays aligned with the clock
+        assert near(io.o[O1], sine(m * mult[c]), 1.0e-4)
+        assert near(io.o[O1 + 1u64], sine(m * 0.125 * mult[c]), 1.0e-4)
+        assert s.display()[1].to_f64() == std.f64.log2(mult[c])
+        lock(mut s, mut io, 1u64)
+        c = c + 1u64
+    }
+}
+
+test "mh_rate_steps_have_hysteresis_of_0_55_steps" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(3u64)
+    example.rack.testkit.patch_in(mut io, RATE, 0.0f32)
+    // volts → exponent, in order: the exponent changes only when the voltage is more than
+    // 0.55 steps (1.375 V) away from the current step
+    let volts: [f32; 12] = [1.3f32, 1.4f32, 1.2f32, 1.15f32, 1.1f32, -1.3f32, -1.4f32, -3.8f32, -3.9f32, -3.7f32, 5.0f32, 3.7f32]
+    let want: [i32; 12] = [0i32, 1i32, 1i32, 1i32, 0i32, 0i32, -1i32, -1i32, -2i32, -2i32, 2i32, 2i32]
+    let c = 0u64
+    while c < 12u64 {
+        io.v[RATE] = volts[c]
+        s.step(mut io)
+        assert s.k == want[c]
+        c = c + 1u64
+    }
+    // 3.6 V is 0.56 steps below step 2 → round(1.44) = 1
+    io.v[RATE] = 3.6f32
+    s.step(mut io)
+    assert s.k == 1i32
+    // unpatched RATE reads 0 V
+    io.in_mask = 1u32 << CLK.to_u32()
+    io.v[RATE] = 0.0f32
+    s.step(mut io)
+    assert s.k == 0i32
+}
+
+test "mh_without_a_clock_it_free_runs_at_one_period_per_quarter_note" {
+    let fs = 48000.0
+    let s = example.rack.mod_mh.State.new(fs)
+    let io = example.rack.testkit.default_io(MH)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.set_k(mut io, MH, R1 + i, 3.0f32)
+        example.rack.testkit.set_k(mut io, MH, S1 + i, 0.0f32)
+        i = i + 1u64
+    }
+    // transport stopped, never run: TEMPO default 96 bpm → 60 / 96 s = 30000 samples per period
+    assert example.rack.testkit.approx(s.display()[3].to_f64(), 30000.0, 0.01)
+    let k = 1u64
+    while k <= 30010u64 {
+        s.step(mut io)
+        if k == 7500u64 { assert near(io.o[O1], 5.0, 1.0e-4) }
+        if k == 22500u64 { assert near(io.o[O1], -5.0, 1.0e-4) }
+        if k == 29990u64 { assert s.n == 0u32 }
+        k = k + 1u64
+    }
+    assert s.n == 1u32
+
+    // the internal clock follows io.bpm: 120 bpm → 24000 samples per period
+    let bpms: [f64; 3] = [120.0, 200.0, 40.0]
+    let c = 0u64
+    while c < 3u64 {
+        let period_n = 60.0 * fs / bpms[c]
+        s.reset(1u32)
+        io.run = true
+        io.bpm = bpms[c].to_f32()
+        let steps = (4.0 * period_n).to_u64() + 20u64
+        k = 0u64
+        while k < steps {
+            s.step(mut io)
+            k = k + 1u64
+        }
+        assert s.n == 4u32 && s.psi < 0.01
+        assert example.rack.testkit.approx(s.display()[3].to_f64(), period_n, 0.01)
+        // RESET sets the phase also when free-running
+        example.rack.testkit.patch_in(mut io, RST, 10.0f32)
+        s.step(mut io)
+        assert s.n == 0u32 && s.psi == 0.0
+        io.in_mask = 0u32
+        io.v[RST] = 0.0f32
+        s.step(mut io)                                           // (RESET reads low again)
+        c = c + 1u64
+    }
+    // the transport stops: the clock keeps following TEMPO (150 bpm → 19200 samples)
+    io.run = false
+    io.bpm = 150.0f32
+    k = 0u64
+    while k < 100u64 {
+        s.step(mut io)
+        k = k + 1u64
+    }
+    assert example.rack.testkit.approx(s.display()[3].to_f64(), 19200.0, 0.01)
+}
+
+test "mh_slowest_output_is_continuous_across_the_32_clock_wrap" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = sine_io(0u64)                                       // /8 …
+    example.rack.testkit.patch_in(mut io, RATE, -5.0f32)        // … × 1/4: one cycle per 32 clocks
+    lock(mut s, mut io, 2u64)
+    let prev = io.o[O1]
+    let lo = 0.0f32
+    let hi = 0.0f32
+    let wraps = 0u32
+    let last_n = s.n
+    let c = 0u64
+    while c < 70u64 {
+        let j = 0u64
+        while j < P {
+            io.v[CLK] = if j < 10u64 { 10.0f32 } else { 0.0f32 }
+            s.step(mut io)
+            // one cycle in 32000 samples: at most 5 · 2π / 32000 = 0.00098 V per sample
+            assert std.f32.abs(io.o[O1] - prev) < 0.00099f32
+            prev = io.o[O1]
+            if io.o[O1] < lo { lo = io.o[O1] }
+            if io.o[O1] > hi { hi = io.o[O1] }
+            if s.n < last_n { wraps = wraps + 1u32 }
+            last_n = s.n
+            j = j + 1u64
+        }
+        c = c + 1u64
+    }
+    assert wraps == 2u32 && s.n == 8u32                          // 72 clocks = 2 · 32 + 8
+    assert lo < -4.999f32 && hi > 4.999f32 && lo >= -5.0f32 && hi <= 5.0f32
+}
+
+test "mh_reset_restores_the_initial_state_and_extremes_stay_inside_5_v" {
+    let s = example.rack.mod_mh.State.new(48000.0)
+    let io = example.rack.testkit.default_io(MH)
+    example.rack.testkit.patch_in(mut io, CLK, 0.0f32)
+    example.rack.testkit.patch_in(mut io, RST, 0.0f32)
+    example.rack.testkit.patch_in(mut io, HOLD, 0.0f32)
+    example.rack.testkit.patch_in(mut io, RATE, 12.0f32)
+    let i = 0u64
+    while i < 4u64 {
+        example.rack.testkit.set_k(mut io, MH, R1 + i, 7.0f32)  // x8 × 4 = 32 cycles per clock
+        example.rack.testkit.set_k(mut io, MH, S1 + i, (33u64 * i).to_f32())
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < 40000u64 {
+        // a clock at fs / 2, then slower; wild reset and hold
+        io.v[CLK] = if k < 2000u64 { if k % 2u64 == 0u64 { 10.0f32 } else { 0.0f32 } } else { if k % 37u64 < 5u64 { 10.0f32 } else { 0.0f32 } }
+        io.v[RST] = (12.0 * std.f64.sin(k.to_f64() * 0.003)).to_f32()
+        io.v[HOLD] = (12.0 * std.f64.sin(k.to_f64() * 0.0171)).to_f32()
+        s.step(mut io)
+        i = 0u64
+        while i < 4u64 {
+            assert example.rack.testkit.is_finite(io.o[O1 + i]) && std.f32.abs(io.o[O1 + i]) <= 5.0f32
+            i = i + 1u64
+        }
+        assert s.psi >= 0.0 && s.psi <= 1.0 && s.n < 32u32
+        k = k + 1u64
+    }
+    assert s.k == 2i32
+    s.reset(1u32)
+    assert s.n == 0u32 && s.psi == 0.0 && s.k == 0i32 && s.rg == 0u32
+    assert s.y[0] == 0.0 && s.y[3] == 0.0 && s.display()[0] == 0.0f32
+    assert s.meter.p == 24000.0 && !s.meter.measured()
+}

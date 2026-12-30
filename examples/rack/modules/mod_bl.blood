@@ -1,0 +1,419 @@
+// DISPLAY mod=bl: d0=mode, enum, 0 PLATE / 1 HALL / 2 VOID; d1=frozen fz, 0 or 1; d2=decay time T60 of the current DECAY setting and CV, seconds, 0.3 … 120; d3=network input gain ig, 0 (frozen) … 1; trace0=O(bl.outl) in volts, draw ±5 V full height over the last 0.1 s; text T1="PLATE" if d0=0, "HALL" if d0=1, "VOID" if d0=2; T2=none
+namespace example.rack.mod_bl
+
+// REVERB (BLEED) · plate shimmer reverb
+// Stereo reverb with an octave-up shimmer.
+//
+// Spec: docs/design/rack/modules-core.md § BLEED (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_bl_tests.blood`.
+//
+//   controls  BL_K_SIZE   knob 0..100    delay-length scale 0.3 + 0.7 · u
+//             BL_K_DECAY  knob 0..100    T60 = Tmin · (Tmax / Tmin)^dc
+//             BL_K_SHIM   knob 0..100    share of the feedback of lines 0 and 4 replaced by its octave-up copy
+//             BL_K_DAMP   knob 0..100    feedback low-pass 16000 Hz · 32^(−u)
+//             BL_K_PRE    knob 0..100    pre-delay 0.25 s · u
+//             BL_K_MIX    knob 0..100 %  dry/wet per channel
+//             BL_K_MODE   selector       PLATE, HALL, VOID
+//   inputs    BL_IN_INL, BL_IN_INR (normalled to each other), BL_IN_DEC (dc = clamp(u + V/10, 0, 1)),
+//             BL_IN_FRZ (tail held while high)
+//   outputs   BL_OUT_OUTL, BL_OUT_OUTR
+//   traces    io.trace[0] = O(bl.outl)
+//
+// Readings of the spec that are not spelled out there:
+//   - A delay of d samples always means x(n − d), with reads before the write of the sample
+//     (S6, normative). That is also used where a step names the write first (pre-delay, pitch
+//     shifter): PRE DLY at 0 is a one-sample delay, and the pitch-shifter taps are
+//     W · fs · (1 − ψ_t) + 2 samples behind the input of the current sample.
+//   - `len_i` starts at the targets of the first sample after a reset (reset has no control values).
+//   - The diffuser buffers are exactly as long as their delay, so the write position is the
+//     oldest sample.
+//   - FREEZE: step 10 keeps sat(·, 12) in the loop, as written. The held tail therefore loses a
+//     little level per pass at high amplitudes (0.2 % at 1 V, 6 % at 5 V) and settles; it does not
+//     circulate strictly "without loss" as the Edge cases section says.
+//
+// Efficiency (results identical to the per-sample formulas up to rounding):
+//   - The eight line LFOs sin(2π · ph_i) are rotating phasors (4 multiplications each) instead of
+//     eight sin() calls. They start at ph_i = i / 8 and advance before use, as step 5 says.
+//   - Both pitch shifters have the same phase ψ, so one ψ and one cosine serve both
+//     (gain_1 = 0.5 − 0.5 · cos(2π · (ψ + 0.5)) = 0.5 + 0.5 · cos(2π · ψ)).
+//   - T60, the damping coefficient and the line gains g_i are recomputed only when DECAY (knob or
+//     CV), the mode, DAMP or a smoothed length changes.
+
+pub const DIFF_MS_L: [f64; 4] = [4.77, 3.59, 12.73, 9.31]
+pub const DIFF_MS_R: [f64; 4] = [5.03, 3.89, 11.87, 9.79]
+pub const DIFF_C: f64 = 0.625
+/// FDN lengths in ms, lines 0 … 7, for PLATE, HALL, VOID.
+pub const FDN_MS: [f64; 24] = [
+    21.3, 25.7, 29.9, 33.1, 37.9, 41.3, 44.9, 49.7,
+    43.7, 53.1, 61.3, 71.9, 79.3, 88.7, 97.1, 107.9,
+    97.3, 113.9, 131.7, 149.3, 167.9, 181.1, 199.3, 223.7,
+]
+pub const T60_MIN: [f64; 3] = [0.3, 0.6, 2.0]
+pub const T60_MAX: [f64; 3] = [12.0, 30.0, 120.0]
+/// Modulation depth in ms (peak).
+pub const MOD_DEPTH_MS: [f64; 3] = [0.08, 0.25, 0.90]
+pub const SIGN_L: [f64; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+pub const SIGN_R: [f64; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]
+/// Pitch shifter window W in seconds.
+pub const PS_WINDOW: f64 = 0.060
+/// −3 · ln(10) / 1000: g_i = exp(G_K · len_i / T60) = 10^(−3 · (len_i / 1000) / T60).
+priv const G_K: f64 = -0.006907755278982137
+
+pub struct State {
+    pub fs: f64
+    pre_l: example.rack.dsp.Delay
+    pre_r: example.rack.dsp.Delay
+    // Diffusers: stages 0 … 3 left, 4 … 7 right, in one buffer.
+    diff: Vec<f32>
+    diff_off: [u64; 8]
+    /// Diffuser delays in samples.
+    pub diff_len: [u64; 8]
+    diff_w: [u64; 8]
+    // FDN: eight lines of `fdn_n` samples in one buffer, one shared write index.
+    fdn: Vec<f32>
+    fdn_n: u64
+    fdn_w: u64
+    /// Damping states lp_i.
+    pub lp: [f64; 8]
+    /// Smoothed line lengths len_i in ms.
+    pub len: [f64; 8]
+    len_seen: bool
+    // Line LFOs as phasors: (lfo_c, lfo_s) = (cos, sin)(2π · ph_i), rotated by (rot_c, rot_s) per sample.
+    lfo_c: [f64; 8]
+    pub lfo_s: [f64; 8]
+    rot_c: [f64; 8]
+    rot_s: [f64; 8]
+    // Pitch shifters of lines 0 and 4.
+    ps0: example.rack.dsp.Delay
+    ps4: example.rack.dsp.Delay
+    pub psi: f64
+    psi_inc: f64
+    ps_span: f64
+    /// Input gain `ig`.
+    pub ig: f64
+    frz: example.rack.dsp.Schmitt
+    a_ig: f64
+    a_len: f64
+    // Caches
+    key_dc: f64
+    key_mode: i32
+    /// T60 in seconds.
+    pub t60: f64
+    g_k: f64
+    g_dirty: bool
+    g_len: [f64; 8]
+    /// Line gains g_i (not frozen).
+    pub g: [f64; 8]
+    key_damp: f32
+    ad: f64
+    fz: bool
+}
+
+priv fn diffuser_samples(ms: f64, fs: f64) -> u64 {
+    let n = example.rack.dsp.round_away(ms * fs / 1000.0)
+    if n < 1.0 { 1u64 } else { n.to_u64() }
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    let fs = sample_rate
+    let off: [u64; 8] = [0u64; 8]
+    let dl: [u64; 8] = [0u64; 8]
+    let total = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        let ms = if i < 4u64 { DIFF_MS_L[i] } else { DIFF_MS_R[i - 4u64] }
+        dl[i] = diffuser_samples(ms, fs)
+        off[i] = total
+        total = total + dl[i]
+        i = i + 1u64
+    }
+    let fdn_n = std.f64.ceil(0.26 * fs).to_u64() + 4u64
+    let rc: [f64; 8] = [1.0; 8]
+    let rs: [f64; 8] = [0.0; 8]
+    i = 0u64
+    while i < 8u64 {
+        let w = example.rack.dsp.TAU * (0.10 + 0.07 * i.to_f64()) / fs
+        rc[i] = std.f64.cos(w)
+        rs[i] = std.f64.sin(w)
+        i = i + 1u64
+    }
+    let s = State {
+        fs
+        pre_l: example.rack.dsp.Delay.new(0.26, fs)
+        pre_r: example.rack.dsp.Delay.new(0.26, fs)
+        diff: Vec.filled<f32>(total, 0.0f32)
+        diff_off: off
+        diff_len: dl
+        diff_w: [0u64; 8]
+        fdn: Vec.filled<f32>(8u64 * fdn_n, 0.0f32)
+        fdn_n
+        fdn_w: 0u64
+        lp: [0.0; 8]
+        len: [0.0; 8]
+        len_seen: false
+        lfo_c: [1.0; 8]
+        lfo_s: [0.0; 8]
+        rot_c: rc
+        rot_s: rs
+        ps0: example.rack.dsp.Delay.new(0.1, fs)
+        ps4: example.rack.dsp.Delay.new(0.1, fs)
+        psi: 0.0
+        psi_inc: 1.0 / (PS_WINDOW * fs)
+        ps_span: PS_WINDOW * fs
+        ig: 1.0
+        frz: example.rack.dsp.Schmitt.new()
+        a_ig: example.rack.dsp.smooth_coeff(0.005, fs)
+        a_len: example.rack.dsp.smooth_coeff(0.05, fs)
+        key_dc: -1.0
+        key_mode: -1i32
+        t60: 1.0
+        g_k: 0.0
+        g_dirty: true
+        g_len: [-1.0; 8]
+        g: [0.0; 8]
+        key_damp: -1.0f32
+        ad: 1.0
+        fz: false
+    }
+    s.reset(1u32)
+    s
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.pre_l.clear()
+    s.pre_r.clear()
+    s.ps0.clear()
+    s.ps4.clear()
+    let n = s.diff.len()
+    let i = 0u64
+    while i < n {
+        s.diff[i] = 0.0f32
+        i = i + 1u64
+    }
+    n = s.fdn.len()
+    i = 0u64
+    while i < n {
+        s.fdn[i] = 0.0f32
+        i = i + 1u64
+    }
+    s.diff_w = [0u64; 8]
+    s.fdn_w = 0u64
+    s.lp = [0.0; 8]
+    s.len_seen = false
+    i = 0u64
+    while i < 8u64 {
+        let a = example.rack.dsp.TAU * i.to_f64() / 8.0
+        s.lfo_c[i] = std.f64.cos(a)
+        s.lfo_s[i] = std.f64.sin(a)
+        i = i + 1u64
+    }
+    s.psi = 0.0
+    s.ig = 1.0
+    s.frz = example.rack.dsp.Schmitt.new()
+    s.fz = false
+    // Catalogue defaults (PLATE, DECAY 60) so that `display()` is right before the first sample.
+    s.key_mode = 0i32
+    s.key_dc = 0.60f32.to_f64()
+    s.t60 = decay_time(s.key_dc, 0u64)
+    s.g_k = G_K / s.t60
+    s.g_dirty = true
+}
+
+/// T60 = Tmin · (Tmax / Tmin)^dc of mode `mode`.
+pub fn decay_time(dc: f64, mode: u64) -> f64 {
+    T60_MIN[mode] * std.f64.pow(T60_MAX[mode] / T60_MIN[mode], dc)
+}
+
+/// Step 8: f = H8 · e / sqrt(8), H1 = [1], H2n = [[Hn, Hn], [Hn, −Hn]] (three butterfly stages).
+pub fn hadamard8(e: [f64; 8]) -> [f64; 8] {
+    let a = e
+    let h = 1u64
+    while h < 8u64 {
+        let i = 0u64
+        while i < 8u64 {
+            let j = i
+            while j < i + h {
+                let x = a[j]
+                let y = a[j + h]
+                a[j] = x + y
+                a[j + h] = x - y
+                j = j + 1u64
+            }
+            i = i + 2u64 * h
+        }
+        h = h * 2u64
+    }
+    let k = 0u64
+    while k < 8u64 {
+        a[k] = a[k] * 0.35355339059327373
+        k = k + 1u64
+    }
+    a
+}
+
+/// One allpass diffuser stage (step 4): zo = read; out = −c · in + zo; write in + c · out.
+priv fn State.diffuse(mut s: State, stage: u64, x: f64) -> f64 {
+    let idx = s.diff_off[stage] + s.diff_w[stage]
+    let zo = s.diff[idx].to_f64()
+    let out = zo - DIFF_C * x
+    s.diff[idx] = (x + DIFF_C * out).to_f32()
+    let w = s.diff_w[stage] + 1u64
+    s.diff_w[stage] = if w >= s.diff_len[stage] { 0u64 } else { w }
+    out
+}
+
+/// FDN line `line`: the sample written j samples ago (1 ≤ j ≤ fdn_n).
+priv fn State.fdn_tap(s: State, line: u64, j: u64) -> f64 {
+    let n = s.fdn_n
+    let idx = if s.fdn_w >= j { s.fdn_w - j } else { s.fdn_w + n - j }
+    s.fdn[line * n + idx].to_f64()
+}
+
+/// Linear read (S6) of FDN line `line` at `delay` samples.
+priv fn State.fdn_read(s: State, line: u64, delay: f64) -> f64 {
+    let d = example.rack.dsp.clamp(delay, 1.0, (s.fdn_n - 1u64).to_f64())
+    let fl = std.f64.floor(d)
+    let t = d - fl
+    let iu = fl.to_u64()
+    (1.0 - t) * s.fdn_tap(line, iu) + t * s.fdn_tap(line, iu + 1u64)
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let fs = s.fs
+
+    // 1. Inputs with normalling
+    let xl = io.v[example.rack.tables.BL_IN_INL].to_f64()
+    let xr = io.v[example.rack.tables.BL_IN_INR].to_f64()
+    let has_l = io.patched(example.rack.tables.BL_IN_INL)
+    let has_r = io.patched(example.rack.tables.BL_IN_INR)
+    if has_l && !has_r {
+        xr = xl
+    } else if has_r && !has_l {
+        xl = xr
+    }
+
+    // 2. Freeze
+    let _ = s.frz.update(io.v[example.rack.tables.BL_IN_FRZ].to_f64())
+    let fz = s.frz.h
+    s.fz = fz
+    s.ig = s.ig + s.a_ig * ((if fz { 0.0 } else { 1.0 }) - s.ig)
+
+    // 3. Pre-delay
+    let pre = 0.25 * io.u[example.rack.tables.BL_K_PRE].to_f64() * fs
+    let pre_d = if pre > 1.0 { pre } else { 1.0 }
+    let pl = s.pre_l.read_linear(pre_d)
+    let pr = s.pre_r.read_linear(pre_d)
+    s.pre_l.write(xl)
+    s.pre_r.write(xr)
+
+    // 4. Diffusion
+    let dl = s.diffuse(3u64, s.diffuse(2u64, s.diffuse(1u64, s.diffuse(0u64, pl))))
+    let dr = s.diffuse(7u64, s.diffuse(6u64, s.diffuse(5u64, s.diffuse(4u64, pr))))
+
+    // Mode, decay time and damping coefficient (cached)
+    let mode_i = io.s(example.rack.tables.BL_K_MODE)
+    let mode = if mode_i < 0i32 { 0u64 } else if mode_i > 2i32 { 2u64 } else { mode_i.to_u64() }
+    let dc = example.rack.dsp.clamp(
+        io.u[example.rack.tables.BL_K_DECAY].to_f64() + io.v[example.rack.tables.BL_IN_DEC].to_f64() / 10.0,
+        0.0,
+        1.0,
+    )
+    if dc != s.key_dc || mode.to_i32() != s.key_mode {
+        s.key_dc = dc
+        s.key_mode = mode.to_i32()
+        s.t60 = decay_time(dc, mode)
+        s.g_k = G_K / s.t60
+        s.g_dirty = true
+    }
+    let u_damp = io.u[example.rack.tables.BL_K_DAMP]
+    if u_damp != s.key_damp {
+        s.key_damp = u_damp
+        let fd = 16000.0 * std.f64.pow(32.0, -u_damp.to_f64())
+        let fd_max = 0.45 * fs
+        s.ad = example.rack.dsp.lp1_coeff(if fd < fd_max { fd } else { fd_max }, fs)
+    }
+    let ad = if fz { 1.0 } else { s.ad }
+    let sz = 0.3 + 0.7 * io.u[example.rack.tables.BL_K_SIZE].to_f64()
+    let depth = MOD_DEPTH_MS[mode]
+    let ms_to_samples = fs / 1000.0
+    let dirty = s.g_dirty
+    let first = !s.len_seen
+
+    // 5. to 7. Line reads, damping, decay
+    let e: [f64; 8] = [0.0; 8]
+    let wl = 0.0
+    let wr = 0.0
+    let i = 0u64
+    while i < 8u64 {
+        let target = FDN_MS[mode * 8u64 + i] * sz
+        let len = if first { target } else { s.len[i] + s.a_len * (target - s.len[i]) }
+        s.len[i] = len
+        let c = s.lfo_c[i] * s.rot_c[i] - s.lfo_s[i] * s.rot_s[i]
+        let sn = s.lfo_s[i] * s.rot_c[i] + s.lfo_c[i] * s.rot_s[i]
+        s.lfo_c[i] = c
+        s.lfo_s[i] = sn
+        let d = (len + depth * sn) * ms_to_samples
+        let oi = s.fdn_read(i, if d > 1.0 { d } else { 1.0 })
+        s.lp[i] = s.lp[i] + ad * (oi - s.lp[i])
+        if dirty || len != s.g_len[i] {
+            s.g_len[i] = len
+            s.g[i] = std.f64.exp(s.g_k * len)
+        }
+        e[i] = if fz { s.lp[i] } else { s.g[i] * s.lp[i] }
+        wl = wl + SIGN_L[i] * oi
+        wr = wr + SIGN_R[i] * oi
+        i = i + 1u64
+    }
+    s.len_seen = true
+    s.g_dirty = false
+
+    // 8. Feedback matrix
+    let f = hadamard8(e)
+
+    // 9. Shimmer: pitch shifters on lines 0 and 4 (they run every sample)
+    s.psi = example.rack.dsp.frac(s.psi + s.psi_inc)
+    let psi1 = example.rack.dsp.frac(s.psi + 0.5)
+    let cg = 0.5 * std.f64.cos(example.rack.dsp.TAU * s.psi)
+    let g0 = 0.5 - cg
+    let g1 = 0.5 + cg
+    let d0 = s.ps_span * (1.0 - s.psi) + 2.0
+    let d1 = s.ps_span * (1.0 - psi1) + 2.0
+    let sh = if fz { 0.0 } else { io.u[example.rack.tables.BL_K_SHIM].to_f64() }
+    // Reads before the write (S6): a tap at delay d returns x(n − d).
+    let p0 = g0 * s.ps0.read_linear(d0) + g1 * s.ps0.read_linear(d1)
+    let p4 = g0 * s.ps4.read_linear(d0) + g1 * s.ps4.read_linear(d1)
+    s.ps0.write(f[0])
+    s.ps4.write(f[4])
+    f[0] = (1.0 - sh) * f[0] + sh * p0
+    f[4] = (1.0 - sh) * f[4] + sh * p4
+
+    // 10. Write
+    let inj_l = s.ig * 0.5 * dl
+    let inj_r = s.ig * 0.5 * dr
+    let n = s.fdn_n
+    i = 0u64
+    while i < 8u64 {
+        let inj = if (i & 1u64) == 0u64 { inj_l } else { inj_r }
+        s.fdn[i * n + s.fdn_w] = example.rack.dsp.sat(f[i] + inj, 12.0).to_f32()
+        i = i + 1u64
+    }
+    s.fdn_w = if s.fdn_w + 1u64 >= n { 0u64 } else { s.fdn_w + 1u64 }
+
+    // 11. and 12. Wet and outputs
+    let mx = io.u[example.rack.tables.BL_K_MIX].to_f64()
+    let out_l = (1.0 - mx) * xl + mx * 0.25 * wl
+    let out_r = (1.0 - mx) * xr + mx * 0.25 * wr
+    io.o[example.rack.tables.BL_OUT_OUTL] = out_l.to_f32()
+    io.o[example.rack.tables.BL_OUT_OUTR] = out_r.to_f32()
+    io.trace[0] = out_l.to_f32()
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [
+        (if s.key_mode < 0i32 { 0i32 } else { s.key_mode }).to_f32(),
+        if s.fz { 1.0f32 } else { 0.0f32 },
+        s.t60.to_f32(),
+        s.ig.to_f32(),
+    ]
+}

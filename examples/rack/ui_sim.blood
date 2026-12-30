@@ -1,0 +1,952 @@
+namespace example.rack.ui
+
+// Schematic signal model for the displays: a port of `calc()` in the mock-up
+// (docs/design/rack/ClassicRack.dc.html). For every output jack it produces one window of
+// 160 samples in −1 … +1 from the panel values and the cables alone, "enough to drive the
+// scope". It is not the DSP: it only gives the displays something truthful to show
+//   * before the audio thread has run (a freshly opened editor, an offline snapshot), and
+//   * for modules whose DSP does not export display data yet (`display_is_live`).
+// Once audio runs, the displays of live modules draw the recorded traces instead.
+//
+// One difference from the mock-up: its "test sine" mode (an unpatched input of the displayed
+// module reads a sine so that the display shows what the module does) leaks into the modules
+// upstream through its memo table; here it applies to the displayed module only.
+
+priv const SIM_N: u64 = 160u64
+priv const SIM_NF: f32 = 160.0f32
+priv const TAU: f32 = 6.2831853f32
+
+priv struct Sim {
+    /// The audio thread has written traces: live modules draw them instead of the model.
+    pub live: bool
+    /// Test-sine mode for the inputs of the module being computed.
+    pub tst: bool
+    /// Per output: 0 not computed, 1 being computed (a feedback cycle reads silence), 2 in `memo`.
+    pub state: Vec<u8>
+    pub memo: Vec<f32>
+}
+
+priv fn sim_new() -> Sim {
+    Sim {
+        live: false
+        tst: false
+        state: Vec.filled<u8>(example.rack.tables.OUT_COUNT, 0u8)
+        memo: Vec.filled<f32>(example.rack.tables.OUT_COUNT * SIM_N, 0.0f32)
+    }
+}
+
+/// Start of a frame: forgets every computed window.
+priv fn sim_begin(mut s: Sim, live: bool) {
+    s.live = live
+    s.tst = false
+    let i = 0u64
+    while i < s.state.len() {
+        s.state[i] = 0u8
+        i = i + 1u64
+    }
+}
+
+priv fn fr(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// The mock-up's hash noise: frac(sin(i · 12.9898) · 43758.5453) · 2 − 1.
+priv fn nz(i: u64) -> f32 {
+    let s = std.f64.sin(i.to_f64() * 12.9898) * 43758.5453
+    ((s - std.f64.floor(s)) * 2.0 - 1.0).to_f32()
+}
+
+priv fn clamp1(x: f32) -> f32 {
+    if x < -1.0f32 { -1.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+/// sine > triangle > saw > square morph, p and sh in 0 … 1.
+priv fn sim_lfo(p: f32, sh: f32) -> f32 {
+    let q = sh * 2.999f32
+    let n = std.f32.floor(q)
+    let f = q - n
+    let w0 = std.f32.sin(TAU * p)
+    let w1 = 1.0f32 - 4.0f32 * std.f32.abs(p - 0.5f32)
+    let w2 = 1.0f32 - 2.0f32 * p
+    let w3 = if p < 0.5f32 { 1.0f32 } else { -1.0f32 }
+    if n < 0.5f32 { return w0 * (1.0f32 - f) + w1 * f }
+    if n < 1.5f32 { return w1 * (1.0f32 - f) + w2 * f }
+    w2 * (1.0f32 - f) + w3 * f
+}
+
+/// The test sine: dr.time cycles across the window.
+priv fn sim_sine(ui: RackUiState) -> [f32; 160] {
+    let cycles = kv(ui, example.rack.tables.M_DR, example.rack.tables.DR_K_TIME)
+    let o = [0.0f32; 160]
+    let i = 0u64
+    while i < SIM_N {
+        o[i] = std.f32.sin(TAU * i.to_f32() / SIM_NF * cycles)
+        i = i + 1u64
+    }
+    o
+}
+
+/// RANDOM SEQ's 16-bit register as the panel alone knows it (bit j of the result is b[j]):
+/// the eight lamps, then the hidden half of the patch register.
+priv fn mu_panel_register(ui: RackUiState, patch: example.rack.patch.Patch) -> u64 {
+    let reg = patch.mu_bits.to_u64() & 0xFF00u64
+    let j = 0u64
+    while j < 8u64 {
+        if ks(ui, example.rack.tables.M_MU, example.rack.tables.MU_K_BIT1 + j) != 0i64 { reg = reg | (1u64 << j) }
+        j = j + 1u64
+    }
+    reg
+}
+
+/// Register bit j read k clocks ahead (no mutation): b[(j − k) mod n] inside the loop, b[j] outside.
+priv fn mu_bit(reg: u64, n: u64, j: u64, k: u64) -> u64 {
+    let at = if n == 0u64 || j >= n { j } else { (j + n - (k % n)) % n }
+    (reg >> at) & 1u64
+}
+
+/// 8-bit register value k clocks ahead: x = Σ bit(j, k) · 2^(7 − j).
+priv fn mu_value(reg: u64, n: u64, k: u64) -> u64 {
+    let x = 0u64
+    let j = 0u64
+    while j < 8u64 {
+        x = x * 2u64 + mu_bit(reg, n, j, k)
+        j = j + 1u64
+    }
+    x
+}
+
+/// Cycles across the window: pitched modules follow the keyboard only while V/OCT is patched from MIDI>CV.
+priv fn sim_cyc(ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry, voct_input: i64) -> f32 {
+    let base = kv(ui, example.rack.tables.M_DR, example.rack.tables.DR_K_TIME)
+    if voct_input < 0i64 { return base }
+    let pu = example.rack.tables.M_PU
+    match patch.cable_into(voct_input.to_u64()) {
+        .Some(ci) => {
+            if patch.cables[ci].from.to_u64() != example.rack.tables.MOD_OUT0[pu].to_u64() + example.rack.tables.PU_OUT_PITCH { return base }
+            let note = telem.slot(pu, 0u64)
+            let bend = (ui.pb - 50i32).to_f32() / 50.0f32 * kv(ui, pu, example.rack.tables.PU_K_BEND) / 12.0f32
+            base * std.f32.pow(2.0f32, (note - 48.0f32) / 12.0f32 + kv(ui, pu, example.rack.tables.PU_K_OCT) + bend)
+        }
+        .None => base
+    }
+}
+
+/// Window of the output jack `out` (memoised per frame).
+priv fn sim_sig(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    out: u64,
+) -> [f32; 160] {
+    let o = [0.0f32; 160]
+    if out >= example.rack.tables.OUT_COUNT { return o }
+    if ui.sim.state[out] == 1u8 { return o }
+    if ui.sim.state[out] == 2u8 {
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = ui.sim.memo[out * SIM_N + i]
+            i = i + 1u64
+        }
+        return o
+    }
+    ui.sim.state[out] = 1u8
+    let was_tst = ui.sim.tst
+    ui.sim.tst = false
+    o = sim_calc(mut ui, patch, telem, out)
+    ui.sim.tst = was_tst
+    let i = 0u64
+    while i < SIM_N {
+        ui.sim.memo[out * SIM_N + i] = o[i]
+        i = i + 1u64
+    }
+    ui.sim.state[out] = 2u8
+    o
+}
+
+/// Window of `out` with the unpatched inputs of its module reading the test sine (not memoised).
+priv fn sim_test(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    out: u64,
+) -> [f32; 160] {
+    ui.sim.tst = true
+    let o = sim_calc(mut ui, patch, telem, out)
+    ui.sim.tst = false
+    o
+}
+
+/// What arrives at input `local` of module `ty`: the cable's source, the test sine in test mode, or nothing.
+priv fn sim_in(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    ty: u64,
+    local: u64,
+) -> (bool, [f32; 160]) {
+    let input = example.rack.tables.MOD_IN0[ty].to_u64() + local
+    match patch.cable_into(input) {
+        .Some(ci) => {
+            let from = patch.cables[ci].from.to_u64()
+            if !patch.is_mounted(example.rack.tables.OUT_MOD[from].to_u64()) { return (false, [0.0f32; 160]) }
+            (true, sim_sig(mut ui, patch, telem, from))
+        }
+        .None => if ui.sim.tst { (true, sim_sine(ui)) } else { (false, [0.0f32; 160]) }
+    }
+}
+
+priv fn out_patched(patch: example.rack.patch.Patch, ty: u64, local: u64) -> bool {
+    patch.output_used(example.rack.tables.MOD_OUT0[ty].to_u64() + local)
+}
+
+priv fn in_patched(patch: example.rack.patch.Patch, ty: u64, local: u64) -> bool {
+    patch.cable_into(example.rack.tables.MOD_IN0[ty].to_u64() + local).is_some()
+}
+
+priv fn sim_calc(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    out: u64,
+) -> [f32; 160] {
+    let ty = example.rack.tables.OUT_MOD[out].to_u64()
+    let k = out - example.rack.tables.MOD_OUT0[ty].to_u64()
+    let o = [0.0f32; 160]
+    let in0 = example.rack.tables.MOD_IN0[ty].to_i64()
+
+    if ty == example.rack.tables.M_PU {
+        let note = telem.slot(ty, 0u64)
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            o[i] = if k == example.rack.tables.PU_OUT_PITCH { (note - 48.0f32) / 24.0f32 }
+                else if k == example.rack.tables.PU_OUT_VEL { 0.6f32 }
+                else if k == example.rack.tables.PU_OUT_GATE { if t > 0.04f32 && t < 0.62f32 { 0.8f32 } else { -0.8f32 } }
+                else { if fr(t * 8.0f32) < 0.5f32 { 0.8f32 } else { -0.8f32 } }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_AR {
+        let cyc = sim_cyc(ui, patch, telem, in0 + example.rack.tables.AR_IN_VOCT.to_i64())
+        let rng = ks(ui, ty, example.rack.tables.AR_K_RNG).to_f32()
+        let f = cyc * std.f32.pow(2.0f32, rng - 2.0f32 + kv(ui, ty, example.rack.tables.AR_K_TUNE) / 12.0f32 + kv(ui, ty, example.rack.tables.AR_K_FINE) / 1200.0f32)
+        let pw = kv(ui, ty, example.rack.tables.AR_K_WIDTH) / 100.0f32
+        let i = 0u64
+        while i < SIM_N {
+            let p = fr(i.to_f32() / SIM_NF * f)
+            o[i] = if k == example.rack.tables.AR_OUT_SAW { 1.0f32 - 2.0f32 * p }
+                else if k == example.rack.tables.AR_OUT_PUL { if p < pw { 1.0f32 } else { -1.0f32 } }
+                else { 1.0f32 - 4.0f32 * std.f32.abs(p - 0.5f32) }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_PL { return sim_pl(ui, patch, telem, k) }
+    if ty == example.rack.tables.M_MA {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.MA_IN_IN)
+        let md = ks(ui, ty, example.rack.tables.MA_K_MODE)
+        let st = ku(ui, ty, example.rack.tables.MA_K_STIFF)
+        let br = ku(ui, ty, example.rack.tables.MA_K_BRIGHT)
+        let dc = 1.0f32 + 7.0f32 * (1.0f32 - ku(ui, ty, example.rack.tables.MA_K_DECAY))
+        let mix = if has { ku(ui, ty, example.rack.tables.MA_K_MIX) } else { 1.0f32 }
+        let f = sim_cyc(ui, patch, telem, in0 + example.rack.tables.MA_IN_VOCT.to_i64()) * std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.MA_K_PITCH) / 12.0f32)
+        let ps = ku(ui, ty, example.rack.tables.MA_K_POS)
+        let sign = if k == example.rack.tables.MA_OUT_AUX { -1.0f32 } else { 1.0f32 }
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let y = 0.0f32
+            let nm = 0.0f32
+            let h = 1.0f32
+            while h < 5.5f32 {
+                let r = if md == 0i64 { std.f32.pow(h, 1.4f32 + st) }
+                    else if md == 1i64 { h * (1.0f32 + st * 0.04f32 * h) }
+                    else { (2.0f32 * h - 1.0f32) * (1.0f32 + st * 0.2f32) }
+                let am = std.f32.exp(-(h - 1.0f32) * (1.7f32 - 1.5f32 * br)) * (0.25f32 + std.f32.abs(std.f32.cos(h * PI * ps)))
+                y = y + am * std.f32.sin(TAU * t * f * r) * std.f32.exp(-t * dc * (1.0f32 + 0.4f32 * (h - 1.0f32)))
+                nm = nm + am
+                h = h + 1.0f32
+            }
+            o[i] = (if has { x[i] * (1.0f32 - mix) } else { 0.0f32 }) + mix * y / nm * sign
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_VE {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.VE_IN_IN1)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.VE_IN_IN2)
+        if !ha && !hb { return o }
+        let fq = std.f32.min(0.95f32, 0.015f32 * std.f32.pow(70.0f32, ku(ui, ty, example.rack.tables.VE_K_CUT)))
+        let q = 2.0f32 - 1.9f32 * ku(ui, ty, example.rack.tables.VE_K_RES)
+        let dv = 1.0f32 + 3.0f32 * ku(ui, ty, example.rack.tables.VE_K_DRIVE)
+        let m = ks(ui, ty, example.rack.tables.VE_K_MODE)
+        let l2 = ku(ui, ty, example.rack.tables.VE_K_IN2)
+        let lo = 0.0f32
+        let bd = 0.0f32
+        let pass = 0u64
+        while pass < 2u64 {
+            let i = 0u64
+            while i < SIM_N {
+                let x = std.f32.tanh(((if ha { a[i] } else { 0.0f32 }) + (if hb { b[i] * l2 } else { 0.0f32 })) * dv)
+                lo = lo + fq * bd
+                let hi = x - lo - q * bd
+                bd = bd + fq * hi
+                o[i] = if m == 0i64 { lo } else if m == 1i64 { bd } else { hi }
+                i = i + 1u64
+            }
+            pass = pass + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_BO {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.BO_IN_INA)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.BO_IN_INB)
+        if !ha && !hb { return o }
+        let la = ku(ui, ty, example.rack.tables.BO_K_LA)
+        let lb = ku(ui, ty, example.rack.tables.BO_K_LB)
+        let gn = ku(ui, ty, example.rack.tables.BO_K_GAIN) * 1.25f32
+        let clip = ks(ui, ty, example.rack.tables.BO_K_CLIP) != 0i64
+        let i = 0u64
+        while i < SIM_N {
+            let y = ((if ha { a[i] * la } else { 0.0f32 }) + (if hb { b[i] * lb } else { 0.0f32 })) * gn
+            o[i] = if clip { std.f32.tanh(1.5f32 * y) } else { y }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_CL {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CL_IN_IN)
+        if !has { return o }
+        let n = 2.0f32 + std.f32.round(ku(ui, ty, example.rack.tables.CL_K_DENS) * 8.0f32)
+        let hard = 0.3f32 + 3.0f32 * ku(ui, ty, example.rack.tables.CL_K_SCAB)
+        let bl = ku(ui, ty, example.rack.tables.CL_K_BLEND)
+        let ps = ku(ui, ty, example.rack.tables.CL_K_POS)
+        let sz = 0.2f32 + ku(ui, ty, example.rack.tables.CL_K_SIZE)
+        let pr = std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.CL_K_PITCH) / 12.0f32)
+        let fz = ks(ui, ty, example.rack.tables.CL_K_FRZ) != 0i64
+        let skew = if k == example.rack.tables.CL_OUT_OUTR { 0.03f32 } else { 0.0f32 }
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let q = fr(t * n)
+            let base = if fz { ps } else { std.f32.floor(t * n) / n }
+            let j = std.f32.floor(fr(base + q / n * sz * pr + skew) * SIM_NF).to_u64() % SIM_N
+            o[i] = (if fz { 0.0f32 } else { x[i] * (1.0f32 - bl) }) + (if fz { 1.0f32 } else { bl }) * x[j] * std.f32.pow(std.f32.sin(PI * q), hard)
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_LE {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.LE_IN_IN)
+        if !has { return o }
+        let d = std.f32.max(2.0f32, std.f32.round(SIM_NF * (0.06f32 + 0.34f32 * ku(ui, ty, example.rack.tables.LE_K_TIME)))).to_i64()
+        let fb = ku(ui, ty, example.rack.tables.LE_K_FEED) * 0.9f32
+        let mix = if k == example.rack.tables.LE_OUT_WET { 1.0f32 } else { ku(ui, ty, example.rack.tables.LE_K_MIX) }
+        let ag = ku(ui, ty, example.rack.tables.LE_K_AGE) * 0.8f32
+        let wb = ku(ui, ty, example.rack.tables.LE_K_WOB) * 4.0f32
+        let y = [0.0f32; 160]
+        let lp = 0.0f32
+        let i = 0u64
+        while i < SIM_N {
+            let j = i.to_i64() - d + std.f32.round(wb * std.f32.sin(TAU * i.to_f32() / SIM_NF * 3.0f32)).to_i64()
+            let w = if j >= 0i64 && j < i.to_i64() { y[j.to_u64()] } else { 0.0f32 }
+            lp = lp + (w - lp) * (1.0f32 - ag)
+            y[i] = x[i] + fb * lp
+            o[i] = x[i] * (1.0f32 - mix) + lp * mix
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_BL {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.BL_IN_INL)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.BL_IN_INR)
+        if !ha && !hb { return o }
+        let sz = 0.55f32 + 0.43f32 * ku(ui, ty, example.rack.tables.BL_K_SIZE)
+        let dc = ku(ui, ty, example.rack.tables.BL_K_DECAY)
+        let sh = ku(ui, ty, example.rack.tables.BL_K_SHIM) * 0.5f32
+        let mix = ku(ui, ty, example.rack.tables.BL_K_MIX)
+        let off = if k == example.rack.tables.BL_OUT_OUTR { 5u64 } else { 0u64 }
+        let mode = ks(ui, ty, example.rack.tables.BL_K_MODE).to_f32()
+        let div = if ha && hb { 2.0f32 } else { 1.0f32 }
+        let w = 0.0f32
+        let pass = 0u64
+        while pass < 2u64 {
+            let i = 0u64
+            while i < SIM_N {
+                let x = ((if ha { a[i] } else { 0.0f32 }) + (if hb { b[i] } else { 0.0f32 })) / div
+                let c = if ha { a[(i * 2u64 + off) % SIM_N] } else { b[(i * 2u64 + off) % SIM_N] }
+                w = w * sz + (x * (1.0f32 + dc) + sh * c) * (1.0f32 - sz)
+                o[i] = x * (1.0f32 - mix) + w * mix * (1.0f32 + mode * 0.2f32)
+                i = i + 1u64
+            }
+            pass = pass + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_OX {
+        let spd = ks(ui, ty, example.rack.tables.OX_K_SPD)
+        let sp = if spd == 0i64 { 0.5f32 } else if spd == 1i64 { 1.0f32 } else { 1.6f32 }
+        let at = 0.004f32 + ku(ui, ty, example.rack.tables.OX_K_ATK) * 0.25f32 * sp
+        let de = 0.004f32 + ku(ui, ty, example.rack.tables.OX_K_DEC) * 0.25f32 * sp
+        let su = ku(ui, ty, example.rack.tables.OX_K_SUS)
+        let re = 0.004f32 + ku(ui, ty, example.rack.tables.OX_K_REL) * 0.3f32 * sp
+        let lv = ku(ui, ty, example.rack.tables.OX_K_LEVEL)
+        let cv = std.f32.pow(2.0f32, -kv(ui, ty, example.rack.tables.OX_K_CURVE) / 50.0f32)
+        let e6 = if 0.6f32 < at { 0.6f32 / at } else if 0.6f32 < at + de { 1.0f32 - (1.0f32 - su) * (0.6f32 - at) / de } else { su }
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let e = if t < at { t / at } else if t < at + de { 1.0f32 - (1.0f32 - su) * (t - at) / de } else { su }
+            let raw = if t < 0.6f32 { e } else { e6 * std.f32.max(0.0f32, 1.0f32 - (t - 0.6f32) / re) }
+            let y = std.f32.pow(raw, cv) * lv
+            o[i] = if k == example.rack.tables.OX_OUT_ENV { y } else if k == example.rack.tables.OX_OUT_INV { -y } else { if t >= 0.6f32 + re { 0.8f32 } else { 0.0f32 } }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_TI {
+        let f = (if ks(ui, ty, example.rack.tables.TI_K_SLOW) != 0i64 { 0.5f32 } else { 1.0f32 }) * (1.0f32 + std.f32.round(ku(ui, ty, example.rack.tables.TI_K_RATE) * 7.0f32))
+        let sh = ku(ui, ty, example.rack.tables.TI_K_SHAPE)
+        let dp = ku(ui, ty, example.rack.tables.TI_K_DEPTH)
+        let ph = kv(ui, ty, example.rack.tables.TI_K_PHASE) / 360.0f32
+        let i = 0u64
+        while i < SIM_N {
+            let y = sim_lfo(fr(i.to_f32() / SIM_NF * f + ph), sh) * dp
+            o[i] = if k == example.rack.tables.TI_OUT_UNI { y * 0.5f32 + 0.5f32 } else { y }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_MU {
+        let n = kv(ui, ty, example.rack.tables.MU_K_STEPS)
+        let reg = mu_panel_register(ui, patch)
+        let steps = ks(ui, ty, example.rack.tables.MU_K_STEPS).to_u64()
+        let rg = kv(ui, ty, example.rack.tables.MU_K_RANGE) / 5.0f32
+        let gp = ku(ui, ty, example.rack.tables.MU_K_GATEP)
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let st = std.f32.floor(t * n).to_u64()
+            let q = fr(t * n)
+            o[i] = if k == example.rack.tables.MU_OUT_CV { (mu_value(reg, steps, st).to_f32() / 255.0f32 * 2.0f32 - 1.0f32) * rg }
+                else if k == example.rack.tables.MU_OUT_GATE { if mu_bit(reg, steps, 0u64, st) == 1u64 && q < 0.1f32 + gp * 0.8f32 { 0.8f32 } else { -0.8f32 } }
+                else { nz(i) }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_SU {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.SU_IN_IN)
+        let ur = ku(ui, ty, example.rack.tables.SU_K_RISE)
+        let uf = ku(ui, ty, example.rack.tables.SU_K_FALL)
+        let r = 0.01f32 + ur * ur * 0.4f32
+        let f = 0.01f32 + uf * uf * 0.4f32
+        let cv = std.f32.pow(2.0f32, -kv(ui, ty, example.rack.tables.SU_K_CURVE) / 50.0f32)
+        let lv = ku(ui, ty, example.rack.tables.SU_K_LEVEL)
+        let of = kv(ui, ty, example.rack.tables.SU_K_OFFSET) / 100.0f32
+        if has && k == example.rack.tables.SU_OUT_OUT {
+            let y = x[0]
+            let pass = 0u64
+            while pass < 2u64 {
+                let i = 0u64
+                while i < SIM_N {
+                    y = y + (x[i] - y) * (1.0f32 - std.f32.exp(-1.0f32 / (SIM_NF * (if x[i] > y { r } else { f }))))
+                    o[i] = y * lv + of
+                    i = i + 1u64
+                }
+                pass = pass + 1u64
+            }
+            return o
+        }
+        let pr = r / (r + f)
+        let rep = if ks(ui, ty, example.rack.tables.SU_K_CYC) != 0i64 { 2.0f32 } else { 1.0f32 }
+        let i = 0u64
+        while i < SIM_N {
+            let p = fr(i.to_f32() / SIM_NF * rep * 0.999f32)
+            let e = std.f32.pow(if p < pr { p / pr } else { 1.0f32 - (p - pr) / (1.0f32 - pr) }, cv)
+            o[i] = if k == example.rack.tables.SU_OUT_END { if p > pr { 0.8f32 } else { -0.8f32 } } else { (e * 2.0f32 - 1.0f32) * lv + of }
+            i = i + 1u64
+        }
+        return o
+    }
+    sim_calc_ext(mut ui, patch, telem, ty, k)
+}
+
+/// MACRO OSC: eight schematic engines shaped by DENSITY (a), COLOUR (b) and FLOW (c).
+priv fn sim_pl(ui: RackUiState, patch: example.rack.patch.Patch, telem: example.rack.engine.Telemetry, k: u64) -> [f32; 160] {
+    let ty = example.rack.tables.M_PL
+    let o = [0.0f32; 160]
+    let voct = example.rack.tables.MOD_IN0[ty].to_i64() + example.rack.tables.PL_IN_VOCT.to_i64()
+    let f = sim_cyc(ui, patch, telem, voct) * std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.PL_K_FREQ) / 12.0f32)
+    let e = ks(ui, ty, example.rack.tables.PL_K_ENG)
+    let a = ku(ui, ty, example.rack.tables.PL_K_DENS)
+    let b = ku(ui, ty, example.rack.tables.PL_K_COL)
+    let c = ku(ui, ty, example.rack.tables.PL_K_FLOW)
+    let lv = ku(ui, ty, example.rack.tables.PL_K_LEVEL)
+    let sb = ku(ui, ty, example.rack.tables.PL_K_SUB)
+    let i = 0u64
+    while i < SIM_N {
+        let t = i.to_f32() / SIM_NF
+        let x = t * f
+        let y = 0.0f32
+        if k == example.rack.tables.PL_OUT_AUX {
+            o[i] = std.f32.sin(TAU * x / 2.0f32) * lv
+        } else {
+            if e == 0i64 {
+                y = ((1.0f32 - 2.0f32 * fr(x)) + (1.0f32 - 2.0f32 * fr(x * (1.0f32 + a * 0.5f32) + c))) / 2.0f32 * (1.0f32 - b)
+                    + b * (if fr(x) < 0.5f32 { 1.0f32 } else { -1.0f32 })
+            } else if e == 1i64 {
+                y = std.f32.sin((std.f32.sin(TAU * x) + a * std.f32.sin(2.0f32 * TAU * x + c * 3.0f32)) * (1.0f32 + 5.0f32 * b) * 1.57f32)
+            } else if e == 2i64 {
+                y = std.f32.sin(TAU * x + 6.0f32 * b * std.f32.sin(TAU * x * (1.0f32 + std.f32.round(a * 5.0f32)) + 3.0f32 * c * std.f32.sin(TAU * x)))
+            } else if e == 3i64 {
+                y = std.f32.sin(TAU * x * (2.0f32 + std.f32.round(8.0f32 * b))) * std.f32.pow(1.0f32 - fr(x), 1.0f32 + 4.0f32 * a) * (1.0f32 - c * 0.5f32)
+                    + c * 0.5f32 * std.f32.sin(TAU * x)
+            } else if e == 4i64 {
+                let h = 1.0f32
+                while h < 8.5f32 {
+                    let d = h - 1.0f32 - 7.0f32 * b
+                    let odd = std.f32.floor(h / 2.0f32) * 2.0f32 != h
+                    y = y + std.f32.sin(TAU * h * x) * std.f32.exp(-(d * d) / (0.6f32 + 5.0f32 * a)) * (if odd { 1.0f32 } else { 1.0f32 - c })
+                    h = h + 1.0f32
+                }
+                y = y / 1.6f32
+            } else if e == 5i64 {
+                y = (std.f32.sin(TAU * x) + std.f32.sin(TAU * x * (if a < 0.5f32 { 1.2f32 } else { 1.25f32 })) + std.f32.sin(TAU * x * 1.5f32) + c * std.f32.sin(TAU * x * 2.0f32)) / (3.0f32 + c)
+                y = y * (1.0f32 - b) + b * std.f32.tanh(4.0f32 * y)
+            } else if e == 6i64 {
+                let j = 0.0f32
+                while j < 4.5f32 {
+                    y = y + 1.0f32 - 2.0f32 * fr(x * (1.0f32 + (j - 2.0f32) * a * 0.06f32) + j * 0.21f32 * c)
+                    j = j + 1.0f32
+                }
+                y = y / 5.0f32 * (1.0f32 - b * fr(x))
+            } else {
+                y = std.f32.sin(TAU * x * (1.0f32 + std.f32.round(a * 3.0f32))) * std.f32.exp(-t * (1.0f32 + 8.0f32 * (1.0f32 - c)))
+                    + b * nz(i) * std.f32.exp(-t * 6.0f32)
+            }
+            o[i] = (y * (1.0f32 - sb * 0.5f32) + sb * 0.5f32 * std.f32.sin(TAU * x / 2.0f32)) * lv
+        }
+        i = i + 1u64
+    }
+    o
+}
+
+/// The extended modules.
+priv fn sim_calc_ext(
+    mut ui: RackUiState,
+    patch: example.rack.patch.Patch,
+    telem: example.rack.engine.Telemetry,
+    ty: u64,
+    k: u64,
+) -> [f32; 160] {
+    let o = [0.0f32; 160]
+    if ty == example.rack.tables.M_CP {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CP_IN_INA)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CP_IN_INB)
+        let first = k == example.rack.tables.CP_OUT_A1 || k == example.rack.tables.CP_OUT_A2
+        if first { return if ha { a } else { o } }
+        return if hb { b } else if ha { a } else { o }
+    }
+    if ty == example.rack.tables.M_DI {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.DI_IN_IN1 + k)
+        let am = kv(ui, ty, example.rack.tables.DI_K_A1 + k) / 100.0f32
+        let of = kv(ui, ty, example.rack.tables.DI_K_O1 + k) / 100.0f32
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = (if has { x[i] } else { 0.0f32 }) * am + of
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_QV {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.QV_IN_IN1 + k)
+        let lv = ku(ui, ty, example.rack.tables.QV_K_LV1 + k) * 1.25f32
+        // an unpatched output cascades into the next channel
+        let cascade = k > 0u64 && !out_patched(patch, ty, k - 1u64)
+        let pv = if cascade { sim_sig(mut ui, patch, telem, example.rack.tables.MOD_OUT0[ty].to_u64() + k - 1u64) } else { o }
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = (if has { x[i] * lv } else { 0.0f32 }) + (if cascade { pv[i] } else { 0.0f32 })
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_LG {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.LG_IN_A)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.LG_IN_B)
+        let th = ku(ui, ty, example.rack.tables.LG_K_TH) * 1.6f32 - 0.8f32
+        let i = 0u64
+        while i < SIM_N {
+            let p = ha && a[i] > th
+            let q = hb && b[i] > th
+            let v = if k == example.rack.tables.LG_OUT_AND { p && q } else if k == example.rack.tables.LG_OUT_OR { p || q } else if k == example.rack.tables.LG_OUT_XOR { p != q } else { !p }
+            o[i] = if v { 0.8f32 } else { -0.8f32 }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_NS {
+        let c = ku(ui, ty, example.rack.tables.NS_K_COL)
+        let lv = ku(ui, ty, example.rack.tables.NS_K_LEVEL)
+        let y = 0.0f32
+        if k == example.rack.tables.NS_OUT_NOISE {
+            let i = 0u64
+            while i < SIM_N {
+                y = y + (nz(i) - y) * (1.0f32 - c * 0.92f32)
+                o[i] = y * lv * (1.0f32 + c * 2.0f32)
+                i = i + 1u64
+            }
+            return o
+        }
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.NS_IN_IN)
+        let n = 4.0f32 + std.f32.round(ku(ui, ty, example.rack.tables.NS_K_RATE) * 28.0f32)
+        let sl = ku(ui, ty, example.rack.tables.NS_K_SLEW) * 0.95f32
+        let i = 0u64
+        while i < SIM_N {
+            let j = std.f32.floor(std.f32.floor(i.to_f32() / SIM_NF * n) / n * SIM_NF).to_u64() % SIM_N
+            y = y + ((if has { x[j] } else { nz(j * 7u64 + 3u64) }) - y) * (1.0f32 - sl)
+            o[i] = y * lv
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_CD {
+        let f = if k == example.rack.tables.CD_OUT_D2 { 4.0f32 } else if k == example.rack.tables.CD_OUT_D4 { 2.0f32 }
+            else if k == example.rack.tables.CD_OUT_DN { 8.0f32 / std.f32.max(1.0f32, kv(ui, ty, example.rack.tables.CD_K_DIV)) }
+            else { 8.0f32 * kv(ui, ty, example.rack.tables.CD_K_MUL) }
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = if fr(i.to_f32() / SIM_NF * f) < 0.5f32 { 0.8f32 } else { -0.8f32 }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_QZ {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.QZ_IN_IN)
+        if !has { return o }
+        let scale = ks(ui, ty, example.rack.tables.QZ_K_SCALE).to_u64()
+        let rt = kv(ui, ty, example.rack.tables.QZ_K_ROOT)
+        let tr = kv(ui, ty, example.rack.tables.QZ_K_TR)
+        let prev = 0.0f32
+        let i = 0u64
+        while i < SIM_N {
+            let q = sim_quantize(x[i], scale, rt, tr)
+            o[i] = if k == example.rack.tables.QZ_OUT_OUT { q } else { if i > 0u64 && q != prev { 0.8f32 } else { -0.8f32 } }
+            prev = q
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_SW {
+        let n = std.f32.max(1.0f32, kv(ui, ty, example.rack.tables.SW_K_STEPS)).to_u64()
+        let rnd = ks(ui, ty, example.rack.tables.SW_K_RND) != 0i64
+        if k == example.rack.tables.SW_OUT_OUT {
+            let (h1, x1) = sim_in(mut ui, patch, telem, ty, example.rack.tables.SW_IN_IN1)
+            let (h2, x2) = sim_in(mut ui, patch, telem, ty, example.rack.tables.SW_IN_IN2)
+            let (h3, x3) = sim_in(mut ui, patch, telem, ty, example.rack.tables.SW_IN_IN3)
+            let (h4, x4) = sim_in(mut ui, patch, telem, ty, example.rack.tables.SW_IN_IN4)
+            let i = 0u64
+            while i < SIM_N {
+                let st = sim_sw_step(i, n, rnd)
+                o[i] = if st == 0u64 { if h1 { x1[i] } else { 0.0f32 } }
+                    else if st == 1u64 { if h2 { x2[i] } else { 0.0f32 } }
+                    else if st == 2u64 { if h3 { x3[i] } else { 0.0f32 } }
+                    else { if h4 { x4[i] } else { 0.0f32 } }
+                i = i + 1u64
+            }
+            return o
+        }
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.SW_IN_IN)
+        if !has { return o }
+        let m = k - example.rack.tables.SW_OUT_OUT1
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = if sim_sw_step(i, n, rnd) == m { x[i] } else { 0.0f32 }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_MH {
+        let ratios: [f32; 8] = [0.125f32, 0.25f32, 0.5f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 8.0f32]
+        let ri = ks(ui, ty, example.rack.tables.MH_K_R1 + k)
+        let f = 2.0f32 * ratios[(if ri < 0i64 { 0i64 } else if ri > 7i64 { 7i64 } else { ri }).to_u64()]
+        let sh = ku(ui, ty, example.rack.tables.MH_K_S1 + k)
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = sim_lfo(fr(i.to_f32() / SIM_NF * f), sh)
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_SQ {
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let st = std.f32.floor(t * 8.0f32).to_u64() % 8u64
+            o[i] = if k == example.rack.tables.SQ_OUT_CV { kv(ui, ty, example.rack.tables.SQ_K_P1 + st) / 12.0f32 - 1.0f32 }
+                else { if ks(ui, ty, example.rack.tables.SQ_K_G0 + st) != 0i64 && fr(t * 8.0f32) < 0.5f32 { 0.8f32 } else { -0.8f32 } }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_PG {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.PG_IN_IN)
+        if !has { return o }
+        let lv = ku(ui, ty, example.rack.tables.PG_K_LEVEL)
+        let md = ku(ui, ty, example.rack.tables.PG_K_MODE)
+        let dc = if in_patched(patch, ty, example.rack.tables.PG_IN_STRIKE) { 1.0f32 + 8.0f32 * (1.0f32 - ku(ui, ty, example.rack.tables.PG_K_DECAY)) } else { 0.0f32 }
+        let lp = 0.0f32
+        let pass = 0u64
+        while pass < 2u64 {
+            let i = 0u64
+            while i < SIM_N {
+                let e = lv * std.f32.exp(-i.to_f32() / SIM_NF * dc)
+                lp = lp + (x[i] * e - lp) * (0.04f32 + 0.96f32 * e * e)
+                o[i] = x[i] * e * (1.0f32 - md) + lp * md
+                i = i + 1u64
+            }
+            pass = pass + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_RM {
+        let (hx, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.RM_IN_X)
+        let (hy, y) = sim_in(mut ui, patch, telem, ty, example.rack.tables.RM_IN_Y)
+        if !hx { return o }
+        let dv = 1.0f32 + 3.0f32 * ku(ui, ty, example.rack.tables.RM_K_DRIVE)
+        let mx = ku(ui, ty, example.rack.tables.RM_K_MIX)
+        let cyc = sim_cyc(ui, patch, telem, -1i64)
+        let i = 0u64
+        while i < SIM_N {
+            let car = if hy { y[i] } else { std.f32.sin(TAU * i.to_f32() / SIM_NF * cyc * 3.5f32) }
+            o[i] = x[i] * (1.0f32 - mx) + std.f32.tanh(x[i] * car * dv) * mx
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_EF {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.EF_IN_IN)
+        if !has { return o }
+        let gn = 0.5f32 + 3.0f32 * ku(ui, ty, example.rack.tables.EF_K_GAIN)
+        let r = 1.0f32 - std.f32.exp(-1.0f32 / (1.0f32 + 40.0f32 * ku(ui, ty, example.rack.tables.EF_K_RISE)))
+        let f = 1.0f32 - std.f32.exp(-1.0f32 / (2.0f32 + 120.0f32 * ku(ui, ty, example.rack.tables.EF_K_FALL)))
+        let th = ku(ui, ty, example.rack.tables.EF_K_TH)
+        let e = 0.0f32
+        let pass = 0u64
+        while pass < 2u64 {
+            let i = 0u64
+            while i < SIM_N {
+                let a = std.f32.min(1.0f32, std.f32.abs(x[i]) * gn)
+                e = e + (a - e) * (if a > e { r } else { f })
+                o[i] = if k == example.rack.tables.EF_OUT_ENV { e } else if k == example.rack.tables.EF_OUT_INV { -e } else { if e > th { 0.8f32 } else { -0.8f32 } }
+                i = i + 1u64
+            }
+            pass = pass + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_MX {
+        if ks(ui, ty, example.rack.tables.MX_K_MUTE) != 0i64 { return o }
+        let any = false
+        let ch = 0u64
+        while ch < 4u64 {
+            let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.MX_IN_IN1 + ch)
+            if has {
+                any = true
+                let p = (kv(ui, ty, example.rack.tables.MX_K_P1 + ch) + 50.0f32) / 100.0f32 * PI / 2.0f32
+                let gn = ku(ui, ty, example.rack.tables.MX_K_L1 + ch) * (if k == example.rack.tables.MX_OUT_OUTL { std.f32.cos(p) } else { std.f32.sin(p) })
+                let i = 0u64
+                while i < SIM_N {
+                    o[i] = o[i] + x[i] * gn
+                    i = i + 1u64
+                }
+            }
+            ch = ch + 1u64
+        }
+        let _ = any
+        return o
+    }
+    if ty == example.rack.tables.M_XF {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.XF_IN_INA)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.XF_IN_INB)
+        if !ha && !hb { return o }
+        let x = ku(ui, ty, example.rack.tables.XF_K_FADE)
+        let p = x * PI / 2.0f32
+        let i = 0u64
+        while i < SIM_N {
+            let m = if ha { a[i] } else { b[i] }
+            o[i] = if k == example.rack.tables.XF_OUT_OUT { (if ha { a[i] } else { 0.0f32 }) * (1.0f32 - x) + (if hb { b[i] } else { 0.0f32 }) * x }
+                else { m * (if k == example.rack.tables.XF_OUT_PANL { std.f32.cos(p) } else { std.f32.sin(p) }) }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_AD {
+        let (ha, a) = sim_in(mut ui, patch, telem, ty, example.rack.tables.AD_IN_INA)
+        let (hb, b) = sim_in(mut ui, patch, telem, ty, example.rack.tables.AD_IN_INB)
+        let of = (ks(ui, ty, example.rack.tables.AD_K_OCT).to_f32() - 2.0f32) * 0.5f32 + kv(ui, ty, example.rack.tables.AD_K_FINE) / 2400.0f32
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = (if ha { a[i] } else { 0.0f32 }) + (if hb { b[i] } else { 0.0f32 }) + of
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_WF {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.WF_IN_IN)
+        if !has { return o }
+        let fd = 1.0f32 + 6.0f32 * ku(ui, ty, example.rack.tables.WF_K_FOLD)
+        let sy = kv(ui, ty, example.rack.tables.WF_K_SYM) / 100.0f32
+        let lv = ku(ui, ty, example.rack.tables.WF_K_LEVEL) * 1.25f32
+        let i = 0u64
+        while i < SIM_N {
+            o[i] = std.f32.sin((x[i] * fd + sy) * PI / 2.0f32) * lv
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_CR {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CR_IN_IN)
+        if !has { return o }
+        let levels = std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.CR_K_BITS) - 1.0f32)
+        let n = 1u64 + std.f32.round(ku(ui, ty, example.rack.tables.CR_K_RATE) * 15.0f32).to_u64()
+        let jt = ku(ui, ty, example.rack.tables.CR_K_JIT)
+        let mx = ku(ui, ty, example.rack.tables.CR_K_MIX)
+        let i = 0u64
+        while i < SIM_N {
+            let back = std.f32.round(jt * 3.0f32 * (nz(i) + 1.0f32)).to_u64()
+            let base = (i / n) * n
+            let j = if base > back { base - back } else { 0u64 }
+            o[i] = x[i] * (1.0f32 - mx) + std.f32.round(x[j] * levels) / levels * mx
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_CO {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CO_IN_IN)
+        if !has { return o }
+        let (hs, side) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CO_IN_SIDE)
+        let th = 1.0f32 - ku(ui, ty, example.rack.tables.CO_K_TH) * 0.9f32
+        let rt = std.f32.max(1.0f32, kv(ui, ty, example.rack.tables.CO_K_RATIO))
+        let mu = 1.0f32 + 2.0f32 * ku(ui, ty, example.rack.tables.CO_K_MK)
+        let mx = ku(ui, ty, example.rack.tables.CO_K_MIX)
+        let a = 1.0f32 - std.f32.exp(-1.0f32 / (1.0f32 + 30.0f32 * ku(ui, ty, example.rack.tables.CO_K_ATK)))
+        let r = 1.0f32 - std.f32.exp(-1.0f32 / (2.0f32 + 100.0f32 * ku(ui, ty, example.rack.tables.CO_K_REL)))
+        let e = 0.0f32
+        let pass = 0u64
+        while pass < 2u64 {
+            let i = 0u64
+            while i < SIM_N {
+                let lv = std.f32.abs(if hs { side[i] } else { x[i] })
+                e = e + (lv - e) * (if lv > e { a } else { r })
+                let gr = if e > th { (th + (e - th) / rt) / e } else { 1.0f32 }
+                o[i] = if k == example.rack.tables.CO_OUT_GR { gr * 2.0f32 - 1.0f32 } else { x[i] * (1.0f32 - mx) + x[i] * gr * mu * mx }
+                i = i + 1u64
+            }
+            pass = pass + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_CH {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.CH_IN_IN)
+        if !has { return o }
+        let rt = 1.0f32 + std.f32.round(ku(ui, ty, example.rack.tables.CH_K_RATE) * 5.0f32)
+        let dp = ku(ui, ty, example.rack.tables.CH_K_DEPTH) * 8.0f32
+        let nv = std.f32.max(1.0f32, kv(ui, ty, example.rack.tables.CH_K_VOICES))
+        let mx = ku(ui, ty, example.rack.tables.CH_K_MIX)
+        let ph = if k == example.rack.tables.CH_OUT_OUTR { 0.25f32 } else { 0.0f32 }
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let w = 0.0f32
+            let j = 0.0f32
+            while j < nv - 0.5f32 {
+                let back = 3i64 + std.f32.round(dp * (1.0f32 + std.f32.sin(TAU * (t * rt + j / nv + ph)))).to_i64()
+                w = w + x[((i.to_i64() - back + 320i64) % 160i64).to_u64()]
+                j = j + 1.0f32
+            }
+            o[i] = x[i] * (1.0f32 - mx) + w / nv * mx
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_LO {
+        let (has, x) = sim_in(mut ui, patch, telem, ty, example.rack.tables.LO_IN_IN)
+        if !has { return o }
+        let st = ku(ui, ty, example.rack.tables.LO_K_START)
+        let ln = std.f32.max(0.01f32, kv(ui, ty, example.rack.tables.LO_K_LEN) / 100.0f32)
+        let sp = kv(ui, ty, example.rack.tables.LO_K_SPEED) / 100.0f32
+        let fd = ku(ui, ty, example.rack.tables.LO_K_FADE) * 0.5f32
+        let mx = ku(ui, ty, example.rack.tables.LO_K_MIX)
+        let rv = ks(ui, ty, example.rack.tables.LO_K_REV) != 0i64
+        let i = 0u64
+        while i < SIM_N {
+            let p = fr(i.to_f32() / SIM_NF * sp / ln)
+            let w = if fd > 0.0f32 { std.f32.min(1.0f32, std.f32.min(p, 1.0f32 - p) / fd * 2.0f32) } else { 1.0f32 }
+            let j = std.f32.floor(fr(st + (if rv { 1.0f32 - p } else { p }) * ln) * SIM_NF).to_u64() % SIM_N
+            o[i] = if k == example.rack.tables.LO_OUT_END { if p > 0.9f32 { 0.8f32 } else { -0.8f32 } } else { x[i] * (1.0f32 - mx) + x[j] * w * mx }
+            i = i + 1u64
+        }
+        return o
+    }
+    if ty == example.rack.tables.M_DM {
+        let kind = ks(ui, ty, example.rack.tables.DM_K_TYPE)
+        let voct = example.rack.tables.MOD_IN0[ty].to_i64() + example.rack.tables.DM_IN_VOCT.to_i64()
+        let f = sim_cyc(ui, patch, telem, voct) * std.f32.pow(2.0f32, kv(ui, ty, example.rack.tables.DM_K_TUNE) / 12.0f32)
+        let dc = 2.0f32 + 14.0f32 * (1.0f32 - ku(ui, ty, example.rack.tables.DM_K_DECAY))
+        let pn = ku(ui, ty, example.rack.tables.DM_K_PUNCH)
+        let sn = ku(ui, ty, example.rack.tables.DM_K_SNAP)
+        let tn = ku(ui, ty, example.rack.tables.DM_K_TONE)
+        let lv = ku(ui, ty, example.rack.tables.DM_K_LEVEL) * 1.2f32
+        let lp = 0.0f32
+        let i = 0u64
+        while i < SIM_N {
+            let t = i.to_f32() / SIM_NF
+            let e = std.f32.exp(-t * dc)
+            let n = nz(i)
+            lp = lp + (n - lp) * (0.2f32 + 0.8f32 * tn)
+            let y = if kind == 0i64 {
+                std.f32.sin(TAU * (t * f + pn * 1.5f32 * (1.0f32 - std.f32.exp(-t * 14.0f32)))) * e + sn * n * std.f32.exp(-t * 60.0f32)
+            } else if kind == 1i64 {
+                std.f32.sin(TAU * t * f * 2.2f32) * std.f32.exp(-t * dc * 2.0f32) * (1.0f32 - sn * 0.5f32) + lp * e * (0.4f32 + sn)
+            } else {
+                (n - lp * (1.0f32 - tn)) * std.f32.exp(-t * dc * 3.0f32)
+            }
+            o[i] = y * lv
+            i = i + 1u64
+        }
+        return o
+    }
+    o
+}
+
+/// Step of the sequential switch at sample i: eight clocks across the window.
+priv fn sim_sw_step(i: u64, n: u64, rnd: bool) -> u64 {
+    let c = (i * 8u64) / SIM_N
+    if rnd { return std.f32.floor((nz(c) + 1.0f32) * 50.0f32).to_u64() % n }
+    c % n
+}
+
+priv const SIM_SCALES: [[u8; 12]; 6] = [
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8],
+    [0u8, 2u8, 4u8, 5u8, 7u8, 9u8, 11u8, 255u8, 255u8, 255u8, 255u8, 255u8],
+    [0u8, 2u8, 3u8, 5u8, 7u8, 8u8, 10u8, 255u8, 255u8, 255u8, 255u8, 255u8],
+    [0u8, 2u8, 4u8, 7u8, 9u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8],
+    [0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8],
+    [0u8, 7u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8],
+]
+
+/// Snaps v (−1 … +1 = ±2 octaves) to the scale: semitone = round(24 · v) − root, nearest scale degree.
+priv fn sim_quantize(v: f32, scale: u64, root: f32, transpose: f32) -> f32 {
+    let sm = std.f32.round(v * 24.0f32) - root
+    let oc = std.f32.floor(sm / 12.0f32)
+    let d = sm - oc * 12.0f32
+    let sc = SIM_SCALES[if scale < 6u64 { scale } else { 0u64 }]
+    let best = sc[0].to_f32()
+    let i = 0u64
+    while i < 12u64 {
+        if sc[i] != 255u8 && std.f32.abs(sc[i].to_f32() - d) < std.f32.abs(best - d) { best = sc[i].to_f32() }
+        i = i + 1u64
+    }
+    (oc * 12.0f32 + best + root + transpose) / 24.0f32
+}

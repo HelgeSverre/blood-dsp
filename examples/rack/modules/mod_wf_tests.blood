@@ -1,0 +1,391 @@
+namespace example.rack.mod_wf_tests
+
+// FOLDER (PLASMA) against docs/design/rack/modules-extended.md § PLASMA and X6.
+
+priv const WF: u64 = example.rack.tables.M_WF
+priv const IN: u64 = example.rack.tables.WF_IN_IN
+priv const FOLD_IN: u64 = example.rack.tables.WF_IN_FOLD
+priv const SYM_IN: u64 = example.rack.tables.WF_IN_SYM
+priv const OUT: u64 = example.rack.tables.WF_OUT_OUT
+priv const K_FOLD: u64 = example.rack.tables.WF_K_FOLD
+priv const K_SYM: u64 = example.rack.tables.WF_K_SYM
+priv const K_LEVEL: u64 = example.rack.tables.WF_K_LEVEL
+priv const K_CV: u64 = example.rack.tables.WF_K_CV
+priv const FS: f64 = 48000.0
+priv const HALF_PI: f64 = 1.57079632679489661923
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, WF, i, v)
+}
+
+test "wf_nothing_patched_is_silent_at_the_defaults" {
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    let i = 0u32
+    while i < 200u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32 && io.trace[0] == 0.0f32             // F(0) = sin(0) = 0
+        i = i + 1u32
+    }
+    assert near(s.display()[0], 1.0 + 7.0 * 0.4, 1.0e-6)                // FOLD 40: g = 3.8
+    assert s.display()[1] == 0.0f32
+}
+
+/// Folder output y (before the DC blocker and LEVEL) for a DC input of `volts`, once the FIRs have settled.
+/// The DC blocker is undone sample by sample: yd = (1 − a)·(y − lp), so y = yd / (1 − a) + lp.
+priv fn dc_transfer(fold: f32, sym: f32, volts: f32) -> f64 {
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_FOLD, fold)
+    setk(mut io, K_SYM, sym)
+    example.rack.testkit.patch_in(mut io, IN, volts)
+    let a = 1.0 - std.f64.exp(-example.rack.dsp.TAU * 10.0 / FS)
+    let lp = 0.0
+    let y = 0.0
+    let i = 0u32
+    while i < 200u32 {
+        s.step(mut io)
+        let yd = io.o[OUT].to_f64() / 5.0                                // LEVEL 80 %: 5 · 1.25 · 0.8 = 5
+        y = yd / (1.0 - a) + lp
+        lp = lp + a * (y - lp)
+        i = i + 1u32
+    }
+    y
+}
+
+test "wf_transfer_function_is_sin_half_pi_times_g_s_plus_sy" {
+    // g = 1 + 7 · u(fold); s = V / 5; F(s) = sin((π / 2) · (g · s + sy))
+    let folds: [f32; 4] = [0.0f32, 40.0f32, 50.0f32, 100.0f32]
+    let syms: [f32; 4] = [0.0f32, 50.0f32, -100.0f32, 100.0f32]
+    let volts: [f32; 5] = [0.0f32, 1.0f32, -3.0f32, 5.0f32, 2.5f32]
+    let a = 0u64
+    while a < 4u64 {
+        let b = 0u64
+        while b < 4u64 {
+            let c = 0u64
+            while c < 5u64 {
+                let g = 1.0 + 7.0 * folds[a].to_f64() / 100.0
+                let sy = syms[b].to_f64() / 100.0
+                let want = std.f64.sin(HALF_PI * (g * volts[c].to_f64() / 5.0 + sy))
+                let got = dc_transfer(folds[a], syms[b], volts[c])
+                assert example.rack.testkit.approx(got, want, 2.0e-3)
+                c = c + 1u64
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    // named points: FOLD 0 is a quarter sine (5 V in gives the peak 1.0, 2.5 V gives sin(π / 4))
+    assert example.rack.testkit.approx(dc_transfer(0.0f32, 0.0f32, 5.0f32), 1.0, 1.0e-4)
+    assert example.rack.testkit.approx(dc_transfer(0.0f32, 0.0f32, 2.5f32), 0.70710678, 1.0e-3)
+    // FOLD 100 (g = 8): 5 V lands on sin(4π) = 0, 0.625 V on the first peak sin(π / 2) = 1
+    assert example.rack.testkit.approx(dc_transfer(100.0f32, 0.0f32, 5.0f32), 0.0, 2.0e-3)
+    assert example.rack.testkit.approx(dc_transfer(100.0f32, 0.0f32, 0.625f32), 1.0, 1.0e-4)
+    // SYMM ±100 turns the curve into ±cos: even-symmetric
+    assert example.rack.testkit.approx(dc_transfer(50.0f32, 100.0f32, 2.0f32), dc_transfer(50.0f32, 100.0f32, -2.0f32), 1.0e-6)
+    assert example.rack.testkit.approx(dc_transfer(50.0f32, 100.0f32, 0.0f32), 1.0, 1.0e-6)
+    // SYMM 0: odd-symmetric
+    assert example.rack.testkit.approx(dc_transfer(50.0f32, 0.0f32, 2.0f32), -dc_transfer(50.0f32, 0.0f32, -2.0f32), 1.0e-6)
+}
+
+test "wf_fold_cv_goes_through_cv_amt_and_symm_cv_has_a_fixed_scale" {
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    // CV AMT 0 %: the FOLD CV has no effect
+    example.rack.testkit.patch_in(mut io, FOLD_IN, 10.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.g, 3.8, 1.0e-6)
+    // CV AMT 100 %: fo = 0.4 + 1 · 5 / 10 = 0.9, g = 7.3
+    setk(mut io, K_CV, 100.0f32)
+    example.rack.testkit.patch_in(mut io, FOLD_IN, 5.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.g, 7.3, 1.0e-6)
+    // CV AMT 50 %, −4 V: fo = 0.4 − 0.2 = 0.2, g = 2.4
+    setk(mut io, K_CV, 50.0f32)
+    example.rack.testkit.patch_in(mut io, FOLD_IN, -4.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.g, 2.4, 1.0e-6)
+    // clamped to 0 … 1: g stays in 1 … 8
+    setk(mut io, K_CV, 100.0f32)
+    example.rack.testkit.patch_in(mut io, FOLD_IN, 10.0f32)
+    s.step(mut io)
+    assert s.g == 8.0
+    example.rack.testkit.patch_in(mut io, FOLD_IN, -5.0f32)
+    s.step(mut io)
+    assert s.g == 1.0
+    // SYMM: K / 100 + V / 5, not attenuated by CV AMT, clamped to ±1
+    setk(mut io, K_CV, 0.0f32)
+    setk(mut io, K_SYM, 50.0f32)
+    example.rack.testkit.patch_in(mut io, SYM_IN, 1.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.sy, 0.7, 1.0e-6)
+    example.rack.testkit.patch_in(mut io, SYM_IN, -5.0f32)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.sy, -0.5, 1.0e-6)
+    example.rack.testkit.patch_in(mut io, SYM_IN, 5.0f32)
+    s.step(mut io)
+    assert s.sy == 1.0
+    setk(mut io, K_SYM, -100.0f32)
+    example.rack.testkit.patch_in(mut io, SYM_IN, -3.0f32)
+    s.step(mut io)
+    assert s.sy == -1.0
+    assert near(s.display()[1], -1.0, 0.0)
+}
+
+test "wf_matches_the_x6_pipeline_sample_for_sample" {
+    // Reference built directly from the shared definitions: X6 up, fold, X6 down, HP1(10 Hz), gain.
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_CV, 70.0f32)
+    let os = example.rack.dsp.Os4.new()
+    let lp = example.rack.dsp.Lp1.new()
+    let a = example.rack.dsp.lp1_coeff(10.0, FS)
+    let rng = example.rack.dsp.Rng.new(99u32)
+    let i = 0u32
+    while i < 6000u32 {
+        let x = (6.0 * rng.rnd2()).to_f32()
+        let cvf = (8.0 * rng.rnd2()).to_f32()
+        let cvs = (6.0 * rng.rnd2()).to_f32()
+        let fold = (100.0 * rng.rnd()).to_f32()
+        let sym = (100.0 * rng.rnd2()).to_f32()
+        let level = (100.0 * rng.rnd()).to_f32()
+        example.rack.testkit.patch_in(mut io, IN, x)
+        example.rack.testkit.patch_in(mut io, FOLD_IN, cvf)
+        example.rack.testkit.patch_in(mut io, SYM_IN, cvs)
+        setk(mut io, K_FOLD, fold)
+        setk(mut io, K_SYM, sym)
+        setk(mut io, K_LEVEL, level)
+        s.step(mut io)
+        let fo = example.rack.dsp.clamp(io.u[K_FOLD].to_f64() + io.u[K_CV].to_f64() * cvf.to_f64() / 10.0, 0.0, 1.0)
+        let g = 1.0 + 7.0 * fo
+        let sy = example.rack.dsp.clamp(sym.to_f64() / 100.0 + cvs.to_f64() / 5.0, -1.0, 1.0)
+        let sub = os.up(x.to_f64() / 5.0)
+        let k = 0u64
+        while k < 4u64 {
+            sub[k] = std.f64.sin(HALF_PI * (g * sub[k] + sy))
+            k = k + 1u64
+        }
+        let yd = lp.step_hp(os.down(sub), a)
+        let want = 5.0 * 1.25 * io.u[K_LEVEL].to_f64() * yd
+        assert near(io.o[OUT], want, 1.0e-5)
+        assert io.trace[0] == io.o[OUT]
+        i = i + 1u32
+    }
+}
+
+test "wf_group_delay_of_the_x6_pair_is_14_75_samples" {
+    // A small impulse stays on the linear part of the curve (F(s) ≈ (π / 2) · s), so the response
+    // is the X6 FIR pair. Its combined response 4 · (h ∗ h) is symmetric about subsample 62, and
+    // the decimator of X6 reads after the fourth subsample (subsample 4n + 3), so output sample n
+    // sits at 4n + 3 − 62: the centre is n = 59 / 4 = 14.75 samples. (X6 states "62 subsamples =
+    // 15.5 samples"; the algorithm it defines gives 14.75. The algorithm is what is implemented.)
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_FOLD, 0.0f32)
+    let a = 1.0 - std.f64.exp(-example.rack.dsp.TAU * 10.0 / FS)
+    let lp = 0.0
+    let y: [f64; 40] = [0.0; 40]
+    let sum = 0.0
+    let moment = 0.0
+    let i = 0u64
+    while i < 40u64 {
+        example.rack.testkit.patch_in(mut io, IN, if i == 0u64 { 0.05f32 } else { 0.0f32 })
+        s.step(mut io)
+        // undo the DC blocker (see dc_transfer)
+        y[i] = io.o[OUT].to_f64() / 5.0 / (1.0 - a) + lp
+        lp = lp + a * (y[i] - lp)
+        sum = sum + y[i]
+        moment = moment + i.to_f64() * y[i]
+        i = i + 1u64
+    }
+    // unity gain for small signals: the response sums to (π / 2) · 0.05 / 5
+    assert example.rack.testkit.approx(sum, HALF_PI * 0.01, 2.0e-5)
+    assert example.rack.testkit.approx(moment / sum, 14.75, 0.01)
+    // the largest sample is the one nearest to the centre
+    i = 0u64
+    while i < 40u64 {
+        if i != 15u64 { assert y[i] < y[15] }
+        i = i + 1u64
+    }
+    // nothing comes out before the FIR pair can respond, nothing after it has passed (31 samples)
+    assert y[0] == 0.0 || std.f64.abs(y[0]) < 1.0e-6
+    assert std.f64.abs(y[32]) < 1.0e-6 && std.f64.abs(y[39]) < 1.0e-6
+}
+
+/// Fourier sine coefficient b_k of F(sin θ) = sin((π / 2) · g · sin θ): the amplitude of harmonic k
+/// of an ideally folded full-scale sine.
+priv fn fold_harmonic(g: f64, k: u32) -> f64 {
+    let m = 16384u32
+    let acc = 0.0
+    let i = 0u32
+    while i < m {
+        let th = example.rack.dsp.TAU * i.to_f64() / m.to_f64()
+        acc = acc + std.f64.sin(HALF_PI * g * std.f64.sin(th)) * std.f64.sin(k.to_f64() * th)
+        i = i + 1u32
+    }
+    2.0 * acc / m.to_f64()
+}
+
+test "wf_oversampling_suppresses_the_aliases_of_a_fully_folded_sine" {
+    // 5 V sine at 3100 Hz, FOLD 100 (g = 8). Odd harmonics k · 3100 Hz: 11 (34.1 kHz) and 13
+    // (40.3 kHz) lie above fs / 2 and would fold to 13.9 kHz and 7.7 kHz.
+    let f0 = 3100.0
+    let n = 48000u64
+    let skip = 4800u64
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_FOLD, 100.0f32)
+    let got = Vec.filled<f32>(n, 0.0f32)
+    let naive = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n + skip {
+        let x = std.f64.sin(example.rack.dsp.TAU * f0 * i.to_f64() / FS)
+        example.rack.testkit.patch_in(mut io, IN, (5.0 * x).to_f32())
+        s.step(mut io)
+        if i >= skip {
+            got[i - skip] = io.o[OUT]
+            naive[i - skip] = (5.0 * std.f64.sin(HALF_PI * 8.0 * x)).to_f32()   // the same curve at 1× rate
+        }
+        i = i + 1u64
+    }
+    let b1 = std.f64.abs(fold_harmonic(8.0, 1u32))
+    let b3 = std.f64.abs(fold_harmonic(8.0, 3u32))
+    let b11 = std.f64.abs(fold_harmonic(8.0, 11u32))
+    let b13 = std.f64.abs(fold_harmonic(8.0, 13u32))
+    assert b11 > 0.2 && b13 > 0.1                                       // strong partials above fs / 2
+    // in-band partials keep their ideal level (LEVEL 80 %: ±1 becomes ±5 V)
+    assert example.rack.testkit.approx(example.rack.testkit.tone_amplitude(got, f0, FS), 5.0 * b1, 0.02 * 5.0 * b1)
+    assert example.rack.testkit.approx(example.rack.testkit.tone_amplitude(got, 3.0 * f0, FS), 5.0 * b3, 0.02 * 5.0 * b3)
+    // without oversampling the two partials alias at full level …
+    let naive_13 = example.rack.testkit.tone_amplitude(naive, 48000.0 - 13.0 * f0, FS)
+    let naive_11 = example.rack.testkit.tone_amplitude(naive, 48000.0 - 11.0 * f0, FS)
+    assert naive_13 > 0.8 * 5.0 * b13 && naive_11 > 0.8 * 5.0 * b11
+    // … with the 4× FIR pair they are at least 60 dB down
+    let alias_13 = example.rack.testkit.tone_amplitude(got, 48000.0 - 13.0 * f0, FS)
+    let alias_11 = example.rack.testkit.tone_amplitude(got, 48000.0 - 11.0 * f0, FS)
+    assert alias_13 < naive_13 / 1000.0
+    assert alias_11 < naive_11 / 1000.0
+    assert example.rack.testkit.peak(got) <= 6.25f32
+}
+
+test "wf_fold_0_keeps_the_5_v_peak_and_adds_a_small_third_harmonic" {
+    let f0 = 500.0
+    let n = 48000u64
+    let skip = 9600u64
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_FOLD, 0.0f32)
+    let got = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n + skip {
+        example.rack.testkit.patch_in(mut io, IN, (5.0 * std.f64.sin(example.rack.dsp.TAU * f0 * i.to_f64() / FS)).to_f32())
+        s.step(mut io)
+        if i >= skip { got[i - skip] = io.o[OUT] }
+        i = i + 1u64
+    }
+    let pk = example.rack.testkit.peak(got).to_f64()
+    assert pk > 4.95 && pk < 5.05
+    // sin((π / 2) · sin θ): fundamental 2·J1(π / 2) = 1.1336, third harmonic 2·J3(π / 2) = 0.1380
+    assert example.rack.testkit.approx(fold_harmonic(1.0, 1u32), 1.1336, 1.0e-3)
+    assert example.rack.testkit.approx(example.rack.testkit.tone_amplitude(got, f0, FS), 5.0 * 1.1336, 0.02)
+    assert example.rack.testkit.approx(example.rack.testkit.tone_amplitude(got, 3.0 * f0, FS), 5.0 * 0.1380, 0.01)
+    assert example.rack.testkit.tone_amplitude(got, 2.0 * f0, FS) < 0.005     // odd-symmetric curve: no even harmonics
+}
+
+test "wf_symm_offset_is_removed_by_the_10_hz_dc_blocker" {
+    // nothing patched, SYMM 100: F(0) = sin(π / 2) = 1, a constant that the DC blocker removes
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_SYM, 100.0f32)
+    let i = 0u32
+    while i < 64u32 {                                                    // FIR settled
+        s.step(mut io)
+        i = i + 1u32
+    }
+    let y0 = io.o[OUT].to_f64()
+    assert y0 > 4.5 && y0 <= 5.0                                         // the thump: about 5 V at LEVEL 80 %
+    // HP1(10 Hz): decays by exp(−2π · 10 · n / fs); time constant 15.9 ms ("16 ms")
+    while i < 64u32 + 764u32 {                                           // 764 samples = 1 / (2π · 10 Hz)
+        s.step(mut io)
+        i = i + 1u32
+    }
+    assert example.rack.testkit.approx(io.o[OUT].to_f64(), y0 * std.f64.exp(-example.rack.dsp.TAU * 10.0 * 764.0 / FS), 1.0e-4)
+    assert example.rack.testkit.approx(io.o[OUT].to_f64() / y0, 0.368, 0.002)
+    while i < 48000u32 {
+        s.step(mut io)
+        i = i + 1u32
+    }
+    assert std.f32.abs(io.o[OUT]) < 1.0e-6f32                            // settles to 0 V
+}
+
+test "wf_level_is_1_25_u_times_5_v" {
+    // with FOLD 100 a 0.625 V DC step lands on the peak of the curve (F = 1); just after the FIR
+    // has settled the DC blocker has lost under 3 %
+    let levels: [f32; 3] = [80.0f32, 100.0f32, 40.0f32]
+    let peaks: [f64; 3] = [5.0, 6.25, 2.5]
+    let k = 0u64
+    while k < 3u64 {
+        let s = example.rack.mod_wf.State.new(FS)
+        let io = example.rack.testkit.default_io(WF)
+        setk(mut io, K_FOLD, 100.0f32)
+        setk(mut io, K_LEVEL, levels[k])
+        example.rack.testkit.patch_in(mut io, IN, 0.625f32)
+        let i = 0u32
+        while i < 40u32 {
+            s.step(mut io)
+            i = i + 1u32
+        }
+        let decay = std.f64.exp(-example.rack.dsp.TAU * 10.0 * 24.0 / FS)   // about 25 samples past the FIR delay
+        assert example.rack.testkit.approx(io.o[OUT].to_f64(), peaks[k] * decay, 0.01 * peaks[k])
+        k = k + 1u64
+    }
+    // LEVEL 0: silence
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_LEVEL, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    let i = 0u32
+    while i < 100u32 {
+        s.step(mut io)
+        assert io.o[OUT] == 0.0f32
+        i = i + 1u32
+    }
+}
+
+test "wf_extreme_inputs_and_settings_stay_finite_and_bounded_and_reset_clears_the_state" {
+    let s = example.rack.mod_wf.State.new(FS)
+    let io = example.rack.testkit.default_io(WF)
+    setk(mut io, K_FOLD, 100.0f32)
+    setk(mut io, K_LEVEL, 100.0f32)
+    setk(mut io, K_CV, 100.0f32)
+    let rng = example.rack.dsp.Rng.new(21u32)
+    let i = 0u32
+    while i < 20000u32 {
+        example.rack.testkit.patch_in(mut io, IN, (12.0 * rng.rnd2()).to_f32())      // no input clamp
+        example.rack.testkit.patch_in(mut io, FOLD_IN, (12.0 * rng.rnd2()).to_f32())
+        example.rack.testkit.patch_in(mut io, SYM_IN, (12.0 * rng.rnd2()).to_f32())
+        setk(mut io, K_SYM, if (i / 3000u32) % 2u32 == 0u32 { -100.0f32 } else { 100.0f32 })
+        s.step(mut io)
+        assert example.rack.testkit.is_finite(io.o[OUT])
+        // ±1 from the curve, FIR overshoot and the DC-blocker transient: inside the ±12 V limit
+        assert std.f32.abs(io.o[OUT]) < 12.0f32
+        i = i + 1u32
+    }
+    // reset: same output as a new instance
+    s.reset(5u32)
+    let fresh = example.rack.mod_wf.State.new(FS)
+    let fio = io
+    i = 0u32
+    while i < 200u32 {
+        example.rack.testkit.patch_in(mut io, IN, (i.to_f32() * 0.01f32))
+        example.rack.testkit.patch_in(mut fio, IN, (i.to_f32() * 0.01f32))
+        s.step(mut io)
+        fresh.step(mut fio)
+        assert io.o[OUT] == fio.o[OUT]
+        i = i + 1u32
+    }
+}

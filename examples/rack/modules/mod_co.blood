@@ -1,0 +1,104 @@
+// DISPLAY mod=co: d0=smoothed gain reduction gs, dB, −45.2..0 (0 = idle); d1=O(co.gr), volts, 0..10 (0.25 V per dB of reduction); d2=threshold T, dB relative to 5 V peak, −40..0; d3=unused (0); trace0=O(co.out) per sample, volts, −5..+5 (window 0.5 s, gold); trace1=none (the module has one trace channel); text T1="<K(co.ratio) as an integer>:1" from the control value of co.ratio (default "4:1"); T2=none
+namespace example.rack.mod_co
+
+// COMP (TOURNIQUET) · compressor
+// Feed-forward peak compressor: dB gain computer with a 6 dB soft knee, attack / release
+// smoothing of the gain in dB, sidechain input, gain-reduction CV output.
+//
+// Spec: docs/design/rack/modules-extended.md § TOURNIQUET (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_co_tests.blood`.
+//
+//   controls  CO_K_TH 0..100 (T = −40·u dB re 5 V), CO_K_RATIO 1..20, CO_K_ATK 0..100
+//             (0.5 ms … 200 ms), CO_K_REL 0..100 (20 ms … 2 s), CO_K_MK 0..100 (0 … +24 dB),
+//             CO_K_MIX 0..100 %
+//   inputs    CO_IN_IN, CO_IN_SIDE (normalled to IN)
+//   outputs   CO_OUT_GR = clamp(−0.25 · gs, 0, 10), CO_OUT_OUT = (1 − mx)·in + mx·in·lin(gs + Mk)
+//   traces    io.trace[0] = OUT
+//
+// The two ballistics coefficients are cached against their knob values (no pow / exp while the
+// knobs rest). The detector level (log10) and the gain (pow) are computed every sample.
+
+/// Knee width in dB.
+priv const KNEE_W: f64 = 6.0
+
+pub struct State {
+    pub fs: f64
+    /// Smoothed gain reduction in dB (≤ 0).
+    pub gs: f64
+    thr_db: f64
+    c_atk_u: f32
+    c_aa: f64
+    c_rel_u: f32
+    c_ar: f64
+}
+
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        gs: 0.0
+        thr_db: 0.0
+        c_atk_u: -1.0f32
+        c_aa: 1.0
+        c_rel_u: -1.0f32
+        c_ar: 1.0
+    }
+}
+
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.gs = 0.0
+}
+
+/// Static curve of the gain computer: wanted gain gc = yG − Lv in dB (≤ 0) for a detector level
+/// `lv` (dB), threshold `t` (dB) and ratio `r`. Written as the difference directly
+/// (yG − Lv = 0, (1/R − 1)·(d + W/2)² / (2·W), (1/R − 1)·d), so RATIO 1 gives exactly 0.
+pub fn gain_computer(lv: f64, t: f64, r: f64) -> f64 {
+    let d = lv - t
+    if 2.0 * d < -KNEE_W { return 0.0 }
+    let slope = 1.0 / r - 1.0
+    if 2.0 * std.f64.abs(d) <= KNEE_W {
+        let h = d + KNEE_W / 2.0
+        return slope * h * h / (2.0 * KNEE_W)
+    }
+    slope * d
+}
+
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    let x = io.v[example.rack.tables.CO_IN_IN].to_f64()
+    // 1. Detector signal
+    let sd = if io.patched(example.rack.tables.CO_IN_SIDE) { io.v[example.rack.tables.CO_IN_SIDE].to_f64() } else { x }
+    // 2. Level in dB
+    let lv = 20.0 * std.f64.log10(std.f64.max(std.f64.abs(sd) / 5.0, 1.0e-6))
+    // 3. Gain computer
+    let t = -40.0 * io.u[example.rack.tables.CO_K_TH].to_f64()
+    s.thr_db = t
+    let gc = gain_computer(lv, t, io.k[example.rack.tables.CO_K_RATIO].to_f64())
+    // 4. Ballistics
+    let ua = io.u[example.rack.tables.CO_K_ATK]
+    if ua != s.c_atk_u {
+        s.c_atk_u = ua
+        s.c_aa = example.rack.dsp.smooth_coeff(example.rack.dsp.exp_taper(ua.to_f64(), 0.0005, 0.2), s.fs)
+    }
+    let ur = io.u[example.rack.tables.CO_K_REL]
+    if ur != s.c_rel_u {
+        s.c_rel_u = ur
+        s.c_ar = example.rack.dsp.smooth_coeff(example.rack.dsp.exp_taper(ur.to_f64(), 0.020, 2.0), s.fs)
+    }
+    if gc < s.gs {
+        s.gs = s.gs + s.c_aa * (gc - s.gs)
+    } else {
+        s.gs = s.gs + s.c_ar * (gc - s.gs)
+    }
+    // 5. Gain
+    let gl = example.rack.dsp.db_lin(s.gs + 24.0 * io.u[example.rack.tables.CO_K_MK].to_f64())
+    // 6 – 7. Outputs
+    let mx = io.u[example.rack.tables.CO_K_MIX].to_f64()
+    let out = ((1.0 - mx) * x + mx * x * gl).to_f32()
+    io.o[example.rack.tables.CO_OUT_OUT] = out
+    io.o[example.rack.tables.CO_OUT_GR] = example.rack.dsp.clamp(-0.25 * s.gs, 0.0, 10.0).to_f32()
+    io.trace[0] = out
+}
+
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.gs.to_f32(), example.rack.dsp.clamp(-0.25 * s.gs, 0.0, 10.0).to_f32(), s.thr_db.to_f32(), 0.0f32]
+}

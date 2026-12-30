@@ -1,0 +1,621 @@
+namespace example.rack
+
+// Rack: shared / audio pair (`caps: []`).
+//
+//   RackShared  main / UI thread   ParamStore, patch (layout + cables + UI settings), UI state
+//   RackAudio   audio thread       engine (38 module states, plan, smoothers, transport)
+//
+// Everything that crosses the thread boundary is lock-free and allocation-free on the audio side:
+//
+//   parameters   UI → audio   `ParamStore` (one host parameter per control + tempo and run)
+//   plan         UI → audio   `TripleBuffer<Plan>`: the patch pre-compiled into an immutable,
+//                             fixed-size evaluation plan; the audio thread only swaps it in
+//   telemetry    audio → UI   `TripleBuffer<Telemetry>`: transport, meters, display state
+//   traces       audio → UI   `TraceBank`: shared atomic rings with the signals the displays draw
+
+pub const PARAM_COUNT: u32 = example.rack.tables.PARAM_COUNT
+/// Version of the plugin state payload (`encode_state_payload`).
+pub const STATE_SCHEMA_VER: u32 = 1u32
+/// Telemetry is published at most once per this many frames (about 94 Hz at 48 kHz).
+priv const TELEMETRY_FRAMES: u32 = 512u32
+
+// ── Host parameter helpers ────────────────────────────────────────────────────────────────────
+
+/// `(min, max, default, stepped)` of a host parameter in panel units.
+pub fn param_bounds(id: u32) -> (f64, f64, f64, bool) {
+    if id == example.rack.tables.P_TEMPO {
+        return (
+            example.rack.tables.TEMPO_MIN.to_f64(),
+            example.rack.tables.TEMPO_MAX.to_f64(),
+            example.rack.tables.TEMPO_DEFAULT.to_f64(),
+            false,
+        )
+    }
+    if id == example.rack.tables.P_RUN { return (0.0, 1.0, 0.0, true) }
+    if id >= PARAM_COUNT { return (0.0, 1.0, 0.0, false) }
+    let ci = (id - example.rack.tables.CTL_PARAM_BASE).to_u64()
+    (
+        example.rack.tables.CTL_MIN[ci].to_f64(),
+        example.rack.tables.CTL_MAX[ci].to_f64(),
+        example.rack.tables.CTL_DEFAULT[ci].to_f64(),
+        example.rack.tables.CTL_KIND[ci] != example.rack.tables.KIND_KNOB,
+    )
+}
+
+pub fn normalize_plain(id: u32, plain: f64) -> f32 {
+    let (lo, hi, _, _) = param_bounds(id)
+    if hi <= lo { return 0.0f32 }
+    blood_dsp_core.math.clamp_f64((plain - lo) / (hi - lo), 0.0, 1.0).to_f32()
+}
+
+/// Plain value of a normalised parameter. The `ParamStore` keeps normalised f32 values, so a
+/// panel value does not survive the round trip exactly (30 comes back as 30.000002). Knob
+/// values are therefore snapped to 1/1024 panel unit, far below anything audible or visible,
+/// which makes integer panel values (all the UI ever writes) exact again.
+pub fn denormalize_norm(id: u32, norm: f32) -> f64 {
+    let (lo, hi, _, stepped) = param_bounds(id)
+    let v = lo + (hi - lo) * blood_dsp_core.math.clamp_f32(norm, 0.0f32, 1.0f32).to_f64()
+    if stepped { std.f64.round(v) } else { std.f64.round(v * 1024.0) / 1024.0 }
+}
+
+/// Note names with sharps (rack-system.md section 10.2).
+pub const NOTE_NAMES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+/// Readout of the MOD HUB ratio knobs (mock-up table RAT).
+pub const MH_RATIOS: [str; 8] = ["/8", "/4", "/2", "x1", "x2", "x3", "x4", "x8"]
+
+/// Name of a MIDI note: MIDI 60 is "C4".
+pub fn note_name(note: i32) -> str {
+    let n = if note < 0i32 { 0i32 } else if note > 127i32 { 127i32 } else { note }
+    let name = NOTE_NAMES[(n % 12i32).to_u64()]
+    let oct = n / 12i32 - 1i32
+    "${name}${oct}"
+}
+
+priv fn fmt_signed(v: i64, plus: bool, unit: str) -> str {
+    if v < 0i64 {
+        let a = -v
+        return "-${a}${unit}"
+    }
+    if plus && v > 0i64 { return "+${v}${unit}" }
+    "${v}${unit}"
+}
+
+/// Panel readout of a control value (the mock-up's `fmt`): integer panel units with the unit,
+/// an explicit "+" on bipolar knobs, option text for selectors, steppers and toggles.
+pub fn format_control(ci: u64, plain: f64) -> str {
+    let kind = example.rack.tables.CTL_KIND[ci]
+    let v = std.f64.round(plain).to_i64()
+    if kind == example.rack.tables.KIND_SELECTOR || kind == example.rack.tables.KIND_STEPPER || kind == example.rack.tables.KIND_TOGGLE {
+        let n = example.rack.tables.CTL_NOPT[ci].to_i64()
+        let idx = v - example.rack.tables.CTL_MIN[ci].to_i64()
+        if idx >= 0i64 && idx < n {
+            return example.rack.tables.OPTION_TEXT[example.rack.tables.CTL_OPT0[ci].to_u64() + idx.to_u64()]
+        }
+        return "${v}"
+    }
+    let m = example.rack.tables.CTL_MOD[ci].to_u64()
+    let id = example.rack.tables.CTL_ID[ci]
+    if m == example.rack.tables.M_LE && id == "time" {
+        let ms = std.f64.round(40.0 + plain * 9.6).to_i64()
+        return "${ms}ms"
+    }
+    if m == example.rack.tables.M_TI && id == "rate" {
+        let hz100 = std.f64.round(0.05 * std.f64.pow(400.0, plain / 100.0) * 100.0).to_i64()
+        let whole = hz100 / 100i64
+        let fr = hz100 % 100i64
+        let pad = if fr < 10i64 { "0" } else { "" }
+        return "${whole}.${pad}${fr}Hz"
+    }
+    if m == example.rack.tables.M_QZ && id == "root" {
+        if v >= 0i64 && v < 12i64 { return NOTE_NAMES[v.to_u64()] }
+    }
+    if m == example.rack.tables.M_MH && (id == "r1" || id == "r2" || id == "r3" || id == "r4") {
+        if v >= 0i64 && v < 8i64 { return MH_RATIOS[v.to_u64()] }
+    }
+    fmt_signed(v, example.rack.tables.CTL_MIN[ci] < 0.0f32, example.rack.tables.CTL_UNIT[ci])
+}
+
+/// Text a host shows for a parameter value.
+pub fn format_host_param_value(id: u32, plain: f64) -> str {
+    if id == example.rack.tables.P_TEMPO {
+        let v = std.f64.round(plain).to_i64()
+        return "${v} BPM"
+    }
+    if id == example.rack.tables.P_RUN { return if plain >= 0.5 { "ON" } else { "OFF" } }
+    if id >= PARAM_COUNT { return "" }
+    format_control((id - example.rack.tables.CTL_PARAM_BASE).to_u64(), plain)
+}
+
+/// Parses text typed into a host parameter field: an option name or a leading number.
+pub fn parse_param_value(id: u32, text: str) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let t = text.trim()
+    if t.len() == 0u64 { return .None }
+    let (lo, hi, _, _) = param_bounds(id)
+    if id == example.rack.tables.P_RUN {
+        if t == "ON" || t == "on" { return .Some(1.0) }
+        if t == "OFF" || t == "off" { return .Some(0.0) }
+    }
+    if id >= example.rack.tables.CTL_PARAM_BASE {
+        let ci = (id - example.rack.tables.CTL_PARAM_BASE).to_u64()
+        let n = example.rack.tables.CTL_NOPT[ci].to_u64()
+        let k = 0u64
+        while k < n {
+            if example.rack.tables.OPTION_TEXT[example.rack.tables.CTL_OPT0[ci].to_u64() + k] == t {
+                return .Some(lo + k.to_f64())
+            }
+            k = k + 1u64
+        }
+        // stepped knobs shown as names (note names, ratios): the text is one of the formatted steps
+        let m = example.rack.tables.CTL_MOD[ci].to_u64()
+        let cid = example.rack.tables.CTL_ID[ci]
+        let named = (m == example.rack.tables.M_QZ && cid == "root")
+            || (m == example.rack.tables.M_MH && (cid == "r1" || cid == "r2" || cid == "r3" || cid == "r4"))
+        if named {
+            let v = lo
+            while v <= hi {
+                if format_control(ci, v) == t { return .Some(v) }
+                v = v + 1.0
+            }
+        }
+    }
+    // leading number: optional sign, digits, optional fraction
+    let b: [u8] = t
+    let end = 0u64
+    while end < b.len() {
+        let ch = b[end]
+        let digit = ch >= 48u8 && ch <= 57u8
+        let sign = (ch == 43u8 || ch == 45u8) && end == 0u64
+        if !(digit || sign || ch == 46u8) { break }
+        end = end + 1u64
+    }
+    if end == 0u64 { return .None }
+    let num = std.num.parse_f64(t[0u64..end]) ?? std.f64.NAN
+    if std.f64.is_nan(num) { return .None }
+    // knobs whose readout is a derived quantity: invert the readout formula of `format_control`
+    let plain: f64 = if id >= example.rack.tables.CTL_PARAM_BASE {
+        let ci = (id - example.rack.tables.CTL_PARAM_BASE).to_u64()
+        let m = example.rack.tables.CTL_MOD[ci].to_u64()
+        let cid = example.rack.tables.CTL_ID[ci]
+        if m == example.rack.tables.M_LE && cid == "time" {
+            (num - 40.0) / 9.6
+        } else if m == example.rack.tables.M_TI && cid == "rate" {
+            if num <= 0.05 { 0.0 } else { 100.0 * std.f64.ln(num / 0.05) / std.f64.ln(400.0) }
+        } else { num }
+    } else { num }
+    .Some(blood_dsp_core.math.clamp_f64(plain, lo, hi))
+}
+
+// ── Shared / audio pair ───────────────────────────────────────────────────────────────────────
+
+pub linear struct RackShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub traces: std.sync.Shared<example.rack.engine.TraceBank>
+    pub telem_key: std.hot.BoxKey<example.rack.engine.Telemetry>
+    pub telem_rx: blood_dsp_core.rt_sync.TripleReader<example.rack.engine.Telemetry>
+    pub last_telem: example.rack.engine.Telemetry
+    pub plan_key: std.hot.BoxKey<example.rack.engine.Plan>
+    pub plan_tx: blood_dsp_core.rt_sync.TripleWriter<example.rack.engine.Plan>
+    /// `patch.rev` of the plan published last.
+    pub plan_rev: u32
+    pub patch: example.rack.patch.Patch
+    pub ui: Vec<example.rack.ui.RackUiState>
+}
+
+pub linear struct RackAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub traces: Option<std.sync.Shared<example.rack.engine.TraceBank>>
+    pub telem_key: std.hot.BoxKey<example.rack.engine.Telemetry>
+    pub telem_tx: blood_dsp_core.rt_sync.TripleWriter<example.rack.engine.Telemetry>
+    pub plan_key: std.hot.BoxKey<example.rack.engine.Plan>
+    pub plan_rx: blood_dsp_core.rt_sync.TripleReader<example.rack.engine.Plan>
+    pub last_gen: u64
+    pub telem_frames: u32
+    pub engine: example.rack.engine.Engine
+}
+
+pub fn create_pair() -> (RackShared, RackAudio) {
+    let store = std.sync.Shared.new(blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64()))
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let (_, _, def_v, _) = param_bounds(i)
+        let norm = normalize_plain(i, def_v)
+        std.sync.Shared.with(store, { st => st.set_normalized_from(i.to_u64(), norm, .StateRestore) })
+        i = i + 1u32
+    }
+
+    let traces = std.sync.Shared.new(example.rack.engine.TraceBank.new())
+    let telem_key = std.hot.box_key<example.rack.engine.Telemetry>()
+    let (ttx, trx) = blood_dsp_core.rt_sync.triple_buffer_pair<example.rack.engine.Telemetry>(
+        telem_key,
+        { => example.rack.engine.Telemetry.empty() },
+    )
+    let plan_key = std.hot.box_key<example.rack.engine.Plan>()
+    let (ptx, prx) = blood_dsp_core.rt_sync.triple_buffer_pair<example.rack.engine.Plan>(
+        plan_key,
+        { => example.rack.engine.Plan.empty() },
+    )
+
+    // Both sides start from the default patch: the engine builds the same plan in `Engine.new`.
+    // Its first telemetry snapshot (initial display state of every module) seeds the UI side,
+    // so the displays are right before the audio thread has run.
+    let patch = example.rack.patch.Patch.default()
+    let rev = patch.rev
+    let engine = example.rack.engine.Engine.new(48000.0)
+    let first_telem = engine.telemetry()
+    let shared = RackShared {
+        store: std.sync.Shared.share(store)
+        traces: std.sync.Shared.share(traces)
+        telem_key
+        telem_rx: move trx
+        last_telem: first_telem
+        plan_key
+        plan_tx: move ptx
+        plan_rev: rev
+        patch: move patch
+        ui: Vec.new<example.rack.ui.RackUiState>()
+    }
+    let audio_st = RackAudio {
+        store: .Some(move store)
+        traces: .Some(move traces)
+        telem_key
+        telem_tx: move ttx
+        plan_key
+        plan_rx: move prx
+        last_gen: 0u64
+        telem_frames: 0u32
+        engine: move engine
+    }
+    (move shared, move audio_st)
+}
+
+pub fn RackShared.destroy(move s: RackShared) {
+    let RackShared { store, traces, telem_key, telem_rx, last_telem: _, plan_key, plan_tx, plan_rev: _, patch, ui } = move s
+    let _ = telem_key
+    let _ = plan_key
+    let _ = move patch
+    let _ = move ui
+    telem_rx.close_off_rt()
+    plan_tx.destroy_off_rt()
+    store.release()
+    traces.release()
+}
+
+/// Placeholder audio state parked in the handle after a trap (`blood_dsp_v1_unstrand_after_trap`).
+pub fn RackAudio.empty_sentinel() -> RackAudio {
+    let plan_key = std.hot.box_key<example.rack.engine.Plan>()
+    let (ptx, prx) = blood_dsp_core.rt_sync.triple_buffer_pair<example.rack.engine.Plan>(
+        plan_key,
+        { => example.rack.engine.Plan.empty() },
+    )
+    ptx.destroy_off_rt()
+    RackAudio {
+        store: .None
+        traces: .None
+        telem_key: std.hot.box_key<example.rack.engine.Telemetry>()
+        telem_tx: blood_dsp_core.rt_sync.TripleWriter.empty<example.rack.engine.Telemetry>()
+        plan_key
+        plan_rx: move prx
+        last_gen: 0u64
+        telem_frames: 0u32
+        engine: example.rack.engine.Engine.new(48000.0)
+    }
+}
+
+pub fn RackAudio.destroy(move a: RackAudio) {
+    let RackAudio { store, traces, telem_key, telem_tx, plan_key, plan_rx, last_gen: _, telem_frames: _, engine } = move a
+    let _ = telem_key
+    let _ = plan_key
+    let _ = move engine
+    telem_tx.destroy_off_rt()
+    plan_rx.close_off_rt()
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move traces { .Some(t) => t.release(), .None => {} }
+}
+
+// ── Audio thread ──────────────────────────────────────────────────────────────────────────────
+
+/// Start of a host block: pulls changed parameters and a new evaluation plan, if any.
+/// RT-safe: no allocation, no locks.
+pub fn RackAudio.begin_block(mut a: RackAudio) {
+    // Parameters. `drain_dirty` hands over every changed slot once.
+    let lg = a.last_gen
+    let ids: [u32; 256] = [0u32; 256]
+    let vals: [f64; 256] = [0.0f64; 256]
+    let count = 0u64
+    match a.store {
+        .Some(sh) => {
+            std.sync.Shared.with(sh, { st =>
+                st.drain_dirty(mut lg, { slot, norm, _mmod, _src =>
+                    if count < 256u64 {
+                        let id = slot.to_u32()
+                        ids[count] = id
+                        vals[count] = denormalize_norm(id, norm)
+                        count = count + 1u64
+                    }
+                })
+            })
+        }
+        .None => {}
+    }
+    a.last_gen = lg
+    let i = 0u64
+    while i < count {
+        a.engine.set_param(ids[i], vals[i])
+        i = i + 1u64
+    }
+
+    // Evaluation plan: one atomic swap on the block boundary.
+    let fresh = false
+    let next = a.engine.plan
+    let _ = a.plan_rx.try_read(a.plan_key, { p =>
+        next = p
+        fresh = true
+    })
+    if fresh { a.engine.apply_plan(next) }
+}
+
+/// One sample: engine tick plus trace capture. RT-safe.
+pub fn RackAudio.tick(mut a: RackAudio) -> (f32, f32) {
+    tick_traced(mut a.engine, a.traces)
+}
+
+priv fn tick_traced(
+    mut engine: example.rack.engine.Engine,
+    traces: Option<std.sync.Shared<example.rack.engine.TraceBank>>,
+) -> (f32, f32) {
+    let out = engine.tick()
+    match traces {
+        .Some(sh) => std.sync.Shared.with(sh, { tb => engine.write_traces(tb) })
+        .None => {}
+    }
+    out
+}
+
+/// End of a host block of `frames` frames: publishes telemetry at a bounded rate. RT-safe.
+pub fn RackAudio.end_block(mut a: RackAudio, frames: u32) {
+    a.telem_frames = a.telem_frames + frames
+    if a.telem_frames >= TELEMETRY_FRAMES {
+        a.telem_frames = 0u32
+        let _ = a.telem_tx.publish(a.telem_key, a.engine.telemetry())
+    }
+}
+
+// ── Main / UI thread ──────────────────────────────────────────────────────────────────────────
+
+pub fn RackShared.get_param_plain(s: RackShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(denormalize_norm(id, norm))
+}
+
+pub fn RackShared.set_param_plain(s: RackShared, id: u32, plain: f64) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let norm = normalize_plain(id, plain)
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, .PluginUi) })
+    true
+}
+
+/// Compiles the patch and hands the plan to the audio thread when the patch changed since the
+/// last publish. Returns true when a plan was published.
+pub fn RackShared.publish_plan_if_changed(mut s: RackShared) -> bool {
+    if s.patch.rev == s.plan_rev { return false }
+    let plan = s.patch.build_plan()
+    let ok = s.plan_tx.publish(s.plan_key, plan)
+    if ok { s.plan_rev = s.patch.rev }
+    ok
+}
+
+/// Mount (rack-system.md section 14.2): clears the trace rings of the type, then publishes the
+/// new plan. Returns the row the module went into, or `.None` when nothing changed.
+pub fn RackShared.mount(mut s: RackShared, ty: u64, target: Option<(u64, u64)>) -> Option<u64> {
+    let row = s.patch.mount(ty, target)
+    if row.is_some() {
+        let t0 = example.rack.tables.MOD_TRACE0[ty].to_u64()
+        let nt = example.rack.tables.MOD_NTRACE[ty].to_u64()
+        std.sync.Shared.with(s.traces, { tb =>
+            let j = 0u64
+            while j < nt {
+                tb.clear(t0 + j)
+                j = j + 1u64
+            }
+        })
+        let _ = s.publish_plan_if_changed()
+    }
+    row
+}
+
+pub fn RackShared.tail_samples(s: RackShared) -> u32 {
+    let _ = s.plan_rev
+    0u32
+}
+
+/// Plugin state payload, version `STATE_SCHEMA_VER`:
+///   u32 parameter count, then one f32 per host parameter (panel units, parameter id order),
+///   u32 patch byte count, then `Patch.encode` (layout, cables, global UI settings).
+/// The transport run state is not saved: a loaded state always starts stopped.
+pub fn encode_state_payload(s: RackShared) -> Vec<u8> {
+    let patch_bytes = s.patch.encode()
+    let out = Vec.with_capacity<u8>(8u64 + PARAM_COUNT.to_u64() * 4u64 + patch_bytes.len())
+    push_u32(mut out, PARAM_COUNT)
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let v = if i == example.rack.tables.P_RUN {
+            0.0f32
+        } else {
+            match s.get_param_plain(i) { .Some(x) => x.to_f32(), .None => 0.0f32 }
+        }
+        push_u32(mut out, v.to_bits())
+        i = i + 1u32
+    }
+    push_u32(mut out, patch_bytes.len().to_u32())
+    let k = 0u64
+    while k < patch_bytes.len() {
+        out.push(patch_bytes[k])
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+/// Restores parameters and patch from a payload and publishes the new plan. A payload with
+/// fewer parameters than this build knows leaves the rest at their defaults; extra ones are ignored.
+pub fn decode_state_payload(mut s: RackShared, payload: [u8]) -> bool {
+    if payload.len() < 8u64 { return false }
+    let n_params = read_u32(payload, 0u64).to_u64()
+    let patch_len_at = 4u64 + n_params * 4u64
+    if n_params > 65536u64 || payload.len() < patch_len_at + 4u64 { return false }
+    let patch_len = read_u32(payload, patch_len_at).to_u64()
+    let patch_at = patch_len_at + 4u64
+    if payload.len() < patch_at + patch_len { return false }
+    if !s.patch.decode(payload[patch_at..(patch_at + patch_len)]) { return false }
+
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let (_, _, def_v, _) = param_bounds(i)
+        let plain = if i == example.rack.tables.P_RUN || i.to_u64() >= n_params {
+            def_v
+        } else {
+            let x = std.f32.from_bits(read_u32(payload, 4u64 + i.to_u64() * 4u64))
+            if x == x && (x - x) == 0.0f32 { x.to_f64() } else { def_v }
+        }
+        let norm = normalize_plain(i, plain)
+        std.sync.Shared.with(s.store, { st => st.set_normalized_from(i.to_u64(), norm, .StateRestore) })
+        i = i + 1u32
+    }
+    let _ = s.publish_plan_if_changed()
+    true
+}
+
+pub fn RackShared.poll_telemetry(mut s: RackShared) -> bool {
+    let updated = false
+    let latest = s.last_telem
+    let _ = s.telem_rx.try_read(s.telem_key, { t =>
+        latest = t
+        updated = true
+    })
+    if updated {
+        s.last_telem = latest
+        // RANDOM SEQ's register is patch data: keep the patch's copy equal to the running one, so
+        // a save stores what the lamps show. Only telemetry of the current plan counts (after a
+        // patch load the audio thread may still report the previous register for a block).
+        let mu = example.rack.tables.M_MU
+        if latest.plan_serial == s.patch.rev && s.patch.is_mounted(mu) {
+            let d0 = latest.disp[mu * 4u64]
+            if d0 >= 0.0f32 && d0 <= 65535.0f32 {
+                s.patch.mu_bits = std.f32.round(d0).to_u64().to_u16()
+            }
+        }
+    }
+    updated
+}
+
+// ── GUI glue ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn RackShared.gui_build_canvas(mut s: RackShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
+    let _ = s.poll_telemetry()
+    s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
+}
+
+/// A module the picker just mounted (rack-system.md section 14.2): its trace rings still hold
+/// the previous instance's signal and are cleared before the new plan is published.
+priv fn RackShared.clear_traces_of_mounted(mut s: RackShared) {
+    if s.ui.len() == 0u64 { return }
+    match s.ui[0].take_mounted() {
+        .Some(ty) => {
+            let t0 = example.rack.tables.MOD_TRACE0[ty].to_u64()
+            let nt = example.rack.tables.MOD_NTRACE[ty].to_u64()
+            std.sync.Shared.with(s.traces, { tb =>
+                let j = 0u64
+                while j < nt {
+                    tb.clear(t0 + j)
+                    j = j + 1u64
+                }
+            })
+        }
+        .None => {}
+    }
+}
+
+pub fn RackShared.gui_pointer(
+    mut s: RackShared,
+    kind: u32,
+    x: f32,
+    y: f32,
+    delta: f32,
+    modifiers: u32,
+) {
+    if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
+    if s.ui[0].canvas.cmds.len() == 0u64 {
+        let _ = s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
+    }
+    s.ui[0].handle_pointer(s.store, mut s.patch, kind, x, y, delta, modifiers)
+    s.clear_traces_of_mounted()
+    let _ = s.publish_plan_if_changed()
+}
+
+pub fn RackShared.gui_key(
+    mut s: RackShared,
+    kind: u32,
+    codepoint: u32,
+    modifiers: u32,
+) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
+    let used = s.ui[0].handle_key(s.store, mut s.patch, kind, codepoint, modifiers)
+    s.clear_traces_of_mounted()
+    let _ = s.publish_plan_if_changed()
+    used
+}
+
+pub fn RackShared.gui_pop_midi(mut s: RackShared) -> Option<example.rack.ui.UiMidiEvent> {
+    if s.ui.len() == 0u64 { return .None }
+    s.ui[0].pop_midi()
+}
+
+/// Packs the display state that fits in 64 bits for the web AudioWorklet → UI bridge:
+/// transport, clock position, PULSE note and gate, output peaks. (Traces need shared memory
+/// and are not available over this bridge.)
+pub fn RackShared.pack_rt_status(mut s: RackShared) -> (u64, u32) {
+    let _ = s.poll_telemetry()
+    let t = s.last_telem
+    let pu = example.rack.tables.M_PU
+    let note = blood_dsp_core.math.clamp_f32(t.slot(pu, 0u64), 0.0f32, 127.0f32).to_u64()
+    let gate = if t.slot(pu, 1u64) >= 0.5f32 { 1u64 } else { 0u64 }
+    let clk = if t.slot(pu, 2u64) >= 0.5f32 { 1u64 } else { 0u64 }
+    let run = if t.run { 1u64 } else { 0u64 }
+    let pl = blood_dsp_core.math.clamp_f32(t.peak_l * 255.0f32, 0.0f32, 255.0f32).to_u64()
+    let pr = blood_dsp_core.math.clamp_f32(t.peak_r * 255.0f32, 0.0f32, 255.0f32).to_u64()
+    let phi = blood_dsp_core.math.clamp_f32(t.phi16 * 63.0f32, 0.0f32, 63.0f32).to_u64()
+    let packed = note
+        | (gate << 7u64)
+        | (clk << 8u64)
+        | (run << 9u64)
+        | (pl << 10u64)
+        | (pr << 18u64)
+        | (phi << 26u64)
+        | ((t.tick.to_u64() & 0xFFFF_FFFFu64) << 32u64)
+    (packed, t.note_events)
+}
+
+pub fn RackShared.apply_rt_status(mut s: RackShared, packed: u64) {
+    let pu = example.rack.tables.M_PU
+    s.last_telem.disp[pu * 4u64] = (packed & 0x7Fu64).to_f32()
+    s.last_telem.disp[pu * 4u64 + 1u64] = ((packed >> 7u64) & 1u64).to_f32()
+    s.last_telem.disp[pu * 4u64 + 2u64] = ((packed >> 8u64) & 1u64).to_f32()
+    s.last_telem.run = ((packed >> 9u64) & 1u64) == 1u64
+    s.last_telem.peak_l = ((packed >> 10u64) & 0xFFu64).to_f32() / 255.0f32
+    s.last_telem.peak_r = ((packed >> 18u64) & 0xFFu64).to_f32() / 255.0f32
+    s.last_telem.phi16 = ((packed >> 26u64) & 0x3Fu64).to_f32() / 63.0f32
+    s.last_telem.tick = (packed >> 32u64).to_u32()
+}

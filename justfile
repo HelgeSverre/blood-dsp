@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", "/opt/homebrew/bin/wasm-ld"
 lv2lint_bin   := env_var_or_default("LV2LINT", "/Users/helge/.local/bin/lv2lint")
 pluginval_bin := env_var_or_default("PLUGINVAL", "/Applications/pluginval.app/Contents/MacOS/pluginval")
 
-bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody"
+bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack"
 
 [private]
 default:
@@ -32,6 +32,7 @@ build: build-core
       "Awakth:awakth:examples/awakth/plugin.json:awakth.dylib:bloodawkt:build/core/libawakth_core.a"
       "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/core/libjt4000_editor_core.a"
       "Bloody:bloody:examples/bloody/plugin.json:bloody.dylib:bloodbdy:build/core/libbloody_core.a"
+      "Rack:rack:examples/rack/plugin.json:rack.dylib:bloodrack:build/core/librack_core.a"
     )
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
@@ -69,7 +70,7 @@ build: build-core
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
       if [[ "$bname" != "Gain" ]]; then
         key_def="-DBLOOD_UI_NO_KEY=1"
-        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" ]]; then
+        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" ]]; then
           key_def="-DBLOOD_UI_KEY_INPUT=1"
         fi
         "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
@@ -83,7 +84,7 @@ build: build-core
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
       fi
     done
-    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody
+    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack
 
 # Build Blood DSP core libraries (native dylib/staticlib + wasm32)
 [group('build')]
@@ -105,6 +106,7 @@ build-core: _preflight
       "awakth_entry:awakth:bloodawkt"
       "jt4000_editor_entry:jt4000_editor:bloodjt4k"
       "bloody_entry:bloody:bloodbdy"
+      "rack_entry:rack:bloodrack"
     )
     for spec in "${core_specs[@]}"; do
       IFS=: read -r pkg name pfx <<< "$spec"
@@ -128,6 +130,7 @@ build-web: build-core
       "awakth:examples/awakth/plugin.json:build/core/awakth_core.wasm:awakth_entry:bloodawkt"
       "jt4000_editor:examples/jt4000_editor/plugin.json:build/core/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
       "bloody:examples/bloody/plugin.json:build/core/bloody_core.wasm:bloody_entry:bloodbdy"
+      "rack:examples/rack/plugin.json:build/core/rack_core.wasm:rack_entry:bloodrack"
     )
     for spec in "${web_specs[@]}"; do
       IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
@@ -235,6 +238,37 @@ spectral *args: _standalone-spectral
 bloody *args: _standalone-bloody
     output/blood_dsp_bloody_standalone "$@"
 
+# Build and launch the Rack modular sandbox standalone app (CoreAudio + CoreMIDI); `just rack --snapshot out.png` renders the GUI headlessly
+[group('run')]
+rack *args: _standalone-rack
+    output/blood_dsp_rack_standalone "$@"
+
+# Build only the Rack CLAP bundle (output/Rack.clap) without building the other plugins
+[group('build')]
+rack-clap: _preflight
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/core build/gen build/wrappers output
+    BLOOD_CC="{{blood_cc}}" blood build rack_entry --release --symbols --emit staticlib --rt-prefix bloodrack -o build/core/librack_core.a
+    python3 tools/gen_plugin_meta.py --manifest examples/rack/plugin.json --emit-c-header build/gen/rack_profile.h
+    bash scripts/fetch_deps.sh
+    bash scripts/apply_clap_wrapper_patches.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    cmake -S shims/clap_wrapper -B build/wrappers/clap-wrapper -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build/wrappers/clap-wrapper --target blood_rack_clap
+    python3 tools/gen_plugin_meta.py --manifest examples/rack/plugin.json --emit-presets output/Rack.clap/Contents/Resources/Presets
+    codesign --force --sign - --timestamp=none output/Rack.clap
+
+# Regenerate the Rack tables, registry, module stubs and plugin.json params from docs/design/rack/rack_catalogue.json
+[group('build')]
+rack-tables:
+    python3 tools/gen_rack_tables.py
+
+# Fail when the generated Rack files are out of date with the catalogue
+[group('check')]
+rack-tables-check:
+    python3 tools/gen_rack_tables.py --check
+
 # Serve the interactive WebAssembly Canvas2D + WebAudio + WebMIDI playground in your browser
 [group('run')]
 web-demo port="8787":
@@ -304,7 +338,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -327,6 +361,7 @@ validate-lv2: build
       "Awakth:awakth.dylib:blood-dsp-awakth"
       "JT4000Editor:jt4000_editor.dylib:blood-dsp-jt4000-editor"
       "Bloody:bloody.dylib:blood-dsp-bloody"
+      "Rack:rack.dylib:blood-dsp-rack"
     )
     for spec in "${lv2_bins[@]}"; do
       IFS=: read -r bname dylib uris <<< "$spec"
@@ -406,6 +441,24 @@ _standalone-bloody: _preflight
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_bloody_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_bloody_standalone
+
+[private]
+_standalone-rack: _preflight
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    BLOOD_CC="{{blood_cc}}" blood build rack_entry --release --symbols --emit staticlib --rt-prefix bloodrack -o build/core/librack_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodrack -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"RACK — Modular Sandbox\"" \
+      -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/librack_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_rack_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_rack_standalone
 
 [private]
 _standalone-pathogen-fx: _preflight

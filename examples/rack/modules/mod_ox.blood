@@ -1,0 +1,219 @@
+// DISPLAY mod=ox: d0=running stage st, index, 0 IDLE / 1 ATTACK / 2 DECAY / 3 SUSTAIN / 4 RELEASE; d1=stage phase p, 0..1 (0 in IDLE and SUSTAIN); d2=envelope value e before the peak factor, 0..1; d3=ENV output, volts, 0..10; trace0=none (static picture: draw attack, decay, plateau and release from the knob values with example.rack.dsp.env_shape(p, 6 · K(ox.curve)/100), stage times T0 · 2000^u with T0 = 0.0005 / 0.002 / 0.010 s for S(ox.spd) = 0 / 1 / 2, height scaled by u(ox.level); marker dot at stage d0, phase d1); trace1=none; text T1="FAST" / "MED" / "SLOW" from S(ox.spd); T2=none
+namespace example.rack.mod_ox
+
+// ADSR (OXYGEN) · envelope generator
+// Four-stage envelope started by a gate.
+//
+// Spec: docs/design/rack/modules-core.md § OXYGEN (implemented in full).
+// Module contract: header of `examples/rack/engine.blood`. Tests: `modules/mod_ox_tests.blood`.
+//
+//   controls  OX_K_ATK / OX_K_DEC / OX_K_REL 0..100 (T = T0 · 2000^u, total stage duration),
+//             OX_K_SUS 0..100, OX_K_LEVEL 0..100 %, OX_K_CURVE −100..100 (k = 6 · K / 100),
+//             OX_K_VEL 0..100 % (depth of the latched LEVEL input), OX_K_SPD FAST / MED / SLOW
+//   inputs    OX_IN_GATE, OX_IN_RETRIG (Schmitt), OX_IN_LVL (0..10 V, normalled to +10 V,
+//             sampled at every attack start)
+//   outputs   OX_OUT_ENV 10 · pk · e, OX_OUT_INV = −ENV, OX_OUT_END 1 ms trigger when a release completes
+
+priv const K_ATK: u64 = example.rack.tables.OX_K_ATK
+priv const K_DEC: u64 = example.rack.tables.OX_K_DEC
+priv const K_SUS: u64 = example.rack.tables.OX_K_SUS
+priv const K_REL: u64 = example.rack.tables.OX_K_REL
+priv const K_LEVEL: u64 = example.rack.tables.OX_K_LEVEL
+priv const K_CURVE: u64 = example.rack.tables.OX_K_CURVE
+priv const K_VEL: u64 = example.rack.tables.OX_K_VEL
+priv const K_SPD: u64 = example.rack.tables.OX_K_SPD
+priv const IN_GATE: u64 = example.rack.tables.OX_IN_GATE
+priv const IN_RETRIG: u64 = example.rack.tables.OX_IN_RETRIG
+priv const IN_LVL: u64 = example.rack.tables.OX_IN_LVL
+priv const OUT_END: u64 = example.rack.tables.OX_OUT_END
+priv const OUT_INV: u64 = example.rack.tables.OX_OUT_INV
+priv const OUT_ENV: u64 = example.rack.tables.OX_OUT_ENV
+
+pub const ST_IDLE: u8 = 0u8
+pub const ST_ATTACK: u8 = 1u8
+pub const ST_DECAY: u8 = 2u8
+pub const ST_SUSTAIN: u8 = 3u8
+pub const ST_RELEASE: u8 = 4u8
+
+/// ln(2000): 2000^u = exp(LN_2000 · u).
+priv const LN_2000: f64 = 7.600902459542082
+
+/// Base time T0 of the FAST / MED / SLOW selector in seconds.
+pub fn base_time(spd: i32) -> f64 {
+    if spd <= 0i32 { return 0.0005 }
+    if spd == 1i32 { return 0.002 }
+    0.010
+}
+
+/// Phase increment 1 / (T · fs) of one timed stage, recomputed only when its knob or T0 changes.
+@derive(Copy)
+struct Rate {
+    u: f32
+    t0: f64
+    inc: f64
+}
+
+priv fn Rate.new() -> Rate {
+    Rate { u: -1.0f32, t0: 0.0, inc: 0.0 }
+}
+
+priv fn Rate.get(mut r: Rate, u: f32, t0: f64, fs: f64) -> f64 {
+    if u != r.u || t0 != r.t0 {
+        r.u = u
+        r.t0 = t0
+        r.inc = 1.0 / (t0 * std.f64.exp(LN_2000 * u.to_f64()) * fs)
+    }
+    r.inc
+}
+
+pub struct State {
+    pub fs: f64
+    /// Stage: ST_IDLE … ST_RELEASE.
+    pub st: u8
+    /// Envelope value e, 0 … 1 (before the peak factor).
+    pub e: f64
+    /// Stage phase p.
+    pub p: f64
+    /// Stage start value e0.
+    pub e0: f64
+    /// Latched LEVEL input, 0 … 1.
+    pub lat: f64
+    /// ENV output of the last sample in volts.
+    pub env_v: f64
+    gate: example.rack.dsp.Schmitt
+    retrig: example.rack.dsp.Schmitt
+    end_pulse: example.rack.dsp.TrigPulse
+    r_atk: Rate
+    r_dec: Rate
+    r_rel: Rate
+    // shape(p, k) = (1 − exp(−k·p)) · k_inv with k_inv = 1 / (1 − exp(−k)), cached per k.
+    k_c: f64
+    k_inv: f64
+}
+
+/// Allocates the module for `sample_rate`. Off the audio thread only.
+pub fn State.new(sample_rate: f64) -> State {
+    State {
+        fs: sample_rate
+        st: ST_IDLE
+        e: 0.0
+        p: 0.0
+        e0: 0.0
+        lat: 1.0
+        env_v: 0.0
+        gate: example.rack.dsp.Schmitt.new()
+        retrig: example.rack.dsp.Schmitt.new()
+        end_pulse: example.rack.dsp.TrigPulse.new()
+        r_atk: Rate.new()
+        r_dec: Rate.new()
+        r_rel: Rate.new()
+        k_c: 0.0
+        k_inv: 0.0
+    }
+}
+
+/// Initial state of the spec: IDLE, e = 0, p = 0, e0 = 0, lat = 1, Schmitt states low, no pulse. RT-safe.
+pub fn State.reset(mut s: State, seed: u32) {
+    let _ = seed
+    s.st = ST_IDLE
+    s.e = 0.0
+    s.p = 0.0
+    s.e0 = 0.0
+    s.lat = 1.0
+    s.env_v = 0.0
+    s.gate = example.rack.dsp.Schmitt.new()
+    s.retrig = example.rack.dsp.Schmitt.new()
+    s.end_pulse = example.rack.dsp.TrigPulse.new()
+}
+
+/// shape(p, k) of S10 with the denominator cached.
+priv fn State.shape(mut s: State, p: f64, k: f64) -> f64 {
+    if std.f64.abs(k) < 0.001 { return p }
+    if k != s.k_c {
+        s.k_c = k
+        s.k_inv = 1.0 / (1.0 - std.f64.exp(-k))
+    }
+    (1.0 - std.f64.exp(-k * p)) * s.k_inv
+}
+
+/// One sample. RT-safe: no allocation, no locks, `needs {}`.
+pub fn State.step(mut s: State, mut io: example.rack.engine.Io) {
+    // 1. Times (the stage rates are evaluated lazily, only for the running stage)
+    let t0 = base_time(io.s(K_SPD))
+    let sl = io.u[K_SUS].to_f64()
+    let k = 6.0 * io.k[K_CURVE].to_f64() / 100.0
+
+    // 2. Edges
+    let was = s.gate.h
+    let gr = s.gate.update(io.v[IN_GATE].to_f64())
+    let gh = s.gate.h
+    let gf = was && !gh
+    let rt = s.retrig.update(io.v[IN_RETRIG].to_f64())
+
+    // 3. Transitions
+    if gr || rt {
+        s.st = ST_ATTACK
+        s.p = 0.0
+        s.e0 = s.e
+        s.lat = if io.patched(IN_LVL) { example.rack.dsp.clamp(io.v[IN_LVL].to_f64() / 10.0, 0.0, 1.0) } else { 1.0 }
+    } else if gf && (s.st == ST_ATTACK || s.st == ST_DECAY || s.st == ST_SUSTAIN) {
+        s.st = ST_RELEASE
+        s.p = 0.0
+        s.e0 = s.e
+    }
+
+    // 4. Stage processing
+    if s.st == ST_ATTACK {
+        s.p = s.p + s.r_atk.get(io.u[K_ATK], t0, s.fs)
+        if s.p >= 1.0 {
+            s.e = 1.0
+            s.p = 0.0
+            if gh {
+                s.st = ST_DECAY
+            } else {
+                s.st = ST_RELEASE
+                s.e0 = 1.0
+            }
+        } else {
+            s.e = s.e0 + (1.0 - s.e0) * s.shape(s.p, k)
+        }
+    } else if s.st == ST_DECAY {
+        s.p = s.p + s.r_dec.get(io.u[K_DEC], t0, s.fs)
+        let pp = if s.p < 1.0 { s.p } else { 1.0 }
+        s.e = sl + (1.0 - sl) * (1.0 - s.shape(pp, k))
+        if s.p >= 1.0 {
+            s.st = ST_SUSTAIN
+            s.p = 0.0
+        }
+    } else if s.st == ST_SUSTAIN {
+        s.e = sl
+    } else if s.st == ST_RELEASE {
+        s.p = s.p + s.r_rel.get(io.u[K_REL], t0, s.fs)
+        if s.p >= 1.0 {
+            s.e = 0.0
+            s.p = 0.0
+            s.st = ST_IDLE
+            s.end_pulse.fire(s.fs)
+        } else {
+            s.e = s.e0 * (1.0 - s.shape(s.p, k))
+        }
+    } else {
+        s.e = 0.0
+    }
+
+    // 5. Peak factor
+    let vs = io.u[K_VEL].to_f64()
+    let pk = io.u[K_LEVEL].to_f64() * ((1.0 - vs) + vs * s.lat)
+
+    // 6. Outputs
+    let env = 10.0 * pk * s.e
+    s.env_v = env
+    io.o[OUT_ENV] = env.to_f32()
+    io.o[OUT_INV] = (-env).to_f32()
+    io.o[OUT_END] = s.end_pulse.step().to_f32()
+}
+
+/// Display state for the UI (see the DISPLAY line at the top of this file). RT-safe.
+pub fn State.display(s: State) -> [f32; 4] {
+    [s.st.to_f32(), s.p.to_f32(), s.e.to_f32(), s.env_v.to_f32()]
+}

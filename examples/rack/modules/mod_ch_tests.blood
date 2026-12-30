@@ -1,0 +1,363 @@
+namespace example.rack.mod_ch_tests
+
+// CHORUS (LYMPH) against docs/design/rack/modules-extended.md § LYMPH.
+
+priv const CH: u64 = example.rack.tables.M_CH
+priv const IN: u64 = example.rack.tables.CH_IN_IN
+priv const RATE_IN: u64 = example.rack.tables.CH_IN_RATE
+priv const OL: u64 = example.rack.tables.CH_OUT_OUTL
+priv const OR: u64 = example.rack.tables.CH_OUT_OUTR
+priv const K_RATE: u64 = example.rack.tables.CH_K_RATE
+priv const K_DEPTH: u64 = example.rack.tables.CH_K_DEPTH
+priv const K_VOICES: u64 = example.rack.tables.CH_K_VOICES
+priv const K_MIX: u64 = example.rack.tables.CH_K_MIX
+priv const FS: f64 = 48000.0
+/// Slope of the test ramp in volts per sample (a power of two: every sample is exact in f32).
+priv const SLOPE: f64 = 0.0009765625
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool {
+    example.rack.testkit.approx(a.to_f64(), b, tol)
+}
+
+priv fn setk(mut io: example.rack.engine.Io, i: u64, v: f32) {
+    example.rack.testkit.set_k(mut io, CH, i, v)
+}
+
+/// Wet only, `voices` voices, RATE 100 (10 Hz), DEPTH as given.
+priv fn io_wet(voices: f32, depth: f32) -> example.rack.engine.Io {
+    let io = example.rack.testkit.default_io(CH)
+    setk(mut io, K_MIX, 100.0f32)
+    setk(mut io, K_VOICES, voices)
+    setk(mut io, K_RATE, 100.0f32)
+    setk(mut io, K_DEPTH, depth)
+    io
+}
+
+test "ch_nothing_patched_is_silent" {
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = example.rack.testkit.default_io(CH)
+    let i = 0u32
+    while i < 3000u32 {
+        s.step(mut io)
+        assert io.o[OL] == 0.0f32 && io.o[OR] == 0.0f32 && io.trace[0] == 0.0f32
+        i = i + 1u32
+    }
+    let d = s.display()
+    assert near(d[1], 0.05 * std.f64.pow(200.0, 0.3), 1.0e-6)             // RATE 30: 0.245 Hz
+    assert near(d[1], 0.245, 5.0e-4)
+    assert near(d[2], 0.002, 1.0e-8) && d[3] == 2.0f32                    // DEPTH 50: ±2 ms; 2 voices
+}
+
+test "ch_voice_0_delay_is_10_ms_plus_minus_depth_and_the_right_channel_leads_by_a_quarter_cycle" {
+    // A ramp input turns each read into a delay measurement: a Hermite read of a straight line is
+    // exact, so with one voice wet = SLOPE · (n − d) and d = n − wet / SLOPE.
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = io_wet(1.0f32, 100.0f32)                                     // A = 4 ms
+    let min_l = 1.0e9
+    let max_l = 0.0
+    let n = 0u64
+    while n < 6400u64 {
+        let phi = s.phi
+        example.rack.testkit.patch_in(mut io, IN, (SLOPE * n.to_f64()).to_f32())
+        s.step(mut io)
+        if n >= 1400u64 {
+            let dl = n.to_f64() - io.o[OL].to_f64() / SLOPE
+            let dr = n.to_f64() - io.o[OR].to_f64() / SLOPE
+            let want_l = (0.010 + 0.004 * std.f64.sin(example.rack.dsp.TAU * phi)) * FS
+            let want_r = (0.010 + 0.004 * std.f64.sin(example.rack.dsp.TAU * (phi + 0.25))) * FS
+            assert example.rack.testkit.approx(dl, want_l, 0.02)
+            assert example.rack.testkit.approx(dr, want_r, 0.02)
+            if dl < min_l { min_l = dl }
+            if dl > max_l { max_l = dl }
+        }
+        // 10 Hz at RATE 100: the phase advances by 10 / fs per sample
+        assert example.rack.testkit.approx(phi, example.rack.dsp.frac(n.to_f64() * 10.0 / FS), 1.0e-9)
+        n = n + 1u64
+    }
+    // 10 − 4 = 6 ms … 10 + 4 = 14 ms
+    assert example.rack.testkit.approx(min_l / FS, 0.006, 2.0e-6)
+    assert example.rack.testkit.approx(max_l / FS, 0.014, 2.0e-6)
+}
+
+test "ch_depth_scales_the_modulation_linearly" {
+    // DEPTH 25: A = 1 ms; DEPTH 0: a fixed 10 ms delay
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = io_wet(1.0f32, 25.0f32)
+    let fixed = example.rack.mod_ch.State.new(FS)
+    let fio = io_wet(1.0f32, 0.0f32)
+    let checked = 0u32
+    let n = 0u64
+    while n < 6400u64 {
+        let phi = s.phi
+        example.rack.testkit.patch_in(mut io, IN, (SLOPE * n.to_f64()).to_f32())
+        example.rack.testkit.patch_in(mut fio, IN, (SLOPE * n.to_f64()).to_f32())
+        s.step(mut io)
+        fixed.step(mut fio)
+        if n >= 1400u64 {
+            let dl = n.to_f64() - io.o[OL].to_f64() / SLOPE
+            assert example.rack.testkit.approx(dl, (0.010 + 0.001 * std.f64.sin(example.rack.dsp.TAU * phi)) * FS, 0.02)
+            assert example.rack.testkit.approx(n.to_f64() - fio.o[OL].to_f64() / SLOPE, 480.0, 0.02)
+            assert fio.o[OL] == fio.o[OR]
+            checked = checked + 1u32
+        }
+        n = n + 1u64
+    }
+    assert checked == 5000u32
+}
+
+/// Sum of the delays (in samples) of the `nv` active voices, left and right, measured with the ramp:
+/// wet = g · SLOPE · Σ (n − d_j), g = 1 / sqrt(nv).
+priv fn delay_sums(nv: u32, mut s: example.rack.mod_ch.State, mut io: example.rack.engine.Io, n: u64) -> (f64, f64) {
+    example.rack.testkit.patch_in(mut io, IN, (SLOPE * n.to_f64()).to_f32())
+    s.step(mut io)
+    let g = 1.0 / std.f64.sqrt(nv.to_f64())
+    let sl = nv.to_f64() * n.to_f64() - io.o[OL].to_f64() / (g * SLOPE)
+    let sr = nv.to_f64() * n.to_f64() - io.o[OR].to_f64() / (g * SLOPE)
+    (sl, sr)
+}
+
+test "ch_voice_centre_delays_phase_offsets_and_gain_1_over_sqrt_nv" {
+    // D = 10, 14, 18, 22 ms; θ = 0, 0.5, 0.25, 0.75 cycles; A = 4 ms = 192 samples at 48 kHz.
+    let a = 192.0
+    // 2 voices: θ1 = 0.5 cancels voice 0, the delay sum is the constant 10 + 14 = 24 ms
+    let s2 = example.rack.mod_ch.State.new(FS)
+    let io2 = io_wet(2.0f32, 100.0f32)
+    // 3 voices: 42 ms + A · sin(2π·(φ + 0.25)) from voice 2 (left), + A · sin(2π·(φ + 0.5)) (right)
+    let s3 = example.rack.mod_ch.State.new(FS)
+    let io3 = io_wet(3.0f32, 100.0f32)
+    // 4 voices: θ3 = 0.75 cancels voice 2, the sum is the constant 64 ms
+    let s4 = example.rack.mod_ch.State.new(FS)
+    let io4 = io_wet(4.0f32, 100.0f32)
+    let checked = 0u32
+    let n = 0u64
+    while n < 6400u64 {
+        let phi = s3.phi
+        let (l2, r2) = delay_sums(2u32, mut s2, mut io2, n)
+        let (l3, r3) = delay_sums(3u32, mut s3, mut io3, n)
+        let (l4, r4) = delay_sums(4u32, mut s4, mut io4, n)
+        if n >= 1400u64 {
+            assert example.rack.testkit.approx(l2, 0.024 * FS, 0.05) && example.rack.testkit.approx(r2, 0.024 * FS, 0.05)
+            assert example.rack.testkit.approx(l3, 0.042 * FS + a * std.f64.sin(example.rack.dsp.TAU * (phi + 0.25)), 0.05)
+            assert example.rack.testkit.approx(r3, 0.042 * FS + a * std.f64.sin(example.rack.dsp.TAU * (phi + 0.5)), 0.05)
+            assert example.rack.testkit.approx(l4, 0.064 * FS, 0.05) && example.rack.testkit.approx(r4, 0.064 * FS, 0.05)
+            checked = checked + 1u32
+        }
+        n = n + 1u64
+    }
+    assert checked == 5000u32
+}
+
+test "ch_impulse_response_at_depth_0_is_one_tap_per_voice_and_ends_within_26_ms" {
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = io_wet(4.0f32, 0.0f32)
+    let n = 0u64
+    while n < 2400u64 {
+        example.rack.testkit.patch_in(mut io, IN, if n == 0u64 { 4.0f32 } else { 0.0f32 })
+        s.step(mut io)
+        // 10, 14, 18, 22 ms = 480, 672, 864, 1056 samples, each at gain 1 / sqrt(4)
+        if n == 480u64 || n == 672u64 || n == 864u64 || n == 1056u64 {
+            assert near(io.o[OL], 2.0, 1.0e-4) && near(io.o[OR], 2.0, 1.0e-4)
+        } else {
+            assert std.f32.abs(io.o[OL]) < 1.0e-4f32 && std.f32.abs(io.o[OR]) < 1.0e-4f32
+        }
+        if n > 1250u64 { assert io.o[OL] == 0.0f32 && io.o[OR] == 0.0f32 }  // no feedback: silent after 26 ms
+        n = n + 1u64
+    }
+    // full modulation: the longest read is 22 + 4 = 26 ms, so the output is exactly silent after it
+    let m = example.rack.mod_ch.State.new(FS)
+    let mio = io_wet(4.0f32, 100.0f32)
+    n = 0u64
+    while n < 9600u64 {
+        example.rack.testkit.patch_in(mut mio, IN, if n < 100u64 { 5.0f32 } else { 0.0f32 })
+        m.step(mut mio)
+        if n > 100u64 + 1248u64 + 3u64 { assert mio.o[OL] == 0.0f32 && mio.o[OR] == 0.0f32 }
+        n = n + 1u64
+    }
+}
+
+test "ch_four_in_phase_voices_sum_to_twice_the_input" {
+    // DC 5 V, 4 voices at 1 / sqrt(4): wet = 2 × 5 V = 10 V
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = io_wet(4.0f32, 100.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+    let n = 0u32
+    while n < 4800u32 {
+        s.step(mut io)
+        n = n + 1u32
+    }
+    assert near(io.o[OL], 10.0, 1.0e-5) && near(io.o[OR], 10.0, 1.0e-5)
+    // 1, 2, 3 voices: sqrt(nv) × 5 V
+    let k = 1u32
+    while k <= 3u32 {
+        let v = example.rack.mod_ch.State.new(FS)
+        let vio = io_wet(k.to_f32(), 100.0f32)
+        example.rack.testkit.patch_in(mut vio, IN, 5.0f32)
+        n = 0u32
+        while n < 4800u32 {
+            v.step(mut vio)
+            n = n + 1u32
+        }
+        assert near(vio.o[OL], 5.0 * std.f64.sqrt(k.to_f64()), 1.0e-5)
+        // voice gains are at their targets from the first sample
+        let j = 0u64
+        while j < 4u64 {
+            let want = if j < k.to_u64() { 1.0 / std.f64.sqrt(k.to_f64()) } else { 0.0 }
+            assert example.rack.testkit.approx(v.vg[j], want, 1.0e-12)
+            j = j + 1u64
+        }
+        k = k + 1u32
+    }
+}
+
+test "ch_changing_voices_fades_the_voice_gains_with_a_20_ms_one_pole" {
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = io_wet(1.0f32, 0.0f32)
+    example.rack.testkit.patch_in(mut io, IN, 1.0f32)
+    let n = 0u32
+    while n < 2400u32 {                                                   // the line holds 1 V everywhere
+        s.step(mut io)
+        n = n + 1u32
+    }
+    assert s.vg[0] == 1.0 && s.vg[1] == 0.0 && near(io.o[OL], 1.0, 1.0e-6)
+    // 1 → 2 voices: both gains move to 0.7071 with a = 1 − exp(−1 / (0.020 · fs))
+    setk(mut io, K_VOICES, 2.0f32)
+    let a = 1.0 - std.f64.exp(-1.0 / (0.020 * FS))
+    let r2 = 1.0 / std.f64.sqrt(2.0)
+    s.step(mut io)
+    assert example.rack.testkit.approx(s.vg[1], r2 * a, 1.0e-12)
+    assert example.rack.testkit.approx(s.vg[0], 1.0 + a * (r2 - 1.0), 1.0e-12)
+    n = 1u32
+    while n < 960u32 {                                                    // 20 ms = one time constant
+        s.step(mut io)
+        n = n + 1u32
+    }
+    assert example.rack.testkit.approx(s.vg[1], r2 * (1.0 - std.f64.exp(-1.0)), 1.0e-9)
+    assert example.rack.testkit.approx(s.vg[0], r2 + (1.0 - r2) * std.f64.exp(-1.0), 1.0e-9)
+    assert near(io.o[OL], s.vg[0] + s.vg[1], 1.0e-6)                      // no click: the sum moves smoothly
+    while n < 48000u32 {
+        s.step(mut io)
+        n = n + 1u32
+    }
+    assert near(io.o[OL], 2.0 * r2, 1.0e-6)
+    // 2 → 1 voices: voice 1 fades out and is skipped once its gain is below 1e−4
+    setk(mut io, K_VOICES, 1.0f32)
+    let skipped = false
+    n = 0u32
+    while n < 48000u32 {
+        s.step(mut io)
+        if s.vg[1] >= 1.0e-4 {
+            assert !skipped
+            assert near(io.o[OL], s.vg[0] + s.vg[1], 1.0e-6)
+        } else {
+            skipped = true
+            assert near(io.o[OL], s.vg[0], 2.0e-6)
+        }
+        n = n + 1u32
+    }
+    assert skipped && near(io.o[OL], 1.0, 1.0e-6)
+    assert s.display()[3] == 1.0f32
+}
+
+test "ch_rate_is_0_05_hz_times_200_pow_r_with_cv_and_clamp" {
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = example.rack.testkit.default_io(CH)
+    // default RATE 30: 0.245 Hz; after 48000 samples the phase is 0.2450
+    let n = 0u32
+    while n < 48000u32 {
+        s.step(mut io)
+        n = n + 1u32
+    }
+    assert example.rack.testkit.approx(s.phi, 0.05 * std.f64.pow(200.0, 0.3), 1.0e-6)
+    // RATE 0: 0.05 Hz; RATE 100: 10 Hz; RATE 50: 0.05 · sqrt(200) = 0.7071 Hz
+    setk(mut io, K_RATE, 0.0f32)
+    s.step(mut io)
+    assert near(s.display()[1], 0.05, 1.0e-7)
+    setk(mut io, K_RATE, 100.0f32)
+    s.step(mut io)
+    assert near(s.display()[1], 10.0, 1.0e-5)
+    setk(mut io, K_RATE, 50.0f32)
+    s.step(mut io)
+    assert near(s.display()[1], 0.70710678, 1.0e-6)
+    // CV adds V / 10: RATE 50 + 2.5 V = 0.75 → 0.05 · 200^0.75
+    example.rack.testkit.patch_in(mut io, RATE_IN, 2.5f32)
+    s.step(mut io)
+    assert near(s.display()[1], 0.05 * std.f64.pow(200.0, 0.75), 1.0e-5)
+    // clamped to 0.05 … 10 Hz
+    example.rack.testkit.patch_in(mut io, RATE_IN, 10.0f32)
+    s.step(mut io)
+    assert near(s.display()[1], 10.0, 1.0e-5)
+    example.rack.testkit.patch_in(mut io, RATE_IN, -12.0f32)
+    let p0 = s.phi
+    s.step(mut io)
+    assert near(s.display()[1], 0.05, 1.0e-7)
+    assert example.rack.testkit.approx(example.rack.dsp.frac(s.phi - p0 + 1.0), 0.05 / FS, 1.0e-12)
+}
+
+test "ch_mix_is_a_linear_dry_wet_crossfade_on_both_outputs" {
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = io_wet(1.0f32, 0.0f32)                                       // wet = the input 480 samples ago
+    setk(mut io, K_MIX, 0.0f32)
+    let n = 0u64
+    while n < 2000u64 {
+        let x = (0.001 * n.to_f64()).to_f32()
+        example.rack.testkit.patch_in(mut io, IN, x)
+        if n == 1000u64 { setk(mut io, K_MIX, 50.0f32) }
+        if n == 1500u64 { setk(mut io, K_MIX, 30.0f32) }
+        s.step(mut io)
+        let wet = 0.001 * (n.to_f64() - 480.0)
+        if n < 1000u64 {
+            assert io.o[OL] == x && io.o[OR] == x                         // MIX 0 %: the dry input
+        } else if n < 1500u64 {
+            assert near(io.o[OL], 0.5 * x.to_f64() + 0.5 * wet, 1.0e-5)
+            assert near(io.o[OR], 0.5 * x.to_f64() + 0.5 * wet, 1.0e-5)
+        } else {
+            assert near(io.o[OL], 0.7 * x.to_f64() + 0.3 * wet, 1.0e-5)
+        }
+        assert io.trace[0] == io.o[OL]
+        n = n + 1u64
+    }
+}
+
+test "ch_extreme_settings_stay_finite_and_bounded_and_reset_clears_the_line" {
+    let s = example.rack.mod_ch.State.new(FS)
+    let io = example.rack.testkit.default_io(CH)
+    let rng = example.rack.dsp.Rng.new(41u32)
+    let i = 0u32
+    while i < 40000u32 {
+        if i % 4000u32 == 0u32 {
+            setk(mut io, K_RATE, if rng.rnd() < 0.5 { 0.0f32 } else { 100.0f32 })
+            setk(mut io, K_DEPTH, if rng.rnd() < 0.5 { 0.0f32 } else { 100.0f32 })
+            setk(mut io, K_VOICES, (1u32 + rng.next_u32() % 4u32).to_f32())
+            setk(mut io, K_MIX, if rng.rnd() < 0.5 { 50.0f32 } else { 100.0f32 })
+        }
+        example.rack.testkit.patch_in(mut io, IN, (12.0 * rng.rnd2()).to_f32())
+        example.rack.testkit.patch_in(mut io, RATE_IN, (12.0 * rng.rnd2()).to_f32())   // audio-rate rate CV
+        s.step(mut io)
+        assert example.rack.testkit.is_finite(io.o[OL]) && example.rack.testkit.is_finite(io.o[OR])
+        // at most 4 voices · 0.5 · 12 V with Hermite overshoot on noise
+        assert std.f32.abs(io.o[OL]) < 60.0f32 && std.f32.abs(io.o[OR]) < 60.0f32
+        assert s.phi >= 0.0 && s.phi < 1.0
+        i = i + 1u32
+    }
+    s.reset(1u32)
+    assert s.phi == 0.0
+    example.rack.testkit.patch_in(mut io, IN, 0.0f32)
+    setk(mut io, K_MIX, 100.0f32)
+    setk(mut io, K_VOICES, 4.0f32)
+    i = 0u32
+    while i < 2400u32 {
+        s.step(mut io)
+        assert io.o[OL] == 0.0f32 && io.o[OR] == 0.0f32
+        i = i + 1u32
+    }
+    assert s.vg[3] == 0.5                                                 // 4 voices at 1 / sqrt(4) from the first sample
+    // a sample rate with non-integer delays: the buffer covers 50 ms and the reads stay inside it
+    let odd = example.rack.mod_ch.State.new(44100.0)
+    i = 0u32
+    while i < 9000u32 {
+        example.rack.testkit.patch_in(mut io, IN, 5.0f32)
+        odd.step(mut io)
+        i = i + 1u32
+    }
+    assert near(io.o[OL], 10.0, 1.0e-5)
+}
