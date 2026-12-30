@@ -1,0 +1,249 @@
+namespace blood_dsp_cli
+
+// Blood DSP — Live-Reload Development Watcher (`blood-dsp watch`).
+//
+// Polls `.blood`, `plugin.json`, and `assets/` files under a plugin directory using
+// nanosecond `std.sys.Stat.modified` + file size fingerprinting:
+//   - Native mode (default): runs `blood-dsp bundle --formats standalone`, stops the
+//     previous standalone process cleanly (`IoChild.abort()`), and launches the updated binary.
+//   - Web mode (`--web`): runs `blood-dsp bundle --formats wasm` and bumps
+//     `<out-dir>/.blood_reload_gen` so `blood-dsp serve` / browser preview can live-reload.
+
+priv fn watch_should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "build" || name == "dist"
+        || name == "output" || name == "target" || name == "node_modules"
+}
+
+priv fn watch_is_interesting_file(name: str) -> bool {
+    let low = to_lower_ascii(name)
+    low.ends_with(".blood")
+        || low == "plugin.json"
+        || low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".ttf")
+        || low.ends_with(".otf")
+        || low.ends_with(".json")
+}
+
+priv fn watch_collect_entries(root: str, cur: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(cur)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let i = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name.clone()
+        let full = path_join(cur, nm)
+        if is_dir(full) {
+            if !watch_should_skip_dir(nm) {
+                watch_collect_entries(root, full, mut out)
+            }
+        } else if is_file(full) && watch_is_interesting_file(nm) {
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+            match st_opt {
+                .Some(st) => {
+                    out.push("${full}|${std.text.show(st.len)}|${std.text.show(st.modified.ns)}")
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Computes a deterministic SHA-256 fingerprint of all watched plugin source & asset files.
+pub fn compute_watch_fingerprint(plugin_dir: str) -> (str, u64) needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    watch_collect_entries(plugin_dir, plugin_dir, mut lines)
+    lines.sort()
+    let b = std.bytes.Bytes.with_capacity(lines.len() * 64u64 + 64u64)
+    let i = 0u64
+    while i < lines.len() {
+        b.push_str(lines[i])
+        b.push_byte(10u8)
+        i = i + 1u64
+    }
+    (sha256_hex(b.view_of()), lines.len())
+}
+
+/// Resolves the launched standalone executable path inside `dist_dir` for a plugin `name`.
+pub fn find_standalone_executable(dist_dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if is_macos() {
+        let app_exec = path_join(path_join(path_join(path_join(dist_dir, "${name}.app"), "Contents"), "MacOS"), name)
+        if is_file(app_exec) { return .Some(app_exec) }
+        let raw_exec = path_join(dist_dir, "${name}_standalone")
+        if is_file(raw_exec) { return .Some(raw_exec) }
+    } else if is_windows() {
+        let win_exec = path_join(dist_dir, "${name}_standalone.exe")
+        if is_file(win_exec) { return .Some(win_exec) }
+    } else {
+        let lin_exec = path_join(dist_dir, "${name}_standalone")
+        if is_file(lin_exec) { return .Some(lin_exec) }
+    }
+    // Fallback: scan dist_dir for any `*_standalone` / `*.app`
+    let entries = try { std.sys.Fs.list(dist_dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let i = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name.clone()
+        let full = path_join(dist_dir, nm)
+        if is_macos() && nm.ends_with(".app") && is_dir(full) {
+            let stem = nm[0u64..(nm.len() - 4u64)].clone()
+            let ex = path_join(path_join(path_join(full, "Contents"), "MacOS"), stem)
+            if is_file(ex) { return .Some(ex) }
+        }
+        if is_windows() && nm.ends_with("_standalone.exe") && is_file(full) {
+            return .Some(full)
+        }
+        if !is_windows() && nm.ends_with("_standalone") && is_file(full) {
+            return .Some(full)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn watch_usage() -> str {
+    "Usage: blood-dsp watch [plugin_dir] [options]\n\nWatches .blood, plugin.json, and assets/ for edits, rebuilds, and restarts preview.\n\nOptions:\n  --formats <csv>       Formats to rebuild (default: standalone, or wasm with --web)\n  --out-dir <dir>       Bundle output directory (default: <plugin_dir>/dist)\n  --web                 Rebuild WASM and update .blood_reload_gen for live web reload\n  --interval-ms <ms>    Poll interval in milliseconds (default: 400)\n  --no-launch           Rebuild on change without spawning standalone GUI\n  --once                Run one initial build and exit\n"
+}
+
+pub fn cmd_watch(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let target = "."
+    let formats = ""
+    let out_dir = ""
+    let web_mode = false
+    let no_launch = false
+    let run_once = false
+    let interval_ms = 400i64
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out(watch_usage())
+            return 0i32
+        } else if a == "--formats" && i + 1u64 < args.len() {
+            formats = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--out-dir" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--web" {
+            web_mode = true; i = i + 1u64
+        } else if a == "--no-launch" {
+            no_launch = true; i = i + 1u64
+        } else if a == "--once" {
+            run_once = true; i = i + 1u64
+        } else if a == "--interval-ms" && i + 1u64 < args.len() {
+            let parsed = std.num.parse_i64(args[i + 1u64]) ?? 400i64
+            interval_ms = if parsed >= 100i64 { parsed } else { 100i64 }
+            i = i + 2u64
+        } else if !a.starts_with("-") && target == "." {
+            target = a.clone(); i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: unknown watch option '${a}'")
+            return 2i32
+        }
+    }
+
+    let plugin_dir = resolve_abs(target)
+    if is_file(plugin_dir) {
+        plugin_dir = path_parent(plugin_dir)
+    }
+    let manifest_path = path_join(plugin_dir, "plugin.json")
+    if !is_file(manifest_path) {
+        std.sys.Stdio.eprintln("ERROR: plugin.json not found in '${plugin_dir}'")
+        return 1i32
+    }
+
+    let plugin_name = try {
+        let m = load_manifest(manifest_path)?
+        if m.plugins.len() > 0u64 { m.plugins[0].name.clone() } else { "Plugin" }
+    } catch {
+        _ => "Plugin"
+    }
+
+    let eff_out = if out_dir.is_empty() { path_join(plugin_dir, "dist") } else { resolve_abs(out_dir) }
+    let eff_fmts = if !formats.is_empty() {
+        formats
+    } else if web_mode {
+        "wasm"
+    } else {
+        "standalone"
+    }
+
+    let (last_fp, file_count) = compute_watch_fingerprint(plugin_dir)
+    println_out("[watch] Monitoring ${std.text.show(file_count)} file(s) in ${plugin_dir} (formats: ${eff_fmts})")
+
+    let child_opt: Option<std.sys.IoChild> = .None
+    let gen: u64 = 0u64
+    let need_build = true
+
+    while true {
+        if need_build {
+            gen = gen + 1u64
+            println_out("\n[watch] Build #${std.text.show(gen)} starting...")
+            // Terminate previous live standalone before overwriting binary (required on Windows!)
+            let old_child = move child_opt
+            match move old_child {
+                .Some(prev) => prev.abort()
+                .None => {}
+            }
+            child_opt = .None
+
+            let bargs = Vec.new<str>()
+            bargs.push(plugin_dir.clone())
+            bargs.push("--formats"); bargs.push(eff_fmts.clone())
+            bargs.push("--out-dir"); bargs.push(eff_out.clone())
+            let rc = cmd_bundle(bargs.view_of())
+            if rc == 0i32 {
+                println_out("[watch] Build #${std.text.show(gen)} succeeded.")
+                if web_mode {
+                    let _ = try {
+                        write_text_mode(path_join(eff_out, ".blood_reload_gen"), "${std.text.show(gen)}\n", 420u32)?
+                    } catch { std.sys.IoError { .. } => {} }
+                } else if !no_launch && !run_once {
+                    match find_standalone_executable(eff_out, plugin_name) {
+                        .Some(exe) => {
+                            let cmd = std.sys.command(exe)
+                            let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch { std.sys.IoError { .. } => .None }
+                            match move spawned {
+                                .Some(ch) => {
+                                    println_out("[watch] Launched ${exe} (pid ${std.text.show(ch.pid())})")
+                                    let _drop = move child_opt
+                                    match move _drop { .Some(p) => p.abort(), .None => {} }
+                                    child_opt = .Some(move ch)
+                                }
+                                .None => {
+                                    std.sys.Stdio.eprintln("[watch] WARN: could not launch ${exe}")
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            } else {
+                std.sys.Stdio.eprintln("[watch] Build #${std.text.show(gen)} failed (exit ${std.text.show(rc)}); waiting for next edit...")
+            }
+
+            if run_once {
+                let final_c = move child_opt
+                match move final_c {
+                    .Some(ch) => ch.abort()
+                    .None => {}
+                }
+                return rc
+            }
+            need_build = false
+        }
+
+        std.time.sleep(std.time.millis(interval_ms))
+        let (cur_fp, cur_cnt) = compute_watch_fingerprint(plugin_dir)
+        if cur_fp != last_fp {
+            last_fp = cur_fp
+            println_out("[watch] Change detected (${std.text.show(cur_cnt)} files) -> rebuilding...")
+            need_build = true
+        }
+    }
+    let leftover = move child_opt
+    match move leftover {
+        .Some(ch) => ch.abort()
+        .None => {}
+    }
+    0i32
+}

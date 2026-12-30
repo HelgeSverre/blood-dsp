@@ -1,0 +1,133 @@
+namespace blood_dsp_cli
+
+// Content-hashed shim `.o`/`.obj` compilation cache for `blood-dsp bundle`.
+//
+// Caches plugin-independent native C/ObjC/C++ shim translation units
+// (e.g. `blood_ui_metal.m` 145 KB, `blood_ui_macos.m` 64 KB, `blood_ui_win32.cpp` 46 KB,
+// `blood_ui_linux.c` 24 KB, `blood_midi_hw_*.{m,c}`) under `<sdk_root>/build/cache/`
+// keyed by SHA-256 of `(compiler, flags, source file bytes, header dependency bytes)`.
+//
+// Set `BLOOD_DSP_NO_CACHE=1` to bypass the cache (for shim development).
+
+priv fn cache_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_DSP_NO_CACHE") {
+        .Some(v) => v.trim() != "1" && to_lower_ascii(v.trim()) != "true"
+        .None => true
+    }
+}
+
+/// Computes a deterministic, path-independent 16-hex-char cache key from compiler,
+/// semantic flags (omitting volatile `-I`/`/I` temp-dir paths since header contents are
+/// hashed directly in `dep_files`), source file bytes, and header dependency bytes.
+pub fn compute_shim_obj_key(
+    compiler: str,
+    flags: [str],
+    src_file: str,
+    dep_files: [str],
+) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(65536u64)
+    b.push_str("blood-dsp-shim-cache-v2\n")
+    b.push_str("cc="); b.push_str(path_filename(compiler)); b.push_byte(10u8)
+    let fi = 0u64
+    while fi < flags.len() {
+        let fl = flags[fi]
+        if (fl == "-I" || fl == "/I") && fi + 1u64 < flags.len() {
+            // Skip volatile include-directory paths; header contents are hashed via dep_files.
+            fi = fi + 2u64
+            continue
+        }
+        b.push_str("f="); b.push_str(fl); b.push_byte(10u8)
+        fi = fi + 1u64
+    }
+    b.push_str("src="); b.push_str(path_filename(src_file)); b.push_byte(10u8)
+    let src_bytes = try { std.sys.Fs.read(src_file)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    b.push_u64(src_bytes.len()); b.push_byte(58u8)
+    b.push_bytes(src_bytes.view_of()); b.push_byte(10u8)
+
+    let di = 0u64
+    while di < dep_files.len() {
+        let dp = dep_files[di]
+        b.push_str("dep="); b.push_str(path_filename(dp)); b.push_byte(10u8)
+        let db = try { std.sys.Fs.read(dp)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        b.push_u64(db.len()); b.push_byte(58u8)
+        b.push_bytes(db.view_of()); b.push_byte(10u8)
+        di = di + 1u64
+    }
+    let full_hex = sha256_hex(b.view_of())
+    if full_hex.len() >= 16u64 { full_hex[0u64..16u64].clone() } else { full_hex }
+}
+
+/// Compiles `src_file` to a cached object file under `<sdk_root>/build/cache/` if not already cached.
+/// Returns `.Some(obj_path)` on hit or successful compile, `.None` on failure (caller falls back to direct compile).
+pub fn cached_compile_shim_obj(
+    sdk_root: str,
+    compiler: str,
+    flags: [str],
+    src_file: str,
+    dep_files: [str],
+    is_msvc: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !cache_enabled() || !is_file(src_file) {
+        return .None
+    }
+    let cache_dir = path_join(path_join(sdk_root, "build"), "cache")
+    let mk_ok = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return .None }
+
+    let key = compute_shim_obj_key(compiler, flags, src_file, dep_files)
+    let stem = sanitize_slug(path_filename(src_file))
+    let ext = if is_msvc { "obj" } else { "o" }
+    let obj_path = path_join(cache_dir, "${stem}_${key}.${ext}")
+    if is_file(obj_path) && file_size(obj_path) > 0u64 {
+        return .Some(obj_path)
+    }
+
+    let pid = std.sys.Process.pid()
+    let tmp_path = path_join(cache_dir, ".${stem}_${key}_${std.text.show(pid)}.${ext}")
+    let args = Vec.with_capacity<str>(flags.len() + 6u64)
+    let i = 0u64
+    while i < flags.len() {
+        args.push(flags[i].clone())
+        i = i + 1u64
+    }
+    if is_msvc {
+        args.push("/c")
+        args.push(src_file.clone())
+        args.push("/Fo:${tmp_path}")
+    } else {
+        args.push("-c")
+        args.push(src_file.clone())
+        args.push("-o")
+        args.push(tmp_path.clone())
+    }
+
+    let rc = run_inherit(compiler, args.view_of(), "", .None)
+    if rc != 0i32 || !is_file(tmp_path) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+        return .None
+    }
+    let moved = try {
+        std.sys.Fs.rename(tmp_path, obj_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            // Concurrent process may have populated obj_path; clean up tmp if obj_path exists
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+            is_file(obj_path)
+        }
+    }
+    if moved && is_file(obj_path) { .Some(obj_path) } else { .None }
+}
+
+/// Ensures cached `blood_default_fonts.h` exists in `<sdk_root>/build/cache/` so identical font
+/// headers are not regenerated on every bundle run. Returns path to the cached directory containing
+/// `blood_default_fonts.h`.
+pub fn ensure_cached_fonts_header(sdk_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache_dir = path_join(path_join(sdk_root, "build"), "cache")
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let out_hdr = path_join(cache_dir, "blood_default_fonts.h")
+    if !is_file(out_hdr) || file_size(out_hdr) == 0u64 {
+        emit_default_fonts_header(sdk_root, out_hdr)?
+    }
+    out_hdr
+}

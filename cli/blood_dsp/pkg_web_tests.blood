@@ -400,3 +400,125 @@ test "rack_replace_plugin_json_params preserves non-params keys and formats para
     assert out.contains("  \"params\": [\n    {\"id\": 0, \"symbol\": \"rack_tempo\"")
     assert !out.contains("\"id\": 99")
 }
+
+// ============================================================================
+// 5. Debian .deb, Windows Inno Setup, Shim Cache & Watch Fingerprint Tests
+// ============================================================================
+
+test "package_linux_deb emits valid GNU ar archive and package_windows_inno emits .iss" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_deb_inno_test")? } catch { std.sys.IoError { .. } => "" }
+        assert !tmp.is_empty()
+        let in_dir = path_join(tmp, "in")
+        let out_dir = path_join(tmp, "out")
+        let ok_dirs = try {
+            std.sys.Fs.make_dir_all(in_dir)?
+            std.sys.Fs.make_dir_all(out_dir)?
+            write_text_mode(path_join(in_dir, "Demo.clap"), "FAKE-CLAP-SO", 493u32)?
+            write_text_mode(path_join(in_dir, "Demo_standalone"), "FAKE-STANDALONE", 493u32)?
+            write_text_mode(path_join(in_dir, "Demo_standalone.exe"), "FAKE-PE-EXE", 493u32)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok_dirs
+
+        let bundles = discover_bundles(in_dir)
+        assert bundles.clap.len() == 1u64
+        assert bundles.app.len() == 2u64
+
+        let deb_path = try {
+            package_linux_deb(in_dir, out_dir, "Demo Synth", "0.2.0", bundles)?
+        } catch { _ => "" }
+        assert !deb_path.is_empty()
+        assert deb_path.ends_with(".deb")
+        let deb_bytes = try { std.sys.Fs.read(deb_path)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        assert deb_bytes.len() > 100u64
+        let hdr_str = std.text.from_utf8_slice(deb_bytes.view_of()[0u64..8u64]) ?? ""
+        assert hdr_str == "!<arch>\n"
+        let deb_text_probe = std.sys.decode_utf8_lossy(deb_bytes)
+        assert deb_text_probe.contains("debian-binary")
+        assert deb_text_probe.contains("control.tar.gz")
+        assert deb_text_probe.contains("data.tar.gz")
+
+        // Verify Inno Setup script emission (when `iscc` isn't installed, returns `.iss` path)
+        if which("iscc").is_none() {
+            let iss_path = try {
+                package_windows_inno(in_dir, out_dir, "Demo Synth", "0.2.0", bundles)?
+            } catch { _ => "" }
+            assert iss_path.ends_with(".iss")
+            let iss_txt = try { std.sys.Fs.read_text(iss_path)? } catch { _ => "" }
+            assert iss_txt.contains("AppName=Demo Synth")
+            assert iss_txt.contains("{commoncf64}\\CLAP")
+            assert iss_txt.contains("Demo_standalone.exe")
+        }
+
+        let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "compute_shim_obj_key and compute_watch_fingerprint detect file changes" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_cache_watch_test")? } catch { std.sys.IoError { .. } => "" }
+        assert !tmp.is_empty()
+        let src = path_join(tmp, "demo.blood")
+        let dep = path_join(tmp, "hdr.h")
+        let ok = try {
+            write_text_mode(src, "pub fn x() -> i32 { 1i32 }\n", 420u32)?
+            write_text_mode(dep, "#define V 1\n", 420u32)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok
+
+        let fl: [str; 2] = ["-O2", "-Wall"]
+        let deps: [str; 1] = [dep.clone()]
+        let k1 = compute_shim_obj_key("clang", fl, src, deps)
+        let k2 = compute_shim_obj_key("clang", fl, src, deps)
+        assert k1.len() == 16u64
+        assert k1 == k2
+
+        let (fp1, cnt1) = compute_watch_fingerprint(tmp)
+        assert cnt1 == 1u64
+
+        let _ = try { write_text_mode(dep, "#define V 2\n", 420u32)? } catch { std.sys.IoError { .. } => {} }
+        let k3 = compute_shim_obj_key("clang", fl, src, deps)
+        assert k3 != k1
+
+        let _ = try { write_text_mode(src, "pub fn x() -> i32 { 2222i32 }\n", 420u32)? } catch { std.sys.IoError { .. } => {} }
+        let (fp2, cnt2) = compute_watch_fingerprint(tmp)
+        assert cnt2 == 1u64
+        assert fp2 != fp1
+
+        let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "write_lv2_ttls_from_file selects ui:X11UI for .so and ui:CocoaUI for .dylib" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_lv2_ui_test")? } catch { std.sys.IoError { .. } => "" }
+        assert !tmp.is_empty()
+        let man_p = path_join(tmp, "plugin.json")
+        let lin_dir = path_join(tmp, "lin.lv2")
+        let mac_dir = path_join(tmp, "mac.lv2")
+        let mj = "{\n  \"id\": \"com.test.x11\",\n  \"name\": \"X11 Demo\",\n  \"desc\": \"Demo\",\n  \"lv2_uri\": \"https://example.org/x11\",\n  \"lv2_ttl\": \"x11.ttl\",\n  \"auv2_type\": \"aumu\",\n  \"auv2_subt\": \"X11d\",\n  \"has_gui\": true,\n  \"params\": [{ \"id\": 0, \"symbol\": \"gain\", \"name\": \"Gain\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5 }]\n}\n"
+        let ok = try {
+            write_text_mode(man_p, mj, 420u32)?
+            write_lv2_ttls_from_file(man_p, lin_dir, "demo.so", "demo_ui.so")?
+            write_lv2_ttls_from_file(man_p, mac_dir, "demo.dylib", "demo_ui.dylib")?
+            true
+        } catch { _ => false }
+        assert ok
+
+        let lin_m = try { std.sys.Fs.read_text(path_join(lin_dir, "manifest.ttl"))? } catch { _ => "" }
+        let lin_p = try { std.sys.Fs.read_text(path_join(lin_dir, "x11.ttl"))? } catch { _ => "" }
+        assert lin_m.contains("a ui:X11UI ;")
+        assert lin_m.contains("ui:binary <demo_ui.so>")
+        assert lin_p.contains("a ui:X11UI ;")
+
+        let mac_m = try { std.sys.Fs.read_text(path_join(mac_dir, "manifest.ttl"))? } catch { _ => "" }
+        let mac_p = try { std.sys.Fs.read_text(path_join(mac_dir, "x11.ttl"))? } catch { _ => "" }
+        assert mac_m.contains("a ui:CocoaUI ;")
+        assert mac_m.contains("ui:binary <demo_ui.dylib>")
+        assert mac_p.contains("a ui:CocoaUI ;")
+
+        let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    }
+}

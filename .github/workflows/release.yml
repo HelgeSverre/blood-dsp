@@ -1,0 +1,155 @@
+name: Blood DSP Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build-cli:
+    name: Build blood-dsp (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            ext: ""
+            archive: tar.gz
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            ext: ""
+            archive: tar.gz
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
+            archive: tar.gz
+          - target: windows-x86_64
+            os: windows-2022
+            ext: ".exe"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@22 lld
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
+          ARCH_NAME="$(uname -m)"
+          if [ "$ARCH_NAME" = "aarch64" ] || [ "$ARCH_NAME" = "arm64" ]; then
+            BLOOD_TAR="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+          else
+            BLOOD_TAR="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          fi
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_TAR}" -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
+          $dst = "$env:USERPROFILE\.blood"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $bloodBin = (Get-ChildItem -Path $dst -Recurse -Filter "blood.exe" | Select-Object -First 1).DirectoryName
+          $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Test & build blood-dsp (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist_release
+          (cd cli/blood_dsp && BLOOD_DSP_SDK_ROOT="$(pwd)/../.." blood test --release && blood build --release -o ../../dist_release/blood-dsp)
+          chmod +x dist_release/blood-dsp
+          ./dist_release/blood-dsp --version
+          tar -C dist_release -czf "dist_release/blood-dsp-${{ matrix.target }}.tar.gz" blood-dsp
+
+      - name: Test & build blood-dsp (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist_release | Out-Null
+          $env:BLOOD_DSP_SDK_ROOT = (Get-Location).Path
+          Push-Location cli\blood_dsp
+          try {
+            blood test --release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood build --release -o ..\..\dist_release\blood-dsp.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          .\dist_release\blood-dsp.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path dist_release\blood-dsp.exe -DestinationPath "dist_release\blood-dsp-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist_release/blood-dsp-${{ matrix.target }}.${{ matrix.archive }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-cli]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release_assets
+        run: |
+          sha256sum blood-dsp-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create / update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --clobber
+          else
+            gh release create "$TAG" release_assets/* \
+              --title "Blood DSP $TAG" \
+              --generate-notes
+          fi

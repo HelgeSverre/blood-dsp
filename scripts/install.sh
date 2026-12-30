@@ -148,10 +148,61 @@ chmod +x "$STAGE_DIR/scripts/"*.sh 2>/dev/null || true
 rm -rf "$SDK_DIR"
 mv "$STAGE_DIR" "$SDK_DIR"
 
-printf '[..] Compiling native pure-Blood `blood-dsp` CLI...\n'
 OUT_BIN="$SDK_DIR/bin/blood-dsp"
 mkdir -p "$SDK_DIR/bin"
-(cd "$SDK_DIR/cli/blood_dsp" && "$BLOOD_BIN" build --release -o "$OUT_BIN")
+
+PREBUILT_OK=0
+case "$REF" in
+  v*)
+    OS_TAG=""
+    case "$(uname -s)" in
+      Darwin) OS_TAG="macos" ;;
+      Linux)  OS_TAG="linux" ;;
+    esac
+    ARCH_TAG=""
+    case "$(uname -m)" in
+      arm64|aarch64) ARCH_TAG="arm64" ;;
+      x86_64|amd64)  ARCH_TAG="x86_64" ;;
+    esac
+    if [ -n "$OS_TAG" ] && [ -n "$ARCH_TAG" ]; then
+      ASSET="blood-dsp-${OS_TAG}-${ARCH_TAG}.tar.gz"
+      PRE_URL="https://github.com/${REPO}/releases/download/${REF}/${ASSET}"
+      PRE_TAR="$TMP_DIR/$ASSET"
+      if curl -fsSL "$PRE_URL" -o "$PRE_TAR" 2>/dev/null; then
+        SUM_URL="https://github.com/${REPO}/releases/download/${REF}/SHA256SUMS.txt"
+        SUM_OK=1
+        if curl -fsSL "$SUM_URL" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
+          EXP="$(awk -v f="$ASSET" '$2 == f {print $1}' "$TMP_DIR/SHA256SUMS.txt")"
+          if [ -n "$EXP" ]; then
+            if command -v shasum >/dev/null 2>&1; then
+              ACT="$(shasum -a 256 "$PRE_TAR" | awk '{print $1}')"
+            elif command -v sha256sum >/dev/null 2>&1; then
+              ACT="$(sha256sum "$PRE_TAR" | awk '{print $1}')"
+            else
+              ACT="$EXP"
+            fi
+            if [ "$ACT" != "$EXP" ]; then
+              printf 'WARN: SHA-256 mismatch for %s; falling back to source build.\n' "$ASSET" >&2
+              SUM_OK=0
+            fi
+          fi
+        fi
+        if [ "$SUM_OK" -eq 1 ] && tar -xzf "$PRE_TAR" -C "$SDK_DIR/bin" blood-dsp 2>/dev/null && [ -f "$OUT_BIN" ]; then
+          chmod 0755 "$OUT_BIN"
+          if "$OUT_BIN" --version >/dev/null 2>&1; then
+            PREBUILT_OK=1
+            printf '[OK] Downloaded prebuilt native `blood-dsp` (%s-%s)\n' "$OS_TAG" "$ARCH_TAG"
+          fi
+        fi
+      fi
+    fi
+    ;;
+esac
+
+if [ "$PREBUILT_OK" -eq 0 ]; then
+  printf '[..] Compiling native pure-Blood `blood-dsp` CLI...\n'
+  (cd "$SDK_DIR/cli/blood_dsp" && "$BLOOD_BIN" build --release -o "$OUT_BIN")
+fi
 chmod 0755 "$OUT_BIN"
 cp "$OUT_BIN" "$BIN_DIR/blood-dsp"
 chmod 0755 "$BIN_DIR/blood-dsp"

@@ -11,19 +11,19 @@ Core real-time DSP building blocks, audio buffers, math, CV/modular utilities, s
 
 | Module | Namespace | Key Types & Functions |
 | :--- | :--- | :--- |
-| `buffers.blood` | `blood_dsp_core.buffers` | `BusRole`, `BusSpec`, `SampleFormat`, `ChannelAccess`, `BufferFlags`, `check_any_cross_alias`, `has_overlapping_outputs` |
+| `buffers.blood` | `blood_dsp_core.buffers` | `BusRole`, `BusSpec`, `SampleFormat`, `ChannelAccess`, `BufferFlags`, `check_any_cross_alias`, `has_overlapping_outputs`, SIMD `gain_block_simd`, `mix_add_scaled_simd`, `peak_abs_block_simd` |
 | `math.blood` | `blood_dsp_core.math` | `WrapIndex`, `flush_denormal_f32`/`f64`, `clamp_f32`/`f64`, `soft_clip_f32`, `safe_output_f32`/`f64`, `poly_blep_f32`, `midi_note_to_hz_f64`, `pow10_f32`/`f64`, `db_to_lin_f32`/`f64`, `lin_to_db_f32`/`f64`, `exp_taper`/`exp_taper_f32`, `fast_tanh_f32`, `fast_sin_f32`, `fast_tan_f32` |
 | `cv.blood` | `blood_dsp_core.cv` | `SchmittTrigger`, `TriggerPulse`, `ClockMeter`, `StepCounter`, `TptSvfCoeffs64`, `TptSvfState64`, `OnePoleSmoother`, `SlewLimiter`, `HermiteDelayLine`, `DelayBank`, `XorShiftRng`, `Oversampler4x`, `QuadratureOsc`, `ChangeCacheF32`/`F64`/`2F64`, `poly_blep_f64`, `poly_blamp_f64`, `polyblep_saw_f64`, `polyblep_pulse_f64`, `polyblamp_tri_f64`, `hermite4_f64` |
 | `filters.blood` | `blood_dsp_core.filters` | `SvfMode`, `CytomicSvf`, `CytomicSvf4` (4-lane SIMD), `TptLadder4`, `DiodeLadder4`, `VicanekBiquad`, `DcBlocker` |
-| `osc.blood` | `blood_dsp_core.osc` | `WaveShape`, `PolyBlepOsc`, `NoiseGen`, `poly_blep_f64` |
-| `envelopes.blood` | `blood_dsp_core.envelopes` | `EnvStage`, `AdsrEnv`, `DecayEnvelope`, `AccentSweep`, `LfoShape`, `TempoLfo`, `vca_shape_303` |
+| `osc.blood` | `blood_dsp_core.osc` | `WaveShape`, `PolyBlepOsc`, `PolyBlepOsc4` (4-lane SIMD), `NoiseGen`, `poly_blep_f64` |
+| `envelopes.blood` | `blood_dsp_core.envelopes` | `EnvStage`, `AdsrEnv`, `AdsrEnv4` (4-lane SIMD), `DecayEnvelope`, `AccentSweep`, `LfoShape`, `TempoLfo`, `vca_shape_303` |
 | `delay.blood` | `blood_dsp_core.delay` | `DelayLine`, `Pow2DelayLine` |
 | `reverb.blood` | `blood_dsp_core.reverb` | `PlateParams`, `PlateBranch`, `DattorroPlate`, `HouseholderFdn8` |
 | `nonlinear.blood` | `blood_dsp_core.nonlinear` | `ShaperKind`, `Adaa1`, `Adaa2`, `BitCrusher`, `eval_f`/`f1`/`f2`, `ring_mod_stereo` |
 | `rates.blood` | `blood_dsp_core.rates` | `HalfBandFir15`, `FirOversampler4x`, `HiirOversampler4x`, `OsFactor`, `VariableOversampling`, `QuadSample`, `SincResampler`, `CoreRateAdapter` |
 | `spectral.blood` | `blood_dsp_core.spectral` | `RealFftF32`, `RealFftF64`, `StftProcessor`, `IrAsset` (`linear`), `PartitionedConvolver`, `reclaim_ir_asset`, `spectral_flux`, `parabolic_peak_offset`, `smooth_spectral_envelope` |
 | `events.blood` | `blood_dsp_core.events` | `NoteExprKind`, `AudioEventKind`, `AudioEvent`, `ProcessStatus`, `EventBuffer` |
-| `rt_sync.blood` | `blood_dsp_core.rt_sync` | `ReaperCap`, `reaper_cap_non_rt`, `SpscU64State`/`Producer`/`Consumer` (`spsc_u64_pair`), `AtomicF32`, `TripleSync`/`Writer`/`Reader` (`triple_buffer_pair`, `TripleReader.empty`), `Snapshot<T>`/`SnapshotWriter`/`SnapshotReader` (`snapshot_channel`), `TraceRing`, `RtDiagEvent`, `AssetPipeWorker`/`AssetPipeAudio` (`asset_pipe_pair`) |
+| `rt_sync.blood` | `blood_dsp_core.rt_sync` | `ReaperCap`, `reaper_cap_non_rt`, `SpscU64State`/`Producer`/`Consumer` (`spsc_u64_pair`), `PackedMidiEvent`, `UiMidiSender`/`UiMidiReceiver` (`ui_midi_ring_pair`), `AtomicF32`, `StereoPeakMeter`, `TripleSync`/`Writer`/`Reader` (`triple_buffer_pair`, `TripleReader.empty`), `Snapshot<T>`/`SnapshotWriter`/`SnapshotReader` (`snapshot_channel`), `TraceRing`, `RtDiagEvent`, `AssetPipeWorker`/`AssetPipeAudio` (`asset_pipe_pair`) |
 
 ---
 
@@ -34,9 +34,9 @@ Parameter schema, atomic parameter storage, smoothing, formatting/parsing, versi
 | :--- | :--- | :--- |
 | `spec.blood` | `blood_dsp_params.spec` | `ParamScope`, `UnitKind`, `ScaleKind`, `ParamSpec`, `ParamTable`, `snap_plain`, `normalize_plain`, `denormalize_norm` |
 | `store.blood` | `blood_dsp_params.store` | `ParamSource`, `ParamStore` (atomic storage, dirty bitmask, `generation`/`preset_generation`, `get_plain`/`set_plain`, `get_normalized`/`set_normalized_from`) |
-| `format.blood` | `blood_dsp_params.format` | `format_plain_bytes`, `parse_plain_bytes` (zero-alloc locale-independent formatting & unit parsing) |
+| `format.blood` | `blood_dsp_params.format` | `format_plain_bytes`, `parse_plain_bytes`, `format_plain_str`, `midi_note_name`, `fmt_pad2`, `fmt_pad3`, `fmt_hex2`, `fmt_fixed`, `fmt_dbfs`, `fmt_hz`, `fmt_ms`, `fmt_pct`, `fmt_semitones` |
 | `smoother.blood` | `blood_dsp_params.smoother` | `SmoothStyle`, `Smoother` |
-| `state.blood` | `blood_dsp_params.state` | `ParamsAndBlob`, `LegacyKvEntry`, `encode_bdsp_frame`, `decode_bdsp_frame`, `is_bdsp_frame`, `encode_params_and_blob` (`"BDPB"`), `encode_plain_params_and_blob`, `decode_params_and_blob`, `apply_params_to_store`, `apply_plain_params_to_store`, `parse_legacy_dpf_kv` |
+| `state.blood` | `blood_dsp_params.state` | `ParamsAndBlob`, `LegacyKvEntry`, `StateChunkWriter`, `StateChunkReader` (`"BDTL"` multi-chunk TLV), `encode_bdsp_frame`, `decode_bdsp_frame`, `is_bdsp_frame`, `encode_params_and_blob` (`"BDPB"`), `encode_plain_params_and_blob`, `decode_params_and_blob`, `apply_params_to_store`, `apply_plain_params_to_store`, `parse_legacy_dpf_kv` |
 | `preset.blood` | `blood_dsp_params.preset` | `PresetMeta`, `PresetEntry`, `PresetCatalog`, `LicenseStatus`, `LicenseVerifier` (opt-in service), `encode_clipboard_preset`/`decode_clipboard_preset`, `encode_vstpreset`/`decode_vstpreset_comp`, `encode_aupreset_xml`/`decode_aupreset_data`, `encode_lv2_preset_ttl` |
 | `remote_controls.blood` | `blood_dsp_params.remote_controls` | `RemoteControlPage`, `RemoteControlBank` |
 | `undo.blood` | `blood_dsp_params.undo` | `ParamDelta`, `UndoEntry`, `UndoStack` |
@@ -102,7 +102,9 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
 
 | Package / Module | Namespace | Key Types & Functions |
 | :--- | :--- | :--- |
-| `blood_dsp_ui/canvas.blood` | `blood_dsp_ui.canvas` | `DrawCmd` (72 B), `PathSeg` (28 B), `Canvas2D` (all 22 opcodes `0..21`: `fill_rrect`, `stroke_rrect`, `fill_circle`, `stroke_circle`, `line`, `arc`, `quad_to`, `cubic_to`, `arc_to`, `fill_path`, `stroke_path`, `text`, `text_bytes_slice`, `set_shadow`, `translate`, `rotate`, `scale`, `set_opacity`, `fill_pattern`, `register_font`, `register_image`, `draw_image`, `draw_image_region`), `pack_rgba`, `fade`, `measure_text`, `PTR_*` & `KEY_*` constants |
+| `blood_dsp_ui/canvas.blood` | `blood_dsp_ui.canvas` | `DrawCmd` (72 B), `PathSeg` (28 B), `Canvas2D` (all 22 opcodes `0..21`, `content_hash`), `Canvas2DLayer` (`capture_layer` / `append_layer` static layer cache), `pack_rgba`, `fade`, `measure_text`, `PTR_*` & `KEY_*` constants |
+| `blood_dsp_ui/layout.blood` | `blood_dsp_ui.layout` | `rgb`, `rgba`, `hex`, `hex_alpha`, `rect`, `pad`, `pad_xy`, `pad_trbl`, `split_top`/`bottom`/`left`/`right`, `hstack_cell`, `vstack_cell`, `grid_cell`, `center_in`, `align_right`, `align_bottom` |
+| `blood_dsp_ui/canvas_widgets.blood` | `blood_dsp_ui.canvas_widgets` | `WidgetPalette` (`dark_studio`, `warm_analog`, `oled_hardware`, `light_lab`), `WidgetContext` (hover, fine-drag, double-click reset, scroll, focus, keyboard nav), `ABBank`, `PresetBarState`, `PianoKeybedState`, interactive `Canvas2D` widgets: `panel`, `section_header`, `badge`, `led`, `knob`, `slider_h`, `slider_v`, `toggle_button`, `action_button`, `pill_selector`, `dropdown_trigger`/`dropdown_overlay`, `preset_bar`, `peak_meter_stereo`, `piano_keybed`, `tooltip_overlay` |
 | `blood_dsp_ui/model.blood` | `blood_dsp_ui.model` | `ControlKind`, `ControlItem`, `ScrollAccumulator`, `FrameInfo`, `ScrollState`, `FocusRing`, `UiModel` |
 | `blood_dsp_ui/widgets.blood` | `blood_dsp_ui.widgets` | `TextFieldState`, `draw_panel`, `draw_rotary_knob`, `draw_modulated_knob`, `draw_toggle_button`, `draw_slider`, `draw_peak_meter`, `draw_step_cell`, `draw_filter_curve`, `draw_piano_keybed`, `draw_context_menu`, `draw_hw_toolbar`, `draw_active_part_strip`, `draw_text_field`, `draw_fault_banner` |
 | `blood_dsp_ui/a11y.blood` | `blood_dsp_ui.a11y` | `A11yRole`, `A11yNode`, `A11yTree` (`hit_test`, `tab_next`/`tab_prev`, `to_aria_json`), `A11yPaletteKind` (6 WCAG 2.1 AA / color-blind palettes), `relative_luminance`, `contrast_ratio`, `meets_wcag_aa`, `meets_wcag_aaa`, `palette_for_kind` |
@@ -167,7 +169,8 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | `test` | Runs `blood test --release` in the current Blood plugin/workspace (`-k`/`--filter`, or `--sanitizers` for ASan/TSan/UBSan). |
 | `install <path>` | Installs `.clap`, `.vst3`, `.component`, and `.lv2` bundles from a file or `dist/` directory into the OS user plugin directories (and refreshes macOS `AudioComponentRegistrar`). |
 | `validate <path>` | Runs installed host validators (`clap-validator`, `pluginval` L10, `sord_validate`) against bundles in a file or `dist/` directory. |
-| `preview --web <dist>` | Serves a COOP/COEP local WebAssembly AudioWorklet + Canvas2D + ARIA preview for any bundled consumer plugin (`--port 8787`). |
+| `preview [dir\|--web <dist>]` | Launches the plugin's native standalone GUI (auto-bundling if missing) or serves a COOP/COEP WebAssembly AudioWorklet + Canvas2D + ARIA preview (`--port 8787`). |
+| `watch [dir]` | Watches `.blood`, `plugin.json`, and `assets/` for edits, rebuilds with cached shims, and relaunches standalone GUI (or bumps `/__reload` with `--web`). |
 | `gen-meta` | Emits C profile headers, LV2 `.ttl` files, CLAP `.bdsp-preset` files, or WAM 2.0 bundles from `plugin.json` (`--check` for drift detection). |
 | `auv3` | Builds signed macOS AUv3 `.appex` + host `.app`, or real **iOS/iPadOS `arm64` AUv3** with `--ios` (`--sdk iphoneos\|iphonesimulator`, `--min-ios 17.4`, `--no-canvas`). |
 | `direct-vst3` / `direct-auv2` | Builds Phase-2 zero-C++ Direct C11 VST3 or AUv2 bundles (`--has-gui`). |
@@ -184,4 +187,4 @@ Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](fram
 | `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
 | `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 9 reference bundles (when invoked without a path). |
 | `bench` | Runs the pure-Blood portfolio audio quality, loudness, T60, and CPU benchmark suite (`--plugin`, `--markdown`, `--json`). |
-| `package` | Packages staged reference bundles into macOS release installers (`--installer tarball\|pkg\|dmg`, `--out-dir`). |
+| `package` | Packages staged bundles into release installers (`--installer tarball\|pkg\|dmg\|deb\|inno`, `--out-dir`, `--sign-identity`, `--notarize-profile`) + `SHA256SUMS.txt` + SBOM `manifest.json`. |

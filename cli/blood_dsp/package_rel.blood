@@ -69,7 +69,7 @@ pub fn discover_bundles(in_dir: str) -> DiscoveredBundles needs { std.sys.Fs } {
             auv2.push(move full)
         } else if low.ends_with(".lv2") && dir_flag {
             lv2.push(move full)
-        } else if (low.ends_with(".app") && dir_flag) || (low.ends_with("_standalone.exe") && file_flag) {
+        } else if (low.ends_with(".app") && dir_flag) || (low.ends_with("_standalone.exe") && file_flag) || (low.ends_with("_standalone") && file_flag) {
             app.push(move full)
         }
         j = j + 1u64
@@ -805,11 +805,297 @@ pub fn format_release_manifest_json(
 }
 
 // ============================================================================
+// Pure-Blood Linux `.deb`, Windows Inno Setup `.iss`, & Signing/Notarization
+// ============================================================================
+
+priv fn push_ar_padded(mut out: Vec<u8>, s: str, width: u64) {
+    let sb: [u8] = s
+    let i = 0u64
+    while i < width {
+        if i < sb.len() { out.push(sb[i]) } else { out.push(32u8) }
+        i = i + 1u64
+    }
+}
+
+priv fn push_ar_member(mut out: Vec<u8>, name: str, data: [u8]) {
+    push_ar_padded(mut out, name, 16u64)
+    push_ar_padded(mut out, "0", 12u64)
+    push_ar_padded(mut out, "0", 6u64)
+    push_ar_padded(mut out, "0", 6u64)
+    push_ar_padded(mut out, "100644", 8u64)
+    push_ar_padded(mut out, std.text.show(data.len()), 10u64)
+    out.push(0x60u8); out.push(0x0Au8) // "`\n"
+    let i = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i = i + 1u64
+    }
+    if (data.len() & 1u64) != 0u64 {
+        out.push(0x0Au8)
+    }
+}
+
+priv fn deb_arch_name() -> str needs { std.sys.Process, std.sys.Env } {
+    let a = host_arch()
+    if a == "arm64" || a == "aarch64" { "arm64" } else { "amd64" }
+}
+
+priv fn tar_gz_pack_dir_contents(src_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let raw_tar = Vec.with_capacity<u8>(65536u64)
+    let w = tar.Writer.new()
+    let entries = std.sys.Fs.list(src_dir)?
+    let names = Vec.with_capacity<str>(entries.len())
+    let i = 0u64
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i = i + 1u64
+    }
+    names.sort()
+    let j = 0u64
+    while j < names.len() {
+        let nm = names[j].clone()
+        tar_add_path(mut w, mut raw_tar, path_join(src_dir, nm), nm)?
+        j = j + 1u64
+    }
+    w.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+/// Builds a standard Debian `.deb` (`ar` archive with `debian-binary`, `control.tar.gz`,
+/// `data.tar.gz`) in 100% pure Blood (zero `dpkg-deb` dependency).
+pub fn package_linux_deb(
+    in_dir: str,
+    out_dir: str,
+    name: str,
+    version: str,
+    bundles: view DiscoveredBundles,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackageError } {
+    let arch = deb_arch_name()
+    let pkg_name = to_lower_ascii(sanitize_slug(name)).replace("_", "-")
+    let out_deb = path_join(out_dir, "${pkg_name}_${version}_${arch}.deb")
+    let tmp = try {
+        make_temp_dir("blood_dsp_deb")?
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "failed to create temp dir for .deb" }
+    }
+    let stage_root = path_join(tmp, "data")
+    let ctrl_root = path_join(tmp, "ctrl")
+    try {
+        std.sys.Fs.make_dir_all(stage_root)?
+        std.sys.Fs.make_dir_all(ctrl_root)?
+
+        let clap_dst = path_join(stage_root, "usr/lib/clap")
+        let vst3_dst = path_join(stage_root, "usr/lib/vst3")
+        let lv2_dst = path_join(stage_root, "usr/lib/lv2")
+        let bin_dst = path_join(stage_root, "usr/bin")
+
+        let i = 0u64
+        while i < bundles.clap.len() {
+            std.sys.Fs.make_dir_all(clap_dst)?
+            let src = bundles.clap[i]
+            let dst = path_join(clap_dst, path_filename(src))
+            if is_dir(src) { copy_tree(src, dst)? } else { copy_file_mode(src, dst, 493u32)? }
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < bundles.vst3.len() {
+            std.sys.Fs.make_dir_all(vst3_dst)?
+            let src = bundles.vst3[i]
+            copy_tree(src, path_join(vst3_dst, path_filename(src)))?
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < bundles.lv2.len() {
+            std.sys.Fs.make_dir_all(lv2_dst)?
+            let src = bundles.lv2[i]
+            copy_tree(src, path_join(lv2_dst, path_filename(src)))?
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < bundles.app.len() {
+            let src = bundles.app[i]
+            if is_file(src) && !to_lower_ascii(src).ends_with(".exe") {
+                std.sys.Fs.make_dir_all(bin_dst)?
+                copy_file_mode(src, path_join(bin_dst, path_filename(src)), 493u32)?
+            }
+            i = i + 1u64
+        }
+        let desk_src = path_join(in_dir, "desktop")
+        if is_dir(desk_src) {
+            let apps_dst = path_join(stage_root, "usr/share/applications")
+            let icons_dst = path_join(stage_root, "usr/share/icons")
+            let dents = std.sys.Fs.list(desk_src)?
+            let di = 0u64
+            while di < dents.len() {
+                let dnm = dents[di].name.clone()
+                let dp = path_join(desk_src, dnm)
+                if dnm.ends_with(".desktop") && is_file(dp) {
+                    std.sys.Fs.make_dir_all(apps_dst)?
+                    copy_file_mode(dp, path_join(apps_dst, dnm), 420u32)?
+                } else if dnm == "hicolor" && is_dir(dp) {
+                    std.sys.Fs.make_dir_all(icons_dst)?
+                    copy_tree(dp, path_join(icons_dst, "hicolor"))?
+                }
+                di = di + 1u64
+            }
+        }
+
+        let ctrl_txt = "Package: ${pkg_name}\nVersion: ${version}\nSection: sound\nPriority: optional\nArchitecture: ${arch}\nMaintainer: Blood DSP <noreply@blood-dsp.local>\nDescription: ${name} audio plugin bundle built with Blood DSP\n"
+        write_text_mode(path_join(ctrl_root, "control"), ctrl_txt, 420u32)?
+
+        let ctrl_gz = tar_gz_pack_dir_contents(ctrl_root)?
+        let data_gz = tar_gz_pack_dir_contents(stage_root)?
+
+        let deb = Vec.with_capacity<u8>(64u64 + ctrl_gz.len() + data_gz.len())
+        let magic: [u8] = "!<arch>\n"
+        let mi = 0u64
+        while mi < magic.len() { deb.push(magic[mi]); mi = mi + 1u64 }
+        let dbin: [u8] = "2.0\n"
+        push_ar_member(mut deb, "debian-binary", dbin)
+        push_ar_member(mut deb, "control.tar.gz", ctrl_gz.view_of())
+        push_ar_member(mut deb, "data.tar.gz", data_gz.view_of())
+        write_bytes_mode(out_deb, deb.view_of(), 420u32)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+            fail PackageError.Message { text: "failed to assemble .deb package" }
+        }
+        _ => {
+            let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+            fail PackageError.Message { text: "tar assembly failed for .deb" }
+        }
+    }
+    let _ = try { remove_tree_if_exists(tmp)? } catch { std.sys.IoError { .. } => {} }
+    out_deb
+}
+
+/// Generates a Windows Inno Setup `.iss` installer script (and compiles it with `iscc` if installed).
+pub fn package_windows_inno(
+    in_dir: str,
+    out_dir: str,
+    name: str,
+    version: str,
+    bundles: view DiscoveredBundles,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    let slug = sanitize_slug(name)
+    let iss_path = path_join(out_dir, "${slug}-${version}-windows-x86_64.iss")
+    let out_base = "${slug}-${version}-windows-x86_64-setup"
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("; Auto-generated by blood-dsp package --installer inno\n")
+    b.push_str("[Setup]\n")
+    b.push_str("AppName=${name}\n")
+    b.push_str("AppVersion=${version}\n")
+    b.push_str("DefaultDirName={autopf}\\${name}\n")
+    b.push_str("DefaultGroupName=${name}\n")
+    b.push_str("ArchitecturesAllowed=x64compatible\n")
+    b.push_str("ArchitecturesInstallIn64BitMode=x64compatible\n")
+    b.push_str("OutputDir=${out_dir}\n")
+    b.push_str("OutputBaseFilename=${out_base}\n")
+    b.push_str("Compression=lzma2\n")
+    b.push_str("SolidCompression=yes\n\n")
+    b.push_str("[Files]\n")
+    let i = 0u64
+    while i < bundles.clap.len() {
+        let nm = path_filename(bundles.clap[i])
+        b.push_str("Source: \"${path_join(in_dir, nm)}\"; DestDir: \"{commoncf64}\\CLAP\"; Flags: ignoreversion\n")
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < bundles.vst3.len() {
+        let nm = path_filename(bundles.vst3[i])
+        b.push_str("Source: \"${path_join(in_dir, nm)}\\*\"; DestDir: \"{commoncf64}\\VST3\\${nm}\"; Flags: ignoreversion recursesubdirs createallsubdirs\n")
+        i = i + 1u64
+    }
+    let first_exe = ""
+    i = 0u64
+    while i < bundles.app.len() {
+        let nm = path_filename(bundles.app[i])
+        if to_lower_ascii(nm).ends_with(".exe") {
+            if first_exe.is_empty() { first_exe = nm.clone() }
+            b.push_str("Source: \"${path_join(in_dir, nm)}\"; DestDir: \"{app}\"; Flags: ignoreversion\n")
+        }
+        i = i + 1u64
+    }
+    if !first_exe.is_empty() {
+        b.push_str("\n[Icons]\n")
+        b.push_str("Name: \"{group}\\${name}\"; Filename: \"{app}\\${first_exe}\"\n")
+    }
+    try {
+        write_text_mode(iss_path, b.to_str() ?? "", 420u32)?
+    } catch {
+        std.sys.IoError { .. } => fail PackageError.Message { text: "failed to write Inno Setup script '${iss_path}'" }
+    }
+    match which("iscc") {
+        .Some(iscc) => {
+            let rc = run_inherit(iscc, [iss_path.clone()], "", .None)
+            let setup_exe = path_join(out_dir, "${out_base}.exe")
+            if rc == 0i32 && is_file(setup_exe) {
+                return setup_exe
+            }
+            fail PackageError.Message { text: "iscc failed compiling '${iss_path}' (exit ${std.text.show(rc)})" }
+        }
+        .None => iss_path
+    }
+}
+
+priv fn maybe_sign_and_notarize(
+    artifact: str,
+    installer: str,
+    sign_identity: str,
+    notarize_profile: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    let final_art = artifact.clone()
+    if !sign_identity.is_empty() {
+        if is_macos() {
+            if installer == "pkg" {
+                let signed_pkg = "${artifact}.signed.pkg"
+                let rc = run_inherit("productsign", ["--sign", sign_identity.clone(), artifact.clone(), signed_pkg.clone()], "", .None)
+                if rc != 0i32 {
+                    fail PackageError.Message { text: "productsign failed (exit ${std.text.show(rc)})" }
+                }
+                let _ = try { std.sys.Fs.rename(signed_pkg, artifact)? } catch { std.sys.IoError { .. } => {} }
+            } else if installer == "dmg" {
+                let rc = run_inherit("codesign", ["--force", "--timestamp", "--sign", sign_identity.clone(), artifact.clone()], "", .None)
+                if rc != 0i32 {
+                    fail PackageError.Message { text: "codesign failed on DMG (exit ${std.text.show(rc)})" }
+                }
+            }
+        } else if is_windows() && to_lower_ascii(final_art).ends_with(".exe") {
+            let st = which("signtool") ?? "signtool.exe"
+            let sa = Vec.new<str>()
+            sa.push("sign"); sa.push("/fd"); sa.push("SHA256")
+            sa.push("/tr"); sa.push("http://timestamp.digicert.com"); sa.push("/td"); sa.push("SHA256")
+            if to_lower_ascii(sign_identity).ends_with(".pfx") {
+                sa.push("/f"); sa.push(sign_identity.clone())
+            } else {
+                sa.push("/n"); sa.push(sign_identity.clone())
+            }
+            sa.push(final_art.clone())
+            let rc = run_inherit(st, sa.view_of(), "", .None)
+            if rc != 0i32 {
+                fail PackageError.Message { text: "signtool failed (exit ${std.text.show(rc)})" }
+            }
+        }
+    }
+    if !notarize_profile.is_empty() && is_macos() && (installer == "pkg" || installer == "dmg") {
+        let rc_n = run_inherit("xcrun", ["notarytool", "submit", final_art.clone(), "--keychain-profile", notarize_profile.clone(), "--wait"], "", .None)
+        if rc_n != 0i32 {
+            fail PackageError.Message { text: "xcrun notarytool submit failed (exit ${std.text.show(rc_n)})" }
+        }
+        let rc_s = run_inherit("xcrun", ["stapler", "staple", final_art.clone()], "", .None)
+        if rc_s != 0i32 {
+            fail PackageError.Message { text: "xcrun stapler staple failed (exit ${std.text.show(rc_s)})" }
+        }
+    }
+    final_art
+}
+
+// ============================================================================
 // CLI Command Entrypoint
 // ============================================================================
 
 priv fn package_usage() -> str {
-    "Usage: blood-dsp package [options]\n\nOptions:\n  --installer tarball|pkg|dmg   Release format (default: tarball)\n  --input-dir <dir>             Staged bundle directory (default: <sdk>/output)\n  --out-dir <dir>               Output directory (default: <sdk>/output/dist)\n  --name <name>                 Release archive prefix (default: blood-dsp)\n  --version <ver>               Release version (default: 0.1.0)\n  --identifier <id>             macOS .pkg bundle identifier prefix (default: com.helgesverre.blood-dsp)\n"
+    "Usage: blood-dsp package [options]\n\nOptions:\n  --installer tarball|pkg|dmg|deb|inno   Release format (default: tarball)\n  --input-dir <dir>                      Staged bundle directory (default: <sdk>/output)\n  --out-dir <dir>                        Output directory (default: <sdk>/output/dist)\n  --name <name>                          Release archive prefix (default: blood-dsp)\n  --version <ver>                        Release version (default: 0.1.0)\n  --identifier <id>                      macOS .pkg bundle identifier prefix (default: com.helgesverre.blood-dsp)\n  --sign-identity <id>                   Signing identity (macOS Developer ID / Windows cert name or .pfx)\n  --notarize-profile <profile>           macOS notarytool keychain profile (runs submit --wait + staple)\n"
 }
 
 pub fn cmd_package(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
@@ -820,6 +1106,8 @@ pub fn cmd_package(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.
     let name = "blood-dsp"
     let version = "0.1.0"
     let identifier = "com.helgesverre.blood-dsp"
+    let sign_identity = ""
+    let notarize_profile = ""
 
     let i = 0u64
     while i < args.len() {
@@ -839,14 +1127,18 @@ pub fn cmd_package(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.
             version = args[i + 1u64].clone(); i = i + 2u64
         } else if a == "--identifier" && i + 1u64 < args.len() {
             identifier = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--sign-identity" && i + 1u64 < args.len() {
+            sign_identity = args[i + 1u64].clone(); i = i + 2u64
+        } else if a == "--notarize-profile" && i + 1u64 < args.len() {
+            notarize_profile = args[i + 1u64].clone(); i = i + 2u64
         } else {
             std.sys.Stdio.eprintln("ERROR: unknown package option '${a}'")
             return 2i32
         }
     }
 
-    if installer != "tarball" && installer != "pkg" && installer != "dmg" {
-        std.sys.Stdio.eprintln("ERROR: --installer must be one of tarball, pkg, dmg (got '${installer}')")
+    if installer != "tarball" && installer != "pkg" && installer != "dmg" && installer != "deb" && installer != "inno" {
+        std.sys.Stdio.eprintln("ERROR: --installer must be one of tarball, pkg, dmg, deb, inno (got '${installer}')")
         return 2i32
     }
 
@@ -866,13 +1158,18 @@ pub fn cmd_package(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.
     try {
         let lv2_inventory = verify_lv2_bundles(bundles.lv2.view_of())?
 
-        let artifact = if installer == "tarball" {
+        let raw_artifact = if installer == "tarball" {
             package_tarball(repo_root, in_dir, out_dir, name, version, bundles)?
         } else if installer == "pkg" {
             package_macos_pkg(out_dir, name, version, bundles, identifier)?
-        } else {
+        } else if installer == "dmg" {
             package_macos_dmg(repo_root, out_dir, name, version, bundles)?
+        } else if installer == "deb" {
+            package_linux_deb(in_dir, out_dir, name, version, bundles)?
+        } else {
+            package_windows_inno(in_dir, out_dir, name, version, bundles)?
         }
+        let artifact = maybe_sign_and_notarize(raw_artifact, installer, sign_identity, notarize_profile)?
 
         let digest = try {
             sha256_file(artifact)?

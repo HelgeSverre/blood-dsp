@@ -102,18 +102,55 @@ try {
     if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
     Move-Item -Force $stageDir $sdkDir
 
-    Write-Host "[..] Compiling native pure-Blood 'blood-dsp.exe' CLI..."
     $sdkBinDir = Join-Path $sdkDir "bin"
     New-Item -ItemType Directory -Force -Path $sdkBinDir | Out-Null
     $builtExe = Join-Path $sdkBinDir "blood-dsp.exe"
-    Push-Location (Join-Path $sdkDir "cli\blood_dsp")
-    try {
-        & $bloodExe build --release -o $builtExe
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to compile cli\blood_dsp with exit code $LASTEXITCODE"
+
+    $prebuiltOk = $false
+    if ($Version -like "v*") {
+        $asset = "blood-dsp-windows-x86_64.zip"
+        $preUrl = "https://github.com/$Repo/releases/download/$Version/$asset"
+        $preZip = Join-Path $tmpDir $asset
+        try {
+            Invoke-WebRequest -Uri $preUrl -OutFile $preZip -UseBasicParsing
+            $sumOk = $true
+            try {
+                $sumFile = Join-Path $tmpDir "SHA256SUMS.txt"
+                Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/$Version/SHA256SUMS.txt" -OutFile $sumFile -UseBasicParsing
+                $line = Get-Content $sumFile | Where-Object { $_ -match "\s+$asset$" } | Select-Object -First 1
+                if ($line) {
+                    $exp = ($line -split "\s+")[0].ToLowerInvariant()
+                    $act = (Get-FileHash -Path $preZip -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($act -ne $exp) {
+                        Write-Warning "SHA-256 mismatch for $asset; falling back to source build."
+                        $sumOk = $false
+                    }
+                }
+            } catch { }
+            if ($sumOk) {
+                Expand-Archive -Path $preZip -DestinationPath $sdkBinDir -Force
+                if (Test-Path $builtExe) {
+                    & $builtExe --version | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
+                        $prebuiltOk = $true
+                        Write-Host "[OK] Downloaded prebuilt native 'blood-dsp.exe' ($Version)"
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    if (-not $prebuiltOk) {
+        Write-Host "[..] Compiling native pure-Blood 'blood-dsp.exe' CLI..."
+        Push-Location (Join-Path $sdkDir "cli\blood_dsp")
+        try {
+            & $bloodExe build --release -o $builtExe
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to compile cli\blood_dsp with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
         }
-    } finally {
-        Pop-Location
     }
 
     $legacyCmd = Join-Path $BinDir "blood-dsp.cmd"
