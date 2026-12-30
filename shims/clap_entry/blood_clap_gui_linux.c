@@ -7,6 +7,9 @@
 #include "blood_clap_gui_linux.h"
 #include "blood_dsp_v1.h"
 #include "blood_ui_linux.h"
+#ifdef BLOOD_PLUGIN_HW_MIDI
+#include "blood_midi_hw_linux.h"
+#endif
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -72,6 +75,10 @@ struct BloodClapGuiLinux {
     pthread_t             thread;
     atomic_bool           running;
     bool                  thread_started;
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    BloodMidiHwLinux     *hw_midi;
+    uint64_t              last_hw_tick_ms;
+#endif
 };
 
 static inline void gui_lock(BloodClapGuiLinux *g) {
@@ -95,10 +102,18 @@ static uint32_t x11_mods(unsigned int st) {
 }
 
 static void gui_drain_midi_locked(BloodClapGuiLinux *g) {
-    if (!g || !g->midi_cb) return;
+    if (!g) return;
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    uint32_t sel_port = 0u;
+    bool has_hw_port = (g->hw_midi != NULL && blood_dsp_v1_hw_get_selected_port(g->shared_handle, &sel_port) > 0
+                        && blood_midi_hw_linux_port_is_valid_hw(g->hw_midi, sel_port));
+#endif
     uint8_t st = 0, d1 = 0, d2 = 0;
     while (blood_dsp_v1_gui_pop_midi(g->shared_handle, &st, &d1, &d2) > 0) {
-        g->midi_cb(g->midi_user_data, st, d1, d2);
+        if (g->midi_cb) g->midi_cb(g->midi_user_data, st, d1, d2);
+#ifdef BLOOD_PLUGIN_HW_MIDI
+        if (has_hw_port) blood_midi_hw_linux_send_midi(g->hw_midi, sel_port, st, d1, d2);
+#endif
     }
 }
 
@@ -173,6 +188,96 @@ static void gui_emit_param_diffs(BloodClapGuiLinux *g, bool hold_gesture, uint32
         }
     }
 }
+
+#ifdef BLOOD_PLUGIN_HW_MIDI
+static uint64_t gui_linux_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000l);
+}
+
+static void gui_linux_sync_hw_ports(BloodClapGuiLinux *g) {
+    if (!g || !g->hw_midi) return;
+    blood_midi_hw_linux_refresh_ports(g->hw_midi);
+    uint8_t names[4096];
+    uint32_t nlen = 0u;
+    uint32_t count = blood_midi_hw_linux_copy_port_names_nul(g->hw_midi, names, sizeof(names), &nlen);
+    gui_lock(g);
+    blood_dsp_v1_hw_sync_ports(g->shared_handle, count, names, nlen);
+    gui_unlock(g);
+}
+
+static void gui_linux_tick_hw_midi(BloodClapGuiLinux *g) {
+    if (!g || !g->hw_midi) return;
+    if (blood_midi_hw_linux_ports_dirty(g->hw_midi)) {
+        gui_linux_sync_hw_ports(g);
+    }
+    uint8_t rx_buf[BLOOD_MIDI_HW_LINUX_MAX_SYSEX];
+    uint32_t rx_len = 0u;
+    while (blood_midi_hw_linux_pop_rx_sysex(g->hw_midi, rx_buf, sizeof(rx_buf), &rx_len) > 0 && rx_len > 0u) {
+        gui_lock(g);
+        gui_snapshot_params_locked(g, g->pre_param_vals);
+        blood_dsp_v1_hw_push_rx_sysex(g->shared_handle, rx_buf, rx_len);
+        gui_snapshot_params_locked(g, g->post_param_vals);
+        gui_unlock(g);
+        gui_emit_param_diffs(g, false, 0u);
+    }
+    uint32_t sel_port = 0u;
+    gui_lock(g);
+    bool has_sel = (blood_dsp_v1_hw_get_selected_port(g->shared_handle, &sel_port) > 0);
+    gui_unlock(g);
+    if (has_sel) {
+        uint8_t st = 0u, d1 = 0u, d2 = 0u;
+        while (blood_midi_hw_linux_pop_rx_midi(g->hw_midi, sel_port, &st, &d1, &d2) > 0) {
+            gui_lock(g);
+            gui_snapshot_params_locked(g, g->pre_param_vals);
+            blood_dsp_v1_hw_push_rx_midi(g->shared_handle, st, d1, d2);
+            gui_snapshot_params_locked(g, g->post_param_vals);
+            gui_unlock(g);
+            gui_emit_param_diffs(g, false, 0u);
+        }
+    }
+    uint64_t now = gui_linux_now_ms();
+    uint32_t dt_ms = (g->last_hw_tick_ms > 0ull && now > g->last_hw_tick_ms) ? (uint32_t)(now - g->last_hw_tick_ms) : 16u;
+    if (dt_ms > 100u) dt_ms = 100u;
+    g->last_hw_tick_ms = now;
+    gui_lock(g);
+    blood_dsp_v1_hw_tick(g->shared_handle, dt_ms);
+    uint8_t tx_buf[BLOOD_MIDI_HW_LINUX_MAX_SYSEX];
+    uint32_t tx_len = 0u;
+    while (blood_dsp_v1_hw_pop_tx_sysex(g->shared_handle, tx_buf, sizeof(tx_buf), &tx_len) > 0 && tx_len > 0u) {
+        if (has_sel && blood_midi_hw_linux_port_is_valid_hw(g->hw_midi, sel_port)) {
+            blood_midi_hw_linux_send_sysex(g->hw_midi, sel_port, tx_buf, tx_len);
+        }
+    }
+    uint32_t fact = BLOOD_FILE_ACTION_NONE;
+    int32_t fpop = blood_dsp_v1_hw_pop_file_action(g->shared_handle, &fact);
+    gui_unlock(g);
+    if (fpop > 0 && fact != BLOOD_FILE_ACTION_NONE) {
+        if (fact == BLOOD_FILE_ACTION_IMPORT_SYX) {
+            uint8_t ibuf[65536];
+            uint32_t ilen = 0u;
+            if (blood_linux_open_syx_file(ibuf, sizeof(ibuf), &ilen) > 0 && ilen > 0u) {
+                gui_lock(g);
+                blood_dsp_v1_hw_apply_imported_syx(g->shared_handle, ibuf, ilen);
+                gui_unlock(g);
+            }
+        } else if (fact == BLOOD_FILE_ACTION_EXPORT_SYX || fact == BLOOD_FILE_ACTION_BACKUP_BANK) {
+            uint8_t ebuf[65536];
+            uint32_t elen = 0u;
+            gui_lock(g);
+            int32_t ok = blood_dsp_v1_hw_build_export_syx(
+                g->shared_handle, fact, ebuf, sizeof(ebuf), &elen
+            );
+            gui_unlock(g);
+            if (ok > 0 && elen > 0u) {
+                const char *def_name = (fact == BLOOD_FILE_ACTION_BACKUP_BANK) ? "bank.syx" : "patch.syx";
+                blood_linux_save_syx_file(def_name, ebuf, elen);
+            }
+        }
+    }
+}
+#endif
 
 static void gui_map_x11_xy(BloodClapGuiLinux *g, int raw_x, int raw_y, float *out_x, float *out_y) {
     uint32_t cw = atomic_load_explicit(&g->cur_w, memory_order_acquire);
@@ -407,6 +512,9 @@ static void *linux_gui_loop(void *arg) {
                 need_paint = true;
             }
         }
+#ifdef BLOOD_PLUGIN_HW_MIDI
+        gui_linux_tick_hw_midi(g);
+#endif
         gui_present(g, need_paint);
         struct timespec ts = { 0, 16000000L };
         nanosleep(&ts, NULL);
@@ -487,6 +595,11 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
     g->cmds = (BloodDrawCmdV1 *)calloc(LINUX_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1));
     g->segs = (BloodPathSegV1 *)calloc(LINUX_GUI_MAX_SEGS, sizeof(BloodPathSegV1));
     g->text = (uint8_t *)calloc(LINUX_GUI_MAX_TEXT, 1);
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    g->hw_midi = blood_midi_hw_linux_create(g->plugin_name);
+    g->last_hw_tick_ms = gui_linux_now_ms();
+    if (g->hw_midi) gui_linux_sync_hw_ports(g);
+#endif
     return g;
 }
 
@@ -514,6 +627,9 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
     if (g->dpy && g->win) { XDestroyWindow(g->dpy, g->win); g->win = 0; }
     if (g->dpy) { XCloseDisplay(g->dpy); g->dpy = NULL; }
     if (g->canvas_ctx) { blood_linux_canvas_destroy(g->canvas_ctx); g->canvas_ctx = NULL; }
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    if (g->hw_midi) { blood_midi_hw_linux_destroy(g->hw_midi); g->hw_midi = NULL; }
+#endif
     free(g->param_ids);
     free(g->last_param_vals);
     free(g->pre_param_vals);
@@ -608,6 +724,10 @@ bool blood_clap_gui_linux_show(BloodClapGuiLinux *g) {
     XMapWindow(g->dpy, g->win);
     XFlush(g->dpy);
     return true;
+}
+
+unsigned long blood_clap_gui_linux_get_xwindow(BloodClapGuiLinux *g) {
+    return (g && g->win) ? (unsigned long)g->win : 0ul;
 }
 
 bool blood_clap_gui_linux_hide(BloodClapGuiLinux *g) {

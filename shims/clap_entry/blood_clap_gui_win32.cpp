@@ -13,6 +13,9 @@
 #include "blood_clap_gui_win32.h"
 #include "blood_dsp_v1.h"
 #include "blood_ui_win32.h"
+#ifdef BLOOD_PLUGIN_HW_MIDI
+#include "blood_midi_hw_win32.h"
+#endif
 
 #include <windows.h>
 #include <windowsx.h>
@@ -67,6 +70,10 @@ struct BloodClapGuiWin {
     uint32_t                last_cursor;
     bool                    dragging;
     bool                    has_frame;
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    BloodMidiHwWin         *hw_midi;
+    ULONGLONG               last_hw_tick_ms;
+#endif
 };
 
 static std::atomic<uint32_t> g_win_cls_seq{0u};
@@ -91,10 +98,18 @@ static uint32_t win_mods(void) {
 }
 
 static void gui_drain_midi_locked(BloodClapGuiWin *g) {
-    if (!g || !g->midi_cb) return;
+    if (!g) return;
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    uint32_t sel_port = 0u;
+    bool has_hw_port = (g->hw_midi != nullptr && blood_dsp_v1_hw_get_selected_port(g->shared_handle, &sel_port) > 0
+                        && blood_midi_hw_win_port_is_valid_hw(g->hw_midi, sel_port));
+#endif
     uint8_t st = 0, d1 = 0, d2 = 0;
     while (blood_dsp_v1_gui_pop_midi(g->shared_handle, &st, &d1, &d2) > 0) {
-        g->midi_cb(g->midi_user_data, st, d1, d2);
+        if (g->midi_cb) g->midi_cb(g->midi_user_data, st, d1, d2);
+#ifdef BLOOD_PLUGIN_HW_MIDI
+        if (has_hw_port) blood_midi_hw_win_send_midi(g->hw_midi, sel_port, st, d1, d2);
+#endif
     }
 }
 
@@ -171,6 +186,90 @@ static void gui_emit_param_diffs(BloodClapGuiWin *g, bool hold_gesture, uint32_t
         }
     }
 }
+
+#ifdef BLOOD_PLUGIN_HW_MIDI
+static void gui_win_sync_hw_ports(BloodClapGuiWin *g) {
+    if (!g || !g->hw_midi) return;
+    blood_midi_hw_win_refresh_ports(g->hw_midi);
+    uint8_t names[4096];
+    uint32_t nlen = 0u;
+    uint32_t count = blood_midi_hw_win_copy_port_names_nul(g->hw_midi, names, sizeof(names), &nlen);
+    gui_lock(g);
+    blood_dsp_v1_hw_sync_ports(g->shared_handle, count, names, nlen);
+    gui_unlock(g);
+}
+
+static void gui_win_tick_hw_midi(BloodClapGuiWin *g) {
+    if (!g || !g->hw_midi) return;
+    if (blood_midi_hw_win_ports_dirty(g->hw_midi)) {
+        gui_win_sync_hw_ports(g);
+    }
+    uint8_t rx_buf[BLOOD_MIDI_HW_WIN_MAX_SYSEX];
+    uint32_t rx_len = 0u;
+    while (blood_midi_hw_win_pop_rx_sysex(g->hw_midi, rx_buf, sizeof(rx_buf), &rx_len) > 0 && rx_len > 0u) {
+        gui_lock(g);
+        gui_snapshot_params_locked(g, g->pre_param_vals);
+        blood_dsp_v1_hw_push_rx_sysex(g->shared_handle, rx_buf, rx_len);
+        gui_snapshot_params_locked(g, g->post_param_vals);
+        gui_unlock(g);
+        gui_emit_param_diffs(g, false, 0u);
+    }
+    uint32_t sel_port = 0u;
+    gui_lock(g);
+    bool has_sel = (blood_dsp_v1_hw_get_selected_port(g->shared_handle, &sel_port) > 0);
+    gui_unlock(g);
+    if (has_sel) {
+        uint8_t st = 0u, d1 = 0u, d2 = 0u;
+        while (blood_midi_hw_win_pop_rx_midi(g->hw_midi, sel_port, &st, &d1, &d2) > 0) {
+            gui_lock(g);
+            gui_snapshot_params_locked(g, g->pre_param_vals);
+            blood_dsp_v1_hw_push_rx_midi(g->shared_handle, st, d1, d2);
+            gui_snapshot_params_locked(g, g->post_param_vals);
+            gui_unlock(g);
+            gui_emit_param_diffs(g, false, 0u);
+        }
+    }
+    ULONGLONG now = GetTickCount64();
+    uint32_t dt_ms = (g->last_hw_tick_ms > 0ull && now > g->last_hw_tick_ms) ? (uint32_t)(now - g->last_hw_tick_ms) : 16u;
+    if (dt_ms > 100u) dt_ms = 100u;
+    g->last_hw_tick_ms = now;
+    gui_lock(g);
+    blood_dsp_v1_hw_tick(g->shared_handle, dt_ms);
+    uint8_t tx_buf[BLOOD_MIDI_HW_WIN_MAX_SYSEX];
+    uint32_t tx_len = 0u;
+    while (blood_dsp_v1_hw_pop_tx_sysex(g->shared_handle, tx_buf, sizeof(tx_buf), &tx_len) > 0 && tx_len > 0u) {
+        if (has_sel && blood_midi_hw_win_port_is_valid_hw(g->hw_midi, sel_port)) {
+            blood_midi_hw_win_send_sysex(g->hw_midi, sel_port, tx_buf, tx_len);
+        }
+    }
+    uint32_t fact = BLOOD_FILE_ACTION_NONE;
+    int32_t fpop = blood_dsp_v1_hw_pop_file_action(g->shared_handle, &fact);
+    gui_unlock(g);
+    if (fpop > 0 && fact != BLOOD_FILE_ACTION_NONE) {
+        if (fact == BLOOD_FILE_ACTION_IMPORT_SYX) {
+            uint8_t ibuf[65536];
+            uint32_t ilen = 0u;
+            if (blood_win_open_syx_file(ibuf, sizeof(ibuf), &ilen) > 0 && ilen > 0u) {
+                gui_lock(g);
+                blood_dsp_v1_hw_apply_imported_syx(g->shared_handle, ibuf, ilen);
+                gui_unlock(g);
+            }
+        } else if (fact == BLOOD_FILE_ACTION_EXPORT_SYX || fact == BLOOD_FILE_ACTION_BACKUP_BANK) {
+            uint8_t ebuf[65536];
+            uint32_t elen = 0u;
+            gui_lock(g);
+            int32_t ok = blood_dsp_v1_hw_build_export_syx(
+                g->shared_handle, fact, ebuf, sizeof(ebuf), &elen
+            );
+            gui_unlock(g);
+            if (ok > 0 && elen > 0u) {
+                const char *def_name = (fact == BLOOD_FILE_ACTION_BACKUP_BANK) ? "bank.syx" : "patch.syx";
+                blood_win_save_syx_file(def_name, ebuf, elen);
+            }
+        }
+    }
+}
+#endif
 
 static void gui_map_client_xy(BloodClapGuiWin *g, HWND hwnd, int raw_x, int raw_y, float *out_x, float *out_y) {
     RECT rc;
@@ -285,8 +384,13 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
         case WM_ERASEBKGND:
             return 1;
         case WM_TIMER:
-            if (wParam == WIN_GUI_TIMER_ID && gui_rebuild_frame(g)) {
-                InvalidateRect(hwnd, nullptr, FALSE);
+            if (wParam == WIN_GUI_TIMER_ID) {
+#ifdef BLOOD_PLUGIN_HW_MIDI
+                gui_win_tick_hw_midi(g);
+#endif
+                if (gui_rebuild_frame(g)) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             return 0;
         case WM_KEYDOWN: {
@@ -548,6 +652,11 @@ BloodClapGuiWin *blood_clap_gui_win_create_ex(
     g->cmds = static_cast<BloodDrawCmdV1 *>(std::calloc(WIN_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1)));
     g->segs = static_cast<BloodPathSegV1 *>(std::calloc(WIN_GUI_MAX_SEGS, sizeof(BloodPathSegV1)));
     g->text = static_cast<uint8_t *>(std::calloc(WIN_GUI_MAX_TEXT, 1));
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    g->hw_midi = blood_midi_hw_win_create(g->plugin_name);
+    g->last_hw_tick_ms = GetTickCount64();
+    if (g->hw_midi) gui_win_sync_hw_ports(g);
+#endif
     return g;
 }
 
@@ -576,6 +685,9 @@ void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
     }
     if (g->rt) { g->rt->Release(); g->rt = nullptr; }
     if (g->canvas_ctx) { blood_win_canvas_destroy(g->canvas_ctx); g->canvas_ctx = nullptr; }
+#ifdef BLOOD_PLUGIN_HW_MIDI
+    if (g->hw_midi) { blood_midi_hw_win_destroy(g->hw_midi); g->hw_midi = nullptr; }
+#endif
     std::free(g->param_ids);
     std::free(g->last_param_vals);
     std::free(g->pre_param_vals);

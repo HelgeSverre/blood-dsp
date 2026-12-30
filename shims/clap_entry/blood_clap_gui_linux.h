@@ -68,6 +68,7 @@ bool blood_clap_gui_linux_get_size(BloodClapGuiLinux *gui, uint32_t *out_w, uint
 bool blood_clap_gui_linux_get_logical_size(BloodClapGuiLinux *gui, uint32_t *out_w, uint32_t *out_h);
 bool blood_clap_gui_linux_set_size(BloodClapGuiLinux *gui, uint32_t w, uint32_t h);
 bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *gui, unsigned long parent_x11_win);
+unsigned long blood_clap_gui_linux_get_xwindow(BloodClapGuiLinux *gui);
 bool blood_clap_gui_linux_show(BloodClapGuiLinux *gui);
 bool blood_clap_gui_linux_hide(BloodClapGuiLinux *gui);
 
