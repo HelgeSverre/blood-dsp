@@ -1,0 +1,418 @@
+namespace example.post.tests
+
+/// Hann-windowed Goertzel level of `x` at `hz` (48 kHz); a steady sine of amplitude A reads A.
+priv fn tone(x: Vec<f32>, hz: f64) -> f64 {
+    let w = 6.283185307179586 * hz / 48000.0
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < x.len() {
+        let win = 0.5 - 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() / x.len().to_f64())
+        re = re + x[i].to_f64() * win * std.f64.cos(w * i.to_f64())
+        im = im + x[i].to_f64() * win * std.f64.sin(w * i.to_f64())
+        i = i + 1u64
+    }
+    4.0 * std.f64.sqrt(re * re + im * im) / x.len().to_f64()
+}
+
+priv fn render(mut au: example.post.PostAudio, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let (y, yr) = au.render_stereo()
+        assert y == y && y == yr
+        out.push(y)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn peak_of(x: Vec<f32>) -> f32 {
+    let pk = 0.0f32
+    let i = 0u64
+    while i < x.len() {
+        if std.f32.abs(x[i]) > pk { pk = std.f32.abs(x[i]) }
+        i = i + 1u64
+    }
+    pk
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rt_block(mut au: example.post.PostAudio) -> f32 {
+    let pk = 0.0f32
+    let i = 0u32
+    while i < 256u32 {
+        let (y, _) = au.render_stereo()
+        if std.f32.abs(y) > pk { pk = std.f32.abs(y) }
+        i = i + 1u32
+    }
+    pk
+}
+
+test "post_params_profiles_and_codes_are_well_formed" {
+    let i = 0u32
+    while i < example.post.PARAM_COUNT {
+        let spec = example.post.param_spec_of(i)
+        assert spec.id == i
+        assert spec.default_plain >= spec.min && spec.default_plain <= spec.max
+        // Profile 0 is the defaults, so "Load Fail-Safe Defaults" and a fresh instance agree.
+        assert std.f64.abs(example.post.profile_values(0u32)[i.to_u64()] - spec.default_plain) < 1.0e-9
+        let p = 0u32
+        while p < example.post.PROFILE_COUNT {
+            let v = example.post.profile_values(p)[i.to_u64()]
+            assert v >= spec.min && v <= spec.max
+            p = p + 1u32
+        }
+        i = i + 1u32
+    }
+    let c = 0u32
+    while c < example.post.CODE_COUNT {
+        let (bits, len) = example.post.code_pattern(c)
+        assert len >= 1u32 && len <= 32u32
+        assert (bits & 1u32) == 1u32          // every code starts with a beep
+        assert len == 32u32 || (bits >> len) == 0u32
+        c = c + 1u32
+    }
+    // 1 long, 2 short: on for steps 0-2, 4 and 6.
+    let (b4, l4) = example.post.code_pattern(4u32)
+    assert b4 == 0x57u32 && l4 == 12u32
+}
+
+test "post_timer_divides_1193182_hz_by_a_whole_number" {
+    assert example.post.pit_divisor(440.0) == 2712u32
+    assert std.f64.abs(example.post.pit_quantize(440.0) - 439.9639) < 0.001
+    // The counter has 16 bits: nothing below 18.2 Hz, nothing finer than whole divisors.
+    assert example.post.pit_divisor(10.0) == 65535u32
+    assert example.post.pit_divisor(2000000.0) == 1u32
+    // C9 (8372.02 Hz) lands on divisor 143 = 8343.93 Hz, 5.8 cents flat.
+    let c9 = example.post.pit_quantize(8372.018)
+    let cents = 1200.0 * std.f64.log2(c9 / 8372.018)
+    assert example.post.pit_divisor(8372.018) == 143u32
+    assert cents < -5.0 && cents > -7.0
+}
+
+test "post_mono_note_is_a_square_at_the_quantized_pitch_and_stops_when_released" {
+    let (sh, au) = example.post.create_pair()
+    au.note_on(0u8, 69u8, 0.8f32)
+    let _ = render(mut au, 4800u64)
+    let x = render(mut au, 24000u64)
+    let f0 = tone(x, 439.9639)
+    assert f0 > 0.15                               // about -11 dB
+    assert tone(x, 2.0 * 439.9639) < f0 * 0.001    // a 50 % pulse has no even harmonics
+    assert tone(x, 3.0 * 439.9639) > f0 * 0.1
+    assert peak_of(x) < 0.9f32
+
+    // The editor reads the same timer state from the status word.
+    let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert example.post.status_divisor(st) == 2712u32
+    assert example.post.status_gate(st)
+    assert example.post.status_key(st) == 69u32
+    assert example.post.status_duty(st) == 50u32
+    assert example.post.status_held(st) == 1u32
+
+    au.note_off(0u8, 69u8)
+    let _ = render(mut au, 9600u64)
+    assert peak_of(render(mut au, 4800u64)) < 0.0001f32
+    let st2 = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert !example.post.status_gate(st2)
+
+    // A narrow pulse does have even harmonics.
+    au.set_param(example.post.PARAM_DUTY, 12.0)
+    au.note_on(0u8, 69u8, 0.8f32)
+    let _ = render(mut au, 4800u64)
+    let n = render(mut au, 24000u64)
+    assert tone(n, 2.0 * 439.9639) > tone(n, 439.9639) * 0.5
+
+    assert rt_block(mut au) > 0.01f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_free_running_timer_plays_in_tune" {
+    let (sh, au) = example.post.create_pair()
+    // C9 = 8372.02 Hz; the nearest divisor, 143, gives 8343.93 Hz.
+    let flat = 1193182.0 / 143.0
+    au.note_on(0u8, 120u8, 0.8f32)
+    let _ = render(mut au, 4800u64)
+    let q = render(mut au, 48000u64)
+    assert tone(q, flat) > 20.0 * tone(q, 8372.018)
+    au.note_off(0u8, 120u8)
+    let _ = render(mut au, 9600u64)
+    au.set_param(example.post.PARAM_PIT, 1.0)
+    au.note_on(0u8, 120u8, 0.8f32)
+    let _ = render(mut au, 4800u64)
+    let f = render(mut au, 48000u64)
+    assert tone(f, 8372.018) > 20.0 * tone(f, flat)
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_arpeggio_cycles_held_keys_and_mono_keeps_the_last" {
+    let (sh, au) = example.post.create_pair()
+    au.set_param(example.post.PARAM_MODE, 1.0)
+    au.set_param(example.post.PARAM_ARP_RATE, 60.0)
+    au.note_on(0u8, 60u8, 0.8f32)
+    au.note_on(0u8, 64u8, 0.8f32)
+    au.note_on(0u8, 67u8, 0.8f32)
+    let seen_c = 0u32
+    let seen_e = 0u32
+    let seen_g = 0u32
+    let changes = 0u32
+    let last = 0u8
+    let i = 0u32
+    while i < 48000u32 {
+        let _ = au.render_stereo()
+        if au.cur_key == 60u8 { seen_c = seen_c + 1u32 }
+        if au.cur_key == 64u8 { seen_e = seen_e + 1u32 }
+        if au.cur_key == 67u8 { seen_g = seen_g + 1u32 }
+        if au.cur_key != last { changes = changes + 1u32; last = au.cur_key }
+        i = i + 1u32
+    }
+    // Each key gets a third of the second, and the line changes key 60 times.
+    assert seen_c > 14000u32 && seen_e > 14000u32 && seen_g > 14000u32
+    assert changes >= 58u32 && changes <= 62u32
+
+    // Releasing down to one key leaves that key sounding.
+    au.note_off(0u8, 60u8)
+    au.note_off(0u8, 67u8)
+    let _ = render(mut au, 4800u64)
+    assert au.cur_key == 64u8 && au.gate
+
+    au.set_param(example.post.PARAM_MODE, 0.0)
+    au.note_on(0u8, 72u8, 0.8f32)
+    let _ = render(mut au, 4800u64)
+    assert au.cur_key == 72u8
+    au.note_off(0u8, 72u8)
+    let _ = render(mut au, 480u64)
+    assert au.cur_key == 64u8 && au.gate          // falls back to the key still held
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_digitizer_plays_a_true_chord_through_one_bit" {
+    let (sh, au) = example.post.create_pair()
+    au.set_param(example.post.PARAM_MODE, 2.0)
+    au.note_on(0u8, 60u8, 0.8f32)
+    au.note_on(0u8, 64u8, 0.8f32)
+    au.note_on(0u8, 67u8, 0.8f32)
+    let _ = render(mut au, 4800u64)
+    let x = render(mut au, 48000u64)
+    // All three keys sound together, in tune even though the timer clock is set to quantize.
+    let quiet = tone(x, 300.0)
+    assert tone(x, 261.6256) > 0.02 && tone(x, 261.6256) > 100.0 * quiet
+    assert tone(x, 329.6276) > 0.02 && tone(x, 329.6276) > 100.0 * quiet
+    assert tone(x, 391.9954) > 0.02 && tone(x, 391.9954) > 100.0 * quiet
+    // The carrier is there, well below the notes.
+    let carrier = tone(x, 18600.0)
+    assert carrier > 0.0005 && carrier < 0.02
+
+    // One-bit resolution is far rougher than six.
+    au.set_param(example.post.PARAM_BITS, 1.0)
+    let _ = render(mut au, 4800u64)
+    let rough = render(mut au, 48000u64)
+    assert tone(rough, 300.0) > 4.0 * quiet
+
+    au.all_notes_off()
+    let _ = render(mut au, 9600u64)
+    assert peak_of(render(mut au, 4800u64)) < 0.0001f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_low_keys_play_the_drives_not_the_speaker" {
+    let (sh, au) = example.post.create_pair()
+    assert example.post.mech_for_key(36u8) == 0u64
+    assert example.post.mech_for_key(38u8) == 1u64
+    assert example.post.mech_for_key(42u8) == 2u64
+    let key = 36u8
+    while key < 48u8 {
+        au.note_on(0u8, key, 0.9f32)
+        assert !au.gate
+        let x = render(mut au, 9600u64)
+        let pk = peak_of(x)
+        assert pk > 0.03f32 && pk < 0.9f32
+        let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+        assert !example.post.status_gate(st)
+        au.note_off(0u8, key)
+        // Every mechanism dies away on its own.
+        let _ = render(mut au, 144000u64)
+        assert peak_of(render(mut au, 4800u64)) < 0.001f32
+        key = key + 1u8
+    }
+    // The drive lamp lights for the mechanism that was hit.
+    au.note_on(0u8, 38u8, 0.9f32)
+    let _ = render(mut au, 512u64)
+    let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert (example.post.status_mech(st) & 2u32) != 0u32
+
+    // Drive Noise at zero silences them.
+    let _ = render(mut au, 96000u64)
+    au.set_param(example.post.PARAM_DRIVES, 0.0)
+    au.note_on(0u8, 36u8, 0.9f32)
+    assert peak_of(render(mut au, 9600u64)) < 0.0001f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_beep_code_gates_a_held_note" {
+    let (sh, au) = example.post.create_pair()
+    au.set_param(example.post.PARAM_CODE, 7.0)        // continuous: on, off, on, off
+    au.set_param(example.post.PARAM_CODE_RATE, 10.0)
+    au.note_on(0u8, 69u8, 0.8f32)
+    let on = 0u32
+    let flips = 0u32
+    let was = true
+    let i = 0u32
+    while i < 48000u32 {
+        let _ = au.render_stereo()
+        if au.code_on { on = on + 1u32 }
+        if au.code_on != was { flips = flips + 1u32; was = au.code_on }
+        i = i + 1u32
+    }
+    assert on > 22000u32 && on < 26000u32
+    assert flips >= 9u32 && flips <= 11u32
+
+    // With the code disabled the note sounds without a break.
+    au.set_param(example.post.PARAM_CODE, 0.0)
+    let j = 0u32
+    while j < 4800u32 {
+        let _ = au.render_stereo()
+        assert au.code_on
+        j = j + 1u32
+    }
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_editor_boots_navigates_and_edits_from_the_keyboard" {
+    let (sh, au) = example.post.create_pair()
+    assert sh.gui_build_canvas()
+    assert sh.ui.len() == 1u64 && sh.ui[0].page == example.post.ui.PAGE_BOOT
+    assert sh.ui[0].canvas.logical_w == example.post.ui.GUI_W
+
+    // The self-test runs for BOOT_FRAMES frames, then opens the main menu by itself.
+    let f = 0u32
+    while f < example.post.ui.BOOT_FRAMES + 2u32 { let _ = sh.gui_build_canvas(); f = f + 1u32 }
+    assert sh.ui[0].page == example.post.ui.PAGE_MAIN
+    assert sh.ui[0].hits.len() >= 12u64
+
+    // Down, down, Enter opens the third entry; Right raises the selected value.
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_DOWN, 0u32, 0u32)
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_DOWN, 0u32, 0u32)
+    assert sh.ui[0].sel_main == 2i32
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert sh.ui[0].page == example.post.ui.PAGE_DIGI
+    let before = sh.get_param_plain(example.post.PARAM_CARRIER) ?? 0.0
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_LEFT, 0u32, 0u32)
+    let after = sh.get_param_plain(example.post.PARAM_CARRIER) ?? 0.0
+    assert after < before
+    assert sh.gui_build_canvas()
+    // '+' steps a stepped item by one; Enter wraps it around.
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_DOWN, 0u32, 0u32)
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 43u32, 0u32)
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_BITS) ?? 0.0) - 7.0) < 0.01
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_BITS) ?? 0.0) - 1.0) < 0.01
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ESCAPE, 0u32, 0u32)
+    assert sh.ui[0].page == example.post.ui.PAGE_MAIN
+
+    // Letters are left to the host, so the computer keyboard can still play notes.
+    assert !sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 97u32, 0u32)
+
+    // Right moves to the other column; "Load Optimized Defaults" asks first, N cancels, Y loads.
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_RIGHT, 0u32, 0u32)
+    assert sh.ui[0].sel_main == 8i32
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert sh.ui[0].dialog == example.post.ui.DIALOG_OPTIMIZED
+    assert sh.gui_build_canvas()
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 110u32, 0u32)
+    assert sh.ui[0].dialog == example.post.ui.DIALOG_NONE
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_DUTY) ?? 0.0) - 50.0) < 0.01
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 121u32, 0u32)
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_DUTY) ?? 0.0) - 25.0) < 0.01
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_BITS) ?? 0.0) - 6.0) < 0.01
+
+    sh.destroy()
+    au.destroy()
+}
+
+test "post_editor_works_with_the_mouse_and_sounds_the_test_beep" {
+    let (sh, au) = example.post.create_pair()
+    let _ = sh.gui_build_canvas()
+    // A click anywhere leaves the boot screen.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 100.0f32, 100.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 100.0f32, 100.0f32, 0.0f32, 0u32)
+    assert sh.ui[0].page == example.post.ui.PAGE_MAIN
+    let _ = sh.gui_build_canvas()
+
+    // Click "Speaker & Chassis Config" (4th entry on the left: column 3, row 9).
+    let x = 20.0f32 + 10.0f32 * 10.0f32
+    let y = 20.0f32 + 9.0f32 * 24.0f32 + 12.0f32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, x, y, 0.0f32, 0u32)
+    assert sh.ui[0].sel_main == 3i32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, x, y, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, x, y, 0.0f32, 0u32)
+    assert sh.ui[0].page == example.post.ui.PAGE_SPEAKER
+    let _ = sh.gui_build_canvas()
+
+    // Drag the second item (Cone Resonance, row 6) to the right, then double-click to reset it.
+    let ry = 20.0f32 + 6.0f32 * 24.0f32 + 12.0f32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 300.0f32, ry, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, 396.0f32, ry, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 396.0f32, ry, 0.0f32, 0u32)
+    assert sh.ui[0].sel_item == 1i32
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_RESONANCE) ?? 0.0) - 0.9) < 0.01
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 300.0f32, ry, -1.0f32, 0u32)
+    assert (sh.get_param_plain(example.post.PARAM_RESONANCE) ?? 0.0) < 0.89
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOUBLE_CLICK, 300.0f32, ry, 0.0f32, 0u32)
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_RESONANCE) ?? 0.0) - 0.5) < 0.01
+
+    // Back to the menu, then "Speaker Test Beep" (5th on the right: row 11): note on now, off later.
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ESCAPE, 0u32, 0u32)
+    let _ = sh.gui_build_canvas()
+    let bx = 20.0f32 + 50.0f32 * 10.0f32
+    let by = 20.0f32 + 11.0f32 * 24.0f32 + 12.0f32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, bx, by, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, bx, by, 0.0f32, 0u32)
+    let on = sh.gui_pop_midi()
+    match on {
+        .Some(ev) => { assert ev.status == 0x90u8 && ev.d1 == 84u8 && ev.d2 > 0u8 }
+        .None => { assert false }
+    }
+    let n = 0u32
+    while n < 14u32 { let _ = sh.gui_build_canvas(); n = n + 1u32 }
+    let off = sh.gui_pop_midi()
+    match off {
+        .Some(ev) => { assert ev.status == 0x80u8 && ev.d1 == 84u8 }
+        .None => { assert false }
+    }
+
+    // Setup profiles: open the list from the keyboard and load one by clicking it.
+    sh.ui[0].sel_main = 9i32
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert sh.ui[0].page == example.post.ui.PAGE_PROFILES
+    let _ = sh.gui_build_canvas()
+    let py = 20.0f32 + 8.0f32 * 24.0f32 + 12.0f32   // third profile, row 8
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 100.0f32, py, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 100.0f32, py, 0.0f32, 0u32)
+    assert sh.ui[0].loaded_profile == 2i32
+    assert std.f64.abs((sh.get_param_plain(example.post.PARAM_MODE) ?? 0.0) - 1.0) < 0.01
+
+    // The health page draws from a live status word; split-memory hosts feed it the same way.
+    au.note_on(0u8, 69u8, 0.8f32)
+    let _ = render(mut au, 1024u64)
+    let (st, _) = sh.pack_rt_status()
+    sh.apply_rt_status(st)
+    assert example.post.status_gate(st)
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ESCAPE, 0u32, 0u32)
+    sh.ui[0].sel_main = 6i32
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_ENTER, 0u32, 0u32)
+    assert sh.ui[0].page == example.post.ui.PAGE_HEALTH
+    assert sh.gui_build_canvas()
+    assert !sh.gui_build_canvas() || sh.ui[0].canvas.cmds.len() > 40u64
+
+    sh.destroy()
+    au.destroy()
+}

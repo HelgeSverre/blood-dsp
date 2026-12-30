@@ -87,6 +87,13 @@ All 9 GUI plugins (plus the headless `Gain` reference utility) are built from pu
       <sub>0→0 MIDI FX · Sample-accurate 64-pattern arpeggiator (±0 sample timing error)</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="assets/examples/post.png" alt="POST PC-Speaker Synthesizer" width="300"><br>
+      <strong>POST</strong><br>
+      <sub>0→2 · One-voice PC-speaker synth: quantized timer pitch, arpeggio chords, 1-bit PWM digitizer, drive-mechanism drums &amp; a text-mode setup-utility editor</sub>
+    </td>
+  </tr>
 </table>
 
 ---

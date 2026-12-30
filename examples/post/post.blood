@@ -1,0 +1,956 @@
+namespace example.post
+
+// POST: a PC-speaker synthesizer (0->2 instrument, pure Blood, `caps: []`).
+//
+// One voice by design. The sound source is a single 1-bit line, as on the machine it
+// imitates: a timer-driven pulse wave gated into a small speaker.
+//   - Timer: pitch is 1,193,182 Hz divided by a whole number (1..65535), so it is quantized.
+//   - Modes: Mono (last note), Arpeggio (held notes time-multiplexed into a fake chord) and
+//     Digitizer (held notes mixed, quantized and re-encoded as pulse widths on a carrier).
+//   - The 1-bit signal is integrated exactly over each half sample, so edges need no BLEP.
+//   - Speaker: high-pass (no bass), a resonant cone peak, a low-pass, and a case-ring comb.
+//   - Drives: keys below C3 trigger modelled mechanics (head thunk, seek, relay, steppers).
+//   - Beep code: an optional long/short gate pattern, as in power-on self-test error codes.
+
+pub const PARAM_MODE: u32        = 0u32
+pub const PARAM_PIT: u32         = 1u32
+pub const PARAM_DUTY: u32        = 2u32
+pub const PARAM_ARP_RATE: u32    = 3u32
+pub const PARAM_PULSE_DECAY: u32 = 4u32
+pub const PARAM_SLIDE: u32       = 5u32
+pub const PARAM_VIB_DEPTH: u32   = 6u32
+pub const PARAM_VIB_RATE: u32    = 7u32
+pub const PARAM_SWEEP: u32       = 8u32
+pub const PARAM_SWEEP_TIME: u32  = 9u32
+pub const PARAM_CARRIER: u32     = 10u32
+pub const PARAM_BITS: u32        = 11u32
+pub const PARAM_CONE: u32        = 12u32
+pub const PARAM_RESONANCE: u32   = 13u32
+pub const PARAM_CASE: u32        = 14u32
+pub const PARAM_TONE: u32        = 15u32
+pub const PARAM_DRIVES: u32      = 16u32
+pub const PARAM_FAN: u32         = 17u32
+pub const PARAM_CRT: u32         = 18u32
+pub const PARAM_CODE: u32        = 19u32
+pub const PARAM_CODE_RATE: u32   = 20u32
+pub const PARAM_VOLUME: u32      = 21u32
+pub const PARAM_COUNT: u32       = 22u32
+pub const STATE_SCHEMA_VER: u32  = 1u32
+
+pub const MODE_MONO: i32 = 0i32
+pub const MODE_ARP: i32  = 1i32
+pub const MODE_DIGI: i32 = 2i32
+
+/// The timer chip's input clock in Hz.
+pub const PIT_CLOCK_HZ: f64 = 1193182.0
+/// Keys below this play the drive mechanics; keys at or above it play the speaker.
+pub const SPLIT_KEY: u8 = 48u8
+pub const MAX_HELD: u64 = 8u64
+pub const MECH_COUNT: u64 = 8u64
+pub const CODE_COUNT: u32 = 9u32
+pub const PROFILE_COUNT: u32 = 8u32
+
+const TWO_PI: f64 = 6.283185307179586
+const CTL_INTERVAL: u32 = 16u32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let n = blood_dsp_params.spec.UnitKind.None
+    if id == PARAM_MODE { return blood_dsp_params.spec.ParamSpec.stepped(0u32, "mode", "Speaker Mode", "Timer", 0.0, 2.0, 0.0, n) }
+    if id == PARAM_PIT { return blood_dsp_params.spec.ParamSpec.stepped(1u32, "pit", "Timer Clock", "Timer", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_DUTY { return blood_dsp_params.spec.ParamSpec.linear(2u32, "duty", "Pulse Width", "Timer", 2.0, 50.0, 50.0, blood_dsp_params.spec.UnitKind.Percent) }
+    if id == PARAM_ARP_RATE { return blood_dsp_params.spec.ParamSpec.linear(3u32, "arp_rate", "Arpeggio Rate", "Timer", 10.0, 240.0, 60.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    if id == PARAM_PULSE_DECAY { return blood_dsp_params.spec.ParamSpec.linear(4u32, "pulse_decay", "Pulse Decay", "Tone", 0.0, 2.0, 0.0, blood_dsp_params.spec.UnitKind.Seconds) }
+    if id == PARAM_SLIDE { return blood_dsp_params.spec.ParamSpec.linear(5u32, "slide", "Slide", "Tone", 0.0, 500.0, 0.0, blood_dsp_params.spec.UnitKind.Milliseconds) }
+    if id == PARAM_VIB_DEPTH { return blood_dsp_params.spec.ParamSpec.linear(6u32, "vib_depth", "Vibrato Depth", "Tone", 0.0, 100.0, 0.0, blood_dsp_params.spec.UnitKind.Cents) }
+    if id == PARAM_VIB_RATE { return blood_dsp_params.spec.ParamSpec.linear(7u32, "vib_rate", "Vibrato Rate", "Tone", 1.0, 20.0, 6.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    if id == PARAM_SWEEP { return blood_dsp_params.spec.ParamSpec.linear(8u32, "sweep", "Pitch Sweep", "Tone", -24.0, 24.0, 0.0, blood_dsp_params.spec.UnitKind.Semitones) }
+    if id == PARAM_SWEEP_TIME { return blood_dsp_params.spec.ParamSpec.linear(9u32, "sweep_time", "Sweep Time", "Tone", 5.0, 1000.0, 120.0, blood_dsp_params.spec.UnitKind.Milliseconds) }
+    if id == PARAM_CARRIER { return blood_dsp_params.spec.ParamSpec.linear(10u32, "carrier", "Carrier", "Digitizer", 6000.0, 24000.0, 18600.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    if id == PARAM_BITS { return blood_dsp_params.spec.ParamSpec.stepped(11u32, "bits", "Resolution", "Digitizer", 1.0, 8.0, 6.0, n) }
+    if id == PARAM_CONE { return blood_dsp_params.spec.ParamSpec.linear(12u32, "cone", "Cone Size", "Speaker", 0.0, 1.0, 0.7, n) }
+    if id == PARAM_RESONANCE { return blood_dsp_params.spec.ParamSpec.linear(13u32, "resonance", "Cone Resonance", "Speaker", 0.0, 1.0, 0.5, n) }
+    if id == PARAM_CASE { return blood_dsp_params.spec.ParamSpec.linear(14u32, "case", "Case Ring", "Speaker", 0.0, 1.0, 0.25, n) }
+    if id == PARAM_TONE { return blood_dsp_params.spec.ParamSpec.linear(15u32, "tone", "Treble Cutoff", "Speaker", 1000.0, 12000.0, 7000.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    if id == PARAM_DRIVES { return blood_dsp_params.spec.ParamSpec.linear(16u32, "drives", "Drive Noise", "Drives", 0.0, 1.0, 0.8, n) }
+    if id == PARAM_FAN { return blood_dsp_params.spec.ParamSpec.linear(17u32, "fan", "CPU Fan", "Drives", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_CRT { return blood_dsp_params.spec.ParamSpec.linear(18u32, "crt", "Monitor Whine", "Drives", 0.0, 1.0, 0.0, n) }
+    if id == PARAM_CODE { return blood_dsp_params.spec.ParamSpec.stepped(19u32, "code", "Beep Code", "Sequencer", 0.0, 8.0, 0.0, n) }
+    if id == PARAM_CODE_RATE { return blood_dsp_params.spec.ParamSpec.linear(20u32, "code_rate", "Code Rate", "Sequencer", 2.0, 24.0, 8.0, blood_dsp_params.spec.UnitKind.Hertz) }
+    blood_dsp_params.spec.ParamSpec.linear(21u32, "volume", "Volume", "Output", -24.0, 6.0, -6.0, blood_dsp_params.spec.UnitKind.Decibels)
+}
+
+// ============================================================================
+// Timer, beep codes, profiles (pure functions shared with the editor)
+// ============================================================================
+
+/// The whole-number timer divisor nearest to `hz`, limited to the counter's 16 bits.
+pub fn pit_divisor(hz: f64) -> u32 {
+    if !(hz > 1.0) { return 65535u32 }
+    let d = std.f64.round(PIT_CLOCK_HZ / hz)
+    if d < 1.0 { 1u32 } else if d > 65535.0 { 65535u32 } else { d.to_u32() }
+}
+
+/// The frequency the timer actually produces for a requested `hz`.
+pub fn pit_quantize(hz: f64) -> f64 {
+    PIT_CLOCK_HZ / pit_divisor(hz).to_f64()
+}
+
+/// Gate pattern of beep code `code` as `(bits, length)`: bit `i` set means the speaker sounds
+/// on step `i`. A short beep is 1 step, a long beep 3; a gap between beeps is 1 step.
+pub fn code_pattern(code: u32) -> (u32, u32) {
+    if code == 1u32 { return (0x1u32, 8u32) }          // 1 short
+    if code == 2u32 { return (0x5u32, 8u32) }          // 2 short
+    if code == 3u32 { return (0x15u32, 8u32) }         // 3 short
+    if code == 4u32 { return (0x57u32, 12u32) }        // 1 long, 2 short
+    if code == 5u32 { return (0x157u32, 16u32) }       // 1 long, 3 short
+    if code == 6u32 { return (0x777u32, 16u32) }       // 3 long
+    if code == 7u32 { return (0x1u32, 2u32) }          // continuous short
+    if code == 8u32 { return (0x5477715u32, 32u32) }   // 3 short, 3 long, 3 short
+    (0x1u32, 1u32)                                     // off: always sounding
+}
+
+pub fn code_name(code: u32) -> str {
+    if code == 1u32 { return "1 Short" }
+    if code == 2u32 { return "2 Short" }
+    if code == 3u32 { return "3 Short" }
+    if code == 4u32 { return "1 Long 2 Short" }
+    if code == 5u32 { return "1 Long 3 Short" }
+    if code == 6u32 { return "3 Long" }
+    if code == 7u32 { return "Continuous" }
+    if code == 8u32 { return "S.O.S." }
+    "Disabled"
+}
+
+pub fn profile_name(i: u32) -> str {
+    if i == 1u32 { return "SHAREWARE LEAD" }
+    if i == 2u32 { return "ARCADE CHORD" }
+    if i == 3u32 { return "DIGITIZED CHOIR" }
+    if i == 4u32 { return "LASER.COM" }
+    if i == 5u32 { return "PIEZO PAGER" }
+    if i == 6u32 { return "ERROR 301" }
+    if i == 7u32 { return "SERVER ROOM" }
+    "FAIL-SAFE BEEP"
+}
+
+/// Parameter values of setup profile `i`, in parameter-id order. Profile 0 is the defaults.
+pub fn profile_values(i: u32) -> [f64; 22] {
+    //        mode pit  duty  arp   pdec slide vibd vibr swp  swpt   carr     bits cone res  case tone    drv  fan  crt  code crate vol
+    if i == 1u32 { return [0.0, 0.0, 25.0, 60.0, 0.6, 35.0, 18.0, 6.5, 0.0, 120.0, 18600.0, 6.0, 0.8, 0.45, 0.3, 8000.0, 0.8, 0.0, 0.0, 0.0, 8.0, -6.0] }
+    if i == 2u32 { return [1.0, 0.0, 50.0, 55.0, 0.0, 0.0, 0.0, 6.0, 0.0, 120.0, 18600.0, 6.0, 0.7, 0.5, 0.25, 7000.0, 0.8, 0.0, 0.0, 0.0, 8.0, -6.0] }
+    if i == 3u32 { return [2.0, 1.0, 50.0, 60.0, 1.2, 0.0, 12.0, 5.0, 0.0, 120.0, 16000.0, 5.0, 1.0, 0.3, 0.4, 6000.0, 0.8, 0.0, 0.0, 0.0, 8.0, -4.0] }
+    if i == 4u32 { return [0.0, 0.0, 50.0, 60.0, 0.25, 0.0, 0.0, 6.0, 24.0, 180.0, 18600.0, 6.0, 0.5, 0.6, 0.15, 9000.0, 0.8, 0.0, 0.0, 0.0, 8.0, -8.0] }
+    if i == 5u32 { return [0.0, 0.0, 50.0, 60.0, 0.0, 0.0, 0.0, 6.0, 0.0, 120.0, 18600.0, 6.0, 0.0, 0.9, 0.0, 12000.0, 0.5, 0.0, 0.0, 7.0, 14.0, -10.0] }
+    if i == 6u32 { return [0.0, 0.0, 50.0, 60.0, 0.0, 0.0, 0.0, 6.0, 0.0, 120.0, 18600.0, 6.0, 0.7, 0.5, 0.5, 7000.0, 1.0, 0.15, 0.1, 4.0, 6.0, -6.0] }
+    if i == 7u32 { return [1.0, 0.0, 12.0, 120.0, 0.0, 0.0, 0.0, 6.0, 0.0, 120.0, 18600.0, 6.0, 0.9, 0.35, 0.8, 5000.0, 1.0, 0.6, 0.35, 0.0, 8.0, -8.0] }
+    [0.0, 0.0, 50.0, 60.0, 0.0, 0.0, 0.0, 6.0, 0.0, 120.0, 18600.0, 6.0, 0.7, 0.5, 0.25, 7000.0, 0.8, 0.0, 0.0, 0.0, 8.0, -6.0]
+}
+
+/// Which drive mechanism a key below `SPLIT_KEY` triggers, following the usual drum-key layout:
+/// 0 head thunk, 1 floppy seek, 2 relay tick, 3..5 steppers, 6 disk spin, 7 key clack.
+pub fn mech_for_key(key: u8) -> u64 {
+    let pc = key.to_u64() % 12u64
+    if pc == 0u64 { return 0u64 }
+    if pc == 1u64 || pc == 3u64 { return 7u64 }
+    if pc == 2u64 || pc == 4u64 { return 1u64 }
+    if pc == 5u64 { return 3u64 }
+    if pc == 6u64 || pc == 8u64 { return 2u64 }
+    if pc == 7u64 { return 4u64 }
+    if pc == 10u64 { return 6u64 }
+    5u64
+}
+
+pub fn mech_name(m: u64) -> str {
+    if m == 0u64 { return "HEAD THUNK" }
+    if m == 1u64 { return "FLOPPY SEEK" }
+    if m == 2u64 { return "RELAY TICK" }
+    if m == 3u64 { return "STEPPER LO" }
+    if m == 4u64 { return "STEPPER MID" }
+    if m == 5u64 { return "STEPPER HI" }
+    if m == 6u64 { return "DISK SPIN" }
+    "KEY CLACK"
+}
+
+// ============================================================================
+// RT status word (audio -> editor)
+// ============================================================================
+//
+//   bits  0..15  timer divisor          bits 23..30  drive activity, one bit per mechanism
+//   bit  16      speaker gate           bits 31..38  output peak, 0..255
+//   bits 17..18  mode                   bits 39..43  beep-code step
+//   bits 19..22  held key count         bits 44..50  sounding MIDI key
+//                                       bits 51..57  pulse width in percent
+
+pub fn status_divisor(st: u64) -> u32 { (st & 0xFFFFu64).to_u32() }
+pub fn status_gate(st: u64) -> bool { ((st >> 16u64) & 1u64) != 0u64 }
+pub fn status_mode(st: u64) -> i32 { ((st >> 17u64) & 3u64).to_i32() }
+pub fn status_held(st: u64) -> u32 { ((st >> 19u64) & 15u64).to_u32() }
+pub fn status_mech(st: u64) -> u32 { ((st >> 23u64) & 255u64).to_u32() }
+pub fn status_peak(st: u64) -> f32 { ((st >> 31u64) & 255u64).to_f32() / 255.0f32 }
+pub fn status_step(st: u64) -> u32 { ((st >> 39u64) & 31u64).to_u32() }
+pub fn status_key(st: u64) -> u32 { ((st >> 44u64) & 127u64).to_u32() }
+pub fn status_duty(st: u64) -> u32 { ((st >> 51u64) & 127u64).to_u32() }
+
+// ============================================================================
+// Shared / Audio pair
+// ============================================================================
+
+pub linear struct PostShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    pub ui: Vec<example.post.ui.PostUiState>
+}
+
+pub linear struct PostAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub last_gen: u64
+    pub sample_rate: f64
+    pub pv: [f64; 22]
+
+    // Held speaker keys, oldest first
+    pub held: [u8; 8]
+    pub held_count: u64
+
+    // Timer voice
+    pub gate: bool
+    pub cur_key: u8
+    pub note_cur: f64        // sounding pitch as a MIDI note number, after slide
+    pub phase: f64           // timer phase in cycles, [0, 1)
+    pub inc: f64             // cycles per sample
+    pub divisor: u32
+    pub duty: f64            // current pulse width, 0..0.5
+    pub note_age: f64        // seconds since the note or beep started
+    pub vib_phase: f64
+    pub arp_index: u64
+    pub arp_timer: f64       // seconds until the next arpeggio step
+    pub ctl_count: u32
+
+    // Beep code
+    pub code_step: u32
+    pub code_timer: f64
+    pub code_on: bool
+
+    // Digitizer
+    pub digi_phase: [f64; 8]
+    pub digi_inc: [f64; 8]
+    pub digi_amp: f64
+    pub carrier_phase: f64
+    pub carrier_inc: f64
+    pub carrier_duty: f64
+    pub carrier_on: bool
+
+    // Half-sample integrator, speaker and case
+    pub prev_half: f32
+    pub idle_level: f32      // where the line rests; glides to 0 after the gate closes
+    pub hp: blood_dsp_core.filters.CytomicSvf
+    pub bell: blood_dsp_core.filters.CytomicSvf
+    pub lp: blood_dsp_core.filters.CytomicSvf
+    pub case_buf: Vec<f32>
+    pub case_pos: u64
+    pub case_len: u64
+    pub case_damp: f32
+
+    // Drive mechanics
+    pub m_sine_ph: [f32; 8]
+    pub m_sine_inc: [f32; 8]
+    pub m_sine_glide: [f32; 8]
+    pub m_sine_env: [f32; 8]
+    pub m_sine_dec: [f32; 8]
+    pub m_noise_env: [f32; 8]
+    pub m_noise_dec: [f32; 8]
+    pub m_noise_rise: [f32; 8]
+    pub m_noise_peak: [f32; 8]
+    pub m_click_left: [u32; 8]
+    pub m_click_timer: [f32; 8]
+    pub m_click_period: [f32; 8]
+    pub m_r1: [f32; 8]
+    pub m_r2: [f32; 8]
+    pub m_rc1: [f32; 8]
+    pub m_rc2: [f32; 8]
+    pub m_rnorm: [f32; 8]
+    pub m_gain: [f32; 8]
+    pub m_flash: [u32; 8]
+    pub m_any: bool
+
+    // Ambience
+    pub rng: u32
+    pub fan_lp: f32
+    pub fan_hum: f64
+    pub crt_phase: f64
+
+    pub peak: f32
+    pub status_count: u32
+}
+
+pub fn create_pair() -> (PostShared, PostAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        store.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let sh = PostShared {
+        store: std.sync.Shared.share(st)
+        status: std.sync.Shared.share(status)
+        ui: Vec.new<example.post.ui.PostUiState>()
+    }
+    let au = PostAudio.blank(.Some(move st), .Some(move status))
+    au.prepare(48000.0)
+    (move sh, move au)
+}
+
+priv fn PostAudio.blank(
+    move store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>,
+    move status: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> PostAudio {
+    PostAudio {
+        store: move store
+        status: move status
+        last_gen: 0u64
+        sample_rate: 48000.0
+        pv: profile_values(0u32)
+        held: [0u8; 8]
+        held_count: 0u64
+        gate: false
+        cur_key: 69u8
+        note_cur: 69.0
+        phase: 0.0
+        inc: 0.0
+        divisor: 2712u32
+        duty: 0.5
+        note_age: 0.0
+        vib_phase: 0.0
+        arp_index: 0u64
+        arp_timer: 0.0
+        ctl_count: 0u32
+        code_step: 0u32
+        code_timer: 0.0
+        code_on: true
+        digi_phase: [0.0; 8]
+        digi_inc: [0.0; 8]
+        digi_amp: 0.0
+        carrier_phase: 0.0
+        carrier_inc: 0.0
+        carrier_duty: 0.5
+        carrier_on: false
+        prev_half: 0.0f32
+        idle_level: 0.0f32
+        hp: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        bell: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        lp: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        case_buf: Vec.new<f32>()
+        case_pos: 0u64
+        case_len: 1u64
+        case_damp: 0.0f32
+        m_sine_ph: [0.0f32; 8]
+        m_sine_inc: [0.0f32; 8]
+        m_sine_glide: [1.0f32; 8]
+        m_sine_env: [0.0f32; 8]
+        m_sine_dec: [0.0f32; 8]
+        m_noise_env: [0.0f32; 8]
+        m_noise_dec: [0.0f32; 8]
+        m_noise_rise: [0.0f32; 8]
+        m_noise_peak: [0.0f32; 8]
+        m_click_left: [0u32; 8]
+        m_click_timer: [0.0f32; 8]
+        m_click_period: [0.0f32; 8]
+        m_r1: [0.0f32; 8]
+        m_r2: [0.0f32; 8]
+        m_rc1: [0.0f32; 8]
+        m_rc2: [0.0f32; 8]
+        m_rnorm: [0.0f32; 8]
+        m_gain: [0.0f32; 8]
+        m_flash: [0u32; 8]
+        m_any: false
+        rng: 0x1234ABCDu32
+        fan_lp: 0.0f32
+        fan_hum: 0.0
+        crt_phase: 0.0
+        peak: 0.0f32
+        status_count: 0u32
+    }
+}
+
+pub fn PostAudio.empty_sentinel() -> PostAudio {
+    PostAudio.blank(.None, .None)
+}
+
+pub fn PostShared.destroy(move s: PostShared) {
+    let PostShared { store, status, ui } = move s
+    store.release()
+    status.release()
+    let _ = move ui
+}
+
+pub fn PostAudio.destroy(move a: PostAudio) {
+    let PostAudio {
+        store, status, last_gen: _, sample_rate: _, pv: _, held: _, held_count: _, gate: _, cur_key: _,
+        note_cur: _, phase: _, inc: _, divisor: _, duty: _, note_age: _, vib_phase: _, arp_index: _,
+        arp_timer: _, ctl_count: _, code_step: _, code_timer: _, code_on: _, digi_phase: _, digi_inc: _,
+        digi_amp: _, carrier_phase: _, carrier_inc: _, carrier_duty: _, carrier_on: _, prev_half: _, idle_level: _,
+        hp, bell, lp, case_buf, case_pos: _, case_len: _, case_damp: _,
+        m_sine_ph: _, m_sine_inc: _, m_sine_glide: _, m_sine_env: _, m_sine_dec: _, m_noise_env: _,
+        m_noise_dec: _, m_noise_rise: _, m_noise_peak: _, m_click_left: _, m_click_timer: _,
+        m_click_period: _, m_r1: _, m_r2: _, m_rc1: _, m_rc2: _, m_rnorm: _, m_gain: _, m_flash: _, m_any: _,
+        rng: _, fan_lp: _, fan_hum: _, crt_phase: _, peak: _, status_count: _
+    } = move a
+    let _ = move hp; let _ = move bell; let _ = move lp; let _ = move case_buf
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move status { .Some(s) => s.release(), .None => {} }
+}
+
+// ============================================================================
+// Setup
+// ============================================================================
+
+pub fn PostAudio.prepare(mut a: PostAudio, sample_rate: f64) {
+    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    a.hp.prepare(a.sample_rate)
+    a.bell.prepare(a.sample_rate)
+    a.lp.prepare(a.sample_rate)
+    // 2.1 ms: the round trip of a desktop case about 36 cm deep.
+    let len = std.f64.round(a.sample_rate * 0.0021).to_u64()
+    a.case_len = if len < 8u64 { 8u64 } else { len }
+    a.case_buf = Vec.filled<f32>(a.case_len, 0.0f32)
+    a.case_pos = 0u64
+    a.update_speaker()
+    a.reset()
+}
+
+pub fn PostAudio.reset(mut a: PostAudio) {
+    a.held_count = 0u64
+    a.gate = false
+    a.phase = 0.0
+    a.note_age = 0.0
+    a.vib_phase = 0.0
+    a.arp_index = 0u64
+    a.arp_timer = 0.0
+    a.ctl_count = 0u32
+    a.code_step = 0u32
+    a.code_timer = 0.0
+    a.code_on = true
+    a.digi_amp = 0.0
+    a.carrier_phase = 0.0
+    a.carrier_on = false
+    a.prev_half = 0.0f32
+    a.idle_level = 0.0f32
+    a.hp.reset()
+    a.bell.reset()
+    a.lp.reset()
+    let i = 0u64
+    while i < a.case_buf.len() { a.case_buf[i] = 0.0f32; i = i + 1u64 }
+    a.case_damp = 0.0f32
+    let m = 0u64
+    while m < MECH_COUNT {
+        a.m_sine_env[m] = 0.0f32
+        a.m_noise_env[m] = 0.0f32
+        a.m_noise_peak[m] = 0.0f32
+        a.m_click_left[m] = 0u32
+        a.m_r1[m] = 0.0f32
+        a.m_r2[m] = 0.0f32
+        a.m_flash[m] = 0u32
+        m = m + 1u64
+    }
+    a.m_any = false
+    a.fan_lp = 0.0f32
+    a.peak = 0.0f32
+}
+
+/// Cone size 0 is a piezo disc (thin, one sharp peak near 3.8 kHz); 1 is a 3-inch paper cone.
+priv fn PostAudio.update_speaker(mut a: PostAudio) {
+    let cone = blood_dsp_core.math.clamp_f64(a.pv[PARAM_CONE.to_u64()], 0.0, 1.0)
+    let res = blood_dsp_core.math.clamp_f64(a.pv[PARAM_RESONANCE.to_u64()], 0.0, 1.0)
+    let hp_hz = 1200.0 * std.f64.exp(cone * std.f64.ln(280.0 / 1200.0))
+    let peak_hz = 3800.0 * std.f64.exp(cone * std.f64.ln(1900.0 / 3800.0))
+    a.hp.set_params(blood_dsp_core.filters.SvfMode.HighPass, hp_hz, 0.8, 0.0)
+    a.bell.set_params(blood_dsp_core.filters.SvfMode.Bell, peak_hz, 1.5 + 5.0 * res, 4.0 + 14.0 * res)
+    a.lp.set_params(blood_dsp_core.filters.SvfMode.LowPass, a.pv[PARAM_TONE.to_u64()], 0.7, 0.0)
+}
+
+pub fn PostAudio.set_param(mut a: PostAudio, id: u32, plain: f64) {
+    if id >= PARAM_COUNT { return }
+    let spec = param_spec_of(id)
+    a.pv[id.to_u64()] = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    if id == PARAM_CONE || id == PARAM_RESONANCE || id == PARAM_TONE {
+        a.update_speaker()
+    }
+}
+
+// ============================================================================
+// Notes
+// ============================================================================
+
+priv fn PostAudio.mode(a: PostAudio) -> i32 {
+    std.f64.round(a.pv[PARAM_MODE.to_u64()]).to_i32()
+}
+
+priv fn PostAudio.start_note(mut a: PostAudio) {
+    a.note_age = 0.0
+    a.code_step = 0u32
+    a.code_timer = 0.0
+    a.code_on = true
+    a.arp_index = 0u64
+    a.arp_timer = 0.0
+}
+
+pub fn PostAudio.note_on(mut a: PostAudio, _ch: u8, key: u8, vel: f32) {
+    if key < SPLIT_KEY {
+        a.trigger_mech(mech_for_key(key), vel)
+        return
+    }
+    // Move a re-pressed key to the newest slot.
+    a.remove_held(key)
+    if a.held_count == MAX_HELD {
+        let i = 1u64
+        while i < MAX_HELD { a.held[i - 1u64] = a.held[i]; i = i + 1u64 }
+        a.held_count = MAX_HELD - 1u64
+    }
+    a.held[a.held_count] = key
+    a.held_count = a.held_count + 1u64
+    let was_silent = !a.gate
+    a.gate = true
+    a.cur_key = key
+    if was_silent {
+        // No slide into the first note of a phrase.
+        a.note_cur = key.to_f64()
+        a.start_note()
+    } else if a.mode() == MODE_MONO {
+        a.note_age = 0.0
+    }
+    a.ctl_count = 0u32
+}
+
+priv fn PostAudio.remove_held(mut a: PostAudio, key: u8) {
+    let i = 0u64
+    while i < a.held_count {
+        if a.held[i] == key {
+            let j = i + 1u64
+            while j < a.held_count { a.held[j - 1u64] = a.held[j]; j = j + 1u64 }
+            a.held_count = a.held_count - 1u64
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn PostAudio.note_off(mut a: PostAudio, _ch: u8, key: u8) {
+    if key < SPLIT_KEY { return }
+    a.remove_held(key)
+    if a.held_count == 0u64 {
+        a.gate = false
+    } else {
+        a.cur_key = a.held[a.held_count - 1u64]
+        if a.arp_index >= a.held_count { a.arp_index = 0u64 }
+    }
+    a.ctl_count = 0u32
+}
+
+pub fn PostAudio.all_notes_off(mut a: PostAudio) {
+    a.held_count = 0u64
+    a.gate = false
+}
+
+/// Starts drive mechanism `m`. Each is a damped sine (thump), a noise burst and a train of
+/// clicks, the last two ringing a two-pole resonator that stands in for the chassis part.
+priv fn PostAudio.trigger_mech(mut a: PostAudio, m: u64, vel: f32) {
+    if m >= MECH_COUNT { return }
+    let sr = a.sample_rate.to_f32()
+    //                  sine Hz, sine ms, glide/s, noise, noise ms, rise ms, clicks, click Hz, res Hz, res r, gain
+    let p: [f32; 11] = if m == 0u64 { [62.0f32, 90.0f32, 0.02f32, 0.5f32, 6.0f32, 0.0f32, 1.0f32, 0.0f32, 310.0f32, 0.985f32, 0.8f32] }
+        else if m == 1u64 { [0.0f32, 0.0f32, 1.0f32, 0.12f32, 90.0f32, 0.0f32, 16.0f32, 185.0f32, 1250.0f32, 0.96f32, 1.0f32] }
+        else if m == 2u64 { [0.0f32, 0.0f32, 1.0f32, 0.2f32, 2.0f32, 0.0f32, 1.0f32, 0.0f32, 4200.0f32, 0.93f32, 1.0f32] }
+        else if m == 3u64 { [0.0f32, 0.0f32, 1.0f32, 0.04f32, 120.0f32, 0.0f32, 9.0f32, 65.0f32, 620.0f32, 0.975f32, 1.0f32] }
+        else if m == 4u64 { [0.0f32, 0.0f32, 1.0f32, 0.04f32, 120.0f32, 0.0f32, 12.0f32, 98.0f32, 880.0f32, 0.972f32, 1.0f32] }
+        else if m == 5u64 { [0.0f32, 0.0f32, 1.0f32, 0.04f32, 120.0f32, 0.0f32, 18.0f32, 147.0f32, 1320.0f32, 0.968f32, 1.0f32] }
+        else if m == 6u64 { [90.0f32, 350.0f32, 2.4f32, 0.35f32, 420.0f32, 160.0f32, 0.0f32, 0.0f32, 2400.0f32, 0.80f32, 0.45f32] }
+        else { [0.0f32, 0.0f32, 1.0f32, 0.3f32, 4.0f32, 0.0f32, 2.0f32, 42.0f32, 2100.0f32, 0.95f32, 0.8f32] }
+    a.m_sine_ph[m] = 0.0f32
+    a.m_sine_inc[m] = p[0] / sr
+    a.m_sine_glide[m] = std.f32.exp(std.f32.ln(p[2]) / sr)
+    a.m_sine_env[m] = if p[0] > 0.0f32 { 1.0f32 } else { 0.0f32 }
+    a.m_sine_dec[m] = if p[1] > 0.0f32 { std.f32.exp(-1.0f32 / (0.001f32 * p[1] * sr)) } else { 0.0f32 }
+    a.m_noise_peak[m] = p[3]
+    a.m_noise_dec[m] = std.f32.exp(-1.0f32 / (0.001f32 * p[4] * sr))
+    a.m_noise_rise[m] = if p[5] > 0.0f32 { 1.0f32 / (0.001f32 * p[5] * sr) } else { 1.0f32 }
+    a.m_noise_env[m] = if p[5] > 0.0f32 { 0.0f32 } else { p[3] }
+    a.m_click_left[m] = p[6].to_u32()
+    a.m_click_timer[m] = 0.0f32
+    a.m_click_period[m] = if p[7] > 0.0f32 { sr / p[7] } else { 0.0f32 }
+    let w = 6.2831853f32 * p[8] / sr
+    a.m_rc1[m] = 2.0f32 * p[9] * std.f32.cos(w)
+    a.m_rc2[m] = p[9] * p[9]
+    // A click rings the resonator to a peak of 1 / sin(w); scale that back to 1.
+    a.m_rnorm[m] = std.f32.sin(w)
+    a.m_gain[m] = p[10] * (0.35f32 + 0.65f32 * blood_dsp_core.math.clamp_f32(vel, 0.0f32, 1.0f32))
+    a.m_flash[m] = 6u32
+    a.m_any = true
+}
+
+// ============================================================================
+// Control rate: pitch, pulse width, arpeggio, beep code
+// ============================================================================
+
+priv fn PostAudio.control(mut a: PostAudio, dt: f64) {
+    let mode = a.mode()
+    let quantized = a.pv[PARAM_PIT.to_u64()] < 0.5
+    a.note_age = a.note_age + dt
+
+    // Beep code gate
+    let code = std.f64.round(a.pv[PARAM_CODE.to_u64()]).to_u32()
+    if code == 0u32 || !a.gate {
+        a.code_on = true
+    } else {
+        let (bits, len) = code_pattern(code)
+        a.code_timer = a.code_timer + dt * a.pv[PARAM_CODE_RATE.to_u64()]
+        while a.code_timer >= 1.0 {
+            a.code_timer = a.code_timer - 1.0
+            a.code_step = (a.code_step + 1u32) % len
+            // A beep that starts on this step restarts the pulse decay and the sweep.
+            let now = ((bits >> a.code_step) & 1u32) != 0u32
+            let prev_step = if a.code_step == 0u32 { len - 1u32 } else { a.code_step - 1u32 }
+            let before = ((bits >> prev_step) & 1u32) != 0u32
+            if now && !before { a.note_age = 0.0 }
+        }
+        a.code_on = ((bits >> (a.code_step % len)) & 1u32) != 0u32
+    }
+
+    // Arpeggio: cycle the held keys, oldest first
+    if mode == MODE_ARP && a.held_count > 0u64 {
+        a.arp_timer = a.arp_timer - dt
+        if a.arp_timer <= 0.0 {
+            a.arp_timer = a.arp_timer + 1.0 / a.pv[PARAM_ARP_RATE.to_u64()]
+            if a.arp_timer < 0.0 { a.arp_timer = 0.0 }
+            a.arp_index = (a.arp_index + 1u64) % a.held_count
+        }
+        a.cur_key = a.held[a.arp_index % a.held_count]
+        a.note_cur = a.cur_key.to_f64()
+    } else {
+        // Slide: a one-pole approach whose time constant is a third of the slide time.
+        let target = a.cur_key.to_f64()
+        let slide_s = a.pv[PARAM_SLIDE.to_u64()] * 0.001
+        if slide_s < 0.001 {
+            a.note_cur = target
+        } else {
+            a.note_cur = target + (a.note_cur - target) * std.f64.exp(-3.0 * dt / slide_s)
+        }
+    }
+
+    // Vibrato and sweep, in semitones
+    a.vib_phase = a.vib_phase + dt * a.pv[PARAM_VIB_RATE.to_u64()]
+    if a.vib_phase >= 1.0 { a.vib_phase = a.vib_phase - std.f64.floor(a.vib_phase) }
+    let vib = a.pv[PARAM_VIB_DEPTH.to_u64()] * 0.01 * std.f64.sin(TWO_PI * a.vib_phase)
+    let sweep_s = a.pv[PARAM_SWEEP_TIME.to_u64()] * 0.001
+    let sweep = a.pv[PARAM_SWEEP.to_u64()] * std.f64.exp(-a.note_age / sweep_s)
+    let offset = vib + sweep
+
+    let hz = blood_dsp_core.math.midi_note_to_hz_f64(a.note_cur + offset)
+    let out_hz = if quantized && mode != MODE_DIGI { pit_quantize(hz) } else { hz }
+    a.divisor = pit_divisor(hz)
+    a.inc = blood_dsp_core.math.clamp_f64(out_hz / a.sample_rate, 0.0, 0.49)
+
+    // Pulse decay: the pulse narrows from the set width, which is how a 1-bit line fades.
+    let base = a.pv[PARAM_DUTY.to_u64()] * 0.01
+    let decay_s = a.pv[PARAM_PULSE_DECAY.to_u64()]
+    let env = if decay_s < 0.005 { 1.0 } else { std.f64.exp(-a.note_age / decay_s) }
+    let d = base * env
+    a.duty = if d < 0.004 { 0.004 } else { d }
+    a.digi_amp = env
+
+    if mode == MODE_DIGI {
+        let k = 0u64
+        while k < a.held_count {
+            let khz = blood_dsp_core.math.midi_note_to_hz_f64(a.held[k].to_f64() + offset)
+            a.digi_inc[k] = blood_dsp_core.math.clamp_f64(khz / a.sample_rate, 0.0, 0.49)
+            k = k + 1u64
+        }
+        let carrier = blood_dsp_core.math.clamp_f64(a.pv[PARAM_CARRIER.to_u64()], 1000.0, 0.98 * a.sample_rate)
+        a.carrier_inc = carrier / a.sample_rate
+    }
+}
+
+// ============================================================================
+// The 1-bit line
+// ============================================================================
+
+/// High time of a pulse wave of width `d` between phase 0 and phase `p` (`p` in cycles).
+priv fn pulse_area(p: f64, d: f64) -> f64 {
+    let whole = std.f64.floor(p)
+    let frac = p - whole
+    whole * d + (if frac < d { frac } else { d })
+}
+
+/// Fraction of one half sample that the timer pulse is high; advances the phase.
+priv fn PostAudio.timer_half(mut a: PostAudio) -> f32 {
+    let step = a.inc * 0.5
+    if step <= 0.0 { return 0.0f32 }
+    let p0 = a.phase
+    let p1 = p0 + step
+    let high = pulse_area(p1, a.duty) - pulse_area(p0, a.duty)
+    a.phase = if p1 >= 1.0 { p1 - std.f64.floor(p1) } else { p1 }
+    (high / step).to_f32()
+}
+
+/// The level the digitizer encodes next: held keys as pulse waves, mixed and quantized.
+priv fn PostAudio.digi_level(mut a: PostAudio) -> f64 {
+    if a.held_count == 0u64 { return 0.5 }
+    let width = a.pv[PARAM_DUTY.to_u64()] * 0.01
+    let sum: f64 = 0.0
+    let k = 0u64
+    while k < a.held_count {
+        sum = sum + (if a.digi_phase[k] < width { 1.0 } else { -1.0 })
+        k = k + 1u64
+    }
+    // One key uses the full range; more keys add up and clip at the rails, as an 8-bit mix would.
+    let mix = sum / (1.0 + 0.5 * (a.held_count.to_f64() - 1.0))
+    let level = 0.5 + 0.5 * mix * a.digi_amp
+    let steps = std.f64.exp2(std.f64.round(a.pv[PARAM_BITS.to_u64()])) - 1.0
+    let q = std.f64.round(level * steps) / steps
+    blood_dsp_core.math.clamp_f64(q, 0.0, 1.0)
+}
+
+/// Fraction of one half sample that the pulse-width carrier is high. A new level is latched
+/// at each carrier period, so the held keys are sampled at the carrier rate.
+priv fn PostAudio.carrier_half(mut a: PostAudio) -> f32 {
+    let step = a.carrier_inc * 0.5
+    if step <= 0.0 { return 0.0f32 }
+    let c0 = a.carrier_phase
+    let c1 = c0 + step
+    let high: f64 = 0.0
+    if c1 < 1.0 {
+        high = (if c1 < a.carrier_duty { c1 } else { a.carrier_duty }) - (if c0 < a.carrier_duty { c0 } else { a.carrier_duty })
+        a.carrier_phase = c1
+    } else {
+        // Rest of the old period, then the start of the new one at the newly latched width.
+        high = a.carrier_duty - (if c0 < a.carrier_duty { c0 } else { a.carrier_duty })
+        a.carrier_duty = a.digi_level()
+        let rest = c1 - 1.0
+        high = high + (if rest < a.carrier_duty { rest } else { a.carrier_duty })
+        a.carrier_phase = rest
+    }
+    (high / step).to_f32()
+}
+
+@overflow(wrap)
+priv fn PostAudio.noise(mut a: PostAudio) -> f32 {
+    a.rng = a.rng * 1664525u32 + 1013904223u32
+    ((a.rng >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+}
+
+priv fn PostAudio.mech_sample(mut a: PostAudio) -> f32 {
+    let out = 0.0f32
+    let alive = false
+    let m = 0u64
+    while m < MECH_COUNT {
+        let excite = 0.0f32
+        if a.m_click_left[m] > 0u32 {
+            a.m_click_timer[m] = a.m_click_timer[m] - 1.0f32
+            if a.m_click_timer[m] <= 0.0f32 {
+                excite = 1.0f32
+                a.m_click_left[m] = a.m_click_left[m] - 1u32
+                a.m_click_timer[m] = a.m_click_timer[m] + a.m_click_period[m]
+            }
+        }
+        if a.m_noise_env[m] < a.m_noise_peak[m] && a.m_noise_rise[m] < 1.0f32 {
+            // Spin-up: the noise rises to its peak before it decays.
+            a.m_noise_env[m] = a.m_noise_env[m] + a.m_noise_peak[m] * a.m_noise_rise[m]
+            if a.m_noise_env[m] >= a.m_noise_peak[m] { a.m_noise_rise[m] = 1.0f32 }
+        } else {
+            a.m_noise_env[m] = a.m_noise_env[m] * a.m_noise_dec[m]
+        }
+        if a.m_noise_env[m] > 1.0e-5f32 {
+            excite = excite + a.noise() * a.m_noise_env[m]
+        }
+        let ring = blood_dsp_core.math.flush_denormal_f32(excite + a.m_rc1[m] * a.m_r1[m] - a.m_rc2[m] * a.m_r2[m])
+        a.m_r2[m] = a.m_r1[m]
+        a.m_r1[m] = ring
+        let thump = 0.0f32
+        if a.m_sine_env[m] > 1.0e-5f32 {
+            thump = blood_dsp_core.math.fast_sin_f32(6.2831853f32 * a.m_sine_ph[m] - 3.1415927f32) * a.m_sine_env[m]
+            a.m_sine_ph[m] = a.m_sine_ph[m] + a.m_sine_inc[m]
+            if a.m_sine_ph[m] >= 1.0f32 { a.m_sine_ph[m] = a.m_sine_ph[m] - 1.0f32 }
+            a.m_sine_inc[m] = a.m_sine_inc[m] * a.m_sine_glide[m]
+            a.m_sine_env[m] = a.m_sine_env[m] * a.m_sine_dec[m]
+        }
+        let v = (ring * a.m_rnorm[m] + thump) * a.m_gain[m]
+        if a.m_click_left[m] > 0u32 || a.m_noise_env[m] > 1.0e-5f32 || a.m_sine_env[m] > 1.0e-5f32
+            || std.f32.abs(ring) > 1.0e-5f32 {
+            alive = true
+        }
+        out = out + v
+        m = m + 1u64
+    }
+    a.m_any = alive
+    out
+}
+
+priv fn PostAudio.publish_status(mut a: PostAudio) {
+    let mech = 0u64
+    let m = 0u64
+    while m < MECH_COUNT {
+        if a.m_flash[m] > 0u32 {
+            mech = mech | (1u64 << m)
+            a.m_flash[m] = a.m_flash[m] - 1u32
+        }
+        m = m + 1u64
+    }
+    let pk = blood_dsp_core.math.clamp_f32(a.peak * 255.0f32, 0.0f32, 255.0f32).to_u64()
+    let duty_pct = blood_dsp_core.math.clamp_f64(std.f64.round(a.duty * 100.0), 0.0, 100.0).to_u64()
+    let sounding = a.gate && a.code_on
+    let st = (a.divisor.to_u64() & 0xFFFFu64)
+        | ((if sounding { 1u64 } else { 0u64 }) << 16u64)
+        | ((a.mode().to_u64() & 3u64) << 17u64)
+        | ((a.held_count & 15u64) << 19u64)
+        | (mech << 23u64)
+        | (pk << 31u64)
+        | ((a.code_step.to_u64() & 31u64) << 39u64)
+        | ((a.cur_key.to_u64() & 127u64) << 44u64)
+        | (duty_pct << 51u64)
+    match a.status {
+        .Some(s) => std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) })
+        .None => {}
+    }
+    a.peak = 0.0f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn PostAudio.render_stereo(mut a: PostAudio) -> (f32, f32) {
+    if a.ctl_count == 0u32 {
+        a.control(CTL_INTERVAL.to_f64() / a.sample_rate)
+        a.ctl_count = CTL_INTERVAL
+    }
+    a.ctl_count = a.ctl_count - 1u32
+
+    // 1. The speaker line, as the fraction of each half sample it is high.
+    let mode = a.mode()
+    let sounding = a.gate && a.code_on
+    let h1 = a.idle_level
+    let h2 = a.idle_level
+    let driven = false
+    if mode == MODE_DIGI {
+        if sounding {
+            let k = 0u64
+            while k < a.held_count {
+                let p = a.digi_phase[k] + a.digi_inc[k]
+                a.digi_phase[k] = if p >= 1.0 { p - 1.0 } else { p }
+                k = k + 1u64
+            }
+            a.carrier_on = true
+        } else if a.carrier_on {
+            // The carrier stops with the line low once the last key is released.
+            a.carrier_on = false
+            a.carrier_duty = 0.5
+            a.carrier_phase = 0.0
+        }
+        if a.carrier_on {
+            h1 = a.carrier_half()
+            h2 = a.carrier_half()
+            driven = true
+        }
+    } else if sounding {
+        h1 = a.timer_half()
+        h2 = a.timer_half()
+        driven = true
+    }
+    // While driven, remember the line's average; once released, let it settle to rest over a
+    // few milliseconds instead of dropping at once, which would thump the cone.
+    if driven {
+        a.idle_level = a.idle_level + 0.01f32 * (0.5f32 * (h1 + h2) - a.idle_level)
+    } else {
+        a.idle_level = blood_dsp_core.math.flush_denormal_f32(a.idle_level * 0.996f32)
+    }
+    // Triangle-weighted average over two samples: a sinc^2 low-pass on the exact areas.
+    let line = 0.25f32 * a.prev_half + 0.5f32 * h1 + 0.25f32 * h2
+    a.prev_half = h2
+
+    // 2. Speaker: no bass, a resonant cone, then the treble roll-off.
+    let cone = a.lp.tick(a.bell.tick(a.hp.tick(line * 0.9f32)))
+
+    // 3. Drive mechanics share the case with the speaker.
+    let mech = if a.m_any { a.mech_sample() * a.pv[PARAM_DRIVES.to_u64()].to_f32() } else { 0.0f32 }
+    let dry = cone + mech
+
+    // 4. Case ring: a damped feedback comb.
+    let case_amt = a.pv[PARAM_CASE.to_u64()].to_f32()
+    let echo = a.case_buf[a.case_pos]
+    a.case_damp = blood_dsp_core.math.flush_denormal_f32(a.case_damp + 0.35f32 * (echo - a.case_damp))
+    a.case_buf[a.case_pos] = dry + a.case_damp * (0.2f32 + 0.62f32 * case_amt)
+    a.case_pos = a.case_pos + 1u64
+    if a.case_pos >= a.case_len { a.case_pos = 0u64 }
+    let boxed = dry + a.case_damp * case_amt * 0.7f32
+
+    // 5. Room: fan and monitor.
+    let amb = 0.0f32
+    let fan = a.pv[PARAM_FAN.to_u64()].to_f32()
+    if fan > 0.001f32 {
+        a.fan_lp = blood_dsp_core.math.flush_denormal_f32(a.fan_lp + 0.09f32 * (a.noise() - a.fan_lp))
+        a.fan_hum = a.fan_hum + 118.0 / a.sample_rate
+        if a.fan_hum >= 1.0 { a.fan_hum = a.fan_hum - 1.0 }
+        amb = amb + fan * (a.fan_lp * 0.12f32 + std.f64.sin(TWO_PI * a.fan_hum).to_f32() * 0.012f32)
+    }
+    let crt = a.pv[PARAM_CRT.to_u64()].to_f32()
+    if crt > 0.001f32 && a.sample_rate > 34000.0 {
+        // The line-scan frequency of a 15.7 kHz monitor.
+        a.crt_phase = a.crt_phase + 15734.0 / a.sample_rate
+        if a.crt_phase >= 1.0 { a.crt_phase = a.crt_phase - 1.0 }
+        amb = amb + crt * 0.02f32 * std.f64.sin(TWO_PI * a.crt_phase).to_f32()
+    }
+
+    let gain = blood_dsp_core.math.db_to_lin_f32(a.pv[PARAM_VOLUME.to_u64()].to_f32())
+    let y = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.soft_clip_f32((boxed + amb) * gain), 2.0f32)
+    let ay = std.f32.abs(y)
+    if ay > a.peak { a.peak = ay }
+
+    a.status_count = a.status_count + 1u32
+    if a.status_count >= 256u32 {
+        a.status_count = 0u32
+        a.publish_status()
+    }
+    (y, y)
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn PostShared.get_param_plain(s: PostShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn PostShared.gui_build_canvas(mut s: PostShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.post.ui.PostUiState.new()) }
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, st)
+}
+
+pub fn PostShared.gui_pointer(mut s: PostShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { s.ui.push(example.post.ui.PostUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
+    s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+}
+
+pub fn PostShared.gui_key(mut s: PostShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.post.ui.PostUiState.new()) }
+    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+}
+
+pub fn PostShared.gui_pop_midi(mut s: PostShared) -> Option<example.post.ui.GuiMidiEvent> {
+    if s.ui.len() == 0u64 { return .None }
+    s.ui[0].pop_midi()
+}
+
+/// Packs the RT status word for hosts where audio and editor do not share memory.
+pub fn PostShared.pack_rt_status(s: PostShared) -> (u64, u32) {
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    (st, status_mech(st))
+}
+
+pub fn PostShared.apply_rt_status(s: PostShared, status: u64) {
+    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
+}

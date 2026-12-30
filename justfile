@@ -9,7 +9,7 @@ wasm_ld       := env_var_or_default("BLOOD_WASM_LD", `command -v wasm-ld || ([ -
 lv2lint_bin   := env_var_or_default("LV2LINT", `command -v lv2lint || ([ -x "$HOME/.local/bin/lv2lint" ] && echo "$HOME/.local/bin/lv2lint") || echo lv2lint`)
 pluginval_bin := env_var_or_default("PLUGINVAL", `command -v pluginval || echo /Applications/pluginval.app/Contents/MacOS/pluginval`)
 
-bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack"
+bundles := "Gain Reverberb PathogenSuite NineOhNine SpectralAfterimage Awakth JT4000Editor Bloody Rack Post"
 
 [private]
 default:
@@ -17,7 +17,7 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build all 9 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
+# Build all reference plugins
 [group('build')]
 build: build-core _ensure-cli
     #!/usr/bin/env bash
@@ -33,6 +33,7 @@ build: build-core _ensure-cli
       "JT4000Editor:jt4000_editor:examples/jt4000_editor/plugin.json:jt4000_editor.dylib:bloodjt4k:build/core/libjt4000_editor_core.a"
       "Bloody:bloody:examples/bloody/plugin.json:bloody.dylib:bloodbdy:build/core/libbloody_core.a"
       "Rack:rack:examples/rack/plugin.json:rack.dylib:bloodrack:build/core/librack_core.a"
+      "Post:post:examples/post/plugin.json:post.dylib:bloodpost:build/core/libpost_core.a"
     )
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
@@ -71,7 +72,7 @@ build: build-core _ensure-cli
       codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
       if [[ "$bname" != "Gain" ]]; then
         key_def="-DBLOOD_UI_NO_KEY=1"
-        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" ]]; then
+        if [[ "$bname" == "Bloody" || "$bname" == "JT4000Editor" || "$bname" == "Rack" || "$bname" == "Post" ]]; then
           key_def="-DBLOOD_UI_KEY_INPUT=1"
         fi
         "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
@@ -85,9 +86,9 @@ build: build-core _ensure-cli
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
       fi
     done
-    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack
+    just _standalone-gain _standalone-reverberb _standalone-nineohnine _standalone-pathogen-fx _standalone-pathogen-arp _standalone-spectral _standalone-awakth _standalone-jt4000 _standalone-bloody _standalone-rack _standalone-post
 
-# Build Blood DSP core libraries (native dylib/staticlib + wasm32)
+# Build the core libraries
 [group('build')]
 build-core: _preflight
     #!/usr/bin/env bash
@@ -108,6 +109,7 @@ build-core: _preflight
       "jt4000_editor_entry:jt4000_editor:bloodjt4k"
       "bloody_entry:bloody:bloodbdy"
       "rack_entry:rack:bloodrack"
+      "post_entry:post:bloodpost"
     )
     for spec in "${core_specs[@]}"; do
       IFS=: read -r pkg name pfx <<< "$spec"
@@ -116,7 +118,7 @@ build-core: _preflight
       BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$pkg" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "build/core/${name}_core.wasm"
     done
 
-# Build Web bundles (WAM 2.0 + zero-import WCLAP32)
+# Build the web bundles
 [group('build')]
 build-web: build-core _ensure-cli
     #!/usr/bin/env bash
@@ -132,6 +134,7 @@ build-web: build-core _ensure-cli
       "jt4000_editor:examples/jt4000_editor/plugin.json:build/core/jt4000_editor_core.wasm:jt4000_editor_entry:bloodjt4k"
       "bloody:examples/bloody/plugin.json:build/core/bloody_core.wasm:bloody_entry:bloodbdy"
       "rack:examples/rack/plugin.json:build/core/rack_core.wasm:rack_entry:bloodrack"
+      "post:examples/post/plugin.json:build/core/post_core.wasm:post_entry:bloodpost"
     )
     for spec in "${web_specs[@]}"; do
       IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
@@ -141,12 +144,12 @@ build-web: build-core _ensure-cli
     done
     BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" build/bin/blood-dsp wclap
 
-# Package staged plugins into installers (pkg, dmg, or tarball)
+# Package the plugins into installers
 [group('build')]
 package installer="tarball" out="output/dist": build _ensure-cli
     build/bin/blood-dsp package --installer "{{installer}}" --out-dir "{{out}}"
 
-# Install all 9 Blood DSP bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/
+# Install the plugins into ~/Library/Audio/Plug-Ins/
 [group('build')]
 install: build
     #!/usr/bin/env bash
@@ -166,9 +169,9 @@ install: build
       cp -R "output/${p}.lv2"       "$HOME/Library/Audio/Plug-Ins/LV2/${p}.lv2"
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    echo "[OK] Installed all 9 Blood DSP bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/"
+    echo "[OK] Installed the Blood DSP bundles into ~/Library/Audio/Plug-Ins/"
 
-# Remove Blood DSP bundles from ~/Library/Audio/Plug-Ins/ (leaves other plugins untouched)
+# Remove the plugins from ~/Library/Audio/Plug-Ins/
 [group('build')]
 uninstall:
     #!/usr/bin/env bash
@@ -182,69 +185,69 @@ uninstall:
     killall -9 AudioComponentRegistrar 2>/dev/null || true
     echo "[OK] Removed Blood DSP bundles from ~/Library/Audio/Plug-Ins/"
 
-# Remove build and output artifacts (keeps build/deps)
+# Remove build and output artifacts
 [group('build')]
 clean:
     rm -rf build/core build/gen build/wclap build/wrappers output
 
 # ── run ───────────────────────────────────────────────────────────────
 
-# Build and run the Gain standalone binary
+# Run Gain
 [group('run')]
 standalone *args: _standalone-gain
     output/blood_dsp_gain_standalone "$@"
 
-# Build and launch the playable Awakth Supersaw Synth standalone app (CoreAudio + CoreMIDI + QWERTY)
+# Run Awakth
 [group('run')]
 awakth *args: _standalone-awakth
     output/blood_dsp_awakth_standalone "$@"
 
-# Build and launch the POST PC-speaker synthesizer standalone app (text-mode setup-utility UI)
+# Run POST
 [group('run')]
 post *args: _standalone-post
     output/blood_dsp_post_standalone "$@"
 
-# Build and launch the JT-4000 / JT-4000M Micro Editor & Patch Librarian (CoreMIDI + CoreAudio + Retina UI)
+# Run the JT-4000 editor
 [group('run')]
 jt4000 *args: _standalone-jt4000
     output/blood_dsp_jt4000_editor_standalone "$@"
 
-# Build and launch the Reverberb pop-art Morphing Plate Reverb standalone app (with live preview signal)
+# Run Reverberb
 [group('run')]
 reverberb *args: _standalone-reverberb
     output/blood_dsp_reverberb_standalone "$@"
 
-# Build and launch the NineOhNine TR-909 Rhythm Composer standalone app
+# Run NineOhNine
 [group('run')]
 nineohnine *args: _standalone-nineohnine
     output/blood_dsp_nineohnine_standalone "$@"
 
-# Build and launch the PathogenFx 7-unit Multi-FX standalone app (with live preview signal)
+# Run PathogenFx
 [group('run')]
 pathogen-fx *args: _standalone-pathogen-fx
     output/blood_dsp_pathogen_fx_standalone "$@"
 
-# Build and launch the PathogenArp 64-pattern Arpeggiator standalone app (with preview chime)
+# Run PathogenArp
 [group('run')]
 pathogen-arp *args: _standalone-pathogen-arp
     output/blood_dsp_pathogen_arp_standalone "$@"
 
-# Build and launch the Spectral Afterimage STFT Freeze/Warp standalone app (with live preview signal)
+# Run Spectral Afterimage
 [group('run')]
 spectral *args: _standalone-spectral
     output/blood_dsp_spectral_afterimage_standalone "$@"
 
-# Build and launch the Bloody B Circulation Synthesizer standalone app (CoreAudio + CoreMIDI + Angiogram UI)
+# Run Bloody
 [group('run')]
 bloody *args: _standalone-bloody
     output/blood_dsp_bloody_standalone "$@"
 
-# Build and launch the Rack modular sandbox standalone app (CoreAudio + CoreMIDI); `just rack --snapshot out.png` renders the GUI headlessly
+# Run Rack
 [group('run')]
 rack *args: _standalone-rack
     output/blood_dsp_rack_standalone "$@"
 
-# Build only the Rack CLAP bundle (output/Rack.clap) without building the other plugins
+# Build only the Rack CLAP bundle
 [group('build')]
 rack-clap: _preflight _ensure-cli
     #!/usr/bin/env bash
@@ -261,59 +264,59 @@ rack-clap: _preflight _ensure-cli
     build/bin/blood-dsp gen-meta --manifest examples/rack/plugin.json --emit-presets output/Rack.clap/Contents/Resources/Presets
     codesign --force --sign - --timestamp=none output/Rack.clap
 
-# Regenerate the Rack tables, registry, module stubs and plugin.json params from docs/design/rack/rack_catalogue.json
+# Regenerate the Rack tables
 [group('build')]
 rack-tables: _ensure-cli
     build/bin/blood-dsp rack-tables
 
-# Fail when the generated Rack files are out of date with the catalogue
+# Check that the Rack tables are up to date
 [group('check')]
 rack-tables-check: _ensure-cli
     build/bin/blood-dsp rack-tables --check
 
-# Serve the interactive WebAssembly Canvas2D + WebAudio + WebMIDI playground in your browser
+# Serve the web playground
 [group('run')]
 web-demo port="8787": _ensure-cli
     build/bin/blood-dsp serve --port "{{port}}"
 
 # ── check ─────────────────────────────────────────────────────────────
 
-# Type-check all Blood workspace packages
+# Type-check the workspace
 [group('check')]
 check: _preflight
     BLOOD_CC="{{blood_cc}}" blood check
 
-# Run static RT safety linter on pure DSP packages
+# Run the RT safety linter
 [group('check')]
 lint: _ensure-cli
     build/bin/blood-dsp lint-rt
 
 # ── test ──────────────────────────────────────────────────────────────
 
-# Run release unit + @budget(0) tests
+# Run the tests
 [group('test')]
 test: _preflight
     BLOOD_CC="{{blood_cc}}" blood test --release
 
-# Run ASan, TSan, and UBSan passes
+# Run the sanitizer passes
 [group('test')]
 sanitizers: _preflight
     BLOOD_CC="{{blood_cc}}" blood test --asan
     BLOOD_CC="{{blood_cc}}" blood test --tsan
     BLOOD_CC="{{blood_cc}}" blood test --ubsan
 
-# Run Blood VM fuzzer
+# Run the fuzzer
 [group('test')]
 fuzz secs="5s": _preflight
     BLOOD_CC="{{blood_cc}}" blood test --fuzz {{secs}} -k r1_alias_fuzz
 
 # ── validate ──────────────────────────────────────────────────────────
 
-# Validate all plugin formats (CLAP, VST3, AUv2, LV2) across all 9 bundles
+# Validate all plugin formats
 [group('validate')]
 validate: validate-clap validate-vst3 validate-au validate-lv2
 
-# Validate CLAP bundles with clap-validator and symbol-export checks
+# Validate the CLAP bundles
 [group('validate')]
 validate-clap: build
     for p in {{bundles}}; do \
@@ -321,14 +324,14 @@ validate-clap: build
       clap-validator validate "output/${p}.clap"; \
     done
 
-# Validate VST3 bundles with pluginval (strictness 10)
+# Validate the VST3 bundles
 [group('validate')]
 validate-vst3: build
     for p in {{bundles}}; do \
       "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "output/${p}.vst3"; \
     done
 
-# Validate AUv2 bundles with plutil, auval -strict, and pluginval
+# Validate the AUv2 bundles
 [group('validate')]
 validate-au: build
     mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
@@ -340,7 +343,7 @@ validate-au: build
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
     killall -9 AudioComponentRegistrar 2>/dev/null || true
-    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack"; do \
+    for au in "aufx:Gain" "aufx:Rvrb" "aufx:Pfx1" "aumi:Par1" "aumu:N9o9" "aufx:SpAf" "aumu:Awkt" "aumu:Jt4k" "aumu:Bldy" "aumu:Rack" "aumu:Post"; do \
       IFS=: read -r ty sub <<< "$au"; \
       auval -v "$ty" "$sub" BlDs -strict; \
     done
@@ -348,7 +351,7 @@ validate-au: build
       "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"; \
     done
 
-# Validate LV2 bundles with sord_validate and lv2lint
+# Validate the LV2 bundles
 [group('validate')]
 validate-lv2: build
     #!/usr/bin/env bash
@@ -364,6 +367,7 @@ validate-lv2: build
       "JT4000Editor:jt4000_editor.dylib:blood-dsp-jt4000-editor"
       "Bloody:bloody.dylib:blood-dsp-bloody"
       "Rack:rack.dylib:blood-dsp-rack"
+      "Post:post.dylib:blood-dsp-post"
     )
     for spec in "${lv2_bins[@]}"; do
       IFS=: read -r bname dylib uris <<< "$spec"
