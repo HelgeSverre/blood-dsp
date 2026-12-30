@@ -1,6 +1,6 @@
 # Blood DSP API Reference
 
-Source-verified reference for all 12 Blood packages (`packages/`), C-ABI headers (`shims/include/`), Web runtime modules (`shims/web/`), and the `blood-dsp` CLI (`tools/blood_dsp_cli.py`).
+Source-verified reference for all 12 Blood packages (`packages/`), C-ABI headers (`shims/include/`), Web runtime modules (`shims/web/`), and the pure-Blood `blood-dsp` CLI (`cli/blood_dsp/`).
 
 ---
 
@@ -149,9 +149,9 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
 
 ---
 
-## 4. `blood-dsp` CLI (`tools/blood_dsp_cli.py`)
+## 4. `blood-dsp` CLI (`cli/blood_dsp/`)
 
-Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) as `blood-dsp` (or invoked directly as `python3 tools/blood_dsp_cli.py <command>` inside a framework checkout).
+Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) as `blood-dsp` (or built directly as `build/bin/blood-dsp` inside a framework checkout via `cd cli/blood_dsp && blood build --release -o ../../build/bin/blood-dsp`). Zero Python required.
 
 ### Plugin Author Commands (No Repo Clone Required)
 
@@ -168,7 +168,7 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | `install <path>` | Installs `.clap`, `.vst3`, `.component`, and `.lv2` bundles from a file or `dist/` directory into the OS user plugin directories (and refreshes macOS `AudioComponentRegistrar`). |
 | `validate <path>` | Runs installed host validators (`clap-validator`, `pluginval` L10, `sord_validate`) against bundles in a file or `dist/` directory. |
 | `preview --web <dist>` | Serves a COOP/COEP local WebAssembly AudioWorklet + Canvas2D + ARIA preview for any bundled consumer plugin (`--port 8787`). |
-| `gen-meta` | Runs `tools/gen_plugin_meta.py` to emit C profile headers, LV2 `.ttl` files, CLAP presets, or WAM 2.0 bundles (`--check` for drift detection). |
+| `gen-meta` | Emits C profile headers, LV2 `.ttl` files, CLAP `.bdsp-preset` files, or WAM 2.0 bundles from `plugin.json` (`--check` for drift detection). |
 | `auv3` | Builds signed macOS AUv3 `.appex` + host `.app`, or real **iOS/iPadOS `arm64` AUv3** with `--ios` (`--sdk iphoneos\|iphonesimulator`, `--min-ios 17.4`, `--no-canvas`). |
 | `direct-vst3` / `direct-auv2` | Builds Phase-2 zero-C++ Direct C11 VST3 or AUv2 bundles (`--has-gui`). |
 
@@ -183,5 +183,5 @@ Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](fram
 | `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 9-plugin WebAssembly playground. |
 | `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 9 reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
 | `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 9 reference bundles (when invoked without a path). |
-| `bench` | Runs `tools/audio_bench.py` (`--plugin`, `--markdown`, `--json`). |
+| `bench` | Runs the pure-Blood portfolio audio quality, loudness, T60, and CPU benchmark suite (`--plugin`, `--markdown`, `--json`). |
 | `package` | Packages staged reference bundles into macOS release installers (`--installer tarball\|pkg\|dmg`, `--out-dir`). |

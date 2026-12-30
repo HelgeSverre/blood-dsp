@@ -386,7 +386,7 @@ _standalone-gain: _preflight
     mkdir -p build/core output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
     BLOOD_CC="{{blood_cc}}" blood build gain_entry --release --symbols --emit staticlib --rt-prefix bloodgain -o build/core/libgain_core.a
-    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
+    "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
       -DBLOOD_RT_PREFIX=bloodgain -I build/deps/miniaudio -I shims/include \
       shims/standalone/standalone_main.c build/core/libgain_core.a \
       -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \

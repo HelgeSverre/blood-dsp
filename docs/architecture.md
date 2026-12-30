@@ -4,7 +4,7 @@ Blood DSP compiles a single pure Blood (`caps: []`) plugin package into **CLAP**
 
 ## 1. Layered Design & Capability Boundaries
 
-Blood DSP enforces a strict three-layer boundary checked by `blood check` and `tools/lint_rt.py`:
+Blood DSP enforces a strict three-layer boundary checked by `blood check` and `blood-dsp lint-rt`:
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,7 @@ flowchart LR
     end
 
     subgraph Quarantine["2. FFI & Export Quarantine"]
-        Entry["Auto-generated <slug>_entry\n(tools/gen_entry_blood.py)\n@export blood_dsp_v1_* + --rt-prefix"]
+        Entry["Auto-generated <slug>_entry\n(blood-dsp gen-entry)\n@export blood_dsp_v1_* + --rt-prefix"]
         Cabi["blood_dsp_cabi\n@repr(C) structs, BDSP framing, event decode"]
         Lib["blood_dsp_hw_librarian (off-RT desktop)\ncaps: [.Clock, .Env, .Fs, .Stdio] · pkg/bsqlite"]
         Entry --> Plugin
@@ -34,7 +34,7 @@ flowchart LR
 ### Why the Quarantine Matters
 
 - **Capability isolation (`caps: []`):** Pure library and plugin packages explicitly declare `caps: []` and have no `ffi:` block. Blood statically prevents them from touching the filesystem, network, clocks, stdio, `std.Unsafe`, or C symbols.
-- **Zero-FFI authoring:** `tools/gen_entry_blood.py` (invoked automatically by `blood-dsp bundle`) inspects a plugin's `plugin.json` and pure Blood types (`create_pair`, `param_spec_of`, `prepare`, `process_stereo` / `render_stereo`, optional `Canvas2D` hooks) and synthesizes a thin `<slug>_entry` crate holding all `@export("blood_dsp_v1_*")` symbols.
+- **Zero-FFI authoring:** `blood-dsp gen-entry` (invoked automatically by `blood-dsp bundle`) inspects a plugin's `plugin.json` and pure Blood types (`create_pair`, `param_spec_of`, `prepare`, `process_stereo` / `render_stereo`, optional `Canvas2D` hooks) and synthesizes a thin `<slug>_entry` crate holding all `@export("blood_dsp_v1_*")` symbols.
 - **Symbol isolation (`--rt-prefix <slug>`):** Every compiled plugin receives a unique Blood runtime symbol prefix (e.g. `bloodbdy`, `bloodrack`, `bloodawkt`) and exports only the host format entry point (`_clap_entry`, `_lv2_descriptor`, `_GetPluginFactory`, etc.), so loading multiple Blood plugins in the same DAW never collides.
 
 ---
@@ -59,7 +59,7 @@ Real-time safety is enforced across compile time, test time, static analysis, an
 2. **Layer 2 — Linear Types & `ReaperCap`:** Heap assets swapped onto the audio thread (`IrAsset`, `TuningTable`, linear audio states) are `linear` (`?Discard`) structs. Reclaiming them requires a `blood_dsp_core.rt_sync.ReaperCap` token constructible only off-RT, preventing accidental audio-thread frees (`_free`).
 3. **Layer 3 — Zero-Alloc Budgets & Sanitizers:** `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` wrappers verify zero allocations on the hot path; `blood test --asan`, `--tsan`, `--ubsan`, and `--fuzz` run in CI; `packages/blood_dsp_test/measure.blood` adds deterministic audio metrics and hardware FTZ test scopes.
 4. **Layer 4 — Static RT Linter, Hardware FTZ/DAZ & Trap Firewall:**
-   - `tools/lint_rt.py` audits all 18 pure packages (block-comment/raw-string aware) to ban qualified `std.sync.Mutex`/`Channel`/`Barrier`/`Latch`/`WaitFlag`, `box_retire`, `@export`, and heap-allocating calls inside audio functions.
+   - `blood-dsp lint-rt` audits all pure packages (block-comment/raw-string aware) to ban qualified `std.sync.Mutex`/`Channel`/`Barrier`/`Latch`/`WaitFlag`, `box_retire`, `@export`, and heap-allocating calls inside audio functions.
    - `shims/include/blood_rt_guard.h` brackets every native `blood_dsp_v1_process` call with hardware flush-to-zero (`FPCR.FZ` on ARM64, `MXCSR 0x8040` FTZ+DAZ on x86-64). On WebAssembly (which has no FTZ register), `blood_dsp_core.math.flush_denormal_f32` / `DENORM_BIAS` protects feedback loops algorithmically.
    - **Non-zero success contract:** `BLOOD_OK == 1`; `0` (`BLOOD_TRAP_OR_FAULT`) is reserved exclusively for caught `@export` traps. On a trap, the outer C shim latches fault state and calls `blood_dsp_v1_unstrand_after_trap(audio_handle)` on the same thread so `destroy()` remains leak-free without crashing the DAW.
    - **Pairwise buffer aliasing check:** `blood_dsp_core.buffers.check_any_cross_alias` and `has_overlapping_outputs` detect swapped/aliased in-place buffers (e.g. LV2 `out[0] == in[1]`) and route safely through pre-allocated scratch buffers.
@@ -76,7 +76,7 @@ All native, mobile, and Web targets bind to the single canonical ABI in `shims/i
 | **VST3 3.8.1+** | `shims/clap_wrapper/` (Phase 1) & `shims/direct_vst3/` (Phase 2) | Phase 1 applies 6 tracked patches to `clap-wrapper` (preserving all intermediate `IParamValueQueue` points, fixed note pool, MIDI/SysEx out, multi-bus). Phase 2 is a zero-C++ pure C11 VST3 adapter with `moduleinfo.json`, multi-plugin factory, `IPlugView` + gestures + zoom, and `IMidiMapping2` (`pluginval` L10). |
 | **AUv2** | `shims/clap_wrapper/` (Phase 1) & `shims/direct_auv2/` (Phase 2) | Clean `sandboxSafe = 1` plist (no `resourceUsage`), multi-out (`0→12`) & sidechain (`4→2`). Phase 2 is a zero-C++ C11 AUv2 adapter with `MIDIEventList` UMP + SysEx + native `AUCocoaUIBase` + `AUEventListener` (`auval -strict`). |
 | **AUv3 (macOS & iOS)** | `shims/auv3/` | Out-of-process macOS `.appex` (`auval -oop -strict`) and real `arm64` `aarch64-apple-ios` iOS/iPadOS `.appex` + container `.app` (`iPhoneOS26.2.sdk`) with UIKit `AUViewController`, `CADisplayLink` (60/120 Hz ProMotion), and self-contained CoreGraphics/CoreText touch view (`BloodAuv3View_iOS.mm`). |
-| **LV2 1.18** | `shims/lv2/lv2_adapter.c`, `lv2_ui_macos.m` | Direct C11 LV2 adapter + build-time auto-generated `manifest.ttl` / `<plugin>.ttl` (`tools/gen_plugin_meta.py`) + out-of-process `ui:CocoaUI`, validated with `sord_validate` and `lv2lint -Ewarn`. |
+| **LV2 1.18** | `shims/lv2/lv2_adapter.c`, `lv2_ui_macos.m` | Direct C11 LV2 adapter + build-time auto-generated `manifest.ttl` / `<plugin>.ttl` (`blood-dsp gen-meta`) + out-of-process `ui:CocoaUI`, validated with `sord_validate` and `lv2lint -Ewarn`. |
 | **Standalone** | `shims/standalone/` | CoreAudio via `miniaudio` joined to `os_workgroup_join`, CoreMIDI input/output, QWERTY keybed, and deterministic headless CLI automation (`--snapshot`, `--bench`, `--click`, `--drag`, `--scroll`, `--hover`, `--leave`, `--key`, `--type`, `--note`, `--audio`). |
 | **Web (ESM / WAM 2.0 / WCLAP32)** | `shims/web/` | Bare `--target wasm32-unknown --emit cdylib` with **0 WASM imports** (zero Emscripten/WASI-SDK). `AudioWorklet` automatically picks lock-free `SharedArrayBuffer` seqlocks + SPSC rings when `crossOriginIsolated` and falls back to `MessagePort` otherwise. WCLAP32 reuses `clap_entry_shim.c` via `wasm-ld`. |
 

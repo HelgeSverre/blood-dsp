@@ -21,13 +21,13 @@ export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang
 **Linux (Ubuntu 24.04 / Debian):**
 ```sh
 sudo apt-get update && sudo apt-get install -y \
-  clang lld pkg-config python3 nodejs \
+  clang lld pkg-config nodejs \
   libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
 ```
 
 **Windows (PowerShell):**
 ```powershell
-winget install Python.Python.3.12 OpenJS.NodeJS.LTS LLVM.LLVM
+winget install OpenJS.NodeJS.LTS LLVM.LLVM
 # Plus Visual Studio Build Tools (Desktop development with C++) for Direct2D/DirectWrite native shims
 ```
 

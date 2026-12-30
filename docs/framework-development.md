@@ -17,15 +17,15 @@ cd blood-dsp
 ```sh
 brew install llvm@22 lld cmake ninja just lv2 sord node
 export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang
-python3 tools/blood_dsp_cli.py doctor
+just cli && build/bin/blood-dsp doctor
 ```
 
 ### Linux (Ubuntu 24.04) Prerequisites
 ```sh
 sudo apt-get update && sudo apt-get install -y \
-  clang lld cmake ninja-build pkg-config python3 nodejs \
+  clang lld cmake ninja-build pkg-config nodejs \
   libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
-python3 tools/blood_dsp_cli.py doctor
+just cli && build/bin/blood-dsp doctor
 ```
 
 Optional host conformance validators: `clap-validator`, `pluginval`, `lv2lint` (plus macOS `auval`).
@@ -82,10 +82,10 @@ just web-demo      # serves http://127.0.0.1:8787 (AudioWorklet SAB + WebMIDI + 
 just validate
 
 # Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60 & 16-voice CPU benchmark
-python3 tools/blood_dsp_cli.py bench --markdown docs/reports/audio-benchmark.md
+build/bin/blood-dsp bench --markdown docs/reports/audio-benchmark.md
 
 # Capture 2x Retina Metal GPU PNG screenshots for all 9 reference GUI plugins
-python3 tools/blood_dsp_cli.py screenshots --out-dir probes
+build/bin/blood-dsp screenshots --out-dir probes
 
 # Build macOS release installers (.tar.gz, .pkg, .dmg — 36 bundles each)
 just package tarball
@@ -93,7 +93,7 @@ just package pkg
 just package dmg
 
 # Cross-compile real iOS / iPadOS arm64 AUv3 (.appex + host .app)
-python3 tools/blood_dsp_cli.py auv3 --ios \
+build/bin/blood-dsp auv3 --ios \
   --name Bloody --slug bloody --rt-prefix bloodbdy \
   --manifest examples/bloody/plugin.json --subtype Bldy
 ```
@@ -113,7 +113,7 @@ just rack-tables-check  # fail if out of date
 
 - `packages/` — 12 independently consumable Blood packages (`blood_dsp_core` through `blood_dsp_test`)
 - `shims/` — Thin C11 / ObjC / ObjC++ / Metal / Direct2D / Cairo / WebAssembly format adapters & headers (`shims/include/`)
-- `tools/` — `blood_dsp_cli.py`, `gen_entry_blood.py`, `gen_plugin_meta.py`, `lint_rt.py`, `audio_bench.py`, `embed_fonts.py`, `embed_assets.py`, `package_release.py`, `serve_web_demo.py`
-- `scripts/` — `install.sh` (consumer CLI/SDK installer), `fetch_deps.sh`, `apply_clap_wrapper_patches.sh`
+- `cli/blood_dsp/` — Unified pure-Blood `blood-dsp` CLI (`doctor`, `new`, `bundle`, `validate`, `gen-meta`, `gen-entry`, `lint-rt`, `icons`, `embed-fonts`, `embed-assets`, `package`, `pages`, `serve`, `rack-tables`, `bench`, `screenshots`)
+- `scripts/` — `install.sh`, `install.ps1` (consumer CLI/SDK installers), `fetch_deps.sh`, `apply_clap_wrapper_patches.sh`
 - `examples/` — 9 reference GUI plugins + headless `gain` utility
 - `docs/` — Living framework documentation (`architecture.md`, `plugin-authoring-guide.md`, `api-reference.md`, `framework-development.md`) plus archived pre-build `plans/` and `research/`
