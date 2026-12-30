@@ -1019,12 +1019,20 @@ typedef struct MetalPathEntry {
     uint16_t th;
 } MetalPathEntry;
 
+#define BLOOD_METAL_MAX_SHELVES 128u
+
+typedef struct MetalShelfRow {
+    uint16_t y;
+    uint16_t h;
+    uint16_t cur_x;
+} MetalShelfRow;
+
 typedef struct MetalShelfAlloc {
-    uint32_t w;
-    uint32_t h;
-    uint32_t cur_x;
-    uint32_t cur_y;
-    uint32_t shelf_h;
+    uint32_t      w;
+    uint32_t      h;
+    uint32_t      next_y;
+    uint32_t      row_count;
+    MetalShelfRow rows[BLOOD_METAL_MAX_SHELVES];
 } MetalShelfAlloc;
 
 typedef struct MetalShadowState {
@@ -1179,26 +1187,79 @@ static inline bool ctm_is_axis_aligned_translate_only(CGAffineTransform t) {
 static inline void shelf_reset(MetalShelfAlloc *s, uint32_t w, uint32_t h) {
     s->w = w;
     s->h = h;
-    s->cur_x = 1u;
-    s->cur_y = 1u;
-    s->shelf_h = 0u;
+    s->next_y = 1u;
+    s->row_count = 0u;
 }
 
 static inline bool shelf_alloc(MetalShelfAlloc *s, uint32_t rw, uint32_t rh, uint16_t *out_x, uint16_t *out_y) {
     if (rw + 2u > s->w || rh + 2u > s->h) return false;
-    if (s->cur_x + rw + 1u > s->w) {
-        s->cur_x = 1u;
-        s->cur_y += s->shelf_h + 1u;
-        s->shelf_h = 0u;
+
+    /* 1. Best-fit existing shelf whose height tightly bounds rh. */
+    int32_t best_idx = -1;
+    uint32_t best_waste = UINT32_MAX;
+    uint32_t max_accept_h = rh + (rh >> 1u) + 24u;
+    for (uint32_t i = 0u; i < s->row_count; ++i) {
+        MetalShelfRow *r = &s->rows[i];
+        if ((uint32_t)r->cur_x + rw + 1u > s->w) continue;
+        if (rh <= (uint32_t)r->h && (uint32_t)r->h <= max_accept_h) {
+            uint32_t waste = (uint32_t)r->h - rh;
+            if (waste < best_waste) {
+                best_waste = waste;
+                best_idx = (int32_t)i;
+            }
+        }
     }
-    if (s->cur_y + rh + 1u > s->h) {
-        return false;
+    if (best_idx >= 0) {
+        MetalShelfRow *r = &s->rows[best_idx];
+        *out_x = r->cur_x;
+        *out_y = r->y;
+        r->cur_x = (uint16_t)((uint32_t)r->cur_x + rw + 1u);
+        return true;
     }
-    *out_x = (uint16_t)s->cur_x;
-    *out_y = (uint16_t)s->cur_y;
-    s->cur_x += rw + 1u;
-    if (rh > s->shelf_h) s->shelf_h = rh;
-    return true;
+
+    /* 2. Open a new quantized-height shelf if vertical space remains. */
+    if (s->row_count < BLOOD_METAL_MAX_SHELVES && s->next_y + rh + 1u <= s->h) {
+        uint32_t sh = rh;
+        if (rh <= 32u)       sh = (rh + 7u)  & ~7u;
+        else if (rh <= 128u) sh = (rh + 15u) & ~15u;
+        else if (rh <= 512u) sh = (rh + 31u) & ~31u;
+        else                 sh = (rh + 63u) & ~63u;
+        if (s->next_y + sh + 1u > s->h) {
+            sh = s->h - s->next_y - 1u;
+        }
+        MetalShelfRow *r = &s->rows[s->row_count++];
+        r->y = (uint16_t)s->next_y;
+        r->h = (uint16_t)sh;
+        r->cur_x = (uint16_t)(1u + rw + 1u);
+        s->next_y += sh + 1u;
+        *out_x = 1u;
+        *out_y = r->y;
+        return true;
+    }
+
+    /* 3. Fallback: any existing shelf that still fits (rw, rh). */
+    best_idx = -1;
+    best_waste = UINT32_MAX;
+    for (uint32_t i = 0u; i < s->row_count; ++i) {
+        MetalShelfRow *r = &s->rows[i];
+        if ((uint32_t)r->cur_x + rw + 1u > s->w) continue;
+        if (rh <= (uint32_t)r->h) {
+            uint32_t waste = (uint32_t)r->h - rh;
+            if (waste < best_waste) {
+                best_waste = waste;
+                best_idx = (int32_t)i;
+            }
+        }
+    }
+    if (best_idx >= 0) {
+        MetalShelfRow *r = &s->rows[best_idx];
+        *out_x = r->cur_x;
+        *out_y = r->y;
+        r->cur_x = (uint16_t)((uint32_t)r->cur_x + rw + 1u);
+        return true;
+    }
+
+    return false;
 }
 
 /* ========================================================================= */
@@ -1533,7 +1594,9 @@ static void metal_flush_and_wait_midframe(BloodUiMetal *m) {
     id<MTLCommandBuffer> next_cb = [q commandBuffer];
     m->active_cmd_buf = CFBridgingRetain(next_cb);
     m->inst_count = 0u;
-    pt->start_inst = 0u;
+    for (int32_t d = 0; d <= m->pass_depth; ++d) {
+        m->pass_stack[d].start_inst = 0u;
+    }
 }
 
 static inline BloodMetalInstance *metal_push_inst(BloodUiMetal *m, const MetalGState *st) {
@@ -2982,6 +3045,11 @@ int32_t blood_ui_metal_present_layer(BloodUiMetal *m, CAMetalLayer *layer) {
     if (!m || !layer) return -1;
 
     @autoreleasepool {
+        CGSize dsz = layer.drawableSize;
+        if (!isfinite(dsz.width) || !isfinite(dsz.height) || dsz.width < 1.0 || dsz.height < 1.0) {
+            return -2;
+        }
+
         id<MTLDevice> dev = (__bridge id<MTLDevice>)m->device;
         if (layer.device != dev) {
             layer.device = dev;
@@ -2989,9 +3057,15 @@ int32_t blood_ui_metal_present_layer(BloodUiMetal *m, CAMetalLayer *layer) {
         if (layer.pixelFormat != MTLPixelFormatBGRA8Unorm) {
             layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         }
+        if (m->srgb_cs && layer.colorspace != m->srgb_cs) {
+            layer.colorspace = m->srgb_cs;
+        }
 
         id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable || !drawable.texture) return -2;
+        if (!drawable || !drawable.texture
+            || drawable.texture.width == 0u || drawable.texture.height == 0u) {
+            return -2;
+        }
 
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)m->queue;
         id<MTLCommandBuffer> cb = [q commandBuffer];

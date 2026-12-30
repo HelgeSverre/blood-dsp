@@ -124,8 +124,9 @@ static const char *pango_family_for_slot(const BloodLinuxCanvasCtx *ctx, uint32_
 
 static void add_segments(cairo_t *cr, const BloodPathSegV1 *segs, uint32_t segs_len, uint32_t start, uint32_t count) {
     cairo_new_path(cr);
-    uint32_t end = start + count;
-    if (end > segs_len) end = segs_len;
+    if (start >= segs_len) return;
+    uint32_t avail = segs_len - start;
+    uint32_t end = start + (count < avail ? count : avail);
     for (uint32_t i = start; i < end; ++i) {
         const BloodPathSegV1 *s = &segs[i];
         if (s->verb == BLOOD_PATH_MOVE) cairo_move_to(cr, s->x0, s->y0);
@@ -162,8 +163,8 @@ void blood_linux_canvas_draw(
                     depth++;
                     has_group[depth] = false;
                     group_alpha[depth] = 1.0;
+                    cairo_save(cr);
                 }
-                cairo_save(cr);
                 break;
             case BLOOD_DRAW_RESTORE:
                 if (has_group[depth]) {
@@ -204,7 +205,7 @@ void blood_linux_canvas_draw(
                 break;
             }
             case BLOOD_DRAW_REGISTER_FONT:
-                if (ctx && text && c->u1 > 0u && c->u0 + c->u1 <= text_len) {
+                if (ctx && text && c->u1 > 0u && c->u0 <= text_len && c->u1 <= text_len - c->u0) {
                     uint32_t slot = c->flags & 0x0Fu;
                     if (slot >= BLOOD_FONT_USER_0 && slot < BLOOD_FONT_MAX_SLOTS) {
                         uint32_t n = c->u1 < 255u ? c->u1 : 255u;
@@ -351,7 +352,7 @@ void blood_linux_canvas_draw(
                 }
                 break;
             case BLOOD_DRAW_TEXT:
-                if (text && c->u1 > 0u && c->u0 + c->u1 <= text_len) {
+                if (text && c->u1 > 0u && c->u0 <= text_len && c->u1 <= text_len - c->u0) {
                     uint32_t slot   = c->flags & 0x0Fu;
                     uint32_t alignH = (c->flags >> 4u) & 0x0Fu;
                     uint32_t alignV = (c->flags >> 8u) & 0x0Fu;

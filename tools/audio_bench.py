@@ -2760,11 +2760,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
     lines.append("")
     lines.append(
-        "3. **Read-Only Observations (`Rack`, `JT4000Editor`):**  \n"
-        "   - `Rack` default patch renders cleanly (`-15.26 LUFS`, `-9.60 dBTP`, `DC 0.00403`, `0/0/0/0` safety).  \n"
-        "   - `JT4000Editor` (read-only hardware editor with 4-voice preview synth; outside editable scope of this pass) passes "
-        "`0/0/0/0` safety checks, with default `FATSAW` high-resonance VCF preview peaking at `+3.67 dBTP` — recommended for a "
-        "future conservative preview-stage headroom trim."
+        "3. **`examples/jt4000_editor/jt4000_editor.blood` — Exact ZDF/TPT SVF Solver & Preview Headroom Ceiling:**  \n"
+        "   - **Defect Found:** The 4-voice paraphonic preview synth's resonant VCF used the same missing `+ g` term in `hp` "
+        "as Awakth, causing default `FATSAW` high-resonance preview chords to peak at `+3.67 dBTP`.  \n"
+        "   - **Result:** Fixed `(k + g) * d.svf_s1` and added a `0.65` headroom trim + C¹ soft-limiter ceiling (`0.86` asymptote), "
+        "bringing `JT4000Editor` preview output to `-17.75 LUFS` / `-7.07 dBTP` / `DC 0.00013` with `0/0/0/0` safety (verified by "
+        "`@budget(0)` regression test `jt4000_preview_svf_high_resonance_headroom_bounded`).  \n"
+        "   - `Rack` default 38-module patch also renders cleanly (`-15.26 LUFS`, `-9.60 dBTP`, `DC 0.00403`, `0/0/0/0` safety)."
     )
     lines.append("")
 

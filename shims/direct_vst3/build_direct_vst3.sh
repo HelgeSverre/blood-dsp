@@ -53,14 +53,15 @@ if [[ "$HAS_GUI" -eq 1 ]]; then
   "$BLOOD_CC" -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
     -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${HDR}\"" -DBLOOD_RT_PREFIX="$PFX" \
     -DBLOOD_VST3_EMAIL="\"${VST3_EMAIL}\"" \
-    -DBLOOD_DIRECT_VST3_HAS_GUI=1 "$KEY_FLAG" \
+    -DBLOOD_DIRECT_VST3_HAS_GUI=1 -DBLOOD_UI_METAL=1 "$KEY_FLAG" \
     -I "$REPO_ROOT/build/gen" -I "$REPO_ROOT/shims/include" \
     -I "$REPO_ROOT/shims/direct_vst3" -I "$REPO_ROOT/shims/ui_native" -I "$REPO_ROOT/shims/clap_entry" \
     "$REPO_ROOT/shims/direct_vst3/direct_vst3_shim.c" \
     "$REPO_ROOT/shims/clap_entry/blood_clap_gui_macos.m" \
     "$REPO_ROOT/shims/ui_native/blood_ui_macos.m" \
+    "$REPO_ROOT/shims/ui_native/blood_ui_metal.m" \
     "$CORE" \
-    -framework Cocoa -framework CoreGraphics -framework CoreText -lpthread -lm \
+    -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -lpthread -lm \
     -Wl,-exported_symbol,_GetPluginFactory -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit \
     -o "$BUNDLE/Contents/MacOS/${NAME}"
 else

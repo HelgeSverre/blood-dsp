@@ -27,6 +27,7 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
         if (APPLE)
             list(APPEND IMPL_SOURCES
                 "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_macos.m"
+                "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_metal.m"
                 "${BLOOD_REPO_ROOT}/shims/clap_entry/blood_clap_gui_macos.m"
             )
             if (GUI_MODE STREQUAL "CANVAS_HW_MIDI")
@@ -64,13 +65,17 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
     if (APPLE)
         target_link_libraries(${IMPL_TARGET} PUBLIC pthread m)
         if (HAS_CANVAS)
-            target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
+            target_compile_definitions(${IMPL_TARGET} PRIVATE
+                BLOOD_CLAP_HAS_CANVAS_GUI=1
+                BLOOD_UI_METAL=1
+            )
             target_include_directories(${IMPL_TARGET} PRIVATE
                 "${BLOOD_GEN_DIR}"
                 "${BLOOD_REPO_ROOT}/shims/ui_native"
             )
             set_source_files_properties(
                 "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_macos.m"
+                "${BLOOD_REPO_ROOT}/shims/ui_native/blood_ui_metal.m"
                 "${BLOOD_REPO_ROOT}/shims/clap_entry/blood_clap_gui_macos.m"
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
             )
@@ -78,6 +83,9 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
                 "-framework Cocoa"
                 "-framework CoreGraphics"
                 "-framework CoreText"
+                "-framework Metal"
+                "-framework QuartzCore"
+                "-framework ImageIO"
             )
             if (GUI_MODE STREQUAL "CANVAS_KEY")
                 target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_UI_KEY_INPUT=1)

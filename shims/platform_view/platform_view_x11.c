@@ -54,7 +54,8 @@ BloodPlatformView *blood_view_create(
     );
     XSelectInput(v->dpy, v->child, ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask);
     Atom xembed = XInternAtom(v->dpy, "_XEMBED_INFO", False);
-    uint32_t info[2] = { 0u, 1u };
+    /* XChangeProperty(format=32) requires `long`/`unsigned long` elements on LP64. */
+    unsigned long info[2] = { 0ul, 1ul };
     XChangeProperty(v->dpy, v->child, xembed, xembed, 32, PropModeReplace, (unsigned char *)info, 2);
     v->gc = XCreateGC(v->dpy, v->child, 0, NULL);
     XMapWindow(v->dpy, v->child);

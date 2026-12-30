@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "blood_clap_gui_macos.h"
@@ -26,6 +27,13 @@
 #include "blood_dsp_v1.h"
 #include "blood_rt_guard.h"
 #include "blood_ui_macos.h"
+
+#ifdef BLOOD_UI_METAL
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
+#include "blood_ui_metal.h"
+#endif
 
 struct BloodClapA11yItem;
 
@@ -67,6 +75,12 @@ struct BloodClapGuiMac {
 
     BloodMacCanvasCtx     *canvas_ctx;
     BloodMacRetinaSurface *surface;
+#ifdef BLOOD_UI_METAL
+    BloodUiMetal          *metal;
+    CAMetalLayer          *metal_layer;
+    bool                   metal_has_frame;
+    bool                   metal_presented_once;
+#endif
     BloodDrawCmdV1        *cmds;
     BloodPathSegV1        *segs;
     uint8_t               *text;
@@ -229,6 +243,78 @@ static void gui_apply_cursor(BloodClapGuiMac *g, uint32_t cur) {
     }
 }
 
+#ifdef BLOOD_UI_METAL
+static bool gui_metal_env_disabled(void) {
+    const char *env = getenv("BLOOD_UI_BACKEND");
+    if (!env || env[0] == '\0') return false;
+    return (strcasecmp(env, "cg") == 0 || strcasecmp(env, "coregraphics") == 0);
+}
+
+static CGFloat gui_view_backing_scale(NSView *v) {
+    CGFloat sc = 2.0;
+    if (v && v.window && v.window.backingScaleFactor > 0.0) {
+        sc = v.window.backingScaleFactor;
+    } else if ([NSScreen mainScreen] && [NSScreen mainScreen].backingScaleFactor > 0.0) {
+        sc = [NSScreen mainScreen].backingScaleFactor;
+    }
+    if (!isfinite(sc) || sc < 1.0) sc = 1.0;
+    return sc;
+}
+
+static bool gui_metal_can_present(const BloodClapGuiMac *g) {
+    if (!g || !g->metal || !g->metal_layer || !g->view) return false;
+    if (!g->visible || !g->attached) return false;
+    if ([g->view isHidden]) return false;
+    NSRect b = [g->view bounds];
+    if (!isfinite(b.size.width) || !isfinite(b.size.height) || b.size.width < 1.0 || b.size.height < 1.0) {
+        return false;
+    }
+    CGSize dsz = g->metal_layer.drawableSize;
+    return isfinite(dsz.width) && isfinite(dsz.height) && dsz.width >= 1.0 && dsz.height >= 1.0;
+}
+
+static void gui_present_metal_if_ready(BloodClapGuiMac *g) {
+    if (!g || !g->metal_has_frame || !gui_metal_can_present(g)) return;
+    if (blood_ui_metal_present_layer(g->metal, g->metal_layer) == 0) {
+        g->metal_presented_once = true;
+    }
+}
+
+static void gui_sync_metal_layer(BloodClapGuiMac *g, bool represent, bool force_represent) {
+    if (!g || !g->metal || !g->metal_layer || !g->view) return;
+    NSRect b = [g->view bounds];
+    CGFloat w = (b.size.width > 0.0) ? b.size.width : 0.0;
+    CGFloat h = (b.size.height > 0.0) ? b.size.height : 0.0;
+    CGFloat scale = gui_view_backing_scale(g->view);
+    bool has_valid_size = isfinite(w) && isfinite(h) && w >= 1.0 && h >= 1.0;
+    CGSize new_dsz = has_valid_size
+        ? CGSizeMake(floor(w * scale + 0.5), floor(h * scale + 0.5))
+        : g->metal_layer.drawableSize;
+
+    bool frame_changed = !CGRectEqualToRect(g->metal_layer.frame, b);
+    bool scale_changed = fabs((double)g->metal_layer.contentsScale - (double)scale) > 1.0e-4;
+    bool dsz_changed = has_valid_size
+        && (fabs((double)g->metal_layer.drawableSize.width - (double)new_dsz.width) > 0.5
+            || fabs((double)g->metal_layer.drawableSize.height - (double)new_dsz.height) > 0.5);
+    bool changed = frame_changed || scale_changed || dsz_changed;
+
+    if (changed) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        g->metal_layer.frame = b;
+        g->metal_layer.contentsScale = scale;
+        if (dsz_changed) {
+            g->metal_layer.drawableSize = new_dsz;
+        }
+        [CATransaction commit];
+    }
+
+    if (represent && has_valid_size && g->metal_has_frame && (changed || force_represent || !g->metal_presented_once)) {
+        gui_present_metal_if_ready(g);
+    }
+}
+#endif
+
 #ifdef BLOOD_PLUGIN_HW_MIDI
 static double gui_mach_ms_since(uint64_t start) {
     static mach_timebase_info_data_t tb = { 0, 0 };
@@ -379,7 +465,12 @@ static void gui_tick_hw_midi(BloodClapGuiMac *g) {
 #endif
 
 static void gui_render_frame(BloodClapGuiMac *g) {
-    if (!g || !g->surface || !g->canvas_ctx || !g->cmds) return;
+    if (!g || !g->cmds) return;
+#ifdef BLOOD_UI_METAL
+    if (!g->metal && (!g->surface || !g->canvas_ctx)) return;
+#else
+    if (!g->surface || !g->canvas_ctx) return;
+#endif
     uint32_t clen = 0u, slen = 0u, tlen = 0u, cur = BLOOD_CURSOR_ARROW;
     gui_shared_lock(g);
     int32_t changed = blood_dsp_v1_gui_build_canvas(
@@ -399,6 +490,20 @@ static void gui_render_frame(BloodClapGuiMac *g) {
         }
         g->has_rendered_once = true;
         if (g->cmds_len > 0u) {
+#ifdef BLOOD_UI_METAL
+            if (g->metal) {
+                if (blood_ui_metal_render(
+                        g->metal,
+                        g->cmds, g->cmds_len,
+                        g->segs, g->segs_len,
+                        g->text, g->text_len) == 0) {
+                    g->metal_has_frame = true;
+                    gui_sync_metal_layer(g, false, false);
+                    gui_present_metal_if_ready(g);
+                }
+                return;
+            }
+#endif
             float area = blood_mac_surface_update(
                 g->surface, g->canvas_ctx,
                 g->cmds, g->cmds_len,
@@ -410,6 +515,11 @@ static void gui_render_frame(BloodClapGuiMac *g) {
             }
         }
     }
+#ifdef BLOOD_UI_METAL
+    else if (g->metal && g->metal_has_frame && !g->metal_presented_once) {
+        gui_sync_metal_layer(g, true, true);
+    }
+#endif
 }
 
 static void gui_tick_frame(BloodClapGuiMac *g) {
@@ -459,7 +569,18 @@ static BOOL imp_gui_acceptsFirstResponder(id self, SEL _cmd) {
 static void imp_gui_drawRect(id self, SEL _cmd, NSRect dirty) {
     (void)_cmd; (void)dirty;
     BloodClapGuiMac *g = gui_from_obj(self);
-    if (!g || !g->surface) return;
+    if (!g) return;
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        if (!g->has_rendered_once) {
+            gui_render_frame(g);
+        } else {
+            gui_sync_metal_layer(g, true, true);
+        }
+        return;
+    }
+#endif
+    if (!g->surface) return;
     if (!g->has_rendered_once) gui_render_frame(g);
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     if (!ctx) return;
@@ -477,6 +598,46 @@ static void imp_gui_drawRect(id self, SEL _cmd, NSRect dirty) {
         CGContextRestoreGState(ctx);
         CGImageRelease(img);
     }
+}
+
+static void imp_gui_setFrameSize(id self, SEL _cmd, NSSize newSize) {
+    struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
+    ((void (*)(struct objc_super *, SEL, NSSize))objc_msgSendSuper)(&sup, _cmd, newSize);
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return;
+    if (newSize.width >= 1.0 && newSize.height >= 1.0) {
+        g->cur_w = (uint32_t)llround((double)newSize.width);
+        g->cur_h = (uint32_t)llround((double)newSize.height);
+    }
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        gui_sync_metal_layer(g, true, false);
+    }
+#endif
+}
+
+static void imp_gui_viewDidMoveToWindow(id self, SEL _cmd) {
+    struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return;
+#ifdef BLOOD_UI_METAL
+    if (g->metal && [(NSView *)self window] != nil) {
+        gui_sync_metal_layer(g, true, true);
+    }
+#endif
+}
+
+static void imp_gui_viewDidChangeBackingProperties(id self, SEL _cmd) {
+    struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return;
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        gui_sync_metal_layer(g, true, true);
+    }
+#endif
 }
 
 static void imp_gui_updateTrackingAreas(id self, SEL _cmd) {
@@ -761,10 +922,17 @@ static void ensure_gui_classes(void) {
 
         Class vc = objc_allocateClassPair([NSView class], vname, 0);
         if (vc) {
+            char sig_draw[64];
+            char sig_set_frame_size[64];
+            snprintf(sig_draw, sizeof(sig_draw), "v@:%s", @encode(NSRect));
+            snprintf(sig_set_frame_size, sizeof(sig_set_frame_size), "v@:%s", @encode(NSSize));
             class_addMethod(vc, @selector(isFlipped), (IMP)imp_gui_isFlipped, "c@:");
             class_addMethod(vc, @selector(acceptsFirstMouse:), (IMP)imp_gui_acceptsFirstMouse, "c@:@");
             class_addMethod(vc, @selector(acceptsFirstResponder), (IMP)imp_gui_acceptsFirstResponder, "c@:");
-            class_addMethod(vc, @selector(drawRect:), (IMP)imp_gui_drawRect, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+            class_addMethod(vc, @selector(drawRect:), (IMP)imp_gui_drawRect, sig_draw);
+            class_addMethod(vc, @selector(setFrameSize:), (IMP)imp_gui_setFrameSize, sig_set_frame_size);
+            class_addMethod(vc, @selector(viewDidMoveToWindow), (IMP)imp_gui_viewDidMoveToWindow, "v@:");
+            class_addMethod(vc, @selector(viewDidChangeBackingProperties), (IMP)imp_gui_viewDidChangeBackingProperties, "v@:");
             class_addMethod(vc, @selector(updateTrackingAreas), (IMP)imp_gui_updateTrackingAreas, "v@:");
             class_addMethod(vc, @selector(mouseDown:), (IMP)imp_gui_mouseDown, "v@:@");
             class_addMethod(vc, @selector(rightMouseDown:), (IMP)imp_gui_rightMouseDown, "v@:@");
@@ -869,16 +1037,30 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
         gui_shared_unlock(g);
     }
 
-    g->canvas_ctx = blood_mac_canvas_create();
-    g->surface = blood_mac_surface_create(w, h, 2.0f);
     g->cmds = (BloodDrawCmdV1 *)calloc(CLAP_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1));
     g->segs = (BloodPathSegV1 *)calloc(CLAP_GUI_MAX_SEGS, sizeof(BloodPathSegV1));
     g->text = (uint8_t *)calloc(CLAP_GUI_MAX_TEXT, sizeof(uint8_t));
 
+#ifdef BLOOD_UI_METAL
+    if (!gui_metal_env_disabled()) {
+        g->metal = blood_ui_metal_create(w, h, 2.0f);
+    }
+    if (!g->metal) {
+        g->canvas_ctx = blood_mac_canvas_create();
+        g->surface = blood_mac_surface_create(w, h, 2.0f);
+    }
+    if ((!g->metal && (!g->canvas_ctx || !g->surface)) || !g->cmds || !g->segs || !g->text) {
+        blood_clap_gui_mac_destroy(g);
+        return NULL;
+    }
+#else
+    g->canvas_ctx = blood_mac_canvas_create();
+    g->surface = blood_mac_surface_create(w, h, 2.0f);
     if (!g->canvas_ctx || !g->surface || !g->cmds || !g->segs || !g->text) {
         blood_clap_gui_mac_destroy(g);
         return NULL;
     }
+#endif
 
     NSRect frame = NSMakeRect(0.0, 0.0, (CGFloat)w, (CGFloat)h);
     g->view = [[g_gui_view_cls alloc] initWithFrame:frame];
@@ -886,6 +1068,25 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
     NSValue *boxed = [NSValue valueWithPointer:g];
     objc_setAssociatedObject(g->view, kGuiAssocKey, boxed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(g->timer_proxy, kGuiAssocKey, boxed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+#ifdef BLOOD_UI_METAL
+    if (g->metal && g->view) {
+        CGFloat scale = gui_view_backing_scale(g->view);
+        CAMetalLayer *ml = [CAMetalLayer layer];
+        ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        ml.framebufferOnly = YES;
+        ml.opaque = YES;
+        ml.contentsScale = scale;
+        ml.drawableSize = CGSizeMake(floor((CGFloat)w * scale + 0.5), floor((CGFloat)h * scale + 0.5));
+        ml.frame = g->view.bounds;
+        ml.needsDisplayOnBoundsChange = NO;
+        ml.displaySyncEnabled = NO;
+        /* AppKit layer-hosting order: setLayer: MUST precede setWantsLayer:YES! */
+        [g->view setLayer:ml];
+        [g->view setWantsLayer:YES];
+        g->metal_layer = ml;
+    }
+#endif
 
 #ifdef BLOOD_PLUGIN_HW_MIDI
     g->hw_midi = blood_midi_hw_mac_create(plugin_name ? plugin_name : "Blood DSP Plugin");
@@ -922,9 +1123,21 @@ void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
             [g->view removeTrackingArea:g->tracking_area];
             g->tracking_area = nil;
         }
+#ifdef BLOOD_UI_METAL
+        if (g->metal_layer) {
+            [g->view setLayer:nil];
+            g->metal_layer = nil;
+        }
+#endif
         [g->view removeFromSuperview];
         g->view = nil;
     }
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        blood_ui_metal_destroy(g->metal);
+        g->metal = NULL;
+    }
+#endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
     if (g->hw_midi) {
         blood_midi_hw_mac_destroy(g->hw_midi);
@@ -967,7 +1180,15 @@ bool blood_clap_gui_mac_set_size(BloodClapGuiMac *g, uint32_t w, uint32_t h) {
         f.size.width = (CGFloat)w;
         f.size.height = (CGFloat)h;
         [g->view setFrame:f];
+#ifdef BLOOD_UI_METAL
+        if (g->metal) {
+            gui_sync_metal_layer(g, true, false);
+        } else {
+            [g->view setNeedsDisplay:YES];
+        }
+#else
         [g->view setNeedsDisplay:YES];
+#endif
     }
     return true;
 }
@@ -983,6 +1204,12 @@ bool blood_clap_gui_mac_set_parent(BloodClapGuiMac *g, void *parent_nsview) {
     [parent addSubview:g->view];
     g->attached = true;
     g->visible = true;
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        g->metal_presented_once = false;
+        gui_sync_metal_layer(g, false, false);
+    }
+#endif
     gui_render_frame(g);
     gui_start_timer(g);
     return true;
@@ -992,6 +1219,12 @@ bool blood_clap_gui_mac_show(BloodClapGuiMac *g) {
     if (!g || !g->view) return false;
     g->visible = true;
     [g->view setHidden:NO];
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        g->metal_presented_once = false;
+        gui_sync_metal_layer(g, false, false);
+    }
+#endif
     gui_render_frame(g);
     if (g->attached) gui_start_timer(g);
     return true;

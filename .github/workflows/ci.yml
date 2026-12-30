@@ -35,7 +35,9 @@ jobs:
           fi
 
       - name: Static RT-safety lint
-        run: python3 tools/lint_rt.py
+        run: |
+          python3 tools/lint_rt.py --self-test
+          python3 tools/lint_rt.py
 
       - name: Verify C/ObjC shim syntax & generated metadata
         run: |
@@ -69,25 +71,50 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang ninja-build cmake pkg-config python3 nodejs \
-            libx11-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
+            libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi
 
       - name: Static RT-safety lint
-        run: python3 tools/lint_rt.py
-
-      - name: Verify Linux X11 + Cairo/Pango GUI shim compiles cleanly
         run: |
-          python3 tools/gen_plugin_meta.py --manifest examples/awakth/plugin.json \
-            --emit-c-header build/gen/awakth_profile.h \
-            --emit-lv2 output/Awakth.lv2 --lv2-binary awakth.so
-          sord_validate /usr/lib/lv2/*/*.ttl output/Awakth.lv2/*.ttl || true
-          CFLAGS="$(pkg-config --cflags x11 cairo pangocairo)"
-          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS \
-            -I shims/include -I shims/ui_native \
+          python3 tools/lint_rt.py --self-test
+          python3 tools/lint_rt.py
+
+      - name: Verify Linux shims, LV2 metadata, ABI & Cairo/Pango rendering
+        run: |
+          python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+          for spec in \
+            "gain:Gain:gain.so" \
+            "awakth:Awakth:awakth.so" \
+            "bloody:Bloody:bloody.so" \
+            "rack:Rack:rack.so"
+          do
+            IFS=: read -r dir name bin <<< "$spec"
+            python3 tools/gen_plugin_meta.py \
+              --manifest "examples/${dir}/plugin.json" \
+              --emit-c-header "build/gen/${dir}_profile.h" \
+              --emit-lv2 "output/${name}.lv2" \
+              --lv2-binary "$bin"
+          done
+          sord_validate /usr/lib/lv2/*/*.ttl \
+            output/Gain.lv2/*.ttl output/Awakth.lv2/*.ttl \
+            output/Bloody.lv2/*.ttl output/Rack.lv2/*.ttl
+
+          CFLAGS_GUI="$(pkg-config --cflags x11 cairo pangocairo)"
+          CFLAGS_X11="$(pkg-config --cflags x11 xext)"
+          CFLAGS_LV2="$(pkg-config --cflags lv2)"
+          LIBS_GUI="$(pkg-config --libs cairo pangocairo) -lm"
+
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS_GUI \
+            -I build/gen -I shims/include -I shims/ui_native \
             -c shims/ui_native/blood_ui_linux.c -o /tmp/blood_ui_linux.o
-          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS \
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS_GUI \
             -DBLOOD_RT_PREFIX=bloodawkt \
-            -I shims/include -I shims/ui_native -I shims/clap_entry \
+            -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
             -c shims/clap_entry/blood_clap_gui_linux.c -o /tmp/blood_clap_gui_linux.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
+            -DBLOOD_RT_PREFIX=bloodawkt \
+            -I shims/vendor/clap/include -I shims/include -I shims/clap_entry \
+            -c shims/clap_entry/clap_entry_shim.c -o /tmp/clap_entry_shim_headless.o
           clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
             -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
             -DBLOOD_RT_PREFIX=bloodawkt -DBLOOD_CLAP_HAS_CANVAS_GUI=1 \
@@ -98,12 +125,92 @@ jobs:
             -DBLOOD_RT_PREFIX=bloodawkt \
             -I shims/include -I shims/direct_vst3 \
             -c shims/direct_vst3/direct_vst3_shim.c -o /tmp/direct_vst3_shim.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS_LV2 \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"$(pwd)/build/gen/awakth_profile.h\"" \
+            -DBLOOD_RT_PREFIX=bloodawkt \
+            -I shims/include -I shims/lv2 \
+            -c shims/lv2/lv2_adapter.c -o /tmp/lv2_adapter.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC $CFLAGS_X11 \
+            -I shims/include -I shims/platform_view \
+            -c shims/platform_view/platform_view_x11.c -o /tmp/platform_view_x11.o
+
+          cat <<'EOF' > /tmp/abi_rt_smoke.c
+          #define BLOOD_DSP_V1_TYPES_ONLY
+          #define BLOOD_DSP_A11Y_V1_TYPES_ONLY
+          #include "blood_dsp_v1.h"
+          #include "blood_dsp_ui_v1.h"
+          #include "blood_dsp_a11y_v1.h"
+          #include "blood_rt_guard.h"
+          #include <stdio.h>
+          int main(void) {
+          #if defined(__aarch64__)
+              uint64_t mask = (1ULL << 24);
+          #elif defined(__x86_64__)
+              uint64_t mask = 0x8040ULL;
+          #else
+              uint64_t mask = 0ULL;
+          #endif
+              uint64_t before = blood_ftz_read_raw();
+              BloodFtzGuard g = blood_ftz_enter();
+              uint64_t inside = blood_ftz_read_raw();
+              volatile float tiny = 1.0e-40f, half = 0.5f, prod = tiny * half;
+              blood_ftz_leave(g);
+              uint64_t after = blood_ftz_read_raw();
+              if (after != before || (mask && ((inside & mask) != mask || prod != 0.0f))) {
+                  fprintf(stderr, "FTZ guard check failed: before=0x%llx inside=0x%llx after=0x%llx prod=%g\n",
+                          (unsigned long long)before, (unsigned long long)inside, (unsigned long long)after, (double)prod);
+                  return 1;
+              }
+              return 0;
+          }
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror -I shims/include /tmp/abi_rt_smoke.c -o /tmp/abi_rt_smoke
+          /tmp/abi_rt_smoke
+
+          cat <<'EOF' > /tmp/cairo_smoke.c
+          #include "blood_ui_linux.h"
+          #include <cairo/cairo.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          int main(void) {
+              BloodLinuxCanvasCtx *ctx = blood_linux_canvas_create();
+              if (!ctx) return 1;
+              const uint8_t txt[] = "BLOOD DSP";
+              BloodDrawCmdV1 cmds[2] = {
+                  { .op = BLOOD_DRAW_FILL_RRECT, .paint_kind = BLOOD_PAINT_LINEAR,
+                    .color0 = 0xFF3C28DCu, .color1 = 0xFFF07828u,
+                    .x = 4.0f, .y = 4.0f, .w = 120.0f, .h = 40.0f, .radius = 6.0f,
+                    .gx0 = 4.0f, .gy0 = 4.0f, .gx1 = 124.0f, .gy1 = 44.0f },
+                  { .op = BLOOD_DRAW_TEXT, .flags = BLOOD_FONT_BOLD | (BLOOD_ALIGN_CENTER << 4u) | (BLOOD_VALIGN_MIDDLE << 8u),
+                    .color0 = 0xFFFFFFFFu, .u0 = 0u, .u1 = 9u, .x = 64.0f, .y = 24.0f, .w = 14.0f },
+              };
+              cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 128, 48);
+              cairo_t *cr = cairo_create(surf);
+              blood_linux_canvas_draw(ctx, cr, cmds, 2u, NULL, 0u, txt, 9u);
+              cairo_destroy(cr);
+              cairo_surface_flush(surf);
+              const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(surf);
+              int stride = cairo_image_surface_get_stride(surf) / 4;
+              uint32_t lit = 0u;
+              for (int y = 0; y < 48; ++y)
+                  for (int x = 0; x < 128; ++x)
+                      if (px[y * stride + x] != 0u) lit++;
+              cairo_surface_destroy(surf);
+              blood_linux_canvas_destroy(ctx);
+              return (lit > 1000u) ? 0 : 2;
+          }
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror $CFLAGS_GUI \
+            -I shims/include -I shims/ui_native \
+            /tmp/cairo_smoke.c /tmp/blood_ui_linux.o -o /tmp/cairo_smoke $LIBS_GUI
+          /tmp/cairo_smoke
 
       - name: Verify JS Web runtime syntax
         run: |
-          node --check shims/web/runtime/blood-canvas2d.js
-          node --check shims/web/runtime/blood-host.js
-          node --check shims/web/runtime/blood-worklet.js
+          for js in shims/web/runtime/*.js shims/web/wam2/*.js; do
+            echo "Checking $js"
+            node --input-type=module --check < "$js"
+          done
 
   windows:
     name: Windows (MSVC · Direct2D/DirectWrite + CLAP/VST3)
@@ -115,7 +222,9 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Static RT-safety lint
-        run: python tools/lint_rt.py
+        run: |
+          python tools/lint_rt.py --self-test
+          python tools/lint_rt.py
 
       - name: Verify Windows Direct2D + DirectWrite GUI & CLAP shims compile under MSVC
         shell: cmd

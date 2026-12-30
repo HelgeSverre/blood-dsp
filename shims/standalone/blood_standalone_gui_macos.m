@@ -39,6 +39,12 @@
 
 #ifdef BLOOD_UI_CANVAS
 #import "blood_ui_macos.h"
+#ifdef BLOOD_UI_METAL
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import "blood_ui_metal.h"
+#endif
 #else
 #include "blood_dsp_ui_v1.h"
 extern int32_t blood_dsp_v1_gui_render_bgra(
@@ -155,6 +161,14 @@ static double mach_ms_since(uint64_t t0) {
 #define CANVAS_MAX_CMDS 16384u
 #define CANVAS_MAX_SEGS 65536u
 #define CANVAS_MAX_TEXT 65536u
+
+#if defined(BLOOD_UI_CANVAS) && defined(BLOOD_UI_METAL)
+static bool standalone_metal_env_disabled(void) {
+    const char *env = getenv("BLOOD_UI_BACKEND");
+    if (!env || env[0] == '\0') return false;
+    return (strcasecmp(env, "cg") == 0 || strcasecmp(env, "coregraphics") == 0);
+}
+#endif
 
 /* ========================================================================= */
 /* Live CoreAudio + CoreMIDI Wait-Free Ring                                  */
@@ -496,6 +510,12 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 #ifdef BLOOD_UI_CANVAS
     BloodMacCanvasCtx     *_canvasCtx;
     BloodMacRetinaSurface *_surface;
+#ifdef BLOOD_UI_METAL
+    BloodUiMetal          *_metal;
+    CAMetalLayer          *_metalLayer;
+    BOOL                   _metalHasFrame;
+    BOOL                   _metalPresentedOnce;
+#endif
     BloodDrawCmdV1        *_cmds;
     BloodPathSegV1        *_segs;
     uint8_t               *_text;
@@ -558,14 +578,47 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         _hasRenderedOnce = NO;
         _lastCursor = BLOOD_CURSOR_ARROW;
 #ifdef BLOOD_UI_CANVAS
-        _canvasCtx = blood_mac_canvas_create();
-        _surface = blood_mac_surface_create(w, h, 2.0f);
         _cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
         _segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
         _text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
         _cmdsLen = 0u;
         _segsLen = 0u;
         _textLen = 0u;
+#ifdef BLOOD_UI_METAL
+        _metal = NULL;
+        _metalLayer = nil;
+        _metalHasFrame = NO;
+        _metalPresentedOnce = NO;
+        if (!standalone_metal_env_disabled()) {
+            _metal = blood_ui_metal_create(w, h, 2.0f);
+        }
+        if (_metal) {
+            CGFloat sc = ([NSScreen mainScreen] && [NSScreen mainScreen].backingScaleFactor > 0.0)
+                ? [NSScreen mainScreen].backingScaleFactor : 2.0;
+            if (!isfinite(sc) || sc < 1.0) sc = 1.0;
+            CAMetalLayer *ml = [CAMetalLayer layer];
+            ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            ml.framebufferOnly = YES;
+            ml.opaque = YES;
+            ml.contentsScale = sc;
+            ml.drawableSize = CGSizeMake(floor((CGFloat)w * sc + 0.5), floor((CGFloat)h * sc + 0.5));
+            ml.frame = self.bounds;
+            ml.needsDisplayOnBoundsChange = NO;
+            ml.displaySyncEnabled = NO;
+            /* AppKit layer-hosting order: setLayer: MUST precede setWantsLayer:YES! */
+            [self setLayer:ml];
+            [self setWantsLayer:YES];
+            _metalLayer = ml;
+            _canvasCtx = NULL;
+            _surface = NULL;
+        } else {
+            _canvasCtx = blood_mac_canvas_create();
+            _surface = blood_mac_surface_create(w, h, 2.0f);
+        }
+#else
+        _canvasCtx = blood_mac_canvas_create();
+        _surface = blood_mac_surface_create(w, h, 2.0f);
+#endif
 #else
         _scale = 1.0f;
         _pixels = NULL;
@@ -591,6 +644,16 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 
 - (void)dealloc {
 #ifdef BLOOD_UI_CANVAS
+#ifdef BLOOD_UI_METAL
+    if (_metalLayer) {
+        [self setLayer:nil];
+        _metalLayer = nil;
+    }
+    if (_metal) {
+        blood_ui_metal_destroy(_metal);
+        _metal = NULL;
+    }
+#endif
     if (_surface) blood_mac_surface_destroy(_surface);
     if (_canvasCtx) blood_mac_canvas_destroy(_canvasCtx);
     if (_cmds) free(_cmds);
@@ -604,6 +667,85 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+
+#if defined(BLOOD_UI_CANVAS) && defined(BLOOD_UI_METAL)
+- (CGFloat)backingScaleSafe {
+    CGFloat sc = 2.0;
+    if (self.window && self.window.backingScaleFactor > 0.0) {
+        sc = self.window.backingScaleFactor;
+    } else if ([NSScreen mainScreen] && [NSScreen mainScreen].backingScaleFactor > 0.0) {
+        sc = [NSScreen mainScreen].backingScaleFactor;
+    }
+    if (!isfinite(sc) || sc < 1.0) sc = 1.0;
+    return sc;
+}
+
+- (void)presentMetalIfReady {
+    if (!_metal || !_metalLayer || !_metalHasFrame || self.isHidden) return;
+    NSRect b = self.bounds;
+    if (!isfinite(b.size.width) || !isfinite(b.size.height) || b.size.width < 1.0 || b.size.height < 1.0) return;
+    CGSize dsz = _metalLayer.drawableSize;
+    if (!isfinite(dsz.width) || !isfinite(dsz.height) || dsz.width < 1.0 || dsz.height < 1.0) return;
+    if (blood_ui_metal_present_layer(_metal, _metalLayer) == 0) {
+        _metalPresentedOnce = YES;
+    }
+}
+
+- (void)syncMetalLayerRepresent:(BOOL)represent force:(BOOL)force {
+    if (!_metal || !_metalLayer) return;
+    NSRect b = self.bounds;
+    CGFloat w = (b.size.width > 0.0) ? b.size.width : 0.0;
+    CGFloat h = (b.size.height > 0.0) ? b.size.height : 0.0;
+    CGFloat sc = [self backingScaleSafe];
+    BOOL hasValidSize = isfinite(w) && isfinite(h) && w >= 1.0 && h >= 1.0;
+    CGSize dsz = hasValidSize
+        ? CGSizeMake(floor(w * sc + 0.5), floor(h * sc + 0.5))
+        : _metalLayer.drawableSize;
+
+    BOOL frameChanged = !CGRectEqualToRect(_metalLayer.frame, b);
+    BOOL scaleChanged = fabs((double)_metalLayer.contentsScale - (double)sc) > 1.0e-4;
+    BOOL dszChanged = hasValidSize
+        && (fabs((double)_metalLayer.drawableSize.width - (double)dsz.width) > 0.5
+            || fabs((double)_metalLayer.drawableSize.height - (double)dsz.height) > 0.5);
+    BOOL changed = frameChanged || scaleChanged || dszChanged;
+
+    if (changed) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _metalLayer.frame = b;
+        _metalLayer.contentsScale = sc;
+        if (dszChanged) {
+            _metalLayer.drawableSize = dsz;
+        }
+        [CATransaction commit];
+    }
+
+    if (represent && hasValidSize && _metalHasFrame && (changed || force || !_metalPresentedOnce)) {
+        [self presentMetalIfReady];
+    }
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    if (_metal) {
+        [self syncMetalLayerRepresent:YES force:NO];
+    }
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (_metal && self.window != nil) {
+        [self syncMetalLayerRepresent:YES force:YES];
+    }
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    if (_metal) {
+        [self syncMetalLayerRepresent:YES force:YES];
+    }
+}
+#endif
 
 - (void)syncHwMidiPorts {
 #ifdef BLOOD_STANDALONE_HW_MIDI
@@ -759,13 +901,30 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
             _textLen = tlen;
         }
         _hasRenderedOnce = YES;
-        if (_surface && _canvasCtx && _cmds && _cmdsLen > 0u) {
-            float area = blood_mac_surface_update(_surface, _canvasCtx, _cmds, _cmdsLen, _segs, _segsLen, _text, _textLen);
-            if (area > 0.0f) {
-                [self setNeedsDisplay:YES];
+        if (_cmds && _cmdsLen > 0u) {
+#ifdef BLOOD_UI_METAL
+            if (_metal) {
+                if (blood_ui_metal_render(_metal, _cmds, _cmdsLen, _segs, _segsLen, _text, _textLen) == 0) {
+                    _metalHasFrame = YES;
+                    [self syncMetalLayerRepresent:NO force:NO];
+                    [self presentMetalIfReady];
+                }
+                return;
+            }
+#endif
+            if (_surface && _canvasCtx) {
+                float area = blood_mac_surface_update(_surface, _canvasCtx, _cmds, _cmdsLen, _segs, _segsLen, _text, _textLen);
+                if (area > 0.0f) {
+                    [self setNeedsDisplay:YES];
+                }
             }
         }
     }
+#ifdef BLOOD_UI_METAL
+    else if (_metal && _metalHasFrame && !_metalPresentedOnce) {
+        [self syncMetalLayerRepresent:YES force:YES];
+    }
+#endif
 #else
     [self ensureBufferForScale:1.0f];
     if (!_pixels || _physW == 0 || _physH == 0) return;
@@ -787,6 +946,12 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     if (!_hasRenderedOnce) [self tickFrame];
+#if defined(BLOOD_UI_CANVAS) && defined(BLOOD_UI_METAL)
+    if (_metal) {
+        [self syncMetalLayerRepresent:YES force:YES];
+        return;
+    }
+#endif
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     if (!ctx) return;
 
@@ -1629,7 +1794,6 @@ static void replay_cli_actions_with_layout(
 
 static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
 #ifdef BLOOD_UI_CANVAS
-    BloodMacCanvasCtx *r = blood_mac_canvas_create();
     BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
     BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
     uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
@@ -1644,6 +1808,55 @@ static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
     int32_t changed_idle = blood_dsp_v1_gui_build_canvas(shared_handle, cmds, CANVAS_MAX_CMDS, &ic, segs, CANVAS_MAX_SEGS, &is_, text, CANVAS_MAX_TEXT, &it, &cur);
     double ms_idle = mach_ms_since(t_idle);
 
+#ifdef BLOOD_UI_METAL
+    if (!standalone_metal_env_disabled()) {
+        BloodUiMetal *metal = blood_ui_metal_create(w, h, 2.0f);
+        if (metal) {
+            uint64_t t_full = mach_absolute_time();
+            blood_ui_metal_render(metal, cmds, clen, segs, slen, text, tlen);
+            double ms_full2x = mach_ms_since(t_full);
+
+            double steady_wall = 0.0, steady_enc = 0.0, steady_gpu = 0.0;
+            BloodUiMetalStats st_steady;
+            memset(&st_steady, 0, sizeof(st_steady));
+            for (int i = 0; i < 10; ++i) {
+                uint64_t ts = mach_absolute_time();
+                blood_ui_metal_render(metal, cmds, clen, segs, slen, text, tlen);
+                steady_wall += mach_ms_since(ts);
+                blood_ui_metal_get_stats(metal, &st_steady);
+                steady_enc += st_steady.encode_ms;
+                steady_gpu += st_steady.gpu_ms;
+            }
+
+            /* Simulate dragging across 10 frames (matches CG bench coordinates) */
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, 303.0f, 113.0f, 0.0f, 0u);
+            double drag_ms = 0.0;
+            for (int i = 0; i < 10; ++i) {
+                blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DRAG, 303.0f, 113.0f - (float)(i * 4 + 4), 0.0f, 0u);
+                uint64_t td = mach_absolute_time();
+                uint32_t dc = 0, ds = 0, dt = 0, dcur = 0;
+                if (blood_dsp_v1_gui_build_canvas(shared_handle, cmds, CANVAS_MAX_CMDS, &dc, segs, CANVAS_MAX_SEGS, &ds, text, CANVAS_MAX_TEXT, &dt, &dcur) > 0) {
+                    blood_ui_metal_render(metal, cmds, dc, segs, ds, text, dt);
+                }
+                drag_ms += mach_ms_since(td);
+            }
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP, 303.0f, 70.0f, 0.0f, 0u);
+
+            char dev_name[128];
+            snprintf(dev_name, sizeof(dev_name), "%s", blood_ui_metal_device_name(metal));
+            blood_ui_metal_destroy(metal);
+            free(cmds); free(segs); free(text);
+            fprintf(stderr,
+                    "[BENCH Metal GPU 2x Retina (%s)] %ux%u | build=%.2f ms (%u cmds, %u segs) | idle=%.3f ms (changed=%d) | full2x=%.2f ms | steady2x=%.2f ms (enc=%.2f, gpu=%.2f) | avg_drag2x=%.2f ms (inst=%u, calls=%u)\n",
+                    dev_name, w * 2u, h * 2u, ms_build, clen, slen, ms_idle, changed_idle,
+                    ms_full2x, steady_wall / 10.0, steady_enc / 10.0, steady_gpu / 10.0,
+                    drag_ms / 10.0, st_steady.instances_drawn, st_steady.draw_calls);
+            return 0;
+        }
+    }
+#endif
+
+    BloodMacCanvasCtx *r = blood_mac_canvas_create();
     /* Measure full 2x Retina draw + incremental 2x Retina knob-drag dirty-rect update! */
     BloodMacRetinaSurface *surf = blood_mac_surface_create(w, h, 2.0f);
     uint64_t t_full = mach_absolute_time();
@@ -1698,7 +1911,6 @@ static int write_png_snapshot(
     const CliActionList *actions
 ) {
 #ifdef BLOOD_UI_CANVAS
-    BloodMacCanvasCtx *r = blood_mac_canvas_create();
     BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
     BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
     uint8_t *text = (uint8_t *)calloc(CANVAS_MAX_TEXT, sizeof(uint8_t));
@@ -1724,9 +1936,31 @@ static int write_png_snapshot(
 
     int out = 1;
     if (rc >= 0 && clen > 0u) {
-        out = blood_mac_canvas_write_png(r, path, w, h, scale, cmds, clen, segs, slen, text, tlen);
+#ifdef BLOOD_UI_METAL
+        if (!standalone_metal_env_disabled()) {
+            float eff_scale = (scale < 1.0f) ? 1.0f : scale;
+            BloodUiMetal *metal = blood_ui_metal_create(w, h, eff_scale);
+            if (metal) {
+                if (blood_ui_metal_render(metal, cmds, clen, segs, slen, text, tlen) == 0
+                    && blood_ui_metal_write_png(metal, path) == 0) {
+                    uint32_t pw = (uint32_t)((float)w * eff_scale + 0.5f);
+                    uint32_t ph = (uint32_t)((float)h * eff_scale + 0.5f);
+                    fprintf(stderr, "[OK] Wrote Metal GPU PNG snapshot -> %s (%ux%u @ %.1fx on %s)\n",
+                            path, pw, ph, (double)eff_scale, blood_ui_metal_device_name(metal));
+                    blood_ui_metal_destroy(metal);
+                    free(cmds); free(segs); free(text);
+                    return 0;
+                }
+                blood_ui_metal_destroy(metal);
+            }
+        }
+#endif
+        BloodMacCanvasCtx *r = blood_mac_canvas_create();
+        if (r) {
+            out = blood_mac_canvas_write_png(r, path, w, h, scale, cmds, clen, segs, slen, text, tlen);
+            blood_mac_canvas_destroy(r);
+        }
     }
-    blood_mac_canvas_destroy(r);
     free(cmds); free(segs); free(text);
     return out;
 #else

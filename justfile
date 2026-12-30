@@ -74,11 +74,11 @@ build: build-core
           key_def="-DBLOOD_UI_KEY_INPUT=1"
         fi
         "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
-          -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" "$key_def" -dynamiclib \
+          -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -DBLOOD_UI_METAL=1 "$key_def" -dynamiclib \
           -I "$lv2_inc" -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
           shims/lv2/lv2_ui_macos.m \
-          shims/clap_entry/blood_clap_gui_macos.m shims/ui_native/blood_ui_macos.m "$core" \
-          -framework Cocoa -framework CoreGraphics -framework CoreText -lpthread -lm \
+          shims/clap_entry/blood_clap_gui_macos.m shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m "$core" \
+          -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -lpthread -lm \
           -Wl,-exported_symbol,_lv2ui_descriptor \
           -o "output/${bname}.lv2/${slug}_ui.dylib"
         codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
@@ -391,14 +391,15 @@ _standalone-canvas pkg slug pfx title plugin_idx="0" audio_in="0" audio_out="2":
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX={{pfx}} \
       -DBLOOD_UI_CANVAS=1 \
+      -DBLOOD_UI_METAL=1 \
       -DBLOOD_STANDALONE_AUDIO=1 \
       -DBLOOD_STANDALONE_PLUGIN_INDEX={{plugin_idx}}u \
       -DBLOOD_STANDALONE_AUDIO_IN={{audio_in}}u \
       -DBLOOD_STANDALONE_AUDIO_OUT={{audio_out}}u \
       -DBLOOD_STANDALONE_TITLE="\"{{title}}\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m "build/core/lib{{slug}}_core.a" \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m "build/core/lib{{slug}}_core.a" \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o "output/blood_dsp_{{slug}}_standalone"
     codesign --force --sign - --timestamp=none "output/blood_dsp_{{slug}}_standalone"
@@ -426,13 +427,13 @@ _standalone-bloody: _preflight
     python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     BLOOD_CC="{{blood_cc}}" blood build bloody_entry --release --symbols --emit staticlib --rt-prefix bloodbdy -o build/core/libbloody_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodbdy -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_RT_PREFIX=bloodbdy -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
       -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
       -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
       -DBLOOD_STANDALONE_TITLE="\"BLOODY — Circulation Synthesizer\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libbloody_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libbloody_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_bloody_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_bloody_standalone
@@ -444,13 +445,13 @@ _standalone-rack: _preflight
     python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     BLOOD_CC="{{blood_cc}}" blood build rack_entry --release --symbols --emit staticlib --rt-prefix bloodrack -o build/core/librack_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodrack -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_RT_PREFIX=bloodrack -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
       -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
       -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
       -DBLOOD_STANDALONE_TITLE="\"RACK — Modular Sandbox\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/librack_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/librack_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_rack_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_rack_standalone
@@ -462,12 +463,12 @@ _standalone-pathogen-fx: _preflight
     python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols --emit staticlib --rt-prefix bloodptgn -o build/core/libpathogen_suite_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_STANDALONE_AUDIO=1 \
       -DBLOOD_STANDALONE_PLUGIN_INDEX=0u -DBLOOD_STANDALONE_AUDIO_IN=4u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
       -DBLOOD_STANDALONE_TITLE="\"Pathogen | FX\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libpathogen_suite_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libpathogen_suite_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_pathogen_fx_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_fx_standalone
@@ -479,12 +480,12 @@ _standalone-pathogen-arp: _preflight
     python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
     BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols --emit staticlib --rt-prefix bloodptgn -o build/core/libpathogen_suite_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
-      -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_STANDALONE_AUDIO=1 \
+      -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_STANDALONE_AUDIO=1 \
       -DBLOOD_STANDALONE_PLUGIN_INDEX=1u -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=0u \
       -DBLOOD_STANDALONE_TITLE="\"Pathogen | ARP\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
-      shims/ui_native/blood_ui_macos.m shims/standalone/blood_standalone_gui_macos.m build/core/libpathogen_suite_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libpathogen_suite_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_pathogen_arp_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_arp_standalone
@@ -498,14 +499,15 @@ _standalone-jt4000: _preflight
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodjt4k \
       -DBLOOD_UI_CANVAS=1 \
+      -DBLOOD_UI_METAL=1 \
       -DBLOOD_UI_KEY_INPUT=1 \
       -DBLOOD_STANDALONE_AUDIO=1 \
       -DBLOOD_STANDALONE_HW_MIDI=1 \
       -DBLOOD_STANDALONE_TITLE="\"JT-4000 MICRO — Editor & Patch Librarian\"" \
       -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native -I shims/midi_hw \
-      shims/ui_native/blood_ui_macos.m shims/midi_hw/blood_midi_hw_macos.m \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/midi_hw/blood_midi_hw_macos.m \
       shims/standalone/blood_standalone_gui_macos.m build/core/libjt4000_editor_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework CoreAudio \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation -framework UniformTypeIdentifiers \
       -lpthread -lm -o output/blood_dsp_jt4000_editor_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_jt4000_editor_standalone

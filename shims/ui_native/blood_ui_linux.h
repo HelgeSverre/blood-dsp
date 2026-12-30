@@ -4,7 +4,7 @@
 /*
  * Blood DSP — Linux Cairo + Pango Tier-2 Vector Canvas Renderer
  *
- * Pure C11 (zero OpenGL required). Replays all 14 `BloodDrawOpV1` opcodes
+ * Pure C11 (zero OpenGL required). Replays all 20 `BloodDrawOpV1` opcodes
  * identically onto any Cairo surface (`cairo_xlib_surface` or offscreen PNG).
  */
 

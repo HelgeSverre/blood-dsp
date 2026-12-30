@@ -18,6 +18,7 @@
  */
 
 #include <clap/clap.h>
+#include <clap/ext/draft/tuning.h>
 #include "blood_clap_entry.h"
 #include "blood_dsp_v1.h"
 #include "blood_plugin_profile.h"
@@ -307,6 +308,8 @@ typedef struct BloodClapPlugin {
     clap_plugin_t                   plugin;
     const clap_host_t              *host;
     const clap_host_context_menu_t *host_ctx_menu;
+    const clap_host_tuning_t       *host_tuning;
+    const clap_host_thread_pool_t  *host_thread_pool;
     uint32_t                        plugin_index;
     const BloodPluginProfile       *profile;
     BloodInstanceHandlesV1          handles;
@@ -315,6 +318,12 @@ typedef struct BloodClapPlugin {
     uint32_t                        cached_latency;
     uint32_t                        active_main_in_ch;
     uint32_t                        active_main_out_ch;
+    uint16_t                        tuning_event_space_id;
+    bool                            has_tuning_event_space;
+    BLOOD_ATOMIC_UINT               active_tuning_id;
+    BLOOD_ATOMIC_UINT               tuning_count;
+    BLOOD_ATOMIC_INT                tuning_dirty;
+    BLOOD_ATOMIC_UINT               thread_pool_task_limit;
     BLOOD_ATOMIC_INT                fault_latched;
     int32_t                         last_trap_code;
     char                            last_trap_msg[256];
@@ -598,6 +607,17 @@ static void convert_clap_transport(const clap_event_transport_t *src, BloodTrans
     dst->loop_end_beats = (double)src->loop_end_beats / (double)CLAP_BEATTIME_FACTOR;
     dst->tsig_num = src->tsig_num;
     dst->tsig_denom = src->tsig_denom;
+}
+
+static inline bool maybe_handle_tuning_event(BloodClapPlugin *p, const clap_event_header_t *hdr) {
+    if (!p || !hdr || !p->has_tuning_event_space) return false;
+    if (hdr->space_id != p->tuning_event_space_id) return false;
+    if (hdr->size >= sizeof(clap_event_tuning_t)) {
+        const clap_event_tuning_t *te = (const clap_event_tuning_t *)hdr;
+        BLOOD_ATOMIC_USTORE(&p->active_tuning_id, te->tunning_id);
+        BLOOD_ATOMIC_STORE(&p->tuning_dirty, 1);
+    }
+    return true;
 }
 
 static bool convert_one_clap_event(
@@ -1051,6 +1071,7 @@ static void CLAP_ABI ext_params_flush(
             BloodTransportV1 flush_tr[BLOOD_SHIM_MAX_TRANSPORTS];
             while (idx < total && written < BLOOD_SHIM_MAX_EVENTS) {
                 const clap_event_header_t *hdr = in->get(in, idx++);
+                if (maybe_handle_tuning_event(p, hdr)) continue;
 #ifdef BLOOD_CLAP_HAS_NATIVE_GUI
                 if (should_filter_host_param_echo(p, hdr)) continue;
 #endif
@@ -1213,6 +1234,72 @@ static bool CLAP_ABI ext_render_set(const clap_plugin_t *pl, clap_plugin_render_
 static const clap_plugin_render_t kExtRender = {
     .has_hard_realtime_requirement = ext_render_has_hard_rt,
     .set                           = ext_render_set,
+};
+
+/* --- clap.tuning/2 (draft) --- */
+static void shim_refresh_tuning_pool(BloodClapPlugin *p, bool mark_dirty) {
+    if (!p) return;
+    const clap_host_tuning_t *ht = p->host_tuning;
+    if (!ht && p->host && p->host->get_extension) {
+        ht = (const clap_host_tuning_t *)p->host->get_extension(p->host, CLAP_EXT_TUNING);
+        p->host_tuning = ht;
+    }
+    if (!ht || !ht->get_tuning_count) {
+        BLOOD_ATOMIC_USTORE(&p->tuning_count, 0u);
+        BLOOD_ATOMIC_USTORE(&p->active_tuning_id, CLAP_INVALID_ID);
+        if (mark_dirty) BLOOD_ATOMIC_STORE(&p->tuning_dirty, 1);
+        return;
+    }
+    uint32_t count = ht->get_tuning_count(p->host);
+    BLOOD_ATOMIC_USTORE(&p->tuning_count, count);
+    clap_id cur_id = BLOOD_ATOMIC_ULOAD(&p->active_tuning_id);
+    clap_id first_id = CLAP_INVALID_ID;
+    bool cur_found = false;
+    if (ht->get_info) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            clap_tuning_info_t info;
+            SHIM_MEMSET(&info, 0, sizeof(info));
+            if (ht->get_info(p->host, i, &info)) {
+                if (first_id == CLAP_INVALID_ID) first_id = info.tuning_id;
+                if (cur_id != CLAP_INVALID_ID && info.tuning_id == cur_id) {
+                    cur_found = true;
+                }
+            }
+        }
+    }
+    if (count == 0u) {
+        BLOOD_ATOMIC_USTORE(&p->active_tuning_id, CLAP_INVALID_ID);
+    } else if (!cur_found) {
+        BLOOD_ATOMIC_USTORE(&p->active_tuning_id, first_id);
+    }
+    if (mark_dirty || count > 0u) {
+        BLOOD_ATOMIC_STORE(&p->tuning_dirty, 1);
+    }
+}
+
+static void CLAP_ABI ext_tuning_changed(const clap_plugin_t *pl) {
+    if (!pl || !pl->plugin_data) return;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    shim_refresh_tuning_pool(p, true);
+}
+
+static const clap_plugin_tuning_t kExtTuning = {
+    .changed = ext_tuning_changed,
+};
+
+/* --- clap.thread-pool --- */
+static void CLAP_ABI ext_thread_pool_exec(const clap_plugin_t *pl, uint32_t task_index) {
+    if (!pl || !pl->plugin_data) return;
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (BLOOD_ATOMIC_LOAD(&p->fault_latched) != 0) return;
+    if (p->state != SHIM_PROCESSING) return;
+    uint32_t limit = BLOOD_ATOMIC_ULOAD(&p->thread_pool_task_limit);
+    if (task_index >= limit) return;
+    /* Safe bounds-checked hook: Blood DSP currently renders deterministically inline. */
+}
+
+static const clap_plugin_thread_pool_t kExtThreadPool = {
+    .exec = ext_thread_pool_exec,
 };
 
 /* --- clap.state --- */
@@ -1537,6 +1624,12 @@ static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
     int32_t rc = blood_dsp_v1_create(p->plugin_index, &handles);
     if (SHIM_TRAP_CODE() != 0 || rc != BLOOD_OK) return false;
     p->handles = handles;
+    BLOOD_ATOMIC_USTORE(&p->active_tuning_id, CLAP_INVALID_ID);
+    BLOOD_ATOMIC_USTORE(&p->tuning_count, 0u);
+    BLOOD_ATOMIC_STORE(&p->tuning_dirty, 0);
+    BLOOD_ATOMIC_USTORE(&p->thread_pool_task_limit, 0u);
+    p->tuning_event_space_id = UINT16_MAX;
+    p->has_tuning_event_space = false;
     if (p->host && p->host->get_extension) {
         p->host_ctx_menu =
             (const clap_host_context_menu_t *)p->host->get_extension(p->host, CLAP_EXT_CONTEXT_MENU);
@@ -1544,6 +1637,23 @@ static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
             p->host_ctx_menu = (const clap_host_context_menu_t *)p->host->get_extension(
                 p->host, CLAP_EXT_CONTEXT_MENU_COMPAT
             );
+        }
+        p->host_tuning =
+            (const clap_host_tuning_t *)p->host->get_extension(p->host, CLAP_EXT_TUNING);
+        p->host_thread_pool =
+            (const clap_host_thread_pool_t *)p->host->get_extension(p->host, CLAP_EXT_THREAD_POOL);
+        const clap_host_event_registry_t *her =
+            (const clap_host_event_registry_t *)p->host->get_extension(p->host, CLAP_EXT_EVENT_REGISTRY);
+        if (her && her->query) {
+            uint16_t sid = UINT16_MAX;
+            if (her->query(p->host, CLAP_EXT_TUNING, &sid)
+                && sid != CLAP_CORE_EVENT_SPACE_ID && sid != UINT16_MAX) {
+                p->tuning_event_space_id = sid;
+                p->has_tuning_event_space = true;
+            }
+        }
+        if (p->host_tuning) {
+            shim_refresh_tuning_pool(p, false);
         }
     }
 #ifdef BLOOD_CLAP_HAS_NATIVE_GUI
@@ -1814,6 +1924,7 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
 #endif
         for (uint32_t i = 0u; i < total_in && ev_count < BLOOD_SHIM_MAX_EVENTS; ++i) {
             const clap_event_header_t *hdr = proc->in_events->get(proc->in_events, i);
+            if (maybe_handle_tuning_event(p, hdr)) continue;
 #ifdef BLOOD_CLAP_HAS_NATIVE_GUI
             if (should_filter_host_param_echo(p, hdr)) continue;
 #endif
@@ -1836,6 +1947,7 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
             uint32_t tr_count = 0u;
             while (ev_idx < total_in && ev_count < BLOOD_SHIM_MAX_EVENTS) {
                 const clap_event_header_t *hdr = proc->in_events->get(proc->in_events, ev_idx++);
+                if (maybe_handle_tuning_event(p, hdr)) continue;
 #ifdef BLOOD_CLAP_HAS_NATIVE_GUI
                 if (should_filter_host_param_echo(p, hdr)) continue;
 #endif
@@ -2272,6 +2384,8 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
     if (SHIM_STRCMP(id, CLAP_EXT_LATENCY) == 0)             return &kExtLatency;
     if (SHIM_STRCMP(id, CLAP_EXT_TAIL) == 0)                return &kExtTail;
     if (SHIM_STRCMP(id, CLAP_EXT_RENDER) == 0)              return &kExtRender;
+    if (SHIM_STRCMP(id, CLAP_EXT_TUNING) == 0)              return &kExtTuning;
+    if (SHIM_STRCMP(id, CLAP_EXT_THREAD_POOL) == 0)         return &kExtThreadPool;
     if (SHIM_STRCMP(id, CLAP_EXT_STATE) == 0)               return &kExtState;
     if (SHIM_STRCMP(id, CLAP_EXT_PRESET_LOAD) == 0
         || SHIM_STRCMP(id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0) {

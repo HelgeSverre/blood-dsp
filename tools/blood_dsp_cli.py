@@ -19,7 +19,9 @@ Blood DSP plugin:
   blood-dsp preview <plugin> | --web [--port 8787]
   blood-dsp screenshots [--out-dir probes] [--scale 2]
   blood-dsp validate
-  blood-dsp auv3 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json>
+  blood-dsp bench [--plugin <name>] [--markdown <path>] [--json]
+  blood-dsp auv3 [--ios [--sdk iphoneos|iphonesimulator] [--min-ios 17.4] [--pkg <pkg>]] \\
+                 --name <Name> --slug <slug> --rt-prefix <pfx> [--core <lib.a>] --manifest <plugin.json> [--no-canvas]
   blood-dsp direct-auv2 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json>
   blood-dsp direct-vst3 --name <Name> --slug <slug> --rt-prefix <pfx> --core <lib.a> --manifest <plugin.json> [--has-gui]
   blood-dsp gen-meta --manifest <plugin.json> [--emit-c-header ...] [--emit-lv2 ...] [--emit-wam2 ...]
@@ -507,6 +509,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                         blood_cc, "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
                         f'-DBLOOD_PLUGIN_MANIFEST_HEADER="{profile_hdr}"',
                         f"-DBLOOD_RT_PREFIX={rt_prefix}",
+                        "-DBLOOD_UI_METAL=1",
                         key_def,
                         "-dynamiclib",
                         "-I", lv2_inc,
@@ -517,8 +520,10 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                         str(REPO_ROOT / "shims" / "lv2" / "lv2_ui_macos.m"),
                         str(REPO_ROOT / "shims" / "clap_entry" / "blood_clap_gui_macos.m"),
                         str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_macos.m"),
+                        str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_metal.m"),
                         str(core_lib),
                         "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "CoreText",
+                        "-framework", "Metal", "-framework", "QuartzCore", "-framework", "ImageIO",
                         "-lpthread", "-lm",
                         "-Wl,-exported_symbol,_lv2ui_descriptor",
                         "-o", str(ui_out),
@@ -575,6 +580,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                     blood_cc, "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
                     f"-DBLOOD_RT_PREFIX={rt_prefix}",
                     "-DBLOOD_UI_CANVAS=1",
+                    "-DBLOOD_UI_METAL=1",
                     "-DBLOOD_STANDALONE_AUDIO=1",
                     "-DBLOOD_STANDALONE_PLUGIN_INDEX=0u",
                     f"-DBLOOD_STANDALONE_AUDIO_IN={in_ch}u",
@@ -589,9 +595,11 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                     "-I", str(REPO_ROOT / "shims" / "include"),
                     "-I", str(REPO_ROOT / "shims" / "ui_native"),
                     str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_macos.m"),
+                    str(REPO_ROOT / "shims" / "ui_native" / "blood_ui_metal.m"),
                     str(REPO_ROOT / "shims" / "standalone" / "blood_standalone_gui_macos.m"),
                     str(core_lib),
                     "-framework", "Cocoa", "-framework", "CoreGraphics", "-framework", "CoreText",
+                    "-framework", "Metal", "-framework", "QuartzCore", "-framework", "ImageIO",
                     "-framework", "CoreAudio", "-framework", "AudioToolbox",
                     "-framework", "CoreMIDI", "-framework", "CoreFoundation",
                     "-lpthread", "-lm",
@@ -1704,6 +1712,78 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if n_fail == 0 else 1
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    cmd = [sys.executable, str(REPO_ROOT / "tools" / "audio_bench.py")]
+    if args.plugin:
+        cmd.extend(["--plugin", args.plugin])
+    if args.markdown:
+        cmd.extend(["--markdown", args.markdown])
+    if args.json:
+        cmd.append("--json")
+    return subprocess.call(cmd, env=_tool_env())
+
+
+def cmd_auv3(args: argparse.Namespace, rest: list[str]) -> int:
+    def _abs_if_exists(p: str) -> str:
+        cand = Path(p)
+        if cand.is_absolute():
+            return str(cand)
+        if cand.exists():
+            return str(cand.resolve())
+        return p
+
+    if args.ios:
+        cmd = ["bash", str(REPO_ROOT / "shims" / "auv3" / "build_auv3_ios.sh")]
+        if args.name:
+            cmd.extend(["--name", args.name])
+        if args.slug:
+            cmd.extend(["--slug", args.slug])
+        pkg = args.pkg or (f"{args.slug}_entry" if args.slug else "")
+        if pkg:
+            cmd.extend(["--pkg", pkg])
+        if args.rt_prefix:
+            cmd.extend(["--rt-prefix", args.rt_prefix])
+        if args.core:
+            cmd.extend(["--core", _abs_if_exists(args.core)])
+        if args.manifest:
+            cmd.extend(["--manifest", _abs_if_exists(args.manifest)])
+        out_dir = args.out_dir if args.out_dir else "output/auv3_ios"
+        if args.out_dir and not Path(args.out_dir).is_absolute() and Path.cwd().resolve() != REPO_ROOT.resolve():
+            out_dir = str((Path.cwd() / args.out_dir).resolve())
+        cmd.extend(["--out-dir", out_dir])
+        cmd.extend(["--sdk", args.sdk, "--min-ios", args.min_ios])
+        if args.target:
+            cmd.extend(["--target", args.target])
+        if args.subtype:
+            cmd.extend(["--subtype", args.subtype])
+        if args.no_canvas:
+            cmd.append("--no-canvas")
+        if args.rebuild_core:
+            cmd.append("--rebuild-core")
+        cmd.extend(rest)
+        return subprocess.call(cmd, cwd=REPO_ROOT, env=_tool_env())
+
+    cmd = ["bash", str(REPO_ROOT / "shims" / "auv3" / "build_auv3.sh")]
+    if args.name:
+        cmd.extend(["--name", args.name])
+    if args.slug:
+        cmd.extend(["--slug", args.slug])
+    if args.rt_prefix:
+        cmd.extend(["--rt-prefix", args.rt_prefix])
+    if args.core:
+        cmd.extend(["--core", args.core])
+    if args.manifest:
+        cmd.extend(["--manifest", args.manifest])
+    if args.out_dir:
+        cmd.extend(["--out-dir", args.out_dir])
+    if args.subtype:
+        cmd.extend(["--subtype", args.subtype])
+    if args.no_canvas:
+        cmd.append("--no-canvas")
+    cmd.extend(rest)
+    return subprocess.call(cmd, env=_tool_env())
+
+
 def run_blood(subargs: list[str]) -> int:
     return subprocess.call(["blood", *subargs], cwd=REPO_ROOT, env=_tool_env())
 
@@ -1781,14 +1861,47 @@ def main() -> int:
     p_ss.add_argument("--scale", default="2", help="Retina scale factor (default 2)")
 
     sub.add_parser("validate", help="Run clap-validator, pluginval, auval, sord_validate, and lv2lint")
-    sub.add_parser("auv3", add_help=False, help="Build signed macOS AUv3 .appex + host .app")
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="Run portfolio audio quality, LUFS, headroom & CPU benchmark suite (tools/audio_bench.py)",
+    )
+    p_bench.add_argument("--plugin", help="Run only one named plugin (case-insensitive, e.g. gain, awakth, bloody)")
+    p_bench.add_argument("--markdown", metavar="PATH", help="Write Markdown benchmark report to PATH")
+    p_bench.add_argument("--json", action="store_true", help="Emit full JSON benchmark report to stdout")
+    p_bench.set_defaults(func=cmd_bench)
+
+    p_auv3 = sub.add_parser(
+        "auv3",
+        help="Build signed macOS or iOS/iPadOS (--ios) AUv3 .appex + host .app",
+    )
+    p_auv3.add_argument("--ios", action="store_true", help="Cross-compile iOS / iPadOS AUv3 via build_auv3_ios.sh")
+    p_auv3.add_argument(
+        "--sdk",
+        choices=["iphoneos", "iphonesimulator"],
+        default="iphoneos",
+        help="Apple iOS SDK for --ios builds (default: iphoneos)",
+    )
+    p_auv3.add_argument("--min-ios", default="17.4", help="Minimum iOS deployment target for --ios builds (default: 17.4)")
+    p_auv3.add_argument("--no-canvas", action="store_true", help="Build headless AUv3 without Canvas2D GUI")
+    p_auv3.add_argument("--pkg", default="", help="Blood entry package for --ios builds (default: <slug>_entry)")
+    p_auv3.add_argument("--name", default="", help="Bundle display & executable name")
+    p_auv3.add_argument("--slug", default="", help="Plugin slug (used for generated headers and default --pkg)")
+    p_auv3.add_argument("--rt-prefix", default="", help="Unique Blood runtime symbol prefix")
+    p_auv3.add_argument("--core", default="", help="Prebuilt Blood staticlib (.a) path")
+    p_auv3.add_argument("--manifest", default="", help="Path to plugin.json manifest")
+    p_auv3.add_argument("--subtype", default="", help="Optional 4-char AU subtype override")
+    p_auv3.add_argument("--out-dir", default="", help="Output directory (default: output/auv3, or output/auv3_ios with --ios)")
+    p_auv3.add_argument("--target", default="", help="Optional Blood target triple override (--ios only)")
+    p_auv3.add_argument("--rebuild-core", action="store_true", help="Force rebuild of iOS staticlib (--ios only)")
+
     sub.add_parser("direct-auv2", add_help=False, help="Build Phase-2 zero-C++ Direct C11 AUv2 component")
     sub.add_parser("direct-vst3", add_help=False, help="Build Phase-2 zero-C++ Direct C11 VST3 bundle")
     sub.add_parser("gen-meta", add_help=False, help="Generate C profile header, LV2 TTLs, or WAM 2.0 bundle")
     sub.add_parser("package", add_help=False, help="Package staged plugins into tarball/pkg/dmg")
 
     args, rest = ap.parse_known_args()
-    if args.cmd in ("doctor", "new", "bundle"):
+    if args.cmd in ("doctor", "new", "bundle", "bench"):
         if rest:
             ap.error(f"unrecognized arguments: {' '.join(rest)}")
         return args.func(args)
@@ -1835,7 +1948,7 @@ def main() -> int:
     if args.cmd == "validate":
         return run_just("validate")
     if args.cmd == "auv3":
-        return subprocess.call(["bash", str(REPO_ROOT / "shims" / "auv3" / "build_auv3.sh"), *rest], env=_tool_env())
+        return cmd_auv3(args, rest)
     if args.cmd == "direct-auv2":
         return subprocess.call(["bash", str(REPO_ROOT / "shims" / "direct_auv2" / "build_direct_auv2.sh"), *rest], env=_tool_env())
     if args.cmd == "direct-vst3":

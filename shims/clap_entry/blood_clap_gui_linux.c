@@ -1,5 +1,9 @@
 #if defined(__linux__)
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "blood_clap_gui_linux.h"
 #include "blood_dsp_v1.h"
 #include "blood_ui_linux.h"
@@ -183,7 +187,7 @@ static void gui_apply_cursor(BloodClapGuiLinux *g, uint32_t cur) {
 }
 
 static void gui_present(BloodClapGuiLinux *g, bool force_build) {
-    if (!g || !g->xlib_surf || !g->back_surf) return;
+    if (!g || !g->xlib_surf || !g->back_surf || !g->cmds || !g->segs || !g->text) return;
     uint32_t cl = 0, sl = 0, tl = 0, cur = 0;
     gui_lock(g);
     int32_t rc = blood_dsp_v1_gui_build_canvas(
@@ -514,9 +518,10 @@ bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *g, unsigned long parent_
     );
     if (!g->win) return false;
 
-    /* Set _XEMBED_INFO so X11 DAW hosts map and focus our child window cleanly */
+    /* Set _XEMBED_INFO so X11 DAW hosts map and focus our child window cleanly.
+     * XChangeProperty(format=32) requires `long`/`unsigned long` elements on LP64. */
     Atom xembed_info = XInternAtom(g->dpy, "_XEMBED_INFO", False);
-    uint32_t info[2] = { 0u, 1u /* XEMBED_MAPPED */ };
+    unsigned long info[2] = { 0ul, 1ul /* XEMBED_MAPPED */ };
     XChangeProperty(g->dpy, g->win, xembed_info, xembed_info, 32, PropModeReplace, (unsigned char *)info, 2);
 
     g->xlib_surf = cairo_xlib_surface_create(g->dpy, g->win, vis, (int)cw, (int)ch);
