@@ -35,6 +35,7 @@
 #include "blood_rt_guard.h"
 
 #include <windows.h>
+#include <objbase.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -489,7 +490,7 @@ int main(int argc, char **argv) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = win_standalone_wndproc;
     wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW((ULONG_PTR)IDC_ARROW));
     wc.hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(1));
     wc.hIconSm = wc.hIcon;
     wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
