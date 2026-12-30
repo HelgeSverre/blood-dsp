@@ -419,3 +419,239 @@ pub fn decode_params_and_blob_frame(expected_ver: u32, frame: [u8]) -> Option<Pa
         .None => .None
     }
 }
+
+// ── Versioned Multi-Chunk TLV State Container (`"BDTL"`) ─────────────────────
+//
+// Deterministic forward-compatible binary container (pure `caps: []`):
+//   [0..4]                  magic       = "BDTL"
+//   [4..8]                  chunk_count : u32 LE
+//   repeated chunk_count times:
+//     [+0..+4]              tag         : [u8; 4]
+//     [+4..+8]              len         : u32 LE
+//     [+8..+8+len]          data        : [u8; len]
+
+pub const BDTL_MAGIC_0: u8 = 0x42u8 // 'B'
+pub const BDTL_MAGIC_1: u8 = 0x44u8 // 'D'
+pub const BDTL_MAGIC_2: u8 = 0x54u8 // 'T'
+pub const BDTL_MAGIC_3: u8 = 0x4Cu8 // 'L'
+
+pub const BDTL_MAX_CHUNKS: u32 = 4096u32
+
+pub fn is_bdtl_payload(raw: [u8]) -> bool {
+    raw.len() >= 8u64
+        && raw[0] == BDTL_MAGIC_0
+        && raw[1] == BDTL_MAGIC_1
+        && raw[2] == BDTL_MAGIC_2
+        && raw[3] == BDTL_MAGIC_3
+}
+
+/// Builds a 4-byte chunk tag (e.g. `make_tag(0x50u8, 0x52u8, 0x4Du8, 0x53u8)` for `"PRMS"`).
+pub fn make_tag(a: u8, b: u8, c: u8, d: u8) -> [u8; 4] {
+    [a, b, c, d]
+}
+
+priv fn tag_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+/// Incremental builder for a multi-chunk `"BDTL"` TLV state container.
+pub struct StateChunkWriter {
+    priv buf: Vec<u8>
+    priv count: u32
+}
+
+pub fn StateChunkWriter.new() -> StateChunkWriter {
+    StateChunkWriter {
+        buf: Vec.with_capacity<u8>(64u64)
+        count: 0u32
+    }
+}
+
+/// Appends one tagged binary chunk (`[tag:4, len:u32 LE, bytes:len]`).
+pub fn StateChunkWriter.write_chunk(mut w: StateChunkWriter, tag: [u8; 4], data: [u8]) {
+    w.buf.push(tag[0])
+    w.buf.push(tag[1])
+    w.buf.push(tag[2])
+    w.buf.push(tag[3])
+    write_u32_le(mut w.buf, data.len().to_u32())
+    let i = 0u64
+    let n = data.len()
+    while i < n {
+        w.buf.push(data[i])
+        i = i + 1u64
+    }
+    w.count = w.count + 1u32
+}
+
+/// Encodes all slots of `store` via `encode_params_and_blob` (`plain == false`) or
+/// `encode_plain_params_and_blob` (`plain == true`) with an empty sub-blob and writes
+/// the resulting `"BDPB"` chunk under `tag`.
+pub fn StateChunkWriter.write_params_store(
+    mut w: StateChunkWriter,
+    tag: [u8; 4],
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    plain: bool,
+) {
+    let payload = std.sync.Shared.with(store, { st =>
+        let no_skips: [u32; 0] = []
+        let no_blob: [u8; 0] = []
+        if plain {
+            let n = st.count
+            let vals = Vec.with_capacity<f32>(n)
+            let i = 0u64
+            while i < n {
+                vals.push(st.get_normalized(i))
+                i = i + 1u64
+            }
+            encode_plain_params_and_blob(vals.view_of(), no_skips, no_blob)
+        } else {
+            encode_params_and_blob(st, st.count.to_u32(), no_skips, no_blob)
+        }
+    })
+    w.write_chunk(tag, payload.view_of())
+}
+
+/// Finalizes the raw `"BDTL"` byte stream (`"BDTL"` + `chunk_count: u32 LE` + chunks).
+pub fn StateChunkWriter.finish_raw(w: StateChunkWriter) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + w.buf.len())
+    out.push(BDTL_MAGIC_0)
+    out.push(BDTL_MAGIC_1)
+    out.push(BDTL_MAGIC_2)
+    out.push(BDTL_MAGIC_3)
+    write_u32_le(mut out, w.count)
+    let i = 0u64
+    let n = w.buf.len()
+    while i < n {
+        out.push(w.buf[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Finalizes the `"BDTL"` container and wraps it inside a CRC32-verified `"BDSP"` frame.
+pub fn StateChunkWriter.finish_bdsp(w: StateChunkWriter, schema_ver: u32) -> Vec<u8> {
+    let raw = w.finish_raw()
+    encode_bdsp_frame(schema_ver, raw.view_of())
+}
+
+/// Indexed metadata for a validated chunk inside a `StateChunkReader`.
+@derive(Copy, Eq)
+pub struct StateChunkRef {
+    pub tag: [u8; 4]
+    pub offset: u64
+    pub len: u64
+}
+
+/// Validated, forward-compatible reader over a `"BDTL"` TLV container.
+pub struct StateChunkReader {
+    priv raw: Vec<u8>
+    priv chunks: Vec<StateChunkRef>
+}
+
+/// Atomically parses and validates a raw `"BDTL"` payload, rejecting invalid magic,
+/// excessive chunk counts, truncated headers/bodies, or trailing garbage bytes.
+pub fn StateChunkReader.from_raw(raw: [u8]) -> Option<StateChunkReader> {
+    if !is_bdtl_payload(raw) { return .None }
+    let count = read_u32_le(raw, 4u64)
+    if count > BDTL_MAX_CHUNKS { return .None }
+    let count_u64 = count.to_u64()
+    if 8u64 + count_u64 * 8u64 > raw.len() { return .None }
+
+    let chunks = Vec.with_capacity<StateChunkRef>(count_u64)
+    let pos = 8u64
+    let ci = 0u64
+    while ci < count_u64 {
+        if pos + 8u64 > raw.len() { return .None }
+        let tag: [u8; 4] = [raw[pos], raw[pos + 1u64], raw[pos + 2u64], raw[pos + 3u64]]
+        let clen = read_u32_le(raw, pos + 4u64).to_u64()
+        let data_off = pos + 8u64
+        if clen > raw.len() - data_off { return .None }
+        chunks.push(StateChunkRef { tag, offset: data_off, len: clen })
+        pos = data_off + clen
+        ci = ci + 1u64
+    }
+    if pos != raw.len() { return .None }
+
+    let raw_copy = Vec.with_capacity<u8>(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        raw_copy.push(raw[i])
+        i = i + 1u64
+    }
+    .Some(StateChunkReader { raw: move raw_copy, chunks: move chunks })
+}
+
+/// Verifies a CRC32 `"BDSP"` frame and parses its `"BDTL"` chunk payload,
+/// returning `(schema_ver, reader)`.
+pub fn StateChunkReader.from_bdsp(raw: [u8]) -> Option<(u32, StateChunkReader)> {
+    match decode_bdsp_frame(raw) {
+        .Some(pair) => {
+            let (ver, payload) = move pair
+            match StateChunkReader.from_raw(payload.view_of()) {
+                .Some(reader) => .Some((ver, move reader))
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn StateChunkReader.chunk_count(r: StateChunkReader) -> u64 {
+    r.chunks.len()
+}
+
+/// Looks up the first chunk matching `tag` and returns a zero-copy byte slice view into `r`.
+pub fn StateChunkReader.find_chunk(r: StateChunkReader, tag: [u8; 4]) -> Option<[u8]> {
+    let i = 0u64
+    let n = r.chunks.len()
+    while i < n {
+        let c = r.chunks[i]
+        if tag_eq(c.tag, tag) {
+            return .Some(r.raw.view_of()[c.offset..(c.offset + c.len)])
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Finds the `"BDPB"` parameter chunk under `tag`, atomically validates it, and applies
+/// its parameter values to `store` with `ParamSource.StateRestore`.
+/// Returns `false` (leaving `store` untouched) if `tag` is missing or corrupt.
+pub fn StateChunkReader.apply_params_chunk(
+    r: StateChunkReader,
+    tag: [u8; 4],
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+) -> bool {
+    match r.find_chunk(tag) {
+        .Some(chunk_bytes) => {
+            match decode_params_and_blob(chunk_bytes) {
+                .Some(decoded) => {
+                    let no_skips: [u32; 0] = []
+                    std.sync.Shared.with(store, { st =>
+                        if decoded.is_plain() {
+                            let limit = decoded.values.len()
+                            if decoded.param_count.to_u64() < limit { limit = decoded.param_count.to_u64() }
+                            if st.count < limit { limit = st.count }
+                            let i = 0u64
+                            while i < limit {
+                                let id = i.to_u32()
+                                if !contains_u32(decoded.skip_ids.view_of(), id) {
+                                    let v = decoded.values[i]
+                                    if v == v && (v - v) == 0.0f32 {
+                                        st.set_normalized_from(i, v, .StateRestore)
+                                    }
+                                }
+                                i = i + 1u64
+                            }
+                        } else {
+                            apply_params_to_store(decoded, st, st.count.to_u32(), no_skips)
+                        }
+                    })
+                    true
+                }
+                .None => false
+            }
+        }
+        .None => false
+    }
+}

@@ -101,6 +101,165 @@ pub fn AdsrEnv.next(mut e: AdsrEnv) -> f64 {
     }
 }
 
+/// 4-lane cross-voice SIMD ADSR envelope (`simd<f32, 4>`).
+/// Click-free per-lane retriggering from current level with denormal flush via `audio.denorm_bias4()`.
+pub struct AdsrEnv4 {
+    pub sample_rate: f32
+    pub stage: [EnvStage; 4]
+    pub level: simd<f32, 4>
+    pub attack_coeff: f32
+    pub decay_coeff: f32
+    pub sustain: f32
+    pub release_coeff: f32
+}
+
+pub fn AdsrEnv4.new(sr: f32) -> AdsrEnv4 {
+    let e = AdsrEnv4 {
+        sample_rate: if sr > 1000.0f32 { sr } else { 48000.0f32 }
+        stage: [.Idle, .Idle, .Idle, .Idle]
+        level: std.simd.f32x4.splat(0.0f32)
+        attack_coeff: 0.0f32
+        decay_coeff: 0.0f32
+        sustain: 0.7f32
+        release_coeff: 0.0f32
+    }
+    e.set_adsr_ms(5.0f32, 200.0f32, 0.7f32, 150.0f32)
+    e
+}
+
+pub fn AdsrEnv4.prepare(mut e: AdsrEnv4, sr: f32) {
+    e.sample_rate = if sr > 1000.0f32 { sr } else { 48000.0f32 }
+}
+
+pub fn AdsrEnv4.set_adsr_ms(mut e: AdsrEnv4, a_ms: f32, d_ms: f32, s: f32, r_ms: f32) {
+    let sr64 = e.sample_rate.to_f64()
+    let a_s = blood_dsp_core.math.clamp_f64(a_ms.to_f64(), 0.5, 16000.0) * 0.001
+    let d_s = blood_dsp_core.math.clamp_f64(d_ms.to_f64(), 0.5, 16000.0) * 0.001
+    let r_s = blood_dsp_core.math.clamp_f64(r_ms.to_f64(), 0.5, 16000.0) * 0.001
+    e.attack_coeff = (1.0 - std.f64.exp(-DECAY_TIME_CONSTANTS / (a_s * sr64))).to_f32()
+    e.decay_coeff = (1.0 - std.f64.exp(-DECAY_TIME_CONSTANTS / (d_s * sr64))).to_f32()
+    e.sustain = blood_dsp_core.math.clamp_f32(s, 0.0f32, 1.0f32)
+    e.release_coeff = (1.0 - std.f64.exp(-DECAY_TIME_CONSTANTS / (r_s * sr64))).to_f32()
+}
+
+pub fn AdsrEnv4.trigger_lane(mut e: AdsrEnv4, lane: u64) {
+    if lane < 4u64 {
+        e.stage[lane] = .Attack
+    }
+}
+
+pub fn AdsrEnv4.release_lane(mut e: AdsrEnv4, lane: u64) {
+    if lane < 4u64 && e.stage[lane] != .Idle {
+        e.stage[lane] = .Release
+    }
+}
+
+pub fn AdsrEnv4.reset(mut e: AdsrEnv4) {
+    e.stage[0] = .Idle
+    e.stage[1] = .Idle
+    e.stage[2] = .Idle
+    e.stage[3] = .Idle
+    e.level = std.simd.f32x4.splat(0.0f32)
+}
+
+pub fn AdsrEnv4.any_active(e: AdsrEnv4) -> bool {
+    e.stage[0] != .Idle
+        || e.stage[1] != .Idle
+        || e.stage[2] != .Idle
+        || e.stage[3] != .Idle
+}
+
+pub fn AdsrEnv4.next(mut e: AdsrEnv4) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    if !e.any_active() {
+        e.level = zero
+        return zero
+    }
+    let targets_a: [f32; 4] = [0.0f32; 4]
+    let coeffs_a: [f32; 4] = [0.0f32; 4]
+    let atk_a: [bool; 4] = [false; 4]
+    let dec_a: [bool; 4] = [false; 4]
+    let sus_a: [bool; 4] = [false; 4]
+    let rel_a: [bool; 4] = [false; 4]
+    let idl_a: [bool; 4] = [false; 4]
+
+    let i = 0u64
+    while i < 4u64 {
+        match e.stage[i] {
+            .Idle => {
+                idl_a[i] = true
+            }
+            .Attack => {
+                targets_a[i] = 1.02f32
+                coeffs_a[i] = e.attack_coeff
+                atk_a[i] = true
+            }
+            .Decay => {
+                targets_a[i] = e.sustain
+                coeffs_a[i] = e.decay_coeff
+                dec_a[i] = true
+            }
+            .Sustain => {
+                targets_a[i] = e.sustain
+                coeffs_a[i] = 1.0f32
+                sus_a[i] = true
+            }
+            .Release => {
+                targets_a[i] = 0.0f32
+                coeffs_a[i] = e.release_coeff
+                rel_a[i] = true
+            }
+        }
+        i = i + 1u64
+    }
+
+    let targets = std.simd.f32x4.from_array(targets_a)
+    let coeffs = std.simd.f32x4.from_array(coeffs_a)
+    let bias = audio.denorm_bias4()
+    let next_lvl = std.simd.f32x4.fma(targets - e.level, coeffs, e.level) + bias - bias
+
+    let one = std.simd.f32x4.splat(1.0f32)
+    let sust = std.simd.f32x4.splat(e.sustain)
+    let eps = std.simd.f32x4.splat(1.0e-5f32)
+
+    let atk_m = std.simd.boolx4.from_array(atk_a)
+    let dec_m = std.simd.boolx4.from_array(dec_a)
+    let sus_m = std.simd.boolx4.from_array(sus_a)
+    let rel_m = std.simd.boolx4.from_array(rel_a)
+    let idl_m = std.simd.boolx4.from_array(idl_a)
+
+    let atk_done_bits = std.simd.boolx4.bitmask(atk_m) & std.simd.boolx4.bitmask(next_lvl >= one)
+    let dec_done_bits = std.simd.boolx4.bitmask(dec_m) & std.simd.boolx4.bitmask(std.simd.f32x4.abs(next_lvl - sust) < eps)
+    let rel_done_bits = std.simd.boolx4.bitmask(rel_m) & std.simd.boolx4.bitmask(next_lvl < eps)
+
+    // Pin steady-state Idle/Sustain lanes cleanly
+    next_lvl = std.simd.f32x4.select(sus_m, sust, next_lvl)
+    next_lvl = std.simd.f32x4.select(idl_m, zero, next_lvl)
+
+    if (atk_done_bits | dec_done_bits | rel_done_bits) != 0u32 {
+        let lvl_a = std.simd.f32x4.to_array(next_lvl)
+        let k = 0u64
+        while k < 4u64 {
+            let bit = 1u32 << k.to_u32()
+            if (atk_done_bits & bit) != 0u32 {
+                lvl_a[k] = 1.0f32
+                e.stage[k] = .Decay
+            } else if (dec_done_bits & bit) != 0u32 {
+                lvl_a[k] = e.sustain
+                e.stage[k] = .Sustain
+            } else if (rel_done_bits & bit) != 0u32 {
+                lvl_a[k] = 0.0f32
+                e.stage[k] = .Idle
+            }
+            k = k + 1u64
+        }
+        next_lvl = std.simd.f32x4.from_array(lvl_a)
+    }
+
+    e.level = next_lvl
+    next_lvl
+}
+
 /// Acid-style exponential decay envelope (MEG/VEG).
 pub struct DecayEnvelope {
     pub sample_rate: f64

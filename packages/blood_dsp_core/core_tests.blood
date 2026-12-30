@@ -472,3 +472,168 @@ test "math_db_pow10_exp_taper_and_fast_approx_error_bounds" {
     let hi_exp = blood_dsp_core.math.fast_exp2_f32(200.0f32)
     assert hi_exp == hi_exp && (hi_exp - hi_exp) == 0.0f32
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rt_midi_and_meter_step(
+    tx: blood_dsp_core.rt_sync.UiMidiSender,
+    rx: blood_dsp_core.rt_sync.UiMidiReceiver,
+    meter: blood_dsp_core.rt_sync.StereoPeakMeter,
+    ev: blood_dsp_core.rt_sync.PackedMidiEvent,
+    left: [f32],
+    right: [f32],
+) -> (Option<blood_dsp_core.rt_sync.PackedMidiEvent>, f32, f32) {
+    let _ = tx.try_send(ev)
+    let got = rx.try_recv()
+    meter.update(-0.25f32, 0.35f32)
+    meter.update_block(left, right)
+    let (pl, pr) = meter.take_smoothed(0.1f32, 0.1f32, 0.8f32)
+    (got, pl, pr)
+}
+
+test "packed_midi_event_ui_midi_ring_and_stereo_peak_meter" {
+    // 1. PackedMidiEvent constructors, bitmasking, and pack/unpack round-trip
+    let on = blood_dsp_core.rt_sync.PackedMidiEvent.note_on(0u8, 60u8, 100u8)
+    assert on.status == 0x90u8 && on.d1 == 60u8 && on.d2 == 100u8 && on.channel_pad == 0u8
+    let off = blood_dsp_core.rt_sync.PackedMidiEvent.note_off(2u8, 60u8, 64u8)
+    assert off.status == 0x82u8 && off.d1 == 60u8 && off.d2 == 64u8 && off.channel_pad == 2u8
+    let cc = blood_dsp_core.rt_sync.PackedMidiEvent.cc(15u8, 74u8, 127u8)
+    assert cc.status == 0xBFu8 && cc.d1 == 74u8 && cc.d2 == 127u8 && cc.channel_pad == 15u8
+    // High bits masked cleanly
+    let masked = blood_dsp_core.rt_sync.PackedMidiEvent.note_on(0xFFu8, 0xFFu8, 0xFFu8)
+    assert masked.status == 0x9Fu8 && masked.d1 == 0x7Fu8 && masked.d2 == 0x7Fu8 && masked.channel_pad == 0x0Fu8
+
+    let arb = blood_dsp_core.rt_sync.PackedMidiEvent { status: 0xE5u8, d1: 0x12u8, d2: 0x6Bu8, channel_pad: 0xA9u8 }
+    assert blood_dsp_core.rt_sync.PackedMidiEvent.unpack_u64(arb.pack_u64()) == arb
+    assert blood_dsp_core.rt_sync.PackedMidiEvent.unpack_u64(on.pack_u64()) == on
+
+    // 2. UiMidiSender / UiMidiReceiver FIFO, full backpressure, wrap-around
+    let (tx, rx) = blood_dsp_core.rt_sync.ui_midi_ring_pair(4u64)
+    assert rx.try_recv().is_none()
+    assert tx.try_send(on)
+    assert tx.try_send(off)
+    assert tx.try_send(cc)
+    assert tx.try_send(arb)
+    // 5th push rejected when cap=4 full (must not overwrite unread items)
+    assert !tx.try_send(masked)
+    assert rx.try_recv() == .Some(on)
+    assert rx.try_recv() == .Some(off)
+    assert rx.try_recv() == .Some(cc)
+    assert rx.try_recv() == .Some(arb)
+    assert rx.try_recv().is_none()
+
+    // Wrap-around across 32 send/recv cycles
+    let step = 0u8
+    while step < 32u8 {
+        let e = blood_dsp_core.rt_sync.PackedMidiEvent.note_on(step, step + 24u8, 90u8)
+        assert tx.try_send(e)
+        assert rx.try_recv() == .Some(e)
+        step = step + 1u8
+    }
+
+    // 3. StereoPeakMeter: single-sample, block SIMD, NaN/-0 safety, take, take_smoothed
+    let meter = blood_dsp_core.rt_sync.StereoPeakMeter.new()
+    let (z0, z1) = meter.take()
+    assert z0 == 0.0f32 && z1 == 0.0f32
+
+    // Negative amplitudes + NaN + -0.0
+    meter.update(-0.85f32, 0.40f32)
+    meter.update(0.0f32 / 0.0f32, -0.0f32)
+    meter.update(0.20f32, -0.60f32)
+    let (l1, r1) = meter.take()
+    assert std.f32.abs(l1 - 0.85f32) < 1.0e-6f32
+    assert std.f32.abs(r1 - 0.60f32) < 1.0e-6f32
+    let (l2, r2) = meter.take()
+    assert l2 == 0.0f32 && r2 == 0.0f32
+
+    // Block update with non-multiple-of-4 length, negative peak, and NaN element
+    let blk_l: [f32; 7] = [0.1f32, -0.92f32, 0.0f32 / 0.0f32, 0.3f32, -0.4f32, 0.5f32, -0.1f32]
+    let blk_r: [f32; 5] = [0.05f32, 0.15f32, -0.25f32, 0.35f32, -0.77f32]
+    meter.update_block(blk_l, blk_r)
+    let (sl, sr) = meter.take_smoothed(0.2f32, 0.9f32, 0.8f32)
+    // Left attacks immediately (0.92 > 0.2*0.8 = 0.16); right also attacks (0.77 > 0.9*0.8 = 0.72)
+    assert std.f32.abs(sl - 0.92f32) < 1.0e-6f32
+    assert std.f32.abs(sr - 0.77f32) < 1.0e-6f32
+    // Next frame quiet: decays smoothly by factor 0.8
+    let (dl, dr) = meter.take_smoothed(sl, sr, 0.8f32)
+    assert std.f32.abs(dl - 0.92f32 * 0.8f32) < 1.0e-6f32
+    assert std.f32.abs(dr - 0.77f32 * 0.8f32) < 1.0e-6f32
+
+    // 4. Zero-alloc RT verification
+    let (got, rpl, rpr) = rt_midi_and_meter_step(tx, rx, meter, cc, blk_l, blk_r)
+    assert got == .Some(cc)
+    assert std.f32.abs(rpl - 0.92f32) < 1.0e-6f32
+    assert std.f32.abs(rpr - 0.77f32) < 1.0e-6f32
+
+    tx.close()
+    rx.close()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rt_buffers_simd_step(mut dst: [f32], src: [f32]) -> f32 {
+    blood_dsp_core.buffers.gain_block_simd(mut dst, 0.5f32)
+    blood_dsp_core.buffers.mix_add_scaled_simd(mut dst, src, 0.25f32)
+    blood_dsp_core.buffers.peak_abs_block_simd(dst)
+}
+
+test "buffers_simd_gain_mix_and_peak_abs" {
+    // 1. Empty slice edge cases
+    let empty_a: [f32; 0] = []
+    let empty_b: [f32; 0] = []
+    blood_dsp_core.buffers.gain_block_simd(mut empty_a, 2.0f32)
+    blood_dsp_core.buffers.mix_add_scaled_simd(mut empty_a, empty_b, 1.5f32)
+    assert blood_dsp_core.buffers.peak_abs_block_simd(empty_a) == 0.0f32
+
+    // 2. Sweep all tail residues (len = 1, 2, 3, 4, 5, 7, 8, 13, 64, 129) vs scalar reference
+    let lens: [u64; 10] = [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 13u64, 64u64, 129u64]
+    let li = 0u64
+    while li < 10u64 {
+        let n = lens[li]
+        let buf = Vec.with_capacity<f32>(n)
+        let ref_buf = Vec.with_capacity<f32>(n)
+        let src = Vec.with_capacity<f32>(n)
+        let i = 0u64
+        while i < n {
+            let v = ((i.to_f64() - 17.0) * 0.037).to_f32()
+            let s = (((i % 11u64).to_f64() - 5.0) * 0.19).to_f32()
+            buf.push(v)
+            ref_buf.push(v)
+            src.push(s)
+            i = i + 1u64
+        }
+        let g = -1.35f32
+        let m = 0.625f32
+        blood_dsp_core.buffers.gain_block_simd(mut buf.view_of_mut(), g)
+        blood_dsp_core.buffers.mix_add_scaled_simd(mut buf.view_of_mut(), src.view_of(), m)
+        let simd_peak = blood_dsp_core.buffers.peak_abs_block_simd(buf.view_of())
+
+        let ref_peak = 0.0f32
+        i = 0u64
+        while i < n {
+            ref_buf[i] = ref_buf[i] * g + src[i] * m
+            assert std.f32.abs(buf[i] - ref_buf[i]) < 1.0e-5f32
+            let a = std.f32.abs(ref_buf[i])
+            if a > ref_peak { ref_peak = a }
+            i = i + 1u64
+        }
+        assert std.f32.abs(simd_peak - ref_peak) < 1.0e-5f32
+        li = li + 1u64
+    }
+
+    // 3. Mismatched lengths in mix_add_scaled_simd leave extra dst elements untouched
+    let dst_big: [f32; 7] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32]
+    let src_sm: [f32; 5] = [10.0f32, 20.0f32, 30.0f32, 40.0f32, 50.0f32]
+    blood_dsp_core.buffers.mix_add_scaled_simd(mut dst_big, src_sm, 0.1f32)
+    assert std.f32.abs(dst_big[0] - 2.0f32) < 1.0e-6f32
+    assert std.f32.abs(dst_big[4] - 10.0f32) < 1.0e-6f32
+    assert dst_big[5] == 6.0f32 && dst_big[6] == 7.0f32
+
+    // 4. NaN immunity in both SIMD lanes and scalar tail for peak_abs_block_simd
+    let nan_buf: [f32; 6] = [0.2f32, 0.0f32 / 0.0f32, -0.75f32, 0.1f32, -0.82f32, 0.0f32 / 0.0f32]
+    assert std.f32.abs(blood_dsp_core.buffers.peak_abs_block_simd(nan_buf) - 0.82f32) < 1.0e-6f32
+
+    // 5. Zero-alloc RT budget check
+    let rt_dst: [f32; 9] = [0.4f32, -0.8f32, 0.2f32, -0.6f32, 1.0f32, -0.5f32, 0.3f32, -0.1f32, 0.9f32]
+    let rt_src: [f32; 9] = [0.4f32; 9]
+    let pk = rt_buffers_simd_step(mut rt_dst, rt_src)
+    assert std.f32.abs(pk - 0.6f32) < 1.0e-5f32
+}

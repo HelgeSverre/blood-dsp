@@ -82,6 +82,102 @@ pub fn PolyBlepOsc.next_hz(mut o: PolyBlepOsc, shape: WaveShape, freq_hz: f64, w
     o.next_inc(shape, freq_hz / o.sample_rate, width)
 }
 
+/// 4-lane branchless SIMD PolyBLEP residual matching `poly_blep_f64`.
+priv fn poly_blep_x4(t: simd<f32, 4>, dt: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let u0 = t / dt
+    let b0 = (u0 + u0) - (u0 * u0) - one
+    let u1 = (t - one) / dt
+    let b1 = (u1 * u1) + (u1 + u1) + one
+    let hi = std.simd.f32x4.select(t > (one - dt), b1, zero)
+    std.simd.f32x4.select(t < dt, b0, hi)
+}
+
+/// 4-lane cross-voice SIMD anti-aliased PolyBLEP oscillator (`simd<f32, 4>`).
+/// Steps 4 independent oscillator voices in lockstep with zero branches and zero allocs.
+pub struct PolyBlepOsc4 {
+    pub phase: simd<f32, 4>
+}
+
+pub fn PolyBlepOsc4.new() -> PolyBlepOsc4 {
+    PolyBlepOsc4 { phase: std.simd.f32x4.splat(0.0f32) }
+}
+
+pub fn PolyBlepOsc4.reset(mut o: PolyBlepOsc4, phase: simd<f32, 4>) {
+    o.phase = audio.wrap01_x4(phase)
+}
+
+/// Generates 4 PolyBLEP sawtooth samples in parallel at normalized increments `dt = freq / sr`.
+pub fn PolyBlepOsc4.next_saw(mut o: PolyBlepOsc4, dt: simd<f32, 4>) -> simd<f32, 4> {
+    let dt_c = std.simd.f32x4.clamp(dt, 1.0e-7f32, 0.5f32)
+    let t = o.phase
+    let one = std.simd.f32x4.splat(1.0f32)
+    let two = std.simd.f32x4.splat(2.0f32)
+    let next_p = t + dt_c
+    o.phase = std.simd.f32x4.select(next_p >= one, next_p - one, next_p)
+    std.simd.f32x4.fma(two, t, -one) - poly_blep_x4(t, dt_c)
+}
+
+/// Generates 4 PolyBLEP variable-width pulse samples in parallel (`width` clamped to `[0.02, 0.98]`).
+pub fn PolyBlepOsc4.next_pulse(
+    mut o: PolyBlepOsc4,
+    dt: simd<f32, 4>,
+    width: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let dt_c = std.simd.f32x4.clamp(dt, 1.0e-7f32, 0.5f32)
+    let w = std.simd.f32x4.clamp(width, 0.02f32, 0.98f32)
+    let t = o.phase
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let next_p = t + dt_c
+    o.phase = std.simd.f32x4.select(next_p >= one, next_p - one, next_p)
+    let sq = std.simd.f32x4.select(t < w, one, -one)
+    let diff = t - w
+    let fall = std.simd.f32x4.select(diff < zero, diff + one, diff)
+    sq + poly_blep_x4(t, dt_c) - poly_blep_x4(fall, dt_c)
+}
+
+/// Generates 4 pure sine samples in parallel using a 4-lane range-folded degree-9 odd polynomial
+/// (`< 5e-6` max absolute error vs `std.f64.sin(2*pi*t)`, zero libm calls).
+pub fn PolyBlepOsc4.next_sine(mut o: PolyBlepOsc4, dt: simd<f32, 4>) -> simd<f32, 4> {
+    let dt_c = std.simd.f32x4.clamp(dt, 1.0e-7f32, 0.5f32)
+    let t = o.phase
+    let one = std.simd.f32x4.splat(1.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let next_p = t + dt_c
+    o.phase = std.simd.f32x4.select(next_p >= one, next_p - one, next_p)
+    let pi = std.simd.f32x4.splat(3.14159265358979323846f32)
+    let half_pi = std.simd.f32x4.splat(1.57079632679489661923f32)
+    let tau = std.simd.f32x4.splat(6.28318530717958647692f32)
+    // Map t in [0, 1) -> centered angle in [-pi, pi], then fold into [-pi/2, pi/2]
+    let x = std.simd.f32x4.select(t >= half, t - one, t) * tau
+    let u = std.simd.f32x4.select(
+        x > half_pi,
+        pi - x,
+        std.simd.f32x4.select(x < -half_pi, -pi - x, x),
+    )
+    let u2 = u * u
+    let p = std.simd.f32x4.fma(
+        u2,
+        std.simd.f32x4.fma(
+            u2,
+            std.simd.f32x4.fma(
+                u2,
+                std.simd.f32x4.fma(
+                    u2,
+                    std.simd.f32x4.splat(2.7557319e-6f32),
+                    std.simd.f32x4.splat(-0.0001984127f32),
+                ),
+                std.simd.f32x4.splat(0.0083333338f32),
+            ),
+            std.simd.f32x4.splat(-0.16666667f32),
+        ),
+        one,
+    )
+    u * p
+}
+
 /// Deterministic zero-alloc noise generator: White (SplitMix64), Paul Kellet 7-pole Pink,
 /// and 31-bit clocked LFSR (TR-909 percussion noise).
 pub struct NoiseGen {

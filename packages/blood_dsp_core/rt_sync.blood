@@ -163,6 +163,159 @@ pub fn AtomicF32.take_peak(a: AtomicF32) -> f32 {
 }
 
 // ============================================================================
+// 2b-ii. PackedMidiEvent + UiMidiSender/UiMidiReceiver: Wait-free UI <-> Audio MIDI ring
+// ============================================================================
+
+/// Packed 3-byte MIDI 1.0 channel message + channel/padding byte (fits in one atomic `u64`).
+@derive(Copy, Eq)
+pub struct PackedMidiEvent {
+    pub status: u8
+    pub d1: u8
+    pub d2: u8
+    pub channel_pad: u8
+}
+
+pub fn PackedMidiEvent.note_on(ch: u8, note: u8, vel: u8) -> PackedMidiEvent {
+    let c = ch & 0x0Fu8
+    PackedMidiEvent {
+        status: 0x90u8 | c
+        d1: note & 0x7Fu8
+        d2: vel & 0x7Fu8
+        channel_pad: c
+    }
+}
+
+pub fn PackedMidiEvent.note_off(ch: u8, note: u8, vel: u8) -> PackedMidiEvent {
+    let c = ch & 0x0Fu8
+    PackedMidiEvent {
+        status: 0x80u8 | c
+        d1: note & 0x7Fu8
+        d2: vel & 0x7Fu8
+        channel_pad: c
+    }
+}
+
+pub fn PackedMidiEvent.cc(ch: u8, cc: u8, val: u8) -> PackedMidiEvent {
+    let c = ch & 0x0Fu8
+    PackedMidiEvent {
+        status: 0xB0u8 | c
+        d1: cc & 0x7Fu8
+        d2: val & 0x7Fu8
+        channel_pad: c
+    }
+}
+
+pub fn PackedMidiEvent.pack_u64(e: PackedMidiEvent) -> u64 {
+    e.status.to_u64()
+        | (e.d1.to_u64() << 8u64)
+        | (e.d2.to_u64() << 16u64)
+        | (e.channel_pad.to_u64() << 24u64)
+}
+
+pub fn PackedMidiEvent.unpack_u64(word: u64) -> PackedMidiEvent {
+    PackedMidiEvent {
+        status: (word & 0xFFu64).to_u8()
+        d1: ((word >> 8u64) & 0xFFu64).to_u8()
+        d2: ((word >> 16u64) & 0xFFu64).to_u8()
+        channel_pad: ((word >> 24u64) & 0xFFu64).to_u8()
+    }
+}
+
+/// Linear wait-free sender handle for UI -> Audio (or Audio -> UI) packed MIDI events.
+pub linear struct UiMidiSender {
+    priv tx: SpscU64Producer
+}
+
+/// Linear wait-free receiver handle for UI -> Audio (or Audio -> UI) packed MIDI events.
+pub linear struct UiMidiReceiver {
+    priv rx: SpscU64Consumer
+}
+
+/// Allocates a power-of-two wait-free packed MIDI SPSC ring pair off-RT.
+pub fn ui_midi_ring_pair(cap_pow2: u64) -> (UiMidiSender, UiMidiReceiver)
+    requires cap_pow2 >= 2u64 && (cap_pow2 & (cap_pow2 - 1u64)) == 0u64
+{
+    let (tx, rx) = spsc_u64_pair(cap_pow2)
+    (UiMidiSender { tx: move tx }, UiMidiReceiver { rx: move rx })
+}
+
+pub fn UiMidiSender.try_send(s: UiMidiSender, ev: PackedMidiEvent) -> bool {
+    s.tx.try_push(ev.pack_u64())
+}
+
+pub fn UiMidiSender.close(move s: UiMidiSender) {
+    let UiMidiSender { tx } = move s
+    tx.close()
+}
+
+pub fn UiMidiReceiver.try_recv(r: UiMidiReceiver) -> Option<PackedMidiEvent> {
+    match r.rx.try_pop() {
+        .Some(word) => .Some(PackedMidiEvent.unpack_u64(word))
+        .None => .None
+    }
+}
+
+pub fn UiMidiReceiver.close(move r: UiMidiReceiver) {
+    let UiMidiReceiver { rx } = move r
+    rx.close()
+}
+
+// ============================================================================
+// 2b-iii. StereoPeakMeter: Lock-free stereo peak telemetry with UI smoothing
+// ============================================================================
+
+/// Lock-free stereo peak meter pairing two `AtomicF32` accumulators for RT -> UI metering.
+pub struct StereoPeakMeter {
+    pub left: AtomicF32
+    pub right: AtomicF32
+}
+
+pub fn StereoPeakMeter.new() -> StereoPeakMeter {
+    StereoPeakMeter {
+        left: AtomicF32.new(0.0f32)
+        right: AtomicF32.new(0.0f32)
+    }
+}
+
+/// Updates left/right monotonic peak holds from one stereo sample pair (handles negative & NaN).
+pub fn StereoPeakMeter.update(m: StereoPeakMeter, l: f32, r: f32) {
+    let al = if l < 0.0f32 { -l } else if l > 0.0f32 { l } else { 0.0f32 }
+    let ar = if r < 0.0f32 { -r } else if r > 0.0f32 { r } else { 0.0f32 }
+    m.left.update_peak(al)
+    m.right.update_peak(ar)
+}
+
+/// Computes block peaks via 4-wide SIMD and commits once per channel (minimal atomic traffic).
+pub fn StereoPeakMeter.update_block(m: StereoPeakMeter, left: [f32], right: [f32]) {
+    let pl = blood_dsp_core.buffers.peak_abs_block_simd(left)
+    let pr = blood_dsp_core.buffers.peak_abs_block_simd(right)
+    m.left.update_peak(pl)
+    m.right.update_peak(pr)
+}
+
+/// Atomically takes and resets both peak channels.
+pub fn StereoPeakMeter.take(m: StereoPeakMeter) -> (f32, f32) {
+    (m.left.take_peak(), m.right.take_peak())
+}
+
+/// Atomically takes both peak channels and applies instant-attack / multiplicative-decay
+/// ballistics (`max(raw, prev * clamp(decay, 0, 1))`) with denormal flush.
+pub fn StereoPeakMeter.take_smoothed(
+    m: StereoPeakMeter,
+    prev_l: f32,
+    prev_r: f32,
+    decay: f32,
+) -> (f32, f32) {
+    let (raw_l, raw_r) = m.take()
+    let d = blood_dsp_core.math.clamp_f32(decay, 0.0f32, 1.0f32)
+    let dec_l = if prev_l > 0.0f32 { blood_dsp_core.math.flush_denormal_f32(prev_l * d) } else { 0.0f32 }
+    let dec_r = if prev_r > 0.0f32 { blood_dsp_core.math.flush_denormal_f32(prev_r * d) } else { 0.0f32 }
+    let out_l = if raw_l > dec_l { raw_l } else { dec_l }
+    let out_r = if raw_r > dec_r { raw_r } else { dec_r }
+    (out_l, out_r)
+}
+
+// ============================================================================
 // 2c. TripleBuffer<T>: Wait-free 3-slot latest-snapshot swap (0 alloc, 0 _free on RT!)
 // ============================================================================
 
