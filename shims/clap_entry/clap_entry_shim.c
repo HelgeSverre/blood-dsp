@@ -1349,6 +1349,10 @@ static bool suite_has_presets(void) {
     return false;
 }
 
+#if defined(_WIN32) && !defined(S_ISDIR)
+#define S_ISDIR(m) (((m) & _S_IFDIR) != 0)
+#endif
+
 static bool has_bundled_presets_dir(void) {
 #ifdef __wasm__
     return false;
@@ -1668,12 +1672,12 @@ static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
         if (!p->gui_param_ids || !p->gui_param_gesturing || !p->gui_param_echo_armed
             || !p->gui_param_host_active || !p->gui_param_last_ui_bits
             || !p->gui_param_host_val_bits) {
-            SHIM_FREE(p->gui_param_ids);           p->gui_param_ids = NULL;
-            SHIM_FREE(p->gui_param_gesturing);     p->gui_param_gesturing = NULL;
-            SHIM_FREE(p->gui_param_echo_armed);    p->gui_param_echo_armed = NULL;
-            SHIM_FREE(p->gui_param_host_active);   p->gui_param_host_active = NULL;
-            SHIM_FREE(p->gui_param_last_ui_bits);  p->gui_param_last_ui_bits = NULL;
-            SHIM_FREE(p->gui_param_host_val_bits); p->gui_param_host_val_bits = NULL;
+            SHIM_FREE(p->gui_param_ids);                     p->gui_param_ids = NULL;
+            SHIM_FREE((void *)p->gui_param_gesturing);       p->gui_param_gesturing = NULL;
+            SHIM_FREE((void *)p->gui_param_echo_armed);      p->gui_param_echo_armed = NULL;
+            SHIM_FREE((void *)p->gui_param_host_active);     p->gui_param_host_active = NULL;
+            SHIM_FREE((void *)p->gui_param_last_ui_bits);    p->gui_param_last_ui_bits = NULL;
+            SHIM_FREE((void *)p->gui_param_host_val_bits);   p->gui_param_host_val_bits = NULL;
             blood_dsp_v1_destroy(&p->handles);
             p->handles.shared_handle = 0;
             p->handles.audio_handle = 0;
@@ -1711,11 +1715,11 @@ static void CLAP_ABI plugin_destroy(const clap_plugin_t *pl) {
     }
 #ifdef BLOOD_CLAP_HAS_NATIVE_GUI
     SHIM_FREE(p->gui_param_ids);
-    SHIM_FREE(p->gui_param_gesturing);
-    SHIM_FREE(p->gui_param_echo_armed);
-    SHIM_FREE(p->gui_param_host_active);
-    SHIM_FREE(p->gui_param_last_ui_bits);
-    SHIM_FREE(p->gui_param_host_val_bits);
+    SHIM_FREE((void *)p->gui_param_gesturing);
+    SHIM_FREE((void *)p->gui_param_echo_armed);
+    SHIM_FREE((void *)p->gui_param_host_active);
+    SHIM_FREE((void *)p->gui_param_last_ui_bits);
+    SHIM_FREE((void *)p->gui_param_host_val_bits);
 #endif
 #ifndef __wasm__
     if (p->shared_mutex_ready) {

@@ -10,6 +10,10 @@
 
 #ifdef _WIN32
 
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "blood_view.h"
 
 #define WIN32_LEAN_AND_MEAN

@@ -1,5 +1,8 @@
 #include <stdbool.h>
 #include <stdint.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 /*
  * Hardware FTZ/DAZ floating-point mode guard for Blood DSP test suites.
@@ -36,7 +39,11 @@ uint64_t blood_dsp_test_ftz_enter(void) {
     uint64_t fpcr = blood_arm64_read_fpcr();
     blood_arm64_write_fpcr(fpcr | (1ULL << 24));
     return fpcr;
-#elif defined(__x86_64__) || defined(_M_X64)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    unsigned int mxcsr = _mm_getcsr();
+    _mm_setcsr(mxcsr | 0x8040u);
+    return (uint64_t)mxcsr;
+#elif defined(__x86_64__)
     unsigned int mxcsr = __builtin_ia32_stmxcsr();
     __builtin_ia32_ldmxcsr(mxcsr | 0x8040u);
     return (uint64_t)mxcsr;
@@ -48,7 +55,9 @@ uint64_t blood_dsp_test_ftz_enter(void) {
 void blood_dsp_test_ftz_leave(uint64_t saved) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     blood_arm64_write_fpcr(saved);
-#elif defined(__x86_64__) || defined(_M_X64)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_setcsr((unsigned int)saved);
+#elif defined(__x86_64__)
     __builtin_ia32_ldmxcsr((unsigned int)saved);
 #else
     (void)saved;
@@ -58,7 +67,9 @@ void blood_dsp_test_ftz_leave(uint64_t saved) {
 uint64_t blood_dsp_test_ftz_read_raw(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return blood_arm64_read_fpcr();
-#elif defined(__x86_64__) || defined(_M_X64)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    return (uint64_t)_mm_getcsr();
+#elif defined(__x86_64__)
     return (uint64_t)__builtin_ia32_stmxcsr();
 #else
     return 0;
