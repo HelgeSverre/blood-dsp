@@ -10,6 +10,16 @@
  * non-sequential parameter IDs with zero RT heap allocations.
  */
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <windows.h>
+#endif
+
 #include <lv2/atom/atom.h>
 #include <lv2/atom/util.h>
 #include <lv2/buf-size/buf-size.h>
@@ -24,18 +34,49 @@
 #include "blood_rt_guard.h"
 
 #include <math.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+static SRWLOCK g_lv2_mod_mutex = SRWLOCK_INIT;
+#define LV2_MOD_LOCK()   AcquireSRWLockExclusive(&g_lv2_mod_mutex)
+#define LV2_MOD_UNLOCK() ReleaseSRWLockExclusive(&g_lv2_mod_mutex)
+typedef CRITICAL_SECTION BloodLv2Mutex;
+#define LV2_MUTEX_INIT(m)    InitializeCriticalSection(m)
+#define LV2_MUTEX_DESTROY(m) DeleteCriticalSection(m)
+typedef volatile LONG BloodLv2AtomicInt;
+typedef volatile LONG BloodLv2AtomicUint;
+static inline void lv2_atomic_i_init(BloodLv2AtomicInt *a, int v) { *a = (LONG)v; }
+static inline int lv2_atomic_i_load(BloodLv2AtomicInt *a) { return (int)InterlockedCompareExchange(a, 0, 0); }
+static inline void lv2_atomic_i_store(BloodLv2AtomicInt *a, int v) { InterlockedExchange(a, (LONG)v); }
+static inline void lv2_atomic_u_init(BloodLv2AtomicUint *a, uint32_t v) { *a = (LONG)v; }
+static inline uint32_t lv2_atomic_u_load(BloodLv2AtomicUint *a) { return (uint32_t)InterlockedCompareExchange(a, 0, 0); }
+static inline void lv2_atomic_u_store(BloodLv2AtomicUint *a, uint32_t v) { InterlockedExchange(a, (LONG)v); }
+#else
+#include <pthread.h>
+#include <stdatomic.h>
+static pthread_mutex_t g_lv2_mod_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define LV2_MOD_LOCK()   pthread_mutex_lock(&g_lv2_mod_mutex)
+#define LV2_MOD_UNLOCK() pthread_mutex_unlock(&g_lv2_mod_mutex)
+typedef pthread_mutex_t BloodLv2Mutex;
+#define LV2_MUTEX_INIT(m)    pthread_mutex_init(m, NULL)
+#define LV2_MUTEX_DESTROY(m) pthread_mutex_destroy(m)
+typedef atomic_int BloodLv2AtomicInt;
+typedef atomic_uint BloodLv2AtomicUint;
+static inline void lv2_atomic_i_init(BloodLv2AtomicInt *a, int v) { atomic_init(a, v); }
+static inline int lv2_atomic_i_load(BloodLv2AtomicInt *a) { return atomic_load_explicit(a, memory_order_acquire); }
+static inline void lv2_atomic_i_store(BloodLv2AtomicInt *a, int v) { atomic_store_explicit(a, v, memory_order_release); }
+static inline void lv2_atomic_u_init(BloodLv2AtomicUint *a, uint32_t v) { atomic_init(a, v); }
+static inline uint32_t lv2_atomic_u_load(BloodLv2AtomicUint *a) { return atomic_load_explicit(a, memory_order_acquire); }
+static inline void lv2_atomic_u_store(BloodLv2AtomicUint *a, uint32_t v) { atomic_store_explicit(a, v, memory_order_release); }
+#endif
+
 #define BLOOD_LV2_MAX_EVENTS   2048u
 #define BLOOD_LV2_SYSEX_CAP    65536u
 #define BLOOD_LV2_DEFAULT_MAXF 4096u
 
-static pthread_mutex_t g_lv2_mod_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int32_t g_lv2_instances = 0;
 
 typedef struct BloodLv2StateBuf {
@@ -102,7 +143,7 @@ typedef struct BloodLv2Plugin {
     BloodInstanceHandlesV1    handles;
     double                    sample_rate;
     uint32_t                  max_frames;
-    atomic_int                fault_latched;
+    BloodLv2AtomicInt         fault_latched;
 
     /* URIDs */
     LV2_URID urid_atom_sequence;
@@ -127,10 +168,10 @@ typedef struct BloodLv2Plugin {
     float *last_param_port;
 
     /* Shared UI synchronization & wait-free GUI -> RT MIDI ring */
-    pthread_mutex_t shared_mutex;
-    uint32_t        gui_midi_ring[64];
-    atomic_uint     gui_midi_w;
-    atomic_uint     gui_midi_r;
+    BloodLv2Mutex      shared_mutex;
+    uint32_t           gui_midi_ring[64];
+    BloodLv2AtomicUint gui_midi_w;
+    BloodLv2AtomicUint gui_midi_r;
 
     /* Instance-owned RT scratch (zero RT heap allocation!) */
     BloodEventV1 in_events[BLOOD_LV2_MAX_EVENTS];
@@ -194,15 +235,15 @@ static LV2_Handle lv2_instantiate(
     }
     if (!map || !map->map) return NULL;
 
-    pthread_mutex_lock(&g_lv2_mod_mutex);
+    LV2_MOD_LOCK();
     if (g_lv2_instances == 0) {
         if (blood_dsp_v1_module_init() != BLOOD_OK || BLOOD_RT_LAST_TRAP_CODE() != 0) {
-            pthread_mutex_unlock(&g_lv2_mod_mutex);
+            LV2_MOD_UNLOCK();
             return NULL;
         }
     }
     ++g_lv2_instances;
-    pthread_mutex_unlock(&g_lv2_mod_mutex);
+    LV2_MOD_UNLOCK();
 
     BloodLv2Plugin *p = (BloodLv2Plugin *)calloc(1, sizeof(BloodLv2Plugin));
     if (!p) goto fail_dec;
@@ -218,9 +259,10 @@ static LV2_Handle lv2_instantiate(
     p->pmap = compute_port_map(pr);
     p->sample_rate = sample_rate;
     p->max_frames = BLOOD_LV2_DEFAULT_MAXF;
-    pthread_mutex_init(&p->shared_mutex, NULL);
-    atomic_init(&p->gui_midi_w, 0u);
-    atomic_init(&p->gui_midi_r, 0u);
+    LV2_MUTEX_INIT(&p->shared_mutex);
+    lv2_atomic_i_init(&p->fault_latched, 0);
+    lv2_atomic_u_init(&p->gui_midi_w, 0u);
+    lv2_atomic_u_init(&p->gui_midi_r, 0u);
     p->urid_atom_sequence    = map->map(map->handle, LV2_ATOM__Sequence);
     p->urid_atom_chunk       = map->map(map->handle, LV2_ATOM__Chunk);
     p->urid_atom_int         = map->map(map->handle, LV2_ATOM__Int);
@@ -259,9 +301,9 @@ fail_free:
     free(p->last_param_port);
     free(p);
 fail_dec:
-    pthread_mutex_lock(&g_lv2_mod_mutex);
+    LV2_MOD_LOCK();
     if (g_lv2_instances > 0 && --g_lv2_instances == 0) blood_dsp_v1_module_deinit();
-    pthread_mutex_unlock(&g_lv2_mod_mutex);
+    LV2_MOD_UNLOCK();
     return NULL;
 }
 
@@ -296,7 +338,7 @@ static void lv2_connect_port(LV2_Handle instance, uint32_t port, void *data_loca
 
 static void lv2_activate(LV2_Handle instance) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
-    if (!p || atomic_load_explicit(&p->fault_latched, memory_order_acquire) != 0) return;
+    if (!p || lv2_atomic_i_load(&p->fault_latched) != 0) return;
     blood_dsp_v1_reset(p->handles.audio_handle);
     p->have_port_baseline = false;
 }
@@ -307,13 +349,13 @@ static void lv2_cleanup(LV2_Handle instance) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
     blood_dsp_v1_destroy(&p->handles);
-    pthread_mutex_destroy(&p->shared_mutex);
+    LV2_MUTEX_DESTROY(&p->shared_mutex);
     free(p->param_ports);
     free(p->last_param_port);
     free(p);
-    pthread_mutex_lock(&g_lv2_mod_mutex);
+    LV2_MOD_LOCK();
     if (g_lv2_instances > 0 && --g_lv2_instances == 0) blood_dsp_v1_module_deinit();
-    pthread_mutex_unlock(&g_lv2_mod_mutex);
+    LV2_MOD_UNLOCK();
 }
 
 static void zero_lv2_outputs(BloodLv2Plugin *p, uint32_t n_samples) {
@@ -346,7 +388,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         p->events_out->body.pad = 0u;
     }
 
-    if (atomic_load_explicit(&p->fault_latched, memory_order_acquire) != 0) {
+    if (lv2_atomic_i_load(&p->fault_latched) != 0) {
         zero_lv2_outputs(p, sample_count);
         return;
     }
@@ -414,10 +456,10 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         }
     }
 
-    /* Drain lock-free MIDI from embedded LV2 CocoaUI keybed / buttons */
+    /* Drain lock-free MIDI from embedded LV2 UI keybed / buttons */
     {
-        uint32_t r = atomic_load_explicit(&p->gui_midi_r, memory_order_relaxed);
-        uint32_t w = atomic_load_explicit(&p->gui_midi_w, memory_order_acquire);
+        uint32_t r = lv2_atomic_u_load(&p->gui_midi_r);
+        uint32_t w = lv2_atomic_u_load(&p->gui_midi_w);
         while (r != w && ev_count < BLOOD_LV2_MAX_EVENTS) {
             uint32_t packed = p->gui_midi_ring[r & 63u];
             r++;
@@ -430,7 +472,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
             bev->midi_bytes[1] = (uint8_t)((packed >> 8u) & 0xFFu);
             bev->midi_bytes[2] = (uint8_t)((packed >> 16u) & 0xFFu);
         }
-        atomic_store_explicit(&p->gui_midi_r, r, memory_order_release);
+        lv2_atomic_u_store(&p->gui_midi_r, r);
     }
 
     uint32_t proc_flags = 0u;
@@ -526,7 +568,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
     blood_ftz_leave(ftz);
 
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc == BLOOD_TRAP_OR_FAULT) {
-        atomic_store_explicit(&p->fault_latched, 1, memory_order_release);
+        lv2_atomic_i_store(&p->fault_latched, 1);
         blood_dsp_v1_unstrand_after_trap(p->handles.audio_handle);
         zero_lv2_outputs(p, sample_count);
         return;
@@ -671,7 +713,7 @@ uint64_t blood_lv2_shared_handle(LV2_Handle instance) {
     return p ? p->handles.shared_handle : 0u;
 }
 
-pthread_mutex_t *blood_lv2_shared_mutex(LV2_Handle instance) {
+BloodLv2Mutex *blood_lv2_shared_mutex(LV2_Handle instance) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     return p ? &p->shared_mutex : NULL;
 }
@@ -689,10 +731,10 @@ const BloodPluginProfile *blood_lv2_profile(LV2_Handle instance) {
 void blood_lv2_push_gui_midi(LV2_Handle instance, uint8_t st, uint8_t d1, uint8_t d2) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
-    uint32_t w = atomic_load_explicit(&p->gui_midi_w, memory_order_relaxed);
-    uint32_t r = atomic_load_explicit(&p->gui_midi_r, memory_order_acquire);
+    uint32_t w = lv2_atomic_u_load(&p->gui_midi_w);
+    uint32_t r = lv2_atomic_u_load(&p->gui_midi_r);
     if ((w - r) < 64u) {
         p->gui_midi_ring[w & 63u] = (uint32_t)st | ((uint32_t)d1 << 8u) | ((uint32_t)d2 << 16u);
-        atomic_store_explicit(&p->gui_midi_w, w + 1u, memory_order_release);
+        lv2_atomic_u_store(&p->gui_midi_w, w + 1u);
     }
 }

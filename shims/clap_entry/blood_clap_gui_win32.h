@@ -67,6 +67,7 @@ bool blood_clap_gui_win_get_size(BloodClapGuiWin *gui, uint32_t *out_w, uint32_t
 bool blood_clap_gui_win_get_logical_size(BloodClapGuiWin *gui, uint32_t *out_w, uint32_t *out_h);
 bool blood_clap_gui_win_set_size(BloodClapGuiWin *gui, uint32_t w, uint32_t h);
 bool blood_clap_gui_win_set_parent(BloodClapGuiWin *gui, void *parent_hwnd);
+void *blood_clap_gui_win_get_hwnd(BloodClapGuiWin *gui);
 bool blood_clap_gui_win_show(BloodClapGuiWin *gui);
 bool blood_clap_gui_win_hide(BloodClapGuiWin *gui);
 

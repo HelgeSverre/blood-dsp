@@ -756,6 +756,10 @@ bool blood_clap_gui_win_set_parent(BloodClapGuiWin *g, void *parent_hwnd) {
     return true;
 }
 
+void *blood_clap_gui_win_get_hwnd(BloodClapGuiWin *g) {
+    return g ? static_cast<void *>(g->hwnd) : nullptr;
+}
+
 bool blood_clap_gui_win_show(BloodClapGuiWin *g) {
     if (!g || !g->hwnd) return false;
     ShowWindow(g->hwnd, SW_SHOW);

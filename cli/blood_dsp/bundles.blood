@@ -1666,7 +1666,6 @@ pub fn cmd_wclap(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
 
 priv fn default_bundle_formats_csv() -> str {
     if is_macos() { "clap,direct-vst3,direct-auv2,lv2,wasm,wam2,wclap,standalone" }
-    else if is_windows() { "clap,direct-vst3,wasm,wam2,wclap,standalone" }
     else { "clap,direct-vst3,lv2,wasm,wam2,wclap,standalone" }
 }
 
@@ -2087,36 +2086,74 @@ priv fn run_bundle_in_work(
             produced.push(path_join(out_dir, "${name}.component"))
         }
 
-        // ---- LV2 ----
+        // ---- LV2 (macOS CocoaUI / Linux X11UI / Windows WindowsUI) ----
         if has_fmt(fmts, "lv2") {
             let lv2_inc = match find_lv2_include_dir() {
                 .Some(d) => d
-                .None => { std.sys.Stdio.eprintln("ERROR: LV2 headers not found (install lv2 / lv2-dev)"); return 1i32 }
+                .None => { std.sys.Stdio.eprintln("ERROR: LV2 headers not found (install lv2 / lv2-dev or ensure shims/vendor/lv2/include exists)"); return 1i32 }
             }
             let lv2_bundle = path_join(out_dir, "${name}.lv2")
             std.sys.Fs.make_dir_all(lv2_bundle)?
-            let ext = if is_macos() { "dylib" } else { "so" }
+            let ext = if is_macos() { "dylib" } else if is_windows() { "dll" } else { "so" }
             let dylib_nm = "${slug}.${ext}"
-            let ui_nm = if use_gui && !is_windows() { "${slug}_ui.${ext}" } else { "" }
+            let ui_nm = if use_gui { "${slug}_ui.${ext}" } else { "" }
             write_lv2_ttls_from_file(m.path, lv2_bundle, dylib_nm, ui_nm)?
             let dsp_out = path_join(lv2_bundle, dylib_nm)
-            let a = Vec.new<str>()
-            a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
-            a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
-            a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
-            if is_macos() { a.push("-dynamiclib") } else { a.push("-shared"); a.push("-fPIC") }
-            a.push("-I"); a.push(lv2_inc.clone()); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
-            a.push(path_join(sdk_root, "shims/lv2/lv2_adapter.c")); a.push(core_lib.clone())
-            if is_macos() { a.push("-Wl,-exported_symbol,_lv2_descriptor") }
-            else { a.push("-lpthread"); a.push("-lm"); a.push("-ldl") }
-            a.push("-o"); a.push(dsp_out.clone())
-            let rcl = run_inherit(blood_cc, a.view_of(), "", .None)
-            if rcl != 0i32 { return rcl }
-            let _ = codesign_macos(dsp_out, "")
+
+            if is_windows() {
+                let (win_cc, is_msvc) = find_win_compiler(blood_cc)
+                let hdr_c = c_hdr_macro(profile_hdr)
+                if is_msvc {
+                    let dsp_obj = path_join(work, "lv2_adapter.obj")
+                    let c_cmd = Vec.new<str>()
+                    c_cmd.push("/nologo"); c_cmd.push("/c"); c_cmd.push("/MD"); c_cmd.push("/std:c11"); c_cmd.push("/O2"); c_cmd.push("/W3"); c_cmd.push("/WX")
+                    c_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                    c_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                    c_cmd.push("/I"); c_cmd.push(lv2_inc.clone())
+                    c_cmd.push("/I"); c_cmd.push(path_join(sdk_root, "shims/include"))
+                    c_cmd.push(path_join(sdk_root, "shims/lv2/lv2_adapter.c"))
+                    c_cmd.push("/Fo:${dsp_obj}")
+                    let rc0 = run_inherit(win_cc, c_cmd.view_of(), "", .None)
+                    if rc0 != 0i32 { return rc0 }
+                    let l_cmd = Vec.new<str>(); l_cmd.push("/nologo"); l_cmd.push("/MD"); l_cmd.push("/LD")
+                    l_cmd.push(dsp_obj); l_cmd.push(core_lib.clone())
+                    push_win_blood_rt_libs_msvc(mut l_cmd)
+                    l_cmd.push("/Fe:${dsp_out}")
+                    l_cmd.push("/link"); l_cmd.push("/IMPLIB:${path_join(work, "${slug}_lv2.lib")}")
+                    let rcl = run_inherit(win_cc, l_cmd.view_of(), "", .None)
+                    if rcl != 0i32 { return rcl }
+                } else {
+                    let a = Vec.new<str>()
+                    a.push("-std=c11"); a.push("-O2"); a.push("-fms-runtime-lib=dll"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror"); a.push("-shared")
+                    a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                    a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                    a.push("-I"); a.push(lv2_inc.clone()); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                    a.push(path_join(sdk_root, "shims/lv2/lv2_adapter.c")); a.push(core_lib.clone())
+                    push_win_blood_rt_libs_clang(mut a)
+                    a.push("-o"); a.push(dsp_out.clone())
+                    let rcl = run_inherit(win_cc, a.view_of(), "", .None)
+                    if rcl != 0i32 { return rcl }
+                }
+            } else {
+                let a = Vec.new<str>()
+                a.push("-std=c11"); a.push("-O2"); a.push("-Wall"); a.push("-Wextra"); a.push("-Werror")
+                a.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                a.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                if is_macos() { a.push("-dynamiclib") } else { a.push("-shared"); a.push("-fPIC") }
+                a.push("-I"); a.push(lv2_inc.clone()); a.push("-I"); a.push(path_join(sdk_root, "shims/include"))
+                a.push(path_join(sdk_root, "shims/lv2/lv2_adapter.c")); a.push(core_lib.clone())
+                if is_macos() { a.push("-Wl,-exported_symbol,_lv2_descriptor") }
+                else { a.push("-lpthread"); a.push("-lm"); a.push("-ldl") }
+                a.push("-o"); a.push(dsp_out.clone())
+                let rcl = run_inherit(blood_cc, a.view_of(), "", .None)
+                if rcl != 0i32 { return rcl }
+                let _ = codesign_macos(dsp_out, "")
+            }
 
             if !ui_nm.is_empty() {
                 let (fonts_hdr, assets_hdr) = emit_gui_headers_cached(sdk_root, work, m.path)?
-                let key_def = if staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key") { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" }
+                let has_key = staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+                let key_def = if has_key { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" }
                 let ui_out = path_join(lv2_bundle, ui_nm)
                 if is_macos() {
                     let (mac_in, mtl_in, _) = mac_cached_ui_inputs(sdk_root, blood_cc, work, fonts_hdr, assets_hdr, false)
@@ -2141,6 +2178,68 @@ priv fn run_bundle_in_work(
                     let rcu = run_inherit(blood_cc, ua.view_of(), "", .None)
                     if rcu != 0i32 { return rcu }
                     let _ = codesign_macos(ui_out, "")
+                } else if is_windows() {
+                    let (win_cc, is_msvc) = find_win_compiler(blood_cc)
+                    let hdr_c = c_hdr_macro(profile_hdr)
+                    let ui_in = win_cached_ui_input(sdk_root, win_cc, is_msvc, work, fonts_hdr, assets_hdr)
+                    if is_msvc {
+                        let gui_obj = path_join(work, "lv2_clap_gui_win32.obj")
+                        let g_cmd = Vec.new<str>()
+                        g_cmd.push("/nologo"); g_cmd.push("/c"); g_cmd.push("/MD"); g_cmd.push("/std:c++17"); g_cmd.push("/O2"); g_cmd.push("/W3"); g_cmd.push("/WX"); g_cmd.push("/EHsc")
+                        g_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                        g_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                        if has_key { g_cmd.push("/DBLOOD_UI_KEY_INPUT=1") }
+                        g_cmd.push("/I"); g_cmd.push(path_parent(fonts_hdr))
+                        g_cmd.push("/I"); g_cmd.push(work.clone())
+                        g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/include"))
+                        g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/ui_native"))
+                        g_cmd.push("/I"); g_cmd.push(path_join(sdk_root, "shims/clap_entry"))
+                        g_cmd.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                        g_cmd.push("/Fo:${gui_obj}")
+                        let rcg = run_inherit(win_cc, g_cmd.view_of(), "", .None)
+                        if rcg != 0i32 { return rcg }
+
+                        let lv2ui_obj = path_join(work, "lv2_ui_win32.obj")
+                        let u_cmd = Vec.new<str>()
+                        u_cmd.push("/nologo"); u_cmd.push("/c"); u_cmd.push("/MD"); u_cmd.push("/std:c++17"); u_cmd.push("/O2"); u_cmd.push("/W3"); u_cmd.push("/WX"); u_cmd.push("/EHsc")
+                        u_cmd.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                        u_cmd.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                        u_cmd.push("/I"); u_cmd.push(lv2_inc.clone())
+                        u_cmd.push("/I"); u_cmd.push(path_join(sdk_root, "shims/include"))
+                        u_cmd.push("/I"); u_cmd.push(path_join(sdk_root, "shims/clap_entry"))
+                        u_cmd.push(path_join(sdk_root, "shims/lv2/lv2_ui_win32.cpp"))
+                        u_cmd.push("/Fo:${lv2ui_obj}")
+                        let rcu0 = run_inherit(win_cc, u_cmd.view_of(), "", .None)
+                        if rcu0 != 0i32 { return rcu0 }
+
+                        let l_cmd = Vec.new<str>(); l_cmd.push("/nologo"); l_cmd.push("/MD"); l_cmd.push("/LD")
+                        l_cmd.push(lv2ui_obj); l_cmd.push(gui_obj); l_cmd.push(ui_in); l_cmd.push(core_lib.clone())
+                        push_win_blood_rt_libs_msvc(mut l_cmd)
+                        l_cmd.push("user32.lib"); l_cmd.push("gdi32.lib"); l_cmd.push("d2d1.lib")
+                        l_cmd.push("dwrite.lib"); l_cmd.push("ole32.lib"); l_cmd.push("windowscodecs.lib")
+                        l_cmd.push("/Fe:${ui_out}")
+                        l_cmd.push("/link"); l_cmd.push("/IMPLIB:${path_join(work, "${slug}_lv2_ui.lib")}")
+                        let rcu = run_inherit(win_cc, l_cmd.view_of(), "", .None)
+                        if rcu != 0i32 { return rcu }
+                    } else {
+                        let ua = Vec.new<str>()
+                        ua.push("-O2"); ua.push("-fms-runtime-lib=dll"); ua.push("-Wall"); ua.push("-Wextra"); ua.push("-Werror"); ua.push("-shared")
+                        ua.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                        ua.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                        if has_key { ua.push("-DBLOOD_UI_KEY_INPUT=1") }
+                        ua.push("-I"); ua.push(lv2_inc); ua.push("-I"); ua.push(path_parent(fonts_hdr)); ua.push("-I"); ua.push(work.clone())
+                        ua.push("-I"); ua.push(path_join(sdk_root, "shims/include"))
+                        ua.push("-I"); ua.push(path_join(sdk_root, "shims/ui_native"))
+                        ua.push("-I"); ua.push(path_join(sdk_root, "shims/clap_entry"))
+                        ua.push(path_join(sdk_root, "shims/lv2/lv2_ui_win32.cpp"))
+                        ua.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                        ua.push(ui_in); ua.push(core_lib.clone())
+                        push_win_blood_rt_libs_clang(mut ua)
+                        ua.push("-luser32"); ua.push("-lgdi32"); ua.push("-ld2d1"); ua.push("-ldwrite"); ua.push("-lole32"); ua.push("-lwindowscodecs")
+                        ua.push("-o"); ua.push(ui_out.clone())
+                        let rcu = run_inherit(win_cc, ua.view_of(), "", .None)
+                        if rcu != 0i32 { return rcu }
+                    }
                 } else {
                     let pkgs: [str; 3] = ["x11", "cairo", "pangocairo"]
                     let cf = pkg_config_words("--cflags", pkgs)
