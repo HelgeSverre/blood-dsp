@@ -31,7 +31,6 @@
 #include <lv2/urid/urid.h>
 
 #include <cmath>
-#include <cstdbool>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
