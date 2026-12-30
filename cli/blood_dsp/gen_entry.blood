@@ -98,6 +98,10 @@ pub struct PluginInspection {
     pub audio_has_pop_midi_out: bool
     pub audio_has_tick_midi: bool
     pub audio_has_process_stereo: bool
+    /// `process_stereo_sc(in_l, in_r, sc_l, sc_r)` is present and the manifest has a sidechain input bus.
+    pub audio_has_process_stereo_sc: bool
+    /// Index of the sidechain bus in `in_buses` (meaningful only with `audio_has_process_stereo_sc`).
+    pub sidechain_bus_index: u64
     pub audio_has_render_stereo: bool
     pub audio_has_process_sample: bool
     pub audio_process_sample_mut: bool
@@ -763,6 +767,36 @@ priv fn ge_sum_bus_channels(p0: std.json.Cursor, key: str) -> (u64, u32) {
     (bus_count, ch_sum)
 }
 
+/// Index in `in_buses` of the first sidechain bus: `"is_sidechain": true`, or a symbol of `sc` or
+/// containing `sidechain` (the same inference `gen-meta` applies). Bus 0 is always the main input.
+priv fn ge_sidechain_bus_index(p0: std.json.Cursor) -> Option<u64> {
+    let opt = try { p0.opt_field("in_buses")? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(arr) => {
+            let cur = arr
+            let idx = 0u64
+            while true {
+                let nxt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match nxt {
+                    .Some(el) => {
+                        if idx > 0u64 {
+                            let sym = to_lower_ascii(j_str(el, "symbol", ""))
+                            let nm = to_lower_ascii(j_str(el, "name", ""))
+                            if j_bool(el, "is_sidechain", false) || sym == "sc" || sym.contains("sidechain") || nm.contains("sidechain") {
+                                return .Some(idx)
+                            }
+                        }
+                        idx = idx + 1u64
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
 /// Parses `"gui"` field on `p0`: returns `(gui_truthy, has_wh, width, height)`.
 priv fn ge_parse_gui_field(p0: std.json.Cursor) -> (bool, bool, u32, u32) {
     let opt = try { p0.opt_field("gui")? } catch { std.json.Bad { .. } => .None }
@@ -1087,6 +1121,15 @@ pub fn inspect_plugin_crate(
     let audio_has_pop_midi_out = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.pop_midi_out") { .Some(_) => true, .None => false }
     let audio_has_tick_midi = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.tick_midi") { .Some(_) => true, .None => false }
     let audio_has_process_stereo = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.process_stereo") { .Some(_) => true, .None => false }
+    let sc_hook = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.process_stereo_sc") { .Some(_) => true, .None => false }
+    let sidechain_bus_index = 0u64
+    let audio_has_process_stereo_sc = false
+    if sc_hook {
+        match ge_sidechain_bus_index(p0) {
+            .Some(ix) => { sidechain_bus_index = ix; audio_has_process_stereo_sc = true }
+            .None => {}
+        }
+    }
     let audio_has_render_stereo = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.render_stereo") { .Some(_) => true, .None => false }
     let audio_has_process_sample = false
     let audio_process_sample_mut = false
@@ -1215,6 +1258,8 @@ pub fn inspect_plugin_crate(
         audio_has_pop_midi_out: audio_has_pop_midi_out
         audio_has_tick_midi: audio_has_tick_midi
         audio_has_process_stereo: audio_has_process_stereo
+        audio_has_process_stereo_sc: audio_has_process_stereo_sc
+        sidechain_bus_index: sidechain_bus_index
         audio_has_render_stereo: audio_has_render_stereo
         audio_has_process_sample: audio_has_process_sample
         audio_process_sample_mut: audio_process_sample_mut
@@ -2046,6 +2091,21 @@ priv fn ge_render_process_body(mut b: std.bytes.Bytes, info: view PluginInspecti
         ge_ln(mut b, "                    }")
         ge_ln(mut b, "                }")
         ge_ln(mut b, "            }")
+        if info.audio_has_process_stereo_sc {
+            // Sidechain bus: unconnected (absent, null or zero channels) reads as silence; mono feeds both sides.
+            let sc_ix = info.sidechain_bus_index
+            ge_ln(mut b, "            let sc_ch0 = std.ffi.Ptr.null<f32>()")
+            ge_ln(mut b, "            let sc_ch1 = std.ffi.Ptr.null<f32>()")
+            ge_ln(mut b, "            if proc.audio_input_count > ${sc_ix}u32 && !std.ffi.Ptr.is_null(proc.audio_inputs) {")
+            ge_ln(mut b, "                let sc_bus = std.ffi.Ptr.read_at(proc.audio_inputs, ${sc_ix}u64)")
+            ge_ln(mut b, "                if !std.ffi.Ptr.is_null(sc_bus.in_f32) && sc_bus.channel_count > 0u32 {")
+            ge_ln(mut b, "                    sc_ch0 = std.ffi.Ptr.read_at(sc_bus.in_f32, 0u64).ptr")
+            ge_ln(mut b, "                    if sc_bus.channel_count > 1u32 {")
+            ge_ln(mut b, "                        sc_ch1 = std.ffi.Ptr.read_at(sc_bus.in_f32, 1u64).ptr")
+            ge_ln(mut b, "                    }")
+            ge_ln(mut b, "                }")
+            ge_ln(mut b, "            }")
+        }
         ge_ln(mut b, "            let out_addrs = [std.ffi.MutPtr.raw(out_ch0), std.ffi.MutPtr.raw(out_ch1)]")
         ge_ln(mut b, "            if blood_dsp_core.buffers.has_overlapping_outputs(out_addrs, n, 4u64) {")
         ge_ln(mut b, "                return blood_dsp_cabi.abi.BLOOD_ERR_OVERLAP_OUT")
@@ -2082,7 +2142,11 @@ priv fn ge_render_process_body(mut b: std.bytes.Bytes, info: view PluginInspecti
             ge_ln(mut b, "                let x0 = if !std.ffi.Ptr.is_null(in_ch0) { std.ffi.Ptr.read_at(in_ch0, i) } else { 0.0f32 }")
             ge_ln(mut b, "                let x1 = if !std.ffi.Ptr.is_null(in_ch1) { std.ffi.Ptr.read_at(in_ch1, i) } else { x0 }")
         }
-        if info.audio_has_process_stereo {
+        if info.audio_has_process_stereo_sc {
+            ge_ln(mut b, "                let s0 = if !std.ffi.Ptr.is_null(sc_ch0) { std.ffi.Ptr.read_at(sc_ch0, i) } else { 0.0f32 }")
+            ge_ln(mut b, "                let s1 = if !std.ffi.Ptr.is_null(sc_ch1) { std.ffi.Ptr.read_at(sc_ch1, i) } else { s0 }")
+            ge_ln(mut b, "                let (y0, y1) = a.process_stereo_sc(x0, x1, s0, s1)")
+        } else if info.audio_has_process_stereo {
             ge_ln(mut b, "                let (y0, y1) = a.process_stereo(x0, x1)")
         } else if info.audio_has_process_sample {
             ge_ln(mut b, "                let y0 = a.process_sample(x0)")
