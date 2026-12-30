@@ -231,32 +231,28 @@ rm -rf "$HOST_APP"
 mkdir -p "$HOST_APP/PlugIns"
 cp -R "$APPEX_DIR" "$HOST_APP/PlugIns/${NAME}.appex"
 
-HOST_SRC="$GEN_DIR/${SLUG}_ios_host.m"
-cat > "$HOST_SRC" <<'OBJC'
-#import <UIKit/UIKit.h>
+HOST_META="$(python3 - "$MANIFEST" "$SUBTYPE_OVERRIDE" <<'PY'
+import json, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+p0 = m["plugins"][0] if "plugins" in m else m
+au_type = p0.get("auv2_type", "aufx")
+au_subt = sys.argv[2] if sys.argv[2] else p0.get("auv2_subt", "Blds")
+au_manu = p0.get("auv2_manufacturer", m.get("auv2_manufacturer", "BlDs"))
+print(f"{au_type}|{au_subt}|{au_manu}")
+PY
+)"
+IFS='|' read -r HOST_AU_TYPE HOST_AU_SUBT HOST_AU_MANU <<< "$HOST_META"
 
-@interface BloodAuv3HostAppDelegate : UIResponder <UIApplicationDelegate>
-@property (nonatomic, strong) UIWindow *window;
-@end
-
-@implementation BloodAuv3HostAppDelegate
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)application;
-    (void)launchOptions;
-    return YES;
-}
-@end
-
-int main(int argc, char *argv[]) {
-    @autoreleasepool {
-        return UIApplicationMain(argc, argv, nil, NSStringFromClass([BloodAuv3HostAppDelegate class]));
-    }
-}
-OBJC
-
-xcrun --sdk "$SDK" clang -fobjc-arc -O2 -Wall -Wextra -Werror \
+xcrun --sdk "$SDK" clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -arch arm64 "$VERSION_MIN_FLAG" -isysroot "$SDK_PATH" \
-  "$HOST_SRC" -framework UIKit -framework Foundation \
+  -DBLOOD_AUV3_HOST_NAME="\"${NAME}\"" \
+  -DBLOOD_AUV3_HOST_TYPE_STR="\"${HOST_AU_TYPE}\"" \
+  -DBLOOD_AUV3_HOST_SUBT_STR="\"${HOST_AU_SUBT}\"" \
+  -DBLOOD_AUV3_HOST_MANU_STR="\"${HOST_AU_MANU}\"" \
+  "$REPO_ROOT/shims/auv3/BloodAuv3HostApp_iOS.mm" \
+  -framework UIKit -framework Foundation -framework AVFoundation \
+  -framework AudioToolbox -framework CoreAudioKit \
   -o "$HOST_APP/${NAME}iOSHost"
 
 python3 - "$MANIFEST" "$HOST_APP/Info.plist" "$NAME" "$MIN_IOS" "$SUPPORTED_PLATFORM" "$DT_PLATFORM_NAME" <<'PY'
