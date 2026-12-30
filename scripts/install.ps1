@@ -1,8 +1,9 @@
 # Blood DSP CLI and SDK Installer for Windows (PowerShell 5.1 / 7+)
 #
-# Installs the `blood-dsp` CLI, C/C++/JS format shims, and Blood SDK packages
-# into `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp") and places a
-# `blood-dsp.cmd` launcher into `$env:BLOOD_DSP_BIN` (default: "$HOME\.local\bin").
+# Installs the pure-Blood `blood-dsp` CLI, C/C++/JS format shims, and Blood SDK packages
+# into `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp"), compiles the native
+# `blood-dsp.exe` binary with Blood 0.0.26 (zero Python required!), and installs it into
+# `$env:BLOOD_DSP_BIN` (default: "$HOME\.local\bin").
 #
 # Usage:
 #   irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
@@ -27,19 +28,26 @@ if (-not $BinDir)  { $BinDir  = if ($env:BLOOD_DSP_BIN)  { $env:BLOOD_DSP_BIN } 
 
 if ($Uninstall) {
     if (Test-Path $HomeDir) { Remove-Item -Recurse -Force $HomeDir }
-    $cmdPath = Join-Path $BinDir "blood-dsp.cmd"
-    if (Test-Path $cmdPath) { Remove-Item -Force $cmdPath }
-    Write-Host "[OK] Uninstalled Blood DSP from $HomeDir and $cmdPath"
+    foreach ($f in @("blood-dsp.exe", "blood-dsp.cmd")) {
+        $p = Join-Path $BinDir $f
+        if (Test-Path $p) { Remove-Item -Force $p }
+    }
+    Write-Host "[OK] Uninstalled Blood DSP from $HomeDir and $BinDir"
     exit 0
 }
 
-$pyExe = $null
-foreach ($cand in @("python", "python3", "py")) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) { $pyExe = $cand; break }
+$bloodCmd = Get-Command blood -ErrorAction SilentlyContinue
+$bloodExe = if ($bloodCmd) { $bloodCmd.Source } else { $null }
+if (-not $bloodExe) {
+    foreach ($cand in @(
+        (Join-Path $userHome ".blood\bin\blood.exe"),
+        (Join-Path $userHome ".local\bin\blood.exe")
+    )) {
+        if (Test-Path $cand) { $bloodExe = $cand; break }
+    }
 }
-if (-not $pyExe) {
-    Write-Error "Python 3 not found in PATH. Install Python 3 (e.g. 'winget install Python.Python.3.12') and retry."
+if (-not $bloodExe) {
+    Write-Error "Blood compiler ('blood.exe' 0.0.26) not found in PATH. Install Blood first: https://github.com/anomalyco/blood"
     exit 1
 }
 
@@ -69,8 +77,8 @@ try {
 
     Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
     $srcDir = Get-ChildItem -Path $tmpDir -Directory | Select-Object -First 1
-    if (-not $srcDir -or -not (Test-Path (Join-Path $srcDir.FullName "tools\blood_dsp_cli.py"))) {
-        throw "Downloaded archive did not contain tools\blood_dsp_cli.py"
+    if (-not $srcDir -or -not (Test-Path (Join-Path $srcDir.FullName "cli\blood_dsp\package.blood"))) {
+        throw "Downloaded archive did not contain cli\blood_dsp\package.blood"
     }
 
     $sdkDir   = Join-Path $HomeDir "sdk"
@@ -78,7 +86,7 @@ try {
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets"), $BinDir | Out-Null
 
-    foreach ($dir in @("tools", "shims", "scripts", "packages")) {
+    foreach ($dir in @("cli", "shims", "scripts", "packages")) {
         Copy-Item -Recurse -Force (Join-Path $srcDir.FullName $dir) (Join-Path $stageDir $dir)
     }
     $fontsSrc = Join-Path $srcDir.FullName "assets\fonts"
@@ -94,10 +102,24 @@ try {
     if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
     Move-Item -Force $stageDir $sdkDir
 
-    $pyCmd = if ($pyExe -eq "py") { "py -3" } else { $pyExe }
-    $launcherPath = Join-Path $BinDir "blood-dsp.cmd"
-    $launcherBody = "@echo off`r`nsetlocal`r`nset `"PYTHONUTF8=1`"`r`nif defined BLOOD_DSP_HOME (set `"_BDSP=%BLOOD_DSP_HOME%`") else (set `"_BDSP=$HomeDir`")`r`n$pyCmd `"%_BDSP%\sdk\tools\blood_dsp_cli.py`" %*`r`n"
-    Set-Content -Path $launcherPath -Value $launcherBody -Encoding ASCII
+    Write-Host "[..] Compiling native pure-Blood 'blood-dsp.exe' CLI..."
+    $sdkBinDir = Join-Path $sdkDir "bin"
+    New-Item -ItemType Directory -Force -Path $sdkBinDir | Out-Null
+    $builtExe = Join-Path $sdkBinDir "blood-dsp.exe"
+    Push-Location (Join-Path $sdkDir "cli\blood_dsp")
+    try {
+        & $bloodExe build --release -o $builtExe
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to compile cli\blood_dsp with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+
+    $legacyCmd = Join-Path $BinDir "blood-dsp.cmd"
+    if (Test-Path $legacyCmd) { Remove-Item -Force $legacyCmd }
+    $installedExe = Join-Path $BinDir "blood-dsp.exe"
+    Copy-Item -Force $builtExe $installedExe
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $parts = if ($userPath) { $userPath.Split(";") } else { @() }
@@ -109,7 +131,7 @@ try {
     }
 
     Write-Host "[OK] Installed Blood DSP SDK ($Version) -> $sdkDir"
-    Write-Host "[OK] Installed CLI launcher            -> $launcherPath"
+    Write-Host "[OK] Installed native CLI binary       -> $installedExe"
     Write-Host ""
     Write-Host "Verify your toolchain:"
     Write-Host "  blood-dsp doctor"

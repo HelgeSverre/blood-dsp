@@ -19,7 +19,7 @@ default:
 
 # Build all 9 reference plugins & suites (CLAP, VST3, AUv2, LV2, Standalone) + wasm32 cores
 [group('build')]
-build: build-core
+build: build-core _ensure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/wrappers build/gen
@@ -37,24 +37,24 @@ build: build-core
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
       if [[ "$bname" != "Gain" ]]; then
-        python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+        build/bin/blood-dsp gen-meta --manifest "$manifest" \
           --emit-c-header "build/gen/${slug}_profile.h" \
           --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib" --lv2-ui-binary "${slug}_ui.dylib"
       else
-        python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+        build/bin/blood-dsp gen-meta --manifest "$manifest" \
           --emit-c-header "build/gen/${slug}_profile.h" \
           --emit-lv2 "output/${bname}.lv2" --lv2-binary "$dylib"
       fi
-      python3 tools/embed_assets.py "build/gen/assets/${slug}/blood_plugin_assets.h" "$manifest"
+      build/bin/blood-dsp embed-assets "build/gen/assets/${slug}/blood_plugin_assets.h" "$manifest"
     done
     bash scripts/fetch_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
     cmake -S shims/clap_wrapper -B build/wrappers/clap-wrapper -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build/wrappers/clap-wrapper --target blood_all_plugins
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
-      python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+      build/bin/blood-dsp gen-meta --manifest "$manifest" \
         --emit-presets "output/${bname}.clap/Contents/Resources/Presets"
     done
     for p in {{bundles}}; do
@@ -118,7 +118,7 @@ build-core: _preflight
 
 # Build Web bundles (WAM 2.0 + zero-import WCLAP32)
 [group('build')]
-build-web: build-core
+build-web: build-core _ensure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/gen output/wam2 output/wclap
@@ -135,16 +135,16 @@ build-web: build-core
     )
     for spec in "${web_specs[@]}"; do
       IFS=: read -r slug manifest wasm pkg pfx <<< "$spec"
-      python3 tools/gen_plugin_meta.py --manifest "$manifest" \
+      build/bin/blood-dsp gen-meta --manifest "$manifest" \
         --emit-c-header "build/gen/${slug}_profile.h" \
         --emit-wam2 output/wam2 --wasm "$wasm"
     done
-    bash shims/web/wclap/build_wclap.sh
+    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" build/bin/blood-dsp wclap
 
 # Package staged plugins into installers (pkg, dmg, or tarball)
 [group('build')]
-package installer="tarball" out="output/dist": build
-    python3 tools/package_release.py --installer "{{installer}}" --out-dir "{{out}}"
+package installer="tarball" out="output/dist": build _ensure-cli
+    build/bin/blood-dsp package --installer "{{installer}}" --out-dir "{{out}}"
 
 # Install all 9 Blood DSP bundles (CLAP, VST3, AUv2, LV2) into ~/Library/Audio/Plug-Ins/
 [group('build')]
@@ -199,6 +199,11 @@ standalone *args: _standalone-gain
 awakth *args: _standalone-awakth
     output/blood_dsp_awakth_standalone "$@"
 
+# Build and launch the POST PC-speaker synthesizer standalone app (text-mode setup-utility UI)
+[group('run')]
+post *args: _standalone-post
+    output/blood_dsp_post_standalone "$@"
+
 # Build and launch the JT-4000 / JT-4000M Micro Editor & Patch Librarian (CoreMIDI + CoreAudio + Retina UI)
 [group('run')]
 jt4000 *args: _standalone-jt4000
@@ -241,35 +246,35 @@ rack *args: _standalone-rack
 
 # Build only the Rack CLAP bundle (output/Rack.clap) without building the other plugins
 [group('build')]
-rack-clap: _preflight
+rack-clap: _preflight _ensure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/core build/gen build/wrappers output
     BLOOD_CC="{{blood_cc}}" blood build rack_entry --release --symbols --emit staticlib --rt-prefix bloodrack -o build/core/librack_core.a
-    python3 tools/gen_plugin_meta.py --manifest examples/rack/plugin.json --emit-c-header build/gen/rack_profile.h
-    python3 tools/embed_assets.py build/gen/assets/rack/blood_plugin_assets.h examples/rack/plugin.json
+    build/bin/blood-dsp gen-meta --manifest examples/rack/plugin.json --emit-c-header build/gen/rack_profile.h
+    build/bin/blood-dsp embed-assets build/gen/assets/rack/blood_plugin_assets.h examples/rack/plugin.json
     bash scripts/fetch_deps.sh
     bash scripts/apply_clap_wrapper_patches.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
     cmake -S shims/clap_wrapper -B build/wrappers/clap-wrapper -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build/wrappers/clap-wrapper --target blood_rack_clap
-    python3 tools/gen_plugin_meta.py --manifest examples/rack/plugin.json --emit-presets output/Rack.clap/Contents/Resources/Presets
+    build/bin/blood-dsp gen-meta --manifest examples/rack/plugin.json --emit-presets output/Rack.clap/Contents/Resources/Presets
     codesign --force --sign - --timestamp=none output/Rack.clap
 
 # Regenerate the Rack tables, registry, module stubs and plugin.json params from docs/design/rack/rack_catalogue.json
 [group('build')]
-rack-tables:
-    python3 tools/gen_rack_tables.py
+rack-tables: _ensure-cli
+    build/bin/blood-dsp rack-tables
 
 # Fail when the generated Rack files are out of date with the catalogue
 [group('check')]
-rack-tables-check:
-    python3 tools/gen_rack_tables.py --check
+rack-tables-check: _ensure-cli
+    build/bin/blood-dsp rack-tables --check
 
 # Serve the interactive WebAssembly Canvas2D + WebAudio + WebMIDI playground in your browser
 [group('run')]
-web-demo port="8787":
-    python3 tools/serve_web_demo.py --port "{{port}}"
+web-demo port="8787": _ensure-cli
+    build/bin/blood-dsp serve --port "{{port}}"
 
 # ── check ─────────────────────────────────────────────────────────────
 
@@ -280,8 +285,8 @@ check: _preflight
 
 # Run static RT safety linter on pure DSP packages
 [group('check')]
-lint:
-    python3 tools/lint_rt.py
+lint: _ensure-cli
+    build/bin/blood-dsp lint-rt
 
 # ── test ──────────────────────────────────────────────────────────────
 
@@ -385,11 +390,11 @@ _standalone-gain: _preflight
     codesign --force --sign - --timestamp=none output/blood_dsp_gain_standalone
 
 [private]
-_standalone-canvas pkg slug pfx title plugin_idx="0" audio_in="0" audio_out="2": _preflight
+_standalone-canvas pkg slug pfx title plugin_idx="0" audio_in="0" audio_out="2": _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    python3 tools/embed_assets.py "build/gen/assets/{{slug}}/blood_plugin_assets.h" "examples/{{slug}}/plugin.json"
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets "build/gen/assets/{{slug}}/blood_plugin_assets.h" "examples/{{slug}}/plugin.json"
     BLOOD_CC="{{blood_cc}}" blood build "{{pkg}}" --release --symbols --emit staticlib --rt-prefix "{{pfx}}" -o "build/core/lib{{slug}}_core.a"
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX={{pfx}} \
@@ -412,6 +417,25 @@ _standalone-awakth:
     just _standalone-canvas awakth_entry awakth bloodawkt "Awakth" 0 0 2
 
 [private]
+_standalone-post: _preflight _ensure-cli
+    mkdir -p build/core build/gen output
+    test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/post/blood_plugin_assets.h examples/post/plugin.json
+    BLOOD_CC="{{blood_cc}}" blood build post_entry --release --symbols --emit staticlib --rt-prefix bloodpost -o build/core/libpost_core.a
+    "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -DBLOOD_RT_PREFIX=bloodpost -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
+      -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX=0u \
+      -DBLOOD_STANDALONE_AUDIO_IN=0u -DBLOOD_STANDALONE_AUDIO_OUT=2u \
+      -DBLOOD_STANDALONE_TITLE="\"POST Setup Utility\"" \
+      -I build/gen/assets/post -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m build/core/libpost_core.a \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
+      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
+      -lpthread -lm -o output/blood_dsp_post_standalone
+    codesign --force --sign - --timestamp=none output/blood_dsp_post_standalone
+
+[private]
 _standalone-reverberb:
     just _standalone-canvas reverberb_entry reverberb bloodrvrb "Reverberb — KA-DOOOOM Plate" 0 2 2
 
@@ -424,11 +448,11 @@ _standalone-spectral:
     just _standalone-canvas spectral_afterimage_entry spectral_afterimage bloodspaf "Spectral Afterimage" 0 2 2
 
 [private]
-_standalone-bloody: _preflight
+_standalone-bloody: _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    python3 tools/embed_assets.py build/gen/assets/bloody/blood_plugin_assets.h examples/bloody/plugin.json
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/bloody/blood_plugin_assets.h examples/bloody/plugin.json
     BLOOD_CC="{{blood_cc}}" blood build bloody_entry --release --symbols --emit staticlib --rt-prefix bloodbdy -o build/core/libbloody_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodbdy -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
@@ -443,11 +467,11 @@ _standalone-bloody: _preflight
     codesign --force --sign - --timestamp=none output/blood_dsp_bloody_standalone
 
 [private]
-_standalone-rack: _preflight
+_standalone-rack: _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    python3 tools/embed_assets.py build/gen/assets/rack/blood_plugin_assets.h examples/rack/plugin.json
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/rack/blood_plugin_assets.h examples/rack/plugin.json
     BLOOD_CC="{{blood_cc}}" blood build rack_entry --release --symbols --emit staticlib --rt-prefix bloodrack -o build/core/librack_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodrack -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_UI_KEY_INPUT=1 \
@@ -462,11 +486,11 @@ _standalone-rack: _preflight
     codesign --force --sign - --timestamp=none output/blood_dsp_rack_standalone
 
 [private]
-_standalone-pathogen-fx: _preflight
+_standalone-pathogen-fx: _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    python3 tools/embed_assets.py build/gen/assets/pathogen_suite/blood_plugin_assets.h examples/pathogen_suite_entry/plugin.json
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/pathogen_suite/blood_plugin_assets.h examples/pathogen_suite_entry/plugin.json
     BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols --emit staticlib --rt-prefix bloodptgn -o build/core/libpathogen_suite_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_STANDALONE_AUDIO=1 \
@@ -480,11 +504,11 @@ _standalone-pathogen-fx: _preflight
     codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_fx_standalone
 
 [private]
-_standalone-pathogen-arp: _preflight
+_standalone-pathogen-arp: _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    python3 tools/embed_assets.py build/gen/assets/pathogen_suite/blood_plugin_assets.h examples/pathogen_suite_entry/plugin.json
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/pathogen_suite/blood_plugin_assets.h examples/pathogen_suite_entry/plugin.json
     BLOOD_CC="{{blood_cc}}" blood build pathogen_suite_entry --release --symbols --emit staticlib --rt-prefix bloodptgn -o build/core/libpathogen_suite_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodptgn -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 -DBLOOD_STANDALONE_AUDIO=1 \
@@ -498,27 +522,52 @@ _standalone-pathogen-arp: _preflight
     codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_arp_standalone
 
 [private]
-_standalone-jt4000: _preflight
+_ensure-cli: _preflight
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/bin
+    need_build=0
+    if [[ ! -x build/bin/blood-dsp ]]; then
+      need_build=1
+    else
+      for f in cli/blood_dsp/*.blood cli/blood_dsp/package.blood; do
+        if [[ "$f" -nt build/bin/blood-dsp ]]; then need_build=1; break; fi
+      done
+    fi
+    if [[ "$need_build" -eq 1 ]]; then
+      (cd cli/blood_dsp && BLOOD_CC="{{blood_cc}}" blood build --release -o ../../build/bin/blood-dsp)
+    fi
+
+[private]
+_standalone-jt4000: _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
-    python3 tools/embed_fonts.py build/gen/blood_default_fonts.h
-    python3 tools/embed_assets.py build/gen/assets/jt4000_editor/blood_plugin_assets.h examples/jt4000_editor/plugin.json
+    build/bin/blood-dsp embed-fonts build/gen/blood_default_fonts.h
+    build/bin/blood-dsp embed-assets build/gen/assets/jt4000_editor/blood_plugin_assets.h examples/jt4000_editor/plugin.json
+    build/bin/blood-dsp icons --manifest examples/jt4000_editor/plugin.json --header build/gen/assets/jt4000_editor/blood_plugin_icon.h
     BLOOD_CC="{{blood_cc}}" blood build jt4000_editor_entry --release --symbols --emit staticlib --rt-prefix bloodjt4k -o build/core/libjt4000_editor_core.a
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX=bloodjt4k \
       -DBLOOD_UI_CANVAS=1 \
       -DBLOOD_UI_METAL=1 \
       -DBLOOD_UI_KEY_INPUT=1 \
-      -DBLOOD_STANDALONE_AUDIO=1 \
       -DBLOOD_STANDALONE_HW_MIDI=1 \
       -DBLOOD_STANDALONE_TITLE="\"JT-4000 MICRO — Editor & Patch Librarian\"" \
-      -I build/gen/assets/jt4000_editor -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native -I shims/midi_hw \
+      -I build/gen/assets/jt4000_editor -I build/gen -I shims/include -I shims/ui_native -I shims/midi_hw \
       shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/midi_hw/blood_midi_hw_macos.m \
       shims/standalone/blood_standalone_gui_macos.m build/core/libjt4000_editor_core.a \
-      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
-      -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation -framework UniformTypeIdentifiers \
+      -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO \
+      -framework CoreMIDI -framework CoreFoundation -framework UniformTypeIdentifiers \
       -lpthread -lm -o output/blood_dsp_jt4000_editor_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_jt4000_editor_standalone
+    rm -rf output/JT4000Editor.app
+    build/bin/blood-dsp icons --manifest examples/jt4000_editor/plugin.json \
+      --macos-app output/JT4000Editor.app \
+      --binary output/blood_dsp_jt4000_editor_standalone \
+      --name JT4000Editor
+    chmod -R a+rX output/JT4000Editor.app
+    chmod 0755 output/JT4000Editor.app/Contents/MacOS/JT4000Editor
+    codesign --force --sign - --timestamp=none output/JT4000Editor.app
 
 [private]
 _preflight:
