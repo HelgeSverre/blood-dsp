@@ -1804,6 +1804,17 @@ BLOOD_VST3_EXPORT bool bundleExit(void)             { blood_dsp_v1_module_deinit
 BLOOD_VST3_EXPORT bool ModuleEntry(void *sharedLibraryHandle) { (void)sharedLibraryHandle; return blood_dsp_v1_module_init() == BLOOD_OK; }
 BLOOD_VST3_EXPORT bool ModuleExit(void)                       { blood_dsp_v1_module_deinit(); return true; }
 #elif defined(_WIN32)
-BLOOD_VST3_EXPORT bool InitDll(void) { return blood_dsp_v1_module_init() == BLOOD_OK; }
+static int g_vst3_win_pin_anchor = 0;
+BLOOD_VST3_EXPORT bool InitDll(void) {
+    /* Pin the DLL so host FreeLibrary() during plugin scanning cannot unmap
+     * Blood runtime TLS/FLS destructors before process exit. */
+    HMODULE self_mod = NULL;
+    GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCSTR)&g_vst3_win_pin_anchor,
+        &self_mod
+    );
+    return blood_dsp_v1_module_init() == BLOOD_OK;
+}
 BLOOD_VST3_EXPORT bool ExitDll(void) { blood_dsp_v1_module_deinit(); return true; }
 #endif

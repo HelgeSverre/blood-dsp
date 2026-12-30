@@ -2467,7 +2467,23 @@ static const clap_plugin_factory_t kFactory = {
     .create_plugin         = factory_create_plugin,
 };
 
+#if defined(_WIN32)
+static int g_clap_win_pin_anchor = 0;
+#endif
+
 bool CLAP_ABI blood_clap_entry_init(const char *plugin_path) {
+#if defined(_WIN32)
+    /* Pin the DLL so host FreeLibrary() during plugin scanning cannot unmap
+     * Blood runtime TLS/FLS destructors before process exit. */
+    {
+        HMODULE self_mod = NULL;
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            (LPCSTR)&g_clap_win_pin_anchor,
+            &self_mod
+        );
+    }
+#endif
     blood_shim_lock();
     if (plugin_path) blood_cstr_copy(g_plugin_path, sizeof(g_plugin_path), plugin_path);
     ensure_descriptors();
