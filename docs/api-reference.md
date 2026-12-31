@@ -197,7 +197,7 @@ Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](fram
 | :--- | :--- |
 | `build [--web]` | Builds all reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
 | `install` / `uninstall` | Installs/removes all reference bundles in `~/Library/Audio/Plug-Ins/` (when invoked without a path). |
-| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 15-plugin WebAssembly playground. |
+| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 16-plugin WebAssembly playground. |
 | `pages` | Builds the self-contained static GitHub Pages playground bundle (`--out-dir`, `--site-url`). |
 | `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for the reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
 | `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across the reference bundles (when invoked without a path). |

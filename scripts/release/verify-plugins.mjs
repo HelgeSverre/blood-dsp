@@ -105,6 +105,16 @@ async function uninstall() {
 }
 mkdirSync(verified);
 if (win) {
+  const suiteZip = join(assets, suiteFiles(target)[1]);
+  if (existsSync(suiteZip)) {
+    const suiteDir = join(root, "windows-suite");
+    mkdirSync(suiteDir, { recursive: true });
+    run(join(process.env.SystemRoot, "System32", "tar.exe"), "-xf", suiteZip, "-C", suiteDir);
+    assert.deepEqual(readdirSync(suiteDir).sort(), ["plugins"], suiteZip);
+    assert.deepEqual(readdirSync(join(suiteDir, "plugins")).sort(), names.slice().sort(), suiteZip);
+    for (const name of names) compare(join(build, name), join(suiteDir, "plugins", name));
+    console.log("PASS Windows suite ZIP", names.length);
+  }
   assert(
     process.env.RUNNER_ENVIRONMENT === "github-hosted",
     "Only run the system installer on a disposable hosted runner",

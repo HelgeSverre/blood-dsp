@@ -786,6 +786,7 @@ export class BloodCanvas2DHost {
     this.canvas.height = Math.round(this.logicalH * this._dpr);
     this.canvas.style.width  = `${this.logicalW}px`;
     this.canvas.style.height = `${this.logicalH}px`;
+    this.canvas.style.touchAction = "none";
     this.canvas.tabIndex = 0;
   }
 
@@ -1303,13 +1304,22 @@ export class BloodCanvas2DHost {
       }
     }, sig);
 
-    c.addEventListener("pointerup", (ev) => {
+    const endPointerDrag = (ev) => {
       if (!this._pointerDown) return;
       this._pointerDown = false;
       const { x, y } = this._coords(ev);
-      this.ex.blood_dsp_v1_gui_pointer(this.sharedHandle, BLOOD_PTR_UP, x, y, 0, this._mods(ev));
+      this.ex.blood_dsp_v1_gui_pointer(
+        this.sharedHandle,
+        BLOOD_PTR_UP,
+        Number.isFinite(x) ? x : 0,
+        Number.isFinite(y) ? y : 0,
+        0,
+        this._mods(ev)
+      );
       this._afterInteraction();
-    }, sig);
+    };
+    c.addEventListener("pointerup", endPointerDrag, sig);
+    c.addEventListener("pointercancel", endPointerDrag, sig);
 
     c.addEventListener("pointerleave", (ev) => {
       if (this._pointerDown) return;

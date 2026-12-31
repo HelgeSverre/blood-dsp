@@ -1,6 +1,6 @@
 # Framework Development Guide
 
-This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the 16-plugin reference portfolio.
+This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the reference portfolio (17 reference plugins across 16 bundles).
 
 *(If you are building your own audio plugin using Blood DSP, you do **not** need to clone this repository — follow the **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** instead.)*
 
@@ -37,7 +37,7 @@ Optional host conformance validators: `clap-validator`, `pluginval`, `lv2lint` (
 Run `just` (with no arguments) to print all categorized recipes:
 
 ```sh
-# Static RT-safety lint (25 pure packages), workspace typecheck, and all workspace release tests
+# Static RT-safety lint (26 pure packages), workspace typecheck, and all workspace release tests
 just lint && just check && just test
 
 # Sanitizers (ASan, TSan, UBSan) and Blood VM fuzzer

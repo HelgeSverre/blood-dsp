@@ -10,7 +10,7 @@ Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and m
 
 ## For Framework Contributors
 
-- **[Framework Development Guide](framework-development.md)** — Cloning the repository, `just` recipes, running the workspace tests & sanitizers, building and launching the 16 reference plugins + WebAssembly playground, multi-format validation, and release installer packaging.
+- **[Framework Development Guide](framework-development.md)** — Cloning the repository, `just` recipes, running the workspace tests & sanitizers, building and launching the 17 reference plugins across 16 bundles + WebAssembly playground, multi-format validation, and release installer packaging.
 - **[Portfolio Audio Quality & CPU Benchmark](reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample ITU-R BS.1770-4 LUFS, 4× Kaiser-Sinc True Peak, DC offset, T60, unity null, MIDI timing, 16-voice CPU %, and FTZ/DAZ safety report across the benchmarked reference plugins.
 
 ## Historical Plans & Primary-Source Research

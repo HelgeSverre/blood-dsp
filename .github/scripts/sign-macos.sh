@@ -24,17 +24,19 @@ while read -r path; do
 done < <(security list-keychains -d user)
 
 cleanup() {
-  security list-keychains -d user -s "${original[@]}" || true
+  security list-keychains -d user -s ${original[@]+"${original[@]}"} || true
   security delete-keychain "$APPLE_SIGNING_KEYCHAIN" 2>/dev/null || true
   rm -rf "$dir"
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 password="$(openssl rand -hex 32)"
 security create-keychain -p "$password" "$APPLE_SIGNING_KEYCHAIN"
 security set-keychain-settings -lut 7200 "$APPLE_SIGNING_KEYCHAIN"
 security unlock-keychain -p "$password" "$APPLE_SIGNING_KEYCHAIN"
-security list-keychains -d user -s "$APPLE_SIGNING_KEYCHAIN" "${original[@]}"
+security list-keychains -d user -s "$APPLE_SIGNING_KEYCHAIN" ${original[@]+"${original[@]}"}
 
 printf '%s' "$APPLE_APPLICATION_CERTIFICATE_BASE64" | base64 -D > "$dir/application.p12"
 printf '%s' "$APPLE_INSTALLER_CERTIFICATE_BASE64" | base64 -D > "$dir/installer.p12"
@@ -46,6 +48,7 @@ security import "$dir/installer.p12" -k "$APPLE_SIGNING_KEYCHAIN" -f pkcs12 \
   -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD" -T /usr/bin/productbuild -T /usr/bin/security
 unset APPLE_APPLICATION_CERTIFICATE_PASSWORD APPLE_INSTALLER_CERTIFICATE_PASSWORD
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$APPLE_SIGNING_KEYCHAIN" >/dev/null
+unset password
 xcrun notarytool store-credentials "$APPLE_NOTARY_PROFILE" --keychain "$APPLE_SIGNING_KEYCHAIN" \
   --key "$dir/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID"
 rm -f "$dir/application.p12" "$dir/installer.p12" "$dir/notary.p8"

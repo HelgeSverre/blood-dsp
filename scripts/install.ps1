@@ -84,12 +84,8 @@ if (-not $env:BLOOD_GIT) {
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-dsp-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
-$sdkDir = Join-Path $HomeDir "sdk"
-$stageDir = Join-Path $HomeDir (".sdk.staging." + [System.Guid]::NewGuid().ToString("N"))
-$backup = "$stageDir.previous"
-$builtExe = Join-Path $stageDir "bin\blood-dsp.exe"
-$installedExe = Join-Path $BinDir "blood-dsp.exe"
-$oldExe = "$installedExe.old"
+$stageDir = $null
+$extractDir = $null
 
 function Get-ReleaseAsset([string]$Name) {
     $dest = Join-Path $tmpDir $Name
@@ -103,17 +99,29 @@ function Get-ReleaseAsset([string]$Name) {
 
 try {
     New-Item -ItemType Directory -Force -Path $HomeDir, $BinDir | Out-Null
+    $HomeDir = (Resolve-Path $HomeDir).Path
+    $BinDir = (Resolve-Path $BinDir).Path
+
+    $sdkDir = Join-Path $HomeDir "sdk"
+    $stageDir = Join-Path $HomeDir (".sdk.staging." + [System.Guid]::NewGuid().ToString("N"))
+    $extractDir = "$stageDir.extract"
+    $backup = "$stageDir.previous"
+    $builtExe = Join-Path $stageDir "bin\blood-dsp.exe"
+    $installedExe = Join-Path $BinDir "blood-dsp.exe"
+    $oldExe = "$installedExe.old"
+
     if ($Version -match '^v[0-9]') {
         $asset = "blood-dsp-sdk-windows-x86_64.zip"
         $sumFile = Get-ReleaseAsset "SHA256SUMS.txt"
-        $line = @(Get-Content $sumFile | Where-Object { $_ -match "^[0-9a-f]{64}\s+$([regex]::Escape($asset))$" })
+        $line = @(Get-Content $sumFile | Where-Object { $_ -match "^[0-9a-fA-F]{64} [ *]$([regex]::Escape($asset))$" })
         if ($line.Count -ne 1) { throw "Missing or duplicate checksum for $asset" }
         $zip = Get-ReleaseAsset $asset
         if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash -ne $line[0].Substring(0, 64)) {
             throw "Checksum mismatch for $asset"
         }
-        Expand-Archive -Path $zip -DestinationPath $tmpDir -Force
-        Move-Item (Join-Path $tmpDir "sdk") $stageDir
+        New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+        Move-Item (Join-Path $extractDir "sdk") $stageDir
         if ((Get-Content (Join-Path $stageDir ".sdk-ref") -Raw).Trim() -cne $Version) {
             throw "Incorrect SDK ref for $Version"
         }
@@ -188,6 +196,7 @@ try {
     Write-Host "Verify your toolchain:"
     Write-Host "  blood-dsp doctor"
 } finally {
-    if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue }
+    if ($extractDir -and (Test-Path $extractDir)) { Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue }
+    if ($stageDir -and (Test-Path $stageDir)) { Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue }
     if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue }
 }

@@ -20,18 +20,22 @@ UNINSTALL=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version|--ref)
+      [ "$#" -ge 2 ] || { printf 'ERROR: %s requires a value\n' "$1" >&2; exit 2; }
       REF="$2"
       shift 2
       ;;
     --prefix|--home)
+      [ "$#" -ge 2 ] || { printf 'ERROR: %s requires a value\n' "$1" >&2; exit 2; }
       HOME_DIR="$2"
       shift 2
       ;;
     --bin-dir)
+      [ "$#" -ge 2 ] || { printf 'ERROR: %s requires a value\n' "$1" >&2; exit 2; }
       BIN_DIR="$2"
       shift 2
       ;;
     --repo)
+      [ "$#" -ge 2 ] || { printf 'ERROR: %s requires a value\n' "$1" >&2; exit 2; }
       REPO="$2"
       shift 2
       ;;
@@ -99,15 +103,22 @@ if [ -z "${BLOOD_CC:-}" ]; then
   export BLOOD_CC
 fi
 
+TMP_INSTALL=""
+STAGE_DIR=""
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/blood-dsp-install.XXXXXX")"
-cleanup() { rm -rf "$TMP_DIR"; }
+cleanup() {
+  rm -f "${TMP_INSTALL:-}"
+  if [ -n "${STAGE_DIR:-}" ]; then rm -rf "$STAGE_DIR"; fi
+  rm -rf "$TMP_DIR"
+}
 trap cleanup EXIT INT TERM
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-SDK_DIR="$HOME_DIR/sdk"
 mkdir -p "$HOME_DIR" "$BIN_DIR"
+HOME_DIR="$(cd "$HOME_DIR" && pwd)"
+BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+SDK_DIR="$HOME_DIR/sdk"
 STAGE_DIR="$(mktemp -d "$HOME_DIR/.sdk.staging.XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"; cleanup' EXIT INT TERM
 OUT_BIN="$STAGE_DIR/bin/blood-dsp"
 
 # The release gate supplies exactly the files about to be published.
@@ -134,7 +145,7 @@ case "$REF" in
     asset="blood-dsp-sdk-$os-$arch.tar.gz"
     get_asset SHA256SUMS.txt || fail "No checksums for $REF. Native releases start at v0.2.0."
     get_asset "$asset" || fail "Missing $asset for $REF"
-    expected=$(awk -v f="$asset" '$2 == f {print $1}' "$TMP_DIR/SHA256SUMS.txt")
+    expected=$(awk -v f="$asset" '{ sub(/\r$/, ""); name=$2; sub(/^\*/, "", name); if (name == f) print $1 }' "$TMP_DIR/SHA256SUMS.txt")
     [ -n "$expected" ] || fail "Missing checksum for $asset"
     if command -v shasum >/dev/null 2>&1; then
       actual=$(shasum -a 256 "$TMP_DIR/$asset" | awk '{print $1}')

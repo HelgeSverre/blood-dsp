@@ -8,7 +8,7 @@ labels=()
 slugs=()
 bundles=()
 echo "Blood DSP plugins for $HOME"
-while IFS=$'\t' read -r slug bundle label; do
+while IFS=$'\t' read -r slug bundle label || [[ -n $slug ]]; do
   slugs+=("$slug")
   bundles+=("$bundle")
   labels+=("$label")
@@ -26,24 +26,60 @@ esac
 
 # Resolve both lists before copying any files.
 selected=()
-for key in "${selection[@]:-all}"; do
+seen_selected=()
+has_selection=no
+for key in "${selection[@]}"; do
+  [[ -n $key ]] || continue
+  has_selection=yes
   found=no
   for i in "${!slugs[@]}"; do
     if [[ $key == all || $key == "$((i+1))" || $key == "${slugs[i]}" ]]; then
-      selected+=("$i")
+      if [[ -z ${seen_selected[i]:-} ]]; then
+        seen_selected[i]=1
+        selected+=("$i")
+      fi
       found=yes
     fi
   done
   if [[ $found == no ]]; then echo "Unknown plugin $key" >&2; exit 1; fi
 done
-if [[ ${formats[*]:-all} == all ]]; then formats=(clap vst3 lv2); fi
-if [[ ${formats[*]} == none ]]; then formats=(); fi
-for format in "${formats[@]}"; do
-  case "$format" in
-    clap|vst3|lv2) ;;
-    *) echo "Unknown format $format" >&2; exit 1 ;;
-  esac
+if [[ $has_selection == no ]]; then
+  for i in "${!slugs[@]}"; do
+    selected+=("$i")
+  done
+fi
+
+raw_formats=()
+for f in "${formats[@]}"; do
+  [[ -n $f ]] || continue
+  raw_formats+=("$f")
 done
+formats=()
+if [[ ${#raw_formats[@]} -eq 0 ]]; then
+  formats=(clap vst3 lv2)
+elif [[ ${#raw_formats[@]} -eq 1 && ${raw_formats[0]} == none ]]; then
+  formats=()
+else
+  for format in "${raw_formats[@]}"; do
+    case "$format" in
+      all)
+        for f in clap vst3 lv2; do
+          case " ${formats[*]} " in
+            *" $f "*) ;;
+            *) formats+=("$f") ;;
+          esac
+        done
+        ;;
+      clap|vst3|lv2)
+        case " ${formats[*]} " in
+          *" $format "*) ;;
+          *) formats+=("$format") ;;
+        esac
+        ;;
+      *) echo "Unknown format $format" >&2; exit 1 ;;
+    esac
+  done
+fi
 
 installed=0
 for i in "${selected[@]}"; do
@@ -51,6 +87,7 @@ for i in "${selected[@]}"; do
   bundle=${bundles[i]}
   for format in "${formats[@]}"; do
     mkdir -p "$HOME/.$format"
+    rm -rf "$HOME/.$format/$bundle.$format"
     cp -a "plugins/$bundle.$format" "$HOME/.$format/"
     echo "Installed ${labels[i]} ($format)"
     installed=1
@@ -61,7 +98,7 @@ for i in "${selected[@]}"; do
     share="$HOME/.local/share"
     mkdir -p "$bin" "$share/applications"
     cp -a "plugins/$exe" "$bin/"
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
       if [[ $line == Exec=* ]]; then
         printf 'Exec="%s"\n' "$bin/$exe"
       else

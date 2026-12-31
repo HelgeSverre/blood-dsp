@@ -50,6 +50,13 @@ function notarize(path, profile, signedCode) {
     ),
   );
   console.log(basename(path), result.id, result.status);
+  if (result.status !== "Accepted" && result.id) {
+    try {
+      console.error(read("xcrun", "notarytool", "log", result.id, ...auth));
+    } catch (err) {
+      console.error("Failed to fetch notarytool log for", result.id, err.message);
+    }
+  }
   assert.equal(result.status, "Accepted", "Check notarytool log for " + result.id);
   if (signedCode) {
     const log = JSON.parse(read("xcrun", "notarytool", "log", result.id, ...auth));

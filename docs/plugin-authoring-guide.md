@@ -2,7 +2,7 @@
 
 This guide covers building, testing, linting, and bundling your own audio plugin with **Blood DSP** — without cloning the Blood DSP repository.
 
-*(Looking to contribute to Blood DSP itself or build the 15 reference plugins? See the **[Framework Development Guide](framework-development.md)** instead.)*
+*(Looking to contribute to Blood DSP itself or build the 17 reference plugins across 16 bundles? See the **[Framework Development Guide](framework-development.md)** instead.)*
 
 ---
 
@@ -573,13 +573,13 @@ A monitor, a logger or a filter that should not alter what it watches declares o
 pub const MIDI_THRU: bool = true
 ```
 
-With it the generated entry copies every note-on, note-off, MIDI 1.0 message and SysEx message from the input list to the output list before any hook runs: the same event, in the same order, at the same sample offset. Note events keep their note id and float velocity, so a CLAP host gets back exactly what it sent. Note chokes, note expressions and MIDI 2.0 packets have no hook and pass as well. The plugin's hooks then only observe; nothing they do can delay or drop a message. `blood-dsp gen-entry` prints `midi_thru=on`.
+With it the generated entry copies every note-on, note-off, note choke, MIDI 1.0 message and SysEx message from the input list to the output list before any hook runs: the same event, in the same order, at the same sample offset. Note events keep their note id and float velocity, so a CLAP host gets back exactly what it sent. Note chokes pass through and notify `all_notes_off` or `on_midi1` (as Note Off or CC 123 All Notes Off); note expressions and MIDI 2.0 packets have no hook and pass as well. The plugin's hooks then only observe; nothing they do can delay or drop a message. `blood-dsp gen-entry` prints `midi_thru=const`.
 
 The hooks on the Audio struct (all optional, all run on the audio thread, all `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`):
 
 | Hook | Called for |
 | :--- | :--- |
-| `on_midi1(mut a, off: u32, status: u8, d1: u8, d2: u8)` | Every short message, including notes the host sent as note events. A note-off now carries its release velocity in `d2` (it was always 0 before) |
+| `on_midi1(mut a, off: u32, status: u8, d1: u8, d2: u8)` | Every short message, including notes the host sent as note events (and note chokes, as Note Off or CC 123 when `all_notes_off` is not defined). A note-off now carries its release velocity in `d2` (it was always 0 before) |
 | `on_sysex(mut a, off: u32, len: u32)` | A SysEx message of `len` bytes. Needs a field `pub sysex_in: Vec<u8>` on the Audio struct; the entry copies the first `sysex_in.len()` bytes into it before the call. Size the vector when the struct is built, never in the hook |
 | `on_thru_drop(mut a)` | A message could not be forwarded: the host's output list was full, or a SysEx did not fit its arena. Count it and show the count |
 
