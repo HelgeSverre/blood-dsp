@@ -7,10 +7,12 @@ import assert from "node:assert/strict";
 
 import { windowsSuite } from "./windows.mjs";
 import { macSuite } from "./macos.mjs";
+import { macSigning, signPayloads, notarizeInstaller } from "./sign-macos.mjs";
 import { catalog, download, payloads, target, version } from "./catalog.mjs";
 
 const win = process.platform === "win32",
   mac = process.platform === "darwin";
+const signing = process.argv.includes("--sign-macos") ? macSigning() : null;
 const exe = win ? ".exe" : "";
 const cli = resolve("build/bin/blood-dsp" + exe);
 const tag = "v" + version;
@@ -90,7 +92,15 @@ assert.deepEqual(
 );
 const files = payloads(process.platform);
 for (const { name } of files) assert(existsSync(join(bundles, name)), "missing " + name);
+if (process.argv.includes("--stage-only")) {
+  assert(
+    !signing && !process.argv.includes("--package-only"),
+    "Cannot stage and package separately in one invocation",
+  );
+  process.exit(0);
+}
 mkdirSync(assets);
+if (signing) signPayloads(root, files, cli, signing);
 for (const { slug } of catalog) {
   const entries = files.filter((f) => f.slug === slug).map((f) => f.name);
   const path = join(assets, download(slug, target));
@@ -120,7 +130,11 @@ cpSync(cli, join(sdk, "bin", "blood-dsp" + exe));
 writeFileSync(join(sdk, ".sdk-ref"), tag + "\n");
 archive(sdkName, root, ["sdk"]);
 const suite = [pluginName, version, target].join("-");
-if (mac) macSuite(root, join(assets, suite + ".pkg"));
+if (mac) {
+  const pkg = join(assets, suite + ".pkg");
+  macSuite(root, pkg, signing?.installer);
+  if (signing) notarizeInstaller(pkg, signing);
+}
 if (win) {
   windowsSuite(root, suite);
   archive(suite, root, ["plugins"]);
@@ -153,6 +167,7 @@ if (win) {
     pluginName,
     "--version",
     version,
+    ...(signing ? ["--sign-identity", signing.application] : []),
   );
   const installers = readdirSync(dest).filter((f) => f.endsWith("." + kind));
   assert.equal(installers.length, 1, "missing installer for " + kind);
@@ -177,7 +192,10 @@ if (win) {
       readFileSync(control, "utf8").trimEnd() + "\nDepends: " + deps.split("shlibs:Depends=")[1] + "\n",
     );
     run("dpkg-deb", "--build", "-Zgzip", "--root-owner-group", tree, output);
-  } else cpSync(input, output);
+  } else {
+    cpSync(input, output);
+    if (signing) notarizeInstaller(output, signing);
+  }
 }
 const sums = readdirSync(assets)
   .sort()

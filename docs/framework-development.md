@@ -126,6 +126,32 @@ On Linux, choose plugin numbers or IDs separated by commas, then formats such as
 
 The separate SDK archives and the developer installers in `scripts/install.sh` and `scripts/install.ps1` contain no prebuilt reference plugins. The Linux suite's `install.sh` is the menu for the downloaded plugins.
 
+### macOS release signing
+
+Version tags require signed and notarized macOS downloads. Windows setup and Windows plugins ship unsigned. A manual workflow run builds with ad hoc signatures on macOS unless you enable **Rehearse Apple signing and notarization**. Only select that option on a trusted ref.
+
+For a local signed build, start with a clean release directory and a freshly built `build/bin/blood-dsp`. Find the full Developer ID Application and Developer ID Installer names with `security find-identity -v`. Both identities must belong to the same team. Use a Keychain profile that works with `xcrun notarytool history --keychain-profile "$APPLE_NOTARY_PROFILE"`.
+
+```sh
+export APPLE_TEAM_ID='YOURTEAMID'
+export APPLE_APPLICATION_SIGNING_IDENTITY='Developer ID Application: Your Name (YOURTEAMID)'
+export APPLE_INSTALLER_SIGNING_IDENTITY='Developer ID Installer: Your Name (YOURTEAMID)'
+export APPLE_NOTARY_PROFILE='your-notary-profile'
+node scripts/release/build.mjs v0.2.0 --sign-macos
+```
+
+Replace the tag with the version in `cli/blood_dsp/package.blood`. The command signs the CLI in place and submits the compiled code to Apple. It checks Apple's tickets against the signed binaries, staples the plugin and app bundles, then builds the individual downloads and SDK. Loose LV2 libraries and the CLI use online tickets. The PKG and DMG each get a separate signature, notarization, stapled ticket and Gatekeeper assessment before checksums are calculated.
+
+On GitHub, configure these Actions settings before pushing a release tag.
+
+| Setting | Names |
+| --- | --- |
+| Variables | `APPLE_TEAM_ID`, `APPLE_APPLICATION_SIGNING_IDENTITY`, `APPLE_INSTALLER_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` |
+| Secrets for the two base64-encoded PKCS#12 exports and their passwords | `APPLE_APPLICATION_CERTIFICATE_BASE64`, `APPLE_APPLICATION_CERTIFICATE_PASSWORD`, `APPLE_INSTALLER_CERTIFICATE_BASE64`, `APPLE_INSTALLER_CERTIFICATE_PASSWORD` |
+| Secret for the base64-encoded App Store Connect team API key (.p8) | `APPLE_NOTARY_KEY_BASE64` |
+
+The workflow compiles everything before importing the identities and notarization profile into a temporary Keychain. It deletes the Keychain when packaging finishes. A missing identity or rejected submission blocks publication.
+
 ### Release gates
 
 Run `just audio-equivalence` to build and compare Gain and Post, or pass a directory of candidate plugins to `node scripts/verify/audio/run.mjs`. The release workflow checks the files from the installer payload. Each host renders the same 4,096 frames at 48 kHz with 63, 128 and 512 frame blocks, including the last partial block.
