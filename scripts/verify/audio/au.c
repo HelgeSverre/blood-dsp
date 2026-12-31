@@ -15,15 +15,19 @@ static OSStatus supply(void *ref, AudioUnitRenderActionFlags *flags, const Audio
 }
 void render_au(void *lib) {
     AudioComponentFactoryFunction fn = (AudioComponentFactoryFunction)symbol(lib, "BloodDirectAuv2Factory");
-    AudioComponentDescription desc = {kAudioUnitType_Effect, 'Gain', 'BlDs', 0, 0};
+    AudioComponentDescription desc = {block.inputs ? kAudioUnitType_Effect : kAudioUnitType_MusicDevice,
+                                      block.inputs ? 'Gain' : 'Post', 'BlDs', 0, 0};
     assert(fn);
-    AudioComponent comp = AudioComponentRegister(&desc, CFSTR("Blood DSP: Gain check"), 0x20000, fn);
+    AudioComponent comp = AudioComponentRegister(&desc, CFSTR("Blood DSP: Render check"), 0x20000, fn);
     AudioUnit au = NULL;
     assert(comp && AudioComponentInstanceNew(comp, &au) == noErr);
     AURenderCallbackStruct cb = {supply, NULL};
-    assert(AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb,
-                                sizeof(cb)) == noErr);
+    if (block.inputs)
+        assert(AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb,
+                                    sizeof(cb)) == noErr);
     for (int scope = kAudioUnitScope_Input; scope <= kAudioUnitScope_Output; scope++) {
+        if (!block.inputs && scope == kAudioUnitScope_Input)
+            continue;
         AudioStreamBasicDescription fmt;
         UInt32 size = sizeof(fmt);
         assert(AudioUnitGetProperty(au, kAudioUnitProperty_StreamFormat, scope, 0, &fmt, &size) == noErr);
@@ -34,6 +38,12 @@ void render_au(void *lib) {
     while (next_block()) {
         for (int i = 0; i < block.count; i++) {
             BloodEventV1 ev = block.events[i];
+            if (!block.inputs) {
+                uint8_t msg[3];
+                encode_note(ev, msg);
+                assert(MusicDeviceMIDIEvent(au, msg[0], msg[1], msg[2], ev.sample_offset) == noErr);
+                continue;
+            }
             AudioUnitParameterEvent point = {.scope = kAudioUnitScope_Global,
                                              .parameter = ev.target_id,
                                              .eventType = kParameterEvent_Immediate};

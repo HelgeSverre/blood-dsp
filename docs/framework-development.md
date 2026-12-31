@@ -37,7 +37,7 @@ Optional host conformance validators: `clap-validator`, `pluginval`, `lv2lint` (
 Run `just` (with no arguments) to print all categorized recipes:
 
 ```sh
-# Static RT-safety lint (25 pure packages), workspace typecheck, and all 1,071 release tests
+# Static RT-safety lint (25 pure packages), workspace typecheck, and all workspace release tests
 just lint && just check && just test
 
 # Sanitizers (ASan, TSan, UBSan) and Blood VM fuzzer
@@ -117,11 +117,13 @@ Run `just audio-equivalence` to build and compare Gain and Post, or pass a direc
 | Scene | Inputs | Compared with the native C ABI | Maximum absolute error | RMS error |
 | --- | --- | --- | --- | --- |
 | Gain | Stereo, gain steps and bypass crossfades | CLAP, VST3 in both queue orders, LV2, macOS AUv2, WASM via MessagePort and SharedArrayBuffer | 0 | 0 |
-| Post | Overlapping note on/off events | CLAP, VST3, WASM via MessagePort and SharedArrayBuffer | 0.00001 | 0.000001 |
+| Post | Overlapping note on/off events | CLAP, VST3, LV2, macOS AUv2, WASM via MessagePort and SharedArrayBuffer | 0.00001 | 0.000001 |
 
-Offsets come from a single absolute timeline. LV2 control ports have block resolution, so the LV2 host splits its calls at automation boundaries. Node runs the shipped AudioWorklet processor with simulated browser endpoints. These offline probes cover selected DSP and adapter behavior. Browser scheduling, editors, physical devices, other plugins and DAW compatibility need separate tests.
+Offsets come from a single absolute timeline. Post uses velocities on the MIDI 1.0 grid so LV2 MIDI atoms and AUv2 MIDI events match the other paths. LV2 control ports have block resolution, so the LV2 host splits its calls at automation boundaries. Node runs the shipped AudioWorklet processor with simulated browser endpoints. These offline probes cover selected DSP and adapter behavior. Browser scheduling, editors, physical devices, other plugins and DAW compatibility need separate tests.
 
 A missing or silent reference, nonfinite sample, length mismatch or error above either limit fails the run. Inspect `build/audio/report.json` for peak, RMS and the first differing frame. Failed comparisons save a float32 difference file. The workflow attaches failed renders and timelines for diagnosis. A generated consumer effect also checks the exact expected stereo values before, during and after a mute at frames 8–89.
+
+Pushes to main and pull requests also exercise the published stable SDK on macOS, Linux and Windows.
 
 The [release workflow](../.github/workflows/release.yml) builds on macOS arm64, Ubuntu 24.04 x86-64 and ARM64, and Windows x64. A manual dispatch rehearses the selected commit with a temporary Git tag. A version tag push uses the public Git dependency and is the only path to publication.
 

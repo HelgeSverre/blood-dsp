@@ -313,7 +313,7 @@ flowchart LR
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
 ### For Framework Contributors & Reference Portfolio
-- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the 1,071-test suite, building/installing the 15 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
+- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the workspace tests, building/installing the 15 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
 - **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across the benchmarked reference plugins.
 
 ---

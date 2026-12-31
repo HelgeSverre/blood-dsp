@@ -68,7 +68,7 @@ fi
 
 for req in curl tar git; do
   if ! command -v "$req" >/dev/null 2>&1; then
-    printf 'ERROR: required tool `%s` not found in PATH.\n' "$req" >&2
+    printf 'ERROR: required tool %s not found in PATH.\n' "$req" >&2
     exit 1
   fi
 done
@@ -82,7 +82,7 @@ elif [ -x "$HOME/.local/bin/blood" ]; then
   BLOOD_BIN="$HOME/.local/bin/blood"
 fi
 if [ -z "$BLOOD_BIN" ]; then
-  printf 'ERROR: `blood` (0.0.28) not found in PATH. Install Blood first: https://github.com/anomalyco/blood\n' >&2
+  printf 'ERROR: blood (0.0.28) not found in PATH. Install Blood first: https://github.com/anomalyco/blood\n' >&2
   exit 1
 fi
 
@@ -189,15 +189,15 @@ printf '[OK] Installed Blood DSP SDK (%s) -> %s\n' "$REF" "$SDK_DIR"
 printf '[OK] Installed native CLI binary  -> %s/blood-dsp\n' "$BIN_DIR"
 
 if [ "$HOME_DIR" != "$HOME/.blood-dsp" ] && [ "${BLOOD_DSP_HOME:-}" != "$HOME_DIR" ]; then
-  printf '\nNote: custom SDK prefix installed; export BLOOD_DSP_HOME so `blood-dsp` finds its SDK:\n'
+  printf '\nNote: custom SDK prefix installed; export BLOOD_DSP_HOME so blood-dsp finds its SDK:\n'
   printf '  export BLOOD_DSP_HOME="%s"\n' "$HOME_DIR"
 fi
 
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;
   *)
-    printf '\nNote: add %s to your PATH to run `blood-dsp` directly:\n' "$BIN_DIR"
-    printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+    printf '\nNote: add %s to your PATH to run blood-dsp directly:\n' "$BIN_DIR"
+    printf "  export PATH=\"%s:\$PATH\"\n" "$BIN_DIR"
     ;;
 esac
 

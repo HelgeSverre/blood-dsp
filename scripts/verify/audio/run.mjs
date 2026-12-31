@@ -59,11 +59,12 @@ const scenes = [
     peakLimit: 1e-5,
     rmsLimit: 1e-6,
     events: [
-      [11, ON, 60, 0.75],
+      // Exact MIDI 1.0 velocities are representable in every adapter.
+      [11, ON, 60, Math.fround(95 / 127)],
       [127, ON, 67, 1],
       [511, OFF, 67, 0],
       [768, OFF, 60, 0],
-      [1024, ON, 72, 0.5],
+      [1024, ON, 72, Math.fround(64 / 127)],
       [1607, OFF, 72, 0],
       [2047, ON, 55, 1],
       [3013, OFF, 55, 0],
@@ -163,12 +164,12 @@ for (const scene of scenes) {
     native: core,
     clap: join(plugins, name + ".clap", mac ? "Contents/MacOS/" + name : ""),
     vst3: vst,
-    "vst3-reversed": vst,
+    lv2: join(plugins, name + ".lv2", slug + ext),
   };
-  if (name === "Gain") {
-    formats.lv2 = join(plugins, name + ".lv2", slug + ext);
-    if (mac) formats.au = join(plugins, name + ".component", "Contents/MacOS", name);
-  }
+  if (inputs) formats["vst3-reversed"] = vst;
+  if (mac) formats.au = join(plugins, name + ".component", "Contents/MacOS", name);
+  const manifest = JSON.parse(readFileSync("examples/" + slug + "/plugin.json", "utf8"));
+  const controls = manifest.params.map((p) => String(p.lv2_invert_enabled ? 1 - p.default : p.default));
   const module = new WebAssembly.Module(readFileSync(wasm));
   for (const size of [128, 63, 512]) {
     const key = name + "-" + size;
@@ -195,7 +196,16 @@ for (const scene of scenes) {
     let reference;
     for (const [fmt, plugin] of Object.entries(formats)) {
       const file = path + "-" + fmt + ".f32";
-      run(host, fmt, plugin, String(inputs), path + ".txt", path + ".in.f32", file);
+      run(
+        host,
+        fmt,
+        plugin,
+        String(inputs),
+        path + ".txt",
+        path + ".in.f32",
+        file,
+        ...(fmt === "lv2" ? controls : []),
+      );
       const actual = new Float32Array(Uint8Array.from(readFileSync(file)).buffer);
       assert.equal(actual.length, input.length);
       if (fmt === "native") {
