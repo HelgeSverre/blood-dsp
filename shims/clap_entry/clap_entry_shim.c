@@ -2507,7 +2507,11 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
         || SHIM_STRCMP(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) {
         return (p->profile->remote_page_count > 0u) ? &kExtRemoteControls : NULL;
     }
-    if (SHIM_STRCMP(id, CLAP_EXT_PARAMS) == 0)              return &kExtParams;
+    if (SHIM_STRCMP(id, CLAP_EXT_PARAMS) == 0) {
+        /* A plugin without parameters has no parameter extension (hosts and validators need not
+         * handle an empty list). */
+        return (p->profile->param_count > 0u) ? &kExtParams : NULL;
+    }
     if (SHIM_STRCMP(id, CLAP_EXT_CONTEXT_MENU) == 0
         || SHIM_STRCMP(id, CLAP_EXT_CONTEXT_MENU_COMPAT) == 0) {
         return &kExtContextMenu;

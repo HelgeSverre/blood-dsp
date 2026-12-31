@@ -1,0 +1,242 @@
+/*
+ * vst3_thru — a minimal VST3 host that checks MIDI thru of a note effect (examples/bloodwork)
+ * built with the direct VST3 adapter.
+ *
+ *   vst3_thru <plugin binary>
+ *
+ * VST3 has no raw MIDI, so the host sends what a DAW would:
+ *   - note on / note off / poly pressure / SysEx as events;
+ *   - controllers, channel pressure, pitch bend and program change as changes of the parameters
+ *     the plugin names through `IMidiMapping::getMidiControllerAssignment`.
+ * and expects the same messages back on the event output: notes and poly pressure as events,
+ * SysEx as a data event, the rest as legacy MIDI CC out events, each at its sample offset.
+ * It also checks that the plugin is listed as an instrument with one silent stereo output.
+ *
+ * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -I shims/direct_vst3 scripts/verify/midi/vst3_thru.c \
+ *          -o vst3_thru  (-framework CoreFoundation on macOS, -ldl -lpthread on Linux)
+ */
+#include "../vst3_host.h"
+#include <math.h>
+
+static const blood_tuid kIMidiMappingIID = UID(0xDF0FF9F7u, 0x49B74669u, 0xB63AB732u, 0x7ADBF5E5u);
+typedef struct IMidiMappingVtbl {
+    BloodFUnknownVtbl base;
+    blood_tresult (BLOOD_VST3_API *getMidiControllerAssignment)(void *self, int32_t bus, int16_t channel, int16_t ctl, uint32_t *id);
+} IMidiMappingVtbl;
+typedef struct { const IMidiMappingVtbl *v; } IMidiMapping;
+
+static int g_fail = 0;
+static void check(bool ok, const char *what) {
+    printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_fail++;
+}
+
+/* --- Host side of one process call: parameter queues, events in, events out --- */
+enum { MAX_Q = 8, MAX_EV = 32 };
+typedef struct Queue {
+    BloodIParamValueQueue iface;
+    uint32_t id;
+    int32_t  offset;
+    double   value;
+} Queue;
+static Queue g_queues[MAX_Q];
+static int g_n_queues = 0;
+static BloodVst3Event g_in[MAX_EV];
+static int g_n_in = 0;
+static BloodVst3Event g_out[MAX_EV];
+static uint8_t g_out_bytes[MAX_EV][64];
+static int g_n_out = 0;
+
+static uint32_t BLOOD_VST3_API q_id(void *s) { return ((Queue *)s)->id; }
+static int32_t BLOOD_VST3_API q_count(void *s) { (void)s; return 1; }
+static blood_tresult BLOOD_VST3_API q_point(void *s, int32_t i, int32_t *offset, double *value) {
+    Queue *q = (Queue *)s;
+    if (i != 0) return BLOOD_K_INVALID_ARG;
+    *offset = q->offset;
+    *value = q->value;
+    return BLOOD_K_OK;
+}
+static int32_t BLOOD_VST3_API changes_count(void *s) { (void)s; return g_n_queues; }
+static BloodIParamValueQueue *BLOOD_VST3_API changes_at(void *s, int32_t i) {
+    (void)s;
+    return (i >= 0 && i < g_n_queues) ? &g_queues[i].iface : NULL;
+}
+static int32_t BLOOD_VST3_API in_count(void *s) { (void)s; return g_n_in; }
+static blood_tresult BLOOD_VST3_API in_at(void *s, int32_t i, BloodVst3Event *e) {
+    (void)s;
+    if (i < 0 || i >= g_n_in) return BLOOD_K_INVALID_ARG;
+    *e = g_in[i];
+    return BLOOD_K_OK;
+}
+static int32_t BLOOD_VST3_API out_count(void *s) { (void)s; return g_n_out; }
+static blood_tresult BLOOD_VST3_API out_add(void *s, BloodVst3Event *e) {
+    (void)s;
+    if (!e || g_n_out >= MAX_EV) return BLOOD_K_INVALID_ARG;
+    g_out[g_n_out] = *e;
+    /* SysEx bytes belong to the plugin for the length of the call: keep a copy. */
+    if (e->type == BLOOD_VST3_EVT_DATA && e->data.bytes && e->data.size <= sizeof(g_out_bytes[0])) {
+        memcpy(g_out_bytes[g_n_out], e->data.bytes, e->data.size);
+        g_out[g_n_out].data.bytes = g_out_bytes[g_n_out];
+    }
+    g_n_out++;
+    return BLOOD_K_OK;
+}
+static const BloodIParamValueQueueVtbl k_queue_vtbl = { .getParameterId = q_id, .getPointCount = q_count, .getPoint = q_point };
+static const BloodIParameterChangesVtbl k_changes_vtbl = { .getParameterCount = changes_count, .getParameterData = changes_at };
+static const BloodIEventListVtbl k_in_vtbl = { .getEventCount = in_count, .getEvent = in_at };
+static const BloodIEventListVtbl k_out_vtbl = { .getEventCount = out_count, .addEvent = out_add };
+
+static void queue_cc(IMidiMapping *map, int ch, int ctl, int32_t offset, double norm) {
+    uint32_t id = 0u;
+    if (!map || map->v->getMidiControllerAssignment(map, 0, (int16_t)ch, (int16_t)ctl, &id) != BLOOD_K_OK || g_n_queues >= MAX_Q) {
+        g_fail++;
+        printf("FAIL  no parameter for channel %d controller %d\n", ch + 1, ctl);
+        return;
+    }
+    Queue *q = &g_queues[g_n_queues++];
+    q->iface.vtbl = &k_queue_vtbl;
+    q->id = id;
+    q->offset = offset;
+    q->value = norm;
+}
+
+/* True when the output holds a legacy CC event with these fields. */
+static bool out_has_cc(int offset, int ctl, int ch, int v1, int v2) {
+    for (int i = 0; i < g_n_out; ++i) {
+        const BloodVst3Event *e = &g_out[i];
+        if (e->type == BLOOD_VST3_EVT_LEGACY_MIDI_CC_OUT && e->sampleOffset == offset
+            && e->midiCCOut.controlNumber == (uint8_t)ctl && e->midiCCOut.channel == (int8_t)ch
+            && e->midiCCOut.value == (int8_t)v1 && e->midiCCOut.value2 == (int8_t)v2) return true;
+    }
+    return false;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: vst3_thru <plugin binary>\n"); return 2; }
+    (void)on_main_thread;
+    IPluginFactory *fac = open_factory(argv[1]);
+    if (!fac) { fprintf(stderr, "no plugin factory in %s\n", argv[1]); return 2; }
+    BloodPClassInfo info;
+    memset(&info, 0, sizeof(info));
+    check(fac->v->getClassInfo(fac, 0, &info) == BLOOD_K_OK, "class info");
+    IComponent *comp = NULL;
+    check(fac->v->createInstance(fac, (const char *)info.cid, (const char *)kIComponentIID, (void **)&comp) == BLOOD_K_OK && comp,
+          "create instance");
+    if (!comp) return 1;
+    check(comp->v->initialize(comp, &g_host_context) == BLOOD_K_OK, "initialize");
+    IAudioProcessor *proc = NULL;
+    IEditController *ctrl = NULL;
+    IMidiMapping *map = NULL;
+    comp->v->base.queryInterface(comp, kIAudioProcessorIID, (void **)&proc);
+    comp->v->base.queryInterface(comp, kIEditControllerIID, (void **)&ctrl);
+    comp->v->base.queryInterface(comp, kIMidiMappingIID, (void **)&map);
+    check(proc && ctrl, "audio processor and edit controller");
+    check(map != NULL, "IMidiMapping is offered");
+    if (!proc || !ctrl) return 1;
+
+    /* Buses: no audio in, one silent stereo out (so every host loads it), event in and out. */
+    check(comp->v->getBusCount(comp, 0, 0) == 0 && comp->v->getBusCount(comp, 0, 1) == 1,
+          "no audio input, one audio output");
+    check(comp->v->getBusCount(comp, 1, 0) == 1 && comp->v->getBusCount(comp, 1, 1) == 1,
+          "one event input and one event output");
+    /* 16 channels x (128 controllers + pressure + bend + program change). */
+    check(ctrl->v->getParameterCount(ctrl) == 16 * 131, "2096 MIDI controller parameters and no others");
+    uint32_t id_a = 0u, id_b = 0u;
+    check(map && map->v->getMidiControllerAssignment(map, 0, 2, 74, &id_a) == BLOOD_K_OK
+          && map->v->getMidiControllerAssignment(map, 0, 3, 74, &id_b) == BLOOD_K_OK && id_a != id_b,
+          "each channel has its own parameter for a controller");
+    check(map && map->v->getMidiControllerAssignment(map, 0, 16, 74, &id_b) != BLOOD_K_OK
+          && map->v->getMidiControllerAssignment(map, 0, 0, 131, &id_b) != BLOOD_K_OK
+          && map->v->getMidiControllerAssignment(map, 1, 0, 1, &id_b) != BLOOD_K_OK,
+          "channels, controllers and buses out of range have no parameter");
+
+    comp->v->activateBus(comp, 0, 1, 0, 1);
+    comp->v->activateBus(comp, 1, 0, 0, 1);
+    comp->v->activateBus(comp, 1, 1, 0, 1);
+    BloodProcessSetup setup = { 0, 0, 512, 48000.0 };
+    check(proc->v->setupProcessing(proc, &setup) == BLOOD_K_OK, "setup processing");
+    check(comp->v->setActive(comp, 1) == BLOOD_K_OK, "set active");
+    proc->v->setProcessing(proc, 1);
+
+    /* One block: events and controller parameter changes. */
+    static const uint8_t sx[8] = { 0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0xF7 };
+    BloodVst3Event *e = &g_in[g_n_in++];
+    memset(e, 0, sizeof(*e));
+    e->type = BLOOD_VST3_EVT_NOTE_ON; e->sampleOffset = 0;
+    e->noteOn.channel = 1; e->noteOn.pitch = 60; e->noteOn.velocity = 0.75f; e->noteOn.noteId = 7;
+    e = &g_in[g_n_in++];
+    memset(e, 0, sizeof(*e));
+    e->type = BLOOD_VST3_EVT_POLY_PRESSURE; e->sampleOffset = 40;
+    e->polyPressure.channel = 6; e->polyPressure.pitch = 60; e->polyPressure.pressure = 33.0f / 127.0f; e->polyPressure.noteId = -1;
+    e = &g_in[g_n_in++];
+    memset(e, 0, sizeof(*e));
+    e->type = BLOOD_VST3_EVT_DATA; e->sampleOffset = 64;
+    e->data.type = 0u; e->data.size = (uint32_t)sizeof(sx); e->data.bytes = sx;
+    e = &g_in[g_n_in++];
+    memset(e, 0, sizeof(*e));
+    e->type = BLOOD_VST3_EVT_NOTE_OFF; e->sampleOffset = 127;
+    e->noteOff.channel = 1; e->noteOff.pitch = 60; e->noteOff.velocity = 0.5f; e->noteOff.noteId = 7;
+    queue_cc(map, 2, 74, 5, 91.0 / 127.0);          /* B2 4A 5B */
+    queue_cc(map, 3, 129, 5, 10732.0 / 16383.0);    /* E3 6C 53 */
+    queue_cc(map, 4, 128, 17, 77.0 / 127.0);        /* D4 4D    */
+    queue_cc(map, 5, 130, 17, 11.0 / 127.0);        /* C5 0B    */
+
+    float out_l[512], out_r[512];
+    for (int i = 0; i < 512; ++i) { out_l[i] = 1.0f; out_r[i] = -1.0f; }
+    float *out_ch[2] = { out_l, out_r };
+    BloodAudioBusBuffers dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.numChannels = 2;
+    dst.channelBuffers32 = out_ch;
+    BloodIParameterChanges changes = { &k_changes_vtbl };
+    BloodIEventList ev_in = { &k_in_vtbl };
+    BloodIEventList ev_out = { &k_out_vtbl };
+    BloodProcessData data;
+    memset(&data, 0, sizeof(data));
+    data.numSamples = 128;
+    data.numOutputs = 1;
+    data.outputs = &dst;
+    data.inputParameterChanges = &changes;
+    data.inputEvents = &ev_in;
+    data.outputEvents = &ev_out;
+    check(proc->v->process(proc, &data) == BLOOD_K_OK, "process");
+
+    bool silent = true;
+    for (int i = 0; i < 128; ++i) silent = silent && out_l[i] == 0.0f && out_r[i] == 0.0f;
+    check(silent, "the audio output is silent");
+    check(g_n_out == 8, "eight messages in, eight out");
+    bool sorted = true;
+    for (int i = 1; i < g_n_out; ++i) sorted = sorted && g_out[i - 1].sampleOffset <= g_out[i].sampleOffset;
+    check(sorted, "output events are in time order");
+    bool on = false, off = false, poly = false, data_ok = false;
+    for (int i = 0; i < g_n_out; ++i) {
+        const BloodVst3Event *o = &g_out[i];
+        if (o->type == BLOOD_VST3_EVT_NOTE_ON && o->sampleOffset == 0 && o->noteOn.channel == 1 && o->noteOn.pitch == 60
+            && o->noteOn.velocity == 0.75f && o->noteOn.noteId == 7) on = true;
+        if (o->type == BLOOD_VST3_EVT_NOTE_OFF && o->sampleOffset == 127 && o->noteOff.channel == 1 && o->noteOff.pitch == 60
+            && o->noteOff.velocity == 0.5f && o->noteOff.noteId == 7) off = true;
+        if (o->type == BLOOD_VST3_EVT_POLY_PRESSURE && o->sampleOffset == 40 && o->polyPressure.channel == 6
+            && o->polyPressure.pitch == 60 && fabsf(o->polyPressure.pressure - 33.0f / 127.0f) < 1.0e-6f) poly = true;
+        if (o->type == BLOOD_VST3_EVT_DATA && o->sampleOffset == 64 && o->data.size == sizeof(sx)
+            && memcmp(o->data.bytes, sx, sizeof(sx)) == 0) data_ok = true;
+    }
+    check(on && off, "note on and note off keep channel, pitch, velocity, note id and offset");
+    check(poly, "poly pressure passes");
+    check(data_ok, "SysEx passes byte for byte");
+    check(out_has_cc(5, 74, 2, 91, 0), "controller 74 on channel 3 comes back as B2 4A 5B at offset 5");
+    check(out_has_cc(5, 129, 3, 0x6C, 0x53), "pitch bend on channel 4 comes back as E3 6C 53 at offset 5");
+    check(out_has_cc(17, 128, 4, 77, 0), "channel pressure on channel 5 comes back as D4 4D at offset 17");
+    check(out_has_cc(17, 130, 5, 11, 0), "program change on channel 6 comes back as C5 0B at offset 17");
+    check(fabs(ctrl->v->getParamNormalized(ctrl, id_a) - 91.0 / 127.0) < 1.0e-6,
+          "the controller parameter reads back the last value");
+
+    proc->v->setProcessing(proc, 0);
+    comp->v->setActive(comp, 0);
+    if (map) map->v->base.release(map);
+    ctrl->v->base.release(ctrl);
+    proc->v->base.release(proc);
+    comp->v->terminate(comp);
+    comp->v->base.release(comp);
+    printf("%s\n", g_fail == 0 ? "vst3_thru: all checks passed" : "vst3_thru: FAILED");
+    return g_fail == 0 ? 0 : 1;
+}

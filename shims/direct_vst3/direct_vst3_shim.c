@@ -181,6 +181,27 @@ typedef struct BloodVst3TimerHandler {
 #define BLOOD_VST3_LATENCY_POLL_MS         125u
 
 static const blood_tuid kIMidiMapping2IID           = BLOOD_UID(0x6DE14B88u, 0x03F94F09u, 0xA2552F0Fu, 0x9326593Eu);
+static const blood_tuid kIMidiMappingIID            = BLOOD_UID(0xDF0FF9F7u, 0x49B74669u, 0xB63AB732u, 0x7ADBF5E5u);
+
+/*
+ * MIDI controllers in. VST3 hands a plugin no raw MIDI: controllers, channel pressure, pitch
+ * bend and program changes reach it only as changes of parameters the plugin maps them to
+ * (`IMidiMapping`). A note effect (no audio buses, note in and note out: a MIDI processor or
+ * monitor) gets one such parameter per channel and controller. They are not automatable and
+ * carry no plugin state; `proc_process` turns their changes back into MIDI messages at the same
+ * sample offsets. Plugins with audio buses are left alone: an instrument does not grow 2096
+ * parameters. MIDI clock, start, stop and song position have no VST3 form at all.
+ */
+#define VST3_CC_PER_CHANNEL 131u        /* 0..127, 128 channel pressure, 129 pitch bend, 130 program change */
+#define VST3_CC_PARAM_COUNT (16u * VST3_CC_PER_CHANNEL)
+#define VST3_CC_PARAM_BASE  0x4D430000u /* "MC": far from any plugin parameter id, below 2^31 */
+
+typedef struct BloodIMidiMappingVtbl {
+    BloodFUnknownVtbl base;
+    blood_tresult (BLOOD_VST3_API *getMidiControllerAssignment)(
+        void *self, int32_t busIndex, int16_t channel, int16_t midiControllerNumber, uint32_t *id
+    );
+} BloodIMidiMappingVtbl;
 
 /* CLAP-compatible BloodTransportV1 flags used by Blood DSP entry packages */
 enum {
@@ -293,6 +314,9 @@ typedef struct BloodDirectVst3 {
     const BloodIProcessContextRequirementsVtbl *ctxreq_vtbl;
     const void                                 *ctrl_vtbl;
     const BloodIMidiMapping2Vtbl               *midi2_vtbl;
+    const BloodIMidiMappingVtbl                *midi1_vtbl;
+    /* Last value of each MIDI controller parameter (see VST3_CC_PARAM_COUNT), or NULL. */
+    float                                      *cc_norm;
     uint32_t                                    ref_count;
     uint32_t                                    plugin_index;
     const BloodPluginProfile                   *profile;
@@ -355,6 +379,37 @@ static BloodDirectVst3 *from_proc(void *p)   { return (BloodDirectVst3 *)((uint8
 static BloodDirectVst3 *from_ctxreq(void *p) { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, ctxreq_vtbl)); }
 static BloodDirectVst3 *from_ctrl(void *p)   { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, ctrl_vtbl)); }
 static BloodDirectVst3 *from_midi2(void *p)  { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, midi2_vtbl)); }
+static BloodDirectVst3 *from_midi1(void *p)  { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, midi1_vtbl)); }
+
+static bool vst3_midi_cc_in(const BloodPluginProfile *pr) {
+    return pr->in_bus_count == 0u && pr->out_bus_count == 0u && pr->has_note_in && pr->has_note_out;
+}
+
+/* True when `id` is one of the MIDI controller parameters; gives its channel and controller. */
+static bool vst3_cc_param(const BloodDirectVst3 *d, uint32_t id, uint32_t *ch, uint32_t *ctl) {
+    if (!d->cc_norm || id < VST3_CC_PARAM_BASE || id >= VST3_CC_PARAM_BASE + VST3_CC_PARAM_COUNT) return false;
+    uint32_t k = id - VST3_CC_PARAM_BASE;
+    if (ch) *ch = k / VST3_CC_PER_CHANNEL;
+    if (ctl) *ctl = k % VST3_CC_PER_CHANNEL;
+    return true;
+}
+
+/* The MIDI message a controller parameter change stands for. */
+static void vst3_cc_to_midi(uint32_t ch, uint32_t ctl, double norm, uint8_t out[3]) {
+    if (norm < 0.0) norm = 0.0;
+    if (norm > 1.0) norm = 1.0;
+    uint32_t v7 = (uint32_t)llround(norm * 127.0);
+    if (ctl < 128u) {
+        out[0] = (uint8_t)(0xB0u | ch); out[1] = (uint8_t)ctl; out[2] = (uint8_t)v7;
+    } else if (ctl == 128u) {
+        out[0] = (uint8_t)(0xD0u | ch); out[1] = (uint8_t)v7; out[2] = 0u;
+    } else if (ctl == 129u) {
+        uint32_t v14 = (uint32_t)llround(norm * 16383.0);
+        out[0] = (uint8_t)(0xE0u | ch); out[1] = (uint8_t)(v14 & 0x7Fu); out[2] = (uint8_t)((v14 >> 7) & 0x7Fu);
+    } else {
+        out[0] = (uint8_t)(0xC0u | ch); out[1] = (uint8_t)v7; out[2] = 0u;
+    }
+}
 
 static inline void vst3_lock(BloodDirectVst3 *d) {
     BLOOD_RT_THREAD_ENTER();
@@ -519,6 +574,7 @@ static uint32_t BLOOD_VST3_API inst_release(BloodDirectVst3 *d) {
     free((void *)d->gui_param_last_ui_bits);
     free((void *)d->gui_param_host_val_bits);
 #endif
+    free(d->cc_norm);
 #if defined(_WIN32)
     DeleteCriticalSection(&d->shared_cs);
 #else
@@ -544,6 +600,9 @@ static blood_tresult BLOOD_VST3_API inst_qi(BloodDirectVst3 *d, const blood_tuid
     }
     if (tuid_eq(iid, kIMidiMapping2IID)) {
         *obj = &d->midi2_vtbl; inst_add_ref(d); return BLOOD_K_OK;
+    }
+    if (d->cc_norm && tuid_eq(iid, kIMidiMappingIID)) {
+        *obj = &d->midi1_vtbl; inst_add_ref(d); return BLOOD_K_OK;
     }
     *obj = NULL;
     return BLOOD_K_NO_INTERFACE;
@@ -1411,6 +1470,26 @@ static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data
             if (!q || !q->vtbl) continue;
             uint32_t pid = q->vtbl->getParameterId(q);
             int32_t pidx = vst3_find_param_index(d->profile, pid);
+            uint32_t cc_ch = 0u, cc_ctl = 0u;
+            if (pidx < 0 && vst3_cc_param(d, pid, &cc_ch, &cc_ctl)) {
+                /* A MIDI controller the host mapped to its parameter: every point is one message. */
+                int32_t cpts = q->vtbl->getPointCount(q);
+                for (int32_t pi = 0; pi < cpts && ev_count < VST3_MAX_EVENTS; ++pi) {
+                    int32_t off = 0;
+                    double norm = 0.0;
+                    if (q->vtbl->getPoint(q, pi, &off, &norm) != BLOOD_K_OK) continue;
+                    BloodEventV1 *ev = &d->in_events[ev_count++];
+                    memset(ev, 0, sizeof(*ev));
+                    ev->kind = BLOOD_EVT_MIDI1;
+                    ev->sample_offset = (off > 0) ? (uint32_t)off : 0u;
+                    ev->note_id = -1;
+                    ev->channel = (int16_t)cc_ch;
+                    ev->key = -1;
+                    vst3_cc_to_midi(cc_ch, cc_ctl, norm, ev->midi_bytes);
+                    d->cc_norm[pid - VST3_CC_PARAM_BASE] = (float)norm;
+                }
+                continue;
+            }
             if (pidx < 0) continue;
             const BloodParamMeta *pm = &d->profile->params[pidx];
             int32_t pts = q->vtbl->getPointCount(q);
@@ -1652,11 +1731,30 @@ static blood_tresult BLOOD_VST3_API ctrl_term(void *s) {
 static blood_tresult BLOOD_VST3_API ctrl_set_comp_state(void *s, void *st) { return comp_set_state(from_ctrl(s), st); }
 static blood_tresult BLOOD_VST3_API ctrl_set_state(void *s, void *st) { (void)s; (void)st; return BLOOD_K_OK; }
 static blood_tresult BLOOD_VST3_API ctrl_get_state(void *s, void *st) { (void)s; (void)st; return BLOOD_K_OK; }
-static int32_t       BLOOD_VST3_API ctrl_pcount(void *s) { return (int32_t)from_ctrl(s)->profile->param_count; }
+static int32_t       BLOOD_VST3_API ctrl_pcount(void *s) {
+    BloodDirectVst3 *d = from_ctrl(s);
+    return (int32_t)(d->profile->param_count + (d->cc_norm ? VST3_CC_PARAM_COUNT : 0u));
+}
 
 static blood_tresult BLOOD_VST3_API ctrl_pinfo(void *s, int32_t idx, BloodParameterInfo *info) {
     BloodDirectVst3 *d = from_ctrl(s);
-    if (!info || idx < 0 || (uint32_t)idx >= d->profile->param_count) return BLOOD_K_INVALID_ARG;
+    if (!info || idx < 0) return BLOOD_K_INVALID_ARG;
+    if (d->cc_norm && (uint32_t)idx >= d->profile->param_count
+        && (uint32_t)idx < d->profile->param_count + VST3_CC_PARAM_COUNT) {
+        /* A MIDI controller parameter: the host writes it, nobody automates it. */
+        uint32_t k = (uint32_t)idx - d->profile->param_count;
+        uint32_t ctl = k % VST3_CC_PER_CHANNEL;
+        char name[48];
+        snprintf(name, sizeof(name), "MIDI Ch %u %s %u", (unsigned)(k / VST3_CC_PER_CHANNEL + 1u),
+                 ctl < 128u ? "CC" : (ctl == 128u ? "Pressure" : (ctl == 129u ? "Bend" : "Program")), (unsigned)ctl);
+        memset(info, 0, sizeof(*info));
+        info->id = VST3_CC_PARAM_BASE + k;
+        ascii_to_utf16(info->title, 128, name);
+        ascii_to_utf16(info->shortTitle, 128, name);
+        info->defaultNormalizedValue = (ctl == 129u) ? 0.5 : 0.0;
+        return BLOOD_K_OK;
+    }
+    if ((uint32_t)idx >= d->profile->param_count) return BLOOD_K_INVALID_ARG;
     const BloodParamMeta *m = &d->profile->params[idx];
     memset(info, 0, sizeof(*info));
     info->id = m->id;
@@ -1684,6 +1782,15 @@ static double BLOOD_VST3_API ctrl_p2n(void *s, uint32_t id, double plain) {
 
 static blood_tresult BLOOD_VST3_API ctrl_v2s(void *s, uint32_t id, double norm, blood_char16 *out) {
     BloodDirectVst3 *d = from_ctrl(s);
+    uint32_t cc_ctl = 0u;
+    if (out && vst3_cc_param(d, id, NULL, &cc_ctl)) {
+        char tmp[16];
+        if (norm < 0.0) norm = 0.0;
+        if (norm > 1.0) norm = 1.0;
+        snprintf(tmp, sizeof(tmp), "%ld", (long)llround(norm * (cc_ctl == 129u ? 16383.0 : 127.0)));
+        ascii_to_utf16(out, 128, tmp);
+        return BLOOD_K_OK;
+    }
     if (!out || !vst3_find_param(d->profile, id)) return BLOOD_K_INVALID_ARG;
     double plain = ctrl_n2p(s, id, norm);
     uint8_t buf[64];
@@ -1729,6 +1836,7 @@ static blood_tresult BLOOD_VST3_API ctrl_s2v(void *s, uint32_t id, blood_char16 
 
 static double BLOOD_VST3_API ctrl_get_norm(void *s, uint32_t id) {
     BloodDirectVst3 *d = from_ctrl(s);
+    if (vst3_cc_param(d, id, NULL, NULL)) return (double)d->cc_norm[id - VST3_CC_PARAM_BASE];
     double plain = 0.0;
     vst3_lock(d);
     if (d->handles.shared_handle) blood_dsp_v1_param_get(d->handles.shared_handle, id, &plain);
@@ -1738,6 +1846,11 @@ static double BLOOD_VST3_API ctrl_get_norm(void *s, uint32_t id) {
 
 static blood_tresult BLOOD_VST3_API ctrl_set_norm(void *s, uint32_t id, double norm) {
     BloodDirectVst3 *d = from_ctrl(s);
+    if (vst3_cc_param(d, id, NULL, NULL)) {
+        /* The value is only remembered: MIDI is made from the processor's parameter changes. */
+        d->cc_norm[id - VST3_CC_PARAM_BASE] = (float)((norm < 0.0) ? 0.0 : (norm > 1.0 ? 1.0 : norm));
+        return BLOOD_K_OK;
+    }
     int32_t idx = vst3_find_param_index(d->profile, id);
     if (idx < 0) return BLOOD_K_INVALID_ARG;
     double plain = vst3_norm_to_plain(&d->profile->params[idx], norm);
@@ -1847,6 +1960,25 @@ static blood_tresult BLOOD_VST3_API m2_get_midi1(void *s, int32_t direction, con
     if (!list) return BLOOD_K_INVALID_ARG;
     return BLOOD_K_OK;
 }
+
+/* --- `IMidiMapping`: which parameter a MIDI controller writes --- */
+static blood_tresult BLOOD_VST3_API m1_qi(void *s, const blood_tuid iid, void **o) { return inst_qi(from_midi1(s), iid, o); }
+static uint32_t      BLOOD_VST3_API m1_ar(void *s) { return inst_add_ref(from_midi1(s)); }
+static uint32_t      BLOOD_VST3_API m1_rl(void *s) { return inst_release(from_midi1(s)); }
+
+static blood_tresult BLOOD_VST3_API m1_assignment(void *s, int32_t bus, int16_t channel, int16_t ctl, uint32_t *id) {
+    BloodDirectVst3 *d = from_midi1(s);
+    if (!id || !d->cc_norm || bus != 0 || channel < 0 || channel > 15 || ctl < 0 || (uint32_t)ctl >= VST3_CC_PER_CHANNEL) {
+        return BLOOD_K_FALSE;
+    }
+    *id = VST3_CC_PARAM_BASE + (uint32_t)channel * VST3_CC_PER_CHANNEL + (uint32_t)ctl;
+    return BLOOD_K_OK;
+}
+
+static const BloodIMidiMappingVtbl kMidi1Vtbl = {
+    { m1_qi, m1_ar, m1_rl },
+    m1_assignment
+};
 
 static const BloodIMidiMapping2Vtbl kMidi2Vtbl = {
     { m2_qi, m2_ar, m2_rl },
@@ -1958,9 +2090,16 @@ static blood_tresult BLOOD_VST3_API fac_create(void *s, const char *cid, const c
     d->ctxreq_vtbl  = &kCtxReqVtbl;
     d->ctrl_vtbl    = &kCtrlVtbl;
     d->midi2_vtbl   = &kMidi2Vtbl;
+    d->midi1_vtbl   = &kMidi1Vtbl;
     d->ref_count    = 1u;
     d->plugin_index = found;
     d->profile      = &kBloodPlugins[found];
+    if (vst3_midi_cc_in(d->profile)) {
+        d->cc_norm = (float *)calloc(VST3_CC_PARAM_COUNT, sizeof(float));
+        if (d->cc_norm) {
+            for (uint32_t ch = 0u; ch < 16u; ++ch) d->cc_norm[ch * VST3_CC_PER_CHANNEL + 129u] = 0.5f;
+        }
+    }
     d->sample_rate  = 48000.0;
     d->max_block    = 1024u;
 
