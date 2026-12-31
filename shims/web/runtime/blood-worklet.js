@@ -152,6 +152,11 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
         this._deliverFile(msg);
       } else if (msg.type === "loadState" && msg.bytes && typeof this._ex.blood_dsp_v1_state_load_bytes === "function") {
         const src = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+        // States that carry a sample outgrow the start-up buffer: allocate a larger one once, off the audio callback.
+        if (src.length > this._stateBufCap && src.length <= 8 * 1024 * 1024) {
+          this._stateBufCap = Math.min(8 * 1024 * 1024, Math.max(src.length, 4 * 1024 * 1024));
+          this._stateBufPtr = this._ex.blood_alloc(this._stateBufCap, 1);
+        }
         if (src.length > 0 && src.length <= this._stateBufCap) {
           new Uint8Array(this._ex.memory.buffer, this._stateBufPtr, src.length).set(src);
           this._ex.blood_dsp_v1_state_load_bytes(this._sharedHandle, this._stateBufPtr, src.length);

@@ -650,7 +650,8 @@ export class BloodCanvas2DHost {
     this._rtBlobInPtr = this.hasRtBlob ? this.ex.blood_alloc(this._rtBlobCap, 8) : 0;
     this.hasStateBytes = typeof this.ex.blood_dsp_v1_state_save_bytes === "function";
     if (this.hasStateBytes) {
-      this._stateCap = 65536;
+      // A plugin that takes files may keep a sample in its state: give it room (8 s stereo at 96 kHz is 3.1 MB).
+      this._stateCap = typeof this.ex.blood_dsp_v1_gui_file === "function" ? 4 * 1024 * 1024 : 65536;
       this._statePtr = this.ex.blood_alloc(this._stateCap, 1);
       this._stateLenPtr = this.ex.blood_alloc(4, 4);
       this._lastStateHash = 0;
