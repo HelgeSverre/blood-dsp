@@ -246,7 +246,7 @@ run key *args: (_standalone key)
 # List the example plugins
 [group('run')]
 examples: _ensure-cli
-    @build/bin/blood-dsp examples list
+    @{ printf 'KEY\tBUNDLE\tUI\tTITLE\n'; build/bin/blood-dsp examples list; } | column -t -s "$(printf '\t')"
 
 # Serve the web playground
 [group('run')]
