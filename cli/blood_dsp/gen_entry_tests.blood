@@ -475,25 +475,10 @@ test "gen_entry_file_input_exports_and_assets_defines" {
         assert !plain.is_empty()
         assert !plain.contains("blood_dsp_v1_gui_file")
         assert !plain.contains("blood_dsp_v1_gui_take_file_request")
-        // `Shared.state_serial` is optional too: only a plugin that defines it gets the export.
-        assert !entry_txt.contains("blood_dsp_v1_state_serial")
-        assert !plain.contains("blood_dsp_v1_state_serial")
-        let biopsy_dir = path_join(sdk, "examples/biopsy")
-        let biopsy_out = path_join(tmp, "biopsy_entry")
-        let biopsy_ok = try {
-            generate_entry_package(path_join(biopsy_dir, "plugin.json"), biopsy_dir, biopsy_out, "biopsy_entry", "../biopsy")?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-            std.Malformed => false
-        }
-        assert biopsy_ok
-        let biopsy_txt = try { std.sys.Fs.read_text(path_join(biopsy_out, "entry.blood"))? } catch {
-            std.sys.IoError { .. } => ""
-            std.Malformed => ""
-        }
-        assert biopsy_txt.contains("@export(\"blood_dsp_v1_state_serial\")")
-        assert biopsy_txt.contains("{ s => s.state_serial() }")
+        // The state serial is always exported. Neither plugin has a state codec of its own, so
+        // their state is their parameters and the serial is the constant 0.
+        assert entry_txt.contains("@export(\"blood_dsp_v1_state_serial\")")
+        assert plain.contains("pub fn cabi_state_serial(shared_handle: u64) -> u32 {\n    let _ = shared_handle; 0u32\n}")
 
         // 3. "file_types" in the manifest switches the native hosts on through the assets header.
         let hdr = path_join(tmp, "blood_plugin_assets.h")
@@ -652,5 +637,90 @@ test "gen_entry_rt_blob_exports" {
         ]
         assert cmd_gen_entry(c_args) == 0i32
         test_cleanup_dir(tmp)
+    }
+}
+
+
+/// A small editor plugin whose Shared struct has `shared_fields` and whose namespace has `extra_code`.
+priv fn test_gen_editor_entry(tag: str, shared_fields: str, extra_code: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = try { make_temp_dir("blood_dsp_gen_entry_fields_${tag}")? } catch { std.sys.IoError { .. } => { return "" } }
+    let pdir = path_join(tmp, "lamp_fx")
+    let odir = path_join(tmp, "lamp_fx_entry")
+    let mk_ok = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return "" }
+    let manifest_json = "{\n  \"id\": \"com.acme.lamp-fx\",\n  \"name\": \"Lamp FX\",\n  \"version\": \"0.1.0\",\n  \"has_gui\": true,\n  \"file_types\": [\"wav\"],\n  \"in_buses\": [{\"id\": 0, \"symbol\": \"in\", \"name\": \"In\", \"channels\": 2, \"is_main\": true}],\n  \"out_buses\": [{\"id\": 9, \"symbol\": \"out\", \"name\": \"Out\", \"channels\": 2, \"is_main\": true}],\n  \"params\": [{\"id\": 0, \"symbol\": \"depth\", \"name\": \"Depth\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5}]\n}\n"
+    let pkg_blood = "Package {\n    name: \"lamp_fx\"\n    version: \"0.1.0\"\n    caps: []\n    deps: []\n}\n"
+    let dsp_blood = "namespace acme.lamp_fx\n\npub const STATE_SCHEMA_VER: u32 = 1u32\n\npub linear struct LampShared {\n    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n    pub ui: Vec<LampUi>\n${shared_fields}}\n\npub struct LampUi {\n    pub canvas: blood_dsp_ui.canvas.Canvas2D\n}\n\npub linear struct LampAudio {\n    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n    pub last_gen: u64\n}\n\npub fn create_pair() -> (LampShared, LampAudio) {\n    panic(\"fixture\")\n}\n\npub fn LampAudio.process_stereo(mut a: LampAudio, in_l: f32, in_r: f32) -> (f32, f32) {\n    (in_l, in_r)\n}\n\npub fn LampShared.gui_build_canvas(mut s: LampShared) -> bool { true }\n\npub fn LampShared.gui_pointer(mut s: LampShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {}\n\npub fn LampShared.gui_key(mut s: LampShared, kind: u32, codepoint: u32, modifiers: u32) -> bool { false }\n\npub fn LampShared.gui_file(mut s: LampShared, name: str, bytes: [u8]) -> bool { true }\n\npub fn LampShared.pack_rt_blob(mut s: LampShared, mut out: Vec<u8>) {}\n\npub fn LampShared.apply_rt_blob(mut s: LampShared, data: [u8]) -> bool { true }\n\n${extra_code}"
+    let w_ok = try {
+        write_text_mode(path_join(pdir, "plugin.json"), manifest_json, 420u32)?
+        write_text_mode(path_join(pdir, "package.blood"), pkg_blood, 420u32)?
+        write_text_mode(path_join(pdir, "lamp_fx.blood"), dsp_blood, 420u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !w_ok { test_cleanup_dir(tmp); return "" }
+    let gen_ok = try {
+        generate_entry_package(path_join(pdir, "plugin.json"), pdir, odir, "", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed => false
+    }
+    let entry_txt = if gen_ok {
+        try { std.sys.Fs.read_text(path_join(odir, "entry.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+    } else { "" }
+    test_cleanup_dir(tmp)
+    entry_txt
+}
+
+test "gen_entry_drives_the_well_known_status_gate_and_state_fields" {
+    provide { std.sys.Host } {
+        let codec = "pub fn encode_state_payload(s: LampShared) -> Vec<u8> { Vec.new<u8>() }\n\npub fn decode_state_payload(mut s: LampShared, bytes: [u8]) -> bool { true }\n"
+
+        // 1. No fields: no status exports, nothing touched, and with a codec of its own the serial is "unknown".
+        let bare = test_gen_editor_entry("bare", "", codec)
+        assert !bare.is_empty()
+        assert !bare.contains("blood_dsp_v1_gui_get_rt_status") && !bare.contains("s.gate.touch()")
+        assert bare.contains("    let _ = shared_handle\n    blood_dsp_params.state.STATE_SERIAL_UNKNOWN\n")
+        assert bare.contains("if acme.lamp_fx.decode_state_payload(mut s, payload.view_of()) {")
+
+        // 2. `status`: the word is exported from the field, with no hooks in the plugin.
+        let st = test_gen_editor_entry("status", "    pub status: blood_dsp_core.rt_status.RtStatus\n", "")
+        assert st.contains("@export(\"blood_dsp_v1_gui_get_rt_status\")") && st.contains("let (rstat, rhits) = (s.status.wire(), 0u32)")
+        assert st.contains("@export(\"blood_dsp_v1_gui_set_rt_status\")") && st.contains("        s.status.accept(status)\n")
+        // A field of another type under that name is not taken for it.
+        let other = test_gen_editor_entry("otherstatus", "    pub status: std.sync.Shared<std.sync.Atomic<u64>>\n", "")
+        assert !other.contains("blood_dsp_v1_gui_get_rt_status")
+        // Hooks win over the field.
+        let both = test_gen_editor_entry("hooks", "    pub status: blood_dsp_core.rt_status.RtStatus\n", "pub fn LampShared.pack_rt_status(s: LampShared) -> (u64, u32) { (0u64, 0u32) }\n\npub fn LampShared.apply_rt_status(s: LampShared, status: u64) {}\n")
+        assert both.contains("let (rstat, rhits) = s.pack_rt_status()") && both.contains("s.apply_rt_status(status)")
+
+        // 3. `gate`: touched on every event the entry delivers.
+        let g = test_gen_editor_entry("gate", "    pub gate: blood_dsp_ui.frame.FrameGate\n", "")
+        assert g.contains("        s.gui_pointer(kind, x, y, delta, modifiers)\n        s.gate.touch()\n")
+        assert g.contains("        let used = s.gui_key(kind, codepoint, modifiers)\n        if used { s.gate.touch() }\n")
+        assert g.contains("        let taken = s.gui_file(name, buf.view_of())\n        s.gate.touch()\n")
+        assert g.contains("        let news = s.apply_rt_blob(buf.view_of())\n        if news { s.gate.touch() }\n")
+        assert g.contains("if (if auto_decode_state(mut s, payload.view_of()) { s.gate.touch(); true } else { false }) {")
+        // Its state is its parameters: the serial stays the constant 0.
+        assert g.contains("    let _ = shared_handle; 0u32\n")
+
+        // 4. `state_rev` and `StateCell` fields: summed into the serial; the entry bumps `state_rev`
+        //    after an accepted file and a successful load.
+        let sv = test_gen_editor_entry("state", "    pub state_rev: blood_dsp_params.state.StateRev\n    pub patterns: blood_dsp_params.state.StateCell<Vec<u32>>\n    pub mutes: blood_dsp_params.state.StateCell<u32>\n    pub gate: blood_dsp_ui.frame.FrameGate\n", codec)
+        assert sv.contains("        n = blood_dsp_params.state.serial_add(n, s.state_rev.get())\n        n = blood_dsp_params.state.serial_add(n, s.patterns.rev())\n        n = blood_dsp_params.state.serial_add(n, s.mutes.rev())\n        n\n")
+        assert sv.contains("        if taken { s.state_rev.bump() }\n        s.gate.touch()\n")
+        assert sv.contains("if (if acme.lamp_fx.decode_state_payload(mut s, payload.view_of()) { s.state_rev.bump(); s.gate.touch(); true } else { false }) {")
+        assert !sv.contains("STATE_SERIAL_UNKNOWN")
+        // Only cells: no bump to emit, and the serial is their sum.
+        let cells = test_gen_editor_entry("cells", "    pub patterns: blood_dsp_params.state.StateCell<Vec<u32>>\n", codec)
+        assert cells.contains("n = blood_dsp_params.state.serial_add(n, s.patterns.rev())") && !cells.contains("state_rev")
+        // A plugin's own `state_serial()` is used as it is.
+        let own = test_gen_editor_entry("method", "", "${codec}\npub fn LampShared.state_serial(s: LampShared) -> u32 { 7u32 }\n")
+        assert own.contains("{ s => s.state_serial() }")
     }
 }
