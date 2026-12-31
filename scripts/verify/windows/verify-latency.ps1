@@ -1,12 +1,14 @@
 # Blood DSP - Windows check that plugins tell the host when latency (and tail) change while running.
 #
-# Run from the repository root on a Windows machine with Visual Studio Build Tools (MSVC x64 and a
-# Windows SDK). Windows PowerShell 5.1 or PowerShell 7:
+# Run on a Windows machine with Visual Studio Build Tools (MSVC x64 and a Windows SDK), Git for
+# Windows and LLVM (clang); see common.ps1 for how they are found. Windows PowerShell 5.1 or
+# PowerShell 7:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\verify\windows\verify-latency.ps1
 #
 # What it does:
-#   1. finds MSVC and the Blood toolchain (downloads it when `blood` is missing), builds the CLI
+#   1. finds MSVC, git, clang and the Blood toolchain (downloaded when `blood` is missing), builds
+#      the CLI
 #   2. compiles the changed C shims with the CI flags (cl /std:c11 /O2 /W3 /WX)
 #   3. bundles examples\tourniquet (look-ahead parameter 9 changes the latency) as CLAP and VST3,
 #      and examples\relapse (feedback parameter 1 changes the tail) as CLAP
@@ -34,29 +36,8 @@ function Run($label, $exe, [string[]]$exeArgs) {
 }
 
 Say "Toolchains"
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (-not (Test-Path $vswhere)) { Write-Host "vswhere.exe not found: install Visual Studio Build Tools"; exit 1 }
-    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if (-not $vs) { Write-Host "no MSVC x64 toolset installed"; exit 1 }
-    $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-    cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
-        if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
-    }
-}
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { Write-Host "cl.exe still not on PATH"; exit 1 }
-if (-not (Get-Command blood.exe -ErrorAction SilentlyContinue)) {
-    $zip = Join-Path $env:TEMP "blood.zip"
-    $bloodRoot = Join-Path $env:USERPROFILE ".local\blood"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$BloodVersion/blood-$BloodVersion-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
-    New-Item -ItemType Directory -Force -Path $bloodRoot | Out-Null
-    Expand-Archive -Path $zip -DestinationPath $bloodRoot -Force
-    $bloodBin = (Get-ChildItem -Path $bloodRoot -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName
-    $env:PATH = "$bloodBin;$env:PATH"
-}
-& blood --version
-Must "blood --version"
+. (Join-Path $PSScriptRoot "common.ps1")
+Initialize-BloodToolchains $BloodVersion
 
 Say "Build the CLI"
 New-Item -ItemType Directory -Force -Path build\bin, build\gen, build\verify-latency\bundle | Out-Null
@@ -72,8 +53,7 @@ $out = Join-Path $root "build\verify-latency"
 Say "Compile the changed shims with the CI flags (/W3 /WX)"
 & $cli gen-meta --manifest examples\tourniquet\plugin.json --emit-c-header build\gen\tourniquet_profile.h
 Must "gen-meta"
-$hdr = (Resolve-Path build\gen\tourniquet_profile.h).Path -replace '\\', '/'
-$mdef = "/DBLOOD_PLUGIN_MANIFEST_HEADER=`"$hdr`""
+$mdef = New-ManifestDefine "build\gen\tourniquet_profile.h" "build\verify-latency\manifest_define.h"
 $shims = @(
     @("shims/clap_entry/clap_entry_shim.c", "/I", "shims/vendor/clap/include", "/I", "shims/clap_entry"),
     @("shims/direct_vst3/direct_vst3_shim.c", "/I", "shims/direct_vst3"),
@@ -83,7 +63,7 @@ $shims = @(
 $n = 0
 foreach ($s in $shims) {
     $n++
-    $clArgs = @("/nologo", "/c", "/std:c11", "/O2", "/W3", "/WX", $mdef, "/DBLOOD_RT_PREFIX=bloodtrnq", "/I", "shims/include") + $s + @("/Fo:build/verify-latency/shim$n.obj")
+    $clArgs = @("/nologo", "/c", "/std:c11", "/O2", "/W3", "/WX") + $mdef + @("/DBLOOD_RT_PREFIX=bloodtrnq", "/I", "shims/include") + $s + @("/Fo:build/verify-latency/shim$n.obj")
     & cl @clArgs
     if ($LASTEXITCODE -ne 0) { $script:fail++; Write-Host ("FAILED: cl /W3 /WX " + $s[0]) } else { Write-Host ("PASS  cl /W3 /WX " + ($s -join " ")) }
 }

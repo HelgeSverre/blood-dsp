@@ -1,13 +1,15 @@
 # Blood DSP - Windows check of file input (drop, open dialog, --file).
 #
-# Run from the repository root on a Windows machine with Visual Studio Build Tools (MSVC x64 and a
-# Windows SDK). Windows PowerShell 5.1 or PowerShell 7:
+# Run on a Windows machine with Visual Studio Build Tools (MSVC x64 and a Windows SDK), Git for
+# Windows and LLVM (clang); see common.ps1 for how they are found. Windows PowerShell 5.1 or
+# PowerShell 7:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\verify\windows\verify.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\verify\windows\verify.ps1 -Interactive
 #
 # What it does:
-#   1. finds MSVC (vswhere + vcvars64) and the Blood toolchain (downloads it when `blood` is missing)
+#   1. finds MSVC, git and clang (sets BLOOD_GIT and BLOOD_CC) and the Blood toolchain (downloaded
+#      when `blood` is missing)
 #   2. builds the CLI, then compiles the Windows editor and standalone shims with the CI flags
 #      (cl /std:c++17 /O2 /W3 /WX /EHsc), once for a plugin with file_types and once without
 #   3. builds the standalone of examples\file_probe and of examples\reverberb (no file_types)
@@ -40,31 +42,8 @@ function Must($what) { if ($LASTEXITCODE -ne 0) { Write-Host "$what failed (exit
 
 # ---------------------------------------------------------------------------------------------
 Say "Toolchains"
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (-not (Test-Path $vswhere)) { Write-Host "vswhere.exe not found: install Visual Studio Build Tools"; exit 1 }
-    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if (-not $vs) { Write-Host "no MSVC x64 toolset installed"; exit 1 }
-    $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-    cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
-        if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
-    }
-}
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { Write-Host "cl.exe still not on PATH"; exit 1 }
-Write-Host ("cl: " + (Get-Command cl.exe).Source)
-
-if (-not (Get-Command blood.exe -ErrorAction SilentlyContinue)) {
-    $zip = Join-Path $env:TEMP "blood.zip"
-    $bloodRoot = Join-Path $env:USERPROFILE ".local\blood"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$BloodVersion/blood-$BloodVersion-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
-    New-Item -ItemType Directory -Force -Path $bloodRoot | Out-Null
-    Expand-Archive -Path $zip -DestinationPath $bloodRoot -Force
-    $bloodBin = (Get-ChildItem -Path $bloodRoot -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName
-    $env:PATH = "$bloodBin;$env:PATH"
-}
-& blood --version
-Must "blood --version"
+. (Join-Path $PSScriptRoot "common.ps1")
+Initialize-BloodToolchains $BloodVersion
 
 # ---------------------------------------------------------------------------------------------
 Say "Build the CLI"
@@ -102,9 +81,8 @@ Must "embed-assets"
 Must "gen-meta"
 Check "assets header enables file input" ((Get-Content build\gen\assets\file_probe\blood_plugin_assets.h -Raw) -match '#define BLOOD_PLUGIN_FILE_TYPES "wav,wave"')
 
-$hdr = (Resolve-Path build\gen\file_probe_profile.h).Path -replace '\\', '/'
-$mdef = "/DBLOOD_PLUGIN_MANIFEST_HEADER=`"$hdr`""
-$common = @("/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc", $mdef, "/DBLOOD_RT_PREFIX=bloodfprb",
+$mdef = New-ManifestDefine "build\gen\file_probe_profile.h" "build\verify\manifest_define.h"
+$common = @("/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc") + $mdef + @("/DBLOOD_RT_PREFIX=bloodfprb",
             "/I", "build/gen", "/I", "build/deps/miniaudio", "/I", "shims/include", "/I", "shims/ui_native", "/I", "shims/clap_entry")
 $withFile = @("/I", "build/gen/assets/file_probe")
 foreach ($variant in @(@{ name = "with file_types"; extra = $withFile; tag = "file" }, @{ name = "without file_types"; extra = @(); tag = "plain" })) {
