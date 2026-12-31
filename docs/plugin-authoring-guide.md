@@ -565,6 +565,40 @@ On Linux the save dialog needs `zenity`, `qarma` or `kdialog` on `PATH`, and the
 
 The macOS standalone's headless replay (`--click x,y ... --snapshot`) answers an export from the first two variables and otherwise drops it (logged as `cancelled`): a headless run never shows a panel and never writes the clipboard. `scripts/verify/linux/run.sh` checks all five variables, a real `xclip` and a real `zenity` save dialog under Xvfb; `scripts/verify/windows/verify.ps1` checks the first three with the standalone's `--click`.
 
+### Passing MIDI through and watching it
+
+A monitor, a logger or a filter that should not alter what it watches declares one constant in the plugin package:
+
+```blood
+pub const MIDI_THRU: bool = true
+```
+
+With it the generated entry copies every note-on, note-off, MIDI 1.0 message and SysEx message from the input list to the output list before any hook runs: the same event, in the same order, at the same sample offset. Note events keep their note id and float velocity, so a CLAP host gets back exactly what it sent. The plugin's hooks then only observe; nothing they do can delay or drop a message. `blood-dsp gen-entry` prints `midi_thru=on`.
+
+The hooks on the Audio struct (all optional, all run on the audio thread, all `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`):
+
+| Hook | Called for |
+| :--- | :--- |
+| `on_midi1(mut a, off: u32, status: u8, d1: u8, d2: u8)` | Every short message, including notes the host sent as note events. A note-off now carries its release velocity in `d2` (it was always 0 before) |
+| `on_sysex(mut a, off: u32, len: u32)` | A SysEx message of `len` bytes. Needs a field `pub sysex_in: Vec<u8>` on the Audio struct; the entry copies the first `sysex_in.len()` bytes into it before the call. Size the vector when the struct is built, never in the hook |
+| `on_thru_drop(mut a)` | A message could not be forwarded: the host's output list was full, or a SysEx did not fit its arena. Count it and show the count |
+
+- **The output list belongs to the host.** Adapters size it from the input, so a drop needs a host that hands over more events than it accepts back. It is still possible, so count it instead of assuming it away.
+- **Logging must not block the thru.** Push to a preallocated `SpscU64Producer` and count a failed `try_push` as a dropped log entry. `SpscU64Producer.free_slots()` tells a writer whether a message of several words fits before it starts one.
+- **VST3 has no MIDI controller events.** The direct VST3 adapter takes controllers, channel pressure, pitch bend and program change the way the format provides them: a plugin with no audio buses, a note input and a note output gets 131 hidden, automatable proxy parameters per channel (2096 in all) and `IMidiMapping`, and each parameter change arrives in `on_midi1` at its sample offset and leaves as a `LegacyMIDICCOutEvent`. Notes, poly pressure and SysEx travel as VST3 events. MIDI clock, start, stop, continue and song position do not exist in VST3; read the transport from `set_transport` there.
+- **CLAP:** a plugin with no parameters offers no parameter extension (an empty one crashes `clap-validator`'s conversion test).
+- **Audio Unit v2:** SysEx input is kept up to 1024 bytes per message.
+- `scripts/verify/midi/run.sh` checks the guarantee with three hosts: the C ABI itself, CLAP and VST3.
+
+`examples/bloodwork` is the reference: a 16-channel MIDI monitor whose audio side copies each message into a ring of 64-bit words and whose editor decodes them.
+
+**Feeding MIDI to a standalone without a keyboard.** The macOS standalone's headless replay takes `--midi "<hex bytes>"` next to `--note`: one message per flag, SysEx included, delivered at the start of the next `--audio <ms>`:
+
+```sh
+./dist/Bloodwork_standalone --midi "B0 65 00" --midi "B0 64 06" --midi "B0 06 01" --audio 20 \
+    --midi "F0 41 10 42 12 40 00 7F 00 41 F7" --audio 1 --snapshot /tmp/bloodwork.png
+```
+
 ---
 
 ## 6. Bundle, Test & Validate Your Plugin

@@ -72,7 +72,7 @@ To add an example:
 
 1. Create the plugin and entry packages (`blood-dsp new <name> --dir examples --workspace-deps --emit-entry`) and list both in `workspace.blood`.
 2. Add one entry to `examples/examples.json`. Give it a `web` block if it should appear in the playground.
-3. `just screenshot <key>` takes `assets/examples/<key>.png` from the standalone and makes the web thumbnail. Add the screenshot to the README gallery.
+3. `just screenshot <key>` takes `assets/examples/<key>.png` from the standalone and makes the web thumbnail. A plugin whose editor is empty until something happens gives its registry entry a `"shot"` list: standalone arguments (`--midi`, `--note`, `--audio`, `--click` ...) that set the scene before the snapshot (see `bloodwork`). Add the screenshot to the README gallery.
 4. `just examples-check` fails with the exact line that is missing: a workspace member, a manifest, a screenshot, a thumbnail or the README entry. CI runs it.
 
 `"dev": true` marks a framework probe (File Probe): it has a standalone and can be opened in the playground by URL, but it is not bundled or shown in the rail.
@@ -113,6 +113,8 @@ build/bin/blood-dsp auv3 --ios \
 ### Release gates
 
 Run `just audio-equivalence` to build and compare Gain and Post, or pass a directory of candidate plugins to `node scripts/verify/audio/run.mjs`. The release workflow checks the files from the installer payload. Each host renders the same 4,096 frames at 48 kHz with 63, 128 and 512 frame blocks, including the last partial block.
+
+Run `just midi-thru` (`scripts/verify/midi/run.sh`) after touching event handling in `gen-entry` or an adapter. It builds Bloodwork, which declares `MIDI_THRU`, and checks that every message comes back unchanged, in order and at its sample offset: `abi_thru` links the core and drives the C ABI (notes with id and float velocity, MIDI, SysEx, clock; 512,000 controller messages with nobody draining the log; a full output list; an oversized SysEx), `clap_thru` and `vst3_thru` load the bundles (VST3 controllers go in as parameter changes through `IMidiMapping` and come back as `LegacyMIDICCOutEvent`), and `web_thru.mjs` runs the playground worklet in Node and hands its `rtBlob` to a second instance to check the editor's log. There is no Audio Unit or LV2 host in this set.
 
 | Scene | Inputs | Compared with the native C ABI | Maximum absolute error | RMS error |
 | --- | --- | --- | --- | --- |
