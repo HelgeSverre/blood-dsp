@@ -91,8 +91,14 @@ function windowsSetup(program, step, ...options) {
     throw error;
   }
 }
-function uninstall() {
-  windowsSetup(join(extracted, "unins000.exe"), "uninstall");
+async function uninstall() {
+  const binary = join(extracted, "unins000.exe");
+  windowsSetup(binary, "uninstall");
+  // Inno returns before its helper removes the running uninstaller. Reusing
+  // the directory early can leave us running the previous uninstaller.
+  for (let i = 0; i < 100 && existsSync(binary); ++i)
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  assert(!existsSync(binary), "Uninstaller did not finish cleaning up");
   for (const name of names) assert(!existsSync(installed(name)), "Uninstall left " + name);
   for (const { label } of catalog)
     assert(!existsSync(shortcut(label)), "Uninstall left a shortcut for " + label);
@@ -105,8 +111,14 @@ if (win) {
   );
   for (const name of names) assert(!existsSync(installed(name)), "Already installed: " + name);
   const install = (step, ...args) => windowsSetup(asset("-setup.exe"), step, "/DIR=" + extracted, ...args);
-  // Exercise the same additive upgrade path as macOS. The final uninstall must
-  // remove everything from all three installations, including shell shortcuts.
+  install("defaults");
+  for (const name of names) {
+    const plugin = !name.endsWith(".exe");
+    assert.equal(existsSync(installed(name)), plugin, "Wrong default selection: " + name);
+    if (plugin) compare(join(build, name), installed(name));
+  }
+  for (const { label } of catalog) assert(!existsSync(shortcut(label)), "Unexpected shortcut for " + label);
+  await uninstall();
   install("custom", "/COMPONENTS=plugins\\jt4000_editor,formats\\vst3");
   for (const name of names)
     assert.equal(
@@ -115,13 +127,7 @@ if (win) {
       "Wrong custom selection: " + name,
     );
   compare(join(build, "JT4000Editor.vst3"), installed("JT4000Editor.vst3"));
-  install("defaults");
-  for (const name of names) {
-    const plugin = !name.endsWith(".exe");
-    assert.equal(existsSync(installed(name)), plugin, "Wrong default selection: " + name);
-    if (plugin) compare(join(build, name), installed(name));
-  }
-  for (const { label } of catalog) assert(!existsSync(shortcut(label)), "Unexpected shortcut for " + label);
+  await uninstall();
   install("full", "/TYPE=full");
 } else if (mac) {
   verifyChoices(root, asset(".pkg"));
@@ -159,5 +165,5 @@ try {
   if (mac) verifyEditor(verified);
   console.log("PASS installer payload", readdirSync(verified).length, "bundles and apps");
 } finally {
-  if (win) uninstall();
+  if (win) await uninstall();
 }
