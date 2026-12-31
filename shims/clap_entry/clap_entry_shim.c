@@ -838,9 +838,20 @@ static void zero_clap_outputs(const clap_process_t *proc) {
  * silent. CLAP and Audio Unit hosts see the plugin as declared, with no audio ports. */
 #define BLOOD_SILENT_OUT_PORT_ID 0x534C4E54u /* 'SLNT' */
 
+/* strstr for the one host-name test below; the freestanding WCLAP build has no <string.h>. */
+static bool shim_name_contains(const char *s, const char *needle) {
+    if (!s || !needle) return false;
+    for (; *s; ++s) {
+        size_t k = 0u;
+        while (needle[k] && s[k] == needle[k]) ++k;
+        if (!needle[k]) return true;
+    }
+    return false;
+}
+
 static bool shim_wants_silent_out(const BloodPluginProfile *pr, const clap_host_t *host) {
     if (!pr || pr->in_bus_count != 0u || pr->out_bus_count != 0u || !pr->has_note_out) return false;
-    return host && host->name && strstr(host->name, "VST3") != NULL;
+    return host && shim_name_contains(host->name, "VST3");
 }
 
 /* --- clap.audio-ports (declarative arbitrary bus topology) --- */

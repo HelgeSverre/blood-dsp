@@ -14,6 +14,8 @@
 #   VST3   vst3_thru   notes, poly pressure and SysEx as events; controllers, channel pressure,
 #                      pitch bend and program change as parameter changes through IMidiMapping;
 #                      one silent stereo output
+#   Web    web_thru    the playground worklet on the WASM core in Node: the same traffic comes back
+#                      in `midiOut`; a second instance fed only the worklet's rtBlob shows the log
 #
 # Build output goes to $OUT (default build/verify-midi). Exit code 0 when everything passed.
 set -uo pipefail
@@ -64,6 +66,16 @@ fi
 run "C ABI: MIDI thru of the generated entry" "$OUT/bin/abi_thru"
 run "CLAP: MIDI thru" "$OUT/bin/clap_thru" "$(binary_of '*Bloodwork.clap')"
 run "VST3: MIDI thru, controllers through IMidiMapping" "$OUT/bin/vst3_thru" "$(binary_of '*Bloodwork.vst3')"
+
+wasm_ld="${BLOOD_WASM_LD:-$(command -v wasm-ld || command -v wasm-ld-18 || true)}"
+if command -v node >/dev/null 2>&1 && [ -n "$wasm_ld" ]; then
+  BLOOD_WASM_LD="$wasm_ld" blood build bloodwork_entry --release --target wasm32-unknown --emit cdylib \
+    --rt-prefix bloodblwk -o "$OUT/bloodwork_core.wasm" || { echo "wasm build failed"; exit 1; }
+  run "Web: MIDI thru in the playground worklet, and the log in a second instance" \
+    node "$here/web_thru.mjs" "$OUT/bloodwork_core.wasm"
+else
+  say "Web: skipped (needs node and wasm-ld)"
+fi
 
 say "Result: $failed check(s) failed"
 [ "$failed" = 0 ]

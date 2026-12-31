@@ -310,6 +310,11 @@ test: _preflight
 audio-equivalence: _ensure-cli
     BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" node scripts/verify/audio/run.mjs
 
+# Check that a MIDI thru plugin (Bloodwork) passes every message unchanged: C ABI, CLAP, VST3, web
+[group('test')]
+midi-thru: _ensure-cli
+    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" scripts/verify/midi/run.sh
+
 # Prepare the shared libraries used by the portfolio benchmark on macOS
 [group('test')]
 bench-cores: _ensure-cli
