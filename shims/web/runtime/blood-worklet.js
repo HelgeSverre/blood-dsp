@@ -154,6 +154,7 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
         const src = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
         // States that carry a sample outgrow the start-up buffer: allocate a larger one once, off the audio callback.
         if (src.length > this._stateBufCap && src.length <= 8 * 1024 * 1024) {
+          if (typeof this._ex.blood_free === "function") this._ex.blood_free(this._stateBufPtr, this._stateBufCap);
           this._stateBufCap = Math.min(8 * 1024 * 1024, Math.max(src.length, 4 * 1024 * 1024));
           this._stateBufPtr = this._ex.blood_alloc(this._stateBufCap, 1);
         }
@@ -191,16 +192,15 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
       const name = msg.nameBytes instanceof Uint8Array ? msg.nameBytes : new Uint8Array(msg.nameBytes || 0);
       if (src.length > 0 && src.length <= FILE_MAX_BYTES && name.length <= 4096) {
         const need = src.length + name.length;
-        if (need > (this._fileBufCap || 0)) {
-          this._fileBufCap = Math.max(need, (this._fileBufCap || 0) * 2, 1 << 20);
-          this._fileBufPtr = ex.blood_alloc(this._fileBufCap, 8);
+        // The buffer lives for this one call: the plugin copies what it keeps.
+        const ptr = ex.blood_alloc(need, 8);
+        if (ptr) {
+          const mem = new Uint8Array(ex.memory.buffer);
+          mem.set(name, ptr);
+          mem.set(src, ptr + name.length);
+          accepted = ex.blood_dsp_v1_gui_file(this._sharedHandle, ptr, name.length, ptr + name.length, src.length) > 0;
+          if (typeof ex.blood_free === "function") ex.blood_free(ptr, need);
         }
-        const mem = new Uint8Array(ex.memory.buffer);
-        mem.set(name, this._fileBufPtr);
-        mem.set(src, this._fileBufPtr + name.length);
-        accepted = ex.blood_dsp_v1_gui_file(
-          this._sharedHandle, this._fileBufPtr, name.length, this._fileBufPtr + name.length, src.length
-        ) > 0;
         if (ex.memory.buffer !== this._cachedBuf) this._refreshViews(ex.memory.buffer);
       }
     }

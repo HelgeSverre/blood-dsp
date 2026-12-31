@@ -623,8 +623,6 @@ export class BloodCanvas2DHost {
     // took a file, so the page can forward the same bytes to the audio instance.
     this.onFile = opts.onFile || null;
     this.fileTypes = normalizeFileTypes(opts.fileTypes);
-    this._fileBufPtr = 0;
-    this._fileBufCap = 0;
     this._fileInput = null;
     this.maxCmds = opts.maxCmds || 16384;
     this.maxSegs = opts.maxSegs || 65536;
@@ -1036,17 +1034,17 @@ export class BloodCanvas2DHost {
     if (src.length === 0 || src.length > BLOOD_FILE_MAX_BYTES || !this.acceptsFileName(base)) return false;
     const nameBytes = UTF8_ENCODER.encode(base).subarray(0, 4096);
     const need = src.length + nameBytes.length;
-    if (need > this._fileBufCap) {
-      // The module exports no free: grow in generous steps so a session leaks at most a few buffers.
-      this._fileBufCap = Math.max(need, this._fileBufCap * 2, 1 << 20);
-      this._fileBufPtr = this.ex.blood_alloc(this._fileBufCap, 8);
-    }
+    // The buffer lives for this one call: the plugin copies what it keeps, and the module's
+    // `blood_free` gives the memory back, so a session of large files does not grow the heap.
+    const ptr = this.ex.blood_alloc(need, 8);
+    if (!ptr) return false;
     const mem = new Uint8Array(this.ex.memory.buffer);
-    mem.set(nameBytes, this._fileBufPtr);
-    mem.set(src, this._fileBufPtr + nameBytes.length);
+    mem.set(nameBytes, ptr);
+    mem.set(src, ptr + nameBytes.length);
     const rc = this.ex.blood_dsp_v1_gui_file(
-      this.sharedHandle, this._fileBufPtr, nameBytes.length, this._fileBufPtr + nameBytes.length, src.length
+      this.sharedHandle, ptr, nameBytes.length, ptr + nameBytes.length, src.length
     );
+    if (typeof this.ex.blood_free === "function") this.ex.blood_free(ptr, need);
     const accepted = rc > 0;
     if (this.onFile) this.onFile(base, src, accepted);
     this._afterInteraction();
