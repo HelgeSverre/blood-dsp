@@ -288,7 +288,7 @@ To give your plugin a 2× Retina GUI across macOS (Metal GPU default, CoreGraphi
 2. Build draw commands inside a pure function using `blood_dsp_ui.canvas.Canvas2D` (rounded rects, gradients, circles, arcs, Bezier paths, shadows, transforms, opacity layers, tiled patterns, embedded OFL fonts, `measure_text`) and widgets in `blood_dsp_ui.widgets` (`draw_panel`, `draw_rotary_knob`, `draw_slider`, `draw_peak_meter`, `draw_piano_keybed`, `TextFieldState`, etc.).
 3. Handle pointer events (`PTR_DOWN`, `PTR_DRAG`, `PTR_UP`, `PTR_MOVE`, `PTR_SCROLL`, `PTR_RIGHT_DOWN`, `PTR_DOUBLE_CLICK`, `PTR_LEAVE`) and optional keyboard events (`KEY_CHAR`, `KEY_TAB`, `KEY_ESCAPE`, etc.).
 4. Use `blood_dsp_params.undo.UndoStack` for gesture-coalesced `Cmd+Z` / `Cmd+Shift+Z` undo/redo and `blood_dsp_params.state.encode_params_and_blob` / `decode_params_and_blob` (`"BDPB"`) for count-tolerant state recall.
-5. For real-time scopes, meters, or step highlights in split-memory hosts (such as Web `AudioWorklet`), export `blood_dsp_v1_gui_get_rt_blob` / `blood_dsp_v1_gui_set_rt_blob` (up to `BLOOD_RT_BLOB_MAX_BYTES = 8192` bytes).
+5. For real-time scopes, meters, or step highlights in split-memory hosts (such as Web `AudioWorklet`), define `Shared.pack_rt_blob(mut s, mut out: Vec<u8>)` and `Shared.apply_rt_blob(mut s, data: [u8]) -> bool`: `blood-dsp gen-entry` turns them into `blood_dsp_v1_gui_get_rt_blob` / `blood_dsp_v1_gui_set_rt_blob` (up to `BLOOD_RT_BLOB_MAX_BYTES = 8192` bytes; a `pub const RT_BLOB_BYTES: u64` in the plugin sets the buffer capacity). `examples/biopsy` uses them.
 6. Pass `--has-gui` to `blood-dsp bundle` (or set `"has_gui": true` in `plugin.json`).
 
 ### Images and custom fonts
@@ -325,6 +325,25 @@ c.restore()
 - **Fonts:** embedded font assets load on macOS, iOS and Windows (Windows 10 1703 or later). On Linux and web a `register_font` name is still a font family name.
 
 `examples/reverberb` is a full editor built this way.
+
+### Latency and tail that change while running
+
+A plugin reports its latency and tail through `Shared.latency_samples` / `Shared.tail_samples` (an atomic field the audio side writes, or a method). When a parameter changes them at run time (a look-ahead switch, a delay's feedback), nothing else is needed: every format adapter notices and tells the host in the way that format requires.
+
+| Format | What the host sees |
+| :--- | :--- |
+| CLAP | `request_restart`, then `clap_host_latency.changed` inside the next `activate`; `clap_host_tail.changed` on the audio thread |
+| VST3 | `restartComponent(kLatencyChanged)` on the UI thread. VST3 has no flag for the tail: hosts call `getTailSamples` |
+| Audio Unit v2 | property-changed for `kAudioUnitProperty_Latency` / `kAudioUnitProperty_TailTime` on the main thread |
+| AUv3 | key-value change of `latency` / `tailTime` on the main queue |
+| LV2 | the `lv2:reportsLatency` output port, written on every run |
+| WAM 2.0 | the node's `getCompensationDelay()` follows, and `wam-info` is dispatched on the audio node |
+| Web playground | `node.latencySamples`, `node.onLatency(fn)` |
+
+- Write the value from the audio side when the parameter is applied (see `examples/tourniquet`), not from the editor: hosts compensate for what the DSP does.
+- The comparison never runs on the audio thread. CLAP's audio thread only decides when to ask for a main-thread callback (shortly after parameter traffic, otherwise once a second); VST3 and Audio Units poll about 8 times a second from a main-thread timer.
+- VST3 on Linux uses the host's `IRunLoop` for that timer; a host that offers none gets no run-time notification.
+- `scripts/verify/latency/run.sh` checks every format with small host stubs (`scripts/verify/latency/run-linux-docker.sh` on Linux, `scripts/verify/windows/verify-latency.ps1` on Windows).
 
 ### Sidechain input
 
