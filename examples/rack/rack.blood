@@ -474,6 +474,7 @@ pub fn RackShared.publish_plan_if_changed(mut s: RackShared) -> bool {
 /// Mount (rack-system.md section 14.2): clears the trace rings of the type, then publishes the
 /// new plan. Returns the row the module went into, or `.None` when nothing changed.
 pub fn RackShared.mount(mut s: RackShared, ty: u64, target: Option<(u64, u64)>) -> Option<u64> {
+    s.touch_ui()
     let row = s.patch.mount(ty, target)
     if row.is_some() {
         let t0 = example.rack.tables.MOD_TRACE0[ty].to_u64()
@@ -528,6 +529,7 @@ priv fn finite_f32_or(bits: u32, fallback: f32) -> f32 {
 /// this build knows leaves the rest at their defaults; extra ones are ignored; `P_RUN` always
 /// resets to stopped. Corrupt payloads are rejected atomically without mutating state.
 pub fn decode_state_payload(mut s: RackShared, payload: [u8]) -> bool {
+    s.touch_ui()
     if blood_dsp_params.state.is_bdpb_payload(payload) {
         match blood_dsp_params.state.decode_params_and_blob(payload) {
             .Some(decoded) => {
@@ -604,10 +606,51 @@ pub fn RackShared.poll_telemetry(mut s: RackShared) -> bool {
 
 // ── GUI glue ──────────────────────────────────────────────────────────────────────────────────
 
+/// Everything of the patch a frame draws, folded into one word: the revision (every edit of
+/// slots and cables), the load epoch, and the fields that change without a revision.
+@overflow(wrap)
+priv fn patch_signature(p: example.rack.patch.Patch) -> u64 {
+    let h = p.rev.to_u64() | (p.epoch.to_u64() << 32u64)
+    h = h * 0x100000001B3u64 + p.cable_opacity.to_bits().to_u64()
+    h = h * 0x100000001B3u64 + p.slack.to_bits().to_u64()
+    h = h * 0x100000001B3u64 + (p.kbd_octave + 8i32).to_u64()
+    h = h * 0x100000001B3u64 + p.mu_bits.to_u64()
+    h = h * 0x100000001B3u64 + p.seed.to_u64()
+    h = h * 0x100000001B3u64 + p.slots.len()
+    h * 0x100000001B3u64 + p.cables.len()
+}
+
+@overflow(wrap)
+priv fn bytes_hash(data: [u8]) -> u64 {
+    let h = 0xCBF29CE484222325u64
+    let i = 0u64
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * 0x100000001B3u64
+        i = i + 1u64
+    }
+    h
+}
+
+/// The editor's picture may have changed in a way the build's inputs do not show.
+priv fn RackShared.touch_ui(mut s: RackShared) {
+    if s.ui.len() > 0u64 { s.ui[0].dirty = true }
+}
+
+/// Builds the frame; false when it equals the last one. An editor at rest (no input, the same
+/// parameter values, patch, telemetry and traces as the last build, nothing animating) is not
+/// rebuilt at all: the answer is false without drawing a single command.
 pub fn RackShared.gui_build_canvas(mut s: RackShared) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
-    let _ = s.poll_telemetry()
-    s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
+    let fresh = s.poll_telemetry()
+    // read before the build: a change that lands while it runs is seen by the next frame
+    let gen = std.sync.Shared.with(s.store, { st => st.generation() })
+    let pos = std.sync.Shared.with(s.traces, { tb => tb.pos() })
+    let sig = patch_signature(s.patch)
+    if !fresh && s.ui[0].can_rest(gen, sig, pos) { return false }
+    if fresh { s.ui[0].dirty = true }
+    let changed = s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
+    s.ui[0].note_built(changed, gen, sig, pos)
+    changed
 }
 
 /// A module the picker just mounted (rack-system.md section 14.2): its trace rings still hold
@@ -642,6 +685,7 @@ pub fn RackShared.gui_pointer(
     if s.ui[0].canvas.cmds.len() == 0u64 {
         let _ = s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
     }
+    s.ui[0].dirty = true
     s.ui[0].handle_pointer(s.store, mut s.patch, kind, x, y, delta, modifiers)
     s.clear_traces_of_mounted()
     let _ = s.publish_plan_if_changed()
@@ -654,6 +698,7 @@ pub fn RackShared.gui_key(
     modifiers: u32,
 ) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
+    s.ui[0].dirty = true
     let used = s.ui[0].handle_key(s.store, mut s.patch, kind, codepoint, modifiers)
     s.clear_traces_of_mounted()
     let _ = s.publish_plan_if_changed()
@@ -691,6 +736,10 @@ pub fn RackShared.pack_rt_status(mut s: RackShared) -> (u64, u32) {
 }
 
 pub fn RackShared.apply_rt_status(mut s: RackShared, packed: u64) {
+    if s.ui.len() > 0u64 && s.ui[0].seen_rt_word != packed {
+        s.ui[0].seen_rt_word = packed
+        s.ui[0].dirty = true
+    }
     let pu = example.rack.tables.M_PU
     s.last_telem.disp[pu * 4u64] = (packed & 0x7Fu64).to_f32()
     s.last_telem.disp[pu * 4u64 + 1u64] = ((packed >> 7u64) & 1u64).to_f32()
@@ -755,6 +804,13 @@ pub fn RackShared.apply_rt_blob(mut s: RackShared, data: [u8]) -> bool {
     if disp_count > RT_BLOB_DISP_COUNT { return false }
     let expected_len = RT_BLOB_HEADER_BYTES + disp_count.to_u64() * 4u64
     if data.len() < expected_len { return false }
+    if s.ui.len() > 0u64 {
+        let h = bytes_hash(data)
+        if s.ui[0].seen_rt_blob != h {
+            s.ui[0].seen_rt_blob = h
+            s.ui[0].dirty = true
+        }
+    }
 
     let flags = read_u32(data, 8u64)
     s.last_telem.run = (flags & 1u32) != 0u32
