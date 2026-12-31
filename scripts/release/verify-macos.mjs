@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { catalog, formats, payloads } from "./catalog.mjs";
 
-// Ask Installer to resolve the product, including the hidden payload choices.
+// Ask Installer which packages it attributes to each row, including the actual sizes.
 // Checking the XML source alone would miss disabled checkboxes and ignored expressions.
 export function verifyChoices(root, pkg) {
   const read = (...args) =>
@@ -13,14 +13,54 @@ export function verifyChoices(root, pkg) {
         input: execFileSync("/usr/sbin/installer", [...args, "-pkg", pkg, "-target", "/"]),
       }),
     );
-  const options = read("-showChoicesXML")[0].childItems.filter((c) => c.choiceIsVisible && c.choiceIsEnabled);
+  const groups = read("-showChoicesXML")[0].childItems.filter((c) => c.choiceIsVisible);
+  assert.deepEqual(
+    groups.map((c) => c.choiceTitle),
+    ["Plugin Formats", "Plugins"],
+  );
+  const options = groups.flatMap((g) => g.childItems);
   assert(
     options.some((c) => c.choiceTitle === "JT-4000 Micro Editor"),
     "Missing JT-4000 Micro Editor checkbox",
   );
+  for (const c of [...groups, ...options]) {
+    assert(
+      c.choiceIsVisible && c.choiceIsEnabled && c.choiceDescription?.trim(),
+      "Missing selectable row or description for " + c.choiceIdentifier,
+    );
+  }
   const formatIds = Object.keys(formats("darwin"));
-  const visible = [...catalog.map((p) => p.slug), ...formatIds];
-  assert.deepEqual(options.map((c) => c.choiceIdentifier).sort(), visible.sort());
+  const pluginIds = catalog.map((p) => p.slug);
+  const visible = [...pluginIds, ...formatIds];
+  const products = payloads("darwin");
+  const sizes = new Map(
+    products.map(({ slug, format }) => {
+      const name = slug + "." + format + ".pkg";
+      const info = readFileSync(join(root, "payload", name, "PackageInfo"), "utf8");
+      const kb = Number(info.match(/<payload [^>]*installKBytes="(\d+)"/)?.[1]);
+      assert(kb > 0, "Missing package size for " + name);
+      return [name, kb];
+    }),
+  );
+  // Each group describes the same installation, viewed along a different axis.
+  for (const [group, ids, key] of [
+    [groups[0], formatIds, "format"],
+    [groups[1], pluginIds, "slug"],
+  ]) {
+    assert.deepEqual(group.childItems.map((c) => c.choiceIdentifier).sort(), ids.sort());
+    for (const item of group.childItems) {
+      const expected = products
+        .filter((p) => p[key] === item.choiceIdentifier && p.format !== "standalone")
+        .map((p) => p.slug + "." + p.format + ".pkg");
+      const active = item.pathsOfActivePackagesInChoice.map((url) => url.split("#").at(-1));
+      assert.deepEqual(active.sort(), expected.sort(), item.choiceTitle);
+      assert.equal(
+        item.choiceSizeInKilobytes,
+        expected.reduce((sum, name) => sum + sizes.get(name), 0),
+        item.choiceTitle,
+      );
+    }
+  }
   const changes = join(root, "selection.plist");
   // Hosted runners can also exercise real installs. Start with a narrow choice,
   // then add the default set and finally the standalone app(s) on the same VM.
@@ -59,10 +99,14 @@ export function verifyChoices(root, pkg) {
     const active = states
       .filter((c) => c.choiceAttribute === "selected" && c.attributeSetting === 1)
       .map((c) => c.choiceIdentifier);
-    const expected = payloads("darwin")
+    assert.deepEqual(
+      active.filter((id) => visible.includes(id)).sort(),
+      [...enabled].sort(),
+      "Incorrect macOS installation choices",
+    );
+    const expected = products
       .filter((p) => enabled.includes(p.slug) && enabled.includes(p.format))
       .map((p) => p.slug + "." + p.format);
-    assert.deepEqual(active.sort(), [...enabled, ...expected].sort(), "Incorrect macOS installation choices");
     if (hosted) {
       const apply = selection ? ["-applyChoiceChangesXML", changes] : [];
       execFileSync("sudo", ["/usr/sbin/installer", "-pkg", pkg, "-target", "/", ...apply], {

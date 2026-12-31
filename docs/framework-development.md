@@ -118,7 +118,7 @@ The suite starts with all plugins and plugin formats selected. **Standalone apps
 
 | System | Selectable suite | Alternative |
 | --- | --- | --- |
-| macOS on Apple silicon | In the PKG, choose Customize and select CLAP, VST3, LV2, Audio Units or apps. | Open the DMG for manual copying. |
+| macOS on Apple silicon | In the PKG, expand **Plugin Formats** and **Plugins**. Click a row to read its description. Both groups show the same install size broken down in different ways. | Open the DMG for manual copying. |
 | Windows x64 | Run the setup EXE. Expand Formats and Plugins to change the selection. | Extract the ZIP for manual copying. |
 | Linux x86-64 and ARM64 | Extract the suite tarball. Run `./install.sh` as your own user and follow the prompts. | Install the DEB for all plugin formats system-wide, without standalone apps. |
 

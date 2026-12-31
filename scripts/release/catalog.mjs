@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 export const version = readFileSync("cli/blood_dsp/package.blood", "utf8").match(/version: "([^"]+)"/)[1];
 export const catalog = JSON.parse(readFileSync("examples/examples.json", "utf8"))
   .examples.filter((e) => !e.dev)
-  .map(({ slug, bundle, ui, plugins }) => ({
+  .map(({ slug, bundle, ui, plugins, install_description }) => ({
     slug,
     bundle,
     app: ui !== "none",
+    description: install_description ?? plugins.map((p) => p.web?.blurb ?? p.title).join(". ") + ".",
     label: plugins.map((p) => p.web?.name ?? p.title).join(" + "),
   }));
 

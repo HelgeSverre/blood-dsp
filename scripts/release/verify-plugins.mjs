@@ -130,9 +130,9 @@ if (win) {
   await uninstall();
   install("full", "/TYPE=full");
 } else if (mac) {
-  verifyChoices(root, asset(".pkg"));
   run("hdiutil", "verify", asset(".dmg"));
   run("pkgutil", "--expand-full", asset(".pkg"), extracted);
+  verifyChoices(root, asset(".pkg"));
 } else {
   verifyLinux(root, join(assets, suiteFiles(target)[0]), compare);
   run("dpkg-deb", "--info", asset(".deb"));

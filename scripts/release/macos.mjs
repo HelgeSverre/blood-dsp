@@ -15,28 +15,62 @@ const escape = (s) => s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").repla
 export function macSuite(root, output) {
   const dir = join(root, "pkg");
   mkdirSync(dir);
+  const products = payloads("darwin").map((p) => ({
+    ...p,
+    key: p.slug + "." + p.format,
+    id: "com.helgesverre.blood-dsp." + p.slug.replaceAll("_", "-") + "." + p.format,
+  }));
   const choices = [],
     refs = [],
     lines = [];
-  function choice(id, attrs, body = "") {
-    lines.push('<line choice="' + id + '"/>');
-    choices.push('<choice id="' + id + '" ' + attrs + ">" + body + "</choice>");
+  function group(id, title, description, rows) {
+    lines.push(`<line choice="${id}">`);
+    choices.push(`<choice id="${id}" title="${escape(title)}" description="${escape(description)}"/>`);
+    for (const [key, label, detail] of rows) {
+      lines.push(`  <line choice="${key}"/>`);
+      const packages = products.filter((p) => (id === "formats" ? p.format : p.slug) === key);
+      choices.push(
+        `<choice id="${key}" title="${escape(label)}" description="${escape(detail)}" start_selected="${key !== "standalone"}">`,
+        ...packages.map((p) => `  <pkg-ref id="${p.id}"/>`),
+        "</choice>",
+      );
+    }
+    lines.push("</line>");
   }
-  for (const [id, label] of Object.entries({
-    vst3: "VST3",
-    auv2: "Audio Units",
-    clap: "CLAP",
-    lv2: "LV2",
-    standalone: "Standalone apps",
-  })) {
-    choice(id, 'title="' + label + '" start_selected="' + (id !== "standalone") + '"');
-  }
-  for (const { slug, label } of catalog) choice(slug, 'title="' + escape(label) + '" start_selected="true"');
+  group(
+    "formats",
+    "Plugin Formats",
+    "Choose the formats your music software supports. Each format applies to every selected plugin.",
+    [
+      [
+        "vst3",
+        "VST3",
+        "For hosts such as Cubase, Ableton Live and REAPER. Installs in " + locations.vst3 + ".",
+      ],
+      [
+        "auv2",
+        "Audio Units",
+        "For Logic Pro, GarageBand and other Audio Unit hosts. Installs in " + locations.auv2 + ".",
+      ],
+      ["clap", "CLAP", "For CLAP hosts such as Bitwig Studio. Installs in " + locations.clap + "."],
+      ["lv2", "LV2", "For LV2 hosts such as Ardour. Installs in " + locations.lv2 + "."],
+      [
+        "standalone",
+        "Standalone apps",
+        "Run selected plugins directly from Applications without opening a host. Gain has no standalone app.",
+      ],
+    ],
+  );
+  group(
+    "plugins",
+    "Plugins",
+    "Choose which plugins to install in the selected formats. Both groups show the same files. Space Required counts each file once.",
+    catalog.map((p) => [p.slug, p.label, p.description]),
+  );
 
-  // One package per intersection. The two sets of visible controls stay independent.
-  for (const { slug, name, format } of payloads("darwin")) {
-    const key = slug + "." + format;
-    const id = "com.helgesverre.blood-dsp." + key.replaceAll("_", "-");
+  // Both rows point to the same package so Installer can calculate sizes by
+  // format and by plugin. Only activate a package when both rows are selected.
+  for (const { slug, name, format, key, id } of products) {
     const stage = join(dir, key);
     const plist = stage + ".plist";
     mkdirSync(stage);
@@ -59,12 +93,8 @@ export function macSuite(root, output) {
       plist,
       stage + ".pkg",
     ]);
-    choice(
-      key,
-      `visible="false" selected="choices['${slug}'].selected &amp;&amp; choices['${format}'].selected"`,
-      `<pkg-ref id="${id}"/>`,
-    );
-    refs.push(`<pkg-ref id="${id}" version="${version}">#${key}.pkg</pkg-ref>`);
+    const active = `choices['${slug}'].selected &amp;&amp; choices['${format}'].selected`;
+    refs.push(`<pkg-ref id="${id}" version="${version}" active="${active}">#${key}.pkg</pkg-ref>`);
   }
   const dist = join(dir, "distribution.xml");
   writeFileSync(
