@@ -1,19 +1,20 @@
 # Blood DSP CLI and SDK Installer for Windows (PowerShell 5.1 / 7+)
 #
 # Installs the pure-Blood `blood-dsp` CLI, C/C++/JS format shims, and Blood SDK packages
-# into `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp"), compiles the native
-# `blood-dsp.exe` binary with Blood 0.0.28 (zero Python required!), and installs it into
+# into `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp"), downloads the native
+# `blood-dsp.exe` binary built with Blood 0.0.28 (zero Python required!), and installs it into
 # `$env:BLOOD_DSP_BIN` (default: "$HOME\.local\bin").
 #
 # Usage:
 #   irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
-#   .\install.ps1 -Version v0.1.0
+#   .\install.ps1 -Version v0.2.0
 #   .\install.ps1 -Uninstall
 param(
     [string]$Version = "",
     [string]$Repo    = "",
     [string]$HomeDir = "",
     [string]$BinDir  = "",
+    [switch]$NoPath,
     [switch]$Uninstall
 )
 
@@ -21,13 +22,13 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($HOME) { $HOME } else { "C:\ProgramData" }
-if (-not $Version) { $Version = if ($env:BLOOD_DSP_REF) { $env:BLOOD_DSP_REF } else { "main" } }
+if (-not $Version) { $Version = if ($env:BLOOD_DSP_REF) { $env:BLOOD_DSP_REF } else { "v0.2.0" } }
 if (-not $Repo)    { $Repo    = if ($env:BLOOD_DSP_REPO) { $env:BLOOD_DSP_REPO } else { "HelgeSverre/blood-dsp" } }
 if (-not $HomeDir) { $HomeDir = if ($env:BLOOD_DSP_HOME) { $env:BLOOD_DSP_HOME } else { Join-Path $userHome ".blood-dsp" } }
 if (-not $BinDir)  { $BinDir  = if ($env:BLOOD_DSP_BIN)  { $env:BLOOD_DSP_BIN }  else { Join-Path $userHome ".local\bin" } }
 
 if ($Uninstall) {
-    if (Test-Path $HomeDir) { Remove-Item -Recurse -Force $HomeDir }
+    if (Test-Path (Join-Path $HomeDir "sdk\.sdk-ref")) { Remove-Item -Recurse -Force (Join-Path $HomeDir "sdk") }
     foreach ($f in @("blood-dsp.exe", "blood-dsp.exe.old", "blood-dsp.cmd")) {
         $p = Join-Path $BinDir $f
         if (Test-Path $p) { Remove-Item -Force $p }
@@ -83,118 +84,87 @@ if (-not $env:BLOOD_GIT) {
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-dsp-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
+$sdkDir = Join-Path $HomeDir "sdk"
+$stageDir = Join-Path $HomeDir (".sdk.staging." + [System.Guid]::NewGuid().ToString("N"))
+$backup = "$stageDir.previous"
+$builtExe = Join-Path $stageDir "bin\blood-dsp.exe"
+$installedExe = Join-Path $BinDir "blood-dsp.exe"
+$oldExe = "$installedExe.old"
+
+function Get-ReleaseAsset([string]$Name) {
+    $dest = Join-Path $tmpDir $Name
+    if ($env:BLOOD_DSP_RELEASE_DIR) {
+        Copy-Item -LiteralPath (Join-Path $env:BLOOD_DSP_RELEASE_DIR $Name) -Destination $dest
+    } else {
+        Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/$Version/$Name" -OutFile $dest -UseBasicParsing
+    }
+    return $dest
+}
+
 try {
-    $zipPath = Join-Path $tmpDir "blood-dsp.zip"
-    $urlTag  = "https://github.com/$Repo/archive/refs/tags/$Version.zip"
-    $urlHead = "https://github.com/$Repo/archive/refs/heads/$Version.zip"
-    $urlSha  = "https://github.com/$Repo/archive/$Version.zip"
-
-    Write-Host "[..] Downloading Blood DSP ($Repo @ $Version)..."
-    $downloaded = $false
-    foreach ($u in @($urlTag, $urlHead, $urlSha)) {
-        try {
-            Invoke-WebRequest -Uri $u -OutFile $zipPath -UseBasicParsing
-            $downloaded = $true
-            break
-        } catch {
-            continue
+    New-Item -ItemType Directory -Force -Path $HomeDir, $BinDir | Out-Null
+    if ($Version -match '^v[0-9]') {
+        $asset = "blood-dsp-sdk-windows-x86_64.zip"
+        $sumFile = Get-ReleaseAsset "SHA256SUMS.txt"
+        $line = @(Get-Content $sumFile | Where-Object { $_ -match "^[0-9a-f]{64}\s+$([regex]::Escape($asset))$" })
+        if ($line.Count -ne 1) { throw "Missing or duplicate checksum for $asset" }
+        $zip = Get-ReleaseAsset $asset
+        if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash -ne $line[0].Substring(0, 64)) {
+            throw "Checksum mismatch for $asset"
         }
-    }
-    if (-not $downloaded) {
-        throw "Failed to download Blood DSP ref '$Version' from https://github.com/$Repo"
-    }
-
-    Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
-    $srcDir = Get-ChildItem -Path $tmpDir -Directory | Select-Object -First 1
-    if (-not $srcDir -or -not (Test-Path (Join-Path $srcDir.FullName "cli\blood_dsp\package.blood"))) {
-        throw "Downloaded archive did not contain cli\blood_dsp\package.blood"
-    }
-
-    $sdkDir   = Join-Path $HomeDir "sdk"
-    $stageDir = Join-Path $HomeDir (".sdk.staging." + $PID)
-    if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets"), $BinDir | Out-Null
-
-    foreach ($dir in @("cli", "shims", "scripts", "packages")) {
-        Copy-Item -Recurse -Force (Join-Path $srcDir.FullName $dir) (Join-Path $stageDir $dir)
-    }
-    $fontsSrc = Join-Path $srcDir.FullName "assets\fonts"
-    if (Test-Path $fontsSrc) {
-        Copy-Item -Recurse -Force $fontsSrc (Join-Path $stageDir "assets\fonts")
-    }
-    foreach ($f in @("package.lock", "LICENSE")) {
-        $fp = Join-Path $srcDir.FullName $f
-        if (Test-Path $fp) { Copy-Item -Force $fp (Join-Path $stageDir $f) }
-    }
-    Set-Content -Path (Join-Path $stageDir ".sdk-ref") -Value $Version -NoNewline -Encoding ASCII
-
-    if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
-    Move-Item -Force $stageDir $sdkDir
-
-    $sdkBinDir = Join-Path $sdkDir "bin"
-    New-Item -ItemType Directory -Force -Path $sdkBinDir | Out-Null
-    $builtExe = Join-Path $sdkBinDir "blood-dsp.exe"
-
-    $prebuiltOk = $false
-    if ($Version -like "v*") {
-        $asset = "blood-dsp-windows-x86_64.zip"
-        $preUrl = "https://github.com/$Repo/releases/download/$Version/$asset"
-        $preZip = Join-Path $tmpDir $asset
-        try {
-            Invoke-WebRequest -Uri $preUrl -OutFile $preZip -UseBasicParsing
-            $sumOk = $true
-            try {
-                $sumFile = Join-Path $tmpDir "SHA256SUMS.txt"
-                Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/$Version/SHA256SUMS.txt" -OutFile $sumFile -UseBasicParsing
-                $line = Get-Content $sumFile | Where-Object { $_ -match "\s+$asset$" } | Select-Object -First 1
-                if ($line) {
-                    $exp = ($line -split "\s+")[0].ToLowerInvariant()
-                    $act = (Get-FileHash -Path $preZip -Algorithm SHA256).Hash.ToLowerInvariant()
-                    if ($act -ne $exp) {
-                        Write-Warning "SHA-256 mismatch for $asset; falling back to source build."
-                        $sumOk = $false
-                    }
-                }
-            } catch { }
-            if ($sumOk) {
-                Expand-Archive -Path $preZip -DestinationPath $sdkBinDir -Force
-                if (Test-Path $builtExe) {
-                    & $builtExe --version | Out-Null
-                    if ($LASTEXITCODE -eq 0) {
-                        $prebuiltOk = $true
-                        Write-Host "[OK] Downloaded prebuilt native 'blood-dsp.exe' ($Version)"
-                    }
-                }
-            }
-        } catch { }
-    }
-
-    if (-not $prebuiltOk) {
-        Write-Host "[..] Compiling native pure-Blood 'blood-dsp.exe' CLI..."
-        Push-Location (Join-Path $sdkDir "cli\blood_dsp")
+        Expand-Archive -Path $zip -DestinationPath $tmpDir -Force
+        Move-Item (Join-Path $tmpDir "sdk") $stageDir
+        if ((Get-Content (Join-Path $stageDir ".sdk-ref") -Raw).Trim() -cne $Version) {
+            throw "Incorrect SDK ref for $Version"
+        }
+    } else {
+        $zip = Join-Path $tmpDir "source.zip"
+        Invoke-WebRequest -Uri "https://github.com/$Repo/archive/$Version.zip" -OutFile $zip -UseBasicParsing
+        Expand-Archive -Path $zip -DestinationPath $tmpDir -Force
+        $src = Get-ChildItem -Path $tmpDir -Directory | Select-Object -First 1
+        if (-not $src -or -not (Test-Path (Join-Path $src.FullName "cli\blood_dsp\package.blood"))) {
+            throw "No native CLI source for $Version"
+        }
+        New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets"), (Join-Path $stageDir "bin") | Out-Null
+        foreach ($item in @("cli", "shims", "scripts", "packages", "assets\fonts", "package.lock", "LICENSE")) {
+            Copy-Item -Recurse -Force (Join-Path $src.FullName $item) (Join-Path $stageDir $item)
+        }
+        Set-Content -Path (Join-Path $stageDir ".sdk-ref") -Value $Version -NoNewline -Encoding ASCII
+        Push-Location (Join-Path $stageDir "cli\blood_dsp")
         try {
             & $bloodExe build --release -o $builtExe
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to compile cli\blood_dsp with exit code $LASTEXITCODE"
-            }
-        } finally {
-            Pop-Location
+            if ($LASTEXITCODE -ne 0) { throw "CLI build failed" }
+        } finally { Pop-Location }
+    }
+    foreach ($item in @("shims\include\blood_dsp_v1.h", "packages\blood_dsp_core\package.blood")) {
+        if (-not (Test-Path (Join-Path $stageDir $item))) { throw "Incomplete SDK" }
+    }
+    $savedRoot = $env:BLOOD_DSP_SDK_ROOT
+    try {
+        $env:BLOOD_DSP_SDK_ROOT = $stageDir
+        $info = & $builtExe --version
+        if ($LASTEXITCODE -ne 0 -or ($Version -match '^v[0-9]' -and
+            -not $info.StartsWith("blood-dsp $($Version.Substring(1)) (ref=$Version,"))) {
+            throw "CLI version mismatch for $Version"
         }
-    }
+    } finally { $env:BLOOD_DSP_SDK_ROOT = $savedRoot }
 
-    $legacyCmd = Join-Path $BinDir "blood-dsp.cmd"
-    if (Test-Path $legacyCmd) { Remove-Item -Force $legacyCmd }
-    $installedExe = Join-Path $BinDir "blood-dsp.exe"
-    $oldExe = Join-Path $BinDir "blood-dsp.exe.old"
-    if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }
-    # Windows locks running executables against overwrite, but allows renaming them first.
-    if (Test-Path $installedExe) {
-        try {
-            Move-Item -Force $installedExe $oldExe
-        } catch { }
+    # A running executable can be renamed but cannot be overwritten on Windows.
+    if (Test-Path $oldExe) { Remove-Item -Force $oldExe }
+    if (Test-Path $sdkDir) { Move-Item $sdkDir $backup }
+    try {
+        Move-Item $stageDir $sdkDir
+        if (Test-Path $installedExe) { Move-Item $installedExe $oldExe }
+        Copy-Item (Join-Path $sdkDir "bin\blood-dsp.exe") $installedExe
+    } catch {
+        if (Test-Path $oldExe) { Move-Item -Force $oldExe $installedExe }
+        if (Test-Path $sdkDir) { Move-Item $sdkDir $stageDir }
+        if (Test-Path $backup) { Move-Item $backup $sdkDir }
+        throw
     }
-    Copy-Item -Force $builtExe $installedExe
+    if (Test-Path $backup) { Remove-Item -Recurse -Force $backup }
     if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }
+    if ($NoPath) { return }
 
     $defaultHome = Join-Path $userHome ".blood-dsp"
     if ($HomeDir -ne $defaultHome) {
@@ -218,5 +188,6 @@ try {
     Write-Host "Verify your toolchain:"
     Write-Host "  blood-dsp doctor"
 } finally {
+    if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue }
     if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue }
 }
