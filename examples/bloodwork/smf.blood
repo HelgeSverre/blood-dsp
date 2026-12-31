@@ -1,0 +1,108 @@
+namespace bloodwork.smf
+
+// Bloodwork: the captured log as a Standard MIDI File (format 0, one track, 960 ticks per
+// quarter note). Sample times become ticks at one tempo, the one written into the file, so the
+// file plays back with the timing that was captured.
+
+pub const PPQ: u32 = 960u32
+
+pub struct SmfFile {
+    pub bytes: Vec<u8>
+    /// Messages written to the track.
+    pub events: u32
+    /// SysEx messages left out because they were longer than the log keeps.
+    pub cut_sysex: u32
+    pub bpm: f64
+}
+
+priv fn put_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+/// The tempo the file is written at: the host's, else the MIDI clock's, else 120.
+pub fn file_tempo(m: bloodwork.model.Model) -> f64 {
+    let bpm = if m.host_known { m.host_bpm } else if m.clk_bpm > 0.0 { m.clk_bpm } else { 120.0 }
+    if bpm < 10.0 { 10.0 } else if bpm > 999.0 { 999.0 } else { bpm }
+}
+
+/// Builds the file from everything in the log, whatever the filters show: channel messages
+/// (the single messages of grouped rows included) and complete SysEx messages. Clock, start,
+/// stop and the other system messages have no place in a MIDI file and are left out.
+/// `events` is 0 and `bytes` empty when the log holds nothing to write.
+pub fn build(m: bloodwork.model.Model) -> SmfFile {
+    let bpm = file_tempo(m)
+    let track = Vec.with_capacity<u8>(m.len * 4u64 + 64u64)
+    // Track name, tempo, 4/4.
+    let name: [u8] = "Bloodwork capture"
+    track.push(0u8); track.push(0xFFu8); track.push(0x03u8)
+    blood_dsp_midi.smf.encode_smf_vlq(name.len().to_u32(), mut track)
+    let n = 0u64
+    while n < name.len() { track.push(name[n]); n = n + 1u64 }
+    let us = std.f64.round(60000000.0 / bpm).to_u32()
+    track.push(0u8); track.push(0xFFu8); track.push(0x51u8); track.push(3u8)
+    track.push(((us >> 16u32) & 0xFFu32).to_u8()); track.push(((us >> 8u32) & 0xFFu32).to_u8()); track.push((us & 0xFFu32).to_u8())
+    track.push(0u8); track.push(0xFFu8); track.push(0x58u8); track.push(4u8)
+    track.push(4u8); track.push(2u8); track.push(24u8); track.push(8u8)
+
+    let ticks_per_sample = bpm / 60.0 * PPQ.to_f64() / m.sample_rate
+    let events = 0u32
+    let cut = 0u32
+    let t_first = 0u64
+    let last_tick = 0u64
+    let i = 0u64
+    while i < m.len {
+        let e = m.log[(m.head + i) % bloodwork.model.LOG_CAP]
+        i = i + 1u64
+        let is_sysex = e.kind == bloodwork.decode.K_SYSEX
+        if !is_sysex && (e.status < 0x80u8 || e.status >= 0xF0u8) { continue }
+        let sx: Option<u64> = if is_sysex { m.sysex_index(e.a.to_u32()) } else { .None }
+        if is_sysex {
+            // Only a message whose every byte was kept can be written.
+            let whole = match sx {
+                .Some(ix) => m.sysex[ix].body.len() + 1u64 >= m.sysex[ix].total.to_u64() && m.sysex[ix].body.len() > 0u64
+                .None => false
+            }
+            if !whole { cut = cut + 1u32; continue }
+        }
+        if events == 0u32 { t_first = e.time }
+        let tick = if e.time > t_first { std.f64.round((e.time - t_first).to_f64() * ticks_per_sample).to_u64() } else { 0u64 }
+        let delta = if tick > last_tick { tick - last_tick } else { 0u64 }
+        last_tick = last_tick + delta
+        blood_dsp_midi.smf.encode_smf_vlq(if delta > 0x0FFFFFFFu64 { 0x0FFFFFFFu32 } else { delta.to_u32() }, mut track)
+        match sx {
+            .Some(ix) => {
+                let len = m.sysex[ix].body.len()
+                track.push(0xF0u8)
+                blood_dsp_midi.smf.encode_smf_vlq(len.to_u32(), mut track)
+                let b = 0u64
+                while b < len { track.push(m.sysex[ix].body[b]); b = b + 1u64 }
+            }
+            .None => {
+                track.push(e.status)
+                let dl = bloodwork.decode.data_len(e.status)
+                if dl >= 1u32 { track.push(e.d1) }
+                if dl >= 2u32 { track.push(e.d2) }
+            }
+        }
+        events = events + 1u32
+    }
+    if events == 0u32 {
+        return SmfFile { bytes: Vec.new<u8>(), events: 0u32, cut_sysex: cut, bpm: bpm }
+    }
+    track.push(0u8); track.push(0xFFu8); track.push(0x2Fu8); track.push(0u8)
+
+    let out = Vec.with_capacity<u8>(track.len() + 22u64)
+    out.push(77u8); out.push(84u8); out.push(104u8); out.push(100u8) // MThd
+    put_u32_be(mut out, 6u32)
+    out.push(0u8); out.push(0u8)                                     // format 0
+    out.push(0u8); out.push(1u8)                                     // one track
+    out.push(((PPQ >> 8u32) & 0xFFu32).to_u8()); out.push((PPQ & 0xFFu32).to_u8())
+    out.push(77u8); out.push(84u8); out.push(114u8); out.push(107u8) // MTrk
+    put_u32_be(mut out, track.len().to_u32())
+    let k = 0u64
+    while k < track.len() { out.push(track[k]); k = k + 1u64 }
+    SmfFile { bytes: move out, events: events, cut_sysex: cut, bpm: bpm }
+}

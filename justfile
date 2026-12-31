@@ -259,7 +259,7 @@ screenshot key: (_standalone key)
     #!/usr/bin/env bash
     set -euo pipefail
     eval "$(build/bin/blood-dsp examples standalone "{{key}}")"
-    "$EX_BIN" --scale 1 --snapshot "assets/examples/{{key}}.png"
+    "$EX_BIN" --scale 1 ${EX_SHOT[@]+"${EX_SHOT[@]}"} --snapshot "assets/examples/{{key}}.png"
     cwebp -quiet -q 82 -resize 400 0 "assets/examples/{{key}}.png" -o "assets/examples/thumbs/{{key}}.webp"
     echo "[OK] assets/examples/{{key}}.png and thumbs/{{key}}.webp"
 

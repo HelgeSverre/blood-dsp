@@ -1,0 +1,1046 @@
+namespace bloodwork.tests
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn pair() -> (bloodwork.BloodworkShared, bloodwork.BloodworkAudio) {
+    let (sh, au) = bloodwork.create_pair()
+    au.prepare(48000.0)
+    (move sh, move au)
+}
+
+/// Puts a SysEx message (F0 ... F7 included) into the audio side's buffer and reports it, the
+/// way the generated entry does.
+priv fn send_sysex(mut au: bloodwork.BloodworkAudio, off: u32, msg: [u8]) {
+    let keep = if msg.len() < au.sysex_in.len() { msg.len() } else { au.sysex_in.len() }
+    let i = 0u64
+    while i < keep { au.sysex_in[i] = msg[i]; i = i + 1u64 }
+    au.on_sysex(off, msg.len().to_u32())
+}
+
+priv fn sysex_of(body_len: u64, first: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(body_len + 2u64)
+    v.push(0xF0u8)
+    v.push(first)
+    let i = 1u64
+    while i < body_len { v.push((i % 100u64).to_u8()); i = i + 1u64 }
+    v.push(0xF7u8)
+    v
+}
+
+priv fn settings(sh: bloodwork.BloodworkShared) -> bloodwork.view.Settings {
+    sh.settings.read({ v => v })
+}
+
+priv fn reading(sh: bloodwork.BloodworkShared, seq: u32) -> str {
+    let out = Vec.new<u8>()
+    match sh.cap.m.entry(seq) {
+        .Some(e) => bloodwork.view.put_reading(mut out, sh.cap.m, e, settings(sh))
+        .None => {}
+    }
+    bloodwork.decode.text_of(out)
+}
+
+priv fn raw(sh: bloodwork.BloodworkShared, seq: u32, hex: bool) -> str {
+    let out = Vec.new<u8>()
+    match sh.cap.m.entry(seq) {
+        .Some(e) => bloodwork.view.put_raw(mut out, sh.cap.m, e, hex, 2u64)
+        .None => {}
+    }
+    bloodwork.decode.text_of(out)
+}
+
+priv fn time_text(sh: bloodwork.BloodworkShared, seq: u32, fmt: u32) -> str {
+    let out = Vec.new<u8>()
+    match sh.cap.m.entry(seq) {
+        .Some(e) => bloodwork.view.put_time(mut out, sh.cap.m, e, fmt)
+        .None => {}
+    }
+    bloodwork.decode.text_of(out)
+}
+
+priv fn entry(sh: bloodwork.BloodworkShared, seq: u32) -> bloodwork.model.LogEntry {
+    match sh.cap.m.entry(seq) {
+        .Some(e) => e
+        .None => bloodwork.model.LogEntry.empty()
+    }
+}
+
+/// Rows the log would show, as their `seq` numbers.
+priv fn rows(sh: bloodwork.BloodworkShared, anchor: u32) -> Vec<u32> {
+    let win = Vec.new<bloodwork.model.LogEntry>()
+    let _ = bloodwork.view.window(sh.cap.m, settings(sh), anchor, bloodwork.ui.LOG_ROWS, mut win)
+    let out = Vec.with_capacity<u32>(win.len())
+    let i = 0u64
+    while i < win.len() { out.push(win[i].seq); i = i + 1u64 }
+    out
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+/// Clicks the first hit target of the editor that carries `act` / `arg`.
+priv fn click(mut sh: bloodwork.BloodworkShared, act: u32, arg: i32, modifiers: u32) -> bool {
+    let _ = sh.gui_build_canvas()
+    let i = 0u64
+    while i < sh.ui[0].hits.len() {
+        let h = sh.ui[0].hits[i]
+        if h.act == act && h.arg == arg {
+            sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, h.box.cx(), h.box.cy(), 0.0f32, modifiers)
+            sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, h.box.cx(), h.box.cy(), 0.0f32, modifiers)
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn text_has(hay: [u8], needle: str) -> bool {
+    let n: [u8] = needle
+    if n.len() == 0u64 || hay.len() < n.len() { return n.len() == 0u64 }
+    let i = 0u64
+    while i + n.len() <= hay.len() {
+        let k = 0u64
+        while k < n.len() && hay[i + k] == n[k] { k = k + 1u64 }
+        if k == n.len() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// ============================================================================
+// Decoder
+// ============================================================================
+
+test "bloodwork_note_names_follow_the_middle_c_convention" {
+    assert bloodwork.decode.note_name(60u8, true) == "C3"
+    assert bloodwork.decode.note_name(60u8, false) == "C4"
+    assert bloodwork.decode.note_name(42u8, true) == "F#1"
+    assert bloodwork.decode.note_name(0u8, true) == "C-2"
+    assert bloodwork.decode.note_name(0u8, false) == "C-1"
+    assert bloodwork.decode.note_name(127u8, true) == "G8"
+    assert bloodwork.decode.is_black_key(61u8) && !bloodwork.decode.is_black_key(60u8)
+}
+
+test "bloodwork_controller_parameter_and_manufacturer_names" {
+    assert bloodwork.decode.cc_name(1u8, false) == "Mod Wheel"
+    assert bloodwork.decode.cc_name(33u8, false) == "Mod Wheel LSB"
+    assert bloodwork.decode.cc_name(74u8, false) == "Cutoff"
+    assert bloodwork.decode.cc_name(74u8, true) == "Slide"
+    assert bloodwork.decode.cc_name(64u8, false) == "Sustain"
+    assert bloodwork.decode.cc_name(123u8, false) == "All Notes Off"
+    assert bloodwork.decode.cc_name(3u8, false) == ""       // undefined in the specification
+    assert bloodwork.decode.cc_name(35u8, false) == ""      // and so is its LSB half
+    assert bloodwork.decode.rpn_name(0i32) == "Bend Range"
+    assert bloodwork.decode.rpn_name(6i32) == "MPE Config"
+    assert bloodwork.decode.rpn_name(16383i32) == "Null"
+
+    let roland: [u8] = [0x41u8, 0x10u8, 0x42u8, 0x12u8, 0x40u8, 0x00u8, 0x7Fu8, 0x00u8, 0x41u8, 0xF7u8]
+    assert bloodwork.decode.manufacturer_name(roland) == "Roland"
+    assert bloodwork.decode.sysex_summary(roland, 11u32) == "Roland · 11 bytes · DT1"
+    let novation: [u8] = [0x00u8, 0x20u8, 0x29u8, 0x02u8, 0x0Cu8, 0xF7u8]
+    assert bloodwork.decode.manufacturer_name(novation) == "Novation"
+    assert bloodwork.decode.manufacturer_id_len(novation) == 3u64
+    let identity: [u8] = [0x7Eu8, 0x7Fu8, 0x06u8, 0x01u8, 0xF7u8]
+    assert bloodwork.decode.sysex_summary(identity, 6u32) == "Universal · 6 bytes · identity request"
+    // An ID that is not in the table is shown as its bytes.
+    let unknown: [u8] = [0x00u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0xF7u8]
+    assert bloodwork.decode.sysex_summary(unknown, 6u32) == "ID 00 7F 7F · 6 bytes"
+}
+
+test "bloodwork_number_and_time_formatting" {
+    let a = Vec.new<u8>()
+    bloodwork.decode.put_thousands(mut a, 1284u64)
+    assert bloodwork.decode.text_of(a) == "1,284"
+    let b = Vec.new<u8>()
+    bloodwork.decode.put_thousands(mut b, 1000007u64)
+    assert bloodwork.decode.text_of(b) == "1,000,007"
+    let c = Vec.new<u8>()
+    bloodwork.decode.put_fixed(mut c, 57.84, 1u32, false)
+    assert bloodwork.decode.text_of(c) == "57.8"
+    let d = Vec.new<u8>()
+    bloodwork.decode.put_fixed(mut d, -20.16, 1u32, true)
+    assert bloodwork.decode.text_of(d) == "−20.2"
+    let e = Vec.new<u8>()
+    bloodwork.decode.put_fixed(mut e, 0.62, 2u32, true)
+    assert bloodwork.decode.text_of(e) == "+0.62"
+    // Bar 5, beat 2, a sixteenth in: 4/4 with 960 ticks to the beat.
+    let f = Vec.new<u8>()
+    bloodwork.decode.put_bar_beat(mut f, 17.25)
+    assert bloodwork.decode.text_of(f) == "5.2.240"
+    // Just under a beat rounds up to the next beat, never to tick 960.
+    let g = Vec.new<u8>()
+    bloodwork.decode.put_bar_beat(mut g, 3.99999999)
+    assert bloodwork.decode.text_of(g) == "2.1.000"
+    let h = Vec.new<u8>()
+    bloodwork.decode.put_bar_beat_16(mut h, 17.25)
+    assert bloodwork.decode.text_of(h) == "5.2.2"
+    assert bloodwork.decode.bend_value(0x6Cu8, 0x53u8) == 2540i32
+    assert bloodwork.decode.bend_value(0x0Fu8, 0x25u8) == -3441i32
+    assert near(bloodwork.decode.bend_semitones(-3441i32, 4800i32), -20.16, 0.01)
+    assert bloodwork.decode.data_len(0x90u8) == 2u32 && bloodwork.decode.data_len(0xC3u8) == 1u32
+    assert bloodwork.decode.data_len(0xF8u8) == 0u32 && bloodwork.decode.data_len(0xF2u8) == 2u32
+}
+
+// ============================================================================
+// Capture: audio thread -> ring -> log
+// ============================================================================
+
+test "bloodwork_a_block_of_mixed_events_reaches_the_log_in_order_with_its_sample_times" {
+    let (sh, au) = pair()
+    // Show clock too, so every message of the block is stored.
+    sh.settings.edit({ mut v => v.filters = v.filters | (1u32 << bloodwork.decode.F_CLOCK) })
+    let sx = sysex_of(12u64, 0x41u8)
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.on_midi1(0u32, 0x91u8, 64u8, 1u8)
+    au.on_midi1(5u32, 0xB2u8, 74u8, 91u8)
+    au.on_midi1(5u32, 0xE3u8, 0x6Cu8, 0x53u8)
+    au.on_midi1(17u32, 0xD4u8, 77u8, 0u8)
+    au.on_midi1(17u32, 0xC5u8, 11u8, 0u8)
+    au.on_midi1(40u32, 0xA6u8, 60u8, 33u8)
+    send_sysex(mut au, 64u32, sx.view_of())
+    au.on_midi1(100u32, 0xF8u8, 0u8, 0u8)
+    au.on_midi1(101u32, 0xFAu8, 0u8, 0u8)
+    au.on_midi1(127u32, 0x8Fu8, 60u8, 64u8)
+    au.tick_midi(128u32)
+    au.on_midi1(3u32, 0x80u8, 60u8, 0u8)
+    au.tick_midi(128u32)
+    sh.pull()
+
+    let st: [u8] = [0x90u8, 0x91u8, 0xB2u8, 0xE3u8, 0xD4u8, 0xC5u8, 0xA6u8, 0xF0u8, 0xF8u8, 0xFAu8, 0x8Fu8, 0x80u8]
+    let d1: [u8] = [60u8, 64u8, 74u8, 0x6Cu8, 77u8, 11u8, 60u8, 0x41u8, 0u8, 0u8, 60u8, 60u8]
+    let d2: [u8] = [100u8, 1u8, 91u8, 0x53u8, 0u8, 0u8, 33u8, 1u8, 0u8, 0u8, 64u8, 0u8]
+    let at: [u64] = [0u64, 0u64, 5u64, 5u64, 17u64, 17u64, 40u64, 64u64, 100u64, 101u64, 127u64, 131u64]
+    assert sh.cap.m.len == 12u64
+    let i = 0u64
+    while i < 12u64 {
+        let e = entry(sh, (i + 1u64).to_u32())
+        assert e.seq == (i + 1u64).to_u32()
+        assert e.status == st[i] && e.d1 == d1[i] && e.d2 == d2[i]
+        assert e.time == at[i]
+        i = i + 1u64
+    }
+    // The SysEx kept its bytes after F0 and its length on the wire.
+    let s = entry(sh, 8u32)
+    assert s.kind == bloodwork.decode.K_SYSEX && s.b == 14i32
+    match sh.cap.m.sysex_index(s.a.to_u32()) {
+        .Some(ix) => {
+            assert sh.cap.m.sysex[ix].body.len() == 13u64
+            assert sh.cap.m.sysex[ix].body[0] == 0x41u8 && sh.cap.m.sysex[ix].body[12] == 0xF7u8
+        }
+        .None => assert false
+    }
+    assert sh.cap.count_in() == 12u64 && sh.cap.count_out() == 12u64 && sh.cap.count_dropped() == 0u64
+    assert sh.cap.m.sample_rate == 48000.0 && sh.cap.m.now == 256u64
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_a_full_ring_drops_log_entries_and_counts_them_without_stalling" {
+    let (sh, au) = pair()
+    // Nobody drains the ring: the transport marker takes 4 words, short messages one each.
+    let total = bloodwork.RING_WORDS + 100u64
+    let i = 0u64
+    while i < total {
+        au.on_midi1((i % 128u64).to_u32(), 0x90u8, (i % 128u64).to_u8(), 100u8)
+        i = i + 1u64
+    }
+    au.tick_midi(128u32)
+    assert au.t.seen == total
+    assert au.t.dropped == 104u64
+    sh.pull()
+    assert sh.cap.count_in() == total && sh.cap.count_dropped() == 104u64
+    // The log is bounded too: it holds the newest 10,000 of what got through.
+    assert sh.cap.m.next_seq - 1u32 == (bloodwork.RING_WORDS - 4u64).to_u32()
+    assert sh.cap.m.len == bloodwork.model.LOG_CAP
+    assert sh.cap.m.first_seq() == (bloodwork.RING_WORDS - 4u64 - bloodwork.model.LOG_CAP + 1u64).to_u32()
+    // Once drained, capture goes on.
+    au.on_midi1(0u32, 0xB0u8, 7u8, 99u8)
+    au.tick_midi(128u32)
+    sh.pull()
+    let last = entry(sh, sh.cap.m.next_seq - 1u32)
+    assert last.status == 0xB0u8 && last.d1 == 7u8 && last.d2 == 99u8
+    assert sh.cap.count_dropped() == 104u64
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_a_sysex_message_goes_into_the_ring_whole_or_not_at_all" {
+    let (sh, au) = pair()
+    // Leave room for three words.
+    let fill = bloodwork.RING_WORDS - 4u64 - 3u64
+    let i = 0u64
+    while i < fill { au.on_midi1(0u32, 0x90u8, 60u8, 1u8); i = i + 1u64 }
+    assert au.t.dropped == 0u64
+    // 21 bytes after F0 need 2 + 3 words: it does not fit and nothing of it is pushed.
+    let sx = sysex_of(20u64, 0x43u8)
+    send_sysex(mut au, 0u32, sx.view_of())
+    assert au.t.dropped == 1u64
+    // A short message still fits.
+    au.on_midi1(0u32, 0xB0u8, 1u8, 2u8)
+    assert au.t.dropped == 1u64
+    au.tick_midi(64u32)
+    sh.pull()
+    let last = entry(sh, sh.cap.m.next_seq - 1u32)
+    assert last.status == 0xB0u8
+    assert sh.cap.m.sysex.len() == 0u64
+    // With room again the same message is logged, cut at what the log keeps when it is long.
+    let long = sysex_of(900u64, 0x43u8)
+    send_sysex(mut au, 0u32, long.view_of())
+    au.tick_midi(64u32)
+    sh.pull()
+    let s = entry(sh, sh.cap.m.next_seq - 1u32)
+    assert s.kind == bloodwork.decode.K_SYSEX && s.b == 902i32
+    assert sh.cap.m.sysex[0].body.len() == bloodwork.model.SYSEX_KEEP
+    assert text_has(reading(sh, s.seq), "Yamaha · 902 bytes") && text_has(reading(sh, s.seq), "cut")
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_the_log_keeps_the_newest_ten_thousand_messages" {
+    let (sh, au) = pair()
+    let i = 0u64
+    while i < 10050u64 {
+        au.on_midi1(0u32, 0xB0u8, 7u8, (i % 128u64).to_u8())
+        i = i + 1u64
+    }
+    au.tick_midi(128u32)
+    sh.pull()
+    assert sh.cap.m.len == 10000u64 && sh.cap.m.first_seq() == 51u32
+    assert sh.cap.m.index_of(50u32) == .None
+    assert entry(sh, 51u32).d2 == 50u8
+    assert entry(sh, 10050u32).d2 == (10049u64 % 128u64).to_u8()
+    sh.destroy()
+    au.destroy()
+}
+
+// ============================================================================
+// Decoding in the model
+// ============================================================================
+
+test "bloodwork_notes_pair_up_and_orphan_note_offs_are_flagged" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x90u8, 60u8, 96u8)
+    au.on_midi1(1u32, 0x90u8, 64u8, 88u8)
+    au.on_midi1(2u32, 0x80u8, 60u8, 0u8)
+    // Note on with velocity 0 is a note off.
+    au.on_midi1(3u32, 0x90u8, 64u8, 0u8)
+    // A note off with nothing to end.
+    au.on_midi1(4u32, 0x81u8, 48u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert reading(sh, 1u32) == "C3 (60)  vel 96"
+    assert raw(sh, 1u32, true) == "90 3C 60" && raw(sh, 1u32, false) == "144 60 96"
+    assert entry(sh, 4u32).kind == bloodwork.decode.K_NOTE_OFF && entry(sh, 4u32).flag == bloodwork.model.FLAG_NONE
+    assert sh.cap.m.ch[0].held_count == 0u32
+    let o = entry(sh, 5u32)
+    assert o.flag == bloodwork.model.FLAG_ORPHAN
+    assert bloodwork.view.flag_letter(sh.cap.m, o) == "O"
+    assert reading(sh, 5u32) == "C2 (48)  vel 0 · no note on before it"
+    assert sh.cap.m.orphans == 1u32 && sh.cap.m.last_orphan_ch == 1u8 && sh.cap.m.last_orphan_note == 48u8
+    // The other octave convention changes the name, not the number.
+    sh.settings.edit({ mut v => v.c3 = false })
+    assert reading(sh, 1u32) == "C4 (60)  vel 96"
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_a_note_held_past_the_threshold_is_flagged_until_its_note_off" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x91u8, 57u8, 64u8)
+    au.tick_midi(48000u32)
+    sh.pull()
+    assert sh.cap.m.stuck().count == 0u32
+    assert bloodwork.view.flag_letter(sh.cap.m, entry(sh, 1u32)) == ""
+    // 8.2 seconds of audio later the note is still down.
+    let k = 0u32
+    while k < 7u32 { au.tick_midi(48000u32); k = k + 1u32 }
+    au.tick_midi(9600u32)
+    sh.pull()
+    let info = sh.cap.m.stuck()
+    assert info.count == 1u32 && info.ch == 1u8 && info.note == 57u8
+    assert near(info.longest_sec, 8.2, 0.001)
+    assert bloodwork.view.flag_letter(sh.cap.m, entry(sh, 1u32)) == "H"
+    assert reading(sh, 1u32) == "A2 (57)  vel 64 · no note off for 8.2 s"
+    // The note off ends it.
+    au.on_midi1(0u32, 0x81u8, 57u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert sh.cap.m.stuck().count == 0u32
+    assert bloodwork.view.flag_letter(sh.cap.m, entry(sh, 1u32)) == ""
+    assert reading(sh, 1u32) == "A2 (57)  vel 64"
+    // All notes off releases what is held, so nothing stays flagged after a panic.
+    au.on_midi1(0u32, 0x92u8, 40u8, 10u8)
+    au.on_midi1(0u32, 0x92u8, 41u8, 10u8)
+    au.on_midi1(1u32, 0xB2u8, 123u8, 0u8)
+    au.tick_midi(480000u32)
+    sh.pull()
+    assert sh.cap.m.ch[2].held_count == 0u32 && sh.cap.m.stuck().count == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_controllers_pressure_program_and_bend_readings" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0xB0u8, 74u8, 91u8)
+    au.on_midi1(0u32, 0xD1u8, 77u8, 0u8)
+    au.on_midi1(0u32, 0xA1u8, 60u8, 33u8)
+    au.on_midi1(0u32, 0xE0u8, 0x6Cu8, 0x53u8)
+    au.on_midi1(0u32, 0xC3u8, 11u8, 0u8)
+    au.on_midi1(0u32, 0xB3u8, 0u8, 0u8)
+    au.on_midi1(0u32, 0xB3u8, 32u8, 2u8)
+    au.on_midi1(0u32, 0xC3u8, 11u8, 0u8)
+    au.on_midi1(0u32, 0xB0u8, 3u8, 9u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert reading(sh, 1u32) == "74 Cutoff  91" && raw(sh, 1u32, true) == "B0 4A 5B"
+    assert reading(sh, 2u32) == "channel pressure  77" && raw(sh, 2u32, true) == "D1 4D"
+    assert reading(sh, 3u32) == "poly pressure  C3 (60)  33"
+    assert reading(sh, 4u32) == "+2540  (+0.62 st of 2)" && raw(sh, 4u32, true) == "E0 6C 53"
+    assert reading(sh, 5u32) == "program 12" && raw(sh, 5u32, true) == "C3 0B"
+    // Bank select 0 and 32 make one 14-bit row; the program change after it names the bank.
+    assert entry(sh, 6u32).kind == bloodwork.decode.K_CC14 && entry(sh, 7u32).fold
+    assert reading(sh, 6u32) == "0 Bank Select  2  (14-bit, 2 msgs)"
+    assert reading(sh, 8u32) == "program 12  bank 0/2"
+    // A controller the specification does not name is shown by number alone.
+    assert reading(sh, 9u32) == "3  9"
+    assert sh.cap.m.ch[3].program == 11i16 && sh.cap.m.ch[3].bank_lsb == 2i16
+    assert sh.cap.m.ch[1].chan_press == 77i16 && sh.cap.m.ch[0].bend == 2540i32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_a_14_bit_controller_pair_is_one_row_only_when_the_halves_are_adjacent" {
+    let (sh, au) = pair()
+    // MSB then LSB of the mod wheel: one row.
+    au.on_midi1(0u32, 0xB0u8, 1u8, 38u8)
+    au.on_midi1(0u32, 0xB0u8, 33u8, 16u8)
+    // MSB, another message on the channel, LSB: two controller rows.
+    au.on_midi1(0u32, 0xB0u8, 1u8, 40u8)
+    au.on_midi1(0u32, 0x90u8, 60u8, 1u8)
+    au.on_midi1(0u32, 0xB0u8, 33u8, 17u8)
+    // The same LSB on another channel never joins.
+    au.on_midi1(0u32, 0xB1u8, 1u8, 50u8)
+    au.on_midi1(0u32, 0xB2u8, 33u8, 5u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    let head = entry(sh, 1u32)
+    assert head.kind == bloodwork.decode.K_CC14 && head.a == 38i32 * 128i32 + 16i32 && head.msgs == 2u8
+    assert reading(sh, 1u32) == "1 Mod Wheel  4880  (14-bit, 2 msgs)"
+    assert raw(sh, 1u32, true) == "B0 01 26 …"
+    assert entry(sh, 2u32).fold
+    assert entry(sh, 3u32).kind == bloodwork.decode.K_CC && !entry(sh, 5u32).fold
+    assert reading(sh, 5u32) == "33 Mod Wheel LSB  17"
+    assert !entry(sh, 7u32).fold
+    // The folded half keeps its own entry (the MIDI file needs it) but gets no row.
+    let shown = rows(sh, 0u32)
+    assert shown.len() == 6u64 && shown[0] == 1u32 && shown[1] == 3u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_rpn_and_nrpn_transactions_are_one_decoded_row" {
+    let (sh, au) = pair()
+    // NRPN 1/8 = 9200 in four messages on channel 10.
+    au.on_midi1(0u32, 0xB9u8, 99u8, 1u8)
+    au.on_midi1(0u32, 0xB9u8, 98u8, 8u8)
+    au.on_midi1(0u32, 0xB9u8, 6u8, 0x47u8)
+    au.on_midi1(0u32, 0xB9u8, 38u8, 0x70u8)
+    // The same parameter moved again: only data entry is sent, and it starts a new row.
+    au.on_midi1(1u32, 0xB9u8, 6u8, 72u8)
+    au.on_midi1(1u32, 0xB9u8, 38u8, 0u8)
+    au.on_midi1(2u32, 0xB9u8, 6u8, 73u8)
+    au.on_midi1(3u32, 0xB9u8, 96u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    let head = entry(sh, 1u32)
+    assert head.kind == bloodwork.decode.K_NRPN && head.msgs == 4u8 && head.param_value() == 9200i32
+    assert reading(sh, 1u32) == "1/8 = 9200  (14-bit, 4 msgs)"
+    assert raw(sh, 1u32, true) == "B9 63 01 …"
+    assert entry(sh, 2u32).fold && entry(sh, 3u32).fold && entry(sh, 4u32).fold
+    assert reading(sh, 5u32) == "1/8 = 9216  (14-bit, 2 msgs)"
+    assert reading(sh, 7u32) == "1/8 = 73"
+    assert reading(sh, 8u32) == "1/8  increment"
+    assert sh.cap.m.ch[9].last_param == 136i32 && sh.cap.m.ch[9].last_param_val == 73i32
+
+    // RPN 0/0 sets the bend range the next bend is read with.
+    au.on_midi1(0u32, 0xB0u8, 101u8, 0u8)
+    au.on_midi1(0u32, 0xB0u8, 100u8, 0u8)
+    au.on_midi1(0u32, 0xB0u8, 6u8, 12u8)
+    au.on_midi1(1u32, 0xE0u8, 0u8, 0x60u8)
+    // Deselecting (127/127) makes data entry a plain controller again.
+    au.on_midi1(2u32, 0xB0u8, 101u8, 127u8)
+    au.on_midi1(2u32, 0xB0u8, 100u8, 127u8)
+    au.on_midi1(3u32, 0xB0u8, 6u8, 5u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert reading(sh, 9u32) == "0/0 Bend Range = 12 st  (3 msgs)"
+    assert reading(sh, 12u32) == "+4096  (+6.00 st of 12)"
+    assert reading(sh, 13u32) == "127/127 Null  deselected  (2 msgs)"
+    assert entry(sh, 15u32).kind == bloodwork.decode.K_CC && reading(sh, 15u32) == "6 Data Entry  5"
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_an_mpe_configuration_message_sets_zones_member_bend_range_and_slide" {
+    let (sh, au) = pair()
+    // RPN 0/6 = 3 on channel 1: a lower zone with member channels 2..4.
+    au.on_midi1(0u32, 0xB0u8, 101u8, 0u8)
+    au.on_midi1(0u32, 0xB0u8, 100u8, 6u8)
+    au.on_midi1(0u32, 0xB0u8, 6u8, 3u8)
+    au.on_midi1(1u32, 0xE1u8, 0x0Fu8, 0x25u8)
+    au.on_midi1(1u32, 0xB1u8, 74u8, 52u8)
+    au.on_midi1(1u32, 0xE0u8, 0x0Fu8, 0x25u8)
+    au.on_midi1(1u32, 0xE5u8, 0x0Fu8, 0x25u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert reading(sh, 1u32) == "0/6 MPE Config = 3  (3 msgs)"
+    assert sh.cap.m.mpe.lower_members == 3u8
+    assert sh.cap.m.is_mpe_member(1u64) && sh.cap.m.is_mpe_member(3u64) && !sh.cap.m.is_mpe_member(4u64) && !sh.cap.m.is_mpe_member(0u64)
+    // Member channel: 48 semitones. Manager and channels outside the zone: 2.
+    assert reading(sh, 4u32) == "−3441  (−20.2 st of 48)"
+    assert reading(sh, 5u32) == "74 Slide  52"
+    assert reading(sh, 6u32) == "−3441  (−0.84 st of 2)"
+    assert reading(sh, 7u32) == "−3441  (−0.84 st of 2)"
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_midi_clock_gives_tempo_and_position_and_is_stored_only_when_shown" {
+    let (sh, au) = pair()
+    // 24 ticks a quarter note, 960 samples apart at 48 kHz: 125 BPM.
+    au.on_midi1(0u32, 0xFAu8, 0u8, 0u8)
+    let i = 0u32
+    while i < 30u32 {
+        au.on_midi1(0u32, 0xF8u8, 0u8, 0u8)
+        au.tick_midi(960u32)
+        i = i + 1u32
+    }
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    let (bpm, known) = sh.cap.m.tempo()
+    assert known && near(bpm, 125.0, 0.01)
+    // Clock ticks were counted but not stored: the filter is off.
+    assert sh.cap.count_in() == 32u64 && sh.cap.m.len == 2u64
+    assert entry(sh, 1u32).kind == bloodwork.decode.K_START && reading(sh, 1u32) == "start"
+    // 30 ticks after start is beat 1.25 of bar 1.
+    assert time_text(sh, 2u32, bloodwork.view.TIME_BAR_BEAT) == "1.2.240"
+
+    // With the clock filter on, ticks are stored and carry the tempo.
+    sh.settings.edit({ mut v => v.filters = v.filters | (1u32 << bloodwork.decode.F_CLOCK) })
+    au.on_midi1(0u32, 0xF8u8, 0u8, 0u8)
+    au.on_midi1(1u32, 0xFCu8, 0u8, 0u8)
+    au.on_midi1(2u32, 0xF2u8, 16u8, 0u8)
+    au.on_midi1(3u32, 0xFBu8, 0u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert entry(sh, 3u32).kind == bloodwork.decode.K_CLOCK && text_has(reading(sh, 3u32), "clock  12")
+    assert reading(sh, 4u32) == "stop"
+    assert reading(sh, 5u32) == "song position 16  (2.1.1)"
+    assert reading(sh, 6u32) == "continue"
+    // Song position 16 sixteenths is beat 4: bar 2.
+    assert time_text(sh, 6u32, bloodwork.view.TIME_BAR_BEAT) == "2.1.000"
+    assert sh.cap.m.clk_running
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_host_transport_gives_bar_beat_times_and_a_jump_is_followed" {
+    let (sh, au) = pair()
+    au.set_transport(120.0, true, 16.0)
+    // Half a second into the block at 120 BPM is one beat later.
+    au.on_midi1(24000u32, 0x90u8, 60u8, 100u8)
+    au.tick_midi(48000u32)
+    // The next block continues where the last one ended: no new marker is needed.
+    au.set_transport(120.0, true, 18.0)
+    assert !au.t.marker_due
+    au.on_midi1(0u32, 0x80u8, 60u8, 0u8)
+    au.tick_midi(48000u32)
+    sh.pull()
+    assert sh.cap.m.host_known && sh.cap.m.host_playing
+    assert time_text(sh, 1u32, bloodwork.view.TIME_BAR_BEAT) == "5.2.000"
+    assert time_text(sh, 2u32, bloodwork.view.TIME_BAR_BEAT) == "5.3.000"
+    assert time_text(sh, 1u32, bloodwork.view.TIME_SECONDS) == "0.000"
+    assert time_text(sh, 2u32, bloodwork.view.TIME_SECONDS) == "0.500"
+    assert time_text(sh, 2u32, bloodwork.view.TIME_SAMPLES) == "24000"
+    // The host jumps back to the start and stops: positions follow.
+    au.set_transport(120.0, false, 0.0)
+    au.on_midi1(100u32, 0x90u8, 62u8, 100u8)
+    au.tick_midi(48000u32)
+    au.set_transport(120.0, false, 0.0)
+    au.on_midi1(0u32, 0x80u8, 62u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert !sh.cap.m.host_playing
+    assert time_text(sh, 3u32, bloodwork.view.TIME_BAR_BEAT) == "1.1.000"
+    assert time_text(sh, 4u32, bloodwork.view.TIME_BAR_BEAT) == "1.1.000"
+    let (bpm, known) = sh.cap.m.tempo()
+    assert known && bpm == 120.0
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_without_transport_or_clock_bar_beat_falls_back_to_seconds" {
+    let (sh, au) = pair()
+    au.tick_midi(4800u32)
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.on_midi1(2400u32, 0x80u8, 60u8, 0u8)
+    au.tick_midi(4800u32)
+    sh.pull()
+    assert !sh.cap.m.host_known
+    let (_bpm, known) = sh.cap.m.tempo()
+    assert !known
+    // Seconds count from the first message after a clear.
+    assert time_text(sh, 1u32, bloodwork.view.TIME_BAR_BEAT) == "0.000s"
+    assert time_text(sh, 2u32, bloodwork.view.TIME_BAR_BEAT) == "0.050s"
+    sh.destroy()
+    au.destroy()
+}
+
+// ============================================================================
+// View: filters, solo and hide, scrolling
+// ============================================================================
+
+test "bloodwork_type_filters_and_channel_solo_and_hide_choose_the_rows" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)   // 1 note, ch 1
+    au.on_midi1(0u32, 0xB1u8, 7u8, 100u8)    // 2 cc, ch 2
+    au.on_midi1(0u32, 0xE2u8, 0u8, 64u8)     // 3 bend, ch 3
+    au.on_midi1(0u32, 0xD1u8, 9u8, 0u8)      // 4 pressure, ch 2
+    au.on_midi1(0u32, 0xC0u8, 9u8, 0u8)      // 5 program, ch 1
+    let sx = sysex_of(4u64, 0x42u8)
+    send_sysex(mut au, 0u32, sx.view_of())   // 6 sysex
+    au.on_midi1(0u32, 0xFAu8, 0u8, 0u8)      // 7 start (clock group, hidden by default)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert rows(sh, 0u32).len() == 6u64
+    // CC off.
+    sh.settings.edit({ mut v => v.filters = v.filters & (0x7Fu32 ^ (1u32 << bloodwork.decode.F_CC)) })
+    let a = rows(sh, 0u32)
+    assert a.len() == 5u64 && a[1] == 3u32
+    // Clock on.
+    sh.settings.edit({ mut v => v.filters = 0x7Fu32 })
+    assert rows(sh, 0u32).len() == 7u64
+    // Solo channel 2: its messages, and those that have no channel.
+    sh.settings.edit({ mut v => v.solo = 1i32 })
+    let b = rows(sh, 0u32)
+    assert b.len() == 4u64 && b[0] == 2u32 && b[1] == 4u32 && b[2] == 6u32 && b[3] == 7u32
+    // Hide channels 1 and 2.
+    sh.settings.edit({ mut v => v.solo = -1i32; v.hidden = 3u32 })
+    let c = rows(sh, 0u32)
+    assert c.len() == 3u64 && c[0] == 3u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_the_log_follows_the_newest_row_until_it_is_scrolled_and_then_stays_put" {
+    let (sh, au) = pair()
+    let i = 0u32
+    while i < 50u32 { au.on_midi1(i, 0xB0u8, 7u8, i.to_u8()); i = i + 1u32 }
+    au.tick_midi(64u32)
+    sh.pull()
+    let set = settings(sh)
+    let follow = rows(sh, 0u32)
+    assert follow.len() == 17u64 && follow[0] == 34u32 && follow[16] == 50u32
+    // Three rows towards older entries.
+    let anchor = bloodwork.view.scroll(sh.cap.m, set, 0u32, 3i32, bloodwork.ui.LOG_ROWS)
+    assert anchor == 47u32
+    let up = rows(sh, anchor)
+    assert up[0] == 31u32 && up[16] == 47u32
+    // New messages do not move a scrolled view.
+    let k = 0u32
+    while k < 10u32 { au.on_midi1(k, 0xB0u8, 7u8, k.to_u8()); k = k + 1u32 }
+    au.tick_midi(64u32)
+    sh.pull()
+    let still = rows(sh, anchor)
+    assert still[0] == 31u32 && still[16] == 47u32
+    let (total, after) = bloodwork.view.shown_counts(sh.cap.m, set, anchor)
+    assert total == 60u64 && after == 13u64
+    // Far up stops where the oldest rows fill the view; far down follows again.
+    assert bloodwork.view.scroll(sh.cap.m, set, anchor, 1000i32, bloodwork.ui.LOG_ROWS) == 17u32
+    assert bloodwork.view.scroll(sh.cap.m, set, anchor, -12i32, bloodwork.ui.LOG_ROWS) == 59u32
+    assert bloodwork.view.scroll(sh.cap.m, set, anchor, -13i32, bloodwork.ui.LOG_ROWS) == 0u32
+    assert bloodwork.view.scroll(sh.cap.m, set, anchor, -1000i32, bloodwork.ui.LOG_ROWS) == 0u32
+    // Fewer rows than the view holds: nothing to scroll.
+    sh.settings.edit({ mut v => v.filters = 1u32 << bloodwork.decode.F_NOTE })
+    assert bloodwork.view.scroll(sh.cap.m, settings(sh), 0u32, 5i32, bloodwork.ui.LOG_ROWS) == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+// ============================================================================
+// Pause and clear
+// ============================================================================
+
+test "bloodwork_pause_freezes_the_log_and_resume_adds_what_passed_in_order" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert sh.cap.m.len == 1u64
+    sh.cap.set_paused(true)
+    au.on_midi1(0u32, 0x90u8, 62u8, 100u8)
+    let sx = sysex_of(30u64, 0x41u8)
+    send_sysex(mut au, 1u32, sx.view_of())
+    au.on_midi1(2u32, 0x80u8, 62u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    // Frozen: the model saw nothing, the counters still count.
+    assert sh.cap.m.len == 1u64 && sh.cap.m.ch[0].held_count == 1u32
+    assert sh.cap.count_in() == 4u64 && sh.cap.backlog.len() == 9u64
+    sh.cap.set_paused(false)
+    assert sh.cap.m.len == 4u64 && sh.cap.backlog.len() == 0u64
+    assert entry(sh, 2u32).d1 == 62u8 && entry(sh, 3u32).kind == bloodwork.decode.K_SYSEX && entry(sh, 4u32).status == 0x80u8
+    assert sh.cap.m.sysex[0].body.len() == 31u64
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_clear_empties_the_log_and_counts_but_keeps_what_is_sounding" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.on_midi1(0u32, 0x81u8, 10u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert sh.cap.m.orphans == 1u32 && sh.cap.count_in() == 2u64
+    sh.cap.clear()
+    assert sh.cap.m.len == 0u64 && sh.cap.count_in() == 0u64 && sh.cap.count_out() == 0u64
+    assert sh.cap.m.orphans == 0u32 && sh.cap.m.ch[0].count == 0u64
+    // The held note is still held: its note off is not an orphan.
+    assert sh.cap.m.ch[0].held_count == 1u32
+    au.on_midi1(0u32, 0x80u8, 60u8, 0u8)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert sh.cap.m.len == 1u64 && entry(sh, 1u32).flag == bloodwork.model.FLAG_NONE
+    assert sh.cap.count_in() == 1u64
+    // Seconds count from the first message after the clear.
+    assert time_text(sh, 1u32, bloodwork.view.TIME_SECONDS) == "0.000"
+    sh.destroy()
+    au.destroy()
+}
+
+// ============================================================================
+// Export: clipboard text and MIDI file
+// ============================================================================
+
+test "bloodwork_copy_puts_the_shown_rows_on_the_clipboard_as_tab_separated_text" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x90u8, 60u8, 96u8)
+    au.on_midi1(48u32, 0xB0u8, 74u8, 91u8)
+    au.on_midi1(48u32, 0xF8u8, 0u8, 0u8)
+    au.on_midi1(96u32, 0x81u8, 60u8, 0u8)
+    au.tick_midi(128u32)
+    sh.pull()
+    assert click(mut sh, bloodwork.ui.ACT_COPY, 0i32, 0u32)
+    assert sh.exports.pending()
+    let (kind, name_len, len) = sh.exports.peek()
+    assert kind == blood_dsp_ui.export.EXPORT_CLIPBOARD_TEXT && name_len == 0u32 && len > 0u32
+    let want = "#\tTIME\tDELTA MS\tCH\tTYPE\tREADING\tRAW\tFLAG\n1\t0.000s\t\t1\tNOTE ON\tC3 (60)  vel 96\t90 3C 60\t\n2\t0.001s\t1.0\t1\tCC\t74 Cutoff  91\tB0 4A 5B\t\n3\t0.002s\t1.0\t2\tNOTE OFF\tC3 (60)  vel 0 · no note on before it\t81 3C 00\tO\n"
+    assert (std.text.from_utf8(sh.exports.bytes) ?? "") == want
+    assert sh.ui[0].note == "copied 3 rows"
+    // An empty log has nothing to copy and leaves the slot alone.
+    sh.exports.clear()
+    assert click(mut sh, bloodwork.ui.ACT_CLEAR, 0i32, 0u32)
+    assert click(mut sh, bloodwork.ui.ACT_COPY, 0i32, 0u32)
+    assert !sh.exports.pending() && sh.ui[0].note == "nothing to copy"
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_save_writes_a_standard_midi_file_with_every_channel_message_and_whole_sysex" {
+    let (sh, au) = pair()
+    sh.settings.edit({ mut v => v.filters = 0x7Fu32 })
+    au.on_midi1(0u32, 0x90u8, 60u8, 96u8)
+    au.on_midi1(0u32, 0xB0u8, 1u8, 38u8)
+    au.on_midi1(0u32, 0xB0u8, 33u8, 16u8)       // folded into the row above, still written
+    let sx = sysex_of(9u64, 0x41u8)
+    send_sysex(mut au, 0u32, sx.view_of())
+    au.on_midi1(0u32, 0xF8u8, 0u8, 0u8)         // clock: logged, never written
+    let long = sysex_of(700u64, 0x43u8)
+    send_sysex(mut au, 0u32, long.view_of())    // cut by the log: left out
+    au.on_midi1(12000u32, 0xC5u8, 7u8, 0u8)
+    au.on_midi1(24000u32, 0x80u8, 60u8, 64u8)
+    au.tick_midi(48000u32)
+    sh.pull()
+    let file = bloodwork.smf.build(sh.cap.m)
+    assert file.events == 6u32 && file.cut_sysex == 1u32 && file.bpm == 120.0
+    // Header: format 0, one track, 960 ticks per quarter note.
+    assert file.bytes[0] == 77u8 && file.bytes[8] == 0u8 && file.bytes[9] == 0u8 && file.bytes[11] == 1u8
+    assert file.bytes[12] == 0x03u8 && file.bytes[13] == 0xC0u8
+    // The reader of blood_dsp_midi finds both notes: half a second at 120 BPM is 960 ticks.
+    match blood_dsp_midi.smf.parse_smf_notes(file.bytes.view_of()) {
+        .Some((ppqn, notes)) => {
+            assert ppqn == 960u16 && notes.len() == 2u64
+            assert notes[0].is_on && notes[0].tick == 0u32 && notes[0].note == 60u8 && notes[0].velocity == 96u8 && notes[0].channel == 0u8
+            assert !notes[1].is_on && notes[1].tick == 960u32 && notes[1].note == 60u8
+        }
+        .None => assert false
+    }
+    // Both controller halves, the short SysEx with its length (10 bytes after F0), the program.
+    let b = file.bytes.view_of()
+    let cc: [u8] = [0x00u8, 0xB0u8, 0x01u8, 0x26u8, 0x00u8, 0xB0u8, 0x21u8, 0x10u8, 0x00u8, 0xF0u8, 0x0Au8, 0x41u8]
+    let found = false
+    let i = 0u64
+    while i + cc.len() <= b.len() {
+        let k = 0u64
+        while k < cc.len() && b[i + k] == cc[k] { k = k + 1u64 }
+        if k == cc.len() { found = true; break }
+        i = i + 1u64
+    }
+    assert found
+    // 0.25 s is 480 ticks: delta 83 60, then the program change.
+    let pc: [u8] = [0x83u8, 0x60u8, 0xC5u8, 0x07u8, 0x83u8, 0x60u8, 0x80u8, 0x3Cu8, 0x40u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8]
+    let tail = b.len() - pc.len()
+    let j = 0u64
+    while j < pc.len() { assert b[tail + j] == pc[j]; j = j + 1u64 }
+
+    // The SAVE button hands the same file to the host with a suggested name.
+    assert click(mut sh, bloodwork.ui.ACT_SAVE, 0i32, 0u32)
+    let (kind, name_len, len) = sh.exports.peek()
+    assert kind == blood_dsp_ui.export.EXPORT_SAVE_FILE && name_len == 13u32 && len.to_u64() == file.bytes.len()
+    assert (std.text.from_utf8(sh.exports.name) ?? "") == "bloodwork.mid"
+    assert sh.ui[0].note == "saving 6 messages, 1 long SysEx left out"
+    sh.destroy()
+    au.destroy()
+}
+
+// ============================================================================
+// State
+// ============================================================================
+
+test "bloodwork_settings_are_state_that_round_trips_and_counts_its_changes" {
+    let (sh, au) = pair()
+    let rev0 = sh.settings.rev()
+    assert click(mut sh, bloodwork.ui.ACT_FILTER, bloodwork.decode.F_CLOCK.to_i32(), 0u32)
+    assert click(mut sh, bloodwork.ui.ACT_FILTER, bloodwork.decode.F_NOTE.to_i32(), 0u32)
+    assert click(mut sh, bloodwork.ui.ACT_TIME, 0i32, 0u32)
+    assert click(mut sh, bloodwork.ui.ACT_HEX, 0i32, 0u32)
+    assert click(mut sh, bloodwork.ui.ACT_OCTAVE, 0i32, 0u32)
+    // A vial: click solos, click again un-solos, shift-click hides.
+    assert click(mut sh, bloodwork.ui.ACT_VIAL, 4i32, 0u32)
+    assert settings(sh).solo == 4i32
+    assert click(mut sh, bloodwork.ui.ACT_VIAL, 4i32, 0u32)
+    assert settings(sh).solo == -1i32
+    assert click(mut sh, bloodwork.ui.ACT_VIAL, 9i32, 0u32)
+    assert click(mut sh, bloodwork.ui.ACT_VIAL, 2i32, blood_dsp_ui.scene.MOD_SHIFT)
+    assert click(mut sh, bloodwork.ui.ACT_VIAL, 15i32, blood_dsp_ui.scene.MOD_SHIFT)
+    let v = settings(sh)
+    assert v.filters == 0x7Eu32 && v.time_fmt == bloodwork.view.TIME_SECONDS && !v.hex && !v.c3
+    assert v.solo == 9i32 && v.hidden == 0x8004u32
+    // Every change moved the revision the framework reports as "project modified".
+    assert sh.settings.rev() != rev0
+
+    let saved = bloodwork.encode_state_payload(sh)
+    let (sh2, au2) = pair()
+    assert settings(sh2) == bloodwork.view.Settings.default()
+    let rev2 = sh2.settings.rev()
+    assert bloodwork.decode_state_payload(mut sh2, saved.view_of())
+    assert settings(sh2) == v && sh2.settings.rev() != rev2
+    // Anything else is refused and changes nothing.
+    let junk: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+    assert !bloodwork.decode_state_payload(mut sh2, junk)
+    let short: [u8] = [66u8, 87u8, 83u8, 1u8]
+    assert !bloodwork.decode_state_payload(mut sh2, short)
+    assert settings(sh2) == v
+    // Out-of-range values in an otherwise valid payload are brought into range.
+    let odd: [u8] = [66u8, 87u8, 83u8, 1u8, 0xFFu8, 9u8, 1u8, 1u8, 40u8, 0xFFu8, 0xFFu8]
+    assert bloodwork.decode_state_payload(mut sh2, odd)
+    let w = settings(sh2)
+    assert w.filters == 0x7Fu32 && w.time_fmt == bloodwork.view.TIME_BAR_BEAT && w.solo == -1i32 && w.hidden == 0xFFFFu32
+    sh.destroy()
+    au.destroy()
+    sh2.destroy()
+    au2.destroy()
+}
+
+// ============================================================================
+// Split-memory hosts: the RT blob
+// ============================================================================
+
+test "bloodwork_the_rt_blob_carries_the_stream_to_an_editor_in_another_instance" {
+    // `a` is the audio instance, `e` the editor instance: they share nothing but the blob.
+    let (a_sh, a_au) = pair()
+    let (e_sh, e_au) = pair()
+    a_au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    let sx = sysex_of(20u64, 0x41u8)
+    send_sysex(mut a_au, 5u32, sx.view_of())
+    a_au.on_midi1(9u32, 0x80u8, 60u8, 0u8)
+    a_au.tick_midi(128u32)
+    let blob = Vec.new<u8>()
+    a_sh.pack_rt_blob(mut blob)
+    assert blob.len() <= bloodwork.RT_BLOB_BYTES
+    assert e_sh.apply_rt_blob(blob.view_of())
+    assert e_sh.cap.remote && e_sh.cap.m.len == 3u64
+    assert entry(e_sh, 1u32).status == 0x90u8 && entry(e_sh, 2u32).kind == bloodwork.decode.K_SYSEX && entry(e_sh, 3u32).time == 9u64
+    assert e_sh.cap.count_in() == 3u64 && e_sh.cap.m.now == 128u64
+    // The same blob again (the web host repeats it every frame) adds nothing.
+    assert !e_sh.apply_rt_blob(blob.view_of())
+    assert e_sh.cap.m.len == 3u64
+    // The editor's own ring and counters stay out of it.
+    e_sh.pull()
+    assert e_sh.cap.count_in() == 3u64
+
+    // More messages than one blob holds: the gap is counted and the stream picks up again.
+    let i = 0u32
+    while i < 1000u32 { a_au.on_midi1(0u32, 0xB0u8, 7u8, (i % 128u32).to_u8()); i = i + 1u32 }
+    a_au.tick_midi(128u32)
+    let blob2 = Vec.new<u8>()
+    a_sh.pack_rt_blob(mut blob2)
+    assert blob2.len() <= bloodwork.RT_BLOB_BYTES
+    assert e_sh.apply_rt_blob(blob2.view_of())
+    assert e_sh.cap.m.len == 3u64 + bloodwork.RELAY_WORDS
+    assert e_sh.cap.remote_lost == 40u64 && e_sh.cap.count_dropped() == 40u64
+    assert entry(e_sh, e_sh.cap.m.next_seq - 1u32).d2 == (999u32 % 128u32).to_u8()
+    // A blob that is not one is refused.
+    let junk: [u8] = [0u8, 1u8, 2u8, 3u8]
+    assert !e_sh.apply_rt_blob(junk)
+    a_sh.destroy()
+    a_au.destroy()
+    e_sh.destroy()
+    e_au.destroy()
+}
+
+test "bloodwork_a_break_in_the_word_stream_resynchronises_on_the_next_message" {
+    let m = bloodwork.model.Model.new()
+    // A SysEx head whose tail never arrives, then a plain message.
+    m.feed_word(bloodwork.model.sysex_head_word(10u64, 21u32))
+    m.feed_word(23u64)
+    m.feed_word(bloodwork.model.midi_word(20u64, 0x90u8, 60u8, 100u8))
+    assert m.len == 1u64 && m.log[0].status == 0x90u8 && m.sysex.len() == 0u64
+    // After a break, words that belong to a lost message are skipped.
+    m.reset_rx()
+    m.feed_word(0x01020304050607u64)
+    m.feed_word(bloodwork.model.midi_word(30u64, 0x80u8, 60u8, 0u8))
+    assert m.len == 2u64 && m.log[1].status == 0x80u8 && m.log[1].time == 30u64
+    // Payload words never look like a head: seven bytes to a word leave the top bit clear.
+    assert (bloodwork.model.midi_word(0u64, 0x80u8, 0u8, 0u8) & bloodwork.model.WORD_HEAD) != 0u64
+    assert bloodwork.model.sysex_words(21u64) == 5u64 && bloodwork.model.sysex_words(0u64) == 2u64
+}
+
+// ============================================================================
+// Editor
+// ============================================================================
+
+test "bloodwork_editor_buttons_pause_clear_and_scroll" {
+    let (sh, au) = pair()
+    assert sh.gui_build_canvas()
+    assert sh.ui[0].canvas.logical_w == 1200u32 && sh.ui[0].canvas.logical_h == 780u32
+    let i = 0u32
+    while i < 40u32 { au.on_midi1(i, 0x90u8, (40u32 + i).to_u8(), 90u8); i = i + 1u32 }
+    au.tick_midi(128u32)
+    assert sh.gui_build_canvas()
+    assert sh.cap.m.len == 40u64 && sh.ui[0].rows.len() == 17u64
+
+    // PAUSE freezes the display; the pill over the log resumes it.
+    assert click(mut sh, bloodwork.ui.ACT_PAUSE, 0i32, 0u32)
+    assert sh.cap.paused
+    au.on_midi1(0u32, 0x80u8, 40u8, 0u8)
+    au.tick_midi(128u32)
+    let _ = sh.gui_build_canvas()
+    assert sh.cap.m.len == 40u64
+    assert click(mut sh, bloodwork.ui.ACT_PAUSE, 1i32, 0u32)
+    assert !sh.cap.paused && sh.cap.m.len == 41u64
+
+    // The wheel over the log scrolls it; the pill brings it back to the newest row.
+    // One wheel notch (delta 1) is one row; larger deltas move half as many rows as their size.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, 1.0f32, 0u32)
+    assert sh.ui[0].anchor == 40u32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, 4.0f32, 0u32)
+    assert sh.ui[0].anchor == 38u32
+    let _ = sh.gui_build_canvas()
+    assert sh.ui[0].rows[16].seq == 38u32
+    // A stream of small trackpad deltas adds up before it moves a row.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, 0.5f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, 0.5f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, 0.5f32, 0u32)
+    assert sh.ui[0].anchor == 38u32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, 0.5f32, 0u32)
+    assert sh.ui[0].anchor == 37u32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 800.0f32, 400.0f32, -1.0f32, 0u32)
+    assert sh.ui[0].anchor == 38u32
+    // Over the live panel the wheel does nothing.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_SCROLL, 200.0f32, 400.0f32, 3.0f32, 0u32)
+    assert sh.ui[0].anchor == 38u32
+    assert click(mut sh, bloodwork.ui.ACT_FOLLOW, 1i32, 0u32)
+    assert sh.ui[0].anchor == 0u32
+
+    assert click(mut sh, bloodwork.ui.ACT_CLEAR, 0i32, 0u32)
+    assert sh.cap.m.len == 0u64
+    let _ = sh.gui_build_canvas()
+    assert sh.ui[0].rows.len() == 0u64
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_an_idle_editor_rests_and_wakes_for_midi" {
+    let (sh, au) = pair()
+    // No audio, no MIDI: after a few identical builds the editor stops drawing.
+    let built = 0u32
+    let i = 0u32
+    while i < 20u32 {
+        if sh.gui_build_canvas() { built = built + 1u32 }
+        i = i + 1u32
+    }
+    assert built == 1u32 && sh.gate.rested_total > 0u64
+    // Audio running with nothing arriving is still at rest: nothing on screen depends on time.
+    let rested = sh.gate.rested_total
+    let k = 0u32
+    while k < 20u32 {
+        au.tick_midi(800u32)
+        let _ = sh.gui_build_canvas()
+        k = k + 1u32
+    }
+    assert sh.gate.rested_total > rested + 5u64
+    // One message wakes it.
+    au.on_midi1(0u32, 0xB0u8, 7u8, 100u8)
+    au.tick_midi(800u32)
+    assert sh.gui_build_canvas()
+    assert sh.cap.m.len == 1u64
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_the_vials_follow_audio_time_not_the_number_of_frames_built" {
+    let (sh, au) = pair()
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.on_midi1(0u32, 0x80u8, 60u8, 0u8)
+    au.tick_midi(256u32)
+    let _ = sh.gui_build_canvas()
+    let level = sh.cap.m.activity(0u64)
+    let picture = sh.ui[0].canvas.content_hash()
+    assert level > 0.0f32
+    // A host builds extra frames while the pointer moves. With the audio clock standing still
+    // they all show the same picture.
+    let i = 0u32
+    while i < 6u32 {
+        sh.gate.touch()
+        let _ = sh.gui_build_canvas()
+        assert sh.cap.m.activity(0u64) == level
+        assert sh.ui[0].canvas.content_hash() == picture
+        i = i + 1u32
+    }
+    // A tenth of a second of audio later the vial has drained a little.
+    au.tick_midi(4800u32)
+    sh.gate.touch()
+    let _ = sh.gui_build_canvas()
+    let later = sh.cap.m.activity(0u64)
+    assert later < level && later > 0.0f32
+    assert sh.ui[0].canvas.content_hash() != picture
+    // After several seconds it is empty and the editor comes to rest.
+    au.tick_midi(480000u32)
+    let _ = sh.gui_build_canvas()
+    assert sh.cap.m.activity(0u64) == 0.0f32 && !sh.cap.m.settling()
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_status_word_layout_fits" {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    let _ = l.bits(24u8)
+    let _ = l.flag()
+    assert l.ok()
+}

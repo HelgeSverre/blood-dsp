@@ -1,0 +1,903 @@
+namespace bloodwork.ui
+
+// The Bloodwork editor (pure Blood, `caps: []`): a lab report for a MIDI stream.
+//
+//   - Header: wordmark, the IN -> THRU 1:1 -> OUT indicator (lit while audio is processed),
+//     tempo and position, PAUSE / CLEAR / COPY / SAVE .MID.
+//   - Sixteen vials: each fills with its channel's recent activity and shows the message count.
+//     Click one to solo the channel, shift-click to hide it.
+//   - Live panel: one card per channel that has sent something: held notes, the controllers
+//     moved last, pressure, pitch bend, program and bank.
+//   - Log: one row per message, decoded, with filters by type and the time, number and octave
+//     formats. The wheel scrolls; the view follows the newest row until it is scrolled away.
+//   - Footer: a 49-key strip of the held notes, the counters and the current flag.
+// The editor only reads the model. A click becomes an `Action` the Shared struct carries out.
+
+pub const GUI_W: u32 = 1200u32
+pub const GUI_H: u32 = 780u32
+
+/// Rows the log shows.
+pub const LOG_ROWS: u64 = 17u64
+
+pub const ACT_NONE: u32   = 0u32
+pub const ACT_PAUSE: u32  = 1u32
+pub const ACT_CLEAR: u32  = 2u32
+pub const ACT_COPY: u32   = 3u32
+pub const ACT_SAVE: u32   = 4u32
+pub const ACT_FILTER: u32 = 5u32   // arg = filter group
+pub const ACT_TIME: u32   = 6u32
+pub const ACT_HEX: u32    = 7u32
+pub const ACT_OCTAVE: u32 = 8u32
+pub const ACT_SOLO: u32   = 9u32   // arg = channel 0..15
+pub const ACT_HIDE: u32   = 10u32  // arg = channel 0..15
+pub const ACT_SCROLL: u32 = 11u32  // arg = rows, positive towards older entries
+pub const ACT_FOLLOW: u32 = 12u32
+/// A vial: becomes `ACT_SOLO`, or `ACT_HIDE` with shift.
+pub const ACT_VIAL: u32   = 13u32
+
+@derive(Copy, Eq)
+pub struct Action {
+    pub kind: u32
+    pub arg: i32
+}
+
+@derive(Copy)
+pub struct HitTarget {
+    pub box: blood_dsp_ui.scene.Rect
+    pub act: u32
+    pub arg: i32
+}
+
+pub struct UiState {
+    pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub hits: Vec<HitTarget>
+    /// The rows on screen, oldest first.
+    pub rows: Vec<bloodwork.model.LogEntry>
+    /// `seq` of the bottom row while the log is scrolled; 0 follows the newest entry.
+    pub anchor: u32
+    /// What the last COPY or SAVE did, shown in the footer while there is no flag.
+    pub note: str
+    pub hover_act: u32
+    pub hover_arg: i32
+    pub scroll_acc: f32
+}
+
+pub fn UiState.new() -> UiState {
+    UiState {
+        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        hits: Vec.with_capacity<HitTarget>(64u64)
+        rows: Vec.with_capacity<bloodwork.model.LogEntry>(LOG_ROWS + 1u64)
+        anchor: 0u32
+        note: ""
+        hover_act: ACT_NONE
+        hover_arg: 0i32
+        scroll_acc: 0.0f32
+    }
+}
+
+// ============================================================================
+// Geometry
+// ============================================================================
+
+const HEADER_H: f32 = 60.0f32
+const STRIP_Y: f32 = 60.0f32
+const STRIP_H: f32 = 116.0f32
+const MAIN_Y: f32 = 176.0f32
+const FOOTER_Y: f32 = 726.0f32
+const PANEL_W: f32 = 404.0f32
+const TOOLBAR_H: f32 = 48.0f32
+const COLHEAD_H: f32 = 26.0f32
+const ROW_H: f32 = 27.0f32
+const ROWS_Y: f32 = 250.0f32
+
+// Log columns: x of each, from the mock's grid (54 92 62 40 78 1fr 118 34, 10 px apart).
+const COL_NUM: f32 = 420.0f32
+const COL_TIME: f32 = 484.0f32
+const COL_DELTA_R: f32 = 648.0f32
+const COL_CH: f32 = 658.0f32
+const COL_TYPE: f32 = 708.0f32
+const COL_READ: f32 = 796.0f32
+const COL_READ_W: f32 = 212.0f32
+const COL_RAW: f32 = 1018.0f32
+const COL_RAW_W: f32 = 118.0f32
+const COL_FLAG: f32 = 1146.0f32
+
+const VIAL_X0: f32 = 128.0f32
+const VIAL_PITCH: f32 = 66.25f32
+const VIAL_COL_W: f32 = 58.25f32
+
+const KEYS_X: f32 = 20.0f32
+const KEYS_Y: f32 = 738.0f32
+const KEYS_W: f32 = 560.0f32
+const KEYS_H: f32 = 30.0f32
+/// The lowest key of the footer strip: 49 keys from note 36.
+pub const KEYS_FIRST: u8 = 36u8
+
+const PI: f32 = 3.1415927f32
+
+// ============================================================================
+// Palette (from the approved mock)
+// ============================================================================
+
+priv fn rgb(r: u8, g: u8, b: u8) -> blood_dsp_ui.scene.Color { blood_dsp_ui.scene.Color.rgb(r, g, b) }
+
+priv fn c_paper() -> blood_dsp_ui.scene.Color   { rgb(242u8, 244u8, 245u8) }   // #F2F4F5
+priv fn c_white() -> blood_dsp_ui.scene.Color   { rgb(255u8, 255u8, 255u8) }
+priv fn c_ink() -> blood_dsp_ui.scene.Color     { rgb(20u8, 24u8, 28u8) }      // #14181C
+priv fn c_grey() -> blood_dsp_ui.scene.Color    { rgb(74u8, 85u8, 94u8) }      // #4A555E
+priv fn c_mute() -> blood_dsp_ui.scene.Color    { rgb(107u8, 118u8, 128u8) }   // #6B7680
+priv fn c_silver() -> blood_dsp_ui.scene.Color  { rgb(174u8, 184u8, 192u8) }   // #AEB8C0
+priv fn c_line() -> blood_dsp_ui.scene.Color    { rgb(213u8, 218u8, 222u8) }   // #D5DADE
+priv fn c_rim() -> blood_dsp_ui.scene.Color     { rgb(195u8, 202u8, 208u8) }   // #C3CAD0
+priv fn c_track() -> blood_dsp_ui.scene.Color   { rgb(228u8, 232u8, 235u8) }   // #E4E8EB
+priv fn c_rowline() -> blood_dsp_ui.scene.Color { rgb(238u8, 241u8, 243u8) }   // #EEF1F3
+priv fn c_steel() -> blood_dsp_ui.scene.Color   { rgb(58u8, 67u8, 75u8) }      // #3A434B
+priv fn c_blood() -> blood_dsp_ui.scene.Color   { rgb(179u8, 18u8, 29u8) }     // #B3121D
+priv fn c_bright() -> blood_dsp_ui.scene.Color  { rgb(240u8, 82u8, 91u8) }     // #F0525B
+priv fn c_flagrow() -> blood_dsp_ui.scene.Color { rgb(251u8, 233u8, 234u8) }   // #FBE9EA
+priv fn c_cc() -> blood_dsp_ui.scene.Color      { rgb(27u8, 95u8, 184u8) }     // #1B5FB8
+priv fn c_bend() -> blood_dsp_ui.scene.Color    { rgb(154u8, 74u8, 0u8) }      // #9A4A00
+priv fn c_press() -> blood_dsp_ui.scene.Color   { rgb(107u8, 63u8, 160u8) }    // #6B3FA0
+priv fn c_pgm() -> blood_dsp_ui.scene.Color     { rgb(30u8, 107u8, 78u8) }     // #1E6B4E
+
+/// The colour of a message type, as in the mock.
+pub fn kind_color(kind: u8) -> blood_dsp_ui.scene.Color {
+    let g = bloodwork.decode.group_of(kind)
+    if kind == bloodwork.decode.K_RPN || kind == bloodwork.decode.K_NRPN { return c_pgm() }
+    if g == bloodwork.decode.F_NOTE { c_ink() } else if g == bloodwork.decode.F_CC { c_cc() }
+    else if g == bloodwork.decode.F_BEND { c_bend() } else if g == bloodwork.decode.F_PRESS { c_press() }
+    else if g == bloodwork.decode.F_PGM { c_pgm() } else { c_grey() }
+}
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect {
+    blood_dsp_ui.scene.Rect.new(x, y, w, h)
+}
+
+// ============================================================================
+// Text
+// ============================================================================
+
+const SANS: u32   = blood_dsp_ui.canvas.FONT_REGULAR
+const SANS_B: u32 = blood_dsp_ui.canvas.FONT_BOLD
+const MONO: u32   = blood_dsp_ui.canvas.FONT_JBMONO_MEDIUM
+const MONO_B: u32 = blood_dsp_ui.canvas.FONT_JBMONO_BOLD
+const LEFT: u32   = blood_dsp_ui.canvas.ALIGN_LEFT
+const CENTER: u32 = blood_dsp_ui.canvas.ALIGN_CENTER
+const RIGHT: u32  = blood_dsp_ui.canvas.ALIGN_RIGHT
+
+priv fn text(mut ui: UiState, x: f32, y: f32, s: str, size: f32, color: blood_dsp_ui.scene.Color, font: u32, align: u32, tracking: f32) {
+    ui.canvas.text(x, y, s, size, color, font, align, blood_dsp_ui.canvas.VALIGN_MIDDLE, tracking)
+}
+
+priv fn text_w(s: str, size: f32, font: u32, tracking: f32) -> f32 {
+    blood_dsp_ui.canvas.measure_text(s, size, font, tracking)
+}
+
+/// `bytes` as text of at most `max_chars` characters; a longer one ends in an ellipsis.
+pub fn fit(bytes: Vec<u8>, max_chars: u64) -> str {
+    let chars = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if (bytes[i] & 0xC0u8) != 0x80u8 { chars = chars + 1u64 }
+        i = i + 1u64
+    }
+    if chars <= max_chars || max_chars == 0u64 { return bloodwork.decode.text_of(bytes) }
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let seen = 0u64
+    let k = 0u64
+    while k < bytes.len() {
+        if (bytes[k] & 0xC0u8) != 0x80u8 {
+            if seen + 1u64 >= max_chars { break }
+            seen = seen + 1u64
+        }
+        out.push(bytes[k])
+        k = k + 1u64
+    }
+    // Trailing spaces before the ellipsis look like a gap.
+    while out.len() > 0u64 && out[out.len() - 1u64] == 32u8 { let _ = out.pop() ?? 0u8 }
+    bloodwork.decode.put(mut out, "…")
+    bloodwork.decode.text_of(out)
+}
+
+/// Characters of the monospaced face that fit `width` at `size`.
+priv fn mono_chars(width: f32, size: f32) -> u64 {
+    let n = width / (size * 0.6f32)
+    if n < 1.0f32 { 1u64 } else { n.to_u64() }
+}
+
+// ============================================================================
+// Hit targets
+// ============================================================================
+
+priv fn add_hit(mut ui: UiState, box: blood_dsp_ui.scene.Rect, act: u32, arg: i32) {
+    ui.hits.push(HitTarget { box, act, arg })
+}
+
+priv fn hit_at(ui: UiState, x: f32, y: f32) -> HitTarget {
+    let i = ui.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ui.hits[i].box.contains(x, y) { return ui.hits[i] }
+    }
+    HitTarget { box: rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), act: ACT_NONE, arg: 0i32 }
+}
+
+priv fn hovered(ui: UiState, act: u32, arg: i32) -> bool {
+    ui.hover_act == act && ui.hover_arg == arg
+}
+
+// ============================================================================
+// Header
+// ============================================================================
+
+/// A header button; returns its left edge so the next one can sit to its left.
+priv fn header_button(mut ui: UiState, right: f32, label: str, pad: f32, act: u32, primary: bool, inverted: bool) -> f32 {
+    let w = text_w(label, 12.0f32, SANS_B, 0.72f32) + 2.0f32 * pad
+    let r = rect(right - w, 14.0f32, w, 32.0f32)
+    let hot = hovered(ui, act, 0i32)
+    if primary && !inverted {
+        ui.canvas.fill_rrect(r, if hot { rgb(200u8, 24u8, 36u8) } else { c_blood() }, 6.0f32)
+        ui.canvas.stroke_rrect(r.inset(0.5f32), c_bright(), 6.0f32, 1.0f32)
+        text(mut ui, r.cx(), r.cy() + 0.5f32, label, 12.0f32, c_white(), SANS_B, CENTER, 0.72f32)
+    } else if primary {
+        ui.canvas.fill_rrect(r, c_paper(), 6.0f32)
+        ui.canvas.stroke_rrect(r.inset(0.5f32), c_bright(), 6.0f32, 1.0f32)
+        text(mut ui, r.cx(), r.cy() + 0.5f32, label, 12.0f32, c_blood(), SANS_B, CENTER, 0.72f32)
+    } else {
+        if hot { ui.canvas.fill_rrect(r, rgb(38u8, 45u8, 52u8), 6.0f32) }
+        ui.canvas.stroke_rrect(r.inset(0.5f32), c_steel(), 6.0f32, 1.0f32)
+        text(mut ui, r.cx(), r.cy() + 0.5f32, label, 12.0f32, c_paper(), SANS_B, CENTER, 0.72f32)
+    }
+    add_hit(mut ui, r, act, 0i32)
+    r.x
+}
+
+priv fn arrow(mut ui: UiState, x: f32, cy: f32, color: blood_dsp_ui.scene.Color) {
+    ui.canvas.line(x, cy, x + 23.0f32, cy, color, 1.6f32)
+    ui.canvas.begin_path()
+    ui.canvas.move_to(x + 19.0f32, cy - 4.0f32)
+    ui.canvas.line_to(x + 24.0f32, cy)
+    ui.canvas.line_to(x + 19.0f32, cy + 4.0f32)
+    ui.canvas.stroke_path(color, 1.6f32, false)
+}
+
+priv fn draw_header(mut ui: UiState, cap: bloodwork.Capture, running: bool) {
+    ui.canvas.fill_rrect(rect(0.0f32, 0.0f32, GUI_W.to_f32(), HEADER_H), c_ink(), 0.0f32)
+    let cy = 30.0f32
+    text(mut ui, 20.0f32, cy, "BLOODWORK", 22.0f32, c_paper(), SANS_B, LEFT, 3.08f32)
+    let ww = text_w("BLOODWORK", 22.0f32, SANS_B, 3.08f32)
+    text(mut ui, 20.0f32 + ww + 13.0f32, cy + 3.5f32, "MIDI PANEL · 16 CH", 11.0f32, c_silver(), MONO, LEFT, 0.88f32)
+
+    // Buttons, from the right edge.
+    let x = header_button(mut ui, 1180.0f32, "SAVE .MID", 12.0f32, ACT_SAVE, false, false)
+    x = header_button(mut ui, x - 6.0f32, "COPY", 12.0f32, ACT_COPY, false, false)
+    x = header_button(mut ui, x - 6.0f32, "CLEAR", 12.0f32, ACT_CLEAR, false, false)
+    // The primary button keeps its width whichever word it shows.
+    let pad = 14.0f32 + (text_w("RESUME", 12.0f32, SANS_B, 0.72f32) - text_w(if cap.paused { "RESUME" } else { "PAUSE" }, 12.0f32, SANS_B, 0.72f32)) * 0.5f32
+    x = header_button(mut ui, x - 6.0f32, if cap.paused { "RESUME" } else { "PAUSE" }, pad, ACT_PAUSE, true, cap.paused)
+
+    // Tempo and position.
+    let tempo_right = x - 18.0f32
+    let (bpm, known) = cap.m.tempo()
+    let pos = Vec.with_capacity<u8>(16u64)
+    let beats = cap.m.beats_at(cap.m.now)
+    if bloodwork.model.beats_known(beats) {
+        bloodwork.decode.put(mut pos, " · ")
+        bloodwork.decode.put_bar_beat_16(mut pos, beats)
+    }
+    let pos_s = bloodwork.decode.text_of(pos)
+    let tb = Vec.with_capacity<u8>(16u64)
+    if known { bloodwork.decode.put_fixed(mut tb, bpm, 1u32, false) } else { bloodwork.decode.put(mut tb, "—") }
+    bloodwork.decode.put(mut tb, " BPM")
+    let tempo_s = bloodwork.decode.text_of(tb)
+    let pw = text_w(pos_s, 12.0f32, MONO, 0.0f32)
+    text(mut ui, tempo_right, cy + 0.5f32, pos_s, 12.0f32, c_silver(), MONO, RIGHT, 0.0f32)
+    text(mut ui, tempo_right - pw, cy + 0.5f32, tempo_s, 12.0f32, c_paper(), MONO_B, RIGHT, 0.0f32)
+
+    // IN -> THRU 1:1 -> OUT. The arrows are lit while the host is processing.
+    let ch = 7.2f32
+    let bw = 20.0f32 + ch * 13.0f32 + 56.0f32 + 32.0f32
+    let bx = tempo_right - pw - text_w(tempo_s, 12.0f32, MONO_B, 0.0f32) - 18.0f32 - bw
+    let box = rect(bx, 16.0f32, bw, 28.0f32)
+    ui.canvas.stroke_rrect(box.inset(0.5f32), c_steel(), 6.0f32, 1.0f32)
+    let lit = if running { c_bright() } else { c_steel() }
+    let tx = bx + 10.0f32
+    text(mut ui, tx, cy + 0.5f32, "IN", 12.0f32, c_silver(), MONO, LEFT, 0.0f32)
+    tx = tx + ch * 2.0f32 + 8.0f32
+    arrow(mut ui, tx, cy, lit)
+    tx = tx + 28.0f32 + 8.0f32
+    text(mut ui, tx, cy + 0.5f32, "THRU 1:1", 12.0f32, c_paper(), MONO_B, LEFT, 0.0f32)
+    tx = tx + ch * 8.0f32 + 8.0f32
+    arrow(mut ui, tx, cy, lit)
+    tx = tx + 28.0f32 + 8.0f32
+    text(mut ui, tx, cy + 0.5f32, "OUT", 12.0f32, c_silver(), MONO, LEFT, 0.0f32)
+}
+
+// ============================================================================
+// Channel vials
+// ============================================================================
+
+/// A test tube: slightly rounded at the top, round at the bottom.
+priv fn vial_path(mut ui: UiState, x: f32, y: f32, w: f32, h: f32) {
+    let rt = 4.0f32
+    let rb = w * 0.5f32
+    ui.canvas.begin_path()
+    ui.canvas.arc_to(x + rt, y + rt, rt, PI, 1.5f32 * PI)
+    ui.canvas.arc_to(x + w - rt, y + rt, rt, 1.5f32 * PI, 2.0f32 * PI)
+    ui.canvas.arc_to(x + w - rb, y + h - rb, rb, 0.0f32, 0.5f32 * PI)
+    ui.canvas.arc_to(x + rb, y + h - rb, rb, 0.5f32 * PI, PI)
+    ui.canvas.close_path()
+}
+
+priv fn draw_strip(mut ui: UiState, cap: bloodwork.Capture, set: bloodwork.view.Settings) {
+    ui.canvas.fill_rrect(rect(0.0f32, STRIP_Y, GUI_W.to_f32(), STRIP_H), c_white(), 0.0f32)
+    ui.canvas.line(0.0f32, STRIP_Y + STRIP_H - 0.5f32, GUI_W.to_f32(), STRIP_Y + STRIP_H - 0.5f32, c_line(), 1.0f32)
+    text(mut ui, 20.0f32, STRIP_Y + 18.0f32, "CHANNELS", 11.0f32, c_grey(), SANS_B, LEFT, 1.1f32)
+    let active = 0u64
+    let c = 0u64
+    while c < 16u64 {
+        if cap.m.ch[c].count > 0u64 { active = active + 1u64 }
+        c = c + 1u64
+    }
+    let ab = Vec.with_capacity<u8>(12u64)
+    bloodwork.decode.put_u(mut ab, active)
+    bloodwork.decode.put(mut ab, " active")
+    text(mut ui, 20.0f32, STRIP_Y + 67.0f32, bloodwork.decode.text_of(ab), 11.0f32, c_grey(), MONO, LEFT, 0.0f32)
+    text(mut ui, 20.0f32, STRIP_Y + 83.5f32, "click: solo", 11.0f32, c_grey(), MONO, LEFT, 0.0f32)
+    text(mut ui, 20.0f32, STRIP_Y + 100.0f32, "shift: hide", 11.0f32, c_grey(), MONO, LEFT, 0.0f32)
+
+    let i = 0u64
+    while i < 16u64 {
+        let colx = VIAL_X0 + VIAL_PITCH * i.to_f32()
+        let vx = colx + (VIAL_COL_W - 26.0f32) * 0.5f32
+        let vy = STRIP_Y + 12.0f32
+        let used = cap.m.ch[i].count > 0u64
+        let shown = set.channel_shown(i.to_u32())
+        let solo = set.solo == i.to_i32()
+        let hot = hovered(ui, ACT_VIAL, i.to_i32())
+        // A hidden channel's vial is drawn pale; a soloed one gets a red rim.
+        let rim = if solo { c_blood() } else if used && shown { c_ink() } else { c_rim() }
+        vial_path(mut ui, vx, vy, 26.0f32, 52.0f32)
+        ui.canvas.fill_path_solid(if hot { c_white() } else { c_paper() })
+        let fill = cap.m.activity(i)
+        if fill > 0.0f32 {
+            let fh = 52.0f32 * fill
+            ui.canvas.save()
+            ui.canvas.clip_rrect_bottom(rect(vx + 0.75f32, vy, 24.5f32, 51.25f32), 12.25f32)
+            ui.canvas.fill_rrect(rect(vx, vy + 52.0f32 - fh, 26.0f32, fh), if shown { c_blood() } else { c_silver() }, 0.0f32)
+            ui.canvas.restore()
+        }
+        vial_path(mut ui, vx, vy, 26.0f32, 52.0f32)
+        ui.canvas.stroke_path(rim, if solo { 2.0f32 } else { 1.5f32 }, false)
+
+        let nb = Vec.with_capacity<u8>(2u64)
+        bloodwork.decode.put_u(mut nb, i + 1u64)
+        let ink = if !shown { c_silver() } else if used { c_ink() } else { c_mute() }
+        text(mut ui, colx + VIAL_COL_W * 0.5f32, vy + 63.0f32, bloodwork.decode.text_of(nb), 12.0f32, ink, MONO_B, CENTER, 0.0f32)
+        let cb = Vec.with_capacity<u8>(8u64)
+        if !shown && set.solo < 0i32 {
+            bloodwork.decode.put(mut cb, "hidden")
+        } else if used {
+            bloodwork.decode.put_u(mut cb, cap.m.ch[i].count)
+        } else {
+            bloodwork.decode.put(mut cb, "·")
+        }
+        text(mut ui, colx + VIAL_COL_W * 0.5f32, vy + 79.0f32, fit(cb, 8u64), 10.0f32, c_grey(), MONO, CENTER, 0.0f32)
+        add_hit(mut ui, rect(colx, STRIP_Y + 6.0f32, VIAL_COL_W, STRIP_H - 12.0f32), ACT_VIAL, i.to_i32())
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// Live panel
+// ============================================================================
+
+/// How many value rows a channel's card shows (at most three).
+priv fn card_rows(m: bloodwork.model.Model, c: u64) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < 4u64 && n < 3u64 {
+        if m.ch[c].recent[i] != bloodwork.model.ROW_NONE { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn card_height(m: bloodwork.model.Model, c: u64) -> f32 {
+    let h = 20.0f32 + 16.0f32
+    if m.ch[c].held_count > 0u32 { h = h + 8.0f32 + 22.0f32 }
+    h + card_rows(m, c).to_f32() * 22.0f32
+}
+
+/// What a channel is, when the stream says so.
+priv fn channel_tag(m: bloodwork.model.Model, c: u64) -> str {
+    let role = m.mpe.role_of_channel(c.to_u8())
+    if role == blood_dsp_midi.mpe.MpeZoneRole.LowerMaster { return "MPE manager · lower zone" }
+    if role == blood_dsp_midi.mpe.MpeZoneRole.LowerMember { return "MPE member · lower zone" }
+    if role == blood_dsp_midi.mpe.MpeZoneRole.UpperMaster { return "MPE manager · upper zone" }
+    if role == blood_dsp_midi.mpe.MpeZoneRole.UpperMember { return "MPE member · upper zone" }
+    if c == 9u64 { return "GM drums" }
+    ""
+}
+
+priv fn value_row(mut ui: UiState, y: f32, name: Vec<u8>, ink: blood_dsp_ui.scene.Color, left: f32, width: f32, val: Vec<u8>) {
+    let x = 32.0f32
+    text(mut ui, x, y, fit(name, 17u64), 11.0f32, ink, MONO, LEFT, 0.0f32)
+    let bx = x + 118.0f32 + 10.0f32
+    let bw = 154.0f32
+    ui.canvas.fill_rrect(rect(bx, y - 3.0f32, bw, 6.0f32), c_track(), 3.0f32)
+    let w = blood_dsp_core.math.clamp_f32(width, 0.0f32, 1.0f32) * bw
+    if w > 0.5f32 {
+        ui.canvas.fill_rrect(rect(bx + blood_dsp_core.math.clamp_f32(left, 0.0f32, 1.0f32) * bw, y - 3.0f32, if w < 3.0f32 { 3.0f32 } else { w }, 6.0f32), ink, 3.0f32)
+    }
+    text(mut ui, 376.0f32, y, bloodwork.decode.text_of(val), 11.0f32, c_ink(), MONO, RIGHT, 0.0f32)
+}
+
+priv fn draw_card(mut ui: UiState, m: bloodwork.model.Model, set: bloodwork.view.Settings, c: u64, y: f32) {
+    let h = card_height(m, c)
+    let card = rect(20.0f32, y, 368.0f32, h)
+    ui.canvas.fill_rrect(card, c_white(), 8.0f32)
+    ui.canvas.stroke_rrect(card.inset(0.5f32), c_line(), 8.0f32, 1.0f32)
+
+    // Head: channel, what it is, program and bank.
+    let hy = y + 18.0f32
+    let hb = Vec.with_capacity<u8>(6u64)
+    bloodwork.decode.put(mut hb, "CH ")
+    bloodwork.decode.put_u(mut hb, c + 1u64)
+    let head = bloodwork.decode.text_of(hb)
+    text(mut ui, 32.0f32, hy, head, 13.0f32, c_blood(), MONO_B, LEFT, 0.0f32)
+    let tag = channel_tag(m, c)
+    if !tag.is_empty() {
+        text(mut ui, 32.0f32 + text_w(head, 13.0f32, MONO_B, 0.0f32) + 8.0f32, hy + 0.5f32, tag, 12.0f32, c_grey(), SANS, LEFT, 0.0f32)
+    }
+    let pb = Vec.with_capacity<u8>(24u64)
+    bloodwork.decode.put(mut pb, "PGM ")
+    if m.ch[c].program >= 0i16 {
+        bloodwork.decode.put_u(mut pb, m.ch[c].program.to_u64() + 1u64)
+    } else {
+        bloodwork.decode.put(mut pb, "—")
+    }
+    if m.ch[c].bank_msb >= 0i16 || m.ch[c].bank_lsb >= 0i16 {
+        bloodwork.decode.put(mut pb, " · bank ")
+        if m.ch[c].bank_msb >= 0i16 { bloodwork.decode.put_u(mut pb, m.ch[c].bank_msb.to_u64()) } else { bloodwork.decode.put(mut pb, "–") }
+        pb.push(47u8)
+        if m.ch[c].bank_lsb >= 0i16 { bloodwork.decode.put_u(mut pb, m.ch[c].bank_lsb.to_u64()) } else { bloodwork.decode.put(mut pb, "–") }
+    }
+    text(mut ui, 376.0f32, hy + 0.5f32, bloodwork.decode.text_of(pb), 11.0f32, c_grey(), MONO, RIGHT, 0.0f32)
+
+    // Held notes, lowest first. What does not fit the line is counted in a last chip.
+    let cy = y + 10.0f32 + 16.0f32
+    if m.ch[c].held_count > 0u32 {
+        cy = cy + 8.0f32
+        let x = 32.0f32
+        let left = m.ch[c].held_count
+        let k = 0u64
+        while k < 128u64 && left > 0u32 {
+            let vel = m.ch[c].held_vel[k]
+            if vel > 0u8 {
+                let name = bloodwork.decode.note_name(k.to_u8(), set.c3)
+                let vb = Vec.with_capacity<u8>(3u64)
+                bloodwork.decode.put_u(mut vb, vel.to_u64())
+                let vs = bloodwork.decode.text_of(vb)
+                let nw = text_w(name, 12.0f32, MONO, 0.0f32)
+                let w = nw + 7.2f32 + text_w(vs, 12.0f32, MONO, 0.0f32) + 14.0f32
+                // Room for a "+N" chip unless this is the last note.
+                let reserve = if left > 1u32 { 40.0f32 } else { 0.0f32 }
+                if x + w + reserve > 376.0f32 {
+                    let mb = Vec.with_capacity<u8>(5u64)
+                    mb.push(43u8)
+                    bloodwork.decode.put_u(mut mb, left.to_u64())
+                    let ms = bloodwork.decode.text_of(mb)
+                    let mw = text_w(ms, 12.0f32, MONO, 0.0f32) + 14.0f32
+                    ui.canvas.stroke_rrect(rect(x + 0.5f32, cy + 0.5f32, mw - 1.0f32, 21.0f32), c_rim(), 4.0f32, 1.0f32)
+                    text(mut ui, x + 7.0f32, cy + 11.5f32, ms, 12.0f32, c_grey(), MONO, LEFT, 0.0f32)
+                    break
+                }
+                let stuck = m.stuck_sec(c, k) >= 0.0
+                ui.canvas.fill_rrect(rect(x, cy, w, 22.0f32), if stuck { c_blood() } else { c_ink() }, 4.0f32)
+                text(mut ui, x + 7.0f32, cy + 11.5f32, name, 12.0f32, c_white(), MONO, LEFT, 0.0f32)
+                text(mut ui, x + 7.0f32 + nw + 7.2f32, cy + 11.5f32, vs, 12.0f32, if stuck { c_white() } else { c_silver() }, MONO, LEFT, 0.0f32)
+                x = x + w + 6.0f32
+                left = left - 1u32
+            }
+            k = k + 1u64
+        }
+        cy = cy + 22.0f32
+    }
+
+    // The values that moved last.
+    let mpe = m.is_mpe_member(c)
+    let shown = 0u64
+    let i = 0u64
+    while i < 4u64 && shown < 3u64 {
+        let row = m.ch[c].recent[i]
+        i = i + 1u64
+        if row == bloodwork.model.ROW_NONE { continue }
+        let ry = cy + 8.0f32 + 7.0f32
+        let name = Vec.with_capacity<u8>(24u64)
+        let val = Vec.with_capacity<u8>(8u64)
+        if row == bloodwork.model.ROW_BEND {
+            let v = m.ch[c].bend
+            bloodwork.decode.put(mut name, "PITCH BEND")
+            bloodwork.decode.put_i(mut val, v.to_i64(), true)
+            let u = v.to_f32() / 8192.0f32
+            value_row(mut ui, ry, name, c_bend(), if u < 0.0f32 { 0.5f32 + u * 0.5f32 } else { 0.5f32 }, std.f32.abs(u) * 0.5f32, val)
+        } else if row == bloodwork.model.ROW_CHAN_PRESS {
+            let v = if m.ch[c].chan_press > 0i16 { m.ch[c].chan_press } else { 0i16 }
+            bloodwork.decode.put(mut name, "PRESSURE")
+            bloodwork.decode.put_u(mut val, v.to_u64())
+            value_row(mut ui, ry, name, c_press(), 0.0f32, v.to_f32() / 127.0f32, val)
+        } else if row == bloodwork.model.ROW_POLY_PRESS {
+            let v = if m.ch[c].poly_val > 0i16 { m.ch[c].poly_val } else { 0i16 }
+            let key = if m.ch[c].poly_key > 0i16 { m.ch[c].poly_key } else { 0i16 }
+            bloodwork.decode.put(mut name, "POLY ")
+            bloodwork.decode.put_note(mut name, key.to_u8(), set.c3)
+            bloodwork.decode.put_u(mut val, v.to_u64())
+            value_row(mut ui, ry, name, c_press(), 0.0f32, v.to_f32() / 127.0f32, val)
+        } else if row == bloodwork.model.ROW_PARAM {
+            let wide = m.ch[c].last_param_14
+            let v = if m.ch[c].last_param_val > 0i32 { m.ch[c].last_param_val } else { 0i32 }
+            let p = if m.ch[c].last_param > 0i32 { m.ch[c].last_param } else { 0i32 }
+            bloodwork.decode.put(mut name, if m.ch[c].last_param_kind == bloodwork.decode.K_RPN { "RPN " } else { "NRPN " })
+            bloodwork.decode.put_u(mut name, (p >> 7i32).to_u64())
+            name.push(47u8)
+            bloodwork.decode.put_u(mut name, (p & 0x7Fi32).to_u64())
+            if wide { bloodwork.decode.put(mut name, " 14-BIT") }
+            bloodwork.decode.put_u(mut val, v.to_u64())
+            value_row(mut ui, ry, name, c_pgm(), 0.0f32, v.to_f32() / (if wide { 16383.0f32 } else { 127.0f32 }), val)
+        } else {
+            let cc = row.to_u8()
+            let v = if m.ch[c].cc[cc.to_u64()] > 0i16 { m.ch[c].cc[cc.to_u64()] } else { 0i16 }
+            bloodwork.decode.put(mut name, "CC ")
+            bloodwork.decode.put_u(mut name, cc.to_u64())
+            let nm = bloodwork.decode.cc_name(cc, mpe)
+            if !nm.is_empty() { name.push(32u8); bloodwork.decode.put(mut name, bloodwork.decode.upper(nm)) }
+            bloodwork.decode.put_u(mut val, v.to_u64())
+            value_row(mut ui, ry, name, c_cc(), 0.0f32, v.to_f32() / 127.0f32, val)
+        }
+        cy = cy + 22.0f32
+        shown = shown + 1u64
+    }
+}
+
+priv fn draw_panel(mut ui: UiState, cap: bloodwork.Capture, set: bloodwork.view.Settings) {
+    ui.canvas.line(PANEL_W - 0.5f32, MAIN_Y, PANEL_W - 0.5f32, FOOTER_Y, c_line(), 1.0f32)
+    text(mut ui, 20.0f32, MAIN_Y + 21.0f32, "LIVE PANEL", 11.0f32, c_grey(), SANS_B, LEFT, 1.1f32)
+    text(mut ui, 388.0f32, MAIN_Y + 21.0f32, "idle channels hidden", 11.0f32, c_grey(), MONO, RIGHT, 0.0f32)
+
+    // Channels that have sent something and are not filtered away, in channel order. When
+    // they do not all fit, the ones that have been quiet longest give way.
+    let top = MAIN_Y + 38.0f32
+    let room = FOOTER_Y - 12.0f32 - top
+    let on: [bool; 16] = [false; 16]
+    let total = 0.0f32
+    let count = 0u64
+    let c = 0u64
+    while c < 16u64 {
+        if cap.m.ch[c].count > 0u64 && set.channel_shown(c.to_u32()) {
+            on[c] = true
+            total = total + card_height(cap.m, c) + 10.0f32
+            count = count + 1u64
+        }
+        c = c + 1u64
+    }
+    let dropped = 0u64
+    // 18 px are kept for the "+N more" line once anything is left out.
+    while count > 0u64 && total - 10.0f32 > room - (if dropped > 0u64 { 18.0f32 } else { 0.0f32 }) {
+        let oldest = 16u64
+        let k = 0u64
+        while k < 16u64 {
+            if on[k] && (oldest == 16u64 || cap.m.ch[k].last_time < cap.m.ch[oldest].last_time) { oldest = k }
+            k = k + 1u64
+        }
+        if oldest == 16u64 { break }
+        on[oldest] = false
+        total = total - card_height(cap.m, oldest) - 10.0f32
+        count = count - 1u64
+        dropped = dropped + 1u64
+    }
+    if count == 0u64 && dropped == 0u64 {
+        text(mut ui, 20.0f32, top + 14.0f32, "No channel has sent anything yet.", 12.0f32, c_mute(), SANS, LEFT, 0.0f32)
+        return
+    }
+    let y = top
+    let d = 0u64
+    while d < 16u64 {
+        if on[d] {
+            draw_card(mut ui, cap.m, set, d, y)
+            y = y + card_height(cap.m, d) + 10.0f32
+        }
+        d = d + 1u64
+    }
+    if dropped > 0u64 {
+        let mb = Vec.with_capacity<u8>(32u64)
+        mb.push(43u8)
+        bloodwork.decode.put_u(mut mb, dropped)
+        bloodwork.decode.put(mut mb, if dropped == 1u64 { " more channel" } else { " more channels" })
+        text(mut ui, 20.0f32, y + 6.0f32, bloodwork.decode.text_of(mb), 11.0f32, c_grey(), MONO, LEFT, 0.0f32)
+    }
+}
+
+// ============================================================================
+// Log
+// ============================================================================
+
+/// A filter pill; returns the x after it.
+priv fn pill(mut ui: UiState, x: f32, label: str, on: bool, group: u32) -> f32 {
+    let w = text_w(label, 11.0f32, MONO_B, 0.0f32) + 18.0f32
+    let r = rect(x, MAIN_Y + 11.0f32, w, 26.0f32)
+    let hot = hovered(ui, ACT_FILTER, group.to_i32())
+    if on {
+        ui.canvas.fill_rrect(r, if hot { c_steel() } else { c_ink() }, 13.0f32)
+        text(mut ui, r.cx(), r.cy() + 0.5f32, label, 11.0f32, c_white(), MONO_B, CENTER, 0.0f32)
+    } else {
+        ui.canvas.fill_rrect(r, if hot { c_paper() } else { c_white() }, 13.0f32)
+        ui.canvas.stroke_rrect(r.inset(0.5f32), c_rim(), 13.0f32, 1.0f32)
+        text(mut ui, r.cx(), r.cy() + 0.5f32, label, 11.0f32, c_grey(), MONO_B, CENTER, 0.0f32)
+    }
+    add_hit(mut ui, r, ACT_FILTER, group.to_i32())
+    x + w + 6.0f32
+}
+
+/// A format toggle, placed from the right; returns its left edge.
+priv fn toggle(mut ui: UiState, right: f32, label: str, act: u32) -> f32 {
+    let w = text_w(label, 11.0f32, MONO, 0.0f32) + 18.0f32
+    let r = rect(right - w, MAIN_Y + 11.0f32, w, 26.0f32)
+    ui.canvas.fill_rrect(r, if hovered(ui, act, 0i32) { c_paper() } else { c_white() }, 6.0f32)
+    ui.canvas.stroke_rrect(r.inset(0.5f32), c_rim(), 6.0f32, 1.0f32)
+    text(mut ui, r.cx(), r.cy() + 0.5f32, label, 11.0f32, c_ink(), MONO, CENTER, 0.0f32)
+    add_hit(mut ui, r, act, 0i32)
+    r.x
+}
+
+priv fn draw_log(mut ui: UiState, cap: bloodwork.Capture, set: bloodwork.view.Settings) {
+    let x0 = PANEL_W
+    // Toolbar.
+    ui.canvas.line(x0, MAIN_Y + TOOLBAR_H - 0.5f32, GUI_W.to_f32(), MAIN_Y + TOOLBAR_H - 0.5f32, c_line(), 1.0f32)
+    text(mut ui, x0 + 16.0f32, MAIN_Y + 24.5f32, "LOG", 11.0f32, c_grey(), SANS_B, LEFT, 1.1f32)
+    let px = x0 + 16.0f32 + text_w("LOG", 11.0f32, SANS_B, 1.1f32) + 12.0f32
+    let g = 0u32
+    while g < bloodwork.decode.F_COUNT {
+        px = pill(mut ui, px, bloodwork.decode.group_label(g), set.filter_on(g), g)
+        g = g + 1u32
+    }
+    let tx = toggle(mut ui, 1180.0f32, if set.c3 { "C3 = 60" } else { "C4 = 60" }, ACT_OCTAVE)
+    tx = toggle(mut ui, tx - 6.0f32, if set.hex { "HEX" } else { "DEC" }, ACT_HEX)
+    let _ = toggle(mut ui, tx - 6.0f32,
+        if set.time_fmt == bloodwork.view.TIME_BAR_BEAT { "TIME bar.beat" } else if set.time_fmt == bloodwork.view.TIME_SECONDS { "TIME seconds" } else { "TIME samples" },
+        ACT_TIME)
+
+    // Column heads.
+    let hy = MAIN_Y + TOOLBAR_H + 13.5f32
+    let hc = c_grey()
+    text(mut ui, COL_NUM, hy, "#", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    text(mut ui, COL_TIME, hy, "TIME", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    text(mut ui, COL_DELTA_R, hy, "Δ MS", 10.0f32, hc, MONO_B, RIGHT, 0.8f32)
+    text(mut ui, COL_CH, hy, "CH", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    text(mut ui, COL_TYPE, hy, "TYPE", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    text(mut ui, COL_READ, hy, "READING", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    text(mut ui, COL_RAW, hy, "RAW", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    text(mut ui, COL_FLAG, hy, "FLAG", 10.0f32, hc, MONO_B, LEFT, 0.8f32)
+    ui.canvas.line(x0, ROWS_Y - 0.5f32, GUI_W.to_f32(), ROWS_Y - 0.5f32, c_line(), 1.0f32)
+
+    // Rows.
+    ui.canvas.fill_rrect(rect(x0, ROWS_Y, GUI_W.to_f32() - x0, FOOTER_Y - ROWS_Y), c_white(), 0.0f32)
+    let prev = bloodwork.view.window(cap.m, set, ui.anchor, LOG_ROWS, mut ui.rows)
+    if ui.rows.len() == 0u64 {
+        let cx = (x0 + GUI_W.to_f32()) * 0.5f32
+        let empty = cap.m.len == 0u64
+        text(mut ui, cx, ROWS_Y + 120.0f32, if empty { "No MIDI yet" } else { "Nothing passes the filters" }, 15.0f32, c_grey(), SANS_B, CENTER, 0.0f32)
+        text(mut ui, cx, ROWS_Y + 144.0f32,
+            if empty { "Messages appear here as they pass through to the output." } else { "Switch a type back on above, or click a soloed or hidden channel." },
+            12.0f32, c_mute(), SANS, CENTER, 0.0f32)
+    }
+    let last = prev
+    let r = 0u64
+    while r < ui.rows.len() {
+        let e = ui.rows[r]
+        let top = ROWS_Y + ROW_H * r.to_f32()
+        let cy = top + 13.5f32
+        let flag = bloodwork.view.flag_letter(cap.m, e)
+        if !flag.is_empty() { ui.canvas.fill_rrect(rect(x0, top, GUI_W.to_f32() - x0, ROW_H - 1.0f32), c_flagrow(), 0.0f32) }
+        ui.canvas.line(x0, top + ROW_H - 0.5f32, GUI_W.to_f32(), top + ROW_H - 0.5f32, c_rowline(), 1.0f32)
+
+        let nb = Vec.with_capacity<u8>(8u64)
+        bloodwork.decode.put_u(mut nb, e.seq.to_u64())
+        text(mut ui, COL_NUM, cy, fit(nb, 7u64), 12.0f32, c_grey(), MONO, LEFT, 0.0f32)
+        let tb = Vec.with_capacity<u8>(16u64)
+        bloodwork.view.put_time(mut tb, cap.m, e, set.time_fmt)
+        text(mut ui, COL_TIME, cy, fit(tb, 12u64), 12.0f32, c_ink(), MONO, LEFT, 0.0f32)
+        match last {
+            .Some(t) => {
+                let db = Vec.with_capacity<u8>(12u64)
+                bloodwork.view.put_delta_ms(mut db, cap.m, t, e.time)
+                text(mut ui, COL_DELTA_R, cy, fit(db, 8u64), 12.0f32, c_grey(), MONO, RIGHT, 0.0f32)
+            }
+            .None => {}
+        }
+        last = .Some(e.time)
+        let cb = Vec.with_capacity<u8>(4u64)
+        bloodwork.view.put_channel(mut cb, e)
+        text(mut ui, COL_CH, cy, bloodwork.decode.text_of(cb), 12.0f32, c_ink(), MONO_B, LEFT, 0.0f32)
+        text(mut ui, COL_TYPE, cy, bloodwork.decode.kind_label(e.kind), 12.0f32, kind_color(e.kind), MONO_B, LEFT, 0.0f32)
+        let rb = Vec.with_capacity<u8>(64u64)
+        bloodwork.view.put_reading(mut rb, cap.m, e, set)
+        text(mut ui, COL_READ, cy, fit(rb, mono_chars(COL_READ_W, 12.0f32)), 12.0f32, c_ink(), MONO, LEFT, 0.0f32)
+        let wb = Vec.with_capacity<u8>(24u64)
+        bloodwork.view.put_raw(mut wb, cap.m, e, set.hex, 2u64)
+        text(mut ui, COL_RAW, cy, fit(wb, mono_chars(COL_RAW_W, 12.0f32)), 12.0f32, c_grey(), MONO, LEFT, 0.0f32)
+        if !flag.is_empty() { text(mut ui, COL_FLAG, cy, flag, 12.0f32, c_blood(), MONO_B, LEFT, 0.0f32) }
+        r = r + 1u64
+    }
+
+    // A pill over the bottom of the log says why it stands still, and brings it back.
+    if cap.paused || ui.anchor != 0u32 {
+        let lb = Vec.with_capacity<u8>(48u64)
+        if cap.paused {
+            bloodwork.decode.put(mut lb, "DISPLAY PAUSED · MIDI STILL PASSES")
+        } else {
+            let (_total, after) = bloodwork.view.shown_counts(cap.m, set, ui.anchor)
+            bloodwork.decode.put_thousands(mut lb, after)
+            bloodwork.decode.put(mut lb, if after == 1u64 { " NEWER ROW · CLICK TO FOLLOW" } else { " NEWER ROWS · CLICK TO FOLLOW" })
+        }
+        let label = bloodwork.decode.text_of(lb)
+        let w = text_w(label, 11.0f32, MONO_B, 0.0f32) + 24.0f32
+        let pr = rect((x0 + GUI_W.to_f32() - w) * 0.5f32, FOOTER_Y - 36.0f32, w, 26.0f32)
+        let act = if cap.paused { ACT_PAUSE } else { ACT_FOLLOW }
+        ui.canvas.fill_rrect(pr, if hovered(ui, act, 1i32) { c_steel() } else { c_ink() }, 13.0f32)
+        text(mut ui, pr.cx(), pr.cy() + 0.5f32, label, 11.0f32, c_white(), MONO_B, CENTER, 0.0f32)
+        add_hit(mut ui, pr, act, 1i32)
+    }
+}
+
+// ============================================================================
+// Footer
+// ============================================================================
+
+priv fn draw_footer(mut ui: UiState, cap: bloodwork.Capture, set: bloodwork.view.Settings) {
+    ui.canvas.fill_rrect(rect(0.0f32, FOOTER_Y, GUI_W.to_f32(), GUI_H.to_f32() - FOOTER_Y), c_white(), 0.0f32)
+    ui.canvas.line(0.0f32, FOOTER_Y + 0.5f32, GUI_W.to_f32(), FOOTER_Y + 0.5f32, c_line(), 1.0f32)
+
+    // Held notes of the channels that are shown: 1 held, 2 held past the flag threshold.
+    let held: [u8; 128] = [0u8; 128]
+    let below = false
+    let above = false
+    let c = 0u64
+    while c < 16u64 {
+        if cap.m.ch[c].held_count > 0u32 && set.channel_shown(c.to_u32()) {
+            let k = 0u64
+            while k < 128u64 {
+                if cap.m.ch[c].held_vel[k] > 0u8 {
+                    let v = if cap.m.stuck_sec(c, k) >= 0.0 { 2u8 } else { 1u8 }
+                    if v > held[k] { held[k] = v }
+                    if k < KEYS_FIRST.to_u64() { below = true }
+                    if k >= KEYS_FIRST.to_u64() + 49u64 { above = true }
+                }
+                k = k + 1u64
+            }
+        }
+        c = c + 1u64
+    }
+    let kw = (KEYS_W - 48.0f32) / 49.0f32
+    let i = 0u64
+    while i < 49u64 {
+        let note = KEYS_FIRST + i.to_u8()
+        let x = KEYS_X + (kw + 1.0f32) * i.to_f32()
+        let h = held[note.to_u64()]
+        let fill = if h == 2u8 { c_blood() } else if h == 1u8 { c_ink() } else if bloodwork.decode.is_black_key(note) { c_silver() } else { c_white() }
+        ui.canvas.fill_rrect_bottom(rect(x, KEYS_Y, kw, KEYS_H), fill, 2.0f32)
+        ui.canvas.stroke_rrect_bottom(rect(x + 0.5f32, KEYS_Y + 0.5f32, kw - 1.0f32, KEYS_H - 1.0f32), c_rim(), 2.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    // Two small arrows after the strip: notes held below and above its range.
+    let ax = KEYS_X + KEYS_W + 10.0f32
+    let ay = KEYS_Y + KEYS_H * 0.5f32
+    ui.canvas.begin_path()
+    ui.canvas.move_to(ax + 6.0f32, ay - 5.0f32)
+    ui.canvas.line_to(ax, ay)
+    ui.canvas.line_to(ax + 6.0f32, ay + 5.0f32)
+    ui.canvas.close_path()
+    ui.canvas.fill_path_solid(if below { c_ink() } else { c_track() })
+    ui.canvas.begin_path()
+    ui.canvas.move_to(ax + 12.0f32, ay - 5.0f32)
+    ui.canvas.line_to(ax + 18.0f32, ay)
+    ui.canvas.line_to(ax + 12.0f32, ay + 5.0f32)
+    ui.canvas.close_path()
+    ui.canvas.fill_path_solid(if above { c_ink() } else { c_track() })
+
+    // The flag, or what the last COPY or SAVE did.
+    let cy = FOOTER_Y + 27.5f32
+    let stuck = cap.m.stuck()
+    let flags = stuck.count + cap.m.orphans
+    let fb = Vec.with_capacity<u8>(64u64)
+    if flags > 0u32 {
+        bloodwork.decode.put_u(mut fb, flags.to_u64())
+        bloodwork.decode.put(mut fb, if flags == 1u32 { " FLAG: " } else { " FLAGS: " })
+        if stuck.count > 0u32 {
+            bloodwork.decode.put(mut fb, "note held ")
+            bloodwork.decode.put_fixed(mut fb, stuck.longest_sec, 1u32, false)
+            bloodwork.decode.put(mut fb, " s on CH ")
+            bloodwork.decode.put_u(mut fb, stuck.ch.to_u64() + 1u64)
+        } else {
+            bloodwork.decode.put(mut fb, "note off without note on (")
+            bloodwork.decode.put_note(mut fb, cap.m.last_orphan_note, set.c3)
+            bloodwork.decode.put(mut fb, ", CH ")
+            bloodwork.decode.put_u(mut fb, cap.m.last_orphan_ch.to_u64() + 1u64)
+            fb.push(41u8)
+        }
+    } else if !ui.note.is_empty() {
+        bloodwork.decode.put(mut fb, ui.note)
+    } else {
+        bloodwork.decode.put(mut fb, "no flags")
+    }
+    let flag_s = bloodwork.decode.text_of(fb)
+    text(mut ui, 1180.0f32, cy, flag_s, 11.0f32, if flags > 0u32 { c_blood() } else { c_grey() }, if flags > 0u32 { MONO_B } else { MONO }, RIGHT, 0.0f32)
+    let fw = text_w(flag_s, 11.0f32, MONO_B, 0.0f32)
+
+    let cb = Vec.with_capacity<u8>(64u64)
+    bloodwork.decode.put_thousands(mut cb, cap.count_in())
+    bloodwork.decode.put(mut cb, " in · ")
+    bloodwork.decode.put_thousands(mut cb, cap.count_out())
+    bloodwork.decode.put(mut cb, " out · ")
+    bloodwork.decode.put_thousands(mut cb, cap.count_dropped())
+    bloodwork.decode.put(mut cb, " dropped · ")
+    bloodwork.decode.put_u(mut cb, std.f64.round(cap.m.rate()).to_u64())
+    bloodwork.decode.put(mut cb, "/s")
+    text(mut ui, 1180.0f32 - fw - 18.0f32, cy, bloodwork.decode.text_of(cb), 11.0f32, c_grey(), MONO, RIGHT, 0.0f32)
+}
+
+// ============================================================================
+// Input
+// ============================================================================
+
+pub fn UiState.handle_pointer(mut ui: UiState, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) -> Action {
+    let none = Action { kind: ACT_NONE, arg: 0i32 }
+    if kind == blood_dsp_ui.canvas.PTR_LEAVE {
+        ui.hover_act = ACT_NONE
+        return none
+    }
+    if kind == blood_dsp_ui.canvas.PTR_SCROLL {
+        if x < PANEL_W || y < MAIN_Y + TOOLBAR_H || y >= FOOTER_Y { return none }
+        // A wheel notch is one row; a trackpad's stream of small deltas adds up.
+        ui.scroll_acc = ui.scroll_acc + delta * 0.5f32
+        let whole = if ui.scroll_acc >= 0.0f32 { std.f32.floor(ui.scroll_acc) } else { 0.0f32 - std.f32.floor(0.0f32 - ui.scroll_acc) }
+        let rows = whole.to_i32()
+        if rows == 0i32 && (delta >= 1.0f32 || delta <= -1.0f32) { rows = if delta > 0.0f32 { 1i32 } else { -1i32 } }
+        if rows == 0i32 { return none }
+        ui.scroll_acc = 0.0f32
+        if (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32 { rows = rows * 5i32 }
+        if rows > 200i32 { rows = 200i32 }
+        if rows < -200i32 { rows = -200i32 }
+        return Action { kind: ACT_SCROLL, arg: rows }
+    }
+    let hit = hit_at(ui, x, y)
+    if kind == blood_dsp_ui.canvas.PTR_MOVE || kind == blood_dsp_ui.canvas.PTR_DRAG {
+        ui.hover_act = hit.act
+        ui.hover_arg = hit.arg
+        return none
+    }
+    // A fast second click arrives as a double click: on a toggle it is simply the next click.
+    if kind != blood_dsp_ui.canvas.PTR_DOWN && kind != blood_dsp_ui.canvas.PTR_DOUBLE_CLICK { return none }
+    if hit.act == ACT_VIAL {
+        let shift = (modifiers & blood_dsp_ui.scene.MOD_SHIFT) != 0u32
+        return Action { kind: if shift { ACT_HIDE } else { ACT_SOLO }, arg: hit.arg }
+    }
+    Action { kind: hit.act, arg: hit.arg }
+}
+
+// ============================================================================
+// Frame
+// ============================================================================
+
+/// Draws one frame into `ui.canvas`. `running` says whether the audio side is processing.
+pub fn UiState.build_canvas(mut ui: UiState, cap: bloodwork.Capture, set: bloodwork.view.Settings, running: bool) {
+    ui.hits.clear()
+    ui.canvas.clear(GUI_W, GUI_H)
+    ui.canvas.cursor = if ui.hover_act != ACT_NONE { blood_dsp_ui.canvas.CURSOR_HAND } else { blood_dsp_ui.canvas.CURSOR_ARROW }
+    ui.canvas.fill_rrect(rect(0.0f32, 0.0f32, GUI_W.to_f32(), GUI_H.to_f32()), c_paper(), 0.0f32)
+    draw_header(mut ui, cap, running)
+    draw_strip(mut ui, cap, set)
+    draw_panel(mut ui, cap, set)
+    draw_log(mut ui, cap, set)
+    draw_footer(mut ui, cap, set)
+}

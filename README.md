@@ -136,6 +136,13 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
       <sub>2→2 · Samples its input, slices it across the keys and granulates it, drawn as a stained specimen</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://helgesverre.github.io/blood-dsp/#bloodwork"><img src="assets/examples/bloodwork.png" alt="Bloodwork MIDI Monitor" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#bloodwork">Bloodwork</a></strong><br>
+      <sub>0→0 MIDI · Monitor and logger that passes every message through: decoded log, 16 channel vials, stuck-note flags, clipboard copy &amp; <code>.mid</code> export</sub>
+    </td>
+  </tr>
 </table>
 
 ---
@@ -313,7 +320,7 @@ flowchart LR
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
 ### For Framework Contributors & Reference Portfolio
-- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the workspace tests, building/installing the 15 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
+- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the workspace tests, building/installing the 16 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
 - **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across the benchmarked reference plugins.
 
 ---

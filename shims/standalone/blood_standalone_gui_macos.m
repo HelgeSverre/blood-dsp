@@ -29,6 +29,7 @@
  *   --key <name>               Simulate a key press in sequence (enter/escape/backspace/up/down/left/right/tab/space/chars)
  *   --type <text>              Type literal ASCII/UTF-8 text as sequential GUI key events
  *   --note <midi,vel>          Queue MIDI note event (vel > 0: Note On, vel == 0: Note Off; or 2 space args)
+ *   --midi "<hex bytes>"       Queue one raw MIDI message: "B0 4A 5B", "F8", or SysEx "F0 41 10 42 12 F7"
  *   --file <path>              Hand a file to the editor exactly as a drop or the open dialog would
  *                              (plugins with "file_types"; BLOOD_FILE_LOG=1 prints the result)
  *   --audio <ms>               Pump offline 48 kHz audio (128-sample blocks) with queued MIDI / FX test signal
@@ -1425,6 +1426,7 @@ typedef enum CliActionKind {
     CLI_ACT_NOTE   = 7,
     CLI_ACT_AUDIO  = 8,
     CLI_ACT_FILE   = 9,
+    CLI_ACT_MIDI   = 10,
 } CliActionKind;
 
 typedef struct CliAction {
@@ -1499,10 +1501,12 @@ static bool parse_cli_floats(int argc, const char **argv, int *idx, int count, f
 }
 
 typedef struct CliMidiMsg {
-    uint8_t status;
-    uint8_t d1;
-    uint8_t d2;
-    uint8_t pad;
+    uint8_t  status;
+    uint8_t  d1;
+    uint8_t  d2;
+    uint8_t  pad;
+    uint8_t *sysex;      /* owned copy of a whole SysEx message (F0 ... F7), or NULL */
+    uint32_t sysex_len;
 } CliMidiMsg;
 
 typedef struct CliOfflineAudio {
@@ -1527,6 +1531,7 @@ static void cli_offline_init(CliOfflineAudio *oa, BloodInstanceHandlesV1 handles
 
 static void cli_offline_destroy(CliOfflineAudio *oa) {
     if (!oa) return;
+    for (size_t i = 0u; i < oa->midi_count; ++i) free(oa->midi_queue[i].sysex);
     free(oa->midi_queue);
     oa->midi_queue = NULL;
     oa->midi_count = 0u;
@@ -1546,7 +1551,54 @@ static void cli_offline_queue_midi(CliOfflineAudio *oa, uint8_t status, uint8_t 
     oa->midi_queue[oa->midi_count].d1 = d1;
     oa->midi_queue[oa->midi_count].d2 = d2;
     oa->midi_queue[oa->midi_count].pad = 0u;
+    oa->midi_queue[oa->midi_count].sysex = NULL;
+    oa->midi_queue[oa->midi_count].sysex_len = 0u;
     oa->midi_count++;
+}
+
+/* Parses "90 3C 60" / "90,3c,60" into bytes. Returns the count, 0 on a bad digit or no bytes. */
+static uint32_t cli_parse_hex_bytes(const char *text, uint8_t *out, uint32_t cap) {
+    uint32_t n = 0u;
+    const char *p = text ? text : "";
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') ++p;
+        if (!*p) break;
+        unsigned v = 0u;
+        int digits = 0;
+        while (digits < 2 && *p) {
+            char c = *p;
+            unsigned d;
+            if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a') + 10u;
+            else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A') + 10u;
+            else break;
+            v = (v << 4) | d;
+            ++digits;
+            ++p;
+        }
+        if (digits == 0 || n >= cap) return 0u;
+        out[n++] = (uint8_t)v;
+    }
+    return n;
+}
+
+/* Queues one raw message for the next --audio pump: a short message, or a whole SysEx. */
+static void cli_offline_queue_raw(CliOfflineAudio *oa, const char *text) {
+    uint8_t bytes[2048];
+    uint32_t n = cli_parse_hex_bytes(text, bytes, (uint32_t)sizeof(bytes));
+    if (!oa || n == 0u || bytes[0] < 0x80u) {
+        fprintf(stderr, "WARN: --midi ignored: \"%s\" is not a MIDI message in hex\n", text ? text : "");
+        return;
+    }
+    size_t before = oa->midi_count;
+    cli_offline_queue_midi(oa, bytes[0], (n > 1u) ? bytes[1] : 0u, (n > 2u) ? bytes[2] : 0u);
+    if (bytes[0] == 0xF0u && oa->midi_count == before + 1u) {
+        uint8_t *copy = (uint8_t *)malloc(n);
+        if (!copy) return;
+        memcpy(copy, bytes, n);
+        oa->midi_queue[before].sysex = copy;
+        oa->midi_queue[before].sysex_len = n;
+    }
 }
 
 static void cli_offline_drain_gui_midi(CliOfflineAudio *oa) {
@@ -1589,18 +1641,38 @@ static void cli_offline_pump_ms(CliOfflineAudio *oa, float ms) {
             ev_cnt = 64u;
         }
     }
+    /* SysEx copies stay alive until the pump is done; the queue itself may be reused. */
+    uint8_t **sysex_owned = (ev_cnt > 0u) ? (uint8_t **)calloc(ev_cnt, sizeof(uint8_t *)) : NULL;
     for (uint32_t i = 0u; i < ev_cnt; ++i) {
         CliMidiMsg m = oa->midi_queue[i];
         memset(&in_evs[i], 0, sizeof(BloodEventV1));
-        in_evs[i].kind = BLOOD_EVT_MIDI1;
         in_evs[i].sample_offset = 0u;
         in_evs[i].note_id = -1;
-        in_evs[i].channel = (int16_t)(m.status & 0x0Fu);
-        in_evs[i].midi_bytes[0] = m.status;
-        in_evs[i].midi_bytes[1] = m.d1;
-        in_evs[i].midi_bytes[2] = m.d2;
+        if (m.sysex && sysex_owned) {
+            in_evs[i].kind = BLOOD_EVT_MIDI_SYSEX;
+            in_evs[i].channel = -1;
+            in_evs[i].key = -1;
+            in_evs[i].sysex_ptr = m.sysex;
+            in_evs[i].sysex_size = m.sysex_len;
+            sysex_owned[i] = m.sysex;
+        } else {
+            in_evs[i].kind = BLOOD_EVT_MIDI1;
+            in_evs[i].channel = (int16_t)(m.status & 0x0Fu);
+            in_evs[i].midi_bytes[0] = m.status;
+            in_evs[i].midi_bytes[1] = m.d1;
+            in_evs[i].midi_bytes[2] = m.d2;
+            free(m.sysex);
+        }
     }
+    /* Messages past the stack buffer (allocation failed) are not sent: free their copies. */
+    for (size_t i = ev_cnt; i < oa->midi_count; ++i) free(oa->midi_queue[i].sysex);
     oa->midi_count = 0u;
+    /* Room for everything the plugin may send back in the first block (a MIDI thru plugin
+     * returns every input event). */
+    uint32_t out_cap = (ev_cnt > 64u) ? ev_cnt : 64u;
+    BloodEventV1 *out_evs = (BloodEventV1 *)calloc(out_cap, sizeof(BloodEventV1));
+    static uint8_t out_sysex_arena[8192];
+    if (!out_evs) out_cap = 0u;
 
     float in_l[CLI_OFFLINE_BLOCK];
     float in_r[CLI_OFFLINE_BLOCK];
@@ -1663,7 +1735,6 @@ static void cli_offline_pump_ms(CliOfflineAudio *oa, float ms) {
             }
         }
 
-        BloodEventV1 out_evs[64];
         uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
 
         BloodTransportV1 tr;
@@ -1688,9 +1759,11 @@ static void cli_offline_pump_ms(CliOfflineAudio *oa, float ms) {
             bp.in_events = in_evs;
             bp.in_event_count = ev_cnt;
         }
-        bp.out_event_cap = 64u;
+        bp.out_event_cap = out_cap;
         bp.out_events = out_evs;
         bp.out_event_count = &out_ev;
+        bp.out_sysex_arena = out_sysex_arena;
+        bp.out_sysex_cap = (uint32_t)sizeof(out_sysex_arena);
         bp.out_sysex_used = &out_sx;
         bp.out_dropped_events = &out_drop;
 
@@ -1713,6 +1786,11 @@ static void cli_offline_pump_ms(CliOfflineAudio *oa, float ms) {
     if (in_evs != stack_evs) {
         free(in_evs);
     }
+    if (sysex_owned) {
+        for (uint32_t i = 0u; i < ev_cnt; ++i) free(sysex_owned[i]);
+        free(sysex_owned);
+    }
+    free(out_evs);
 }
 
 static void dispatch_cli_type_text(uint64_t shared_handle, const char *text) {
@@ -1844,6 +1922,10 @@ static void replay_cli_action(uint64_t shared_handle, CliOfflineAudio *offline, 
             cli_offline_queue_midi(offline, status, (uint8_t)n, (uint8_t)v);
             break;
         }
+
+        case CLI_ACT_MIDI:
+            cli_offline_queue_raw(offline, act->text);
+            break;
 
         case CLI_ACT_AUDIO:
             cli_offline_pump_ms(offline, act->ms);
@@ -2233,6 +2315,12 @@ int main(int argc, const char **argv) {
                 CliAction a;
                 memset(&a, 0, sizeof(a));
                 a.kind = CLI_ACT_FILE;
+                a.text = argv[++i];
+                cli_actions_push(&actions, a);
+            } else if (strcmp(argv[i], "--midi") == 0 && i + 1 < argc) {
+                CliAction a;
+                memset(&a, 0, sizeof(a));
+                a.kind = CLI_ACT_MIDI;
                 a.text = argv[++i];
                 cli_actions_push(&actions, a);
             } else if (strcmp(argv[i], "--note") == 0) {

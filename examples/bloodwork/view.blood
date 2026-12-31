@@ -1,0 +1,457 @@
+namespace bloodwork.view
+
+// Bloodwork: which log entries are shown and what each row says (pure, editor side only).
+// The editor draws these strings and COPY puts the same ones on the clipboard.
+
+pub const TIME_BAR_BEAT: u32 = 0u32
+pub const TIME_SECONDS: u32  = 1u32
+pub const TIME_SAMPLES: u32  = 2u32
+
+/// The settings saved with the project.
+@derive(Copy, Eq)
+pub struct Settings {
+    /// One bit per filter group (`bloodwork.decode.F_*`): set means shown.
+    pub filters: u32
+    pub time_fmt: u32
+    /// RAW column in hexadecimal (else decimal).
+    pub hex: bool
+    /// Middle C (note 60) is C3 (else C4).
+    pub c3: bool
+    /// The only channel shown (0..15), or -1.
+    pub solo: i32
+    /// One bit per hidden channel.
+    pub hidden: u32
+}
+
+pub fn Settings.default() -> Settings {
+    // Everything but the clock group: ticks would fill the log in minutes.
+    Settings { filters: 0x3Fu32, time_fmt: TIME_BAR_BEAT, hex: true, c3: true, solo: -1i32, hidden: 0u32 }
+}
+
+pub fn Settings.filter_on(s: Settings, group: u32) -> bool {
+    (s.filters & (1u32 << group)) != 0u32
+}
+
+/// True when messages on channel `c` (0..15) are shown.
+pub fn Settings.channel_shown(s: Settings, c: u32) -> bool {
+    if s.solo >= 0i32 { return s.solo.to_u32() == c }
+    (s.hidden & (1u32 << c)) == 0u32
+}
+
+/// A valid settings value from whatever a saved state held.
+pub fn Settings.sanitized(s: Settings) -> Settings {
+    Settings {
+        filters: s.filters & 0x7Fu32
+        time_fmt: if s.time_fmt > TIME_SAMPLES { TIME_BAR_BEAT } else { s.time_fmt }
+        hex: s.hex
+        c3: s.c3
+        solo: if s.solo < -1i32 || s.solo > 15i32 { -1i32 } else { s.solo }
+        hidden: s.hidden & 0xFFFFu32
+    }
+}
+
+/// True when `e` gets a row: not folded into a group, its type switched on, its channel shown.
+/// Messages without a channel (SysEx, clock, transport) ignore solo and hide.
+pub fn passes(set: Settings, e: bloodwork.model.LogEntry) -> bool {
+    if e.fold { return false }
+    if !set.filter_on(bloodwork.decode.group_of(e.kind)) { return false }
+    if e.status >= 0xF0u8 { return true }
+    set.channel_shown((e.status & 0x0Fu8).to_u32())
+}
+
+// ============================================================================
+// The window of rows
+// ============================================================================
+
+/// The `seq` a walk starts from: `anchor`, or the newest entry when following (`anchor == 0`).
+priv fn start_seq(m: bloodwork.model.Model, anchor: u32) -> u32 {
+    let newest = m.next_seq - 1u32
+    if anchor == 0u32 || anchor > newest { return newest }
+    let first = m.first_seq()
+    if anchor < first { first } else { anchor }
+}
+
+/// Fills `out` with up to `rows` shown entries, oldest first, the last one at or before
+/// `anchor` (0 follows the newest). When fewer than `rows` are that old, later ones fill up.
+/// Returns the time of the shown entry just before the window (for the first row's delta),
+/// or `.None` when the window starts at the oldest shown entry.
+pub fn window(m: bloodwork.model.Model, set: Settings, anchor: u32, rows: u64, mut out: Vec<bloodwork.model.LogEntry>) -> Option<u64> {
+    out.clear()
+    if m.len == 0u64 || rows == 0u64 { return .None }
+    let first = m.first_seq()
+    let start = start_seq(m, anchor)
+    let back = Vec.with_capacity<bloodwork.model.LogEntry>(rows)
+    let prev: Option<u64> = .None
+    let seq = start
+    while seq >= first {
+        let e = m.log[(m.head + (seq - first).to_u64()) % bloodwork.model.LOG_CAP]
+        if passes(set, e) {
+            if back.len() == rows { prev = .Some(e.time); break }
+            back.push(e)
+        }
+        if seq == first { break }
+        seq = seq - 1u32
+    }
+    let i = back.len()
+    while i > 0u64 { i = i - 1u64; out.push(back[i]) }
+    // Not enough history above the anchor: take newer entries too.
+    let fwd = start + 1u32
+    while out.len() < rows && fwd < m.next_seq {
+        let e = m.log[(m.head + (fwd - first).to_u64()) % bloodwork.model.LOG_CAP]
+        if passes(set, e) { out.push(e) }
+        fwd = fwd + 1u32
+    }
+    prev
+}
+
+/// How many entries are shown, and how many of them come after `anchor` (0 when following).
+pub fn shown_counts(m: bloodwork.model.Model, set: Settings, anchor: u32) -> (u64, u64) {
+    let total = 0u64
+    let after = 0u64
+    let i = 0u64
+    while i < m.len {
+        let e = m.log[(m.head + i) % bloodwork.model.LOG_CAP]
+        if passes(set, e) {
+            total = total + 1u64
+            if anchor != 0u32 && e.seq > anchor { after = after + 1u64 }
+        }
+        i = i + 1u64
+    }
+    (total, after)
+}
+
+/// Moves the anchor by `delta` shown rows: positive is towards older entries. Returns the new
+/// anchor; 0 means the newest entry was reached and the view follows again. The view never
+/// scrolls past the point where the oldest entries fill it.
+pub fn scroll(m: bloodwork.model.Model, set: Settings, anchor: u32, delta: i32, rows: u64) -> u32 {
+    if m.len == 0u64 || delta == 0i32 { return anchor }
+    let first = m.first_seq()
+    let newest = m.next_seq - 1u32
+    let cur = start_seq(m, anchor)
+    if delta < 0i32 {
+        if anchor == 0u32 { return 0u32 }
+        let left = (0i32 - delta).to_u32()
+        let seq = cur
+        let at = cur
+        while seq < newest && left > 0u32 {
+            seq = seq + 1u32
+            let e = m.log[(m.head + (seq - first).to_u64()) % bloodwork.model.LOG_CAP]
+            if passes(set, e) { at = seq; left = left - 1u32 }
+        }
+        // Ran out of newer rows: follow.
+        if left > 0u32 { return 0u32 }
+        // The last shown entry is the bottom of the log: that is following too.
+        let probe = at
+        while probe < newest {
+            probe = probe + 1u32
+            let e = m.log[(m.head + (probe - first).to_u64()) % bloodwork.model.LOG_CAP]
+            if passes(set, e) { return at }
+        }
+        return 0u32
+    }
+    // Towards older entries. The floor is the `rows`-th shown entry from the oldest.
+    let floor = 0u32
+    let seen = 0u64
+    let f = first
+    while f <= newest {
+        let e = m.log[(m.head + (f - first).to_u64()) % bloodwork.model.LOG_CAP]
+        if passes(set, e) {
+            seen = seen + 1u64
+            if seen == rows { floor = f; break }
+        }
+        f = f + 1u32
+    }
+    // Fewer shown entries than rows: nothing to scroll.
+    if floor == 0u32 { return 0u32 }
+    // Step from the bottom row of the current window.
+    let at = cur
+    let bottom_found = false
+    let seq = cur
+    while seq >= first {
+        let e = m.log[(m.head + (seq - first).to_u64()) % bloodwork.model.LOG_CAP]
+        if passes(set, e) { at = seq; bottom_found = true; break }
+        if seq == first { break }
+        seq = seq - 1u32
+    }
+    if !bottom_found { return floor }
+    let left = delta.to_u32()
+    seq = at
+    while seq > first && left > 0u32 {
+        seq = seq - 1u32
+        let e = m.log[(m.head + (seq - first).to_u64()) % bloodwork.model.LOG_CAP]
+        if passes(set, e) { at = seq; left = left - 1u32 }
+    }
+    if at < floor { floor } else { at }
+}
+
+// ============================================================================
+// Row text
+// ============================================================================
+
+/// The TIME column of an entry.
+pub fn put_time(mut out: Vec<u8>, m: bloodwork.model.Model, e: bloodwork.model.LogEntry, fmt: u32) {
+    if fmt == TIME_SAMPLES {
+        let d = if m.t0_set && e.time >= m.t0 { e.time - m.t0 } else { 0u64 }
+        bloodwork.decode.put_u(mut out, d)
+        return
+    }
+    if fmt == TIME_BAR_BEAT && bloodwork.model.beats_known(e.beats) {
+        bloodwork.decode.put_bar_beat(mut out, e.beats)
+        return
+    }
+    // Seconds; also the fallback when no host transport or MIDI clock gives a position.
+    bloodwork.decode.put_fixed(mut out, m.seconds_at(e.time), 3u32, false)
+    if fmt == TIME_BAR_BEAT { out.push(115u8) }
+}
+
+/// Milliseconds between two sample times, one decimal.
+pub fn put_delta_ms(mut out: Vec<u8>, m: bloodwork.model.Model, prev: u64, time: u64) {
+    let d = if time >= prev { (time - prev).to_f64() } else { 0.0 }
+    bloodwork.decode.put_fixed(mut out, d * 1000.0 / m.sample_rate, 1u32, false)
+}
+
+/// The CH column: 1..16, or a dash for messages without a channel.
+pub fn put_channel(mut out: Vec<u8>, e: bloodwork.model.LogEntry) {
+    if e.status >= 0xF0u8 { bloodwork.decode.put(mut out, "—") } else { bloodwork.decode.put_u(mut out, (e.status & 0x0Fu8).to_u64() + 1u64) }
+}
+
+priv fn put_msgs(mut out: Vec<u8>, e: bloodwork.model.LogEntry, wide: bool) {
+    if e.msgs < 2u8 && !wide { return }
+    bloodwork.decode.put(mut out, "  (")
+    if wide { bloodwork.decode.put(mut out, "14-bit, ") }
+    bloodwork.decode.put_u(mut out, e.msgs.to_u64())
+    bloodwork.decode.put(mut out, if e.msgs == 1u8 { " msg)" } else { " msgs)" })
+}
+
+priv fn put_param(mut out: Vec<u8>, e: bloodwork.model.LogEntry) {
+    // `msb/lsb`, with a dash for a half that was never sent.
+    let msb = (e.b >> 7i32) & 0x7Fi32
+    let lsb = e.b & 0x7Fi32
+    bloodwork.decode.put_u(mut out, msb.to_u64())
+    out.push(47u8)
+    bloodwork.decode.put_u(mut out, lsb.to_u64())
+    if e.kind == bloodwork.decode.K_RPN {
+        let name = bloodwork.decode.rpn_name(e.b)
+        if !name.is_empty() { out.push(32u8); bloodwork.decode.put(mut out, name) }
+    }
+    if (e.stage & bloodwork.model.ST_INC) != 0u8 { bloodwork.decode.put(mut out, "  increment"); return }
+    if (e.stage & bloodwork.model.ST_DEC) != 0u8 { bloodwork.decode.put(mut out, "  decrement"); return }
+    if (e.stage & (bloodwork.model.ST_MSB | bloodwork.model.ST_LSB)) == 0u8 {
+        bloodwork.decode.put(mut out, if e.b == 16383i32 { "  deselected" } else { "  selected" })
+        put_msgs(mut out, e, false)
+        return
+    }
+    bloodwork.decode.put(mut out, " = ")
+    if e.kind == bloodwork.decode.K_RPN && e.b == 0i32 {
+        // Bend range: semitones in the MSB, cents in the LSB.
+        let st = if e.a >= 0i32 { e.a } else { 0i32 }
+        let cents = if e.c >= 0i32 { e.c } else { 0i32 }
+        bloodwork.decode.put_u(mut out, st.to_u64())
+        if cents > 0i32 { out.push(46u8); bloodwork.decode.put_u_pad(mut out, cents.to_u64(), 2u32) }
+        bloodwork.decode.put(mut out, " st")
+        put_msgs(mut out, e, false)
+        return
+    }
+    bloodwork.decode.put_u(mut out, e.param_value().to_u64())
+    put_msgs(mut out, e, e.is_14bit())
+}
+
+/// The READING column: the message decoded. `m` gives what only the model knows (SysEx bytes,
+/// whether a note is still held).
+pub fn put_reading(mut out: Vec<u8>, m: bloodwork.model.Model, e: bloodwork.model.LogEntry, set: Settings) {
+    let k = e.kind
+    if k == bloodwork.decode.K_NOTE_ON || k == bloodwork.decode.K_NOTE_OFF {
+        bloodwork.decode.put_note(mut out, e.d1, set.c3)
+        bloodwork.decode.put(mut out, " (")
+        bloodwork.decode.put_u(mut out, e.d1.to_u64())
+        bloodwork.decode.put(mut out, ")  vel ")
+        bloodwork.decode.put_u(mut out, e.d2.to_u64())
+        if e.flag == bloodwork.model.FLAG_ORPHAN {
+            bloodwork.decode.put(mut out, " · no note on before it")
+        } else {
+            let held = m.entry_stuck_sec(e)
+            if held >= 0.0 {
+                bloodwork.decode.put(mut out, " · no note off for ")
+                bloodwork.decode.put_fixed(mut out, held, 1u32, false)
+                bloodwork.decode.put(mut out, " s")
+            }
+        }
+        return
+    }
+    if k == bloodwork.decode.K_CC || k == bloodwork.decode.K_CC14 {
+        let mpe = e.status < 0xF0u8 && m.is_mpe_member((e.status & 0x0Fu8).to_u64())
+        bloodwork.decode.put_u(mut out, e.d1.to_u64())
+        let name = bloodwork.decode.cc_name(e.d1, mpe)
+        if !name.is_empty() { out.push(32u8); bloodwork.decode.put(mut out, name) }
+        bloodwork.decode.put(mut out, "  ")
+        if k == bloodwork.decode.K_CC14 {
+            bloodwork.decode.put_u(mut out, e.a.to_u64())
+            put_msgs(mut out, e, true)
+        } else {
+            bloodwork.decode.put_u(mut out, e.d2.to_u64())
+        }
+        return
+    }
+    if k == bloodwork.decode.K_RPN || k == bloodwork.decode.K_NRPN {
+        put_param(mut out, e)
+        return
+    }
+    if k == bloodwork.decode.K_BEND {
+        let v = bloodwork.decode.bend_value(e.d1, e.d2)
+        let range = if e.a > 0i32 { e.a } else { 200i32 }
+        bloodwork.decode.put_i(mut out, v.to_i64(), true)
+        bloodwork.decode.put(mut out, "  (")
+        bloodwork.decode.put_fixed(mut out, bloodwork.decode.bend_semitones(v, range), if range > 1200i32 { 1u32 } else { 2u32 }, true)
+        bloodwork.decode.put(mut out, " st of ")
+        bloodwork.decode.put_u(mut out, (range / 100i32).to_u64())
+        if range % 100i32 != 0i32 { out.push(46u8); bloodwork.decode.put_u_pad(mut out, (range % 100i32).to_u64(), 2u32) }
+        out.push(41u8)
+        return
+    }
+    if k == bloodwork.decode.K_CHAN_PRESS {
+        bloodwork.decode.put(mut out, "channel pressure  ")
+        bloodwork.decode.put_u(mut out, e.d1.to_u64())
+        return
+    }
+    if k == bloodwork.decode.K_POLY_PRESS {
+        bloodwork.decode.put(mut out, "poly pressure  ")
+        bloodwork.decode.put_note(mut out, e.d1, set.c3)
+        bloodwork.decode.put(mut out, " (")
+        bloodwork.decode.put_u(mut out, e.d1.to_u64())
+        bloodwork.decode.put(mut out, ")  ")
+        bloodwork.decode.put_u(mut out, e.d2.to_u64())
+        return
+    }
+    if k == bloodwork.decode.K_PGM {
+        bloodwork.decode.put(mut out, "program ")
+        bloodwork.decode.put_u(mut out, e.d1.to_u64() + 1u64)
+        if e.a >= 0i32 || e.b >= 0i32 {
+            bloodwork.decode.put(mut out, "  bank ")
+            if e.a >= 0i32 { bloodwork.decode.put_u(mut out, e.a.to_u64()) } else { bloodwork.decode.put(mut out, "–") }
+            out.push(47u8)
+            if e.b >= 0i32 { bloodwork.decode.put_u(mut out, e.b.to_u64()) } else { bloodwork.decode.put(mut out, "–") }
+        }
+        return
+    }
+    if k == bloodwork.decode.K_SYSEX {
+        let total = if e.b > 0i32 { e.b.to_u32() } else { 0u32 }
+        match m.sysex_index(e.a.to_u32()) {
+            .Some(ix) => bloodwork.decode.put(mut out, bloodwork.decode.sysex_summary(m.sysex[ix].body.view_of(), total))
+            .None => {
+                bloodwork.decode.put_u(mut out, total.to_u64())
+                bloodwork.decode.put(mut out, " bytes")
+            }
+        }
+        if total.to_u64() > bloodwork.model.SYSEX_KEEP + 1u64 { bloodwork.decode.put(mut out, " · cut") }
+        return
+    }
+    if k == bloodwork.decode.K_CLOCK {
+        bloodwork.decode.put(mut out, "clock")
+        if e.a > 0i32 {
+            bloodwork.decode.put(mut out, "  ")
+            bloodwork.decode.put_fixed(mut out, e.a.to_f64() / 10.0, 1u32, false)
+            bloodwork.decode.put(mut out, " BPM")
+        }
+        return
+    }
+    if k == bloodwork.decode.K_START { bloodwork.decode.put(mut out, "start"); return }
+    if k == bloodwork.decode.K_CONTINUE { bloodwork.decode.put(mut out, "continue"); return }
+    if k == bloodwork.decode.K_STOP { bloodwork.decode.put(mut out, "stop"); return }
+    if k == bloodwork.decode.K_SPP {
+        let six = ((e.d2.to_u64()) << 7u64) | e.d1.to_u64()
+        bloodwork.decode.put(mut out, "song position ")
+        bloodwork.decode.put_u(mut out, six)
+        bloodwork.decode.put(mut out, "  (")
+        bloodwork.decode.put_bar_beat_16(mut out, six.to_f64() / 4.0)
+        out.push(41u8)
+        return
+    }
+    if k == bloodwork.decode.K_SONG_SEL {
+        bloodwork.decode.put(mut out, "song select ")
+        bloodwork.decode.put_u(mut out, e.d1.to_u64())
+        return
+    }
+    if k == bloodwork.decode.K_TUNE { bloodwork.decode.put(mut out, "tune request"); return }
+    if k == bloodwork.decode.K_SENSE { bloodwork.decode.put(mut out, "active sensing"); return }
+    if k == bloodwork.decode.K_RESET { bloodwork.decode.put(mut out, "system reset"); return }
+    if k == bloodwork.decode.K_MTC {
+        bloodwork.decode.put(mut out, "MTC quarter frame ")
+        bloodwork.decode.put_u(mut out, (e.d1 >> 4u8).to_u64())
+        out.push(58u8)
+        bloodwork.decode.put_u(mut out, (e.d1 & 0x0Fu8).to_u64())
+        return
+    }
+    bloodwork.decode.put(mut out, "undefined status")
+}
+
+/// The RAW column: the bytes of the message (of the first one for a grouped row, with an
+/// ellipsis). `limit` is how many SysEx bytes to write before the ellipsis; 0 writes all kept.
+pub fn put_raw(mut out: Vec<u8>, m: bloodwork.model.Model, e: bloodwork.model.LogEntry, hex: bool, limit: u64) {
+    bloodwork.decode.put_byte(mut out, e.status, hex)
+    if e.kind == bloodwork.decode.K_SYSEX {
+        match m.sysex_index(e.a.to_u32()) {
+            .Some(ix) => {
+                let n = m.sysex[ix].body.len()
+                let take = if limit > 0u64 && limit < n { limit } else { n }
+                let i = 0u64
+                while i < take {
+                    out.push(32u8)
+                    bloodwork.decode.put_byte(mut out, m.sysex[ix].body[i], hex)
+                    i = i + 1u64
+                }
+                if take < n || m.sysex[ix].total.to_u64() > n + 1u64 { bloodwork.decode.put(mut out, " …") }
+            }
+            .None => bloodwork.decode.put(mut out, " …")
+        }
+        return
+    }
+    let n = bloodwork.decode.data_len(e.status)
+    // A program change and channel pressure keep their one data byte in `d1`.
+    if n >= 1u32 { out.push(32u8); bloodwork.decode.put_byte(mut out, e.d1, hex) }
+    if n >= 2u32 { out.push(32u8); bloodwork.decode.put_byte(mut out, e.d2, hex) }
+    if e.msgs > 1u8 { bloodwork.decode.put(mut out, " …") }
+}
+
+/// The FLAG column: `H` a note held past the threshold, `O` a note off without a note on.
+pub fn flag_letter(m: bloodwork.model.Model, e: bloodwork.model.LogEntry) -> str {
+    if e.flag == bloodwork.model.FLAG_ORPHAN { return "O" }
+    if m.entry_stuck_sec(e) >= 0.0 { return "H" }
+    ""
+}
+
+/// The whole shown log as tab-separated text, one row a line, with a header line.
+pub fn copy_text(m: bloodwork.model.Model, set: Settings) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4096u64)
+    let rows = 0u64
+    let prev: Option<u64> = .None
+    let i = 0u64
+    while i < m.len {
+        let e = m.log[(m.head + i) % bloodwork.model.LOG_CAP]
+        if passes(set, e) {
+            if rows == 0u64 { bloodwork.decode.put(mut out, "#\tTIME\tDELTA MS\tCH\tTYPE\tREADING\tRAW\tFLAG\n") }
+            rows = rows + 1u64
+            bloodwork.decode.put_u(mut out, e.seq.to_u64())
+            out.push(9u8)
+            put_time(mut out, m, e, set.time_fmt)
+            out.push(9u8)
+            match prev {
+                .Some(t) => put_delta_ms(mut out, m, t, e.time)
+                .None => {}
+            }
+            prev = .Some(e.time)
+            out.push(9u8)
+            put_channel(mut out, e)
+            out.push(9u8)
+            bloodwork.decode.put(mut out, bloodwork.decode.kind_label(e.kind))
+            out.push(9u8)
+            put_reading(mut out, m, e, set)
+            out.push(9u8)
+            put_raw(mut out, m, e, set.hex, 0u64)
+            out.push(9u8)
+            bloodwork.decode.put(mut out, flag_letter(m, e))
+            out.push(10u8)
+        }
+        i = i + 1u64
+    }
+    out
+}

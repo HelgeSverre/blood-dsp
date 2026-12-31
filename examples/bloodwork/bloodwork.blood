@@ -1,0 +1,676 @@
+namespace bloodwork
+
+// Bloodwork: a MIDI monitor and logger (MIDI in -> MIDI out, no audio, pure Blood, `caps: []`).
+//
+// Every note, MIDI and SysEx event that comes in goes out again unchanged and in order. That
+// part is not in this file: `pub const MIDI_THRU` makes the generated entry copy each input
+// event to the output as it arrives, before any hook here runs.
+//
+// What this file does on the audio thread is observe: each message is packed into one or more
+// 64-bit words and pushed into a preallocated lock-free ring (`bloodwork.model` documents the
+// words). No decoding, no formatting, no allocation. A full ring drops the log entry, never the
+// MIDI: the message was forwarded already, and the drop is counted.
+//
+// The editor drains the ring once a frame into `bloodwork.model.Model`, which decodes and keeps
+// the log. Where the editor and the audio side share no memory (the web), the audio instance
+// relays the same words through the RT blob.
+
+/// Read by `blood-dsp gen-entry`: input events are forwarded by the entry itself.
+pub const MIDI_THRU: bool = true
+pub const PARAM_COUNT: u32 = 0u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+/// Capacity of the capture ring in words: about 16,000 short messages between two editor frames.
+pub const RING_WORDS: u64 = 16384u64
+/// Words held back while the display is paused. When it is full the ring is left to fill, so
+/// further messages are dropped whole and counted.
+pub const BACKLOG_WORDS: u64 = 65536u64
+/// Words one RT blob carries to an editor in another instance.
+pub const RELAY_WORDS: u64 = 960u64
+pub const RT_BLOB_BYTES: u64 = 8192u64
+/// Words taken from the ring in one editor frame, so a flood cannot stall the editor.
+const PULL_WORDS: u64 = 65536u64
+
+const BLOB_MAGIC: u32 = 0x42525742u32 // "BWRB"
+const BLOB_HEAD: u64 = 48u64
+
+/// Counters the audio side writes once a block and the editor reads.
+pub struct Counters {
+    /// Messages that arrived (and were forwarded).
+    pub seen: std.sync.Atomic<u64>
+    /// Messages the log missed because the ring was full.
+    pub dropped: std.sync.Atomic<u64>
+    /// Messages the host's output list had no room for.
+    pub thru_dropped: std.sync.Atomic<u64>
+    /// The audio clock: samples processed since the plugin was created.
+    pub now: std.sync.Atomic<u64>
+}
+
+pub struct StatusFields {
+    /// Low bits of the message count: the word changes when MIDI arrives.
+    pub seen: blood_dsp_core.rt_status.Field
+    pub playing: blood_dsp_core.rt_status.Field
+}
+
+pub fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields { seen: l.bits(24u8), playing: l.flag() }
+}
+
+// ============================================================================
+// Audio side
+// ============================================================================
+
+/// The audio side's numbers. Plain data: no heap, no handles.
+pub struct AudioClock {
+    pub sample_rate: f64
+    /// Sample time of the start of the current block.
+    pub time: u64
+    pub seen: u64
+    pub dropped: u64
+    pub thru_dropped: u64
+    /// The transport (or the sample rate) changed and the editor has not been told yet.
+    pub marker_due: bool
+    pub host_known: bool
+    pub playing: bool
+    pub bpm: f64
+    pub beats: f64
+    pub last_frames: u32
+}
+
+pub linear struct BloodworkAudio {
+    pub tx: Option<blood_dsp_core.rt_sync.SpscU64Producer>
+    pub counters: Option<std.sync.Shared<Counters>>
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
+    /// The entry copies an arriving SysEx message here before it calls `on_sysex`.
+    pub sysex_in: Vec<u8>
+    pub t: AudioClock
+}
+
+priv fn AudioClock.new() -> AudioClock {
+    AudioClock {
+        sample_rate: 48000.0
+        time: 0u64
+        seen: 0u64
+        dropped: 0u64
+        thru_dropped: 0u64
+        marker_due: true
+        host_known: false
+        playing: false
+        bpm: 120.0
+        beats: 0.0
+        last_frames: 0u32
+    }
+}
+
+pub fn BloodworkAudio.empty_sentinel() -> BloodworkAudio {
+    BloodworkAudio {
+        tx: .None
+        counters: .None
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
+        sysex_in: Vec.new<u8>()
+        t: AudioClock.new()
+    }
+}
+
+pub fn BloodworkAudio.destroy(move a: BloodworkAudio) {
+    let BloodworkAudio { tx, counters, status, sysex_in, t: _ } = move a
+    let _ = move sysex_in
+    match move tx { .Some(p) => p.close(), .None => {} }
+    match move counters { .Some(c) => c.release(), .None => {} }
+    status.release()
+}
+
+pub fn BloodworkAudio.prepare(mut a: BloodworkAudio, sample_rate: f64) {
+    a.t.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    a.t.marker_due = true
+}
+
+pub fn BloodworkAudio.reset(mut a: BloodworkAudio) {
+    // The clock keeps running through a reset: log times stay in order.
+    a.t.marker_due = true
+}
+
+/// Tells the editor the transport and the sample rate, as soon as the ring has room.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn BloodworkAudio.flush_marker(mut a: BloodworkAudio) {
+    if !a.t.marker_due { return }
+    match a.tx {
+        .Some(tx) => {
+            if tx.free_slots() < 4u64 { return }
+            let neg = a.t.beats < 0.0
+            let flags = (if a.t.playing { bloodwork.model.TRANSPORT_PLAYING } else { 0u8 })
+                | (if a.t.host_known { bloodwork.model.TRANSPORT_HOST } else { 0u8 })
+                | (if neg { bloodwork.model.TRANSPORT_NEGATIVE } else { 0u8 })
+            let _ = tx.try_push(bloodwork.model.transport_head_word(a.t.time, flags))
+            let _ = tx.try_push(a.t.bpm.to_bits())
+            let _ = tx.try_push((if neg { 0.0 - a.t.beats } else { a.t.beats }).to_bits())
+            let _ = tx.try_push(a.t.sample_rate.to_bits())
+            a.t.marker_due = false
+        }
+        .None => {}
+    }
+}
+
+/// Called by the entry at the start of a block when the host gives a transport.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodworkAudio.set_transport(mut a: BloodworkAudio, bpm: f64, playing: bool, pos_beats: f64) {
+    // Where the position should be if nothing happened but time passing.
+    let expected = if a.t.playing {
+        a.t.beats + a.t.last_frames.to_f64() / a.t.sample_rate * a.t.bpm / 60.0
+    } else {
+        a.t.beats
+    }
+    let jump = pos_beats - expected
+    if !a.t.host_known || playing != a.t.playing || bpm != a.t.bpm || jump > 0.001 || jump < -0.001 {
+        a.t.marker_due = true
+    }
+    a.t.host_known = true
+    a.t.playing = playing
+    a.t.bpm = bpm
+    a.t.beats = pos_beats
+    a.flush_marker()
+}
+
+/// Every short message, after the entry forwarded it: note on and off (also when the host
+/// sent them as note events), controllers, pressure, bend, program, clock and the rest.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodworkAudio.on_midi1(mut a: BloodworkAudio, off: u32, status: u8, d1: u8, d2: u8) {
+    if status < 0x80u8 || status == 0xF0u8 || status == 0xF7u8 { return }
+    a.t.seen = a.t.seen + 1u64
+    a.flush_marker()
+    let ok = match a.tx {
+        .Some(tx) => tx.try_push(bloodwork.model.midi_word(a.t.time + off.to_u64(), status, d1, d2))
+        .None => false
+    }
+    if !ok { a.t.dropped = a.t.dropped + 1u64 }
+}
+
+/// A SysEx message of `len` bytes; the entry put as much of it as fits into `sysex_in`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodworkAudio.on_sysex(mut a: BloodworkAudio, off: u32, len: u32) {
+    a.t.seen = a.t.seen + 1u64
+    a.flush_marker()
+    let have = if len.to_u64() < a.sysex_in.len() { len.to_u64() } else { a.sysex_in.len() }
+    // Hosts hand over the message with its F0; the log keeps what follows it.
+    let skip = if have > 0u64 && a.sysex_in[0] == 0xF0u8 { 1u64 } else { 0u64 }
+    let kept = if have - skip > bloodwork.model.SYSEX_KEEP { bloodwork.model.SYSEX_KEEP } else { have - skip }
+    let total = if skip == 1u64 { len.to_u64() } else { len.to_u64() + 1u64 }
+    let ok = match a.tx {
+        .Some(tx) => {
+            if tx.free_slots() < bloodwork.model.sysex_words(kept) {
+                false
+            } else {
+                let _ = tx.try_push(bloodwork.model.sysex_head_word(a.t.time + off.to_u64(), kept.to_u32()))
+                let _ = tx.try_push(total & 0xFFFFFFFFu64)
+                let i = 0u64
+                while i < kept {
+                    let w = 0u64
+                    let k = 0u64
+                    while k < 7u64 && i + k < kept {
+                        w = w | (a.sysex_in[skip + i + k].to_u64() << (k * 8u64))
+                        k = k + 1u64
+                    }
+                    let _ = tx.try_push(w)
+                    i = i + 7u64
+                }
+                true
+            }
+        }
+        .None => false
+    }
+    if !ok { a.t.dropped = a.t.dropped + 1u64 }
+}
+
+/// The host's output list was full: an event could not be forwarded.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodworkAudio.on_thru_drop(mut a: BloodworkAudio) {
+    a.t.thru_dropped = a.t.thru_dropped + 1u64
+}
+
+/// End of a block: the clock moves on and the counters are published.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodworkAudio.tick_midi(mut a: BloodworkAudio, frames: u32) {
+    a.flush_marker()
+    a.t.time = a.t.time + frames.to_u64()
+    a.t.last_frames = frames
+    match a.counters {
+        .Some(c) => {
+            std.sync.Shared.with(c, { x =>
+                x.seen.store(a.t.seen, std.sync.Ordering.Relaxed)
+                x.dropped.store(a.t.dropped, std.sync.Ordering.Relaxed)
+                x.thru_dropped.store(a.t.thru_dropped, std.sync.Ordering.Relaxed)
+                x.now.store(a.t.time, std.sync.Ordering.Relaxed)
+            })
+        }
+        .None => {}
+    }
+    if a.status.due(frames) {
+        let f = status_fields()
+        let w = blood_dsp_core.rt_status.put_counter(0u64, f.seen, a.t.seen)
+        a.status.publish(blood_dsp_core.rt_status.put_flag(w, f.playing, a.t.host_known && a.t.playing))
+    }
+}
+
+// ============================================================================
+// Editor side: the capture
+// ============================================================================
+
+/// Everything the editor keeps about the stream. Plain data, so tests can drive it directly.
+pub struct Capture {
+    pub m: bloodwork.model.Model
+    /// The display is frozen; arriving words wait in `backlog`.
+    pub paused: bool
+    pub backlog: Vec<u64>
+    /// The last `RELAY_WORDS` words taken from the ring, for an editor in another instance.
+    pub relay: Vec<u64>
+    pub relay_total: u64
+    /// This instance is fed through the RT blob: its own ring and counters stay silent.
+    pub remote: bool
+    pub remote_next: u64
+    pub remote_lost: u64
+    pub seen: u64
+    pub dropped: u64
+    pub thru_dropped: u64
+    pub now: u64
+    /// The counters at the last clear: the footer counts from there.
+    pub base_seen: u64
+    pub base_dropped: u64
+    pub base_thru: u64
+}
+
+pub fn Capture.new() -> Capture {
+    Capture {
+        m: bloodwork.model.Model.new()
+        paused: false
+        backlog: Vec.new<u64>()
+        relay: Vec.filled<u64>(RELAY_WORDS, 0u64)
+        relay_total: 0u64
+        remote: false
+        remote_next: 0u64
+        remote_lost: 0u64
+        seen: 0u64
+        dropped: 0u64
+        thru_dropped: 0u64
+        now: 0u64
+        base_seen: 0u64
+        base_dropped: 0u64
+        base_thru: 0u64
+    }
+}
+
+/// True when another word may be taken from the ring: always, unless the display is paused
+/// and the backlog is full.
+pub fn Capture.has_room(c: Capture) -> bool {
+    !c.paused || c.backlog.len() < BACKLOG_WORDS
+}
+
+/// One word from the ring (or from a blob), in order.
+pub fn Capture.take_word(mut c: Capture, w: u64) {
+    if c.paused { c.backlog.push(w) } else { c.m.feed_word(w) }
+}
+
+/// Remembers a word for the RT blob.
+priv fn Capture.relay_word(mut c: Capture, w: u64) {
+    c.relay[c.relay_total % RELAY_WORDS] = w
+    c.relay_total = c.relay_total + 1u64
+}
+
+pub fn Capture.set_paused(mut c: Capture, on: bool) {
+    if c.paused == on { return }
+    c.paused = on
+    if on { return }
+    // Resume: everything that waited goes into the log, in the order it came.
+    let i = 0u64
+    while i < c.backlog.len() { c.m.feed_word(c.backlog[i]); i = i + 1u64 }
+    c.backlog = Vec.new<u64>()
+}
+
+/// Empties the log and starts the counts again. A paused display keeps what it is holding back
+/// out of the new log too.
+pub fn Capture.clear(mut c: Capture) {
+    c.m.clear()
+    c.backlog = Vec.new<u64>()
+    if c.paused { c.m.reset_rx() }
+    c.base_seen = c.seen
+    c.base_dropped = c.dropped + c.remote_lost
+    c.base_thru = c.thru_dropped
+}
+
+/// Messages in, since the last clear.
+pub fn Capture.count_in(c: Capture) -> u64 {
+    if c.seen >= c.base_seen { c.seen - c.base_seen } else { 0u64 }
+}
+
+/// Messages the log missed, since the last clear.
+pub fn Capture.count_dropped(c: Capture) -> u64 {
+    let d = c.dropped + c.remote_lost
+    if d >= c.base_dropped { d - c.base_dropped } else { 0u64 }
+}
+
+/// Messages forwarded, since the last clear.
+pub fn Capture.count_out(c: Capture) -> u64 {
+    let lost = if c.thru_dropped >= c.base_thru { c.thru_dropped - c.base_thru } else { 0u64 }
+    let n = c.count_in()
+    if n >= lost { n - lost } else { 0u64 }
+}
+
+priv fn put_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn put_u64_le(mut out: Vec<u8>, v: u64) {
+    put_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    put_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn get_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn get_u64_le(b: [u8], at: u64) -> u64 {
+    get_u32_le(b, at).to_u64() | (get_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+/// The RT blob: the counters and the newest relayed words, each with its place in the stream.
+///   u32 magic, u32 word count, u64 index of the first word, u64 seen, u64 dropped,
+///   u64 thru dropped, u64 now, then the words.
+pub fn Capture.pack_blob(c: Capture, mut out: Vec<u8>) {
+    let count = if c.relay_total < RELAY_WORDS { c.relay_total } else { RELAY_WORDS }
+    let start = c.relay_total - count
+    put_u32_le(mut out, BLOB_MAGIC)
+    put_u32_le(mut out, count.to_u32())
+    put_u64_le(mut out, start)
+    put_u64_le(mut out, c.seen)
+    put_u64_le(mut out, c.dropped)
+    put_u64_le(mut out, c.thru_dropped)
+    put_u64_le(mut out, c.now)
+    let i = 0u64
+    while i < count {
+        put_u64_le(mut out, c.relay[(start + i) % RELAY_WORDS])
+        i = i + 1u64
+    }
+}
+
+/// Takes a blob from the audio instance. Words this editor already has are skipped; a gap is
+/// counted and the stream finds its next message by itself. True when anything changed.
+pub fn Capture.apply_blob(mut c: Capture, data: [u8]) -> bool {
+    if data.len() < BLOB_HEAD || get_u32_le(data, 0u64) != BLOB_MAGIC { return false }
+    let count = get_u32_le(data, 4u64).to_u64()
+    if count > RELAY_WORDS || data.len() < BLOB_HEAD + count * 8u64 { return false }
+    let start = get_u64_le(data, 8u64)
+    let seen = get_u64_le(data, 16u64)
+    let dropped = get_u64_le(data, 24u64)
+    let thru = get_u64_le(data, 32u64)
+    let now = get_u64_le(data, 40u64)
+    let changed = !c.remote || seen != c.seen || dropped != c.dropped || thru != c.thru_dropped || now != c.now
+    c.remote = true
+    c.seen = seen
+    c.dropped = dropped
+    c.thru_dropped = thru
+    c.now = now
+    let end = start + count
+    if end < c.remote_next {
+        // The audio instance started again: its stream counts from zero.
+        c.remote_next = start
+        c.m.reset_rx()
+    } else if start > c.remote_next {
+        c.remote_lost = c.remote_lost + (start - c.remote_next)
+        c.remote_next = start
+        c.m.reset_rx()
+    }
+    let i = c.remote_next - start
+    while i < count && c.has_room() {
+        c.take_word(get_u64_le(data, BLOB_HEAD + i * 8u64))
+        i = i + 1u64
+        changed = true
+    }
+    c.remote_next = start + i
+    c.m.set_now(now)
+    changed
+}
+
+// ============================================================================
+// Shared
+// ============================================================================
+
+pub linear struct BloodworkShared {
+    pub rx: blood_dsp_core.rt_sync.SpscU64Consumer
+    pub counters: std.sync.Shared<Counters>
+    /// The status word from the audio side: `gen-entry` exports it from this field.
+    pub status: blood_dsp_core.rt_status.RtStatus
+    /// Skips building a frame when nothing it shows has changed.
+    pub gate: blood_dsp_ui.frame.FrameGate
+    /// COPY and SAVE .MID hand their text and file to the host through this slot.
+    pub exports: blood_dsp_ui.export.ExportSlot
+    /// Filters, formats, solo and hide: saved with the project.
+    pub settings: blood_dsp_params.state.StateCell<bloodwork.view.Settings>
+    pub cap: Capture
+    pub ui: Vec<bloodwork.ui.UiState>
+}
+
+pub fn create_pair() -> (BloodworkShared, BloodworkAudio) {
+    let (tx, rx) = blood_dsp_core.rt_sync.spsc_u64_pair(RING_WORDS)
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
+    let counters = std.sync.Shared.new(Counters {
+        seen: std.sync.Atomic.new(0u64)
+        dropped: std.sync.Atomic.new(0u64)
+        thru_dropped: std.sync.Atomic.new(0u64)
+        now: std.sync.Atomic.new(0u64)
+    })
+    let sh = BloodworkShared {
+        rx: move rx
+        counters: std.sync.Shared.share(counters)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
+        exports: blood_dsp_ui.export.ExportSlot.new()
+        settings: blood_dsp_params.state.StateCell.new<bloodwork.view.Settings>(bloodwork.view.Settings.default())
+        cap: Capture.new()
+        ui: Vec.new<bloodwork.ui.UiState>()
+    }
+    let au = BloodworkAudio {
+        tx: .Some(move tx)
+        counters: .Some(move counters)
+        status: move status_tx
+        // F0 and the bytes the log keeps.
+        sysex_in: Vec.filled<u8>(bloodwork.model.SYSEX_KEEP + 1u64, 0u8)
+        t: AudioClock.new()
+    }
+    (move sh, move au)
+}
+
+pub fn BloodworkShared.destroy(move s: BloodworkShared) {
+    let BloodworkShared { rx, counters, status, gate: _, exports: _, settings: _, cap, ui } = move s
+    rx.close()
+    counters.release()
+    status.release()
+    let _ = move cap
+    let _ = move ui
+}
+
+/// Takes what the audio side has for the editor: the counters and every waiting word.
+pub fn BloodworkShared.pull(mut s: BloodworkShared) {
+    if !s.cap.remote {
+        let (seen, dropped, thru, now) = std.sync.Shared.with(s.counters, { x =>
+            (
+                x.seen.load(std.sync.Ordering.Relaxed), x.dropped.load(std.sync.Ordering.Relaxed),
+                x.thru_dropped.load(std.sync.Ordering.Relaxed), x.now.load(std.sync.Ordering.Relaxed)
+            )
+        })
+        s.cap.seen = seen
+        s.cap.dropped = dropped
+        s.cap.thru_dropped = thru
+        s.cap.now = now
+    }
+    s.cap.m.store_clock = s.settings.read({ v => v.filter_on(bloodwork.decode.F_CLOCK) })
+    let left = PULL_WORDS
+    while left > 0u64 && s.cap.has_room() {
+        match s.rx.try_pop() {
+            .Some(w) => {
+                s.cap.relay_word(w)
+                s.cap.take_word(w)
+            }
+            .None => break
+        }
+        left = left - 1u64
+    }
+    s.cap.m.set_now(s.cap.now)
+}
+
+/// Audio instance of a split-memory host: packs the stream for the editor instance.
+pub fn BloodworkShared.pack_rt_blob(mut s: BloodworkShared, mut out: Vec<u8>) {
+    s.pull()
+    s.cap.pack_blob(mut out)
+}
+
+/// Editor instance of a split-memory host: takes the stream the audio instance packed.
+pub fn BloodworkShared.apply_rt_blob(mut s: BloodworkShared, data: [u8]) -> bool {
+    s.cap.m.store_clock = s.settings.read({ v => v.filter_on(bloodwork.decode.F_CLOCK) })
+    s.cap.apply_blob(data)
+}
+
+// ============================================================================
+// State: the settings
+// ============================================================================
+
+pub fn encode_state_payload(s: BloodworkShared) -> Vec<u8> {
+    let v = s.settings.read({ x => x })
+    let out = Vec.with_capacity<u8>(12u64)
+    out.push(66u8); out.push(87u8); out.push(83u8); out.push(1u8) // "BWS", version 1
+    out.push((v.filters & 0x7Fu32).to_u8())
+    out.push((v.time_fmt & 0xFFu32).to_u8())
+    out.push(if v.hex { 1u8 } else { 0u8 })
+    out.push(if v.c3 { 1u8 } else { 0u8 })
+    out.push((v.solo + 1i32).to_u8())
+    out.push((v.hidden & 0xFFu32).to_u8())
+    out.push(((v.hidden >> 8u32) & 0xFFu32).to_u8())
+    out
+}
+
+pub fn decode_state_payload(mut s: BloodworkShared, payload: [u8]) -> bool {
+    if payload.len() < 11u64 { return false }
+    if payload[0] != 66u8 || payload[1] != 87u8 || payload[2] != 83u8 || payload[3] != 1u8 { return false }
+    let v = bloodwork.view.Settings {
+        filters: payload[4].to_u32()
+        time_fmt: payload[5].to_u32()
+        hex: payload[6] != 0u8
+        c3: payload[7] != 0u8
+        solo: payload[8].to_i32() - 1i32
+        hidden: payload[9].to_u32() | (payload[10].to_u32() << 8u32)
+    }
+    s.settings.set(v.sanitized())
+    true
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+priv fn BloodworkShared.ensure_ui(mut s: BloodworkShared) {
+    if s.ui.len() == 0u64 { s.ui.push(bloodwork.ui.UiState.new()) }
+}
+
+pub fn BloodworkShared.gui_build_canvas(mut s: BloodworkShared) -> bool {
+    s.ensure_ui()
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    let st = s.status.poll(dt)
+    let running = s.status.running()
+    // Draining the ring has to happen on a rested frame too: do it before asking the gate.
+    s.pull()
+    let set = s.settings.read({ v => v })
+    // What the frame shows: the log and the counters, whether audio runs, and (through `touch`)
+    // the pointer and the settings.
+    s.gate.watch(st)
+    s.gate.watch_bool(running)
+    s.gate.watch(s.cap.m.next_seq.to_u64())
+    s.gate.watch(s.cap.seen)
+    s.gate.watch(s.cap.dropped + s.cap.remote_lost)
+    s.gate.watch(s.cap.thru_dropped)
+    s.gate.watch(s.settings.rev().to_u64())
+    if s.gate.can_rest(dt) { return false }
+    s.ui[0].build_canvas(s.cap, set, running)
+    // The picture depends on audio time while a vial drains, a held note counts towards its
+    // flag, or the position runs. The audio clock stands still when the host stops processing,
+    // and then so does the picture.
+    let moving = s.cap.m.settling() || s.cap.m.any_held() || s.cap.m.clock_live() || (s.cap.m.host_known && s.cap.m.host_playing)
+    s.gate.animate(running && !s.cap.paused && moving)
+    s.gate.finish(s.ui[0].canvas)
+}
+
+/// Does what a click asked for. The editor state decides what was hit; the capture, the
+/// settings and the export slot live here.
+pub fn BloodworkShared.apply(mut s: BloodworkShared, act: bloodwork.ui.Action) {
+    let k = act.kind
+    if k == bloodwork.ui.ACT_NONE { return }
+    let set = s.settings.read({ v => v })
+    if k == bloodwork.ui.ACT_PAUSE {
+        s.cap.set_paused(!s.cap.paused)
+        s.ui[0].anchor = 0u32
+        s.ui[0].note = ""
+    } else if k == bloodwork.ui.ACT_CLEAR {
+        s.cap.clear()
+        s.ui[0].anchor = 0u32
+        s.ui[0].note = ""
+    } else if k == bloodwork.ui.ACT_COPY {
+        let (rows, _after) = bloodwork.view.shown_counts(s.cap.m, set, 0u32)
+        let text = bloodwork.view.copy_text(s.cap.m, set)
+        if s.exports.copy_bytes(move text) {
+            let n = Vec.with_capacity<u8>(32u64)
+            bloodwork.decode.put(mut n, "copied ")
+            bloodwork.decode.put_thousands(mut n, rows)
+            bloodwork.decode.put(mut n, if rows == 1u64 { " row" } else { " rows" })
+            s.ui[0].note = bloodwork.decode.text_of(n)
+        } else {
+            s.ui[0].note = "nothing to copy"
+        }
+    } else if k == bloodwork.ui.ACT_SAVE {
+        let file = bloodwork.smf.build(s.cap.m)
+        let bloodwork.smf.SmfFile { bytes, events, cut_sysex, bpm: _ } = move file
+        if events > 0u32 && s.exports.save_file("bloodwork.mid", move bytes) {
+            let n = Vec.with_capacity<u8>(48u64)
+            bloodwork.decode.put(mut n, "saving ")
+            bloodwork.decode.put_thousands(mut n, events.to_u64())
+            bloodwork.decode.put(mut n, if events == 1u32 { " message" } else { " messages" })
+            if cut_sysex > 0u32 {
+                bloodwork.decode.put(mut n, ", ")
+                bloodwork.decode.put_u(mut n, cut_sysex.to_u64())
+                bloodwork.decode.put(mut n, " long SysEx left out")
+            }
+            s.ui[0].note = bloodwork.decode.text_of(n)
+        } else {
+            s.ui[0].note = "nothing to save"
+        }
+    } else if k == bloodwork.ui.ACT_FILTER {
+        let bit = 1u32 << act.arg.to_u32()
+        s.settings.edit({ mut v => v.filters = v.filters ^ bit })
+        s.ui[0].anchor = 0u32
+    } else if k == bloodwork.ui.ACT_TIME {
+        s.settings.edit({ mut v => v.time_fmt = (v.time_fmt + 1u32) % 3u32 })
+    } else if k == bloodwork.ui.ACT_HEX {
+        s.settings.edit({ mut v => v.hex = !v.hex })
+    } else if k == bloodwork.ui.ACT_OCTAVE {
+        s.settings.edit({ mut v => v.c3 = !v.c3 })
+    } else if k == bloodwork.ui.ACT_SOLO {
+        s.settings.edit({ mut v => v.solo = if v.solo == act.arg { -1i32 } else { act.arg } })
+        s.ui[0].anchor = 0u32
+    } else if k == bloodwork.ui.ACT_HIDE {
+        let bit = 1u32 << act.arg.to_u32()
+        s.settings.edit({ mut v => v.hidden = v.hidden ^ bit })
+        s.ui[0].anchor = 0u32
+    } else if k == bloodwork.ui.ACT_SCROLL {
+        s.ui[0].anchor = bloodwork.view.scroll(s.cap.m, set, s.ui[0].anchor, act.arg, bloodwork.ui.LOG_ROWS)
+    } else if k == bloodwork.ui.ACT_FOLLOW {
+        s.ui[0].anchor = 0u32
+    }
+}
+
+pub fn BloodworkShared.gui_pointer(mut s: BloodworkShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    s.ensure_ui()
+    if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
+    let act = s.ui[0].handle_pointer(kind, x, y, delta, modifiers)
+    s.apply(act)
+    s.gate.touch()
+}
