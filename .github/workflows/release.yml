@@ -7,18 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Rehearse this version on the selected ref (no publication)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   BLOOD_VERSION: "0.0.28"
 
 jobs:
-  build-cli:
+  build:
     name: Build blood-dsp (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -26,28 +26,24 @@ jobs:
         include:
           - target: macos-arm64
             os: macos-26
-            ext: ""
-            archive: tar.gz
           - target: linux-x86_64
             os: ubuntu-24.04
-            ext: ""
-            archive: tar.gz
           - target: linux-arm64
             os: ubuntu-24.04-arm
-            ext: ""
-            archive: tar.gz
           - target: windows-x86_64
             os: windows-2025
-            ext: ".exe"
-            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
 
       - name: Install toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install llvm@22 lld
+          for p in llvm@22 lld; do brew list --formula "$p" >/dev/null 2>&1 || brew install "$p"; done
+          echo "BLOOD_WASM_LD=$(brew --prefix lld)/bin/wasm-ld" >> "$GITHUB_ENV"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
           mkdir -p "$HOME/.local/bin"
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/bin"
@@ -58,7 +54,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates pkg-config libx11-dev libxext-dev libcairo2-dev libpango1.0-dev
           ARCH_NAME="$(uname -m)"
           if [ "$ARCH_NAME" = "aarch64" ] || [ "$ARCH_NAME" = "arm64" ]; then
             BLOOD_TAR="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
@@ -88,67 +84,41 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
           Expand-Archive -Path $zip -DestinationPath $dst -Force
           $bloodBin = (Get-ChildItem -Path $dst -Recurse -Filter "blood.exe" | Select-Object -First 1).DirectoryName
+          $env:BLOOD_CC = (Get-Command clang.exe).Source
+          "BLOOD_CC=$env:BLOOD_CC" >> $env:GITHUB_ENV
+          "BLOOD_GIT=$((Get-Command git.exe).Source)" >> $env:GITHUB_ENV
           $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Test & build blood-dsp (Unix)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p dist_release
-          (cd cli/blood_dsp && BLOOD_DSP_SDK_ROOT="$(pwd)/../.." blood test --release && blood build --release -o ../../dist_release/blood-dsp)
-          chmod +x dist_release/blood-dsp
-          ./dist_release/blood-dsp --version
-          tar -C dist_release -czf "dist_release/blood-dsp-${{ matrix.target }}.tar.gz" blood-dsp
+          mkdir -p build/bin
+          (cd cli/blood_dsp && BLOOD_DSP_SDK_ROOT="$(pwd)/../.." blood test --release && blood build --release -o ../../build/bin/blood-dsp)
+          chmod +x build/bin/blood-dsp
+          ./build/bin/blood-dsp --version
 
       - name: Test & build blood-dsp (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist_release | Out-Null
+          New-Item -ItemType Directory -Force -Path build/bin | Out-Null
           $env:BLOOD_DSP_SDK_ROOT = (Get-Location).Path
-          Push-Location cli\blood_dsp
-          try {
-            blood test --release
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            blood build --release -o ..\..\dist_release\blood-dsp.exe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
-          .\dist_release\blood-dsp.exe --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path dist_release\blood-dsp.exe -DestinationPath "dist_release\blood-dsp-${{ matrix.target }}.zip" -Force
+          Push-Location cli/blood_dsp
+          blood test --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood build --release -o ../../build/bin/blood-dsp.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          ./build/bin/blood-dsp.exe --version
+
+      - name: Build SDK, reference plugins and installers
+        env:
+          VERSION_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: node scripts/release/build.mjs "$VERSION_TAG"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: cli-${{ matrix.target }}
-          path: dist_release/blood-dsp-${{ matrix.target }}.${{ matrix.archive }}
-
-  publish:
-    name: Publish GitHub Release
-    needs: [build-cli]
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: release_assets
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: release_assets
-        run: |
-          sha256sum blood-dsp-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create / update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/* --clobber
-          else
-            gh release create "$TAG" release_assets/* \
-              --title "Blood DSP $TAG" \
-              --generate-notes
-          fi
+          name: release-${{ matrix.target }}
+          path: build/release/${{ matrix.target }}/assets
+          if-no-files-found: error
