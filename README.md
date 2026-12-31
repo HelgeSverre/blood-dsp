@@ -33,7 +33,7 @@
 
 ## [Download Blood DSP v0.2.0](https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.2.0)
 
-For a DAW, choose a **plugins** download. It includes 15 CLAP, VST3 and LV2 plugins and 14 standalone apps. Gain runs inside a host. No compiler is required.
+For a DAW, choose a **plugins** download. It includes every example plugin as CLAP, VST3 and LV2, plus standalone apps for the ones that have an editor. No compiler is required.
 
 | System | Installer | Manual install |
 | --- | --- | --- |
@@ -273,7 +273,7 @@ See the **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md
 | **Audio Unit v3** | macOS & **iOS/iPadOS** (`arm64`) | `.appex` + host `.app` | AppKit `AUViewController` (macOS) & UIKit touch/Retina `BloodAuv3View_iOS` (`iphoneos` & Simulator) | `auval -oop -strict`, iPad & iPhone |
 | **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI`, `ui:X11UI`, & `ui:WindowsUI` (vendored LV2 1.18 headers) | `sord_validate`, `lv2lint -Ewarn`, live Win32 probe |
 | **Standalone** | macOS, Linux, Windows | Native app + CLI | Native `blood-dsp bundle` (`miniaudio`, CoreMIDI/ALSA/WinMM, headless `--snapshot`/`--bench`/`--drag`/`--file`) | Automated PNG, file-drop & bench suite |
-| **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + 15-plugin Playground |
+| **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + the plugin Playground |
 | **WAM 2.0** | WAM 2.0 hosts | Zero-GC `BloodWamProcessor` + `descriptor.json` | Canvas2D + WebAudio worklet | Node syntax & WAM metadata checks |
 | **WCLAP32** | Web & `wclap-bridge` | `.wclap.wasm` (0 imports) | Reuses `clap_entry_shim.c` via `wasm-ld` | Freestanding `wasm32` build |
 
@@ -320,7 +320,7 @@ flowchart LR
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
 ### For Framework Contributors & Reference Portfolio
-- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the workspace tests, building/installing the 17 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
+- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the workspace tests, building/installing the reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
 - **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across the benchmarked reference plugins.
 
 ---
