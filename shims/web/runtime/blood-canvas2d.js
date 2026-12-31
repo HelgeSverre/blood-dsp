@@ -566,6 +566,25 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
   ctx.restore();
 }
 
+/** Largest file a plugin is handed (matches BLOOD_FILE_MAX_BYTES in blood_dsp_ui_v1.h). */
+export const BLOOD_FILE_MAX_BYTES = 268435456;
+
+/** Lowercase extensions without the dot; an empty or missing list means any file. */
+export function normalizeFileTypes(types) {
+  const list = Array.isArray(types) ? types : [];
+  const out = list.map((t) => String(t).trim().toLowerCase().replace(/^\./, "")).filter((t) => t.length > 0);
+  return out.length > 0 ? out : ["*"];
+}
+
+/** True when `name` ends in one of `types` (as returned by `normalizeFileTypes`). */
+export function fileNameAccepted(name, types) {
+  if (types.includes("*")) return true;
+  const base = String(name || "").split(/[\\/]/).pop();
+  const dot = base.lastIndexOf(".");
+  if (dot < 0 || dot === base.length - 1) return false;
+  return types.includes(base.slice(dot + 1).toLowerCase());
+}
+
 /**
  * Interactive browser host binding a zero-import Blood `wasm32-unknown` module's Tier-2
  * `Canvas2D` GUI to an HTML `<canvas>` at native DPR resolution.
@@ -580,6 +599,13 @@ export class BloodCanvas2DHost {
     this.onStateChange = opts.onStateChange || null;
     this.onTxSysEx = opts.onTxSysEx || null;
     this.onFileAction = opts.onFileAction || null;
+    // File input (plugins that export `blood_dsp_v1_gui_file`): called after the editor instance
+    // took a file, so the page can forward the same bytes to the audio instance.
+    this.onFile = opts.onFile || null;
+    this.fileTypes = normalizeFileTypes(opts.fileTypes);
+    this._fileBufPtr = 0;
+    this._fileBufCap = 0;
+    this._fileInput = null;
     this.maxCmds = opts.maxCmds || 16384;
     this.maxSegs = opts.maxSegs || 65536;
     this.maxText = opts.maxText || 65536;
@@ -927,7 +953,72 @@ export class BloodCanvas2DHost {
     }
   }
 
+  /** True when the plugin takes files (drop onto the canvas, or its own LOAD control). */
+  get hasFileInput() {
+    return typeof this.ex.blood_dsp_v1_gui_file === "function";
+  }
+
+  /** True when `name` has one of the plugin's accepted extensions (manifest "file_types"). */
+  acceptsFileName(name) {
+    return fileNameAccepted(name, this.fileTypes);
+  }
+
+  /**
+   * Hands one whole file to the editor instance, as a drop or the open dialog would, then calls
+   * `onFile(name, bytes, accepted)`. The page forwards the same bytes to the audio instance
+   * (`node.sendFile`), because the two instances do not share memory. Returns true if accepted.
+   */
+  deliverFile(name, bytes) {
+    if (!this.hasFileInput) return false;
+    const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const base = String(name || "").split(/[\\/]/).pop();
+    if (src.length === 0 || src.length > BLOOD_FILE_MAX_BYTES || !this.acceptsFileName(base)) return false;
+    const nameBytes = UTF8_ENCODER.encode(base).subarray(0, 4096);
+    const need = src.length + nameBytes.length;
+    if (need > this._fileBufCap) {
+      // The module exports no free: grow in generous steps so a session leaks at most a few buffers.
+      this._fileBufCap = Math.max(need, this._fileBufCap * 2, 1 << 20);
+      this._fileBufPtr = this.ex.blood_alloc(this._fileBufCap, 8);
+    }
+    const mem = new Uint8Array(this.ex.memory.buffer);
+    mem.set(nameBytes, this._fileBufPtr);
+    mem.set(src, this._fileBufPtr + nameBytes.length);
+    const rc = this.ex.blood_dsp_v1_gui_file(
+      this.sharedHandle, this._fileBufPtr, nameBytes.length, this._fileBufPtr + nameBytes.length, src.length
+    );
+    const accepted = rc > 0;
+    if (this.onFile) this.onFile(base, src, accepted);
+    this._afterInteraction();
+    return accepted;
+  }
+
+  /** Opens the browser's file picker. Must run inside a user gesture (a click on the canvas is one). */
+  openFileDialog() {
+    if (!this.hasFileInput || typeof document === "undefined") return;
+    if (!this._fileInput) {
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.hidden = true;
+      inp.addEventListener("change", () => {
+        const f = inp.files && inp.files[0];
+        inp.value = "";
+        if (f) f.arrayBuffer().then((buf) => this.deliverFile(f.name, new Uint8Array(buf))).catch(() => {});
+      });
+      (this.canvas && this.canvas.parentNode ? this.canvas.parentNode : document.body).appendChild(inp);
+      this._fileInput = inp;
+    }
+    this._fileInput.accept = this.fileTypes.includes("*") ? "" : this.fileTypes.map((t) => "." + t).join(",");
+    this._fileInput.click();
+  }
+
+  /** The editor asks for an open dialog through `blood_dsp_v1_gui_take_file_request`. */
+  _pollFileRequest() {
+    if (typeof this.ex.blood_dsp_v1_gui_take_file_request !== "function") return;
+    if (this.ex.blood_dsp_v1_gui_take_file_request(this.sharedHandle) > 0) this.openFileDialog();
+  }
+
   _afterInteraction() {
+    this._pollFileRequest();
     this._drainMidi();
     this._drainHw();
     this._syncParams(false);
@@ -1072,6 +1163,20 @@ export class BloodCanvas2DHost {
     }, sig);
 
     c.addEventListener("contextmenu", (ev) => ev.preventDefault(), sig);
+
+    // File drop: the first dropped file of an accepted type goes to the plugin.
+    c.addEventListener("dragover", (ev) => {
+      if (!this.hasFileInput) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    }, sig);
+    c.addEventListener("drop", (ev) => {
+      if (!this.hasFileInput) return;
+      ev.preventDefault();
+      const files = ev.dataTransfer ? Array.from(ev.dataTransfer.files || []) : [];
+      const f = files.find((x) => this.acceptsFileName(x.name));
+      if (f) f.arrayBuffer().then((buf) => this.deliverFile(f.name, new Uint8Array(buf))).catch(() => {});
+    }, sig);
 
     c.addEventListener("wheel", (ev) => {
       ev.preventDefault();

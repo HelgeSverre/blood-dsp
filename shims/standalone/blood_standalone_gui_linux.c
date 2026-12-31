@@ -17,6 +17,8 @@
  *   --snapshot <path.png>  Render headless PNG (no X server needed!) and exit
  *   --scale <f>            Snapshot scale factor (default 2.0)
  *   --quit-after-ms <N>    Open live X11 window, run for N ms, and exit cleanly (for Xvfb CI)
+ *   --file <path>          Hand a file to the plugin at startup, as a drop or the open dialog would
+ *                          (plugins with "file_types"; BLOOD_FILE_LOG=1 prints the result)
  */
 
 #if defined(__linux__)
@@ -30,6 +32,7 @@
 #include "blood_dsp_v1.h"
 #include "blood_rt_guard.h"
 #include "blood_ui_linux.h"
+#include "blood_ui_file.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -361,6 +364,7 @@ int main(int argc, char **argv) {
     const char *snapshot_path = NULL;
     float snapshot_scale = 2.0f;
     uint64_t quit_after_ms = 0ull;
+    const char *file_path = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
@@ -370,6 +374,8 @@ int main(int argc, char **argv) {
             if (snapshot_scale <= 0.0f) snapshot_scale = 1.0f;
         } else if (strcmp(argv[i], "--quit-after-ms") == 0 && i + 1 < argc) {
             quit_after_ms = (uint64_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
+            file_path = argv[++i];
         }
     }
 
@@ -389,7 +395,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifndef BLOOD_PLUGIN_FILE_INPUT
+    if (file_path) fprintf(stderr, "WARN: --file ignored: the plugin declares no file_types\n");
+#endif
+
     if (snapshot_path) {
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+        if (file_path) blood_ui_file_deliver_path(handles.shared_handle, file_path, "cli");
+#endif
         int rc = run_headless_snapshot(&handles, snapshot_path, snapshot_scale);
         blood_dsp_v1_destroy(&handles);
         blood_dsp_v1_module_deinit();
@@ -465,6 +478,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ERROR: failed to create Linux GUI\n");
         return 1;
     }
+
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    /* After activation, so the plugin knows the sample rate; before the editor thread starts. */
+    if (file_path) blood_ui_file_deliver_path(handles.shared_handle, file_path, "cli");
+#endif
 
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) {

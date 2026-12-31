@@ -1,0 +1,202 @@
+namespace example.file_probe.tests
+
+priv fn push_u16(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8u32) & 255u32).to_u8())
+}
+
+priv fn push_u32(mut b: Vec<u8>, v: u32) {
+    push_u16(mut b, v & 65535u32)
+    push_u16(mut b, (v >> 16u32) & 65535u32)
+}
+
+/// A 16-bit PCM WAVE file holding `frames` of a sine at `hz` and amplitude 0.5 (the right side inverted).
+priv fn sine_wav(rate: u32, channels: u32, hz: f64, frames: u64) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(44u64 + frames * 2u64 * channels.to_u64())
+    b.push(82u8); b.push(73u8); b.push(70u8); b.push(70u8)
+    push_u32(mut b, 0u32)
+    b.push(87u8); b.push(65u8); b.push(86u8); b.push(69u8)
+    b.push(102u8); b.push(109u8); b.push(116u8); b.push(32u8)
+    push_u32(mut b, 16u32)
+    push_u16(mut b, 1u32)
+    push_u16(mut b, channels)
+    push_u32(mut b, rate)
+    push_u32(mut b, rate * channels * 2u32)
+    push_u16(mut b, channels * 2u32)
+    push_u16(mut b, 16u32)
+    b.push(100u8); b.push(97u8); b.push(116u8); b.push(97u8)
+    push_u32(mut b, (frames * 2u64 * channels.to_u64()).to_u32())
+    let i = 0u64
+    while i < frames {
+        let s = std.f64.round(std.f64.sin(6.283185307179586 * hz * i.to_f64() / rate.to_f64()) * 16384.0).to_i64()
+        push_u16(mut b, (if s < 0i64 { s + 65536i64 } else { s }).to_u32())
+        if channels > 1u32 {
+            let t = -s
+            push_u16(mut b, (if t < 0i64 { t + 65536i64 } else { t }).to_u32())
+        }
+        i = i + 1u64
+    }
+    b
+}
+
+/// Hann-windowed level of `x` at `hz` (48 kHz); a steady sine of amplitude A reads A.
+priv fn tone(x: Vec<f32>, hz: f64) -> f64 {
+    let w = 6.283185307179586 * hz / 48000.0
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let i = 0u64
+    while i < x.len() {
+        let win = 0.5 - 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() / x.len().to_f64())
+        re = re + x[i].to_f64() * win * std.f64.cos(w * i.to_f64())
+        im = im + x[i].to_f64() * win * std.f64.sin(w * i.to_f64())
+        i = i + 1u64
+    }
+    4.0 * std.f64.sqrt(re * re + im * im) / x.len().to_f64()
+}
+
+/// Renders `n` frames with a constant input and sidechain; returns the left output.
+priv fn render(mut au: example.file_probe.FileProbeAudio, n: u64, input: f32, sc: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let (l, _r) = au.process_stereo_sc(input, input, sc, sc)
+        out.push(l)
+        i = i + 1u64
+    }
+    out
+}
+
+test "file_probe_params_are_well_formed" {
+    let i = 0u32
+    while i < example.file_probe.PARAM_COUNT {
+        let spec = example.file_probe.param_spec_of(i)
+        assert spec.id == i
+        assert spec.default_plain >= spec.min && spec.default_plain <= spec.max
+        i = i + 1u32
+    }
+}
+
+test "file_probe_a_wav_file_is_decoded_resampled_and_played_by_the_audio_side" {
+    let (sh, au) = example.file_probe.create_pair()
+    au.prepare(48000.0, 256u32)
+    // Silent until a file arrives; the input passes through.
+    let dry = render(mut au, 512u64, 0.25f32, 0.0f32)
+    assert dry[100] == 0.25f32
+
+    // 44.1 kHz stereo, 440 Hz, half a second: 24000 frames once at 48 kHz.
+    let wav = sine_wav(44100u32, 2u32, 440.0, 22050u64)
+    assert sh.gui_file("tone.wav", wav.view_of())
+    assert sh.file_name == "tone.wav"
+    assert sh.info.frames == 24000u64
+    assert sh.info.source_rate == 44100u32 && sh.info.source_channels == 2u32 && sh.info.source_bits == 16u32
+    assert sh.info.accepted == 1u32 && sh.info.rejected == 0u32
+    assert sh.overview[10] > 0.45f32 && sh.overview[10] < 0.52f32
+
+    let _ = render(mut au, 512u64, 0.0f32, 0.0f32)        // the audio side adopts the clip at its next poll
+    let x = render(mut au, 9600u64, 0.0f32, 0.0f32)
+    let lvl = tone(x, 440.0)
+    assert lvl > 0.39 && lvl < 0.41                        // 0.5 amplitude at the default level of 0.8
+    assert tone(x, 480.0) < 0.01                           // pitch survived the rate change
+
+    // The editor reads the playhead and the loaded flag from the status word.
+    let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert example.file_probe.status_loaded(st) && example.file_probe.status_playing(st)
+    assert example.file_probe.status_playhead(st) > 0.3f32
+
+    // PLAY off: only the input is heard.
+    au.set_param(example.file_probe.PARAM_PLAY, 0.0)
+    let off = render(mut au, 1024u64, 0.125f32, 0.0f32)
+    assert off[1000] == 0.125f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "file_probe_rejects_what_is_not_a_wav_and_keeps_the_previous_clip" {
+    let (sh, au) = example.file_probe.create_pair()
+    au.prepare(48000.0, 256u32)
+    let wav = sine_wav(48000u32, 1u32, 1000.0, 4800u64)
+    assert sh.gui_file("a.wav", wav.view_of())
+    let junk = Vec.filled<u8>(4096u64, 37u8)
+    assert !sh.gui_file("b.wav", junk.view_of())
+    assert !sh.gui_file("empty.wav", Vec.new<u8>().view_of())
+    assert sh.info.accepted == 1u32 && sh.info.rejected == 2u32
+    assert sh.file_name == "a.wav"
+    let _ = render(mut au, 512u64, 0.0f32, 0.0f32)
+    assert tone(render(mut au, 4800u64, 0.0f32, 0.0f32), 1000.0) > 0.39
+    sh.destroy()
+    au.destroy()
+}
+
+test "file_probe_long_files_are_cut_to_thirty_seconds" {
+    let (sh, au) = example.file_probe.create_pair()
+    au.prepare(8000.0, 256u32)                             // a low session rate keeps the test fast
+    let wav = sine_wav(8000u32, 1u32, 100.0, 8000u64 * 31u64)
+    assert sh.gui_file("long.wav", wav.view_of())
+    assert sh.info.frames == 240000u64
+    sh.destroy()
+    au.destroy()
+}
+
+test "file_probe_sidechain_ducks_the_clip_and_not_the_input" {
+    let (sh, au) = example.file_probe.create_pair()
+    au.prepare(48000.0, 256u32)
+    let wav = sine_wav(48000u32, 1u32, 1000.0, 48000u64)
+    assert sh.gui_file("a.wav", wav.view_of())
+    au.set_param(example.file_probe.PARAM_DUCK, 1.0)
+    let _ = render(mut au, 512u64, 0.0f32, 0.0f32)
+    let open = tone(render(mut au, 4800u64, 0.0f32, 0.0f32), 1000.0)
+    let ducked = tone(render(mut au, 4800u64, 0.0f32, 0.9f32), 1000.0)
+    assert open > 0.39
+    assert ducked < open * 0.02
+    // The sidechain level reaches the editor.
+    let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert example.file_probe.status_sidechain(st) > 0.8f32
+    // With DUCK at 0 the same sidechain changes nothing.
+    au.set_param(example.file_probe.PARAM_DUCK, 0.0)
+    assert tone(render(mut au, 4800u64, 0.0f32, 0.9f32), 1000.0) > 0.39
+    // The plain hook is the sidechain hook with a silent key.
+    let (l, r) = au.process_stereo(0.5f32, -0.5f32)
+    assert l > -1.0f32 && r < 1.0f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "file_probe_load_button_raises_one_file_request" {
+    let (sh, au) = example.file_probe.create_pair()
+    assert !sh.gui_take_file_request()
+    let _ = sh.gui_build_canvas()
+    let cx = example.file_probe.ui.LOAD_X + example.file_probe.ui.LOAD_W * 0.5f32
+    let cy = example.file_probe.ui.LOAD_Y + example.file_probe.ui.LOAD_H * 0.5f32
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, cx, cy, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, cx, cy, 0.0f32, 0u32)
+    assert sh.gui_take_file_request()
+    assert !sh.gui_take_file_request()                    // one request per press
+    // A click elsewhere asks for nothing.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 300.0f32, 100.0f32, 0.0f32, 0u32)
+    assert !sh.gui_take_file_request()
+    sh.destroy()
+    au.destroy()
+}
+
+test "file_probe_split_memory_hosts_deliver_the_file_to_each_instance" {
+    // The web target runs the editor and the audio in separate instances and calls `gui_file`
+    // on both with the same bytes: the editor instance shows the file, the audio instance plays it.
+    let (ui_sh, ui_au) = example.file_probe.create_pair()
+    let (rt_sh, rt_au) = example.file_probe.create_pair()
+    rt_au.prepare(48000.0, 128u32)
+    let wav = sine_wav(48000u32, 2u32, 750.0, 9600u64)
+    assert ui_sh.gui_file("split.wav", wav.view_of())
+    assert rt_sh.gui_file("split.wav", wav.view_of())      // no editor state exists here, and none is needed
+    assert rt_sh.ui.len() == 0u64
+    assert ui_sh.gui_build_canvas()
+    assert ui_sh.info.frames == 9600u64
+    let _ = render(mut rt_au, 512u64, 0.0f32, 0.0f32)
+    assert tone(render(mut rt_au, 4800u64, 0.0f32, 0.0f32), 750.0) > 0.39
+    // The audio instance's status crosses to the editor instance.
+    let (st, _hits) = rt_sh.pack_rt_status()
+    ui_sh.apply_rt_status(st)
+    let seen = std.sync.Shared.with(ui_sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    assert example.file_probe.status_loaded(seen)
+    ui_sh.destroy(); ui_au.destroy()
+    rt_sh.destroy(); rt_au.destroy()
+}

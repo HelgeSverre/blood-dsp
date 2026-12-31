@@ -246,6 +246,30 @@ extern int32_t blood_dsp_v1_gui_key(
     uint32_t modifiers
 );
 
+/*
+ * Optional file input (present only when the plugin defines `Shared.gui_file`; native shims
+ * enable it from the manifest's "file_types", see BLOOD_PLUGIN_FILE_INPUT in blood_ui_file.h).
+ *
+ *   - blood_dsp_v1_gui_file hands the plugin one whole file: `name` is the UTF-8 base name
+ *     (not NUL-terminated, no directory), `data`/`len` its bytes (at most BLOOD_FILE_MAX_BYTES).
+ *     Returns > 0 if the plugin accepted it, 0 if it rejected it, < 0 on error. It may be called
+ *     from the UI thread while audio runs; the plugin moves the result to its audio side itself.
+ *     Split-memory hosts (web: editor and audio are separate instances) call it once on each
+ *     instance's shared handle with the same bytes.
+ *   - blood_dsp_v1_gui_take_file_request returns > 0 once after the editor asked for an open
+ *     dialog (for example from a LOAD button). Hosts poll it every frame and, when set, show
+ *     the platform's open dialog and deliver the chosen file through blood_dsp_v1_gui_file.
+ */
+#define BLOOD_FILE_MAX_BYTES 268435456u
+extern int32_t blood_dsp_v1_gui_file(
+    uint64_t       shared_handle,
+    const uint8_t *name,
+    uint32_t       name_len,
+    const uint8_t *data,
+    uint32_t       len
+);
+extern int32_t blood_dsp_v1_gui_take_file_request(uint64_t shared_handle);
+
 /* Optional per-frame timing & reduced-motion entrypoint for opt-in plugins. */
 extern int32_t blood_dsp_v1_gui_set_frame_info(
     uint64_t shared_handle,

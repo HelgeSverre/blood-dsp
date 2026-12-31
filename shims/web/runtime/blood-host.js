@@ -270,6 +270,9 @@ export async function createBloodPluginNode(audioCtx, config) {
     }
   }
 
+  const fileWaiters = new Map(); // sendFile id -> resolver
+  let fileSeq = 0;
+
   const readyPromise = new Promise((resolve) => {
     node.port.onmessage = (e) => {
       const msg = e.data;
@@ -291,6 +294,9 @@ export async function createBloodPluginNode(audioCtx, config) {
           latestRtBlob = null;
           latestRtBlobDirty = false;
         }
+      } else if (msg.type === "fileResult") {
+        const done = fileWaiters.get(msg.id);
+        if (done) { fileWaiters.delete(msg.id); done(!!msg.accepted); }
       } else if (msg.type === "fault") {
         for (const fn of faultListeners) fn(msg);
       }
@@ -347,6 +353,22 @@ export async function createBloodPluginNode(audioCtx, config) {
     loadState(bytes) {
       node.port.postMessage({ type: "loadState", bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) });
     },
+    /**
+     * Sends a file to the audio instance (`blood_dsp_v1_gui_file`), after the editor instance took
+     * the same bytes (`BloodCanvas2DHost.deliverFile`). The two do not share memory. The bytes are
+     * copied, so the caller keeps its array. Resolves to true when the audio instance's hook
+     * accepted the file, false when it rejected it or the node was disposed first.
+     */
+    sendFile(name, bytes) {
+      const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const copy = src.slice();
+      const nameBytes = new TextEncoder().encode(String(name || "").split(/[\\/]/).pop());
+      const id = ++fileSeq;
+      return new Promise((done) => {
+        fileWaiters.set(id, done);
+        node.port.postMessage({ type: "file", id, nameBytes, bytes: copy }, [copy.buffer]);
+      });
+    },
     getRtBlob,
     getRtBlobF32() {
       return rtBlobAsFloat32(getRtBlob());
@@ -360,6 +382,8 @@ export async function createBloodPluginNode(audioCtx, config) {
       rtStatusListeners.clear();
       rtBlobListeners.clear();
       latestRtBlob = null;
+      for (const done of fileWaiters.values()) done(false);
+      fileWaiters.clear();
       try { node.port.postMessage({ type: "dispose" }); } catch {}
       try { node.port.onmessage = null; } catch {}
       try { node.disconnect(); } catch {}

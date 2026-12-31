@@ -21,6 +21,7 @@ const BLOOD_EVT_MIDI1       = 10;
 const BLOOD_EVT_MIDI_SYSEX  = 11;
 
 const MAX_EVENTS = 256;
+const FILE_MAX_BYTES = 268435456; // BLOOD_FILE_MAX_BYTES
 const EVENT_STRIDE = 80; // sizeof(BloodEventV1) on wasm32 (verified by _Static_assert in gain_wasm32.h)
 const SYSEX_CAP = 8192;
 
@@ -146,6 +147,9 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
         if (typeof msg.songPosBeats === "number") this._songPosBeats = msg.songPosBeats;
       } else if (msg.type === "reset") {
         if (!this._faulted) this._ex.blood_dsp_v1_reset(this._audioHandle);
+      } else if (msg.type === "file") {
+        // The same file the editor instance took: this instance owns the audio side.
+        this._deliverFile(msg);
       } else if (msg.type === "loadState" && msg.bytes && typeof this._ex.blood_dsp_v1_state_load_bytes === "function") {
         const src = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
         if (src.length > 0 && src.length <= this._stateBufCap) {
@@ -165,6 +169,35 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
       transport: this._sabI32 ? "sab" : "messageport",
       latencySamples: latency,
     });
+  }
+
+  /**
+   * Hands a file to this instance's plugin (`blood_dsp_v1_gui_file`). Editor and audio do not share
+   * memory on the web, so the host sends the bytes here as well. Decoding runs on the audio thread
+   * for the length of one message: a load may click, playback afterwards does not.
+   */
+  _deliverFile(msg) {
+    const ex = this._ex;
+    let accepted = false;
+    if (!this._faulted && typeof ex.blood_dsp_v1_gui_file === "function" && msg.bytes) {
+      const src = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+      const name = msg.nameBytes instanceof Uint8Array ? msg.nameBytes : new Uint8Array(msg.nameBytes || 0);
+      if (src.length > 0 && src.length <= FILE_MAX_BYTES && name.length <= 4096) {
+        const need = src.length + name.length;
+        if (need > (this._fileBufCap || 0)) {
+          this._fileBufCap = Math.max(need, (this._fileBufCap || 0) * 2, 1 << 20);
+          this._fileBufPtr = ex.blood_alloc(this._fileBufCap, 8);
+        }
+        const mem = new Uint8Array(ex.memory.buffer);
+        mem.set(name, this._fileBufPtr);
+        mem.set(src, this._fileBufPtr + name.length);
+        accepted = ex.blood_dsp_v1_gui_file(
+          this._sharedHandle, this._fileBufPtr, name.length, this._fileBufPtr + name.length, src.length
+        ) > 0;
+        if (ex.memory.buffer !== this._cachedBuf) this._refreshViews(ex.memory.buffer);
+      }
+    }
+    this.port.postMessage({ type: "fileResult", id: msg.id || 0, accepted });
   }
 
   _refreshViews(buf) {

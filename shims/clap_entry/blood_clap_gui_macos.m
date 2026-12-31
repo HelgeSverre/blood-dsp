@@ -27,6 +27,7 @@
 #include "blood_dsp_v1.h"
 #include "blood_rt_guard.h"
 #include "blood_ui_macos.h"
+#import "blood_ui_file_macos.h"
 
 #ifdef BLOOD_UI_METAL
 #import <Metal/Metal.h>
@@ -102,6 +103,12 @@ struct BloodClapGuiMac {
     BloodMidiHwMac        *hw_midi;
     uint64_t               last_tick_mach;
     bool                   in_file_dialog;
+#endif
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    bool                   open_panel_up;
+    /* Shared with the open panel's completion block, which may outlive this editor: the block
+     * delivers only while the box still says the editor is alive. */
+    NSMutableData         *panel_alive;
 #endif
 };
 
@@ -538,8 +545,49 @@ static void gui_render_frame(BloodClapGuiMac *g) {
 #endif
 }
 
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+/* File input: the editor asked for an open dialog. The panel does not block the host. */
+static void gui_poll_file_request(BloodClapGuiMac *g) {
+    if (g->open_panel_up) return;
+    gui_shared_lock(g);
+    int want = blood_ui_file_poll_request(g->shared_handle);
+    gui_shared_unlock(g);
+    if (want != 1) return;
+    g->open_panel_up = true;
+    NSMutableData *alive = g->panel_alive;
+    BloodClapGuiMac *gp = g;
+    blood_mac_file_open_panel(g->view ? [g->view window] : nil, ^(const char *path) {
+        if (!alive || *(const uint8_t *)[alive bytes] == 0u) return;   /* the editor was destroyed */
+        if (path) {
+            gui_shared_lock(gp);
+            blood_ui_file_deliver_path(gp->shared_handle, path, "dialog");
+            gui_shared_unlock(gp);
+        }
+        gp->open_panel_up = false;
+    });
+}
+
+static NSDragOperation imp_gui_draggingEntered(id self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)_cmd;
+    return blood_mac_file_drag_operation(info);
+}
+
+static BOOL imp_gui_performDragOperation(id self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)_cmd;
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return NO;
+    gui_shared_lock(g);
+    BOOL ok = blood_mac_file_perform_drop(g->shared_handle, info);
+    gui_shared_unlock(g);
+    return ok;
+}
+#endif
+
 static void gui_tick_frame(BloodClapGuiMac *g) {
     if (!g) return;
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    gui_poll_file_request(g);
+#endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
     gui_tick_hw_midi(g);
 #else
@@ -958,6 +1006,17 @@ static void ensure_gui_classes(void) {
             class_addMethod(vc, @selector(mouseUp:), (IMP)imp_gui_mouseUp, "v@:@");
             class_addMethod(vc, @selector(scrollWheel:), (IMP)imp_gui_scrollWheel, "v@:@");
             class_addMethod(vc, @selector(keyDown:), (IMP)imp_gui_keyDown, "v@:@");
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+            {
+                char sig_drag[32];
+                char sig_drop[32];
+                snprintf(sig_drag, sizeof(sig_drag), "%s@:@", @encode(NSDragOperation));
+                snprintf(sig_drop, sizeof(sig_drop), "%s@:@", @encode(BOOL));
+                class_addMethod(vc, @selector(draggingEntered:), (IMP)imp_gui_draggingEntered, sig_drag);
+                class_addMethod(vc, @selector(draggingUpdated:), (IMP)imp_gui_draggingEntered, sig_drag);
+                class_addMethod(vc, @selector(performDragOperation:), (IMP)imp_gui_performDragOperation, sig_drop);
+            }
+#endif
             class_addMethod(vc, @selector(performKeyEquivalent:), (IMP)imp_gui_performKeyEquivalent, "c@:@");
             blood_a11y_register_view_methods(vc);
             objc_registerClassPair(vc);
@@ -1084,6 +1143,12 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
     NSValue *boxed = [NSValue valueWithPointer:g];
     objc_setAssociatedObject(g->view, kGuiAssocKey, boxed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(g->timer_proxy, kGuiAssocKey, boxed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    g->open_panel_up = false;
+    g->panel_alive = [NSMutableData dataWithLength:1u];
+    *(uint8_t *)[g->panel_alive mutableBytes] = 1u;
+    if (g->view) blood_mac_file_register_drop(g->view);
+#endif
 
 #ifdef BLOOD_UI_METAL
     if (g->metal && g->view) {
@@ -1126,6 +1191,12 @@ void blood_clap_gui_mac_set_context_menu_cb(
 
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
     if (!g) return;
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    if (g->panel_alive) {
+        *(uint8_t *)[g->panel_alive mutableBytes] = 0u;   /* an open panel finishing later does nothing */
+        g->panel_alive = nil;
+    }
+#endif
     gui_stop_timer(g);
     gui_end_all_gestures(g);
     blood_a11y_teardown(g);

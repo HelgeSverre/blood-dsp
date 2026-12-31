@@ -74,6 +74,19 @@ bool blood_clap_gui_win_hide(BloodClapGuiWin *gui);
 /* Returns the number of exposed UIA accessibility parameter controls (for diagnostics/tests). */
 uint32_t blood_clap_gui_win_get_a11y_count(BloodClapGuiWin *gui);
 
+/*
+ * Test actions, used by the standalone's --click / --drop / --ole-drop flags. Each one goes through
+ * the code a real user action reaches:
+ *   CLICK         WM_LBUTTONDOWN + WM_LBUTTONUP at (x, y) in logical pixels
+ *   WM_DROPFILES  posts an HDROP for `utf8_path` to the editor window (plugins with file_types)
+ *   OLE_DROP      calls the registered IDropTarget with the shell's IDataObject for `utf8_path`
+ * Returns false when the action could not be carried out or, for OLE_DROP, the drop was refused.
+ */
+#define BLOOD_CLAP_GUI_TEST_CLICK        1
+#define BLOOD_CLAP_GUI_TEST_WM_DROPFILES 2
+#define BLOOD_CLAP_GUI_TEST_OLE_DROP     3
+bool blood_clap_gui_win_test_action(BloodClapGuiWin *gui, int kind, const char *utf8_path, float x, float y);
+
 #ifdef __cplusplus
 }
 #endif

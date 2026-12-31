@@ -29,6 +29,8 @@
  *   --key <name>               Simulate a key press in sequence (enter/escape/backspace/up/down/left/right/tab/space/chars)
  *   --type <text>              Type literal ASCII/UTF-8 text as sequential GUI key events
  *   --note <midi,vel>          Queue MIDI note event (vel > 0: Note On, vel == 0: Note Off; or 2 space args)
+ *   --file <path>              Hand a file to the editor exactly as a drop or the open dialog would
+ *                              (plugins with "file_types"; BLOOD_FILE_LOG=1 prints the result)
  *   --audio <ms>               Pump offline 48 kHz audio (128-sample blocks) with queued MIDI / FX test signal
  *   --bench                    Measure UI build & Retina render frame latency
  */
@@ -43,6 +45,8 @@
 #define BLOOD_STANDALONE_HAS_EMBEDDED_ICON 1
 #endif
 #endif
+
+#import "blood_ui_file_macos.h"
 
 #ifdef BLOOD_UI_CANVAS
 #import "blood_ui_macos.h"
@@ -549,6 +553,9 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     uint64_t        _lastTickMach;
     BOOL            _inFileDialog;
 #endif
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    BOOL            _openPanelUp;
+#endif
 }
 - (instancetype)initWithFrame:(NSRect)frame
                  sharedHandle:(uint64_t)sharedHandle
@@ -649,9 +656,43 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
         NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect;
         _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
         [self addTrackingArea:_trackingArea];
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+        _openPanelUp = NO;
+        blood_mac_file_register_drop(self);
+#endif
     }
     return self;
 }
+
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+/* File input: a drop, or the open panel the editor asked for, both end in blood_ui_file_deliver_path. */
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return blood_mac_file_drag_operation(sender);
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    return blood_mac_file_drag_operation(sender);
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    BOOL ok = blood_mac_file_perform_drop(_sharedHandle, sender);
+    [self renderFrame];
+    return ok;
+}
+
+- (void)pollFileRequest {
+    if (_openPanelUp) return;
+    if (blood_ui_file_poll_request(_sharedHandle) != 1) return;
+    _openPanelUp = YES;
+    uint64_t shared = _sharedHandle;
+    __weak BloodGuiView *weakSelf = self;
+    blood_mac_file_open_panel(self.window, ^(const char *path) {
+        if (path) blood_ui_file_deliver_path(shared, path, "dialog");
+        BloodGuiView *me = weakSelf;
+        if (me) me->_openPanelUp = NO;
+    });
+}
+#endif
 
 - (void)dealloc {
 #ifdef BLOOD_UI_CANVAS
@@ -957,6 +998,9 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 - (void)tickFrame {
 #ifdef BLOOD_STANDALONE_HW_MIDI
     [self tickHwMidi];
+#endif
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    [self pollFileRequest];
 #endif
     [self renderFrame];
 }
@@ -1367,6 +1411,7 @@ typedef enum CliActionKind {
     CLI_ACT_TYPE   = 6,
     CLI_ACT_NOTE   = 7,
     CLI_ACT_AUDIO  = 8,
+    CLI_ACT_FILE   = 9,
 } CliActionKind;
 
 typedef struct CliAction {
@@ -1790,7 +1835,22 @@ static void replay_cli_action(uint64_t shared_handle, CliOfflineAudio *offline, 
         case CLI_ACT_AUDIO:
             cli_offline_pump_ms(offline, act->ms);
             break;
+
+        case CLI_ACT_FILE:
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+            /* The same call a drop and the open panel end in. */
+            (void)blood_ui_file_deliver_path(shared_handle, act->text, "cli");
+#else
+            fprintf(stderr, "WARN: --file ignored: this plugin declares no \"file_types\"\n");
+#endif
+            break;
     }
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    /* An action may have pressed the editor's LOAD button: answer it from BLOOD_FILE_DIALOG_RESULT. */
+    if (blood_ui_file_poll_request(shared_handle) == 1 && blood_ui_file_log_enabled()) {
+        fprintf(stderr, "[blood-file] via=dialog request pending (no BLOOD_FILE_DIALOG_RESULT in a headless run)\n");
+    }
+#endif
 }
 
 static void replay_cli_actions_with_layout(
@@ -2142,6 +2202,12 @@ int main(int argc, const char **argv) {
                 CliAction a;
                 memset(&a, 0, sizeof(a));
                 a.kind = CLI_ACT_TYPE;
+                a.text = argv[++i];
+                cli_actions_push(&actions, a);
+            } else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
+                CliAction a;
+                memset(&a, 0, sizeof(a));
+                a.kind = CLI_ACT_FILE;
                 a.text = argv[++i];
                 cli_actions_push(&actions, a);
             } else if (strcmp(argv[i], "--note") == 0) {

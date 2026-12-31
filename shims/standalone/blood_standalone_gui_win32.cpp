@@ -15,6 +15,13 @@
  *
  * CLI flags:
  *   --quit-after-ms <N>    Open live Win32 Direct2D window, run for N ms, and exit cleanly
+ *   --file <path>          Hand a file to the plugin at startup, as a drop or the open dialog would
+ *                          (plugins with "file_types"; BLOOD_FILE_LOG=1 prints the result to stderr)
+ *
+ * Test actions, run in order about half a second after the window opens, 250 ms apart:
+ *   --click <x,y>          Left click at logical editor coordinates
+ *   --drop <path>          Post WM_DROPFILES with this file to the editor window
+ *   --ole-drop <path>      Drop this file through the editor's registered IDropTarget
  */
 
 #ifdef _WIN32
@@ -33,9 +40,14 @@
 #include "blood_dsp_ui_v1.h"
 #include "blood_dsp_v1.h"
 #include "blood_rt_guard.h"
+#include "blood_ui_file.h"
 
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "shell32.lib") /* CommandLineToArgvW */
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -269,7 +281,19 @@ static void on_gui_midi_hw(void *user_data, uint8_t st, uint8_t d1, uint8_t d2) 
 }
 #endif
 
+#define STANDALONE_MAX_ACTIONS 16
+
+struct WinStandaloneAction {
+    int   kind; /* BLOOD_CLAP_GUI_TEST_* */
+    float x, y;
+    char  path[2048];
+};
+
 struct WinStandaloneApp {
+    WinStandaloneAction    actions[STANDALONE_MAX_ACTIONS];
+    int                    action_count;
+    int                    action_next;
+    ULONGLONG              next_action_ms;
     BloodInstanceHandlesV1 handles;
     CRITICAL_SECTION       shared_cs;
     BloodClapGuiWin       *gui;
@@ -297,6 +321,11 @@ static LRESULT CALLBACK win_standalone_wndproc(HWND hwnd, UINT msg, WPARAM wp, L
         case WM_TIMER:
             if (app && wp == STANDALONE_TIMER_ID) {
                 ULONGLONG now = GetTickCount64();
+                if (app->gui && app->action_next < app->action_count && now >= app->next_action_ms) {
+                    const WinStandaloneAction *act = &app->actions[app->action_next++];
+                    app->next_action_ms = now + 250ull;
+                    blood_clap_gui_win_test_action(app->gui, act->kind, act->path, act->x, act->y);
+                }
                 if (app->quit_after_ms > 0ull && (now - app->start_ms) >= app->quit_after_ms) {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     return 0;
@@ -389,13 +418,52 @@ static LRESULT CALLBACK win_standalone_wndproc(HWND hwnd, UINT msg, WPARAM wp, L
     }
 }
 
-int main(int argc, char **argv) {
+static std::string wide_to_utf8(const wchar_t *w) {
+    if (!w || !w[0]) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return std::string();
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], n, nullptr, nullptr);
+    out.resize((size_t)n - 1u);
+    return out;
+}
+
+int main(int, char **) {
     ULONGLONG quit_after_ms = 0ull;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--quit-after-ms") == 0 && i + 1 < argc) {
-            quit_after_ms = (ULONGLONG)std::strtoull(argv[++i], nullptr, 10);
+    std::string file_path;
+    WinStandaloneAction actions[STANDALONE_MAX_ACTIONS];
+    int action_count = 0;
+    std::memset(actions, 0, sizeof(actions));
+
+    /* The wide command line, so paths outside the ANSI code page survive. */
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    for (int i = 1; wargv && i < wargc; ++i) {
+        std::string arg = wide_to_utf8(wargv[i]);
+        std::string val = (i + 1 < wargc) ? wide_to_utf8(wargv[i + 1]) : std::string();
+        bool has_val = (i + 1 < wargc);
+        if (arg == "--quit-after-ms" && has_val) {
+            quit_after_ms = (ULONGLONG)std::strtoull(val.c_str(), nullptr, 10);
+            ++i;
+        } else if (arg == "--file" && has_val) {
+            file_path = val;
+            ++i;
+        } else if ((arg == "--drop" || arg == "--ole-drop" || arg == "--click") && has_val) {
+            if (action_count < STANDALONE_MAX_ACTIONS) {
+                WinStandaloneAction *act = &actions[action_count];
+                if (arg == "--click") {
+                    act->kind = BLOOD_CLAP_GUI_TEST_CLICK;
+                    if (std::sscanf(val.c_str(), "%f,%f", &act->x, &act->y) == 2) ++action_count;
+                } else if (val.size() < sizeof(act->path)) {
+                    act->kind = (arg == "--drop") ? BLOOD_CLAP_GUI_TEST_WM_DROPFILES : BLOOD_CLAP_GUI_TEST_OLE_DROP;
+                    std::memcpy(act->path, val.c_str(), val.size() + 1u);
+                    ++action_count;
+                }
+            }
+            ++i;
         }
     }
+    if (wargv) LocalFree(wargv);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -483,6 +551,21 @@ int main(int argc, char **argv) {
         app->handles.shared_handle, &app->shared_cs, BLOOD_STANDALONE_TITLE, on_gui_midi_audio, audio_ctx
     );
 #endif
+
+    std::memcpy(app->actions, actions, sizeof(actions));
+    app->action_count = action_count;
+    app->next_action_ms = GetTickCount64() + 500ull;
+
+    if (!file_path.empty()) {
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+        /* After activation, so the plugin knows the sample rate. */
+        EnterCriticalSection(&app->shared_cs);
+        blood_ui_file_deliver_path(app->handles.shared_handle, file_path.c_str(), "cli");
+        LeaveCriticalSection(&app->shared_cs);
+#else
+        std::fprintf(stderr, "WARN: --file ignored: the plugin declares no file_types\n");
+#endif
+    }
 
     HINSTANCE hinst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};

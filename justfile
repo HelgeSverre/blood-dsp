@@ -222,6 +222,11 @@ awakth *args: _standalone-awakth
 post *args: _standalone-post
     output/blood_dsp_post_standalone "$@"
 
+# Run File Probe (framework probe: file input and sidechain)
+[group('run')]
+file-probe *args: _standalone-file-probe
+    output/blood_dsp_file_probe_standalone "$@"
+
 # Run Vitriol
 [group('run')]
 vitriol *args: _standalone-vitriol
@@ -559,6 +564,8 @@ _standalone-biopsy: _preflight _ensure-cli
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_biopsy_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_biopsy_standalone
+_standalone-file-probe:
+    just _standalone-canvas file_probe_entry file_probe bloodfprb "File Probe" 0 4 2
 
 [private]
 _standalone-reverberb:

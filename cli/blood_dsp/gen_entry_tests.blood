@@ -375,3 +375,136 @@ test "gen_entry_midi_only_topology_and_errors" {
         test_cleanup_dir(tmp)
     }
 }
+
+/// Writes a minimal 2->2 effect with both `process_stereo` and `process_stereo_sc`, generates its
+/// entry with the given `in_buses` JSON and returns the entry source ("" on any failure).
+priv fn test_gen_sidechain_entry(tag: str, in_buses_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = try { make_temp_dir("blood_dsp_gen_entry_sc_${tag}")? } catch { std.sys.IoError { .. } => { return "" } }
+    let pdir = path_join(tmp, "duck_fx")
+    let odir = path_join(tmp, "duck_fx_entry")
+    let mk_ok = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return "" }
+    let manifest_json = "{\n  \"id\": \"com.acme.duck-fx\",\n  \"name\": \"Duck FX\",\n  \"version\": \"0.1.0\",\n  \"in_buses\": ${in_buses_json},\n  \"out_buses\": [{\"id\": 9, \"symbol\": \"out\", \"name\": \"Main Output\", \"channels\": 2, \"is_main\": true}],\n  \"params\": [{\"id\": 0, \"symbol\": \"depth\", \"name\": \"Depth\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5}]\n}\n"
+    let pkg_blood = "Package {\n    name: \"duck_fx\"\n    version: \"0.1.0\"\n    caps: []\n    deps: []\n}\n"
+    let dsp_blood = "namespace acme.duck_fx\n\npub const STATE_SCHEMA_VER: u32 = 1u32\n\npub linear struct DuckShared {\n    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n}\n\npub linear struct DuckAudio {\n    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n    pub last_gen: u64\n    pub depth: f32\n}\n\npub fn create_pair() -> (DuckShared, DuckAudio) {\n    panic(\"fixture\")\n}\n\npub fn DuckAudio.set_param(mut a: DuckAudio, id: u32, plain: f64) {\n    a.depth = plain.to_f32()\n}\n\npub fn DuckAudio.process_stereo(mut a: DuckAudio, in_l: f32, in_r: f32) -> (f32, f32) {\n    (in_l, in_r)\n}\n\npub fn DuckAudio.process_stereo_sc(mut a: DuckAudio, in_l: f32, in_r: f32, sc_l: f32, sc_r: f32) -> (f32, f32) {\n    (in_l - sc_l * a.depth, in_r - sc_r * a.depth)\n}\n"
+    let w_ok = try {
+        write_text_mode(path_join(pdir, "plugin.json"), manifest_json, 420u32)?
+        write_text_mode(path_join(pdir, "package.blood"), pkg_blood, 420u32)?
+        write_text_mode(path_join(pdir, "duck_fx.blood"), dsp_blood, 420u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !w_ok { test_cleanup_dir(tmp); return "" }
+    let gen_ok = try {
+        generate_entry_package(path_join(pdir, "plugin.json"), pdir, odir, "", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed => false
+    }
+    let entry_txt = if gen_ok {
+        try { std.sys.Fs.read_text(path_join(odir, "entry.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+    } else { "" }
+    test_cleanup_dir(tmp)
+    entry_txt
+}
+
+test "gen_entry_sidechain_bus_feeds_process_stereo_sc" {
+    provide { std.sys.Host } {
+        let main_in = "{\"id\": 0, \"symbol\": \"in\", \"name\": \"Main Input\", \"channels\": 2, \"is_main\": true}"
+
+        // 1. A second bus flagged `is_sidechain`: the entry reads bus 1 and calls the sidechain hook.
+        let e1 = test_gen_sidechain_entry("flag", "[${main_in}, {\"id\": 1, \"symbol\": \"key\", \"name\": \"Key Input\", \"channels\": 2, \"is_sidechain\": true, \"is_optional\": true}]")
+        assert e1.contains("let (y0, y1) = a.process_stereo_sc(x0, x1, s0, s1)")
+        assert !e1.contains("a.process_stereo(x0, x1)")
+        assert e1.contains("if proc.audio_input_count > 1u32 && !std.ffi.Ptr.is_null(proc.audio_inputs) {")
+        assert e1.contains("let sc_bus = std.ffi.Ptr.read_at(proc.audio_inputs, 1u64)")
+        // Unconnected reads as silence; a mono sidechain feeds both sides.
+        assert e1.contains("if !std.ffi.Ptr.is_null(sc_bus.in_f32) && sc_bus.channel_count > 0u32 {")
+        assert e1.contains("let s0 = if !std.ffi.Ptr.is_null(sc_ch0) { std.ffi.Ptr.read_at(sc_ch0, i) } else { 0.0f32 }")
+        assert e1.contains("let s1 = if !std.ffi.Ptr.is_null(sc_ch1) { std.ffi.Ptr.read_at(sc_ch1, i) } else { s0 }")
+
+        // 2. No sidechain bus in the manifest: the hook is ignored and `process_stereo` is used.
+        let e2 = test_gen_sidechain_entry("none", "[${main_in}]")
+        assert e2.contains("let (y0, y1) = a.process_stereo(x0, x1)")
+        assert !e2.contains("process_stereo_sc")
+        assert !e2.contains("sc_bus")
+
+        // 3. The bus is found by symbol when the flag is absent, at whatever index it sits.
+        let e3 = test_gen_sidechain_entry("sym", "[${main_in}, {\"id\": 1, \"symbol\": \"aux\", \"name\": \"Aux\", \"channels\": 2}, {\"id\": 2, \"symbol\": \"sidechain\", \"name\": \"SC\", \"channels\": 1}]")
+        assert e3.contains("let (y0, y1) = a.process_stereo_sc(x0, x1, s0, s1)")
+        assert e3.contains("if proc.audio_input_count > 2u32 && !std.ffi.Ptr.is_null(proc.audio_inputs) {")
+        assert e3.contains("let sc_bus = std.ffi.Ptr.read_at(proc.audio_inputs, 2u64)")
+    }
+}
+
+test "gen_entry_file_input_exports_and_assets_defines" {
+    provide { std.sys.Host } {
+        let sdk = resolve_sdk_root()
+        let probe_dir = path_join(sdk, "examples/file_probe")
+        let probe_manifest = path_join(probe_dir, "plugin.json")
+        let tmp = try { make_temp_dir("blood_dsp_gen_entry_file")? } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 1. `Shared.gui_file` and `Shared.gui_take_file_request` become the two optional exports.
+        let out_dir = path_join(tmp, "file_probe_entry")
+        let gen_ok = try {
+            generate_entry_package(probe_manifest, probe_dir, out_dir, "file_probe_entry", "../file_probe")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert gen_ok
+        let entry_txt = try { std.sys.Fs.read_text(path_join(out_dir, "entry.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_file\")")
+        assert entry_txt.contains("@export(\"blood_dsp_v1_gui_take_file_request\")")
+        // Size and name limits are enforced before any byte is copied.
+        assert entry_txt.contains("if len == 0u32 || len > 268435456u32 || name_len > 4096u32 { return 0i32 }")
+        // The probe also has a sidechain bus at index 1.
+        assert entry_txt.contains("let (y0, y1) = a.process_stereo_sc(x0, x1, s0, s1)")
+
+        // 2. A plugin without the hooks exports neither.
+        let plain = test_gen_sidechain_entry("nofile", "[{\"id\": 0, \"symbol\": \"in\", \"name\": \"Main Input\", \"channels\": 2, \"is_main\": true}]")
+        assert !plain.is_empty()
+        assert !plain.contains("blood_dsp_v1_gui_file")
+        assert !plain.contains("blood_dsp_v1_gui_take_file_request")
+
+        // 3. "file_types" in the manifest switches the native hosts on through the assets header.
+        let hdr = path_join(tmp, "blood_plugin_assets.h")
+        let emit_ok = try { emit_plugin_assets_header(hdr, probe_manifest)?; true } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert emit_ok
+        let hdr_txt = try { std.sys.Fs.read_text(hdr)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert hdr_txt.contains("#define BLOOD_PLUGIN_FILE_INPUT 1")
+        assert hdr_txt.contains("#define BLOOD_PLUGIN_FILE_TYPES \"wav,wave\"")
+
+        // 4. A manifest without "file_types" leaves both out.
+        let hdr2 = path_join(tmp, "plain_assets.h")
+        let emit2_ok = try { emit_plugin_assets_header(hdr2, path_join(sdk, "examples/reverberb/plugin.json"))?; true } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert emit2_ok
+        let hdr2_txt = try { std.sys.Fs.read_text(hdr2)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert !hdr2_txt.is_empty()
+        assert !hdr2_txt.contains("BLOOD_PLUGIN_FILE_INPUT")
+        assert !hdr2_txt.contains("BLOOD_PLUGIN_FILE_TYPES")
+
+        test_cleanup_dir(tmp)
+    }
+}

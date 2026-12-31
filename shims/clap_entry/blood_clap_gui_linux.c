@@ -7,6 +7,7 @@
 #include "blood_clap_gui_linux.h"
 #include "blood_dsp_v1.h"
 #include "blood_ui_linux.h"
+#include "blood_ui_file_linux.h"
 #ifdef BLOOD_PLUGIN_HW_MIDI
 #include "blood_midi_hw_linux.h"
 #endif
@@ -78,6 +79,10 @@ struct BloodClapGuiLinux {
 #ifdef BLOOD_PLUGIN_HW_MIDI
     BloodMidiHwLinux     *hw_midi;
     uint64_t              last_hw_tick_ms;
+#endif
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    BloodLinuxXdnd        xdnd;
+    BloodLinuxFileDialog  file_dialog;
 #endif
 };
 
@@ -276,6 +281,55 @@ static void gui_linux_tick_hw_midi(BloodClapGuiLinux *g) {
             }
         }
     }
+}
+#endif
+
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+/* Every file route (drop, dialog) ends here. Decoding happens inside the plugin's hook, on this
+ * editor thread, never on the audio thread. */
+static bool gui_deliver_file_path(BloodClapGuiLinux *g, const char *path, const char *via) {
+    gui_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int rc = blood_ui_file_deliver_path(g->shared_handle, path, via);
+    gui_snapshot_params_locked(g, g->post_param_vals);
+    gui_drain_midi_locked(g);
+    gui_unlock(g);
+    gui_emit_param_diffs(g, false, 0u);
+    return rc == BLOOD_FILE_ACCEPTED;
+}
+
+static bool gui_deliver_uri_list(BloodClapGuiLinux *g, const char *data, size_t len) {
+    gui_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int rc = blood_ui_file_deliver_uri_list(g->shared_handle, data, len, "drop");
+    gui_snapshot_params_locked(g, g->post_param_vals);
+    gui_drain_midi_locked(g);
+    gui_unlock(g);
+    gui_emit_param_diffs(g, false, 0u);
+    return rc == BLOOD_FILE_ACCEPTED;
+}
+
+/* Once per frame: answers an open-dialog request and collects the helper's result. */
+static bool gui_tick_file_input(BloodClapGuiLinux *g) {
+    bool changed = false;
+    blood_linux_xdnd_tick(&g->xdnd);
+    gui_lock(g);
+    gui_snapshot_params_locked(g, g->pre_param_vals);
+    int req = blood_ui_file_poll_request(g->shared_handle);
+    gui_snapshot_params_locked(g, g->post_param_vals);
+    gui_unlock(g);
+    if (req == 2) {
+        gui_emit_param_diffs(g, false, 0u);
+        changed = true;
+    } else if (req == 1) {
+        blood_linux_file_dialog_start(&g->file_dialog, g->plugin_name, (unsigned long)g->win);
+    }
+    char picked[4096];
+    if (blood_linux_file_dialog_poll(&g->file_dialog, picked, sizeof(picked)) > 0) {
+        gui_deliver_file_path(g, picked, "dialog");
+        changed = true;
+    }
+    return changed;
 }
 #endif
 
@@ -511,7 +565,28 @@ static void *linux_gui_loop(void *arg) {
                 if (g->dragging) gui_emit_param_diffs(g, true, UINT32_MAX);
                 need_paint = true;
             }
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+            else if (ev.type == ClientMessage) {
+                blood_linux_xdnd_client_message(
+                    &g->xdnd, &ev.xclient,
+                    atomic_load_explicit(&g->cur_w, memory_order_acquire),
+                    atomic_load_explicit(&g->cur_h, memory_order_acquire)
+                );
+            } else if (ev.type == SelectionNotify) {
+                unsigned char *uris = NULL;
+                unsigned long uris_len = 0ul;
+                if (blood_linux_xdnd_selection_notify(&g->xdnd, &ev.xselection, &uris, &uris_len)) {
+                    bool ok = uris && gui_deliver_uri_list(g, (const char *)uris, (size_t)uris_len);
+                    if (uris) XFree(uris);
+                    blood_linux_xdnd_finish(&g->xdnd, ok);
+                    need_paint = true;
+                }
+            }
+#endif
         }
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+        if (gui_tick_file_input(g)) need_paint = true;
+#endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
         gui_linux_tick_hw_midi(g);
 #endif
@@ -520,6 +595,9 @@ static void *linux_gui_loop(void *arg) {
         nanosleep(&ts, NULL);
     }
     gui_end_all_gestures(g);
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    blood_linux_xdnd_shutdown(&g->xdnd);
+#endif
     return NULL;
 }
 
@@ -595,6 +673,9 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
     g->cmds = (BloodDrawCmdV1 *)calloc(LINUX_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1));
     g->segs = (BloodPathSegV1 *)calloc(LINUX_GUI_MAX_SEGS, sizeof(BloodPathSegV1));
     g->text = (uint8_t *)calloc(LINUX_GUI_MAX_TEXT, 1);
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    blood_linux_file_dialog_init(&g->file_dialog);
+#endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
     g->hw_midi = blood_midi_hw_linux_create(g->plugin_name);
     g->last_hw_tick_ms = gui_linux_now_ms();
@@ -621,6 +702,9 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
         g->thread_started = false;
     }
     gui_end_all_gestures(g);
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    blood_linux_file_dialog_cancel(&g->file_dialog);
+#endif
     blood_linux_a11y_destroy(g);
     if (g->back_surf) { cairo_surface_destroy(g->back_surf); g->back_surf = NULL; }
     if (g->xlib_surf) { cairo_surface_destroy(g->xlib_surf); g->xlib_surf = NULL; }
@@ -710,6 +794,9 @@ bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *g, unsigned long parent_
     g->xlib_surf = cairo_xlib_surface_create(g->dpy, g->win, vis, (int)cw, (int)ch);
     g->back_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)g->logical_w, (int)g->logical_h);
     XMapWindow(g->dpy, g->win);
+#ifdef BLOOD_PLUGIN_FILE_INPUT
+    blood_linux_xdnd_init(&g->xdnd, g->dpy, g->win);
+#endif
     XFlush(g->dpy);
 
     atomic_store_explicit(&g->running, true, memory_order_release);

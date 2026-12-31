@@ -1,0 +1,342 @@
+namespace example.file_probe
+
+// File Probe: the smallest plugin that takes a file and a sidechain (4->2 effect, pure Blood,
+// `caps: []`). It exists to demonstrate and test two framework paths on every platform:
+//
+//   - File input. Drop a WAV on the editor, or press LOAD for the host's open dialog. The host
+//     reads the file and calls `gui_file(name, bytes)`; the plugin decodes it with
+//     `blood_dsp_core.audiofile`, resamples it to the session rate and publishes it to the audio
+//     side through a wait-free snapshot channel. Hosts whose editor and audio do not share
+//     memory (the web target) call `gui_file` on both instances, so the hook reads no editor state.
+//   - Sidechain. `process_stereo_sc` receives the second input bus; its envelope ducks the clip.
+//
+// The clip loops while PLAY is on and is mixed over the input.
+
+pub const PARAM_PLAY: u32  = 0u32
+pub const PARAM_LEVEL: u32 = 1u32
+pub const PARAM_DUCK: u32  = 2u32
+pub const PARAM_COUNT: u32 = 3u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+/// Longest clip kept, in seconds at the session rate.
+pub const MAX_SECONDS: f64 = 30.0
+/// Columns of the waveform overview the editor draws.
+pub const OVERVIEW_COLUMNS: u64 = 96u64
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    let n = blood_dsp_params.spec.UnitKind.None
+    if id == PARAM_PLAY { return blood_dsp_params.spec.ParamSpec.stepped(0u32, "play", "Play", "Clip", 0.0, 1.0, 1.0, n) }
+    if id == PARAM_LEVEL { return blood_dsp_params.spec.ParamSpec.linear(1u32, "level", "Level", "Clip", 0.0, 1.0, 0.8, n) }
+    blood_dsp_params.spec.ParamSpec.linear(2u32, "duck", "Sidechain Duck", "Clip", 0.0, 1.0, 0.0, n)
+}
+
+/// A decoded clip at the session rate. Both sides always have the same length.
+pub struct Clip {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+/// What the editor shows about the last accepted file.
+@derive(Copy)
+pub struct FileInfo {
+    pub frames: u64          // at the session rate
+    pub source_rate: u32
+    pub source_channels: u32
+    pub source_bits: u32
+    pub accepted: u32
+    pub rejected: u32
+}
+
+// Status word (audio -> editor): bits 0-15 playhead (0..65535 of the clip), 16-23 sidechain
+// level, bit 24 clip loaded, bit 25 playing.
+pub fn status_playhead(st: u64) -> f32 { (st & 65535u64).to_f32() / 65535.0f32 }
+pub fn status_sidechain(st: u64) -> f32 { ((st >> 16u64) & 255u64).to_f32() / 255.0f32 }
+pub fn status_loaded(st: u64) -> bool { ((st >> 24u64) & 1u64) != 0u64 }
+pub fn status_playing(st: u64) -> bool { ((st >> 25u64) & 1u64) != 0u64 }
+
+pub linear struct FileProbeShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    /// The session sample rate in hertz, written by the audio side in `prepare`.
+    pub rate: std.sync.Shared<std.sync.Atomic<u64>>
+    pub clip_tx: blood_dsp_core.rt_sync.SnapshotWriter<Clip>
+    pub ui: Vec<example.file_probe.ui.FileProbeUiState>
+    pub file_name: str
+    pub info: FileInfo
+    pub overview: Vec<f32>
+    pub want_dialog: bool
+}
+
+pub linear struct FileProbeAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub rate: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub clip_rx: blood_dsp_core.rt_sync.SnapshotReader<Clip>
+    pub last_gen: u64
+    pub sample_rate: f64
+    pub clip: Clip
+    pub pos: u64
+    pub play: bool
+    pub level: f32
+    pub duck: f32
+    pub sc_env: f32
+    pub sc_decay: f32
+    pub poll: u32
+}
+
+pub fn create_pair() -> (FileProbeShared, FileProbeAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = param_spec_of(i)
+        let norm = blood_dsp_params.spec.normalize_plain(spec, spec.default_plain).to_f32()
+        store.set_normalized_from(i.to_u64(), norm, .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let rate = std.sync.Shared.new(std.sync.Atomic.new(48000u64))
+    let (tx, rx) = blood_dsp_core.rt_sync.snapshot_channel<Clip>(Clip { left: Vec.new<f32>(), right: Vec.new<f32>() })
+    let sh = FileProbeShared {
+        store: std.sync.Shared.share(st)
+        status: std.sync.Shared.share(status)
+        rate: std.sync.Shared.share(rate)
+        clip_tx: move tx
+        ui: Vec.new<example.file_probe.ui.FileProbeUiState>()
+        file_name: ""
+        info: FileInfo { frames: 0u64, source_rate: 0u32, source_channels: 0u32, source_bits: 0u32, accepted: 0u32, rejected: 0u32 }
+        overview: Vec.filled<f32>(OVERVIEW_COLUMNS, 0.0f32)
+        want_dialog: false
+    }
+    let au = FileProbeAudio {
+        store: .Some(move st)
+        status: .Some(move status)
+        rate: .Some(move rate)
+        clip_rx: move rx
+        last_gen: 0u64
+        sample_rate: 48000.0
+        clip: Clip { left: Vec.new<f32>(), right: Vec.new<f32>() }
+        pos: 0u64
+        play: true
+        level: 0.8f32
+        duck: 0.0f32
+        sc_env: 0.0f32
+        sc_decay: 0.9995f32
+        poll: 0u32
+    }
+    (move sh, move au)
+}
+
+pub fn FileProbeAudio.empty_sentinel() -> FileProbeAudio {
+    FileProbeAudio {
+        store: .None
+        status: .None
+        rate: .None
+        clip_rx: blood_dsp_core.rt_sync.SnapshotReader.empty<Clip>()
+        last_gen: 0u64
+        sample_rate: 48000.0
+        clip: Clip { left: Vec.new<f32>(), right: Vec.new<f32>() }
+        pos: 0u64
+        play: false
+        level: 0.0f32
+        duck: 0.0f32
+        sc_env: 0.0f32
+        sc_decay: 0.9995f32
+        poll: 0u32
+    }
+}
+
+pub fn FileProbeShared.destroy(move s: FileProbeShared) {
+    let FileProbeShared { store, status, rate, clip_tx, ui, file_name: _, info: _, overview, want_dialog: _ } = move s
+    store.release()
+    status.release()
+    rate.release()
+    clip_tx.destroy_off_rt()
+    let _ = move ui
+    let _ = move overview
+}
+
+pub fn FileProbeAudio.destroy(move a: FileProbeAudio) {
+    let FileProbeAudio {
+        store, status, rate, clip_rx, last_gen: _, sample_rate: _, clip, pos: _, play: _, level: _, duck: _,
+        sc_env: _, sc_decay: _, poll: _
+    } = move a
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move status { .Some(s) => s.release(), .None => {} }
+    match move rate { .Some(s) => s.release(), .None => {} }
+    clip_rx.close_off_rt()
+    let _ = move clip
+}
+
+pub fn FileProbeAudio.prepare(mut a: FileProbeAudio, sample_rate: f64, _max_block: u32) {
+    a.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    a.sc_decay = std.f64.exp(-1.0 / (0.08 * a.sample_rate)).to_f32()
+    match a.rate {
+        .Some(r) => { std.sync.Shared.with(r, { x => x.store(std.f64.round(a.sample_rate).to_u64(), std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+pub fn FileProbeAudio.reset(mut a: FileProbeAudio) {
+    a.pos = 0u64
+    a.sc_env = 0.0f32
+}
+
+pub fn FileProbeAudio.set_param(mut a: FileProbeAudio, id: u32, plain: f64) {
+    if id == PARAM_PLAY {
+        a.play = plain >= 0.5
+    } else if id == PARAM_LEVEL {
+        a.level = blood_dsp_core.math.clamp_f64(plain, 0.0, 1.0).to_f32()
+    } else if id == PARAM_DUCK {
+        a.duck = blood_dsp_core.math.clamp_f64(plain, 0.0, 1.0).to_f32()
+    }
+}
+
+/// Adopts a newly published clip, if any. The previous clip is released here: one free on the
+/// audio thread per load, which a product would hand back to the control side instead.
+priv fn FileProbeAudio.adopt_clip(mut a: FileProbeAudio) {
+    match a.clip_rx.take_if_new() {
+        .Some(c) => {
+            a.clip = move c
+            a.pos = 0u64
+        }
+        .None => {}
+    }
+}
+
+priv fn FileProbeAudio.publish_status(a: FileProbeAudio) {
+    let n = a.clip.left.len()
+    let head = if n > 0u64 { (a.pos * 65535u64) / n } else { 0u64 }
+    let sc = blood_dsp_core.math.clamp_f32(a.sc_env, 0.0f32, 1.0f32)
+    let st = (head & 65535u64)
+        | (std.f32.round(sc * 255.0f32).to_u64() << 16u64)
+        | ((if n > 0u64 { 1u64 } else { 0u64 }) << 24u64)
+        | ((if a.play && n > 0u64 { 1u64 } else { 0u64 }) << 25u64)
+    match a.status {
+        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+/// The input passes through; the clip loops over it, ducked by the sidechain's envelope.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn FileProbeAudio.process_stereo_sc(mut a: FileProbeAudio, in_l: f32, in_r: f32, sc_l: f32, sc_r: f32) -> (f32, f32) {
+    if a.poll == 0u32 {
+        a.poll = 256u32
+        if a.clip_rx.has_update() { a.adopt_clip() }
+        a.publish_status()
+    }
+    a.poll = a.poll - 1u32
+
+    let sc_abs = std.f32.abs(sc_l) + std.f32.abs(sc_r)
+    let peak = if sc_abs > 2.0f32 { 1.0f32 } else { sc_abs * 0.5f32 }
+    a.sc_env = if peak > a.sc_env { peak } else { blood_dsp_core.math.flush_denormal_f32(a.sc_env * a.sc_decay) }
+
+    let cl = 0.0f32
+    let cr = 0.0f32
+    let n = a.clip.left.len()
+    if a.play && n > 0u64 {
+        if a.pos >= n { a.pos = 0u64 }
+        let g = a.level * (1.0f32 - a.duck * blood_dsp_core.math.clamp_f32(a.sc_env * 2.0f32, 0.0f32, 1.0f32))
+        cl = a.clip.left[a.pos] * g
+        cr = a.clip.right[a.pos] * g
+        a.pos = a.pos + 1u64
+    }
+    (blood_dsp_core.math.safe_output_f32(in_l + cl, 4.0f32), blood_dsp_core.math.safe_output_f32(in_r + cr, 4.0f32))
+}
+
+/// Hosts that give no sidechain bus at all (and entries generated without one) call this.
+pub fn FileProbeAudio.process_stereo(mut a: FileProbeAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    a.process_stereo_sc(in_l, in_r, 0.0f32, 0.0f32)
+}
+
+// ============================================================================
+// File input
+// ============================================================================
+
+/// A dropped or chosen file. Decodes WAV, resamples to the session rate, cuts to MAX_SECONDS and
+/// publishes the clip to the audio side. Returns false (and counts a rejection) for anything else.
+pub fn FileProbeShared.gui_file(mut s: FileProbeShared, name: str, bytes: [u8]) -> bool {
+    let rate = std.sync.Shared.with(s.rate, { x => x.load(std.sync.Ordering.Relaxed) }).to_f64()
+    let max_frames = (rate * MAX_SECONDS).to_u64()
+    let info = match blood_dsp_core.audiofile.probe_wav(bytes) {
+        .Some(i) => i
+        .None => { s.info.rejected = s.info.rejected + 1u32; return false }
+    }
+    let audio = match blood_dsp_core.audiofile.decode_wav_at(bytes, rate, max_frames) {
+        .Some(a) => move a
+        .None => { s.info.rejected = s.info.rejected + 1u32; return false }
+    }
+    let frames = audio.frames()
+    if frames == 0u64 { s.info.rejected = s.info.rejected + 1u32; return false }
+
+    // Peak per overview column, for the editor.
+    let c = 0u64
+    while c < OVERVIEW_COLUMNS {
+        let from = (c * frames) / OVERVIEW_COLUMNS
+        let to = ((c + 1u64) * frames) / OVERVIEW_COLUMNS
+        let pk = 0.0f32
+        let i = from
+        while i < to {
+            let v = std.f32.abs(audio.left[i])
+            let w = std.f32.abs(audio.right[i])
+            if v > pk { pk = v }
+            if w > pk { pk = w }
+            i = i + 1u64
+        }
+        s.overview[c] = if pk > 1.0f32 { 1.0f32 } else { pk }
+        c = c + 1u64
+    }
+
+    let blood_dsp_core.audiofile.StereoAudio { sample_rate: _, source_channels: _, left, right } = move audio
+    if !s.clip_tx.publish(Clip { left: move left, right: move right }) {
+        s.info.rejected = s.info.rejected + 1u32
+        return false
+    }
+    s.file_name = name.clone()
+    s.info.frames = frames
+    s.info.source_rate = info.sample_rate
+    s.info.source_channels = info.channels
+    s.info.source_bits = info.bits
+    s.info.accepted = s.info.accepted + 1u32
+    true
+}
+
+/// True once after the editor's LOAD button was pressed: the host then shows its open dialog.
+pub fn FileProbeShared.gui_take_file_request(mut s: FileProbeShared) -> bool {
+    let want = s.want_dialog
+    s.want_dialog = false
+    want
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn FileProbeShared.get_param_plain(s: FileProbeShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let spec = param_spec_of(id)
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_dsp_params.spec.denormalize_norm(spec, norm.to_f64()))
+}
+
+pub fn FileProbeShared.gui_build_canvas(mut s: FileProbeShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(example.file_probe.ui.FileProbeUiState.new()) }
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    s.ui[0].build_canvas(s.store, st, s.file_name, s.info, s.overview.view_of())
+}
+
+pub fn FileProbeShared.gui_pointer(mut s: FileProbeShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { s.ui.push(example.file_probe.ui.FileProbeUiState.new()) }
+    if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
+    if s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers) { s.want_dialog = true }
+}
+
+pub fn FileProbeShared.pack_rt_status(s: FileProbeShared) -> (u64, u32) {
+    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
+    (st, 0u32)
+}
+
+pub fn FileProbeShared.apply_rt_status(s: FileProbeShared, status: u64) {
+    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
+}
