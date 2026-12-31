@@ -20,7 +20,7 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$userHome = if ($HOME) { $HOME } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { "C:\ProgramData" }
+$userHome = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($HOME) { $HOME } else { "C:\ProgramData" }
 if (-not $Version) { $Version = if ($env:BLOOD_DSP_REF) { $env:BLOOD_DSP_REF } else { "main" } }
 if (-not $Repo)    { $Repo    = if ($env:BLOOD_DSP_REPO) { $env:BLOOD_DSP_REPO } else { "HelgeSverre/blood-dsp" } }
 if (-not $HomeDir) { $HomeDir = if ($env:BLOOD_DSP_HOME) { $env:BLOOD_DSP_HOME } else { Join-Path $userHome ".blood-dsp" } }
