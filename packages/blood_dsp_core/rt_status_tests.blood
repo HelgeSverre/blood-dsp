@@ -1,0 +1,133 @@
+namespace blood_dsp_core.rt_status.tests
+
+test "rt_status_layout_hands_out_fields_in_order_and_refuses_more_than_58_bits" {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    let a = l.bits(6u8)
+    let b = l.bits(8u8)
+    let c = l.flag()
+    assert a.shift == 0u8 && a.bits == 6u8
+    assert b.shift == 6u8 && b.bits == 8u8
+    assert c.shift == 14u8 && c.bits == 1u8
+    assert l.used() == 15u8 && l.ok()
+    let d = l.bits(32u8)
+    assert d.shift == 15u8 && l.used() == 47u8 && l.ok()
+    // 12 more would need 59 bits: an empty field comes back and the layout says so.
+    let e = l.bits(12u8)
+    assert e.bits == 0u8 && !l.ok() && l.used() == 47u8
+    // An empty field reads as zero and ignores writes.
+    let w = blood_dsp_core.rt_status.put_uint(123u64, e, 99u64)
+    assert w == 123u64 && blood_dsp_core.rt_status.get_uint(w, e) == 0u64
+}
+
+test "rt_status_fields_round_trip_saturate_and_leave_their_neighbours_alone" {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    let level = l.bits(6u8)
+    let step = l.bits(5u8)
+    let frozen = l.flag()
+    let err = l.bits(8u8)
+    let w = 0u64
+    w = blood_dsp_core.rt_status.put_unit(w, level, 0.5f32)
+    w = blood_dsp_core.rt_status.put_uint(w, step, 17u64)
+    w = blood_dsp_core.rt_status.put_flag(w, frozen, true)
+    w = blood_dsp_core.rt_status.put_range(w, err, -0.25, -1.0, 1.0)
+    assert blood_dsp_core.rt_status.get_uint(w, step) == 17u64
+    assert blood_dsp_core.rt_status.get_flag(w, frozen)
+    assert std.f32.abs(blood_dsp_core.rt_status.get_unit(w, level) - 0.5f32) < 0.01f32
+    assert std.f64.abs(blood_dsp_core.rt_status.get_range(w, err, -1.0, 1.0) + 0.25) < 0.005
+    // Out of range saturates; overwriting one field keeps the others.
+    w = blood_dsp_core.rt_status.put_uint(w, step, 999u64)
+    assert blood_dsp_core.rt_status.get_uint(w, step) == 31u64
+    w = blood_dsp_core.rt_status.put_unit(w, level, 7.0f32)
+    assert blood_dsp_core.rt_status.get_uint(w, level) == 63u64
+    w = blood_dsp_core.rt_status.put_unit(w, level, -3.0f32)
+    assert blood_dsp_core.rt_status.get_uint(w, level) == 0u64
+    w = blood_dsp_core.rt_status.put_flag(w, frozen, false)
+    assert !blood_dsp_core.rt_status.get_flag(w, frozen)
+    assert blood_dsp_core.rt_status.get_uint(w, step) == 31u64
+    assert std.f64.abs(blood_dsp_core.rt_status.get_range(w, err, -1.0, 1.0) + 0.25) < 0.005
+    // Not-a-number writes the low end.
+    let nan = 0.0 / 0.0
+    assert blood_dsp_core.rt_status.get_uint(blood_dsp_core.rt_status.put_range(w, err, nan, -1.0, 1.0), err) == 0u64
+}
+
+test "rt_status_running_follows_the_heartbeat_and_not_the_fields" {
+    let (st, wr) = blood_dsp_core.rt_status.rt_status_pair()
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    // Nothing published: not running, nothing seen.
+    assert st.poll(dt) == 0u64 && !st.running() && !st.seen() && st.seq() == 0u64
+    // The same fields published again and again still count as running.
+    wr.publish(5u64)
+    assert st.poll(dt) == 5u64 && st.running() && st.seen() && st.seq() == 1u64
+    let i = 0u32
+    while i < 200u32 {
+        wr.publish(5u64)
+        assert st.poll(dt) == 5u64 && st.running()
+        i = i + 1u32
+    }
+    // Publishing stops: the word stays, and running ends after the hold (0.25 s = 15 frames).
+    let k = 0u32
+    while k < 14u32 { let _ = st.poll(dt); k = k + 1u32 }
+    assert st.running()
+    let _ = st.poll(dt)
+    let _ = st.poll(dt)
+    assert !st.running() && st.word() == 5u64 && st.seen()
+    // It wakes on the next publish. Fields above bit 57 are cut off, never the heartbeat.
+    wr.publish(0xFFFFFFFFFFFFFFFFu64)
+    assert st.poll(dt) == blood_dsp_core.rt_status.FIELD_MASK && st.running()
+    st.release(); wr.release()
+}
+
+test "rt_status_due_fires_once_per_period_and_a_detached_writer_is_harmless" {
+    let (st, wr) = blood_dsp_core.rt_status.rt_status_pair()
+    let fired = 0u32
+    let i = 0u32
+    while i < 1024u32 {
+        if wr.due(1u32) { fired = fired + 1u32 }
+        i = i + 1u32
+    }
+    assert fired == 4u32
+    assert wr.due(512u32)
+    let lone = blood_dsp_core.rt_status.RtStatusWriter.detached()
+    lone.publish(9u64)
+    assert st.poll(0.0f32) == 0u64
+    st.release(); wr.release(); lone.release()
+}
+
+test "rt_status_crosses_to_another_instance_with_its_heartbeat" {
+    // The web host: the audio instance's word is copied into the editor instance.
+    let (audio_side, wr) = blood_dsp_core.rt_status.rt_status_pair()
+    let (editor_side, unused) = blood_dsp_core.rt_status.rt_status_pair()
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    wr.publish(42u64)
+    editor_side.accept(audio_side.wire())
+    assert editor_side.poll(dt) == 42u64 && editor_side.running()
+    // The same word copied again is no heartbeat step: the editor sees the audio stop.
+    let i = 0u32
+    while i < 20u32 {
+        editor_side.accept(audio_side.wire())
+        let _ = editor_side.poll(dt)
+        i = i + 1u32
+    }
+    assert !editor_side.running() && editor_side.word() == 42u64
+    wr.publish(42u64)
+    editor_side.accept(audio_side.wire())
+    let _ = editor_side.poll(dt)
+    assert editor_side.running()
+    audio_side.release(); wr.release(); editor_side.release(); unused.release()
+}
+
+test "rt_status_counter_wraps_and_the_wire_heartbeat_is_readable" {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    let n = l.bits(8u8)
+    assert blood_dsp_core.rt_status.get_uint(blood_dsp_core.rt_status.put_counter(0u64, n, 255u64), n) == 255u64
+    assert blood_dsp_core.rt_status.get_uint(blood_dsp_core.rt_status.put_counter(0u64, n, 256u64), n) == 0u64
+    assert blood_dsp_core.rt_status.get_uint(blood_dsp_core.rt_status.put_counter(0u64, n, 259u64), n) == 3u64
+    let (st, wr) = blood_dsp_core.rt_status.rt_status_pair()
+    assert blood_dsp_core.rt_status.wire_beat(st.wire()) == 0u64
+    wr.publish(1u64)
+    let b1 = blood_dsp_core.rt_status.wire_beat(st.wire())
+    wr.publish(1u64)
+    assert b1 == 1u64 && blood_dsp_core.rt_status.wire_beat(st.wire()) == 2u64
+    assert blood_dsp_core.rt_status.wire_beat(blood_dsp_core.rt_status.wire_word(9u64, 17u64)) == 17u64
+    st.release(); wr.release()
+}

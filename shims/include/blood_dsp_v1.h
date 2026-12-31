@@ -231,6 +231,28 @@ extern int32_t  blood_dsp_v1_param_format(uint64_t shared_handle, uint32_t param
 extern int32_t  blood_dsp_v1_param_parse(uint64_t shared_handle, uint32_t param_id, const char *text, double *out_val);
 extern uint32_t blood_dsp_v1_latency_samples(uint64_t shared_handle);
 extern uint32_t blood_dsp_v1_tail_samples(uint64_t shared_handle);
+
+/*
+ * State serial (every entry exports it).
+ *
+ * A counter that changes whenever state outside the parameters changes: a loaded sample, an
+ * edited pattern, a patch. Parameters never move it; they are reported on their own.
+ *
+ *   - 0, always: the plugin's state is its parameters and nothing else.
+ *   - BLOOD_STATE_SERIAL_UNKNOWN: the plugin has other state but does not count its changes.
+ *   - anything else: compare with the value read before. A different value means the state changed.
+ *
+ * Hosts use it twice. Split-memory hosts (web) copy the editor instance's state to the audio
+ * instance only when it moved; for "unknown" they save and compare the state instead. CLAP and
+ * VST3 adapters tell the host the project has unsaved changes (`clap_host_state.mark_dirty`,
+ * `IComponentHandler2::setDirty`); a serial read right after a state load is the new baseline,
+ * so opening a project does not mark it modified. Read on the main thread only.
+ *
+ * In Blood: a `state_rev: blood_dsp_params.state.StateRev` field and `StateCell<T>` fields on
+ * the Shared struct, summed by `blood-dsp gen-entry`.
+ */
+#define BLOOD_STATE_SERIAL_UNKNOWN 0xFFFFFFFFu
+extern uint32_t blood_dsp_v1_state_serial(uint64_t shared_handle);
 extern int32_t  blood_dsp_v1_state_save(uint64_t shared_handle, const BloodStreamV1 *stream, uint32_t context);
 extern int32_t  blood_dsp_v1_state_load(const BloodInstanceHandlesV1 *handles, const BloodStreamV1 *stream, uint32_t context);
 

@@ -262,10 +262,12 @@ priv fn rest_builds(mut s: example.rack.RackShared, n: u32) -> bool {
     all
 }
 
-/// Builds until the editor skips its frames without building them (`still` has run up).
+/// Frames until the gate rests again after a change: the changed build, up to four turns of the
+/// display latches, `SETTLE_BUILDS` identical builds, and a few rested frames (well short of an
+/// audit, so that the callers can count builds with the frame counter).
 priv fn settle(mut s: example.rack.RackShared) {
     let i = 0u32
-    while i < 2u32 * example.rack.ui.REST_BUILDS + 4u32 {
+    while i < 16u32 {
         let _ = s.gui_build_canvas()
         i = i + 1u32
     }
@@ -274,13 +276,14 @@ priv fn settle(mut s: example.rack.RackShared) {
 test "ui_editor_at_rest_is_not_rebuilt_and_every_input_wakes_it" {
     let (shared, audio) = example.rack.create_pair()
     assert shared.gui_build_canvas()
-    // the first unchanged frames are still built (hover and display latches play out) ...
-    assert rest_builds(mut shared, example.rack.ui.REST_BUILDS)
+    // the first unchanged frames are still built (the gate wants identical builds in a row) ...
+    let settle_builds = blood_dsp_ui.frame.SETTLE_BUILDS.to_u32()
+    assert rest_builds(mut shared, settle_builds)
     let built = shared.ui[0].frame
-    assert built == example.rack.ui.REST_BUILDS + 1u32
+    assert built == settle_builds + 1u32 && shared.gate.rested_total == 0u64
     // ... after that a frame costs nothing: the frame counter stands still, the answer is false
     assert rest_builds(mut shared, 10u32)
-    assert shared.ui[0].frame == built
+    assert shared.ui[0].frame == built && shared.gate.rested_total == 10u64
     assert shared.ui[0].canvas.cmds.len() > 1500u64            // the last picture is still there
 
     // a parameter set through the store (host automation) is drawn on the very next frame
@@ -354,6 +357,31 @@ test "ui_editor_at_rest_is_not_rebuilt_and_every_input_wakes_it" {
     audio.end_block(4800u32)
     assert shared.gui_build_canvas()
     assert shared.ui[0].frame == fr2 + 1u32
+    // live displays take fresh data in turns: after one build some are still behind, and the
+    // gate is kept building until the last one has caught up, whatever those builds show
+    let pos = shared.traces.with({ tb => tb.pos() })
+    assert shared.ui[0].wants_next_frame(shared.patch, shared.last_telem, pos)
+    let _ = shared.gui_build_canvas()
+    let _ = shared.gui_build_canvas()
+    assert shared.ui[0].frame == fr2 + 3u32
+
+    // a mount made through the plugin (not the pointer) touches the gate
+    settle(mut shared)
+    assert !shared.ui[0].wants_next_frame(shared.patch, shared.last_telem, pos)
+    let fr3 = shared.ui[0].frame
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == fr3
+    assert shared.patch.eject(example.rack.tables.M_AR)
+    assert shared.mount(example.rack.tables.M_AR, .None).is_some()
+    assert shared.gui_build_canvas()
+
+    // Three seconds at rest with live displays: the gate's audits (every 30th rested frame is
+    // built anyway) find the picture they expect, so every input of the frame is declared.
+    let rested = shared.gate.rested_total
+    let fr4 = shared.ui[0].frame
+    i = 0u32
+    while i < 180u32 { let _ = shared.gui_build_canvas(); i = i + 1u32 }
+    assert shared.gate.missed_inputs == 0u32
+    assert shared.gate.rested_total > rested + 140u64 && shared.ui[0].frame < fr4 + 40u32
     audio.destroy()
     shared.destroy()
 }
@@ -368,11 +396,13 @@ test "ui_animations_and_bridge_telemetry_keep_the_editor_awake" {
     let j = example.rack.layout.output_center(out_of("ar.saw"), origin_of(shared.patch, "ar"))
     click(mut shared, j.x, j.y)
     assert shared.ui[0].pending == out_of("ar.saw").to_i32()
+    let rested0 = shared.gate.rested_total
     let n = 0u32
     while n < 30u32 {
         assert shared.gui_build_canvas()
         n = n + 1u32
     }
+    assert shared.gate.rested_total == rested0
     // Escape puts the cable away and the editor comes to rest again
     let _ = shared.gui_key(blood_dsp_ui.canvas.KEY_ESCAPE, 0u32, 0u32)
     assert shared.ui[0].pending < 0i32
@@ -406,6 +436,154 @@ test "ui_animations_and_bridge_telemetry_keep_the_editor_awake" {
     assert shared.apply_rt_blob(blob.view_of())
     let _ = shared.gui_build_canvas()
     assert shared.ui[0].frame == fr3 + 1u32
+    settle(mut shared)
+
+    // the open picker (its caret blinks with the frame counter) is built on every frame ...
+    let add = example.rack.layout.header_add_module()
+    click(mut shared, add.cx(), add.cy())
+    assert shared.ui[0].picker_open
+    let fr4 = shared.ui[0].frame
+    let rested1 = shared.gate.rested_total
+    n = 0u32
+    while n < 70u32 { let _ = shared.gui_build_canvas(); n = n + 1u32 }
+    assert shared.ui[0].frame == fr4 + 70u32 && shared.gate.rested_total == rested1
+    let _ = shared.gui_key(blood_dsp_ui.canvas.KEY_ESCAPE, 0u32, 0u32)
+    assert !shared.ui[0].picker_open
+    settle(mut shared)
+    // ... and so is a knob drag for as long as the button is held
+    let k = example.rack.layout.knob(ctl_of("ar.tune"), origin_of(shared.patch, "ar"))
+    shared.gui_pointer(DOWN, k.cx, k.cy, 0.0f32, 0u32)
+    let fr5 = shared.ui[0].frame
+    n = 0u32
+    while n < 20u32 { let _ = shared.gui_build_canvas(); n = n + 1u32 }
+    assert shared.ui[0].frame == fr5 + 20u32
+    shared.gui_pointer(UP, k.cx, k.cy, 0.0f32, 0u32)
+    settle(mut shared)
+    let fr6 = shared.ui[0].frame
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == fr6
+    assert shared.gate.missed_inputs == 0u32 && shared.gate.rested_total > rested1
+    audio.destroy()
+    shared.destroy()
+}
+
+// ── State serial (`blood_dsp_v1_state_serial`) ────────────────────────────────────────────────
+
+test "state_serial_moves_on_patch_edits_and_state_loads_only" {
+    let (shared, audio) = example.rack.create_pair()
+    let _ = shared.gui_build_canvas()
+    let s0 = shared.state_serial()
+    assert s0 != blood_dsp_params.state.STATE_SERIAL_UNKNOWN
+    // frames, pointer moves and parameters do not move it: parameters are reported on their own
+    shared.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 300.0f32, 200.0f32, 0.0f32, 0u32)
+    let _ = shared.gui_build_canvas()
+    assert shared.set_param_plain(param_of("ar.tune"), 5.0)
+    let k = example.rack.layout.knob(ctl_of("ar.tune"), origin_of(shared.patch, "ar"))
+    shared.gui_pointer(DOWN, k.cx, k.cy, 0.0f32, 0u32)
+    shared.gui_pointer(DRAG, k.cx, k.cy - 20.0f32, 0.0f32, 0u32)
+    shared.gui_pointer(UP, k.cx, k.cy - 20.0f32, 0.0f32, 0u32)
+    assert plain(shared, param_of("ar.tune")) != 5.0
+    assert shared.state_serial() == s0
+
+    // a cable added and removed with the pointer
+    let saw = example.rack.layout.output_center(out_of("ar.saw"), origin_of(shared.patch, "ar"))
+    let inl = example.rack.layout.input_center(in_of("dr.probe"), origin_of(shared.patch, "dr"))
+    let n_cables = shared.patch.cables.len()
+    click(mut shared, saw.x, saw.y)
+    assert shared.state_serial() == s0                 // a pending cable is not a cable yet
+    click(mut shared, inl.x, inl.y)
+    assert shared.patch.cables.len() == n_cables + 1u64
+    let s1 = shared.state_serial()
+    assert s1 != s0
+    click(mut shared, inl.x, inl.y)
+    assert shared.patch.cables.len() == n_cables
+    let s2 = shared.state_serial()
+    assert s2 != s1 && s2 != s0
+
+    // a module ejected with its tab and mounted again
+    let ej = example.rack.layout.eject_rect(example.rack.tables.M_AR, origin_of(shared.patch, "ar"))
+    click(mut shared, ej.cx(), ej.cy())
+    assert !shared.patch.is_mounted(example.rack.tables.M_AR)
+    let s3 = shared.state_serial()
+    assert s3 != s2
+    assert shared.mount(example.rack.tables.M_AR, .None).is_some()
+    let s4 = shared.state_serial()
+    assert s4 != s3
+
+    // per-patch settings: SLACK, CABLES and the keyboard octave change without a patch revision
+    let rev = shared.patch.rev
+    let slack = example.rack.layout.header_knob(2u64)
+    shared.gui_pointer(DOWN, slack.cx, slack.cy, 0.0f32, 0u32)
+    shared.gui_pointer(DRAG, slack.cx, slack.cy + 35.0f32, 0.0f32, 0u32)
+    shared.gui_pointer(UP, slack.cx, slack.cy + 35.0f32, 0.0f32, 0u32)
+    let s5 = shared.state_serial()
+    assert shared.patch.slack == 50.0f32 && s5 != s4
+    let cables = example.rack.layout.header_knob(1u64)
+    shared.gui_pointer(DOWN, cables.cx, cables.cy, 0.0f32, 0u32)
+    shared.gui_pointer(DRAG, cables.cx, cables.cy + 35.0f32, 0.0f32, 0u32)
+    shared.gui_pointer(UP, cables.cx, cables.cy + 35.0f32, 0.0f32, 0u32)
+    let s6 = shared.state_serial()
+    assert s6 != s5
+    let up = example.rack.layout.octave_button(true)
+    click(mut shared, up.cx(), up.cy())
+    let s7 = shared.state_serial()
+    assert shared.patch.kbd_octave == 1i32 && s7 != s6
+    assert shared.patch.rev == rev
+
+    // a state load moves it, also when the loaded state equals the current one
+    let state = example.rack.encode_state_payload(shared)
+    assert example.rack.decode_state_payload(mut shared, state.view_of())
+    let s8 = shared.state_serial()
+    assert s8 != s7
+    // a rejected load leaves it alone
+    let junk: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    assert !example.rack.decode_state_payload(mut shared, junk)
+    assert shared.state_serial() == s8
+    audio.destroy()
+    shared.destroy()
+}
+
+test "state_serial_stands_still_while_telemetry_moves_the_random_seq_register" {
+    let (shared, audio) = example.rack.create_pair()
+    let mu = example.rack.tables.M_MU
+    if !shared.patch.is_mounted(mu) { assert shared.mount(mu, .None).is_some() }
+    let _ = shared.gui_build_canvas()
+    let s0 = shared.state_serial()
+    let bits0 = shared.patch.mu_bits
+
+    // telemetry of the current plan reports another register: the patch's copy follows it
+    let t = shared.last_telem
+    t.plan_serial = shared.patch.rev
+    t.disp[mu * 4u64] = 4660.0f32
+    shared.last_telem = t
+    let blob = Vec.with_capacity<u8>(1100u64)
+    shared.pack_rt_blob(mut blob)
+    assert shared.apply_rt_blob(blob.view_of())
+    assert shared.patch.mu_bits == 4660u16 && shared.patch.mu_bits != bits0
+    assert shared.state_serial() == s0
+    // ... and the editor draws it: the frame gate sees the blob
+    settle(mut shared)
+    let fr = shared.ui[0].frame
+    shared.last_telem.disp[mu * 4u64] = 22136.0f32
+    shared.pack_rt_blob(mut blob)
+    assert shared.apply_rt_blob(blob.view_of())
+    let _ = shared.gui_build_canvas()
+    assert shared.patch.mu_bits == 22136u16 && shared.ui[0].frame == fr + 1u32
+    assert shared.state_serial() == s0
+
+    // the same through the audio thread: a running sequencer publishes its register
+    assert shared.set_param_plain(example.rack.tables.P_RUN, 1.0)
+    let seen = shared.telem_seq
+    let block = 0u32
+    while block < 40u32 {
+        audio.begin_block()
+        let i = 0u32
+        while i < 4800u32 { let _ = audio.tick(); i = i + 1u32 }
+        audio.end_block(4800u32)
+        let _ = shared.gui_build_canvas()
+        block = block + 1u32
+    }
+    assert shared.telem_seq > seen
+    assert shared.state_serial() == s0 && shared.gate.missed_inputs == 0u32
     audio.destroy()
     shared.destroy()
 }

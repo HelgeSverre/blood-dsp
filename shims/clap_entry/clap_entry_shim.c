@@ -323,6 +323,12 @@ typedef struct BloodClapPlugin {
      * back to the audio thread, where `clap_host_tail.changed` belongs. */
     uint32_t                        cached_tail;
     const clap_host_tail_t         *host_tail;
+    /* State serial (`blood_dsp_v1_state_serial`), main thread only: when it moves, state outside
+     * the parameters changed and the host is told the project has unsaved changes. The first
+     * value read, and the first after a state load, is the baseline and tells the host nothing. */
+    const clap_host_state_t        *host_state;
+    uint32_t                        seen_state_serial;
+    bool                            state_serial_known;
     uint32_t                        seen_latency;       /* main thread: last value compared */
     uint32_t                        rt_watch_period;    /* frames per second of the active config */
     uint32_t                        rt_watch_frames;    /* audio thread only */
@@ -1336,6 +1342,7 @@ static bool CLAP_ABI ext_state_load(const clap_plugin_t *pl, const clap_istream_
     int32_t trap = SHIM_TRAP_CODE();
     blood_inst_unlock(p);
     if (trap != 0 || rc != BLOOD_OK) return false;
+    p->state_serial_known = false; /* a loaded state is the new baseline, not an unsaved change */
 #ifdef BLOOD_CLAP_HAS_NATIVE_GUI
     clear_gui_param_echo_guards(p);
 #endif
@@ -1660,6 +1667,7 @@ static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
         p->host_thread_pool =
             (const clap_host_thread_pool_t *)p->host->get_extension(p->host, CLAP_EXT_THREAD_POOL);
         p->host_tail = (const clap_host_tail_t *)p->host->get_extension(p->host, CLAP_EXT_TAIL);
+        p->host_state = (const clap_host_state_t *)p->host->get_extension(p->host, CLAP_EXT_STATE);
         const clap_host_event_registry_t *her =
             (const clap_host_event_registry_t *)p->host->get_extension(p->host, CLAP_EXT_EVENT_REGISTRY);
         if (her && her->query) {
@@ -1820,10 +1828,27 @@ static inline void shim_rt_watch_tick(BloodClapPlugin *p, uint32_t frames, bool 
     }
 }
 
+/* Main thread: tells the host the state has unsaved changes when the plugin's state serial moved. */
+static void shim_main_check_state_dirty(BloodClapPlugin *p) {
+    blood_inst_lock(p);
+    uint32_t serial = blood_dsp_v1_state_serial(p->handles.shared_handle);
+    blood_inst_unlock(p);
+    if (SHIM_TRAP_CODE() != 0 || serial == BLOOD_STATE_SERIAL_UNKNOWN) return;
+    if (!p->state_serial_known) {
+        p->state_serial_known = true;
+        p->seen_state_serial = serial;
+        return;
+    }
+    if (serial == p->seen_state_serial) return;
+    p->seen_state_serial = serial;
+    if (p->host_state && p->host_state->mark_dirty) p->host_state->mark_dirty(p->host);
+}
+
 /* Main thread (`on_main_thread`): compares what the plugin reports now with what the host knows. */
 static void shim_main_check_latency_tail(BloodClapPlugin *p) {
     if (BLOOD_ATOMIC_XCHG_INT(&p->rt_watch_pending, 0) == 0) return;
     if (BLOOD_ATOMIC_LOAD(&p->fault_latched) != 0) return;
+    shim_main_check_state_dirty(p);
     if (p->state != SHIM_ACTIVE && p->state != SHIM_PROCESSING) return; /* `activate` reports it */
     blood_inst_lock(p);
     uint32_t lat = blood_dsp_v1_latency_samples(p->handles.shared_handle);

@@ -263,6 +263,13 @@ pub linear struct RackShared {
     /// `patch.rev` of the plan published last.
     pub plan_rev: u32
     pub patch: example.rack.patch.Patch
+    /// Skips building a frame when nothing it shows has changed (`gui_build_canvas`).
+    pub gate: blood_dsp_ui.frame.FrameGate
+    /// Steps with every telemetry snapshot taken over from the audio thread.
+    pub telem_seq: u64
+    /// Telemetry that came over the web bridge last: the status word and the hash of the blob.
+    pub rt_word: u64
+    pub rt_blob_hash: u64
     pub ui: Vec<example.rack.ui.RackUiState>
 }
 
@@ -318,6 +325,10 @@ pub fn create_pair() -> (RackShared, RackAudio) {
         plan_tx: move ptx
         plan_rev: rev
         patch: move patch
+        gate: blood_dsp_ui.frame.FrameGate.new()
+        telem_seq: 0u64
+        rt_word: 0u64
+        rt_blob_hash: 0u64
         ui: Vec.new<example.rack.ui.RackUiState>()
     }
     let audio_st = RackAudio {
@@ -335,7 +346,7 @@ pub fn create_pair() -> (RackShared, RackAudio) {
 }
 
 pub fn RackShared.destroy(move s: RackShared) {
-    let RackShared { store, param_table, traces, telem_key, telem_rx, last_telem: _, plan_key, plan_tx, plan_rev: _, patch, ui } = move s
+    let RackShared { store, param_table, traces, telem_key, telem_rx, last_telem: _, plan_key, plan_tx, plan_rev: _, patch, gate: _, telem_seq: _, rt_word: _, rt_blob_hash: _, ui } = move s
     let _ = telem_key
     let _ = plan_key
     let _ = move param_table
@@ -474,7 +485,7 @@ pub fn RackShared.publish_plan_if_changed(mut s: RackShared) -> bool {
 /// Mount (rack-system.md section 14.2): clears the trace rings of the type, then publishes the
 /// new plan. Returns the row the module went into, or `.None` when nothing changed.
 pub fn RackShared.mount(mut s: RackShared, ty: u64, target: Option<(u64, u64)>) -> Option<u64> {
-    s.touch_ui()
+    s.gate.touch()
     let row = s.patch.mount(ty, target)
     if row.is_some() {
         let t0 = example.rack.tables.MOD_TRACE0[ty].to_u64()
@@ -529,7 +540,7 @@ priv fn finite_f32_or(bits: u32, fallback: f32) -> f32 {
 /// this build knows leaves the rest at their defaults; extra ones are ignored; `P_RUN` always
 /// resets to stopped. Corrupt payloads are rejected atomically without mutating state.
 pub fn decode_state_payload(mut s: RackShared, payload: [u8]) -> bool {
-    s.touch_ui()
+    s.gate.touch()
     if blood_dsp_params.state.is_bdpb_payload(payload) {
         match blood_dsp_params.state.decode_params_and_blob(payload) {
             .Some(decoded) => {
@@ -581,6 +592,7 @@ pub fn decode_state_payload(mut s: RackShared, payload: [u8]) -> bool {
     true
 }
 
+@overflow(wrap)
 pub fn RackShared.poll_telemetry(mut s: RackShared) -> bool {
     let updated = false
     let latest = s.last_telem
@@ -590,6 +602,7 @@ pub fn RackShared.poll_telemetry(mut s: RackShared) -> bool {
     })
     if updated {
         s.last_telem = latest
+        s.telem_seq = s.telem_seq + 1u64
         // RANDOM SEQ's register is patch data: keep the patch's copy equal to the running one, so
         // a save stores what the lamps show. Only telemetry of the current plan counts (after a
         // patch load the audio thread may still report the previous register for a block).
@@ -620,6 +633,26 @@ priv fn patch_signature(p: example.rack.patch.Patch) -> u64 {
     h * 0x100000001B3u64 + p.cables.len()
 }
 
+/// The state serial (`blood_dsp_v1_state_serial`): moves when the patch, the state outside the
+/// parameters, was edited by the user or loaded. It is derived from the patch instead of counted:
+/// `rev` steps on every edit of slots and cables, `epoch` on every load, and the per-patch
+/// settings are folded in by value, so no way of changing the patch can forget to report it.
+/// `mu_bits` is left out on purpose: RANDOM SEQ's register follows the running sequencer
+/// (`poll_telemetry`, `apply_rt_blob`), and a serial that moved with it would mark the project
+/// modified and copy the state across the web bridge for as long as the sequencer runs.
+/// Parameters do not move it either; hosts hear about those one by one.
+@overflow(wrap)
+pub fn RackShared.state_serial(s: RackShared) -> u32 {
+    let p = s.patch
+    let h = p.rev.to_u64() | (p.epoch.to_u64() << 32u64)
+    h = (h ^ (h >> 29u64)) * 0x100000001B3u64 + p.cable_opacity.to_bits().to_u64()
+    h = (h ^ (h >> 29u64)) * 0x100000001B3u64 + p.slack.to_bits().to_u64()
+    h = (h ^ (h >> 29u64)) * 0x100000001B3u64 + (p.kbd_octave + 8i32).to_u64()
+    h = (h ^ (h >> 29u64)) * 0x100000001B3u64 + p.seed.to_u64()
+    // never the value that means "not counted"
+    blood_dsp_params.state.serial_add(((h ^ (h >> 32u64)) & 0xFFFF_FFFFu64).to_u32(), 0u32)
+}
+
 @overflow(wrap)
 priv fn bytes_hash(data: [u8]) -> u64 {
     let h = 0xCBF29CE484222325u64
@@ -631,26 +664,27 @@ priv fn bytes_hash(data: [u8]) -> u64 {
     h
 }
 
-/// The editor's picture may have changed in a way the build's inputs do not show.
-priv fn RackShared.touch_ui(mut s: RackShared) {
-    if s.ui.len() > 0u64 { s.ui[0].dirty = true }
-}
-
 /// Builds the frame; false when it equals the last one. An editor at rest (no input, the same
-/// parameter values, patch, telemetry and traces as the last build, nothing animating) is not
-/// rebuilt at all: the answer is false without drawing a single command.
+/// parameter values, patch, telemetry and traces as the last builds, nothing animating) is not
+/// rebuilt at all: the gate answers false before a single command is drawn.
 pub fn RackShared.gui_build_canvas(mut s: RackShared) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
-    let fresh = s.poll_telemetry()
-    // read before the build: a change that lands while it runs is seen by the next frame
-    let gen = std.sync.Shared.with(s.store, { st => st.generation() })
+    let _ = s.poll_telemetry()
+    // What the frame shows. Read before the build: a change that lands while it runs is seen by
+    // the next frame. Pointer, key, mount and state load reach the gate through `touch`.
     let pos = std.sync.Shared.with(s.traces, { tb => tb.pos() })
-    let sig = patch_signature(s.patch)
-    if !fresh && s.ui[0].can_rest(gen, sig, pos) { return false }
-    if fresh { s.ui[0].dirty = true }
-    let changed = s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
-    s.ui[0].note_built(changed, gen, sig, pos)
-    changed
+    s.gate.watch_store(s.store)
+    s.gate.watch(patch_signature(s.patch))
+    s.gate.watch(pos)
+    s.gate.watch(s.telem_seq)
+    s.gate.watch(s.rt_word)
+    s.gate.watch(s.rt_blob_hash)
+    if s.gate.can_rest(blood_dsp_core.rt_status.FRAME_SEC) { return false }
+    let _ = s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
+    // The next frame differs by time alone while something moves with the frame counter or a
+    // display has yet to take over the newest data.
+    s.gate.animate(s.ui[0].wants_next_frame(s.patch, s.last_telem, pos))
+    s.gate.finish_hash(s.ui[0].last_hash)
 }
 
 /// A module the picker just mounted (rack-system.md section 14.2): its trace rings still hold
@@ -685,7 +719,7 @@ pub fn RackShared.gui_pointer(
     if s.ui[0].canvas.cmds.len() == 0u64 {
         let _ = s.ui[0].build_canvas(s.store, s.patch, s.last_telem, s.traces)
     }
-    s.ui[0].dirty = true
+    s.gate.touch()
     s.ui[0].handle_pointer(s.store, mut s.patch, kind, x, y, delta, modifiers)
     s.clear_traces_of_mounted()
     let _ = s.publish_plan_if_changed()
@@ -698,7 +732,7 @@ pub fn RackShared.gui_key(
     modifiers: u32,
 ) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.rack.ui.RackUiState.new()) }
-    s.ui[0].dirty = true
+    s.gate.touch()
     let used = s.ui[0].handle_key(s.store, mut s.patch, kind, codepoint, modifiers)
     s.clear_traces_of_mounted()
     let _ = s.publish_plan_if_changed()
@@ -736,10 +770,7 @@ pub fn RackShared.pack_rt_status(mut s: RackShared) -> (u64, u32) {
 }
 
 pub fn RackShared.apply_rt_status(mut s: RackShared, packed: u64) {
-    if s.ui.len() > 0u64 && s.ui[0].seen_rt_word != packed {
-        s.ui[0].seen_rt_word = packed
-        s.ui[0].dirty = true
-    }
+    s.rt_word = packed
     let pu = example.rack.tables.M_PU
     s.last_telem.disp[pu * 4u64] = (packed & 0x7Fu64).to_f32()
     s.last_telem.disp[pu * 4u64 + 1u64] = ((packed >> 7u64) & 1u64).to_f32()
@@ -804,13 +835,7 @@ pub fn RackShared.apply_rt_blob(mut s: RackShared, data: [u8]) -> bool {
     if disp_count > RT_BLOB_DISP_COUNT { return false }
     let expected_len = RT_BLOB_HEADER_BYTES + disp_count.to_u64() * 4u64
     if data.len() < expected_len { return false }
-    if s.ui.len() > 0u64 {
-        let h = bytes_hash(data)
-        if s.ui[0].seen_rt_blob != h {
-            s.ui[0].seen_rt_blob = h
-            s.ui[0].dirty = true
-        }
-    }
+    s.rt_blob_hash = bytes_hash(data)
 
     let flags = read_u32(data, 8u64)
     s.last_telem.run = (flags & 1u32) != 0u32

@@ -327,6 +327,84 @@ c.restore()
 
 `examples/reverberb` is a full editor built this way.
 
+### What the audio side tells the editor: the status word
+
+The audio side publishes one 64-bit word for the editor, a couple of hundred times a second: meter levels, a playhead, flags. It crosses every host the same way, including the web, where the editor and the audio processor are two instances that share no memory.
+
+Name the fields once. `Layout` hands them out in order, so two can never overlap:
+
+```blood
+pub struct StatusFields { pub level: blood_dsp_core.rt_status.Field, pub frozen: blood_dsp_core.rt_status.Field }
+
+pub fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields { level: l.bits(6u8), frozen: l.flag() }
+}
+```
+
+Keep the two ends in the plugin: `pub status: blood_dsp_core.rt_status.RtStatus` on the Shared struct and a `blood_dsp_core.rt_status.RtStatusWriter` on the Audio struct, both from `rt_status_pair()`.
+
+```blood
+// audio side, per sample or per block
+if a.status.due(1u32) {
+    let f = status_fields()
+    a.status.publish(blood_dsp_core.rt_status.put_flag(blood_dsp_core.rt_status.put_unit(0u64, f.level, a.level), f.frozen, a.frozen))
+}
+
+// editor, once per frame
+let w = s.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+let level = blood_dsp_core.rt_status.get_unit(w, status_fields().level)
+```
+
+- **`s.status.running()` says whether audio is being processed right now.** The framework keeps a heartbeat in the top six bits of the word, so a word that stands still is told apart from a stopped host. Use it to animate only while there is something to show. It stays true for 0.25 s after the last publish.
+- **58 bits are yours.** `put_uint`, `put_flag`, `put_unit` (0..1) and `put_range` (any range) write a field and saturate; `put_counter` wraps; `get_*` read it. A word that was never published is all zero: check `status.seen()` where zero is not a sensible reading. `Layout.ok()` is false when you asked for more than fit: assert it in a test.
+- **No hooks to write.** With the `status` field, `blood-dsp gen-entry` exports the word itself. `pack_rt_status` / `apply_rt_status` are still honoured for a plugin that needs all 64 bits.
+- **Use the RT blob instead** (`pack_rt_blob` / `apply_rt_blob`, up to 8192 bytes) for arrays, more than 58 bits or full-precision floats.
+
+### Not redrawing when nothing changed: the frame gate
+
+Hosts ask for a frame about 60 times a second. Building the whole command list each time just to find it equal to the last one is wasted work. Add `pub gate: blood_dsp_ui.frame.FrameGate` to the Shared struct and tell it what a frame depends on:
+
+```blood
+pub fn MyShared.gui_build_canvas(mut s: MyShared) -> bool {
+    let st = s.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    s.gate.watch_status(s.status)    // the status word, and whether audio is running
+    s.gate.watch_store(s.store)      // the parameters
+    if s.gate.can_rest(blood_dsp_core.rt_status.FRAME_SEC) { return false }
+    s.gate.animate(s.status.running())   // this frame depends on time
+    s.ui[0].draw(s.store, st)
+    s.gate.finish(s.ui[0].canvas)
+}
+```
+
+- **`watch(value)`** for every other number the frame reads (a counter, a hash of shared data), **`touch()`** when something changed that no watched number shows (call it in `gui_pointer`, and in `gui_key` when the key was used), **`animate(on)`** while the picture depends on time (a running animation, a meter falling back until it arrives), **`wake_for(sec)`** for something that lasts a fixed time (a toast, a blink).
+- **A rested frame runs nothing after `can_rest`.** A timer the editor counts in frames, or anything else with a side effect, must be declared with `animate` or done before `can_rest`.
+- **`apply_rt_blob` returns true only when the blob changed what is shown.** The entry touches the gate on true, and the web host delivers the same blob about 60 times a second.
+- **The generated entry also touches the gate** on every pointer, key, file, state-load and new RT-blob event it delivers.
+- **A stale frame cannot last.** The gate rests only after three identical builds in a row, and every 30th rested frame is built anyway. If that one differs, an input was not declared: `gate.missed_inputs` counts it and the gate stops resting for the session. Assert `missed_inputs == 0` in your editor tests.
+
+### State that is not a parameter
+
+Patterns, samples and patches are state no parameter holds. The framework needs to know when they change: the web host copies the editor's state to the audio instance then, and CLAP and VST3 hosts are told the project has unsaved changes (so the user is asked to save).
+
+Hold such state in a `StateCell`. It can be read freely and written only through `edit` or `set`, which count the change, so there is nothing to remember:
+
+```blood
+pub patterns: blood_dsp_params.state.StateCell<Vec<Pattern>>
+
+s.patterns.edit({ mut p => p[i].steps[step] = on })
+let n = s.patterns.read({ p => p.len() })
+// a write-back that runs on every pointer event: count it only when it changed something
+s.mutes.update({ mut m => if m == new_mutes { false } else { m = new_mutes; true } })
+```
+
+- **For state that cannot live in a cell** (it is tangled with parameters, or written in a hundred places), add `pub state_rev: blood_dsp_params.state.StateRev` and call `s.state_rev.bump()` after each change. The generated entry bumps it for you after a state load and an accepted file. A plugin can also derive the serial from revisions it already keeps: define `Shared.state_serial()` and return `serial_of_hash(...)`.
+- **`blood-dsp gen-entry` sums the cells and `state_rev`** into `blood_dsp_v1_state_serial`. A plugin with no state codec of its own always reports 0: its state is its parameters.
+- **Do not count what the audio side writes for display** (a playhead, a meter). The serial is for what the user changed and what a load replaced.
+- **A plugin with its own codec and neither field reports "unknown".** It keeps working: the web host then saves and compares the whole state after each interaction, and native hosts get no notification.
+
+`blood-dsp gen-entry` prints what it found (`status=field, gate=field, state=fields`), so a misspelt field name shows up there.
+
 ### Latency and tail that change while running
 
 A plugin reports its latency and tail through `Shared.latency_samples` / `Shared.tail_samples` (an atomic field the audio side writes, or a method). When a parameter changes them at run time (a look-ahead switch, a delay's feedback), nothing else is needed: every format adapter notices and tells the host in the way that format requires.
@@ -416,7 +494,6 @@ Rules for the hooks:
 - A file is at most `BLOOD_FILE_MAX_BYTES` (256 MiB). The hosts check the extension against `file_types` before they read the file; `"*"` accepts everything.
 - Without `file_types` nothing is compiled into the native hosts, and plugins that do not define `gui_file` export nothing new.
 - The hooks are generated by `blood-dsp gen-entry` as `blood_dsp_v1_gui_file` and `blood_dsp_v1_gui_take_file_request`. A hand-written entry exports them itself (see `shims/include/blood_dsp_ui_v1.h`).
-- **A plugin that keeps large state outside its parameters should define `Shared.state_serial(s) -> u32`:** a counter it moves whenever that state changes (Biopsy moves it when a file is taken or a state with a specimen is restored). On the web the editor instance's state is copied to the audio instance after an interaction. With the counter the host saves and sends the state only when it moved, so dragging a knob never re-sends a sample. Without it the host saves and compares the whole state: once per frame at most, every 100 ms during a drag for states up to 64 KiB, and after the pointer is released for larger ones. `gen-entry` emits it as `blood_dsp_v1_state_serial`.
 
 `blood_dsp_core.audiofile` decodes WAV without allocation surprises: PCM 8/16/24/32-bit, float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`, mono or the first two channels of more, capped at the frame count you pass. `decode_wav_at(bytes, sample_rate, max_frames)` also resamples to the session rate with a windowed-sinc filter. Malformed input returns `.None`.
 

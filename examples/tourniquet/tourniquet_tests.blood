@@ -325,13 +325,14 @@ test "tourniquet_output_stays_bounded_and_the_status_word_reports_the_meters" {
     au.set_param(tourniquet.PARAM_MAKEUP, 0.0)
     au.reset()
     let _ = hold(mut au, 0.5f32, 48000u64)
-    let st = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
+    let st = sh.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    assert sh.status.running()
     assert std.f32.abs(tourniquet.status_in_db(st) + 6.02f32) < 0.3f32
     assert std.f32.abs(tourniquet.status_gr_db(st) - 8.98f32) < 0.1f32
     assert std.f32.abs(tourniquet.status_out_db(st) + 15.0f32) < 0.3f32
     assert !tourniquet.status_external(st)
-    let (packed, _hint) = sh.pack_rt_status()
-    assert packed == st
+    // The word that travels to a split-memory editor is these fields plus the heartbeat.
+    assert (sh.status.wire() & blood_dsp_core.rt_status.FIELD_MASK) == st && sh.status.wire() != st
     sh.destroy()
     au.destroy()
 }
@@ -364,6 +365,204 @@ test "tourniquet_editor_draws_and_its_controls_set_parameters" {
     assert tourniquet.ui.gauge_pos(6.0f32) < tourniquet.ui.gauge_pos(12.0f32)
     assert std.f32.abs(tourniquet.ui.gauge_pos(20.0f32) - 1.0f32) < 0.0001f32
     assert tourniquet.ui.gauge_pos(40.0f32) <= 1.0f32
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+/// Runs `n` editor frames and returns how many of them reported a changed picture.
+priv fn frames(mut sh: tourniquet.TourniquetShared, n: u32) -> u32 {
+    let changed = 0u32
+    let i = 0u32
+    while i < n {
+        if sh.gui_build_canvas() { changed = changed + 1u32 }
+        i = i + 1u32
+    }
+    changed
+}
+
+/// Runs editor frames until one is answered without building. Returns the frames it took.
+priv fn frames_until_rest(mut sh: tourniquet.TourniquetShared, limit: u32) -> u32 {
+    let n = 0u32
+    while n < limit {
+        let before = sh.gate.rested_total
+        let _ = sh.gui_build_canvas()
+        if sh.gate.rested_total > before { return n }
+        n = n + 1u32
+    }
+    limit
+}
+
+/// One display frame of audio at 48 kHz: 800 samples at a constant level.
+priv fn audio_frame(mut au: tourniquet.TourniquetAudio, level: f32) {
+    let _ = hold(mut au, level, 800u64)
+}
+
+test "tourniquet_status_fields_are_named_and_round_trip_from_audio_to_editor" {
+    // The layout: 35 of the 58 bits, in order, none overlapping.
+    let f = tourniquet.status_fields()
+    assert f.in_peak.shift == 0u8 && f.out_peak.shift == 8u8 && f.det_peak.shift == 16u8
+    assert f.gr.shift == 24u8 && f.gr.bits == 10u8 && f.external.shift == 34u8 && f.external.bits == 1u8
+    // A word that was never written reads as silence.
+    assert tourniquet.status_in_db(0u64) == -60.0f32 && tourniquet.status_out_db(0u64) == -60.0f32
+    assert tourniquet.status_det_db(0u64) == -60.0f32 && tourniquet.status_gr_db(0u64) == 0.0f32
+    assert !tourniquet.status_external(0u64)
+    // Packed by hand: peaks to a quarter of a dB, reduction to 0.05 dB, each field on its own.
+    let w = tourniquet.status_word(0.5, 0.1, 0.25, 8.98, true)
+    assert std.f32.abs(tourniquet.status_in_db(w) + 6.02f32) < 0.13f32
+    assert std.f32.abs(tourniquet.status_out_db(w) + 20.0f32) < 0.13f32
+    assert std.f32.abs(tourniquet.status_det_db(w) + 12.04f32) < 0.13f32
+    assert std.f32.abs(tourniquet.status_gr_db(w) - 9.0f32) < 0.03f32
+    assert tourniquet.status_external(w)
+    // Out of range saturates instead of spilling into the next field.
+    let hot = tourniquet.status_word(8.0, 0.0, 0.0, 99.0, false)
+    assert tourniquet.status_in_db(hot) == 0.0f32 && tourniquet.status_out_db(hot) == -60.0f32
+    assert std.f32.abs(tourniquet.status_gr_db(hot) - 51.15f32) < 0.001f32 && !tourniquet.status_external(hot)
+
+    // Published on the audio side, read in the editor: external sidechain ducking a quiet signal.
+    let (sh, au) = make(-18.0, 4.0)
+    au.set_param(tourniquet.PARAM_SC_SOURCE, 1.0)
+    au.reset()
+    assert sh.status.poll(blood_dsp_core.rt_status.FRAME_SEC) == 0u64 && !sh.status.running() && !sh.status.seen()
+    let _ = hold_sc(mut au, 0.05f32, 0.5f32, 48000u64)
+    let st = sh.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    assert sh.status.running() && sh.status.seen()
+    assert std.f32.abs(tourniquet.status_in_db(st) + 26.02f32) < 0.3f32
+    assert std.f32.abs(tourniquet.status_det_db(st) + 6.02f32) < 0.3f32
+    assert std.f32.abs(tourniquet.status_gr_db(st) - 8.98f32) < 0.1f32
+    assert std.f32.abs(tourniquet.status_out_db(st) + 35.0f32) < 0.3f32
+    assert tourniquet.status_external(st)
+
+    // The web host: the word is copied from the audio instance into another instance's editor.
+    let (editor, unused) = tourniquet.create_pair()
+    editor.status.accept(sh.status.wire())
+    assert editor.status.poll(blood_dsp_core.rt_status.FRAME_SEC) == st && editor.status.running()
+    // A detached writer (the sentinel left behind after a trap) publishes nowhere.
+    let lone = tourniquet.TourniquetAudio.empty_sentinel()
+    lone.status.publish(st)
+    assert editor.status.poll(blood_dsp_core.rt_status.FRAME_SEC) == st
+    lone.destroy()
+    editor.destroy()
+    unused.destroy()
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_editor_rests_without_audio_and_wakes_on_param_pointer_and_status" {
+    let (sh, au) = tourniquet.create_pair()
+    // No audio, no input: the first frame is drawn, then nothing changes and the gate rests.
+    assert sh.gui_build_canvas()
+    assert frames(mut sh, 20u32) == 0u32
+    assert sh.gate.rested_total > 10u64
+    assert sh.ui[0].head == 0u64 && !sh.status.running()
+
+    // A parameter change through the store (host automation) is drawn, then it rests again.
+    std.sync.Shared.with(sh.store, { st => st.set_normalized_from(tourniquet.PARAM_RATIO.to_u64(), 0.9f32, .DawAutomation) })
+    assert sh.gui_build_canvas()
+    assert frames_until_rest(mut sh, 10u32) < 10u32
+
+    // A pointer event: hovering a dial lights its value.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 163.0f32, 467.0f32, 0.0f32, 0u32)
+    assert sh.gui_build_canvas()
+    assert frames_until_rest(mut sh, 10u32) < 10u32
+    // A pointer event that changes nothing is built once and found unchanged.
+    let rested = sh.gate.rested_total
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 164.0f32, 467.0f32, 0.0f32, 0u32)
+    assert !sh.gui_build_canvas() && sh.gate.rested_total == rested
+
+    // A new status word: 9 dB of reduction on a -6 dB signal.
+    sh.status.accept(blood_dsp_core.rt_status.wire_word(tourniquet.status_word(0.5, 0.2, 0.5, 9.0, false), 1u64))
+    assert sh.gui_build_canvas()
+    assert sh.status.running() && sh.ui[0].head == 1u64
+    assert sh.ui[0].needle > 4.0f32 && sh.ui[0].in_s > -7.0f32
+    // One word, then nothing: the heartbeat stands still, so the paper runs out the hold
+    // (0.25 s), stops, and the needle and the columns fall back to rest. Then the editor rests.
+    let took = frames_until_rest(mut sh, 200u32)
+    assert took > 15u32 && took < 90u32
+    assert !sh.status.running()
+    assert sh.ui[0].head >= 14u64 && sh.ui[0].head <= 17u64
+    assert sh.ui[0].needle == 0.0f32 && sh.ui[0].in_s == -60.0f32 && sh.ui[0].out_s == -60.0f32
+    let head = sh.ui[0].head
+    assert frames(mut sh, 20u32) == 0u32 && sh.ui[0].head == head
+
+    // Nothing the frame reads went undeclared.
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_chart_scrolls_only_while_audio_runs_and_the_meters_fall_back_after" {
+    let (sh, au) = make(-18.0, 4.0)
+    assert sh.gui_build_canvas()
+    assert frames(mut sh, 10u32) == 0u32
+    // Audio runs: every frame is built, the paper advances one column a frame, the gauge reads.
+    let f = 0u32
+    while f < 30u32 {
+        audio_frame(mut au, 0.5f32)
+        let head = sh.ui[0].head
+        let _ = sh.gui_build_canvas()
+        assert sh.status.running() && sh.ui[0].head == head + 1u64
+        f = f + 1u32
+    }
+    assert std.f32.abs(sh.ui[0].needle - 8.98f32) < 0.2f32
+    assert std.f32.abs(sh.ui[0].in_s + 6.02f32) < 0.3f32
+    assert sh.gate.rested_total == 7u64
+    // Audio stops: the paper runs out the hold and stands still; the reading does not stay
+    // frozen on the gauge.
+    let took = frames_until_rest(mut sh, 200u32)
+    assert took > 15u32 && took < 90u32
+    assert !sh.status.running() && sh.ui[0].head >= 44u64 && sh.ui[0].head <= 47u64
+    assert sh.ui[0].needle == 0.0f32 && sh.ui[0].in_s == -60.0f32 && sh.ui[0].out_s == -60.0f32
+    assert !sh.ui[0].settling()
+    // The trace it drew is still on the paper.
+    assert sh.ui[0].hist_gr[29u64] > 8.0f32
+    let head = sh.ui[0].head
+    assert frames(mut sh, 20u32) == 0u32 && sh.ui[0].head == head
+
+    // Silence in, silence out: the word's fields do not move, only its heartbeat does. The
+    // paper still runs for as long as audio is processed, and stops when it stops.
+    au.reset()
+    let g = 0u32
+    while g < 40u32 {
+        audio_frame(mut au, 0.0f32)
+        let h = sh.ui[0].head
+        let _ = sh.gui_build_canvas()
+        if g > 0u32 { assert sh.status.running() && sh.ui[0].head == (h + 1u64) % tourniquet.ui.HISTORY }
+        g = g + 1u32
+    }
+    assert frames_until_rest(mut sh, 60u32) < 25u32
+    let stopped = sh.ui[0].head
+    assert frames(mut sh, 20u32) == 0u32 && sh.ui[0].head == stopped
+    // ... and starts again from rest on the same silent word.
+    let rested = sh.gate.rested_total
+    audio_frame(mut au, 0.0f32)
+    let _ = sh.gui_build_canvas()
+    assert sh.status.running() && sh.ui[0].head == (stopped + 1u64) % tourniquet.ui.HISTORY
+    assert sh.gate.rested_total == rested
+
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "tourniquet_editor_at_rest_passes_every_audit" {
+    let (sh, au) = tourniquet.create_pair()
+    // Ten seconds at 60 Hz with a pointer resting over a dial: only the audits are built.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 163.0f32, 467.0f32, 0.0f32, 0u32)
+    assert sh.gui_build_canvas()
+    assert frames(mut sh, 600u32) == 0u32
+    assert sh.gate.rested_total > 480u64 && sh.gate.missed_inputs == 0u32
+    // The same after audio has run and stopped.
+    let f = 0u32
+    while f < 20u32 {
+        audio_frame(mut au, 0.7f32)
+        let _ = sh.gui_build_canvas()
+        f = f + 1u32
+    }
+    assert frames_until_rest(mut sh, 200u32) < 90u32
+    let rested = sh.gate.rested_total
+    assert frames(mut sh, 600u32) == 0u32
+    assert sh.gate.rested_total > rested + 480u64 && sh.gate.missed_inputs == 0u32
     sh.destroy()
     au.destroy()
 }

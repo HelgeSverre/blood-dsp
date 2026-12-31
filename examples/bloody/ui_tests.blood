@@ -73,31 +73,32 @@ test "bloody_ui_canvas_idle_skip_and_tick_anim" {
     assert ui.last_hash == h0
 
     // With no audio the circulation stands still: the UI clock alone moves nothing
-    ui.tick_anim(0.05f32)
+    ui.tick_anim(0.05f32, false)
     assert ui.anim_artery_pos == 0.0f32 && ui.anim_heart_phase == 0.0f32
     assert !ui.build_canvas(store, telem)
     assert ui.last_hash == h0
 
-    // Telemetry of a running heart starts it; tick_anim then carries it between updates
+    // Telemetry of a beating heart places it; tick_anim carries it between updates for as long
+    // as the audio side is running
     let beat = example.bloody.params.BloodyTelemetry.empty()
     beat.heart_phase = 0.05f32
     beat.artery_pos = 0.20f32
     assert ui.build_canvas(store, beat)
-    assert ui.circulation_hold > 0.0f32
     let pos_before = ui.anim_artery_pos
     let hp_before = ui.anim_heart_phase
-    ui.tick_anim(0.05f32)
+    ui.tick_anim(0.05f32, true)
     assert ui.anim_artery_pos > pos_before
     assert ui.anim_heart_phase > hp_before
     assert ui.build_canvas(store, beat)
     assert_canvas_valid(ui.canvas)
     assert ui.last_hash != h0
-    // ... and it coasts to a stop once the telemetry stops moving
-    ui.tick_anim(0.25f32)
-    assert ui.circulation_hold == 0.0f32
-    let _ = ui.build_canvas(store, beat)
-    ui.tick_anim(0.05f32)
+    // ... and it stands still as soon as the audio side is not: the same telemetry moves nothing
+    let pos_stopped = ui.anim_artery_pos
+    let hp_stopped = ui.anim_heart_phase
+    ui.tick_anim(0.05f32, false)
+    assert ui.anim_artery_pos == pos_stopped && ui.anim_heart_phase == hp_stopped
     assert !ui.build_canvas(store, beat)
+    assert ui.timers_sec() == 0.0f32
 
     // Live audio telemetry drives angiogram & live output scope cleanly
     let live = example.bloody.params.BloodyTelemetry.empty()
@@ -114,66 +115,291 @@ test "bloody_ui_canvas_idle_skip_and_tick_anim" {
     }
     assert ui.build_canvas(store, live)
     assert_canvas_valid(ui.canvas)
-    assert ui.midi_blink_timer > 0.0f32
+    assert ui.midi_blink_timer > 0.0f32 && ui.timers_sec() == ui.midi_blink_timer
     // Steady live snapshot still skips idle redraws
     assert !ui.build_canvas(store, live)
     store.release()
 }
 
-priv fn idle_builds_all_skipped(mut s: example.bloody.BloodyShared, n: u32) -> bool {
-    let all = true
+/// Runs `n` editor frames and returns how many of them reported a changed picture.
+priv fn frames(mut s: example.bloody.BloodyShared, n: u32) -> u32 {
+    let changed = 0u32
     let i = 0u32
     while i < n {
-        if s.gui_build_canvas() { all = false }
+        if s.gui_build_canvas() { changed = changed + 1u32 }
         i = i + 1u32
     }
-    all
+    changed
 }
 
-test "bloody_editor_rests_when_idle_and_wakes_on_param_pointer_and_telemetry" {
+/// Runs editor frames until one is answered without building. Returns the frames it took.
+priv fn frames_until_rest(mut s: example.bloody.BloodyShared, limit: u32) -> u32 {
+    let n = 0u32
+    while n < limit {
+        let before = s.gate.rested_total
+        let _ = s.gui_build_canvas()
+        if s.gate.rested_total > before { return n }
+        n = n + 1u32
+    }
+    limit
+}
+
+/// One display frame of audio as the entry runs it: 800 samples, then the telemetry.
+priv fn audio_frame(mut a: example.bloody.BloodyAudio) {
+    let i = 0u32
+    while i < 800u32 { let _ = a.dsp.tick(); i = i + 1u32 }
+    a.publish_telemetry(800u32)
+}
+
+/// A status word as the audio side would publish it for a heart at `phase`.
+priv fn heart_word(phase: f32, artery: f32, midi: u32) -> u64 {
+    let t = example.bloody.params.BloodyTelemetry.empty()
+    t.heart_phase = phase
+    t.artery_pos = artery
+    t.midi_activity = midi
+    example.bloody.status_word(t)
+}
+
+test "bloody_status_fields_are_named_and_round_trip_from_audio_to_editor" {
+    // The layout: 49 of the 58 bits, in order.
+    let l = example.bloody.status_fields()
+    assert l.heart_phase.shift == 0u8 && l.heart_phase.bits == 10u8
+    assert l.heart_pulse.shift == 10u8 && l.artery_pos.shift == 18u8 && l.spo2.shift == 28u8
+    assert l.voices.shift == 36u8 && l.voices.bits == 5u8
+    assert l.midi.shift == 41u8 && l.midi.bits == 8u8
+
+    // Packed and unpacked: each field to its resolution, the rest of the telemetry untouched.
+    let t = example.bloody.params.BloodyTelemetry.empty()
+    t.heart_phase = 0.37f32
+    t.heart_pulse = 0.81f32
+    t.artery_pos = 0.66f32
+    t.spo2_live = 0.42f32
+    t.active_voices = 16u32
+    t.midi_activity = 0x1234u32
+    let base = example.bloody.params.BloodyTelemetry.empty()
+    base.keys_lo = 0xF0u64
+    base.peak_l = 0.5f32
+    base.scope[7] = 0.25f32
+    let back = example.bloody.telemetry_from_status(base, example.bloody.status_word(t))
+    assert std.f32.abs(back.heart_phase - 0.37f32) < 0.001f32
+    assert std.f32.abs(back.heart_pulse - 0.81f32) < 0.003f32
+    assert std.f32.abs(back.artery_pos - 0.66f32) < 0.001f32
+    assert std.f32.abs(back.spo2_live - 0.42f32) < 0.003f32
+    assert back.active_voices == 16u32
+    // The MIDI counter wraps in its eight bits instead of sticking at 255.
+    assert back.midi_activity == 0x34u32
+    assert back.keys_lo == 0xF0u64 && back.peak_l == 0.5f32 && back.scope[7] == 0.25f32
+    // Out of range saturates in its own field.
+    t.heart_phase = 3.0f32
+    t.active_voices = 99u32
+    let sat = example.bloody.telemetry_from_status(base, example.bloody.status_word(t))
+    assert sat.heart_phase == 1.0f32 && sat.active_voices == 31u32
+    assert std.f32.abs(sat.heart_pulse - 0.81f32) < 0.003f32
+
+    // Published by the audio side, read by the editor of the same instance (native hosts).
     let (s, a) = example.bloody.create_pair()
-    // No audio, no input: after the first frames every build reports "unchanged"
+    a.dsp.prepare(48000.0)
     assert s.gui_build_canvas()
+    // Nothing published yet: the telemetry keeps its defaults, not a zero word's SpO2 of 0.
+    assert !s.status.seen() && !s.status.running() && s.last_telem.spo2_live == 0.96f32
+    a.dsp.note_on(60i32, 0.8f32)
+    let f = 0u32
+    while f < 12u32 { audio_frame(mut a); f = f + 1u32 }
+    let now = a.dsp.telemetry()
     let _ = s.gui_build_canvas()
-    assert idle_builds_all_skipped(mut s, 10u32)
+    assert s.status.running() && s.status.seen()
+    assert s.last_telem.active_voices == 1u32 && now.active_voices == 1u32
+    assert std.f32.abs(s.last_telem.heart_phase - now.heart_phase) < 0.001f32
+    assert std.f32.abs(s.last_telem.artery_pos - now.artery_pos) < 0.001f32
+    assert std.f32.abs(s.last_telem.spo2_live - now.spo2_live) < 0.003f32
+    assert s.last_telem.midi_activity == (now.midi_activity & 0xFFu32)
+    // What does not fit the word came over the triple buffer.
+    assert s.telem_seq > 0u64 && s.last_telem.keys_hi == now.keys_hi && s.last_telem.keys_lo == now.keys_lo
+    assert (now.keys_lo | now.keys_hi) != 0u64
+
+    // The web host: only the word crosses, from the audio instance to another instance's editor.
+    let (web, web_audio) = example.bloody.create_pair()
+    assert web.gui_build_canvas()
+    web.status.accept(s.status.wire())
+    let _ = web.gui_build_canvas()
+    assert web.status.running() && web.telem_seq == 0u64
+    assert web.last_telem.heart_phase == s.last_telem.heart_phase
+    assert web.last_telem.artery_pos == s.last_telem.artery_pos
+    assert web.last_telem.spo2_live == s.last_telem.spo2_live
+    assert web.last_telem.active_voices == 1u32
+    assert web.last_telem.midi_activity == s.last_telem.midi_activity
+    assert web.last_telem.keys_lo == 0u64 && web.last_telem.keys_hi == 0u64
+    assert s.gate.missed_inputs == 0u32 && web.gate.missed_inputs == 0u32
+    web.destroy()
+    web_audio.destroy()
+    s.destroy()
+    a.destroy()
+}
+
+test "bloody_editor_rests_when_idle_and_wakes_on_param_pointer_and_status" {
+    let (s, a) = example.bloody.create_pair()
+    // No audio, no input: the first frame is drawn, then the gate rests
+    assert s.gui_build_canvas()
+    assert frames_until_rest(mut s, 10u32) < 10u32
+    assert frames(mut s, 10u32) == 0u32
+    assert s.gate.rested_total >= 10u64
     assert s.ui[0].anim_heart_phase == 0.0f32 && s.ui[0].anim_artery_pos == 0.0f32
 
     // A parameter change through the store repaints once, then rests again
     assert s.set_param_plain(example.bloody.params.P_FC, 20.0)
     assert s.gui_build_canvas()
-    assert idle_builds_all_skipped(mut s, 10u32)
+    assert frames_until_rest(mut s, 10u32) < 10u32
 
     // A pointer press on NEXT (preset 1) repaints, then rests again
     s.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 399.0f32, 54.0f32, 0.0f32, 0u32)
     s.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 399.0f32, 54.0f32, 0.0f32, 0u32)
     assert s.ui[0].cur_preset == 1u32
     assert s.gui_build_canvas()
-    let _ = s.gui_build_canvas()
-    assert idle_builds_all_skipped(mut s, 10u32)
+    assert frames_until_rest(mut s, 10u32) < 10u32
 
     // Hovering a dial is a picture change too
     s.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 664.0f32, 252.0f32, 0.0f32, 0u32)
     assert s.gui_build_canvas()
-    let _ = s.gui_build_canvas()
-    assert idle_builds_all_skipped(mut s, 10u32)
+    assert frames_until_rest(mut s, 10u32) < 10u32
+    assert frames(mut s, 10u32) == 0u32
 
-    // Audio status with a moving heart: the circulation animates while the status keeps coming
-    let t = example.bloody.params.BloodyTelemetry.empty()
+    // A new status word with a moving heart wakes it, and the heartbeat in it says "running":
+    // the circulation animates on every frame while the words keep coming
     let k = 1u32
     while k <= 20u32 {
-        t.heart_phase = k.to_f32() * 0.02f32
-        t.artery_pos = k.to_f32() * 0.003f32
-        s.last_telem = t
-        let (word, _) = s.pack_rt_status()
-        s.apply_rt_status(word)
+        s.status.accept(blood_dsp_core.rt_status.wire_word(heart_word(k.to_f32() * 0.02f32, k.to_f32() * 0.003f32, 0u32), k.to_u64()))
         assert s.gui_build_canvas()
+        assert s.status.running()
         k = k + 1u32
     }
-    // The status stops (audio off): it coasts for the hold time, then the editor rests
+    // The words stop (audio off): it coasts for the framework's hold (0.25 s), then stands
+    // still and the editor rests
+    let rested = s.gate.rested_total
     let coast = 0u32
     while coast < 40u32 && s.gui_build_canvas() { coast = coast + 1u32 }
-    assert coast >= 10u32 && coast <= 20u32
-    assert idle_builds_all_skipped(mut s, 10u32)
+    assert coast >= 13u32 && coast <= 16u32
+    assert !s.status.running()
+    assert frames_until_rest(mut s, 10u32) < 10u32
+    let hp = s.ui[0].anim_heart_phase
+    assert frames(mut s, 10u32) == 0u32 && s.ui[0].anim_heart_phase == hp
+    assert s.gate.rested_total > rested
+
+    // The same word again with a new heartbeat: nothing in the fields moved, but audio runs
+    s.status.accept(blood_dsp_core.rt_status.wire_word(heart_word(0.4f32, 0.06f32, 0u32), 33u64))
+    assert s.gui_build_canvas()
+    assert s.status.running() && s.ui[0].anim_heart_phase != hp
+
+    assert frames_until_rest(mut s, 40u32) < 30u32
+    assert s.gate.missed_inputs == 0u32
+    s.destroy()
+    a.destroy()
+}
+
+test "bloody_circulation_animates_only_while_audio_runs" {
+    let (s, a) = example.bloody.create_pair()
+    a.dsp.prepare(48000.0)
+    assert s.gui_build_canvas()
+    assert frames_until_rest(mut s, 10u32) < 10u32
+    // Audio runs with no note held: the heart beats and every frame is a new picture
+    let f = 0u32
+    while f < 30u32 {
+        audio_frame(mut a)
+        assert s.gui_build_canvas()
+        assert s.status.running()
+        f = f + 1u32
+    }
+    // Words that arrive less often than frames (large audio blocks, the web host's messages):
+    // the editor's own clock carries the heart between them, on every frame
+    let g = 0u32
+    while g < 24u32 {
+        if g % 4u32 == 0u32 { audio_frame(mut a) }
+        let before = s.ui[0].anim_artery_pos
+        assert s.gui_build_canvas()
+        assert s.status.running() && s.ui[0].anim_artery_pos != before
+        g = g + 1u32
+    }
+    let rested = s.gate.rested_total
+    // Audio stops: the hold runs out, the picture stands still, the editor rests
+    assert frames_until_rest(mut s, 40u32) <= 20u32
+    assert !s.status.running()
+    let hp = s.ui[0].anim_heart_phase
+    let ap = s.ui[0].anim_artery_pos
+    assert frames(mut s, 60u32) == 0u32
+    assert s.ui[0].anim_heart_phase == hp && s.ui[0].anim_artery_pos == ap
+    assert s.gate.rested_total > rested + 50u64
+    // ... and it starts again with the audio
+    audio_frame(mut a)
+    assert s.gui_build_canvas()
+    assert s.status.running()
+    assert s.gate.missed_inputs == 0u32
+    s.destroy()
+    a.destroy()
+}
+
+test "bloody_midi_lamp_and_undo_toast_keep_the_editor_awake_for_their_time" {
+    let (s, a) = example.bloody.create_pair()
+    assert s.gui_build_canvas()
+    assert frames_until_rest(mut s, 10u32) < 10u32
+
+    // Incoming MIDI (the counter in the status word steps): the lamp lights for 0.18 s, about
+    // eleven frames, and the frame that puts it out is drawn before the editor rests
+    s.status.accept(blood_dsp_core.rt_status.wire_word(heart_word(0.0f32, 0.0f32, 1u32), 1u64))
+    assert s.gui_build_canvas()
+    assert s.ui[0].midi_blink_timer > 0.0f32
+    let lit = 0u32
+    let n = 0u32
+    while n < 60u32 {
+        let _ = s.gui_build_canvas()
+        if s.ui[0].midi_blink_timer > 0.0f32 { lit = lit + 1u32 }
+        n = n + 1u32
+    }
+    assert lit >= 9u32 && lit <= 11u32
+    assert s.ui[0].midi_blink_timer == 0.0f32
+    assert frames(mut s, 10u32) == 0u32
+
+    // A dial move, then Cmd+Z: the toast shows for two seconds and is then cleared
+    let dx = 664.0f32
+    let dy = 252.0f32
+    s.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, dx, dy, 0.0f32, 0u32)
+    s.gui_pointer(blood_dsp_ui.canvas.PTR_DRAG, dx, dy - 35.0f32, 0.0f32, 0u32)
+    s.gui_pointer(blood_dsp_ui.canvas.PTR_UP, dx, dy - 35.0f32, 0.0f32, 0u32)
+    assert s.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, blood_dsp_ui.scene.MOD_CMD)
+    assert s.gui_build_canvas()
+    assert s.ui[0].undo_toast_timer > 1.9f32 && s.ui[0].last_status != ""
+    let rested = s.gate.rested_total
+    // One second in, the toast is still up and no frame was skipped
+    let _ = frames(mut s, 60u32)
+    assert s.ui[0].last_status != "" && s.gate.rested_total == rested
+    // After two seconds it is gone, the frame without it was drawn, and the editor rests
+    let _ = frames(mut s, 75u32)
+    assert s.ui[0].last_status == "" && s.ui[0].undo_toast_timer == 0.0f32
+    assert s.gate.rested_total > rested
+    assert frames(mut s, 10u32) == 0u32
+
+    // Ten seconds at rest: every audit finds the same picture
+    let before = s.gate.rested_total
+    assert frames(mut s, 600u32) == 0u32
+    assert s.gate.rested_total > before + 480u64
+    assert s.gate.missed_inputs == 0u32
+    s.destroy()
+    a.destroy()
+}
+
+test "bloody_loaded_state_wakes_a_resting_editor" {
+    let (src, src_audio) = example.bloody.create_pair()
+    assert src.set_param_plain(example.bloody.params.P_FC, 33.0)
+    let payload = example.bloody.encode_state_payload(src)
+    let (s, a) = example.bloody.create_pair()
+    assert s.gui_build_canvas()
+    assert frames_until_rest(mut s, 10u32) < 10u32
+    let rested = s.gate.rested_total
+    assert example.bloody.decode_state_payload(mut s, payload.view_of())
+    assert s.gui_build_canvas()
+    assert s.gate.rested_total == rested
+    assert frames_until_rest(mut s, 10u32) < 10u32
+    assert s.gate.missed_inputs == 0u32
+    src.destroy()
+    src_audio.destroy()
     s.destroy()
     a.destroy()
 }
@@ -1049,7 +1275,7 @@ test "bloody_ui_gesture_coalesced_undo_redo_cmd_z_and_preset_batch" {
     // Toast timer clears "UNDO: ..." after ~2 seconds of tick_anim
     let t_i: i32 = 0i32
     while t_i < 12i32 {
-        ui.tick_anim(0.2f32)
+        ui.tick_anim(0.2f32, false)
         t_i = t_i + 1i32
     }
     assert ui.undo_toast_timer == 0.0f32

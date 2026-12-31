@@ -515,9 +515,10 @@ test "biopsy_status_word_reports_recording_progress_and_the_sounding_slice" {
     assert !example.biopsy.status_recording(st2) && example.biopsy.status_sounding(st2)
     assert example.biopsy.status_slice(st2) == 8u32
     assert std.f32.abs(example.biopsy.status_playhead(st2) - 0.53125f32) < 0.005f32   // 51000 / 96000
-    // The shared atom carries the same word to the editor.
-    let seen = std.sync.Shared.with(sh.status, { s => s.load(std.sync.Ordering.Relaxed) })
-    assert example.biopsy.status_sounding(seen)
+    // The editor's end of the status channel reads the same fields.
+    let seen = sh.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    assert example.biopsy.status_sounding(seen) && example.biopsy.status_slice(seen) == 8u32
+    assert sh.status.running()
     sh.destroy()
     au.destroy()
 }
@@ -566,6 +567,7 @@ test "biopsy_editor_selects_and_auditions_slides_and_pulses_take_sample" {
     sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 800.0f32, 40.0f32, 0.0f32, 0u32)
     assert sh.gui_take_file_request()
     assert !sh.gui_take_file_request()
+    assert sh.gate.missed_inputs == 0u32
     sh.destroy()
     au.destroy()
 }
@@ -930,8 +932,8 @@ test "biopsy_split_memory_editor_shows_a_dropped_file_before_and_after_the_audio
     let blob0 = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
     sh_a.pack_rt_blob(mut blob0)
     assert sh_b.apply_rt_blob(blob0.view_of())
-    let (st0, _h0) = sh_a.pack_rt_status()
-    sh_b.apply_rt_status(st0)
+    let st0 = sh_a.status.wire()
+    sh_b.status.accept(st0)
     let _ = sh_b.gui_build_canvas()
     assert sh_b.last_ov.source == 0u32 && sh_b.last_ov.millis == 4000u32
 
@@ -959,7 +961,7 @@ test "biopsy_split_memory_editor_shows_a_dropped_file_before_and_after_the_audio
     assert !au_a.d.file
     let stale = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
     sh_a.pack_rt_blob(mut stale)
-    assert sh_b.apply_rt_blob(stale.view_of())
+    assert !sh_b.apply_rt_blob(stale.view_of())         // well-formed, and not news
     let _ = sh_b.gui_build_canvas()
     assert sh_b.last_ov.source == example.biopsy.SOURCE_FILE && sh_b.last_ov.millis == 2000u32
     // Neither does a new blob that is still about the factory specimen (a web host sends one
@@ -970,16 +972,17 @@ test "biopsy_split_memory_editor_shows_a_dropped_file_before_and_after_the_audio
     let older = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
     example.biopsy.encode_overview(au_a.d.overview(), mut older)
     assert older[8] != stale[8] && older[20] == 0u8      // another serial, still factory
-    assert sh_b.apply_rt_blob(older.view_of())
+    assert !sh_b.apply_rt_blob(older.view_of())
     assert sh_b.last_ov.source == example.biopsy.SOURCE_FILE && sh_b.hold
 
     // Only instance A runs audio. Its status and blob are copied to B.
     pump(mut au_a, 40u32)
     let _ = render(mut au_a, 1024u64)
     assert au_a.d.file && au_a.d.len == 96000u64
-    let (st1, _h1) = sh_a.pack_rt_status()
-    assert example.biopsy.status_beat(st1) != example.biopsy.status_beat(st0)
-    sh_b.apply_rt_status(st1)
+    let st1 = sh_a.status.wire()
+    // The heartbeat (the bits above the fields) stepped: the audio instance is running.
+    assert (st1 >> blood_dsp_core.rt_status.FIELD_BITS.to_u64()) != (st0 >> blood_dsp_core.rt_status.FIELD_BITS.to_u64())
+    sh_b.status.accept(st1)
     let blob1 = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
     sh_a.pack_rt_blob(mut blob1)
     assert sh_b.apply_rt_blob(blob1.view_of())
@@ -990,6 +993,7 @@ test "biopsy_split_memory_editor_shows_a_dropped_file_before_and_after_the_audio
     // The editor's own analysis was the same picture.
     assert same_overview(own, theirs)
     assert sh_b.user_name == "webdrop.wav" && !sh_b.hold
+    assert sh_b.status.running()
 
     // A factory specimen picked in the audio instance comes back through the blob.
     au_a.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
@@ -998,6 +1002,7 @@ test "biopsy_split_memory_editor_shows_a_dropped_file_before_and_after_the_audio
     sh_a.pack_rt_blob(mut blob2)
     assert sh_b.apply_rt_blob(blob2.view_of())
     assert sh_b.last_ov.source == 2u32 && sh_b.last_ov.millis == 4000u32
+    assert sh_b.gate.missed_inputs == 0u32
     sh_a.destroy()
     au_a.destroy()
     sh_b.destroy()
@@ -1038,6 +1043,7 @@ test "biopsy_editor_alone_shows_specimen_and_slicing_changes_when_no_audio_runs"
     assert example.biopsy.decode_state_payload(mut sh, saved.view_of())
     let _ = sh.gui_build_canvas()
     assert sh.last_ov.source == 0u32 && sh.last_ov.slices == 16u32
+    assert sh.gate.missed_inputs == 0u32
     sh.destroy()
     au.destroy()
     sh2.destroy()
@@ -1060,6 +1066,7 @@ test "biopsy_editor_leaves_the_overview_to_a_running_audio_side" {
     let _ = sh.gui_build_canvas()
     assert sh.last_ov.source == 3u32 && !sh.pend
     assert same_overview(sh.last_ov, au.d.overview())
+    assert sh.gate.missed_inputs == 0u32
     sh.destroy()
     au.destroy()
 }
@@ -1143,32 +1150,261 @@ test "biopsy_split_memory_state_pushes_leave_the_audio_instances_specimen_alone"
     pump(mut au_a, 2u32)
     assert au_a.d.file && au_a.d.active_voices() == 1u32
     assert !example.biopsy.status_busy(au_a.d.status_word())
+    assert sh_b.gate.missed_inputs == 0u32
     sh_a.destroy()
     au_a.destroy()
     sh_b.destroy()
     au_b.destroy()
 }
 
+/// `gui_file` as the generated entry delivers it: an accepted file steps the state serial.
+priv fn entry_file(mut sh: example.biopsy.BiopsyShared, name: str, bytes: [u8]) -> bool {
+    let taken = sh.gui_file(name, bytes)
+    if taken { sh.state_rev.bump() }
+    sh.gate.touch()
+    taken
+}
+
+/// A state load as the generated entry delivers it: a payload that decodes steps the state serial.
+priv fn entry_load(mut sh: example.biopsy.BiopsyShared, bytes: [u8]) -> bool {
+    if example.biopsy.decode_state_payload(mut sh, bytes) { sh.state_rev.bump(); sh.gate.touch(); true } else { false }
+}
+
+// The serial is `state_rev`, which `blood-dsp gen-entry` exports as `blood_dsp_v1_state_serial`
+// and steps itself; the generator's own tests cover that the entry does. Here: the plugin never
+// steps it on its own (so nothing is counted twice), and the entry's steps land where they should.
 test "biopsy_state_serial_moves_for_a_new_specimen_and_not_for_a_parameter" {
     let (sh, au) = example.biopsy.create_pair()
-    let s0 = sh.state_serial()
+    let s0 = sh.state_rev.get()
     // A parameter moved from the editor leaves the serial alone: hosts send parameters one by one.
     std.sync.Shared.with(sh.store, { st => st.set_normalized_from(example.biopsy.PARAM_DENSITY.to_u64(), 0.8f32, .PluginUi) })
     let _ = sh.gui_build_canvas()
-    assert sh.state_serial() == s0
+    assert sh.state_rev.get() == s0
     // A rejected file changes nothing either.
     let junk = Vec.filled<u8>(64u64, 7u8)
-    assert !sh.gui_file("junk.wav", junk.view_of())
-    assert sh.state_serial() == s0
+    assert !entry_file(mut sh, "junk.wav", junk.view_of())
+    assert sh.state_rev.get() == s0
+    // An accepted file moves it once: the plugin adds no step of its own.
     let bytes = wav16(12000u32, 2u32, 6000u64, { i, c => file_tone(12000.0, i, c) })
-    assert sh.gui_file("one.wav", bytes.view_of())
-    let s1 = sh.state_serial()
-    assert s1 != s0
-    // Restoring a state that carries a specimen moves the receiver's serial.
+    assert entry_file(mut sh, "one.wav", bytes.view_of())
+    assert sh.state_rev.get() == s0 + 1u32
+    assert sh.gui_file("two.wav", bytes.view_of())
+    assert sh.state_rev.get() == s0 + 1u32
+    // Restoring a state moves the receiver's serial; a payload that is refused does not.
     let payload = example.biopsy.encode_state_payload(sh)
     let (sh2, au2) = example.biopsy.create_pair()
-    let r0 = sh2.state_serial()
+    let r0 = sh2.state_rev.get()
+    assert !entry_load(mut sh2, junk.view_of())
+    assert sh2.state_rev.get() == r0
+    assert entry_load(mut sh2, payload.view_of())
+    assert sh2.state_rev.get() == r0 + 1u32
+    assert sh2.user_name == "two.wav"
     assert example.biopsy.decode_state_payload(mut sh2, payload.view_of())
-    assert sh2.state_serial() != r0
+    assert sh2.state_rev.get() == r0 + 1u32
+    assert sh.gate.missed_inputs == 0u32
     sh.destroy(); au.destroy(); sh2.destroy(); au2.destroy()
+}
+
+// ============================================================================
+// Status word and frame gate
+// ============================================================================
+
+/// Builds `n` editor frames; true when none of them reported a changed picture.
+priv fn frames_unchanged(mut sh: example.biopsy.BiopsyShared, n: u32) -> bool {
+    let all = true
+    let i = 0u32
+    while i < n {
+        if sh.gui_build_canvas() { all = false }
+        i = i + 1u32
+    }
+    all
+}
+
+/// Builds `n` editor frames and returns how many of them the gate answered without drawing.
+priv fn frames_rested(mut sh: example.biopsy.BiopsyShared, n: u32) -> u64 {
+    let before = sh.gate.rested_total
+    let _ = frames_unchanged(mut sh, n)
+    sh.gate.rested_total - before
+}
+
+test "biopsy_status_fields_round_trip_from_the_audio_side_to_the_editor_and_across_instances" {
+    // The layout: eight fields, 41 of the 58 bits, none overlapping.
+    let f = example.biopsy.status_fields()
+    assert f.playhead.shift == 0u8 && f.playhead.bits == 10u8
+    assert f.slice.shift == 35u8 && f.slice.bits == 6u8
+    assert f.slice.shift.to_u32() + f.slice.bits.to_u32() <= blood_dsp_core.rt_status.FIELD_BITS.to_u32()
+    // A word that was never written reads as an idle plugin.
+    assert !example.biopsy.status_sounding(0u64) && !example.biopsy.status_recording(0u64) && !example.biopsy.status_busy(0u64)
+    assert example.biopsy.status_grains(0u64) == 0u32 && example.biopsy.status_progress(0u64) == 0.0f32
+
+    let (sh, au) = example.biopsy.create_pair()
+    assert !sh.status.running() && !sh.status.seen()
+    // Half a recording.
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    let _ = render(mut au, 48128u64)                        // 188 publish periods
+    let st = sh.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    assert sh.status.running() && st == sh.status.word()
+    assert example.biopsy.status_recording(st) && !example.biopsy.status_sounding(st) && !example.biopsy.status_busy(st)
+    assert std.f32.abs(example.biopsy.status_progress(st) - 0.5f32) < 0.01f32
+    // The published word is the audio side's own.
+    assert st == au.d.status_word()
+    let _ = render(mut au, BAR - 48128u64)
+    au.d.settle()
+    // Grains from slice 5 of 16 of a recorded tone.
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    take(mut au, BAR, { i => sine_440(i) })
+    au.set_param(example.biopsy.PARAM_MODE, 1.0)
+    au.note_on(0u8, 40u8, 1.0f32)
+    let _ = render(mut au, 24064u64)                        // a whole number of publish periods
+    let st2 = sh.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    assert !example.biopsy.status_recording(st2) && example.biopsy.status_sounding(st2)
+    assert example.biopsy.status_grains(st2) == au.d.active_grains() && example.biopsy.status_grains(st2) > 0u32
+    assert example.biopsy.status_slice(st2) == 4u32
+    let head = example.biopsy.status_playhead(st2)
+    assert head >= 0.25f32 && head < 0.36f32                // inside slice 5 (24000..30000 of 96000) or a grain past it
+    assert example.biopsy.status_peak(st2) > 0.0f32
+
+    // Across a split-memory host the word travels with its heartbeat: same fields, and running.
+    let (sh_b, au_b) = example.biopsy.create_pair()
+    sh_b.status.accept(sh.status.wire())
+    assert sh_b.status.poll(blood_dsp_core.rt_status.FRAME_SEC) == st2
+    assert sh_b.status.running()
+    // The same word again is no heartbeat: after the hold the editor counts audio as stopped.
+    let i = 0u32
+    while i < 20u32 { let _ = sh_b.status.poll(blood_dsp_core.rt_status.FRAME_SEC); i = i + 1u32 }
+    assert !sh_b.status.running() && sh_b.status.word() == st2
+    sh.destroy(); au.destroy(); sh_b.destroy(); au_b.destroy()
+}
+
+test "biopsy_editor_rests_without_audio_and_wakes_on_a_parameter_a_pointer_a_key_a_status_word_and_a_blob" {
+    let (sh, au) = example.biopsy.create_pair()             // `au` never runs
+    // No audio, no input: the first frame is drawn, it settles, and then nothing is built.
+    assert sh.gui_build_canvas()
+    assert frames_unchanged(mut sh, 6u32)
+    assert sh.gate.rested_total > 0u64
+    assert frames_rested(mut sh, 10u32) == 10u64
+
+    // A parameter change through the store repaints once.
+    set_store(sh, example.biopsy.PARAM_GAIN, -9.0)
+    assert sh.gui_build_canvas()
+    assert frames_unchanged(mut sh, 6u32) && frames_rested(mut sh, 10u32) == 10u64
+
+    // Hovering LOAD shades it: a repaint, then rest. Leaving is one more.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 800.0f32, 40.0f32, 0.0f32, 0u32)
+    assert sh.ui[0].hover_kind == example.biopsy.ui.HIT_LOAD
+    assert sh.gui_build_canvas()
+    assert frames_unchanged(mut sh, 6u32) && frames_rested(mut sh, 10u32) == 10u64
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_LEAVE, 0.0f32, 0.0f32, 0.0f32, 0u32)
+    assert sh.gui_build_canvas()
+    assert frames_unchanged(mut sh, 6u32) && frames_rested(mut sh, 10u32) == 10u64
+
+    // Space auditions the selected slice for 18 frames. The editor counts them itself, so it
+    // keeps building until the note is released, although the picture stands still.
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 32u32, 0u32)
+    let on = sh.gui_pop_midi() ?? example.biopsy.ui.GuiMidiEvent { status: 0u8, d1: 0u8, d2: 0u8 }
+    assert on.status == 0x90u8 && on.d1 == 42u8             // the default selection, slice 7
+    assert frames_rested(mut sh, 18u32) == 0u64
+    let off = sh.gui_pop_midi() ?? example.biopsy.ui.GuiMidiEvent { status: 0u8, d1: 0u8, d2: 0u8 }
+    assert off.status == 0x80u8 && off.d1 == 42u8
+    assert frames_unchanged(mut sh, 6u32) && frames_rested(mut sh, 10u32) == 10u64
+    // A key the editor does not use wakes nothing.
+    assert !sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 113u32, 0u32)
+    assert frames_rested(mut sh, 5u32) == 5u64
+
+    // A new status word (a recording, half done) repaints.
+    let f = example.biopsy.status_fields()
+    let rec = blood_dsp_core.rt_status.put_unit(blood_dsp_core.rt_status.put_flag(0u64, f.recording, true), f.progress, 0.5f32)
+    sh.status.accept(blood_dsp_core.rt_status.wire_word(rec, 1u64))
+    assert sh.gui_build_canvas()
+    assert sh.status.running()
+    // The same word and no new heartbeat: nothing to draw, audio counts as stopped after the
+    // hold, and the editor rests on the last picture.
+    assert frames_unchanged(mut sh, 30u32)
+    assert !sh.status.running()
+    assert frames_rested(mut sh, 10u32) == 10u64
+    // A heartbeat alone (audio runs, nothing it reports moved) draws nothing new either.
+    sh.status.accept(blood_dsp_core.rt_status.wire_word(rec, 2u64))
+    assert frames_unchanged(mut sh, 30u32)
+    // The recording ends.
+    sh.status.accept(blood_dsp_core.rt_status.wire_word(0u64, 3u64))
+    assert sh.gui_build_canvas()
+    assert frames_unchanged(mut sh, 30u32) && frames_rested(mut sh, 10u32) == 10u64
+
+    // A new overview blob from an audio instance repaints; the same blob again does not.
+    let (sh2, au2) = example.biopsy.create_pair()
+    au2.set_param(example.biopsy.PARAM_SPECIMEN, 1.0)
+    au2.d.settle()
+    let blob = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    example.biopsy.encode_overview(au2.d.overview(), mut blob)
+    assert sh.apply_rt_blob(blob.view_of())
+    assert sh.gui_build_canvas()
+    assert sh.last_ov.source == 1u32
+    assert frames_unchanged(mut sh, 6u32) && frames_rested(mut sh, 10u32) == 10u64
+    assert !sh.apply_rt_blob(blob.view_of())
+    assert frames_rested(mut sh, 10u32) == 10u64
+
+    // A dropped file is shown by the next frame.
+    let bytes = wav16(22050u32, 1u32, 44100u64, { i, c => drop_hits(i, c) })
+    assert sh.gui_file("webdrop.wav", bytes.view_of())
+    assert sh.gui_build_canvas()
+    assert frames_unchanged(mut sh, 6u32)
+
+    // Ten seconds of nothing: the gate checks itself every half second and finds no frame
+    // that differs from the one on screen.
+    assert frames_rested(mut sh, 600u32) > 540u64
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy(); au.destroy(); sh2.destroy(); au2.destroy()
+}
+
+test "biopsy_live_grains_keep_the_editor_drawing_while_audio_runs_and_it_rests_when_audio_stops" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_MODE, 1.0)
+    au.note_on(0u8, 40u8, 1.0f32)
+    let _ = render(mut au, 4800u64)
+    assert sh.gui_build_canvas()
+    // A held grain key: every frame is built while audio runs, and the loupe's dots move.
+    let shuffles = sh.ui[0].frame
+    let frame = 0u32
+    while frame < 30u32 {
+        let _ = render(mut au, 800u64)                      // one display frame of audio
+        let _ = sh.gui_build_canvas()
+        frame = frame + 1u32
+    }
+    assert sh.gate.rested_total == 0u64
+    assert sh.ui[0].frame == shuffles + 30u32
+    assert example.biopsy.status_grains(sh.status.word()) > 0u32
+    // Audio stops with grains still in the last word. The dots freeze where they are, the
+    // editor rests, and the gate's own checks find the frozen picture unchanged.
+    let _ = frames_unchanged(mut sh, 30u32)
+    assert !sh.status.running()
+    let frozen = sh.ui[0].frame
+    assert frames_rested(mut sh, 300u32) > 270u64
+    assert sh.ui[0].frame == frozen
+    assert example.biopsy.status_grains(sh.status.word()) > 0u32
+    assert sh.gate.missed_inputs == 0u32
+
+    // Audio running with nothing sounding: the heartbeat steps, the fields stand still, and
+    // the editor rests all the same.
+    au.all_notes_off()
+    let _ = render(mut au, 9600u64)
+    let _ = frames_unchanged(mut sh, 1u32)
+    let idle = 0u32
+    while idle < 12u32 {
+        let _ = render(mut au, 800u64)
+        let _ = sh.gui_build_canvas()
+        idle = idle + 1u32
+    }
+    assert sh.status.running()
+    let before = sh.gate.rested_total
+    let quiet = 0u32
+    while quiet < 20u32 {
+        let _ = render(mut au, 800u64)
+        assert !sh.gui_build_canvas()
+        quiet = quiet + 1u32
+    }
+    assert sh.status.running() && sh.gate.rested_total - before >= 19u64
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
 }

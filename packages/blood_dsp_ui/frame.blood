@@ -1,0 +1,185 @@
+namespace blood_dsp_ui.frame
+
+// Blood DSP — the frame gate: skip building an editor frame when nothing it shows has changed.
+//
+// Hosts call `gui_build_canvas` about 60 times a second. Without a gate an editor rebuilds its
+// whole command list every time and compares it with the last one to answer "unchanged". The gate
+// answers that before anything is drawn.
+//
+// The plugin tells the gate what the frame depends on:
+//   - `watch(value)`   a number the frame reads (a counter, a hash of shared data);
+//   - `watch_status(s)` the status word and whether audio is running;
+//   - `watch_store(s)` the parameters;
+//   - `touch()`        something changed that no watched number shows (pointer, key, loaded state);
+//   - `animate(on)`    the frame depends on time right now: a running animation, a meter falling
+//                      back until it arrives, a timer the editor counts in frames;
+//   - `wake_for(sec)`  it depends on time for a fixed while (a toast, a blink).
+// A rested frame runs nothing after `can_rest`: anything with a side effect that is counted in
+// frames must be declared with `animate`, or done before `can_rest`.
+//
+//   pub fn MyShared.gui_build_canvas(mut s: MyShared) -> bool {
+//       let st = s.status.poll(FRAME_SEC)
+//       s.gate.watch_status(s.status)
+//       s.gate.watch_store(s.store)
+//       if s.gate.can_rest(FRAME_SEC) { return false }
+//       s.gate.animate(s.status.running())
+//       s.ui[0].draw(s.store, st)
+//       s.gate.finish(s.ui[0].canvas)
+//   }
+//
+// A frame can never stay stale:
+//   - the gate rests only after `SETTLE_BUILDS` builds in a row came out identical, so an effect
+//     that takes a frame or two to settle (hover, smoothing) is drawn to the end;
+//   - every `AUDIT_FRAMES`th rested frame is built anyway. If it differs, an input was not
+//     declared: `missed_inputs` counts it and the gate stops resting for the session. Tests assert
+//     `missed_inputs == 0`.
+//
+// `blood-dsp gen-entry` touches a Shared field `pub gate: blood_dsp_ui.frame.FrameGate` on every
+// pointer, key, file and state-load event it delivers, and on an RT blob when `apply_rt_blob`
+// returns true (return true only when the blob changed what is shown). Touching in the plugin's
+// own handlers as well is harmless and lets unit tests call them directly.
+
+/// Identical builds in a row before the gate may rest.
+pub const SETTLE_BUILDS: u8 = 3u8
+/// A rested frame is built anyway this often (half a second at 60 Hz).
+pub const AUDIT_FRAMES: u32 = 30u32
+
+priv const SIG_SEED: u64 = 0xCBF29CE484222325u64
+
+pub struct FrameGate {
+    pub dirty: bool
+    pub sig: u64
+    pub last_sig: u64
+    pub animating: bool
+    pub wake_sec: f32
+    pub last_hash: u64
+    pub built: bool
+    pub same_builds: u8
+    pub rested: u32
+    pub auditing: bool
+    pub never_rest: bool
+    /// Audits that found a different picture: an input the frame reads was not declared.
+    pub missed_inputs: u32
+    /// Frames answered without building, for tests and diagnostics.
+    pub rested_total: u64
+    /// True when the last `can_rest` answered "rest": tells a rested frame from an identical build.
+    pub rested_last: bool
+}
+
+pub fn FrameGate.new() -> FrameGate {
+    FrameGate {
+        dirty: true
+        sig: SIG_SEED
+        last_sig: 0u64
+        animating: false
+        wake_sec: 0.0f32
+        last_hash: 0u64
+        built: false
+        same_builds: 0u8
+        rested: 0u32
+        auditing: false
+        never_rest: false
+        missed_inputs: 0u32
+        rested_total: 0u64
+        rested_last: false
+    }
+}
+
+/// Something changed that no watched number shows: the next frame is built.
+pub fn FrameGate.touch(mut g: FrameGate) {
+    g.dirty = true
+}
+
+/// A number this frame reads. Call it every frame, before `can_rest`, in the same order.
+@overflow(wrap)
+pub fn FrameGate.watch(mut g: FrameGate, v: u64) {
+    g.sig = (g.sig ^ v) * 0x100000001B3u64
+    g.sig = g.sig ^ (g.sig >> 29u64)
+}
+
+/// The parameters: any change to the store builds the next frame.
+pub fn FrameGate.watch_store(mut g: FrameGate, store: std.sync.Shared<blood_dsp_params.store.ParamStore>) {
+    g.watch(std.sync.Shared.with(store, { st => st.generation() }))
+}
+
+/// A yes/no the frame reads.
+pub fn FrameGate.watch_bool(mut g: FrameGate, on: bool) {
+    g.watch(if on { 1u64 } else { 0u64 })
+}
+
+/// The status word: its fields and whether the audio side is running. Watch both, because audio
+/// that restarts in silence changes only the heartbeat. Call it after `status.poll`.
+pub fn FrameGate.watch_status(mut g: FrameGate, s: blood_dsp_core.rt_status.RtStatus) {
+    g.watch(s.word())
+    g.watch_bool(s.running())
+}
+
+/// Called while building (after `can_rest`, which clears it): `true` means the picture depends on time, so the next frame is built too.
+pub fn FrameGate.animate(mut g: FrameGate, on: bool) {
+    if on { g.animating = true }
+}
+
+/// Keep building for `sec` seconds from now: a toast, a meter falling back, a blink.
+pub fn FrameGate.wake_for(mut g: FrameGate, sec: f32) {
+    if sec > g.wake_sec { g.wake_sec = sec }
+}
+
+/// Turns resting off for good: an editor that always animates.
+pub fn FrameGate.always_build(mut g: FrameGate) {
+    g.never_rest = true
+}
+
+/// Once per frame, after the `watch` calls. True: nothing the frame shows has changed, return
+/// false from `gui_build_canvas` without drawing. False: build, then call `finish`.
+pub fn FrameGate.can_rest(mut g: FrameGate, dt_sec: f32) -> bool {
+    let sig = g.sig
+    g.sig = SIG_SEED
+    let waking = g.wake_sec > 0.0f32
+    if waking {
+        g.wake_sec = if g.wake_sec > dt_sec && dt_sec > 0.0f32 { g.wake_sec - dt_sec } else { 0.0f32 }
+    }
+    // An input moved: the picture must settle again, even if the next build happens to repeat.
+    if g.dirty || sig != g.last_sig { g.same_builds = 0u8 }
+    let quiet = g.built && !g.dirty && !g.animating && !waking && !g.never_rest
+        && sig == g.last_sig && g.same_builds >= SETTLE_BUILDS
+    g.last_sig = sig
+    // `animate` is declared again by each build
+    g.animating = false
+    g.rested_last = false
+    if !quiet { return false }
+    if g.rested + 1u32 >= AUDIT_FRAMES {
+        g.auditing = true
+        return false
+    }
+    g.rested = g.rested + 1u32
+    g.rested_total = g.rested_total + 1u64
+    g.rested_last = true
+    true
+}
+
+/// After drawing: true when the picture differs from the last one built.
+pub fn FrameGate.finish(mut g: FrameGate, c: blood_dsp_ui.canvas.Canvas2D) -> bool {
+    g.finish_hash(c.content_hash())
+}
+
+/// `finish` for an editor that hashes its own output.
+pub fn FrameGate.finish_hash(mut g: FrameGate, h: u64) -> bool {
+    let changed = !g.built || h != g.last_hash
+    if g.auditing {
+        g.auditing = false
+        if changed {
+            g.missed_inputs = g.missed_inputs + 1u32
+            g.never_rest = true
+        }
+    }
+    g.last_hash = h
+    g.built = true
+    g.dirty = false
+    g.rested = 0u32
+    if changed {
+        g.same_builds = 0u8
+    } else if g.same_builds < 255u8 {
+        g.same_builds = g.same_builds + 1u8
+    }
+    changed
+}

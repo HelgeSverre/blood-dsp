@@ -86,22 +86,62 @@ priv fn lag(seconds: f64, rate: f64) -> f64 {
 // ============================================================================
 // Status word (audio -> editor), packed so it also crosses a split-memory host
 // ============================================================================
-//   bits  0-7  input peak     bits  8-15 output peak    bits 16-23 detector peak
-//   (each -60..0 dB)          bits 24-33 gain reduction, 0.05 dB steps   bit 34 external source
+// The fields are named once here; `blood_dsp_core.rt_status` places them and adds the heartbeat
+// the editor reads as "audio is being processed". A word that was never written reads as silence:
+// -60 dB on every meter, no reduction, internal source.
 
-priv fn db8(lin: f64) -> u64 {
-    let db = if lin > 0.000001 { 20.0 * std.f64.log10(lin) } else { -120.0 }
-    let u = blood_dsp_core.math.clamp_f64((db + 60.0) / 60.0, 0.0, 1.0)
-    std.f64.round(u * 255.0).to_u64()
+/// The meters' floor and the top of the gain reduction field (1023 steps of 0.05 dB).
+pub const STATUS_FLOOR_DB: f64 = -60.0
+pub const STATUS_GR_MAX_DB: f64 = 51.15
+
+pub struct StatusFields {
+    /// Peaks since the last word, -60..0 dB.
+    pub in_peak: blood_dsp_core.rt_status.Field
+    pub out_peak: blood_dsp_core.rt_status.Field
+    pub det_peak: blood_dsp_core.rt_status.Field
+    /// Deepest gain reduction since the last word, in 0.05 dB steps.
+    pub gr: blood_dsp_core.rt_status.Field
+    /// The detector is listening to the sidechain bus.
+    pub external: blood_dsp_core.rt_status.Field
 }
-priv fn status_db(bits: u64) -> f32 { bits.to_f32() / 255.0f32 * 60.0f32 - 60.0f32 }
 
-pub fn status_in_db(st: u64) -> f32 { status_db(st & 255u64) }
-pub fn status_out_db(st: u64) -> f32 { status_db((st >> 8u64) & 255u64) }
-pub fn status_det_db(st: u64) -> f32 { status_db((st >> 16u64) & 255u64) }
+pub fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields {
+        in_peak: l.bits(8u8)
+        out_peak: l.bits(8u8)
+        det_peak: l.bits(8u8)
+        gr: l.bits(10u8)
+        external: l.flag()
+    }
+}
+
+priv fn peak_db(lin: f64) -> f64 {
+    if lin > 0.000001 { 20.0 * std.f64.log10(lin) } else { -120.0 }
+}
+
+priv fn status_db(st: u64, f: blood_dsp_core.rt_status.Field) -> f32 {
+    blood_dsp_core.rt_status.get_range(st, f, STATUS_FLOOR_DB, 0.0).to_f32()
+}
+
+pub fn status_in_db(st: u64) -> f32 { status_db(st, status_fields().in_peak) }
+pub fn status_out_db(st: u64) -> f32 { status_db(st, status_fields().out_peak) }
+pub fn status_det_db(st: u64) -> f32 { status_db(st, status_fields().det_peak) }
 /// Gain reduction in dB, as a positive number.
-pub fn status_gr_db(st: u64) -> f32 { ((st >> 24u64) & 1023u64).to_f32() * 0.05f32 }
-pub fn status_external(st: u64) -> bool { ((st >> 34u64) & 1u64) != 0u64 }
+pub fn status_gr_db(st: u64) -> f32 {
+    blood_dsp_core.rt_status.get_range(st, status_fields().gr, 0.0, STATUS_GR_MAX_DB).to_f32()
+}
+pub fn status_external(st: u64) -> bool { blood_dsp_core.rt_status.get_flag(st, status_fields().external) }
+
+/// The fields of a status word, as the audio side packs them. Peaks are linear, `gr_db` is positive.
+pub fn status_word(in_peak: f64, out_peak: f64, det_peak: f64, gr_db: f64, external: bool) -> u64 {
+    let f = status_fields()
+    let w = blood_dsp_core.rt_status.put_range(0u64, f.in_peak, peak_db(in_peak), STATUS_FLOOR_DB, 0.0)
+    w = blood_dsp_core.rt_status.put_range(w, f.out_peak, peak_db(out_peak), STATUS_FLOOR_DB, 0.0)
+    w = blood_dsp_core.rt_status.put_range(w, f.det_peak, peak_db(det_peak), STATUS_FLOOR_DB, 0.0)
+    w = blood_dsp_core.rt_status.put_range(w, f.gr, gr_db, 0.0, STATUS_GR_MAX_DB)
+    blood_dsp_core.rt_status.put_flag(w, f.external, external)
+}
 
 // ============================================================================
 // Shared / Audio pair
@@ -109,7 +149,10 @@ pub fn status_external(st: u64) -> bool { ((st >> 34u64) & 1u64) != 0u64 }
 
 pub linear struct TourniquetShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
-    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    /// The status word from the audio side: `gen-entry` exports it from this field.
+    pub status: blood_dsp_core.rt_status.RtStatus
+    /// Skips building a frame when nothing it shows has changed.
+    pub gate: blood_dsp_ui.frame.FrameGate
     pub latency_samples: std.sync.Shared<std.sync.Atomic<u32>>
     pub ui: Vec<tourniquet.ui.TourniquetUiState>
 }
@@ -136,12 +179,11 @@ pub struct Comp {
     pub out_pk: f64
     pub det_pk: f64
     pub gr_pk: f64
-    pub status_count: u32
 }
 
 pub linear struct TourniquetAudio {
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
-    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
     pub latency: Option<std.sync.Shared<std.sync.Atomic<u32>>>
     pub last_gen: u64
     pub c: Comp
@@ -173,7 +215,6 @@ pub fn Comp.new() -> Comp {
         out_pk: 0.0
         det_pk: 0.0
         gr_pk: 0.0
-        status_count: 0u32
     }
     let i = 0u32
     while i < PARAM_COUNT {
@@ -193,17 +234,18 @@ pub fn create_pair() -> (TourniquetShared, TourniquetAudio) {
         i = i + 1u32
     }
     let st = std.sync.Shared.new(move store)
-    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
     let latency = std.sync.Shared.new(std.sync.Atomic.new(0u32))
     let sh = TourniquetShared {
         store: std.sync.Shared.share(st)
-        status: std.sync.Shared.share(status)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
         latency_samples: std.sync.Shared.share(latency)
         ui: Vec.new<tourniquet.ui.TourniquetUiState>()
     }
     let au = TourniquetAudio {
         store: .Some(move st)
-        status: .Some(move status)
+        status: move status_tx
         latency: .Some(move latency)
         last_gen: 0u64
         c: Comp.new()
@@ -219,7 +261,7 @@ pub fn create_pair() -> (TourniquetShared, TourniquetAudio) {
 pub fn TourniquetAudio.empty_sentinel() -> TourniquetAudio {
     TourniquetAudio {
         store: .None
-        status: .None
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
         latency: .None
         last_gen: 0u64
         c: Comp.new()
@@ -231,7 +273,7 @@ pub fn TourniquetAudio.empty_sentinel() -> TourniquetAudio {
 }
 
 pub fn TourniquetShared.destroy(move s: TourniquetShared) {
-    let TourniquetShared { store, status, latency_samples, ui } = move s
+    let TourniquetShared { store, status, gate: _, latency_samples, ui } = move s
     store.release()
     status.release()
     latency_samples.release()
@@ -242,7 +284,7 @@ pub fn TourniquetAudio.destroy(move a: TourniquetAudio) {
     let TourniquetAudio { store, status, latency, last_gen: _, c: _, hp_l, hp_r, ring_l, ring_r } = move a
     let _ = move hp_l; let _ = move hp_r; let _ = move ring_l; let _ = move ring_r
     match move store { .Some(s) => s.release(), .None => {} }
-    match move status { .Some(s) => s.release(), .None => {} }
+    status.release()
     match move latency { .Some(s) => s.release(), .None => {} }
 }
 
@@ -393,25 +435,12 @@ pub fn TourniquetAudio.process_stereo_sc(mut a: TourniquetAudio, in_l: f32, in_r
     if op > a.c.out_pk { a.c.out_pk = op }
     if pk > a.c.det_pk { a.c.det_pk = pk }
     if -g_db > a.c.gr_pk { a.c.gr_pk = -g_db }
-    a.c.status_count = a.c.status_count + 1u32
-    if a.c.status_count >= 256u32 {
-        a.c.status_count = 0u32
-        a.publish_status(ext)
-    }
+    if a.status.due(1u32) { a.publish_status(ext) }
     (yl, yr)
 }
 
 priv fn TourniquetAudio.publish_status(mut a: TourniquetAudio, ext: bool) {
-    let gr = std.f64.round(blood_dsp_core.math.clamp_f64(a.c.gr_pk, 0.0, 51.0) * 20.0).to_u64()
-    let st = db8(a.c.in_pk)
-        | (db8(a.c.out_pk) << 8u64)
-        | (db8(a.c.det_pk) << 16u64)
-        | (gr << 24u64)
-        | ((if ext { 1u64 } else { 0u64 }) << 34u64)
-    match a.status {
-        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
-        .None => {}
-    }
+    a.status.publish(status_word(a.c.in_pk, a.c.out_pk, a.c.det_pk, a.c.gr_pk, ext))
     a.c.in_pk = 0.0
     a.c.out_pk = 0.0
     a.c.det_pk = 0.0
@@ -431,27 +460,32 @@ pub fn TourniquetShared.get_param_plain(s: TourniquetShared, id: u32) -> Option<
 
 pub fn TourniquetShared.gui_build_canvas(mut s: TourniquetShared) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(tourniquet.ui.TourniquetUiState.new()) }
-    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
-    s.ui[0].build_canvas(s.store, st)
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    let st = s.status.poll(dt)
+    let running = s.status.running()
+    // What the frame shows: the status word, whether audio is running (the paper moves and the
+    // meters read the word only then), the parameters, and (through `touch`) the pointer.
+    s.gate.watch(st)
+    s.gate.watch(if running { 1u64 } else { 0u64 })
+    s.gate.watch_store(s.store)
+    if s.gate.can_rest(dt) { return false }
+    s.ui[0].build_canvas(s.store, st, running)
+    // The chart scrolls while audio runs. After it stops, the needle and the mercury fall back
+    // to rest over a few more frames; then the picture is still and the editor rests.
+    s.gate.animate(running || s.ui[0].settling())
+    s.gate.finish(s.ui[0].canvas)
 }
 
 pub fn TourniquetShared.gui_pointer(mut s: TourniquetShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
     if s.ui.len() == 0u64 { s.ui.push(tourniquet.ui.TourniquetUiState.new()) }
     if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
     s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+    s.gate.touch()
 }
 
 pub fn TourniquetShared.gui_key(mut s: TourniquetShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(tourniquet.ui.TourniquetUiState.new()) }
-    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
-}
-
-/// Packs the RT status word for hosts where audio and editor do not share memory.
-pub fn TourniquetShared.pack_rt_status(s: TourniquetShared) -> (u64, u32) {
-    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
-    (st, ((st >> 24u64) & 1023u64).to_u32())
-}
-
-pub fn TourniquetShared.apply_rt_status(s: TourniquetShared, status: u64) {
-    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
+    let used = s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    if used { s.gate.touch() }
+    used
 }
