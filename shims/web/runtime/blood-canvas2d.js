@@ -992,7 +992,7 @@ export class BloodCanvas2DHost {
     if (this._hasStateSerial) {
       this._stateCheckPending = false;
       const serial = this.ex.blood_dsp_v1_state_serial(this.sharedHandle) >>> 0;
-      if (serial === this._lastStateSerial) return;
+      if (serial === this._lastStateSerial || serial === STATE_SERIAL_UNKNOWN) return;
       this._lastStateSerial = serial;
       const bytes = this.saveStateBytes();
       if (bytes) this.onStateChange(bytes);
