@@ -5,7 +5,7 @@
 # PowerShell 7:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\verify\windows\verify.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\verify\windows\verify.ps1 -Interactive
+#   powershell -ExecutionPolicy Bypass -File scripts\verify\windows\verify.ps1 -SkipRealDialog
 #
 # What it does:
 #   1. finds MSVC, git and clang (sets BLOOD_GIT and BLOOD_CC) and the Blood toolchain (downloaded
@@ -16,15 +16,15 @@
 #   4. runs the standalone with BLOOD_FILE_LOG=1 and checks the log lines for --file, a posted
 #      WM_DROPFILES (--drop), the registered IDropTarget with a shell data object (--ole-drop), and
 #      an open-dialog request answered from BLOOD_FILE_DIALOG_RESULT (--click on LOAD)
-#   5. with -Interactive (needs a desktop session, e.g. RDP): opens the real IFileOpenDialog and
-#      types the path into it
+#   5. opens the real IFileOpenDialog with a click on LOAD and answers it through window messages
+#      (file name field, Open button); this also works without a desktop session, e.g. over SSH
 #
 # Not covered here: a drag from Explorer with the mouse, and any plugin host.
 #
 # Exit code 0 when every check passed.
 
 param(
-    [switch]$Interactive,
+    [switch]$SkipRealDialog,
     [string]$BloodVersion = "0.0.26"
 )
 
@@ -205,27 +205,86 @@ if ($vit) {
 }
 
 # ---------------------------------------------------------------------------------------------
-if ($Interactive) {
-    Say "Real IFileOpenDialog (needs a desktop session)"
-    Add-Type -AssemblyName System.Windows.Forms
+if ($SkipRealDialog) {
+    Write-Host ""
+    Write-Host "Skipped: the real IFileOpenDialog (-SkipRealDialog)."
+} else {
+    Say "Real IFileOpenDialog, driven with window messages"
+    # The dialog is opened by a click on LOAD and answered the way a user would, but through window
+    # messages (WM_SETTEXT on the file name field, BM_CLICK on Open), so it needs no keyboard focus
+    # and also runs in a session without a desktop (SSH, a service).
+    Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class BloodDlg {
+    public delegate bool EnumProc(IntPtr hwnd, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dlg, int id);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendText(IntPtr hwnd, uint msg, IntPtr wp, string lp, uint flags, uint ms, out IntPtr res);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    public static extern IntPtr Send(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out IntPtr res);
+    public static string ClassOf(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
+    public static IntPtr FindDialog(uint pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, lp) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && ClassOf(h) == "#32770") { found = h; return false; } return true; }, IntPtr.Zero);
+        return found;
+    }
+    public static bool HasChildOfClass(IntPtr dlg, string cls) {
+        bool hit = false;
+        EnumChildWindows(dlg, (h, lp) => { if (ClassOf(h) == cls) { hit = true; return false; } return true; }, IntPtr.Zero);
+        return hit;
+    }
+    public static IntPtr FindFileNameEdit(IntPtr dlg) {
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(dlg, (h, lp) => {
+            if (ClassOf(h) == "Edit" && ClassOf(GetParent(h)) == "ComboBox" && ClassOf(GetParent(GetParent(h))) == "ComboBoxEx32") { found = h; return false; }
+            return true; }, IntPtr.Zero);
+        return found;
+    }
+}
+"@
     $log2 = Join-Path $root "build\verify\dialog.log"
-    Remove-Item $log2 -ErrorAction SilentlyContinue
+    $out2 = Join-Path $root "build\verify\dialog.out"
+    Remove-Item $log2, $out2 -ErrorAction SilentlyContinue
     $env:BLOOD_FILE_LOG = "1"
-    $p = Start-Process -FilePath $exe -ArgumentList '--click 72,256 --quit-after-ms 20000' -PassThru -RedirectStandardError $log2
-    Start-Sleep -Seconds 4
-    [System.Windows.Forms.SendKeys]::SendWait($wav)
-    Start-Sleep -Milliseconds 500
-    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-    Start-Sleep -Seconds 3
+    $p = Start-Process -FilePath $exe -ArgumentList '--click 72,256 --quit-after-ms 30000' -NoNewWindow -PassThru -RedirectStandardError $log2 -RedirectStandardOutput $out2
+    $dlg = [IntPtr]::Zero
+    $edit = [IntPtr]::Zero
+    for ($i = 0; $i -lt 150; $i++) {
+        Start-Sleep -Milliseconds 100
+        if ($dlg -eq [IntPtr]::Zero) { $dlg = [BloodDlg]::FindDialog([uint32]$p.Id) }
+        # The file name field exists once the dialog has built its DirectUI content.
+        if ($dlg -ne [IntPtr]::Zero -and [BloodDlg]::HasChildOfClass($dlg, "DirectUIHWND")) {
+            $edit = [BloodDlg]::FindFileNameEdit($dlg)
+            if ($edit -ne [IntPtr]::Zero) { break }
+        }
+    }
+    Check "the open dialog appeared (owned by the standalone)" ($dlg -ne [IntPtr]::Zero)
+    Check "it is the IFileOpenDialog layout with a file name field" ($edit -ne [IntPtr]::Zero)
+    if ($edit -ne [IntPtr]::Zero) {
+        Start-Sleep -Milliseconds 500
+        $r = [IntPtr]::Zero
+        [void][BloodDlg]::SendText($edit, 0x000C, [IntPtr]::Zero, $wavOdd, 2, 5000, [ref]$r)   # WM_SETTEXT
+        Start-Sleep -Milliseconds 300
+        $open = [BloodDlg]::GetDlgItem($dlg, 1)                                                 # IDOK
+        [void][BloodDlg]::Send($open, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero, 2, 10000, [ref]$r) # BM_CLICK
+        for ($i = 0; $i -lt 50 -and [BloodDlg]::IsWindow($dlg); $i++) { Start-Sleep -Milliseconds 100 }
+        Check "the dialog closed after Open" (-not [BloodDlg]::IsWindow($dlg))
+    }
+    Start-Sleep -Seconds 2
     if (-not $p.HasExited) { $p.Kill() }
+    [void]$p.WaitForExit(10000) # the log stays locked until the process is gone
     $text = ""
     if (Test-Path $log2) { $text = [IO.File]::ReadAllText($log2, [Text.Encoding]::UTF8) }
-    Expect "path typed into the dialog is delivered" $text 'via=dialog name="tone.wav" bytes=192044 result=accepted'
-} else {
-    Write-Host ""
-    Write-Host "Skipped: the real IFileOpenDialog (rerun with -Interactive in a desktop session, or start"
-    Write-Host "  `"$exe`""
-    Write-Host "by hand, press LOAD, pick a .wav; then drag a .wav from Explorer onto the window)."
+    Expect "the plugin's request opened IFileOpenDialog" $text 'dialog: IFileOpenDialog'
+    Expect "the chosen path, with spaces and a non-ASCII name, is delivered" $text ('via=dialog name="' + $oddName + '" bytes=192044 result=accepted')
 }
 
 Say "Result: $script:pass passed, $script:fail failed"
