@@ -42,7 +42,7 @@ For a DAW, choose a **plugins** download. It includes 15 CLAP, VST3 and LV2 plug
 | Linux ARM64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins_0.2.0_arm64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-linux-arm64.tar.gz) |
 | macOS Apple silicon | [PKG](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-macos-arm64.pkg) | [DMG with AUv2 and other formats](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-macos-arm64.dmg) |
 
-Linux builds target Ubuntu 24.04. Windows setup is unsigned. Both macOS downloads include AUv2 and use ad hoc bundle signatures without notarization. Check downloads against [SHA256SUMS.txt](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/SHA256SUMS.txt).
+Linux builds target Ubuntu 24.04. Windows setup is unsigned. The macOS v0.2.0 downloads above include AUv2 and use ad hoc bundle signatures without notarization. The [next release requires Apple signing and notarization](docs/framework-development.md#macos-release-signing). Check downloads against [SHA256SUMS.txt](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/SHA256SUMS.txt).
 
 For plugin development, [install the native CLI and SDK](#quick-start). Each release must pass a [clean installation test and audio comparisons](docs/framework-development.md#release-gates) across native DSP, WASM and the packaged host formats. Run `just audio-equivalence` locally.
 
@@ -71,7 +71,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
   <tr>
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#jt4000"><img src="assets/examples/jt4000.png" alt="JT-4000 Micro Hardware Editor" width="300"></a><br>
-      <strong><a href="https://helgesverre.github.io/blood-dsp/#jt4000">JT-4000 Micro</a></strong><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#jt4000">JT-4000 Micro Editor</a></strong><br>
       <sub>0→2 · Hardware synth editor, CoreMIDI/WebMIDI SysEx librarian, 32-slot bank &amp; 4-voice preview</sub>
     </td>
     <td align="center" width="33%">

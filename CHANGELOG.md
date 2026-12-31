@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Individual plugin downloads and suite installers with separate plugin and format choices on macOS, Windows and Linux. Standalone apps are opt-in. The SDK remains a separate download.
+
+### Changed
+- The Linux DEB installs plugins only. The Linux suite tarball includes an interactive installer for plugins and standalone apps.
+- The JT-4000 Micro Editor uses its full name in hosts and launchers. Plugin IDs and bundle paths stay the same.
+
 ## [0.2.0] - 2026-12-31
 
 ### Fixed
