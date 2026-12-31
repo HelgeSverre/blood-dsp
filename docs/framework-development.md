@@ -55,25 +55,29 @@ just uninstall
 ### Launch Any Reference Plugin Standalone (macOS Metal GPU 2× Retina)
 
 ```sh
-just bloody        # Bloody circulation wavetable synth
-just rack          # Rack 38-module modular synthesizer sandbox
-just awakth        # Awakth 189-param dual-layer supersaw poly-synth
-just post          # POST PC-speaker synth with a text-mode setup-utility editor
-just vitriol       # Vitriol acid bass line with a 16-step sequencer
-just tourniquet    # Tourniquet bus compressor with sidechain
-just relapse       # Relapse three-head tape echo
-just biopsy        # Biopsy input sampler, slicer and granulator
-just jt4000        # Behringer JT-4000 Micro editor & librarian
-just nineohnine    # NineOhNine TR-909 rhythm composer
-just reverberb     # Reverberb morphing plate reverb
-just spectral      # Spectral Afterimage STFT freeze/warp
-just pathogen-fx   # Pathogen | FX 7-unit multi-FX
-just pathogen-arp  # Pathogen | ARP 64-pattern arpeggiator
-just sausage       # Blood Sausage parody fattener
-just file-probe    # File Probe sidechain + WAV file input probe
+just examples             # list the keys
+just run bloody           # Bloody circulation wavetable synth
+just run rack             # Rack modular synthesizer sandbox
+just run pathogen_fx      # any key from `just examples`
+just run vitriol --snapshot /tmp/vitriol.png --scale 1   # arguments go to the standalone
 ```
 
-### Launch the 15-Plugin WebAssembly Browser Playground
+### The Example Registry
+
+`examples/examples.json` is the single list of example plugins. It holds only what a `plugin.json` does not say: bundle name, entry package, runtime prefix, kind of editor (`none`, `canvas`, `canvas_key`, `canvas_hw_midi`), the standalone window title and the web playground card. Audio Unit codes, LV2 URIs, buses and parameter counts are read from each manifest.
+
+Everything reads it through `blood-dsp examples <view>`: the justfile (`build`, `build-core`, `build-web`, `install`, `validate-*`, `run`), the CLAP wrapper's `CMakeLists.txt` (which parses the JSON itself), `blood-dsp wclap`, `pages`, `lint-rt` and `screenshots`, and the playground page (through the generated `build/gen/examples.web.json`). No other file names the examples.
+
+To add an example:
+
+1. Create the plugin and entry packages (`blood-dsp new <name> --dir examples --workspace-deps --emit-entry`) and list both in `workspace.blood`.
+2. Add one entry to `examples/examples.json`. Give it a `web` block if it should appear in the playground.
+3. `just screenshot <key>` takes `assets/examples/<key>.png` from the standalone and makes the web thumbnail. Add the screenshot to the README gallery.
+4. `just examples-check` fails with the exact line that is missing: a workspace member, a manifest, a screenshot, a thumbnail or the README entry. CI runs it.
+
+`"dev": true` marks a framework probe (File Probe): it has a standalone and can be opened in the playground by URL, but it is not bundled or shown in the rail.
+
+### Launch the WebAssembly Browser Playground
 
 ```sh
 just web-demo      # serves http://127.0.0.1:8787 (AudioWorklet SAB + WebMIDI + ARIA)
@@ -91,7 +95,7 @@ just validate
 # Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60 & 16-voice CPU benchmark
 build/bin/blood-dsp bench --markdown docs/reports/audio-benchmark.md
 
-# Capture 2x Retina Metal GPU PNG screenshots for the reference GUI plugins
+# Capture 2x Retina Metal GPU PNG screenshots for all reference GUI plugins
 build/bin/blood-dsp screenshots --out-dir probes
 
 # Build macOS release installers (.tar.gz, .pkg, .dmg)
@@ -122,5 +126,5 @@ just rack-tables-check  # fail if out of date
 - `shims/` — Thin C11 / ObjC / ObjC++ / Metal / Direct2D / Cairo / WebAssembly format adapters & headers (`shims/include/`)
 - `cli/blood_dsp/` — Unified pure-Blood `blood-dsp` CLI (`doctor`, `new`, `bundle`, `validate`, `gen-meta`, `gen-entry`, `lint-rt`, `icons`, `embed-fonts`, `embed-assets`, `package`, `pages`, `serve`, `rack-tables`, `bench`, `screenshots`)
 - `scripts/` — `install.sh`, `install.ps1` (consumer CLI/SDK installers), `fetch_deps.sh`, `apply_clap_wrapper_patches.sh`
-- `examples/` — 15 reference GUI plugins + headless `gain` utility + `file_probe` probe
+- `examples/` — the reference plugins, listed in `examples/examples.json`
 - `docs/` — Living framework documentation (`architecture.md`, `plugin-authoring-guide.md`, `api-reference.md`, `framework-development.md`) plus archived pre-build `plans/` and `research/`

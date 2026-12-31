@@ -330,7 +330,7 @@ flowchart LR
 
 ## Framework Development
 
-Want to contribute to Blood DSP itself, build the 15 reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just bloody`, `just sausage`, `just web-demo`, `just validate`).
+Want to contribute to Blood DSP itself, build the reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just run bloody`, `just web-demo`, `just validate`).
 
 For historical pre-build architecture design documents and primary-source format/MIDI/Blood probes, see the archived [Master Architecture Plan](docs/plans/00-blood-dsp-master-plan.md) and [Research Archive](docs/research/README.md).
 

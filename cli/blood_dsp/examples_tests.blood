@@ -1,0 +1,97 @@
+namespace blood_dsp_cli
+
+// Tests for the example registry (`examples.blood`, `examples/examples.json`).
+
+test "examples_parse_applies_defaults_and_reads_the_web_card" {
+    let raw = "{\"examples\": [{\"slug\": \"drive\", \"bundle\": \"Drive\", \"rt_prefix\": \"blooddrv\", \"ui\": \"canvas_key\", \"plugins\": [{\"key\": \"drive\", \"title\": \"DRIVE\", \"web\": {\"name\": \"Drive\", \"cat\": \"SAT\", \"group\": \"fx\", \"blurb\": \"A drive\"}}]}, {\"slug\": \"pair\", \"rt_prefix\": \"bloodpair\", \"manifest\": \"examples/pair_entry/plugin.json\", \"packages\": [\"examples/a\", \"examples/b\"], \"plugins\": [{\"key\": \"a\", \"standalone_in\": 4}, {\"key\": \"b\"}]}, {\"bundle\": \"NoSlug\"}, {\"slug\": \"probe\", \"rt_prefix\": \"bloodprb\", \"dev\": true, \"plugins\": [{\"key\": \"probe\"}]}]}"
+    let exs = parse_examples(raw)
+    // The entry without a slug is dropped.
+    assert exs.len() == 3u64
+    let d = exs[0]
+    assert d.manifest == "examples/drive/plugin.json" && d.entry == "drive_entry"
+    assert d.packages.len() == 1u64 && d.packages[0] == "examples/drive"
+    assert !d.dev && d.ui == "canvas_key"
+    assert d.plugins[0].standalone == "drive" && d.plugins[0].standalone_in == EXAMPLE_DERIVE
+    assert d.plugins[0].has_web && d.plugins[0].web_cat == "SAT" && d.plugins[0].web_group == "fx"
+    assert example_core_lib(d) == "build/core/libdrive_core.a" && example_wasm(d) == "build/core/drive_core.wasm"
+    // Two plugins in one bundle: each standalone is named after its key, and the bundle defaults to the slug.
+    let p = exs[1]
+    assert p.bundle == "pair" && p.ui == "canvas" && p.packages.len() == 2u64
+    assert p.plugins[0].standalone == "a" && p.plugins[1].standalone == "b"
+    assert p.plugins[0].standalone_in == 4u64 && !p.plugins[0].has_web
+    assert exs[2].dev
+    // Probes are left out of what gets bundled, and listed among the standalones.
+    assert examples_view_bundles(exs.view_of()) == "Drive pair\n"
+    let plugins = examples_view_plugins(exs.view_of())
+    assert plugins.contains("Drive\tdrive\texamples/drive/plugin.json\tdrive.dylib\tblooddrv\tbuild/core/libdrive_core.a\tcanvas_key\tdrive_entry\tbuild/core/drive_core.wasm\n")
+    assert !plugins.contains("probe")
+    assert examples_view_keys(exs.view_of()).contains("probe\tprobe\tcanvas\tdev\n")
+    assert parse_examples("not json").len() == 0u64
+}
+
+test "examples_registry_agrees_with_the_repo_and_derives_from_the_manifests" {
+    provide { std.sys.Host } {
+        let root = test_repo_root()
+        let exs = load_examples(root)
+        assert exs.len() >= 16u64
+        let errs = check_examples(root, exs.view_of())
+        let i = 0u64
+        while i < errs.len() {
+            std.sys.Stdio.eprintln("examples check: ${errs[i]}")
+            i = i + 1u64
+        }
+        assert errs.len() == 0u64
+
+        // Audio Unit codes and LV2 URIs come from the manifests, not from the registry.
+        let au = examples_view_au(root, exs.view_of())
+        assert au.contains("aufx\tGain\tBlDs\n") && au.contains("aumi\tPar1\tBlDs\n") && au.contains("aumf\tBpsy\tBlDs\n")
+        let lv2 = examples_view_lv2(root, exs.view_of())
+        assert lv2.contains("PathogenSuite\tpathogen_suite.dylib\thttps://helge.audio/plugins/blood-dsp-pathogen-fx https://helge.audio/plugins/blood-dsp-pathogen-arp\n")
+        assert !lv2.contains("FileProbe")
+
+        // Standalone channels: the main bus by default, the registry's number when it gives one.
+        let fx = examples_view_standalone(root, exs.view_of(), "pathogen_fx") ?? ""
+        assert fx.contains("EX_INDEX=0\n") && fx.contains("EX_IN=4\n") && fx.contains("EX_OUT=2\n")
+        assert fx.contains("EX_TITLE='Pathogen | FX'\n") && fx.contains("EX_BIN='output/blood_dsp_pathogen_fx_standalone'\n")
+        let arp = examples_view_standalone(root, exs.view_of(), "pathogen_arp") ?? ""
+        assert arp.contains("EX_INDEX=1\n") && arp.contains("EX_IN=0\n") && arp.contains("EX_OUT=0\n")
+        let trn = examples_view_standalone(root, exs.view_of(), "tourniquet") ?? ""
+        assert trn.contains("EX_IN=2\n") && trn.contains("EX_UI='canvas_key'\n")
+        let jt = examples_view_standalone(root, exs.view_of(), "jt4000") ?? ""
+        assert jt.contains("EX_BIN='output/blood_dsp_jt4000_editor_standalone'\n") && jt.contains("EX_BUNDLE='JT4000Editor'\n")
+        match examples_view_standalone(root, exs.view_of(), "no_such_key") {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+
+        // The web list: one record per card, the probe flagged, Gain (no card) left out.
+        let web = examples_web_json(root, exs.view_of())
+        assert web.contains("\"key\": \"pathogen_arp\"") && web.contains("\"pluginIndex\": 1, \"audioIn\": 0, \"audioOut\": 0, \"noteOut\": true")
+        assert web.contains("\"paramCount\": 44") && web.contains("\"io\": \"4→2\"") && web.contains("\"io\": \"MIDI\"")
+        assert web.contains("\"key\": \"jt4000\", \"name\": \"JT-4000 Micro\"") && web.contains("\"hwMidi\": true")
+        assert web.contains("\"key\": \"file_probe\"") && web.contains("\"dev\": true")
+        assert !web.contains("\"key\": \"gain\"")
+    }
+}
+
+test "examples_check_reports_what_is_missing" {
+    provide { std.sys.Host } {
+        let root = test_repo_root()
+        let raw = "{\"examples\": [{\"slug\": \"ghost\", \"bundle\": \"Ghost\", \"rt_prefix\": \"bloodgain\", \"ui\": \"webview\", \"plugins\": [{\"key\": \"ghost\", \"web\": {\"name\": \"Ghost\", \"cat\": \"X\", \"group\": \"toys\", \"blurb\": \"b\"}}]}, {\"slug\": \"gain\", \"bundle\": \"Gain\", \"rt_prefix\": \"bloodgain\", \"ui\": \"none\", \"plugins\": [{\"key\": \"gain\"}, {\"key\": \"gain2\"}]}]}"
+        let exs = parse_examples(raw)
+        let errs = check_examples(root, exs.view_of())
+        let all = std.bytes.Bytes.with_capacity(2048u64)
+        let i = 0u64
+        while i < errs.len() { all.push_str(errs[i]); all.push_str("\n"); i = i + 1u64 }
+        let t = all.to_str() ?? ""
+        assert t.contains("ui 'webview' is not one of")
+        assert t.contains("rt_prefix 'bloodgain' is also used by 'gain'")
+        assert t.contains("workspace.blood does not list examples/ghost_entry")
+        assert t.contains("manifest examples/ghost/plugin.json does not exist")
+        assert t.contains("web group 'toys' is not inst, fx or midi")
+        assert t.contains("screenshot assets/examples/ghost.png is missing")
+        assert t.contains("thumbnail assets/examples/thumbs/ghost.webp is missing")
+        assert t.contains("the registry lists 2 plugin(s), examples/gain/plugin.json has 1")
+        assert check_examples(root, parse_examples("{}").view_of()).len() == 1u64
+    }
+}
