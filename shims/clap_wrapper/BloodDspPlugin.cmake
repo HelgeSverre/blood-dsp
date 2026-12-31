@@ -122,8 +122,22 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
     elseif (WIN32)
         if (HAS_CANVAS)
             target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
-            target_include_directories(${IMPL_TARGET} PRIVATE "${BLOOD_REPO_ROOT}/shims/ui_native")
-            target_link_libraries(${IMPL_TARGET} PUBLIC d2d1 dwrite windowscodecs ole32 user32 gdi32)
+            target_include_directories(${IMPL_TARGET} PRIVATE
+                "${BLOOD_GEN_DIR}"
+                "${BLOOD_REPO_ROOT}/shims/ui_native"
+            )
+            target_link_libraries(${IMPL_TARGET} PUBLIC d2d1 dwrite windowscodecs ole32 user32 gdi32 shell32 comdlg32 uuid)
+            if (GUI_MODE STREQUAL "CANVAS_KEY")
+                target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_UI_KEY_INPUT=1)
+            endif()
+            if (GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+                target_compile_definitions(${IMPL_TARGET} PRIVATE
+                    BLOOD_UI_KEY_INPUT=1
+                    BLOOD_PLUGIN_HW_MIDI=1
+                )
+                target_include_directories(${IMPL_TARGET} PRIVATE "${BLOOD_REPO_ROOT}/shims/midi_hw")
+                target_link_libraries(${IMPL_TARGET} PUBLIC winmm)
+            endif()
         endif()
     elseif (UNIX)
         target_link_libraries(${IMPL_TARGET} PUBLIC pthread m dl)
@@ -132,10 +146,21 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
             pkg_check_modules(BLOOD_LINUX_GUI REQUIRED x11 cairo pangocairo)
             target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
             target_include_directories(${IMPL_TARGET} PRIVATE
+                "${BLOOD_GEN_DIR}"
                 "${BLOOD_REPO_ROOT}/shims/ui_native"
                 ${BLOOD_LINUX_GUI_INCLUDE_DIRS}
             )
             target_link_libraries(${IMPL_TARGET} PUBLIC ${BLOOD_LINUX_GUI_LIBRARIES})
+            if (GUI_MODE STREQUAL "CANVAS_KEY")
+                target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_UI_KEY_INPUT=1)
+            endif()
+            if (GUI_MODE STREQUAL "CANVAS_HW_MIDI")
+                target_compile_definitions(${IMPL_TARGET} PRIVATE
+                    BLOOD_UI_KEY_INPUT=1
+                    BLOOD_PLUGIN_HW_MIDI=1
+                )
+                target_include_directories(${IMPL_TARGET} PRIVATE "${BLOOD_REPO_ROOT}/shims/midi_hw")
+            endif()
             # GLib/GObject/Pango register static process-global types and must never be unloaded by host dlclose()
             target_link_options(${IMPL_TARGET} INTERFACE "-Wl,-z,nodelete")
         endif()

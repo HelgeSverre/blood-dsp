@@ -68,6 +68,9 @@ static inline void blood_main_timer_stop(BloodMainTimer *t) {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "user32.lib")
+#endif
 
 typedef struct BloodMainTimer {
     HWND             hwnd;

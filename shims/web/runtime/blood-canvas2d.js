@@ -356,9 +356,10 @@ function resolveAssetUrl(name) {
 }
 
 function registerImage(slot, name) {
+  const url = resolveAssetUrl(name);
   const cur = IMAGE_SLOTS[slot];
-  if (cur && cur.name === name) return;
-  const entry = { name, img: null, tints: [] };
+  if (cur && cur.url === url) return;
+  const entry = { name, url, img: null, tints: [] };
   IMAGE_SLOTS[slot] = entry;
   if (typeof Image === "undefined") return;
   const img = new Image();
@@ -369,7 +370,7 @@ function registerImage(slot, name) {
       imagesVersion++;
     }
   };
-  img.src = resolveAssetUrl(name);
+  img.src = url;
 }
 
 /** Returns the image multiplied by `rgb` (0xBBGGRR), baked into a cached offscreen canvas. */
@@ -1306,6 +1307,10 @@ export class BloodCanvas2DHost {
   destroy() {
     if (this._raf) cancelAnimationFrame(this._raf);
     if (this._ac) this._ac.abort();
+    if (this._fileInput) {
+      this._fileInput.remove();
+      this._fileInput = null;
+    }
     this.ex.blood_dsp_v1_destroy(this._handlesPtr);
   }
 }

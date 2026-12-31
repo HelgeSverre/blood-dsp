@@ -20,13 +20,13 @@
 #include <AudioUnit/AudioUnit.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMIDI/CoreMIDI.h>
+#include <dispatch/dispatch.h>
 
 #include "blood_dsp_v1.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
 #include "blood_main_timer.h"
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
-#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include "direct_auv2_ui_bridge.h"
 #endif
