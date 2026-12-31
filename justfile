@@ -66,7 +66,10 @@ build: build-core _ensure-cli
     for p in {{bundles}}; do
       codesign --force --sign - --timestamp=none "output/${p}.clap" "output/${p}.vst3" "output/${p}.component"
     done
-    lv2_inc="$(brew --prefix lv2)/include"
+    lv2_inc="$(brew --prefix lv2 2>/dev/null)/include"
+    if [[ ! -f "${lv2_inc}/lv2/core/lv2.h" ]]; then
+      lv2_inc="shims/vendor/lv2/include"
+    fi
     for spec in "${plugin_specs[@]}"; do
       IFS=: read -r bname slug manifest dylib pfx core <<< "$spec"
       hdr="$(pwd)/build/gen/${slug}_profile.h"
@@ -577,6 +580,7 @@ _standalone-biopsy: _preflight _ensure-cli
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_biopsy_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_biopsy_standalone
+[private]
 _standalone-file-probe:
     just _standalone-canvas file_probe_entry file_probe bloodfprb "File Probe" 0 4 2
 
@@ -669,6 +673,10 @@ _standalone-pathogen-arp: _preflight _ensure-cli
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \
       -lpthread -lm -o output/blood_dsp_pathogen_arp_standalone
     codesign --force --sign - --timestamp=none output/blood_dsp_pathogen_arp_standalone
+
+# Build the pure-Blood blood-dsp CLI binary
+[group('build')]
+cli: _ensure-cli
 
 [private]
 _ensure-cli: _preflight

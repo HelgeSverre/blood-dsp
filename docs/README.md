@@ -10,12 +10,12 @@ Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and m
 
 ## For Framework Contributors
 
-- **[Framework Development Guide](framework-development.md)** — Cloning the repository, `just` recipes, running the 584-test suite & sanitizers, building and launching the 10 reference plugins + WebAssembly playground, multi-format validation, and release installer packaging.
-- **[Portfolio Audio Quality & CPU Benchmark](reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample ITU-R BS.1770-4 LUFS, 4× Kaiser-Sinc True Peak, DC offset, T60, unity null, MIDI timing, 16-voice CPU %, and FTZ/DAZ safety report across all 10 reference plugins.
+- **[Framework Development Guide](framework-development.md)** — Cloning the repository, `just` recipes, running the 1,071-test suite & sanitizers, building and launching the 15 reference plugins + WebAssembly playground, multi-format validation, and release installer packaging.
+- **[Portfolio Audio Quality & CPU Benchmark](reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample ITU-R BS.1770-4 LUFS, 4× Kaiser-Sinc True Peak, DC offset, T60, unity null, MIDI timing, 16-voice CPU %, and FTZ/DAZ safety report across the benchmarked reference plugins.
 
 ## Historical Plans & Primary-Source Research
 
 The files under `docs/plans/` and `docs/research/` capture the initial design rationale, DAW quirk matrices, MIDI 2.0 / SysEx specifications, and Blood `0.0.26` compiler probes produced while designing the framework. For current public APIs and CLI commands, use the documentation above.
 
 - **Architecture Plans:** [Master Plan](plans/00-blood-dsp-master-plan.md) · [C-ABI & Format Adapters](plans/01-abi-and-format-adapters.md) · [DSP Stdlib & RT Safety](plans/02-dsp-stdlib-and-rt-safety.md) · [GUI, Tooling & Verification](plans/03-gui-tooling-and-testing.md) · [Legacy DPF Migration](plans/legacy-dpf-migration.md)
-- **Research Archive:** [Index & Empirical Constraints](research/README.md) (`01`–`09`: local plugin audit, Blood language probes, framework survey, format ABIs, GUI/RT safety, Web/WASM, MIDI 1.0/MPE/2.0 UMP, SysEx hardware editors, JT-4000 firmware protocol).
+- **Research Archive:** [Index & Empirical Constraints](research/README.md) (`01`–`10`: local plugin audit, Blood language probes, framework survey, format ABIs, GUI/RT safety, Web/WASM, MIDI 1.0/MPE/2.0 UMP, SysEx hardware editors, JT-4000 firmware protocol, acid bass voice).

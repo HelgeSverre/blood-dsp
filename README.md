@@ -33,7 +33,7 @@
 
 ## Example Plugins
 
-All 10 GUI plugins (plus the headless `Gain` reference utility) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
+All 15 GUI plugins (plus the headless `Gain` utility and `File Probe` test fixture) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
 
 <table>
   <tr>
@@ -94,30 +94,30 @@ All 10 GUI plugins (plus the headless `Gain` reference utility) are built from p
       <sub>2→2 · Parody fattener: pre-emphasis, drive &amp; 4× oversampled soft clipper, with an ink-drawn sausage whose grin, heat and skin follow the knobs</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/examples/post.png" alt="POST PC-Speaker Synthesizer" width="300"><br>
-      <strong>POST</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#post"><img src="assets/examples/post.png" alt="POST PC-Speaker Synthesizer" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#post">POST</a></strong><br>
       <sub>0→2 · One-voice PC-speaker synth: quantized timer pitch, arpeggio chords, 1-bit PWM digitizer, drive-mechanism drums &amp; a text-mode setup-utility editor</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/examples/vitriol.png" alt="Vitriol Acid Bass Line" width="300"><br>
-      <strong>Vitriol</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#vitriol"><img src="assets/examples/vitriol.png" alt="Vitriol Acid Bass Line" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#vitriol">Vitriol</a></strong><br>
       <sub>0→2 · Acid bass line: coupled 4-pole diode ladder, overdrive, filter FM, accent-sweep capacitor, variable slide &amp; a 16-step sequencer with 24 patterns</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="assets/examples/tourniquet.png" alt="Tourniquet Bus Compressor" width="300"><br>
-      <strong>Tourniquet</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#tourniquet"><img src="assets/examples/tourniquet.png" alt="Tourniquet Bus Compressor" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#tourniquet">Tourniquet</a></strong><br>
       <sub>4→2 · Bus compressor with external sidechain, look-ahead &amp; a chart-recorder display of level and gain reduction</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/examples/relapse.png" alt="Relapse Tape Echo" width="300"><br>
-      <strong>Relapse</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#relapse"><img src="assets/examples/relapse.png" alt="Relapse Tape Echo" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#relapse">Relapse</a></strong><br>
       <sub>2→2 · Three-head tape echo: drag the heads along the tape, with wow, flutter, saturation &amp; freeze</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/examples/biopsy.png" alt="Biopsy Sample Slicer" width="300"><br>
-      <strong>Biopsy</strong><br>
+      <a href="https://helgesverre.github.io/blood-dsp/#biopsy"><img src="assets/examples/biopsy.png" alt="Biopsy Sample Slicer" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#biopsy">Biopsy</a></strong><br>
       <sub>2→2 · Samples its input, slices it across the keys and granulates it, drawn as a stained specimen</sub>
     </td>
   </tr>
@@ -173,7 +173,7 @@ blood-dsp install ./dist
 blood-dsp preview --web ./dist
 ```
 
-On macOS `--formats` defaults to `clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` (signed). On Linux it defaults to `clap,lv2,wasm,wam2,wclap`.
+On macOS `--formats` defaults to `clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` (signed). On Linux and Windows it defaults to `clap,vst3,lv2,wasm,wam2,wclap,standalone`.
 
 ### 3. Or Add Packages Directly to Any Blood Project
 
@@ -249,9 +249,9 @@ See the **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md
 | **VST3 3.8.1+** | macOS, Linux, Windows | `.vst3` + `moduleinfo.json` | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 VST3 (`IPlugView` gestures/zoom, `IMidiMapping2`) | `pluginval` L10, Ableton Live 12 |
 | **Audio Unit v2** | macOS | `.component` (`sandboxSafe`) | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 AUv2 (`AUCocoaUIBase`, UMP, `0→12` multi-out, `4→2` sidechain) | `auval -strict`, `pluginval` L10 |
 | **Audio Unit v3** | macOS & **iOS/iPadOS** (`arm64`) | `.appex` + host `.app` | AppKit `AUViewController` (macOS) & UIKit touch/Retina `BloodAuv3View_iOS` (`iphoneos` & Simulator) | `auval -oop -strict`, iPad & iPhone |
-| **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI` | `sord_validate`, `lv2lint -Ewarn` |
-| **Standalone** | macOS (Linux/Win CMake) | Native app + CLI | CoreAudio (`os_workgroup_join`), CoreMIDI, headless `--snapshot`/`--bench`/`--drag`/`--note`/`--audio` | Automated PNG & bench suite |
-| **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + 9-tab Chromium |
+| **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI`, `ui:X11UI`, & `ui:WindowsUI` (vendored LV2 1.18 headers) | `sord_validate`, `lv2lint -Ewarn`, live Win32 probe |
+| **Standalone** | macOS, Linux, Windows | Native app + CLI | Native `blood-dsp bundle` (`miniaudio`, CoreMIDI/ALSA/WinMM, headless `--snapshot`/`--bench`/`--drag`/`--file`) | Automated PNG, file-drop & bench suite |
+| **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + 15-plugin Playground |
 | **WAM 2.0** | WAM 2.0 hosts | Zero-GC `BloodWamProcessor` + `descriptor.json` | Canvas2D + WebAudio worklet | Node syntax & WAM metadata checks |
 | **WCLAP32** | Web & `wclap-bridge` | `.wclap.wasm` (0 imports) | Reuses `clap_entry_shim.c` via `wasm-ld` | Freestanding `wasm32` build |
 
@@ -275,14 +275,14 @@ flowchart LR
 
 | Package | Capabilities | Purpose |
 | :--- | :--- | :--- |
-| **`blood_dsp_core`** | `caps: []` | DSP stdlib over Blood's `pkg/audio`: buffers & alias checks, SVF/ladder/biquad filters, PolyBLEP/BLAMP oscillators, CV/modular utilities, delays, Dattorro/FDN reverbs, ADAA1/2, HIIR/FIR oversampling, Sinc resampler, FFT/STFT/convolver, lock-free `rt_sync` (`SpscU64`, `TripleBuffer`, `Snapshot<T>`, `TraceRing`, `ReaperCap`) |
+| **`blood_dsp_core`** | `caps: []` | DSP stdlib over Blood's `pkg/audio`: buffers & alias checks, SVF/ladder/biquad filters, PolyBLEP/BLAMP oscillators, CV/modular utilities, delays, Dattorro/FDN reverbs, ADAA1/2, HIIR/FIR oversampling, Sinc resampler, bounded WAV decoder (`audiofile`), FFT/STFT/convolver, lock-free `rt_sync` (`SpscU64`, `TripleBuffer`, `Snapshot<T>`, `TraceRing`, `ReaperCap`) |
 | **`blood_dsp_params`** | `caps: []` | `ParamSpec`/`ParamTable`, atomic dirty-bitmask `ParamStore`, smoothers, zero-alloc unit format/parse, CRC-32 `"BDSP"` & count-tolerant `"BDPB"` state codecs, cross-format presets, `RemoteControlBank`, gesture-coalesced `UndoStack` |
 | **`blood_dsp_midi`** | `caps: []` | RT-safe MIDI 1.0 parser, MPE v1.0 dual-zone MCM & Note-Off latching, MIDI 2.0 UMP + `M2-115-U` scaling, unified `MidiNormalizer`, SysEx7/SysEx8/MDS + checksums, `SmfWriter` (`.mid`) |
 | **`blood_dsp_synth`** | `caps: []` | Cross-voice SoA `VoiceManager` (Poly/Mono/Legato, MPE, UMP, poly-mod), 2-pass `ModMatrix`, `.scl`/`.kbm` `TuningTable`, BBT `TransportTracker`, `StepSequencer` |
 | **`blood_dsp_plugin`** | `caps: []` | `PluginMeta`, `HardwareTopology`, latency-compensated `SoftBypass`, `Editor` trait & `linear` `EditorHandle` |
 | **`blood_dsp_hw`** | `caps: []` | Pure off-RT hardware synth editor engine over mockable `service MidiHardware`: `SysExParamBinding`, 6-byte DIN TX pacer, drag coalescer, echo suppressor, `BulkTransferFsm`, local-authorized `TotalRecallChunk` |
 | **`blood_dsp_hw_librarian`** | `[.Clock, .Env, .Fs, .Stdio]` | Desktop persistent patch librarian on first-party `pkg/bsqlite` WAL + `pkg/fuzzy` |
-| **`blood_dsp_ui`** | `caps: []` | 20-opcode `Canvas2D` vector API (`BloodDrawCmdV1`), widgets (`TextFieldState`, knobs, meters, keybeds), `UiModel`, `A11yTree` + 6 WCAG 2.1 AA / color-blind palettes |
+| **`blood_dsp_ui`** | `caps: []` | 22-opcode `Canvas2D` vector API (`BloodDrawCmdV1`), headless `WidgetContext.*_control` interaction layer + styled widgets (`TextFieldState`, knobs, meters, keybeds), `layout` helpers, `UiModel`, `A11yTree` + 6 WCAG 2.1 AA / color-blind palettes |
 | **`blood_dsp_ui_cpu`** | `caps: []` | Pure-Blood 32×32 dirty-tile software rasterizer + BGRA PNG encoder |
 | **`blood_dsp_ui_gpu`** | `caps: []` | Pure-Blood GPU display-list batcher (128-byte `@repr(C)` `GpuInstance`, Z-ordered `DrawRun`s) paired with the analytical SDF macOS Metal renderer (`shims/ui_native/blood_ui_metal.m`) |
 | **`blood_dsp_cabi`** | `caps: []` + `ffi` | Canonical `@repr(C)` `blood_dsp_v1` ABI mirrors, `"BDSP"` stream bridge, event decoder |
@@ -298,8 +298,8 @@ flowchart LR
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
 ### For Framework Contributors & Reference Portfolio
-- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the 584-test suite, building/installing the 10 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
-- **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across all 10 reference plugins.
+- **[Framework Development Guide](docs/framework-development.md)** — Cloning the repository, running the 1,071-test suite, building/installing the 15 reference plugins, launching standalone & WebAssembly demos, and running multi-format validators & release installers.
+- **[Portfolio Audio Quality & CPU Benchmark](docs/reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60, unity null, MIDI timing, and 16-voice CPU % report across the benchmarked reference plugins.
 
 ---
 
@@ -330,7 +330,7 @@ flowchart LR
 
 ## Framework Development
 
-Want to contribute to Blood DSP itself, build the 10 reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just bloody`, `just sausage`, `just web-demo`, `just validate`).
+Want to contribute to Blood DSP itself, build the 15 reference plugins, or run the interactive browser playground locally? Clone this repository and see the **[Framework Development Guide](docs/framework-development.md)** (`just build`, `just test`, `just bloody`, `just sausage`, `just web-demo`, `just validate`).
 
 For historical pre-build architecture design documents and primary-source format/MIDI/Blood probes, see the archived [Master Architecture Plan](docs/plans/00-blood-dsp-master-plan.md) and [Research Archive](docs/research/README.md).
 

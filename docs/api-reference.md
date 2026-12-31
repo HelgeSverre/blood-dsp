@@ -21,6 +21,7 @@ Core real-time DSP building blocks, audio buffers, math, CV/modular utilities, s
 | `reverb.blood` | `blood_dsp_core.reverb` | `PlateParams`, `PlateBranch`, `DattorroPlate`, `HouseholderFdn8` |
 | `nonlinear.blood` | `blood_dsp_core.nonlinear` | `ShaperKind`, `Adaa1`, `Adaa2`, `BitCrusher`, `eval_f`/`f1`/`f2`, `ring_mod_stereo` |
 | `rates.blood` | `blood_dsp_core.rates` | `HalfBandFir15`, `FirOversampler4x`, `HiirOversampler4x`, `OsFactor`, `VariableOversampling`, `QuadSample`, `SincResampler`, `CoreRateAdapter` |
+| `audiofile.blood` | `blood_dsp_core.audiofile` | `HARD_MAX_FRAMES`, `WavInfo`, `StereoAudio`, `probe_wav`, `decode_wav`, `resample`, `to_rate`, `decode_wav_at` (bounded PCM 8/16/24/32-bit + IEEE float 32/64-bit + `WAVE_FORMAT_EXTENSIBLE` WAV decoder & windowed-sinc resampler) |
 | `spectral.blood` | `blood_dsp_core.spectral` | `RealFftF32`, `RealFftF64`, `StftProcessor`, `IrAsset` (`linear`), `PartitionedConvolver`, `reclaim_ir_asset`, `spectral_flux`, `parabolic_peak_offset`, `smooth_spectral_envelope` |
 | `events.blood` | `blood_dsp_core.events` | `NoteExprKind`, `AudioEventKind`, `AudioEvent`, `ProcessStatus`, `EventBuffer` |
 | `rt_sync.blood` | `blood_dsp_core.rt_sync` | `ReaperCap`, `reaper_cap_non_rt`, `SpscU64State`/`Producer`/`Consumer` (`spsc_u64_pair`), `PackedMidiEvent`, `UiMidiSender`/`UiMidiReceiver` (`ui_midi_ring_pair`), `AtomicF32`, `StereoPeakMeter`, `TripleSync`/`Writer`/`Reader` (`triple_buffer_pair`, `TripleReader.empty`), `Snapshot<T>`/`SnapshotWriter`/`SnapshotReader` (`snapshot_channel`), `TraceRing`, `RtDiagEvent`, `AssetPipeWorker`/`AssetPipeAudio` (`asset_pipe_pair`) |
@@ -132,7 +133,7 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
   - Parameters & state: `blood_dsp_v1_param_count`, `param_get`, `param_set`, `param_format`, `param_parse`, `state_save`, `state_load`
   - RT → GUI telemetry: `blood_dsp_v1_gui_get_rt_status`, `gui_set_rt_status`, `gui_get_rt_blob`, `gui_set_rt_blob`
   - `blood_dsp_v1_latency_samples` / `tail_samples` take the shared handle and are read on the main thread only; adapters compare them there and notify the host when they change while running (`shims/include/blood_main_timer.h` is the main-thread timer VST3 and Audio Unit v2 use)
-- **`blood_dsp_ui_v1.h`** — 20-opcode vector canvas ABI (`BloodDrawCmdV1` = 72 B, `BloodPathSegV1` = 28 B, `blood_ui_frame_info_v1` = 24 B):
+- **`blood_dsp_ui_v1.h`** — 22-opcode vector canvas ABI (`BloodDrawCmdV1` = 72 B, `BloodPathSegV1` = 28 B, `blood_ui_frame_info_v1` = 24 B):
   - `blood_dsp_v1_gui_size`, `gui_pointer`, `gui_key`, `gui_build_canvas`, `gui_pop_midi`, `gui_set_frame_info`
   - File input (optional, `BLOOD_FILE_MAX_BYTES = 268435456`): `blood_dsp_v1_gui_file(shared, name, name_len, data, len)` returns > 0 when the plugin took the file; `blood_dsp_v1_gui_take_file_request(shared)` returns > 0 once after the editor asked for an open dialog. Native hosts reference them only when the plugin's manifest has `file_types`
   - State serial (optional): `blood_dsp_v1_state_serial(shared)` returns a counter that moves when state outside the parameters changes. Split-memory hosts (web) copy the editor's state to the audio instance only when it moved
@@ -166,8 +167,8 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | `--version` (`-V`) | Prints the installed SDK version, Git ref, Blood target version, and SDK path. |
 | `doctor [--json]` | Checks Blood `0.0.26`, Clang/MSVC (`BLOOD_CC`), `wasm-ld`, validators, Node, and platform tools (OS-aware on macOS, Linux, and Windows). |
 | `update [--version <ref>]` | Updates an installed Blood DSP SDK & CLI to the latest release or specified Git tag/branch. |
-| `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin + starter unit tests (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--gui`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`). |
-| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` — `vst3`/`auv2`/`au` alias `direct-vst3`/`direct-auv2`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,lv2,wasm,wam2,wclap` on Linux. |
+| `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin + starter unit tests (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--gui`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`, `--force`). |
+| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` — `vst3`/`auv2`/`au` alias `direct-vst3`/`direct-auv2`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,vst3,lv2,wasm,wam2,wclap,standalone` on Linux and Windows. |
 | `lint-rt [paths...]` | Runs the Layer-4 static RT-safety linter on the given plugin path(s) (or all framework packages when omitted; supports `--self-test`). |
 | `check` | Runs `blood check` in the current Blood plugin/workspace (or framework repo). |
 | `test` | Runs `blood test --release` in the current Blood plugin/workspace (`-k`/`--filter`, or `--sanitizers` for ASan/TSan/UBSan). |
@@ -175,9 +176,14 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | `validate <path>` | Runs installed host validators (`clap-validator`, `pluginval` L10, `sord_validate`) against bundles in a file or `dist/` directory. |
 | `preview [dir\|--web <dist>]` | Launches the plugin's native standalone GUI (auto-bundling if missing) or serves a COOP/COEP WebAssembly AudioWorklet + Canvas2D + ARIA preview (`--port 8787`). |
 | `watch [dir]` | Watches `.blood`, `plugin.json`, and `assets/` for edits, rebuilds with cached shims, and relaunches standalone GUI (or bumps `/__reload` with `--web`). |
-| `gen-meta` | Emits C profile headers, LV2 `.ttl` files, CLAP `.bdsp-preset` files, or WAM 2.0 bundles from `plugin.json` (`--check` for drift detection). |
+| `serve [--plugin-dir <dir>\|--dir <dir>]` | Serves a consumer plugin web preview (with COOP/COEP headers, SDK fonts, and `/__reload` polling) or static site (`--host`, `--port`, `--open`). |
+| `package` | Packages staged bundles (`--input-dir`, default `./dist`) into release installers (`--installer tarball\|pkg\|dmg\|deb\|inno`, `--out-dir`, `--name`, `--version`, `--sign-identity`, `--notarize-profile`) + `SHA256SUMS.txt` + SBOM `manifest.json` (auto-discovers Inno Setup 6 & 7 `ISCC.exe` on Windows). |
+| `gen-entry` | Generates or verifies (`--check`) a standalone `<slug>_entry` C-ABI wrapper crate from a pure `caps: []` plugin + `plugin.json`. |
+| `gen-meta` | Emits C profile headers, LV2 `.ttl` files (`ui:CocoaUI`/`ui:X11UI`/`ui:WindowsUI`), CLAP `.bdsp-preset` files, or WAM 2.0 bundles from `plugin.json` (`--check` for drift detection). |
+| `icons` | Generates `.icns`, Windows `.ico`/`.rc`, Linux `.desktop` + hicolor icons, VST3 1×/2× snapshots, macOS `.app`, and WAM 2.0 thumbnails purely in Blood. |
+| `embed-fonts` / `embed-assets` | Generates `blood_default_fonts.h` (SIL OFL fonts) or per-plugin `blood_plugin_assets.h` (embedded images, fonts, `file_types`). |
 | `auv3` | Builds signed macOS AUv3 `.appex` + host `.app`, or real **iOS/iPadOS `arm64` AUv3** with `--ios` (`--sdk iphoneos\|iphonesimulator`, `--min-ios 17.4`, `--no-canvas`). |
-| `direct-vst3` / `direct-auv2` | Builds Phase-2 zero-C++ Direct C11 VST3 or AUv2 bundles (`--has-gui`). |
+| `direct-vst3` / `direct-auv2` / `wclap` | Builds Phase-2 zero-C++ Direct C11 VST3/AUv2 or freestanding zero-import WCLAP32 bundles. |
 
 ### Framework Repo & Reference Portfolio Commands
 
@@ -185,10 +191,11 @@ Run inside a cloned `blood-dsp` checkout (see [Framework Development Guide](fram
 
 | Command | Purpose |
 | :--- | :--- |
-| `build [--web]` | Builds all 10 reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
-| `install` / `uninstall` | Installs/removes all 10 reference bundles in `~/Library/Audio/Plug-Ins/` (when invoked without a path). |
-| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 10-plugin WebAssembly playground. |
-| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for all 10 reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
-| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across all 10 reference bundles (when invoked without a path). |
+| `build [--web]` | Builds all reference native plugin bundles (and optional WAM 2.0 / WCLAP32 web targets). |
+| `install` / `uninstall` | Installs/removes all reference bundles in `~/Library/Audio/Plug-Ins/` (when invoked without a path). |
+| `preview [<plugin>\|--web]` | Launches a reference standalone GUI app or serves the 15-plugin WebAssembly playground. |
+| `pages` | Builds the self-contained static GitHub Pages playground bundle (`--out-dir`, `--site-url`). |
+| `screenshots` | Captures headless 2× Retina Metal GPU PNG snapshots for the reference GUI plugins (`--out-dir`/`--out`, `--scale`). |
+| `validate` | Runs `clap-validator`, `pluginval` L10, `auval -strict`, `sord_validate`, and `lv2lint` across the reference bundles (when invoked without a path). |
 | `bench` | Runs the pure-Blood portfolio audio quality, loudness, T60, and CPU benchmark suite (`--plugin`, `--markdown`, `--json`). |
-| `package` | Packages staged bundles into release installers (`--installer tarball\|pkg\|dmg\|deb\|inno`, `--out-dir`, `--sign-identity`, `--notarize-profile`) + `SHA256SUMS.txt` + SBOM `manifest.json`. |
+| `rack-tables [--check]` | Regenerates or verifies `examples/rack/` tables from `docs/design/rack/rack_catalogue.json`. |

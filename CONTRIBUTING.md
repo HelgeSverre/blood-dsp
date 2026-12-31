@@ -11,8 +11,8 @@ This guide is for contributors modifying the **Blood DSP SDK packages, native/we
 - **Blood `0.0.26`** (pinned in `workspace.blood`)
 - **Clang 22** (or Clang 23.1.8+; avoid Clang 23.1.1 due to a known loop-vectorization miscompile on Blood `0.0.26`)
   - macOS: `brew install llvm@22 ninja cmake just lv2 sord lld node` and `export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang`
-  - Linux (Ubuntu 24.04): `sudo apt-get install clang lld ninja-build cmake pkg-config python3 nodejs libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi`
-  - Windows: Visual Studio 2022 C++ Build Tools (`cl.exe`) + Python 3.10+ + Node.js
+  - Linux (Ubuntu 24.04+): `sudo apt-get install git curl clang lld ninja-build cmake pkg-config nodejs libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi`
+  - Windows: LLVM/Clang (`clang.exe` for `BLOOD_CC`) + Visual Studio 2022 C++ Build Tools (`cl.exe` for native shims) + Git + Node.js
 - See [docs/framework-development.md](docs/framework-development.md) for the complete contributor setup and `just` recipes.
 
 ## Real-Time Safety Invariants (Non-Negotiable)
@@ -30,8 +30,9 @@ Run the following before opening a pull request:
 
 ```bash
 # 1. Static RT-safety linter (including self-tests)
-python3 tools/lint_rt.py --self-test
-python3 tools/lint_rt.py
+just cli
+build/bin/blood-dsp lint-rt --self-test
+just lint
 
 # 2. Blood workspace type-check & release unit tests
 BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang just check

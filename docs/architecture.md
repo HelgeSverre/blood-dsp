@@ -23,7 +23,7 @@ flowchart LR
     end
 
     subgraph Shims["3. Thin Platform Shims (shims/)"]
-        Native["CLAP · VST3 (clap-wrapper & Direct C11)\nAUv2 (clap-wrapper & Direct C11) · AUv3 (macOS/iOS)\nLV2 (+ auto .ttl & CocoaUI) · Standalone\nMetal GPU / CG / Direct2D / Cairo / NSAccessibility"]
+        Native["CLAP · VST3 (clap-wrapper & Direct C11)\nAUv2 (clap-wrapper & Direct C11) · AUv3 (macOS/iOS)\nLV2 (+ auto .ttl & CocoaUI/X11UI/WindowsUI) · Standalone\nMetal GPU / CG / Direct2D / Cairo / NSAccessibility / UIA / AT-SPI"]
         Web["Zero-import wasm32-unknown\nAudioWorklet ESM (SAB + MessagePort + rt-blob)\nWAM 2.0 · WCLAP32 · HTML5 Canvas2D + ARIA"]
     end
 
@@ -73,11 +73,11 @@ All native, mobile, and Web targets bind to the single canonical ABI in `shims/i
 | Format | Adapter Implementation | Key Details |
 | :--- | :--- | :--- |
 | **CLAP 1.2** | `shims/clap_entry/clap_entry_shim.c` | Supports multi-plugin factories, audio/note ports, `CLAP_EXT_PARAMS`, `CLAP_EXT_GUI` (0.6×–1.6× proportional zoom + bidirectional gestures), `CLAP_EXT_CONTEXT_MENU`, `CLAP_EXT_REMOTE_CONTROLS`, `CLAP_EXT_PRESET_DISCOVERY_FACTORY`, `CLAP_EXT_PRESET_LOAD`, `CLAP_EXT_RENDER`, `CLAP_EXT_LATENCY`, `CLAP_EXT_TAIL`, `CLAP_EXT_VOICE_INFO`, `CLAP_EXT_TUNING`, `CLAP_EXT_THREAD_POOL`. |
-| **VST3 3.8.1+** | `shims/clap_wrapper/` (Phase 1) & `shims/direct_vst3/` (Phase 2) | Phase 1 applies 6 tracked patches to `clap-wrapper` (preserving all intermediate `IParamValueQueue` points, fixed note pool, MIDI/SysEx out, multi-bus). Phase 2 is a zero-C++ pure C11 VST3 adapter with `moduleinfo.json`, multi-plugin factory, `IPlugView` + gestures + zoom, and `IMidiMapping2` (`pluginval` L10). |
-| **AUv2** | `shims/clap_wrapper/` (Phase 1) & `shims/direct_auv2/` (Phase 2) | Clean `sandboxSafe = 1` plist (no `resourceUsage`), multi-out (`0→12`) & sidechain (`4→2`). Phase 2 is a zero-C++ C11 AUv2 adapter with `MIDIEventList` UMP + SysEx + native `AUCocoaUIBase` + `AUEventListener` (`auval -strict`). |
+| **VST3 3.8.1+** | `shims/clap_wrapper/` (Phase 1) & `shims/direct_vst3/` (Phase 2) | Phase 1 applies 7 tracked patches to `clap-wrapper` (preserving all intermediate `IParamValueQueue` points, fixed note pool, MIDI/SysEx out, multi-bus, main-thread tail/restart handling). Phase 2 is a zero-C++ pure C11 VST3 adapter with `moduleinfo.json`, multi-plugin factory, `IPlugView` + gestures + zoom + file drop, main-thread latency/tail notifications (`blood_main_timer.h` / Linux `IRunLoop`), and `IMidiMapping2` (`pluginval` L10). |
+| **AUv2** | `shims/clap_wrapper/` (Phase 1) & `shims/direct_auv2/` (Phase 2) | Clean `sandboxSafe = 1` plist (no `resourceUsage`), multi-out (`0→12`) & sidechain (`4→2`). Phase 2 is a zero-C++ C11 AUv2 adapter with `MIDIEventList` UMP + SysEx + native `AUCocoaUIBase` + `AUEventListener` + runtime latency/tail notifications (`auval -strict`). |
 | **AUv3 (macOS & iOS)** | `shims/auv3/` | Out-of-process macOS `.appex` (`auval -oop -strict`) and real `arm64` `aarch64-apple-ios` iOS/iPadOS `.appex` + container `.app` (`iPhoneOS26.2.sdk`) with UIKit `AUViewController`, `CADisplayLink` (60/120 Hz ProMotion), and self-contained CoreGraphics/CoreText touch view (`BloodAuv3View_iOS.mm`). |
-| **LV2 1.18** | `shims/lv2/lv2_adapter.c`, `lv2_ui_macos.m` | Direct C11 LV2 adapter + build-time auto-generated `manifest.ttl` / `<plugin>.ttl` (`blood-dsp gen-meta`) + out-of-process `ui:CocoaUI`, validated with `sord_validate` and `lv2lint -Ewarn`. |
-| **Standalone** | `shims/standalone/` | CoreAudio via `miniaudio` joined to `os_workgroup_join`, CoreMIDI input/output, QWERTY keybed, and deterministic headless CLI automation (`--snapshot`, `--bench`, `--click`, `--drag`, `--scroll`, `--hover`, `--leave`, `--key`, `--type`, `--note`, `--audio`). |
+| **LV2 1.18** | `shims/lv2/lv2_adapter.c`, `lv2_ui_{macos.m,linux.c,win32.cpp}` | Direct C11 LV2 adapter (vendored ISC LV2 1.18 headers in `shims/vendor/lv2/include`) + build-time auto-generated `manifest.ttl` / `<plugin>.ttl` (`blood-dsp gen-meta`) + out-of-process `ui:CocoaUI`, `ui:X11UI`, & `ui:WindowsUI`, validated with `sord_validate`, `lv2lint -Ewarn`, and live Win32 HWND probe. |
+| **Standalone** | `shims/standalone/` | Native on macOS, Linux, and Windows via `blood-dsp bundle` (`miniaudio` audio, CoreMIDI/ALSA/WinMM hardware MIDI, file drop/open dialog, QWERTY keybed, and deterministic headless CLI automation: `--snapshot`, `--bench`, `--click`, `--drag`, `--scroll`, `--hover`, `--leave`, `--key`, `--type`, `--note`, `--audio`, `--file`). |
 | **Web (ESM / WAM 2.0 / WCLAP32)** | `shims/web/` | Bare `--target wasm32-unknown --emit cdylib` with **0 WASM imports** (zero Emscripten/WASI-SDK). `AudioWorklet` automatically picks lock-free `SharedArrayBuffer` seqlocks + SPSC rings when `crossOriginIsolated` and falls back to `MessagePort` otherwise. WCLAP32 reuses `clap_entry_shim.c` via `wasm-ld`. |
 
 ---
@@ -88,7 +88,7 @@ Plugins author UI logic once in pure `caps: []` Blood (`blood_dsp_ui`), never ca
 
 ### Tier-2 Native Vector Canvas (`blood_dsp_ui.canvas` — Active Default)
 
-1. Pure Blood emits a flat, pointer-free command stream of 72-byte `BloodDrawCmdV1` commands (22 opcodes `0..21`: save/restore, rounded-rect clip/fill/stroke incl. bottom-only corners, circles, lines, arcs, cubic/quadratic Bezier paths, shadows, 2D affine transforms, group opacity layers, tiled procedural patterns, tinted PNG/JPEG images from plugin-embedded assets, CoreText/DirectWrite/Pango/Web text across 11 embedded SIL OFL fonts + 4 user font slots), 28-byte `BloodPathSegV1` path segments, and a UTF-8 text buffer.
+1. Pure Blood emits a flat, pointer-free command stream of 72-byte `BloodDrawCmdV1` commands (22 opcodes `0..21`: save/restore, rounded-rect clip/fill/stroke incl. bottom-only corners, circles, lines, arcs, cubic/quadratic Bezier paths, shadows, 2D affine transforms, group opacity layers, tiled procedural patterns, tinted PNG/JPEG images from plugin-embedded assets, CoreText/DirectWrite/Pango/Web text across 10 embedded SIL OFL font files mapping to 11 font slots + 4 user font slots), 28-byte `BloodPathSegV1` path segments, and a UTF-8 text buffer.
 2. Platform backends replay the identical command stream at native HiDPI/Retina resolution:
    - **macOS Metal GPU (default):** `shims/ui_native/blood_ui_metal.{h,m}` + `blood_ui_shaders.metal` (`CAMetalLayer`, analytical SDF instanced shaders, 2048×2048 glyph atlas, 4096×4096 128-row best-fit shelf-packed Bezier path atlas, `1` draw call per frame: `1.12–3.35 ms` at 2× Retina). Set `BLOOD_UI_BACKEND=cg` (or nil Metal device) for automatic **CoreGraphics + CoreText** fallback (`blood_ui_macos.m`).
    - **iOS / iPadOS:** `shims/auv3/BloodAuv3View_iOS.mm` (UIKit + CoreGraphics + CoreText + touch scaling).
