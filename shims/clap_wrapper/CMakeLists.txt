@@ -36,83 +36,35 @@ add_subdirectory("${BLOOD_REPO_ROOT}/build/deps/clap-wrapper" "${CMAKE_BINARY_DI
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/BloodDspPlugin.cmake")
 
-# Workspace reference examples (each driven purely by its own `plugin.json` manifest)
-blood_add_plugin(
-    blood_gain "Gain" "com.helgesverre.blood-dsp.gain"
-    "${BLOOD_GEN_DIR}/gain_profile.h" "bloodgain" "${BLOOD_REPO_ROOT}/build/core/libgain_core.a" 1
-)
-blood_add_plugin(
-    blood_reverberb "Reverberb" "com.helgesverre.blood-dsp.reverberb"
-    "${BLOOD_GEN_DIR}/reverberb_profile.h" "bloodrvrb" "${BLOOD_REPO_ROOT}/build/core/libreverberb_core.a" 1 "CANVAS"
-)
-blood_add_plugin(
-    blood_pathogen_suite "PathogenSuite" "com.helgesverre.blood-dsp.pathogen-suite"
-    "${BLOOD_GEN_DIR}/pathogen_suite_profile.h" "bloodptgn" "${BLOOD_REPO_ROOT}/build/core/libpathogen_suite_core.a" 2 "CANVAS"
-)
-blood_add_plugin(
-    blood_nineohnine "NineOhNine" "com.helgesverre.blood-dsp.nineohnine"
-    "${BLOOD_GEN_DIR}/nineohnine_profile.h" "blood909" "${BLOOD_REPO_ROOT}/build/core/libnineohnine_core.a" 1 "CANVAS"
-)
-blood_add_plugin(
-    blood_spectral_afterimage "SpectralAfterimage" "com.helgesverre.blood-dsp.spectral-afterimage"
-    "${BLOOD_GEN_DIR}/spectral_afterimage_profile.h" "bloodspaf" "${BLOOD_REPO_ROOT}/build/core/libspectral_afterimage_core.a" 1 "CANVAS"
-)
-blood_add_plugin(
-    blood_awakth "Awakth" "com.helgesverre.blood-dsp.awakth"
-    "${BLOOD_GEN_DIR}/awakth_profile.h" "bloodawkt" "${BLOOD_REPO_ROOT}/build/core/libawakth_core.a" 1 "CANVAS"
-)
-blood_add_plugin(
-    blood_jt4000_editor "JT4000Editor" "com.helgesverre.blood-dsp.jt4000-editor"
-    "${BLOOD_GEN_DIR}/jt4000_editor_profile.h" "bloodjt4k" "${BLOOD_REPO_ROOT}/build/core/libjt4000_editor_core.a" 1 "CANVAS_HW_MIDI"
-)
-blood_add_plugin(
-    blood_bloody "Bloody" "com.helgesverre.blood-dsp.bloody"
-    "${BLOOD_GEN_DIR}/bloody_profile.h" "bloodbdy" "${BLOOD_REPO_ROOT}/build/core/libbloody_core.a" 1 "CANVAS_KEY"
-)
-blood_add_plugin(
-    blood_rack "Rack" "com.helgesverre.blood-dsp.rack"
-    "${BLOOD_GEN_DIR}/rack_profile.h" "bloodrack" "${BLOOD_REPO_ROOT}/build/core/librack_core.a" 1 "CANVAS_KEY"
-)
-blood_add_plugin(
-    blood_blood_sausage "BloodSausage" "com.helgesverre.blood-dsp.blood-sausage"
-    "${BLOOD_GEN_DIR}/blood_sausage_profile.h" "bloodsaus" "${BLOOD_REPO_ROOT}/build/core/libblood_sausage_core.a" 1 "CANVAS"
-)
-blood_add_plugin(
-    blood_post "Post" "com.helgesverre.blood-dsp.post"
-    "${BLOOD_GEN_DIR}/post_profile.h" "bloodpost" "${BLOOD_REPO_ROOT}/build/core/libpost_core.a" 1 "CANVAS_KEY"
-)
-blood_add_plugin(
-    blood_vitriol "Vitriol" "com.helgesverre.blood-dsp.vitriol"
-    "${BLOOD_GEN_DIR}/vitriol_profile.h" "bloodvitr" "${BLOOD_REPO_ROOT}/build/core/libvitriol_core.a" 1 "CANVAS_KEY"
-)
-blood_add_plugin(
-    blood_tourniquet "Tourniquet" "com.helgesverre.blood-dsp.tourniquet"
-    "${BLOOD_GEN_DIR}/tourniquet_profile.h" "bloodtrnq" "${BLOOD_REPO_ROOT}/build/core/libtourniquet_core.a" 1 "CANVAS_KEY"
-)
-blood_add_plugin(
-    blood_relapse "Relapse" "com.helgesverre.blood-dsp.relapse"
-    "${BLOOD_GEN_DIR}/relapse_profile.h" "bloodrlps" "${BLOOD_REPO_ROOT}/build/core/librelapse_core.a" 1 "CANVAS_KEY"
-)
-blood_add_plugin(
-    blood_biopsy "Biopsy" "com.helgesverre.blood-dsp.biopsy"
-    "${BLOOD_GEN_DIR}/biopsy_profile.h" "bloodbpsy" "${BLOOD_REPO_ROOT}/build/core/libbiopsy_core.a" 1 "CANVAS_KEY"
-)
+# The reference examples come from the registry (examples/examples.json): one wrapper target per
+# bundled example, driven by its generated profile header. Probes ("dev": true) are skipped.
+set(BLOOD_EXAMPLES_JSON "${BLOOD_REPO_ROOT}/examples/examples.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BLOOD_EXAMPLES_JSON}")
+file(READ "${BLOOD_EXAMPLES_JSON}" BLOOD_EXAMPLES)
+string(JSON BLOOD_EXAMPLE_COUNT LENGTH "${BLOOD_EXAMPLES}" examples)
+math(EXPR BLOOD_EXAMPLE_LAST "${BLOOD_EXAMPLE_COUNT} - 1")
+set(BLOOD_ALL_PLUGIN_TARGETS "")
+foreach(i RANGE ${BLOOD_EXAMPLE_LAST})
+    string(JSON ex_dev ERROR_VARIABLE ex_err GET "${BLOOD_EXAMPLES}" examples ${i} dev)
+    if (ex_dev STREQUAL "ON" OR ex_dev STREQUAL "true")
+        continue()
+    endif()
+    string(JSON ex_slug GET "${BLOOD_EXAMPLES}" examples ${i} slug)
+    string(JSON ex_bundle GET "${BLOOD_EXAMPLES}" examples ${i} bundle)
+    string(JSON ex_pfx GET "${BLOOD_EXAMPLES}" examples ${i} rt_prefix)
+    string(JSON ex_ui GET "${BLOOD_EXAMPLES}" examples ${i} ui)
+    string(JSON ex_count LENGTH "${BLOOD_EXAMPLES}" examples ${i} plugins)
+    string(REPLACE "_" "-" ex_id "${ex_slug}")
+    string(TOUPPER "${ex_ui}" ex_mode)
+    set(ex_args
+        blood_${ex_slug} "${ex_bundle}" "com.helgesverre.blood-dsp.${ex_id}"
+        "${BLOOD_GEN_DIR}/${ex_slug}_profile.h" "${ex_pfx}" "${BLOOD_REPO_ROOT}/build/core/lib${ex_slug}_core.a" ${ex_count}
+    )
+    if (NOT ex_mode STREQUAL "NONE")
+        list(APPEND ex_args "${ex_mode}")
+    endif()
+    blood_add_plugin(${ex_args})
+    list(APPEND BLOOD_ALL_PLUGIN_TARGETS blood_${ex_slug}_all)
+endforeach()
 
-add_custom_target(blood_all_plugins
-    DEPENDS
-        blood_gain_all
-        blood_reverberb_all
-        blood_pathogen_suite_all
-        blood_nineohnine_all
-        blood_spectral_afterimage_all
-        blood_awakth_all
-        blood_jt4000_editor_all
-        blood_bloody_all
-        blood_rack_all
-        blood_blood_sausage_all
-        blood_post_all
-        blood_vitriol_all
-        blood_tourniquet_all
-        blood_relapse_all
-        blood_biopsy_all
-)
+add_custom_target(blood_all_plugins DEPENDS ${BLOOD_ALL_PLUGIN_TARGETS})
