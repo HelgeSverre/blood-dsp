@@ -1,4 +1,5 @@
-# Blood DSP - Windows check of file input (drop, open dialog, --file).
+# Blood DSP - Windows check of file input (drop, open dialog, --file) and editor export
+# (clipboard text, save dialog).
 #
 # Run on a Windows machine with Visual Studio Build Tools (MSVC x64 and a Windows SDK), Git for
 # Windows and LLVM (clang); see common.ps1 for how they are found. Windows PowerShell 5.1 or
@@ -16,10 +17,13 @@
 #   4. runs the standalone with BLOOD_FILE_LOG=1 and checks the log lines for --file, a posted
 #      WM_DROPFILES (--drop), the registered IDropTarget with a shell data object (--ole-drop), and
 #      an open-dialog request answered from BLOOD_FILE_DIALOG_RESULT (--click on LOAD)
+#      and the editor export: --click on COPY and SAVE with BLOOD_EXPORT_LOG=1, answered from
+#      BLOOD_EXPORT_CLIPBOARD_FILE and BLOOD_EXPORT_SAVE_RESULT (the system clipboard is not touched)
 #   5. opens the real IFileOpenDialog with a click on LOAD and answers it through window messages
 #      (file name field, Open button); this also works without a desktop session, e.g. over SSH
 #
-# Not covered here: a drag from Explorer with the mouse, and any plugin host.
+# Not covered here: a drag from Explorer with the mouse, the real clipboard, the real
+# IFileSaveDialog, and any plugin host.
 #
 # Exit code 0 when every check passed.
 
@@ -80,6 +84,7 @@ Must "embed-assets"
 & $cli gen-meta --manifest examples\file_probe\plugin.json --emit-c-header build\gen\file_probe_profile.h
 Must "gen-meta"
 Check "assets header enables file input" ((Get-Content build\gen\assets\file_probe\blood_plugin_assets.h -Raw) -match '#define BLOOD_PLUGIN_FILE_TYPES "wav,wave"')
+Check "assets header enables editor export" ((Get-Content build\gen\assets\file_probe\blood_plugin_assets.h -Raw) -match '#define BLOOD_PLUGIN_EXPORT 1')
 
 $mdef = New-ManifestDefine "build\gen\file_probe_profile.h" "build\verify\manifest_define.h"
 $common = @("/nologo", "/c", "/std:c++17", "/O2", "/W3", "/WX", "/EHsc") + $mdef + @("/DBLOOD_RT_PREFIX=bloodfprb",
@@ -196,11 +201,25 @@ Say "Open dialog request answered from BLOOD_FILE_DIALOG_RESULT (--click on LOAD
 $log = Run-App $exe (@("--click", "72,256") + $quit) @{ BLOOD_FILE_DIALOG_RESULT = $wavOdd }
 Expect "LOAD click delivers the override path" $log ('via=dialog name="' + $oddName + '" bytes=192044 result=accepted')
 
+Say "Editor export answered from BLOOD_EXPORT_CLIPBOARD_FILE and BLOOD_EXPORT_SAVE_RESULT (--click on COPY and SAVE)"
+$clipOut = Join-Path $tmp "export-clip.txt"
+$saveOut = Join-Path $tmp ("dir with space\export " + $oslash + ".txt")
+Remove-Item $clipOut, $saveOut -ErrorAction SilentlyContinue
+$log = Run-App $exe (@("--click", "260,245", "--click", "260,267") + $quit) @{ BLOOD_EXPORT_LOG = "1"; BLOOD_EXPORT_CLIPBOARD_FILE = $clipOut; BLOOD_EXPORT_SAVE_RESULT = $saveOut }
+Expect "COPY is logged" $log 'kind=clipboard name="" bytes=8 result=copied'
+Expect "SAVE is logged" $log 'kind=save name="file-probe.txt" bytes=8 result=saved'
+Check "COPY text written to the override file" ((Test-Path $clipOut) -and ([IO.File]::ReadAllText($clipOut) -eq "no file`n"))
+Check "SAVE wrote the report to a path with spaces and a non-ASCII name" ((Test-Path $saveOut) -and ([IO.File]::ReadAllText($saveOut) -eq "no file`n"))
+$log = Run-App $exe (@("--click", "260,267") + $quit) @{ BLOOD_EXPORT_LOG = "1"; BLOOD_EXPORT_SAVE_RESULT = (Join-Path $tmp "no-such-dir\x.txt") }
+Expect "an unwritable path is reported as failed" $log 'kind=save name="file-probe.txt" bytes=8 result=failed'
+Check "exit code 0" ($script:lastExit -eq 0)
+
 Say "A plugin without file_types"
 if ($vit) {
     $log = Run-App $vit.FullName (@("--file", $wav, "--drop", $wav, "--ole-drop", $wav) + $quit)
     Expect "--file is ignored with a warning" $log 'the plugin declares no file_types'
     ExpectNot "no file delivery" $log '[blood-file] via='
+    Check "no editor-export code in the binary" (-not ([IO.File]::ReadAllText($vit.FullName, [Text.Encoding]::GetEncoding(28591)).Contains("[blood-export]")))
     Check "exit code 0" ($script:lastExit -eq 0)
 }
 

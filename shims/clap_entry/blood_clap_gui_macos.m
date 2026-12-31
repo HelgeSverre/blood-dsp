@@ -28,6 +28,7 @@
 #include "blood_rt_guard.h"
 #include "blood_ui_macos.h"
 #import "blood_ui_file_macos.h"
+#import "blood_ui_export_macos.h"
 
 #ifdef BLOOD_UI_METAL
 #import <Metal/Metal.h>
@@ -589,10 +590,26 @@ static BOOL imp_gui_performDragOperation(id self, SEL _cmd, id<NSDraggingInfo> i
 }
 #endif
 
+#ifdef BLOOD_PLUGIN_EXPORT
+/* Editor export: clipboard text goes out at once, a file through a save sheet that does not block
+ * the host. The sheet owns the bytes, so it may finish after this editor is gone. */
+static void gui_poll_export(BloodClapGuiMac *g) {
+    BloodUiExport ex;
+    gui_shared_lock(g);
+    int want = blood_ui_export_poll(g->shared_handle, &ex);
+    gui_shared_unlock(g);
+    if (want != 1) return;
+    blood_mac_export_perform(&ex, g->view ? [g->view window] : nil, nil);
+}
+#endif
+
 static void gui_tick_frame(BloodClapGuiMac *g) {
     if (!g) return;
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     gui_poll_file_request(g);
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    gui_poll_export(g);
 #endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
     gui_tick_hw_midi(g);

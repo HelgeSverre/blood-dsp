@@ -513,6 +513,58 @@ On Linux the open dialog needs `zenity`, `qarma` or `kdialog` on `PATH`. No tool
 
 `scripts/verify/linux/run.sh` builds the Linux standalone of `examples/file_probe` in Docker and checks `--file`, synthesized XDND drops (`scripts/verify/linux/xdnd_send.c`) and the dialog under Xvfb. `scripts/verify/windows/verify.ps1` does the same on Windows with the standalone's `--drop`, `--ole-drop` and `--click` test actions.
 
+### Handing text and files to the host
+
+Plugin code is `caps: []`: it cannot reach the clipboard or the file system. An editor that wants to copy text or save a file fills an export slot, and the host does the platform's part. One field on the shared struct and one manifest field:
+
+```json
+"editor_export": true
+```
+
+```blood
+pub exports: blood_dsp_ui.export.ExportSlot   // ExportSlot.new() in create_pair
+
+// in a pointer or key handler
+let _ = s.exports.copy_text(log_as_text)                        // a COPY button
+let _ = s.exports.save_file("capture.mid", move smf_bytes)      // a SAVE button
+```
+
+What the hosts do with it:
+
+| Host | Clipboard text | File |
+| :--- | :--- | :--- |
+| macOS (standalone, CLAP, VST3, AUv2, LV2 UI) | `NSPasteboard` | `NSSavePanel` sheet, written when the user confirms |
+| Windows (standalone, CLAP, VST3, LV2 UI) | `CF_UNICODETEXT` | `IFileSaveDialog` (`GetSaveFileNameW` when COM is unusable on the thread) |
+| Linux (standalone, CLAP, VST3, LV2 UI) | `wl-copy` (under Wayland), `xclip` or `xsel` as a helper process | `zenity`, `qarma` or `kdialog` as a helper process |
+| Web (`BloodCanvas2DHost`) | `navigator.clipboard.writeText`, else a hidden textarea and `execCommand("copy")` | a download named after the suggested name |
+
+Rules:
+
+- **The host polls once a frame** and takes what waits, on the editor thread. Nothing here touches the audio thread.
+- **One slot, not a queue.** A second request before the host took the first replaces it. The host takes it within a frame, so only the earlier of two requests made in the same frame is lost. `s.exports.pending()` says whether one is waiting.
+- **The plugin is not told how it ended.** A cancelled dialog, a full disk or a missing clipboard helper is logged by the host (below) and not reported back. Do not show "saved" from the request alone.
+- **Limits:** `EXPORT_MAX_BYTES` (64 MiB) per export and `EXPORT_NAME_MAX` (255 bytes) for the suggested name. `copy_text` and `save_file` return false for an empty or oversized request. The name is a base name with its extension: no directory, no `:` and no control characters. The host reduces it to a base name again, and the save dialog filters on its extension.
+- **Without `"editor_export"` nothing is compiled into the native hosts**, and a plugin without the `exports` field exports nothing new.
+- `blood-dsp gen-entry` generates `blood_dsp_v1_gui_peek_export` and `blood_dsp_v1_gui_take_export` from the field and prints `export=field`. A hand-written entry exports them itself (see `shims/include/blood_dsp_ui_v1.h`).
+- **Web:** the export is taken after each pointer or key event, so the browser still counts the clipboard write and the download as part of the user's gesture. The host option `onExport(kind, name, bytes)` sees every export; returning `true` replaces the default.
+- **Note on LV2 out-of-process UIs:** as with file input, the export comes from the UI-local plugin instance.
+
+On Linux the save dialog needs `zenity`, `qarma` or `kdialog` on `PATH`, and the clipboard needs `wl-copy` (package `wl-clipboard`), `xclip` or `xsel`. No toolkit is loaded into the host process: each is a helper process started with `fork`/`exec` and served from the editor's tick. On X11 the clipboard helper stays alive in the background to own the selection, which is how X11 clipboards work.
+
+`examples/file_probe` has a COPY and a SAVE button that hand a one-line report on the loaded clip to the host.
+
+**Testing without a mouse or a clipboard.** These environment variables work in every native host:
+
+| Variable | Effect |
+| :--- | :--- |
+| `BLOOD_EXPORT_LOG=1` | One line on stderr per export: `[blood-export] kind=<clipboard\|save> name="..." bytes=N result=<copied\|saved\|cancelled\|failed>`, and `path="..."` for a file |
+| `BLOOD_EXPORT_SAVE_RESULT=<path>` | A file is written to this path and no dialog is shown |
+| `BLOOD_EXPORT_CLIPBOARD_FILE=<path>` | Clipboard text is written to this file; the system clipboard is not touched |
+| `BLOOD_EXPORT_DIALOG_CMD=<command>` | Linux: run this instead of `zenity`/`kdialog`; it prints the chosen path. The suggested name is in `$BLOOD_EXPORT_NAME` |
+| `BLOOD_EXPORT_CLIPBOARD_CMD=<command>` | Linux: run this instead of `wl-copy`/`xclip`/`xsel`; it reads the text on stdin |
+
+The macOS standalone's headless replay (`--click x,y ... --snapshot`) answers an export from the first two variables and otherwise drops it (logged as `cancelled`): a headless run never shows a panel and never writes the clipboard. `scripts/verify/linux/run.sh` checks all five variables, a real `xclip` and a real `zenity` save dialog under Xvfb; `scripts/verify/windows/verify.ps1` checks the first three with the standalone's `--click`.
+
 ---
 
 ## 6. Bundle, Test & Validate Your Plugin

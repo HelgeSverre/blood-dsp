@@ -14,6 +14,7 @@
 #include "blood_dsp_v1.h"
 #include "blood_ui_win32.h"
 #include "blood_ui_file_win32.h"
+#include "blood_ui_export_win32.h"
 #ifdef BLOOD_PLUGIN_HW_MIDI
 #include "blood_midi_hw_win32.h"
 #endif
@@ -436,8 +437,27 @@ static void gui_run_file_dialog(BloodClapGuiWin *g, HWND hwnd) {
 }
 #endif
 
+#ifdef BLOOD_PLUGIN_EXPORT
+/* Once per frame: clipboard text goes out at once, a file is posted to the save dialog. */
+static void gui_poll_export(BloodClapGuiWin *g, HWND hwnd) {
+    BloodUiExport ex;
+    gui_lock(g);
+    int req = blood_ui_export_poll(g->shared_handle, &ex);
+    gui_unlock(g);
+    if (req == 1) blood_win_export_perform(&ex, hwnd);
+}
+#endif
+
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     BloodClapGuiWin *g = reinterpret_cast<BloodClapGuiWin *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+#ifdef BLOOD_PLUGIN_EXPORT
+    if (msg == BLOOD_WM_EXPORT_SAVE) {
+        /* Carries its own data and runs a modal loop: nothing below may touch `g` afterwards. */
+        std::wstring title = g ? blood_win_utf8_to_wide(g->plugin_name) : std::wstring();
+        blood_win_export_run_save(hwnd, lParam, title.c_str());
+        return 0;
+    }
+#endif
     if (!g) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
@@ -459,6 +479,9 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
 #endif
 #ifdef BLOOD_PLUGIN_FILE_INPUT
                 gui_poll_file_request(g, hwnd);
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+                gui_poll_export(g, hwnd);
 #endif
                 if (gui_rebuild_frame(g)) {
                     InvalidateRect(hwnd, nullptr, FALSE);

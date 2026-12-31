@@ -608,6 +608,54 @@ export function fileNameAccepted(name, types) {
   return types.includes(base.slice(dot + 1).toLowerCase());
 }
 
+// Editor export kinds and limits (shims/include/blood_dsp_ui_v1.h).
+export const BLOOD_EXPORT_NONE = 0;
+export const BLOOD_EXPORT_CLIPBOARD_TEXT = 1;
+export const BLOOD_EXPORT_SAVE_FILE = 2;
+const BLOOD_EXPORT_MAX_BYTES = 67108864;
+const BLOOD_EXPORT_NAME_MAX = 255;
+
+/** A suggested file name reduced to a plain base name. */
+export function exportBaseName(name) {
+  const base = String(name || "").split(/[\\/:]/).pop().replace(/[\u0000-\u001f\u007f]/g, "");
+  return base.length > 0 && base[0] !== "." ? base : "export";
+}
+
+/** Puts text on the clipboard: the async API where the page may use it, else a hidden textarea. */
+function copyTextToClipboard(text) {
+  const fallback = () => {
+    if (typeof document === "undefined") return;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) { /* nothing more to try */ }
+    ta.remove();
+  };
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+
+/** Offers bytes as a download named `name`. */
+function downloadBytes(name, bytes) {
+  if (typeof document === "undefined" || typeof URL === "undefined" || typeof Blob === "undefined") return;
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.hidden = true;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 /**
  * Interactive browser host binding a zero-import Blood `wasm32-unknown` module's Tier-2
  * `Canvas2D` GUI to an HTML `<canvas>` at native DPR resolution.
@@ -627,6 +675,9 @@ export class BloodCanvas2DHost {
     this.onFile = opts.onFile || null;
     this.fileTypes = normalizeFileTypes(opts.fileTypes);
     this._fileInput = null;
+    // Editor export (plugins that export `blood_dsp_v1_gui_peek_export`): `onExport(kind, name,
+    // bytes)` is called with each export; returning true replaces the default (clipboard, download).
+    this.onExport = opts.onExport || null;
     this.maxCmds = opts.maxCmds || 16384;
     this.maxSegs = opts.maxSegs || 65536;
     this.maxText = opts.maxText || 65536;
@@ -1083,8 +1134,44 @@ export class BloodCanvas2DHost {
     if (this.ex.blood_dsp_v1_gui_take_file_request(this.sharedHandle) > 0) this.openFileDialog();
   }
 
+  /**
+   * Takes the export the editor left (clipboard text, or a file to save) and carries it out.
+   * Runs after each interaction, so the browser still counts it as part of the user's gesture.
+   */
+  _pollExport() {
+    const ex = this.ex;
+    if (typeof ex.blood_dsp_v1_gui_peek_export !== "function" || typeof ex.blood_dsp_v1_gui_take_export !== "function") return;
+    if (!this._exportHdrPtr) this._exportHdrPtr = ex.blood_alloc(12, 4);
+    const hdr = this._exportHdrPtr;
+    if (!hdr || ex.blood_dsp_v1_gui_peek_export(this.sharedHandle, hdr, hdr + 4, hdr + 8) <= 0) return;
+    let dv = new DataView(ex.memory.buffer);
+    const kind = dv.getUint32(hdr, true);
+    const nameLen = dv.getUint32(hdr + 4, true);
+    const len = dv.getUint32(hdr + 8, true);
+    if (kind === BLOOD_EXPORT_NONE || nameLen > BLOOD_EXPORT_NAME_MAX || len > BLOOD_EXPORT_MAX_BYTES) return;
+    const need = nameLen + len + 1;
+    const ptr = ex.blood_alloc(need, 8);
+    if (!ptr) return;
+    const rc = ex.blood_dsp_v1_gui_take_export(this.sharedHandle, ptr, nameLen, ptr + nameLen, len);
+    let name = "";
+    let bytes = null;
+    if (rc > 0) {
+      // Copied out: the module's memory may move or be reused after `blood_free`.
+      const mem = new Uint8Array(ex.memory.buffer);
+      name = UTF8_DECODER.decode(mem.slice(ptr, ptr + nameLen));
+      bytes = mem.slice(ptr + nameLen, ptr + nameLen + len);
+    }
+    if (typeof ex.blood_free === "function") ex.blood_free(ptr, need);
+    if (!bytes) return;
+    name = exportBaseName(name);
+    if (this.onExport && this.onExport(kind, name, bytes) === true) return;
+    if (kind === BLOOD_EXPORT_CLIPBOARD_TEXT) copyTextToClipboard(UTF8_DECODER.decode(bytes));
+    else if (kind === BLOOD_EXPORT_SAVE_FILE) downloadBytes(name, bytes);
+  }
+
   _afterInteraction() {
     this._pollFileRequest();
+    this._pollExport();
     this._drainMidi();
     this._drainHw();
     this._syncParams(false);

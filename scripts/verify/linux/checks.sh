@@ -57,6 +57,7 @@ if [ -n "$OLD" ] && [ -x "$OLD" ]; then
   check "reverberb snapshot renders" test -s "$T/reverberb.png"
   in_log "reverberb ignores --file with a warning" "$T/reverberb.log" "the plugin declares no file_types"
   if grep -qa 'blood-file' "$OLD"; then bad "reverberb binary contains file-input code"; else ok "reverberb binary contains no file-input code"; fi
+  if grep -qa 'blood-export' "$OLD"; then bad "reverberb binary contains editor-export code"; else ok "reverberb binary contains no editor-export code"; fi
 else
   bad "reverberb standalone builds"; tail -n 20 "$T/reverberb-build.log"
 fi
@@ -221,6 +222,112 @@ start_app "$T/dlg-zenity.log" && {
     fi
   else
     bad "zenity window opened"
+  fi
+  stop_app
+}
+
+# ---------------------------------------------------------------------------------------------
+# Editor export: COPY (clipboard text) and SAVE (file through the save dialog) of the File Probe.
+# ---------------------------------------------------------------------------------------------
+export BLOOD_EXPORT_LOG=1
+click_copy() { xdotool mousemove --window "$WID" 260 245 click 1; sleep 0.6; }
+click_save() { xdotool mousemove --window "$WID" 260 267 click 1; sleep 0.6; }
+same_text() { # same_text NAME FILE EXPECTED
+  if [ -f "$2" ] && [ "$(cat "$2")" = "$3" ]; then ok "$1"; else bad "$1 (got: $(cat "$2" 2>&1 | tr '\n' '|'))"; fi
+}
+
+say "Export: answered from BLOOD_EXPORT_CLIPBOARD_FILE and BLOOD_EXPORT_SAVE_RESULT"
+start_app "$T/exp-env.log" BLOOD_EXPORT_CLIPBOARD_FILE="$T/exp-clip.txt" BLOOD_EXPORT_SAVE_RESULT="$T/dir with space/exp ø.txt" && {
+  click_copy
+  check "COPY is logged" wait_log "$T/exp-env.log" 'kind=clipboard name="" bytes=8 result=copied'
+  same_text "COPY text written to the override file" "$T/exp-clip.txt" "no file"
+  "$T/xdnd_send" --name "$TITLE" "$T/tone.wav" >/dev/null 2>&1
+  click_save
+  check "SAVE is logged" wait_log "$T/exp-env.log" 'kind=save name="file-probe.txt" bytes=35 result=saved'
+  # 48000 source frames at 44100 Hz, counted at the session rate.
+  if grep -qE '^tone\.wav: [0-9]{5} frames at 44100 Hz$' "$T/dir with space/exp ø.txt" 2>/dev/null; then ok "SAVE wrote the report to the override path"; else bad "SAVE wrote the report to the override path (got: $(cat "$T/dir with space/exp ø.txt" 2>&1))"; fi
+  stop_app
+}
+start_app "$T/exp-bad.log" BLOOD_EXPORT_SAVE_RESULT="$T/no-such-dir/x.txt" && {
+  click_save
+  check "an unwritable path is reported as failed" wait_log "$T/exp-bad.log" 'kind=save name="file-probe.txt" bytes=8 result=failed'
+  check "app survives a failed save" kill -0 "$APP_PID"
+  stop_app
+}
+
+say "Export: helper processes replaced by BLOOD_EXPORT_DIALOG_CMD and BLOOD_EXPORT_CLIPBOARD_CMD"
+printf '#!/bin/sh\nsleep 0.3\nprintf "%%s\\n" "%s/exp-$BLOOD_EXPORT_NAME"\n' "$T" >"$T/fake-save.sh"
+chmod +x "$T/fake-save.sh"
+start_app "$T/exp-cmd.log" BLOOD_EXPORT_DIALOG_CMD="$T/fake-save.sh" BLOOD_EXPORT_CLIPBOARD_CMD="cat > '$T/exp-clip-cmd.txt'" && {
+  click_save
+  check "SAVE through the helper is logged" wait_log "$T/exp-cmd.log" 'kind=save name="file-probe.txt" bytes=8 result=saved'
+  same_text "the helper's path received the file" "$T/exp-file-probe.txt" "no file"
+  click_copy
+  check "COPY through the helper is logged" wait_log "$T/exp-cmd.log" 'kind=clipboard name="" bytes=8 result=copied'
+  sleep 0.3
+  same_text "the helper's stdin received the text" "$T/exp-clip-cmd.txt" "no file"
+  stop_app
+}
+start_app "$T/exp-cancel.log" BLOOD_EXPORT_DIALOG_CMD="exit 1" && {
+  click_save
+  check "a cancelled save dialog is reported" wait_log "$T/exp-cancel.log" 'kind=save name="file-probe.txt" bytes=8 result=cancelled'
+  check "app survives a cancelled save dialog" kill -0 "$APP_PID"
+  stop_app
+}
+start_app "$T/exp-open.log" BLOOD_EXPORT_DIALOG_CMD="sleep 31" && {
+  click_save; sleep 0.3
+  HELPER="$(pgrep -f '^sleep 31$' | head -n 1)"
+  if [ -n "$HELPER" ]; then ok "save helper is running"; else bad "save helper is running"; fi
+  stop_app
+  sleep 0.3
+  if [ -n "$HELPER" ] && kill -0 "$HELPER" 2>/dev/null; then bad "save helper is closed when the editor closes"; else ok "save helper is closed when the editor closes"; fi
+}
+
+say "Export: real xclip owns the clipboard"
+printf 'before' | xclip -selection clipboard
+start_app "$T/exp-xclip.log" && {
+  click_copy
+  check "COPY through xclip is logged" wait_log "$T/exp-xclip.log" 'kind=clipboard name="" bytes=8 result=copied'
+  sleep 0.5
+  GOT="$(timeout 5 xclip -selection clipboard -o 2>&1)"
+  if [ "$GOT" = "no file" ]; then ok "the X11 clipboard holds the text"; else bad "the X11 clipboard holds the text (got: $GOT)"; fi
+  stop_app
+  sleep 0.3
+  GOT="$(timeout 5 xclip -selection clipboard -o 2>&1)"
+  if [ "$GOT" = "no file" ]; then ok "the text survives the editor closing"; else bad "the text survives the editor closing (got: $GOT)"; fi
+}
+
+say "Export: real zenity save dialog, driven with xdotool"
+rm -f /zz-export.txt
+start_app "$T/exp-zenity.log" && {
+  click_save
+  ZWIN=""
+  for _ in $(seq 1 100); do
+    ZWIN="$(xdotool search --class zenity 2>/dev/null | tail -n 1)"
+    [ -n "$ZWIN" ] && break
+    sleep 0.1
+  done
+  if [ -n "$ZWIN" ]; then
+    ok "zenity save window opened"
+    sleep 1.5
+    xdotool windowactivate "$ZWIN" 2>/dev/null; xdotool windowfocus "$ZWIN" 2>/dev/null
+    sleep 0.5
+    # The name field has the focus and holds the suggested name: replace it with a full path.
+    xdotool key --window "$ZWIN" ctrl+a
+    printf '%s' "/zz-export.txt" | xclip -selection clipboard
+    xdotool key --window "$ZWIN" ctrl+v
+    sleep 0.8
+    xdotool key Return
+    if wait_log "$T/exp-zenity.log" 'kind=save name="file-probe.txt" bytes=8 result=saved path="/zz-export.txt"' 80; then
+      ok "zenity's path received the file"
+      same_text "the saved file holds the report" /zz-export.txt "no file"
+    else
+      bad "zenity's path received the file"
+      echo "      focus: $(xdotool getwindowfocus getwindowname 2>&1)"
+      sed 's/^/      log: /' "$T/exp-zenity.log"
+    fi
+  else
+    bad "zenity save window opened"
   fi
   stop_app
 }

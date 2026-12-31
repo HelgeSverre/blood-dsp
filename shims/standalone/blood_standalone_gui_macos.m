@@ -47,6 +47,7 @@
 #endif
 
 #import "blood_ui_file_macos.h"
+#import "blood_ui_export_macos.h"
 
 #ifdef BLOOD_UI_CANVAS
 #import "blood_ui_macos.h"
@@ -995,12 +996,24 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 #endif
 }
 
+#ifdef BLOOD_PLUGIN_EXPORT
+/* Editor export: clipboard text goes out at once, a file through a save sheet on this window. */
+- (void)pollExport {
+    BloodUiExport ex;
+    if (blood_ui_export_poll(_sharedHandle, &ex) != 1) return;
+    blood_mac_export_perform(&ex, self.window, nil);
+}
+#endif
+
 - (void)tickFrame {
 #ifdef BLOOD_STANDALONE_HW_MIDI
     [self tickHwMidi];
 #endif
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     [self pollFileRequest];
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    [self pollExport];
 #endif
     [self renderFrame];
 }
@@ -1849,6 +1862,18 @@ static void replay_cli_action(uint64_t shared_handle, CliOfflineAudio *offline, 
     /* An action may have pressed the editor's LOAD button: answer it from BLOOD_FILE_DIALOG_RESULT. */
     if (blood_ui_file_poll_request(shared_handle) == 1 && blood_ui_file_log_enabled()) {
         fprintf(stderr, "[blood-file] via=dialog request pending (no BLOOD_FILE_DIALOG_RESULT in a headless run)\n");
+    }
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    /* An action may have pressed a COPY or SAVE button. A headless run shows no panel and leaves the
+     * user's clipboard alone: the export is answered from BLOOD_EXPORT_CLIPBOARD_FILE /
+     * BLOOD_EXPORT_SAVE_RESULT, or dropped. */
+    {
+        BloodUiExport ex;
+        if (blood_ui_export_poll(shared_handle, &ex) == 1) {
+            blood_ui_export_log(&ex, BLOOD_EXPORT_CANCELLED, NULL);
+            blood_ui_export_free(&ex);
+        }
     }
 #endif
 }

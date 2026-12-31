@@ -8,6 +8,7 @@
 #include "blood_dsp_v1.h"
 #include "blood_ui_linux.h"
 #include "blood_ui_file_linux.h"
+#include "blood_ui_export_linux.h"
 #ifdef BLOOD_PLUGIN_HW_MIDI
 #include "blood_midi_hw_linux.h"
 #endif
@@ -83,6 +84,9 @@ struct BloodClapGuiLinux {
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     BloodLinuxXdnd        xdnd;
     BloodLinuxFileDialog  file_dialog;
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    BloodLinuxExport      export_job;
 #endif
 };
 
@@ -281,6 +285,20 @@ static void gui_linux_tick_hw_midi(BloodClapGuiLinux *g) {
             }
         }
     }
+}
+#endif
+
+#ifdef BLOOD_PLUGIN_EXPORT
+/* Once per frame: takes an export from the editor and moves the one in flight along. */
+static void gui_tick_export(BloodClapGuiLinux *g) {
+    if (!blood_linux_export_busy(&g->export_job)) {
+        BloodUiExport ex;
+        gui_lock(g);
+        int req = blood_ui_export_poll(g->shared_handle, &ex);
+        gui_unlock(g);
+        if (req == 1) blood_linux_export_begin(&g->export_job, &ex, g->plugin_name, (unsigned long)g->win);
+    }
+    blood_linux_export_tick(&g->export_job);
 }
 #endif
 
@@ -589,6 +607,9 @@ static void *linux_gui_loop(void *arg) {
 #ifdef BLOOD_PLUGIN_FILE_INPUT
         if (gui_tick_file_input(g)) need_paint = true;
 #endif
+#ifdef BLOOD_PLUGIN_EXPORT
+        gui_tick_export(g);
+#endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
         gui_linux_tick_hw_midi(g);
 #endif
@@ -682,6 +703,9 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     blood_linux_file_dialog_init(&g->file_dialog);
 #endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    blood_linux_export_init(&g->export_job);
+#endif
 #ifdef BLOOD_PLUGIN_HW_MIDI
     g->hw_midi = blood_midi_hw_linux_create(g->plugin_name);
     g->last_hw_tick_ms = gui_linux_now_ms();
@@ -710,6 +734,9 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
     gui_end_all_gestures(g);
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     blood_linux_file_dialog_cancel(&g->file_dialog);
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    blood_linux_export_cancel(&g->export_job);
 #endif
     blood_linux_a11y_destroy(g);
     if (g->back_surf) { cairo_surface_destroy(g->back_surf); g->back_surf = NULL; }
