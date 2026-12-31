@@ -19,7 +19,7 @@ default:
 
 # Build all reference plugins
 [group('build')]
-build: build-core _ensure-cli
+build: build-core-native _ensure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/wrappers build/gen
@@ -44,68 +44,125 @@ build: build-core _ensure-cli
     if [[ ! -f "${lv2_inc}/lv2/core/lv2.h" ]]; then
       lv2_inc="shims/vendor/lv2/include"
     fi
+    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)"
+    max_cc_jobs="$(( ncpu < 4 ? ncpu : 4 ))"
+    pids=()
     while IFS=$'\t' read -r bname slug manifest dylib pfx core ui entry wasm <&3; do
-      build/bin/blood-dsp gen-meta --manifest "$manifest" \
-        --emit-presets "output/${bname}.clap/Contents/Resources/Presets"
-      codesign --force --sign - --timestamp=none "output/${bname}.clap" "output/${bname}.vst3" "output/${bname}.component"
-      hdr="$(pwd)/build/gen/${slug}_profile.h"
-      "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
-        -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -dynamiclib \
-        -I "$lv2_inc" -I shims/include shims/lv2/lv2_adapter.c "$core" \
-        -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
-      codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
-      if [[ "$ui" != "none" ]]; then
-        key_def="-DBLOOD_UI_NO_KEY=1"
-        if [[ "$ui" == "canvas_key" || "$ui" == "canvas_hw_midi" ]]; then
-          key_def="-DBLOOD_UI_KEY_INPUT=1"
+      while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$max_cc_jobs" ]; do sleep 0.1; done
+      (
+        build/bin/blood-dsp gen-meta --manifest "$manifest" \
+          --emit-presets "output/${bname}.clap/Contents/Resources/Presets"
+        codesign --force --sign - --timestamp=none "output/${bname}.clap" "output/${bname}.vst3" "output/${bname}.component"
+        hdr="$(pwd)/build/gen/${slug}_profile.h"
+        "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror \
+          -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -dynamiclib \
+          -I "$lv2_inc" -I shims/include shims/lv2/lv2_adapter.c "$core" \
+          -Wl,-exported_symbol,_lv2_descriptor -o "output/${bname}.lv2/${dylib}"
+        codesign --force --sign - --timestamp=none "output/${bname}.lv2/${dylib}"
+        if [[ "$ui" != "none" ]]; then
+          key_def="-DBLOOD_UI_NO_KEY=1"
+          if [[ "$ui" == "canvas_key" || "$ui" == "canvas_hw_midi" ]]; then
+            key_def="-DBLOOD_UI_KEY_INPUT=1"
+          fi
+          "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -DBLOOD_UI_METAL=1 "$key_def" -dynamiclib \
+            -I "build/gen/assets/${slug}" -I "$lv2_inc" -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
+            shims/lv2/lv2_ui_macos.m \
+            shims/clap_entry/blood_clap_gui_macos.m shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m "$core" \
+            -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -lpthread -lm \
+            -Wl,-exported_symbol,_lv2ui_descriptor \
+            -o "output/${bname}.lv2/${slug}_ui.dylib"
+          codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
         fi
-        "{{blood_cc}}" -O2 -Wall -Wextra -Werror -fobjc-arc \
-          -DBLOOD_PLUGIN_MANIFEST_HEADER="\"${hdr}\"" -DBLOOD_RT_PREFIX="$pfx" -DBLOOD_UI_METAL=1 "$key_def" -dynamiclib \
-          -I "build/gen/assets/${slug}" -I "$lv2_inc" -I build/gen -I shims/include -I shims/ui_native -I shims/clap_entry \
-          shims/lv2/lv2_ui_macos.m \
-          shims/clap_entry/blood_clap_gui_macos.m shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m "$core" \
-          -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -lpthread -lm \
-          -Wl,-exported_symbol,_lv2ui_descriptor \
-          -o "output/${bname}.lv2/${slug}_ui.dylib"
-        codesign --force --sign - --timestamp=none "output/${bname}.lv2/${slug}_ui.dylib"
-      fi
+      ) 3<&- &
+      pids+=($!)
     done 3< <(build/bin/blood-dsp examples plugins)
+    fail=0
+    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+    if [[ "$fail" -ne 0 ]]; then exit "$fail"; fi
     while IFS=$'\t' read -r key stem ui kind <&3; do
-      if [[ "$kind" == "bundled" ]]; then just _standalone "$key"; fi
+      if [[ "$kind" == "bundled" ]]; then BLOOD_SKIP_CORE_REBUILD=1 just _standalone "$key"; fi
     done 3< <(build/bin/blood-dsp examples keys)
 
-# Build the core libraries
+# Build the native staticlib core libraries (and gain_native.h)
 [group('build')]
-build-core: _preflight _ensure-cli
+build-core-native: _preflight _ensure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/core
+    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)"
+    default_jobs="$(if [[ -n "${CI:-}" ]]; then echo 2; else half="$(( ncpu / 2 ))"; (( half < 2 )) && half=2; (( half > 4 )) && half=4; echo "$half"; fi)"
+    max_jobs="${BLOOD_BUILD_JOBS:-$default_jobs}"
+    pids=()
     while IFS=$'\t' read -r bname slug manifest dylib pfx core ui entry wasm <&3; do
-      if [[ "$slug" == "gain" ]]; then
-        # Gain also emits the C headers of the ABI, native and wasm32.
-        BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --symbols --emit cdylib --rt-prefix "$pfx" --emit-header build/core/gain_native.h -o "build/core/lib${slug}_core.dylib"
-        BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --symbols --emit staticlib --rt-prefix "$pfx" -o "$core"
-        BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$entry" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" --emit-header build/core/gain_wasm32.h -o "$wasm"
-      else
-        BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --symbols --emit cdylib --rt-prefix "$pfx" -o "build/core/lib${slug}_core.dylib"
-        BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --symbols --emit staticlib --rt-prefix "$pfx" -o "$core"
-        BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$entry" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "$wasm"
-      fi
+      while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$max_jobs" ]; do sleep 0.2; done
+      (
+        if [[ "$slug" == "gain" ]]; then
+          BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --symbols --emit staticlib --rt-prefix "$pfx" --emit-header build/core/gain_native.h -o "$core"
+        else
+          BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --symbols --emit staticlib --rt-prefix "$pfx" -o "$core"
+        fi
+      ) 3<&- &
+      pids+=($!)
     done 3< <(build/bin/blood-dsp examples plugins)
+    fail=0
+    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+    exit "$fail"
+
+# Build the wasm32 core libraries (and gain_wasm32.h)
+[group('build')]
+build-core-wasm: _preflight _ensure-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/core
+    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)"
+    default_jobs="$(if [[ -n "${CI:-}" ]]; then echo 2; else half="$(( ncpu / 2 ))"; (( half < 2 )) && half=2; (( half > 4 )) && half=4; echo "$half"; fi)"
+    max_jobs="${BLOOD_BUILD_JOBS:-$default_jobs}"
+    pids=()
+    while IFS=$'\t' read -r bname slug manifest dylib pfx core ui entry wasm <&3; do
+      while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$max_jobs" ]; do sleep 0.2; done
+      (
+        if [[ "$slug" == "gain" ]]; then
+          BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$entry" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" --emit-header build/core/gain_wasm32.h -o "$wasm"
+        else
+          BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" blood build "$entry" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "$wasm"
+        fi
+      ) 3<&- &
+      pids+=($!)
+    done 3< <(build/bin/blood-dsp examples plugins)
+    fail=0
+    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+    exit "$fail"
+
+# Build all native and wasm32 core libraries
+[group('build')]
+build-core: build-core-native build-core-wasm
 
 # Build the web bundles
 [group('build')]
-build-web: build-core _ensure-cli
+build-web: build-core-wasm _ensure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/gen output/wam2 output/wclap
+    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)"
+    default_jobs="$(if [[ -n "${CI:-}" ]]; then echo 2; else half="$(( ncpu / 2 ))"; (( half < 2 )) && half=2; (( half > 4 )) && half=4; echo "$half"; fi)"
+    max_jobs="${BLOOD_BUILD_JOBS:-$default_jobs}"
+    pids=()
     while IFS=$'\t' read -r bname slug manifest dylib pfx core ui entry wasm <&3; do
       build/bin/blood-dsp gen-meta --manifest "$manifest" \
         --emit-c-header "build/gen/${slug}_profile.h" \
         --emit-wam2 output/wam2 --wasm "$wasm"
+      while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$max_jobs" ]; do sleep 0.2; done
+      (
+        BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" build/bin/blood-dsp wclap \
+          --name "$bname" --slug "$slug" --manifest "$manifest" --pkg "$entry" --rt-prefix "$pfx"
+      ) 3<&- &
+      pids+=($!)
     done 3< <(build/bin/blood-dsp examples plugins)
     build/bin/blood-dsp examples web-json
-    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" build/bin/blood-dsp wclap
+    fail=0
+    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+    exit "$fail"
 
 # Package the plugins into installers
 [group('build')]
@@ -328,7 +385,9 @@ _standalone key: _preflight _ensure-cli
     mkdir -p build/core build/gen output
     test -d build/deps/miniaudio || bash scripts/fetch_deps.sh
     core="build/core/lib${EX_SLUG}_core.a"
-    BLOOD_CC="{{blood_cc}}" blood build "$EX_ENTRY" --release --symbols --emit staticlib --rt-prefix "$EX_PFX" -o "$core"
+    if [[ -z "${BLOOD_SKIP_CORE_REBUILD:-}" || ! -f "$core" ]]; then
+      BLOOD_CC="{{blood_cc}}" blood build "$EX_ENTRY" --release --symbols --emit staticlib --rt-prefix "$EX_PFX" -o "$core"
+    fi
     if [[ "$EX_UI" == "none" ]]; then
       "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
         -DBLOOD_RT_PREFIX="$EX_PFX" -I build/deps/miniaudio -I shims/include \
