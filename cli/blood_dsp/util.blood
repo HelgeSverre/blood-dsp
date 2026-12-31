@@ -567,9 +567,26 @@ pub fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sy
 // 5. PATH & SDK Root Resolution
 // ============================================================================
 
+priv fn is_exec_file(path: str) -> bool needs { std.sys.Fs } {
+    if !is_file(path) { return false }
+    if is_windows() { return true }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => (st.mode & 73u16) != 0u16 // 0o111
+        .None => false
+    }
+}
+
 pub fn which(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if name.contains("/") || name.contains("\\") {
-        if is_file(name) { return .Some(name.clone()) }
+        if is_windows() {
+            let low = to_lower_ascii(name)
+            if !low.ends_with(".exe") && !low.ends_with(".cmd") && !low.ends_with(".bat") {
+                let exe = "${name}.exe"
+                if is_file(exe) { return .Some(exe) }
+            }
+        }
+        if is_exec_file(name) { return .Some(name.clone()) }
         return .None
     }
     let path_var = std.sys.Env.var("PATH") ?? ""
@@ -579,11 +596,21 @@ pub fn which(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     while i < dirs.len() {
         let d = dirs[i]
         if !d.is_empty() {
-            let cand = path_join(d, name)
-            if is_file(cand) { return .Some(cand) }
-            if is_windows() && !to_lower_ascii(name).ends_with(".exe") {
-                let exe = path_join(d, "${name}.exe")
-                if is_file(exe) { return .Some(exe) }
+            if is_windows() {
+                let low = to_lower_ascii(name)
+                if !low.ends_with(".exe") && !low.ends_with(".cmd") && !low.ends_with(".bat") {
+                    let exe = path_join(d, "${name}.exe")
+                    if is_file(exe) { return .Some(exe) }
+                    let cmd_f = path_join(d, "${name}.cmd")
+                    if is_file(cmd_f) { return .Some(cmd_f) }
+                    let bat = path_join(d, "${name}.bat")
+                    if is_file(bat) { return .Some(bat) }
+                }
+                let cand = path_join(d, name)
+                if is_file(cand) { return .Some(cand) }
+            } else {
+                let cand = path_join(d, name)
+                if is_exec_file(cand) { return .Some(cand) }
             }
         }
         i = i + 1u64
@@ -591,17 +618,38 @@ pub fn which(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
+pub fn find_blood_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    match which("blood") {
+        .Some(p) => return p
+        .None => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if !home.is_empty() {
+        let ext = if is_windows() { ".exe" } else { "" }
+        let c1 = path_join(home, ".blood/bin/blood${ext}")
+        if is_exec_file(c1) { return c1 }
+        let c2 = path_join(home, ".local/bin/blood${ext}")
+        if is_exec_file(c2) { return c2 }
+    }
+    "blood"
+}
+
+priv fn is_sdk_root_dir(dir: str) -> bool needs { std.sys.Fs } {
+    is_file(path_join(dir, "shims/include/blood_dsp_v1.h"))
+        && is_file(path_join(dir, "packages/blood_dsp_core/package.blood"))
+}
+
 pub fn resolve_sdk_root() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     // 1. Explicit BLOOD_DSP_SDK_ROOT
     match std.sys.Env.var("BLOOD_DSP_SDK_ROOT") {
-        .Some(v) => if !v.is_empty() && is_dir(path_join(v, "shims")) { return resolve_abs(v) }
+        .Some(v) => if !v.is_empty() && is_sdk_root_dir(v) { return resolve_abs(v) }
         .None => {}
     }
     // 2. Walk up from current working directory (developer checkout)
     let cur = resolve_abs(".")
     let depth = 0u32
     while depth < 10u32 && !cur.is_empty() {
-        if is_dir(path_join(cur, "shims")) && is_dir(path_join(cur, "packages")) {
+        if is_sdk_root_dir(cur) {
             return cur
         }
         let par = path_parent(cur)
@@ -616,7 +664,7 @@ pub fn resolve_sdk_root() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Proces
             let p = resolve_abs(path_parent(sp))
             let d2 = 0u32
             while d2 < 8u32 && !p.is_empty() {
-                if is_dir(path_join(p, "shims")) && is_dir(path_join(p, "packages")) {
+                if is_sdk_root_dir(p) {
                     return p
                 }
                 let par = path_parent(p)
@@ -632,9 +680,41 @@ pub fn resolve_sdk_root() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     let home = std.sys.Env.var("BLOOD_DSP_HOME") ?? (if !home_dir.is_empty() { path_join(home_dir, ".blood-dsp") } else { "" })
     if !home.is_empty() {
         let sdk = path_join(home, "sdk")
-        if is_dir(path_join(sdk, "shims")) { return resolve_abs(sdk) }
+        if is_sdk_root_dir(sdk) { return resolve_abs(sdk) }
     }
     resolve_abs(".")
+}
+
+pub fn sdk_cache_dir(sdk_root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    // Prefer <sdk_root>/build/cache when writable; fall back to user cache dir for read-only SDK installs.
+    let local_dir = path_join(path_join(sdk_root, "build"), "cache")
+    let local_ok = try {
+        std.sys.Fs.make_dir_all(local_dir)?
+        let probe = path_join(local_dir, ".write_probe")
+        write_text_mode(probe, "1", 420u32)?
+        let _ = try { std.sys.Fs.remove(probe)? } catch { std.sys.IoError { .. } => {} }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if local_ok { return local_dir }
+
+    if is_windows() {
+        let la = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if !la.is_empty() { return path_join(path_join(la, "blood-dsp"), "cache") }
+    } else if is_macos() {
+        let h = std.sys.Env.var("HOME") ?? ""
+        if !h.is_empty() { return path_join(path_join(path_join(h, "Library"), "Caches"), "blood-dsp") }
+    } else {
+        let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if !xdg.is_empty() { return path_join(xdg, "blood-dsp") }
+        let h = std.sys.Env.var("HOME") ?? ""
+        if !h.is_empty() { return path_join(path_join(path_join(h, ".cache"), "blood-dsp"), "cache") }
+    }
+    let fallback_tmp = if is_windows() {
+        std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "C:\\Windows\\Temp")
+    } else {
+        std.sys.Env.var("TMPDIR") ?? "/tmp"
+    }
+    path_join(fallback_tmp, "blood-dsp-cache")
 }
 
 pub fn is_framework_repo(root: str) -> bool needs { std.sys.Fs } {
@@ -656,10 +736,20 @@ pub fn find_blood_cc() -> str needs { std.sys.Fs, std.sys.Env } {
         if is_file(c2) { return c2 }
     }
     if is_windows() {
-        match which("cl") { .Some(p) => return p, .None => {} }
+        // Blood 0.0.26 requires clang.exe for BLOOD_CC (never MSVC cl.exe, which is handled separately by find_win_compiler).
         match which("clang") { .Some(p) => return p, .None => {} }
-        let llvm_win = "C:\\Program Files\\LLVM\\bin\\clang.exe"
-        if is_file(llvm_win) { return llvm_win }
+        let win_cands: [str; 5] = [
+            "C:\\Program Files\\LLVM\\bin\\clang.exe",
+            "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+        ]
+        let wi = 0u64
+        while wi < 5u64 {
+            if is_file(win_cands[wi]) { return win_cands[wi].clone() }
+            wi = wi + 1u64
+        }
         return "clang"
     }
     match which("clang-22") { .Some(p) => return p, .None => {} }

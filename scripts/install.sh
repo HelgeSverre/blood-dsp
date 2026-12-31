@@ -64,7 +64,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   exit 0
 fi
 
-for req in curl tar; do
+for req in curl tar git; do
   if ! command -v "$req" >/dev/null 2>&1; then
     printf 'ERROR: required tool `%s` not found in PATH.\n' "$req" >&2
     exit 1
@@ -137,7 +137,7 @@ cp -R "$SRC_DIR/packages" "$STAGE_DIR/packages"
 if [ -d "$SRC_DIR/assets/fonts" ]; then
   cp -R "$SRC_DIR/assets/fonts" "$STAGE_DIR/assets/fonts"
 fi
-for f in workspace.blood package.lock LICENSE; do
+for f in package.lock LICENSE; do
   if [ -f "$SRC_DIR/$f" ]; then
     cp "$SRC_DIR/$f" "$STAGE_DIR/$f"
   fi
@@ -204,11 +204,19 @@ if [ "$PREBUILT_OK" -eq 0 ]; then
   (cd "$SDK_DIR/cli/blood_dsp" && "$BLOOD_BIN" build --release -o "$OUT_BIN")
 fi
 chmod 0755 "$OUT_BIN"
-cp "$OUT_BIN" "$BIN_DIR/blood-dsp"
-chmod 0755 "$BIN_DIR/blood-dsp"
+# Atomic replacement avoids Linux ETXTBSY when `blood-dsp update` replaces itself while running.
+TMP_INSTALL="$BIN_DIR/.blood-dsp.tmp.$$"
+cp "$OUT_BIN" "$TMP_INSTALL"
+chmod 0755 "$TMP_INSTALL"
+mv -f "$TMP_INSTALL" "$BIN_DIR/blood-dsp"
 
 printf '[OK] Installed Blood DSP SDK (%s) -> %s\n' "$REF" "$SDK_DIR"
 printf '[OK] Installed native CLI binary  -> %s/blood-dsp\n' "$BIN_DIR"
+
+if [ "$HOME_DIR" != "$HOME/.blood-dsp" ] && [ "${BLOOD_DSP_HOME:-}" != "$HOME_DIR" ]; then
+  printf '\nNote: custom SDK prefix installed; export BLOOD_DSP_HOME so `blood-dsp` finds its SDK:\n'
+  printf '  export BLOOD_DSP_HOME="%s"\n' "$HOME_DIR"
+fi
 
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;

@@ -30,11 +30,16 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn project_cwd(sdk_root: str) -> str needs { std.sys.Fs } {
-    let cwd = resolve_abs(".")
-    if !cwd.is_empty() {
-        if is_file(path_join(cwd, "package.blood")) || is_file(path_join(cwd, "workspace.blood")) {
-            return cwd
+    let cur = resolve_abs(".")
+    let depth = 0u32
+    while depth < 6u32 && !cur.is_empty() {
+        if is_file(path_join(cur, "package.blood")) || is_file(path_join(cur, "workspace.blood")) {
+            return cur
         }
+        let par = path_parent(cur)
+        if par.is_empty() || par == cur { break }
+        cur = par
+        depth = depth + 1u32
     }
     sdk_root.clone()
 }
@@ -56,7 +61,7 @@ priv fn run_just_recipes(sdk_root: str, recipes: [str]) -> i32 needs { std.sys.F
 
 priv fn run_blood_cmd(cwd: str, subargs: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let env = default_tool_env()
-    run_inherit("blood", subargs, cwd, .Some(move env))
+    run_inherit(find_blood_bin(), subargs, cwd, .Some(move env))
 }
 
 priv fn title_from_slug(slug: str) -> str {
@@ -215,6 +220,10 @@ priv fn find_first_binary(cands: [str]) -> Option<str> needs { std.sys.Fs, std.s
         let c = cands[i].trim()
         if !c.is_empty() {
             if c.contains("/") || c.contains("\\") {
+                if is_windows() && !to_lower_ascii(c).ends_with(".exe") && !to_lower_ascii(c).ends_with(".cmd") && !to_lower_ascii(c).ends_with(".bat") {
+                    let exe = "${c}.exe"
+                    if is_file(exe) { return .Some(exe) }
+                }
                 if is_file(c) { return .Some(c.clone()) }
             } else {
                 match which(c) {
@@ -1251,7 +1260,7 @@ priv fn scaffold_tests_source(archetype: str, slug: str, has_gui: bool) -> str {
     b.to_str() ?? ""
 }
 
-pub fn cmd_new(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn cmd_new(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let name = ""
     let archetype = "fx"
     let has_gui = false
@@ -1259,16 +1268,17 @@ pub fn cmd_new(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let vendor = "Example Audio"
     let url = "https://example.com"
     let sdk_url = DEFAULT_SDK_GIT_URL
-    let sdk_tag = DEFAULT_SDK_TAG
+    let sdk_tag = ""
     let sdk_branch = ""
     let workspace_deps = false
     let emit_entry = false
+    let force_overwrite = false
 
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            println_out("Usage: blood-dsp new <name> [--archetype fx|synth|midi-fx|hw-editor] [--gui] [--dir .] [--vendor ...] [--url ...] [--workspace-deps] [--emit-entry]")
+            println_out("Usage: blood-dsp new <name> [--archetype fx|synth|midi-fx|hw-editor] [--gui] [--dir .] [--vendor ...] [--url ...] [--sdk-url ...] [--sdk-tag <tag> | --sdk-branch <branch>] [--workspace-deps] [--emit-entry] [--force]")
             return 0i32
         } else if a == "--archetype" && i + 1u64 < args.len() {
             archetype = args[i + 1u64].clone(); i = i + 2u64
@@ -1290,6 +1300,8 @@ pub fn cmd_new(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             workspace_deps = true; i = i + 1u64
         } else if a == "--emit-entry" {
             emit_entry = true; i = i + 1u64
+        } else if a == "--force" {
+            force_overwrite = true; i = i + 1u64
         } else if !a.starts_with("-") && name.is_empty() {
             name = a.clone(); i = i + 1u64
         } else {
@@ -1313,6 +1325,27 @@ pub fn cmd_new(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
     let title = title_from_slug(slug)
     let out = path_join(dir, slug)
+    if !force_overwrite && (is_file(path_join(out, "package.blood")) || is_file(path_join(out, "plugin.json"))) {
+        std.sys.Stdio.eprintln("ERROR: target directory '${out}' already contains a plugin (pass --force to overwrite).")
+        return 2i32
+    }
+
+    // Match the installed SDK's `.sdk-ref` when neither `--sdk-tag` nor `--sdk-branch` is specified.
+    if sdk_tag.is_empty() && sdk_branch.is_empty() {
+        let sdk_root = resolve_sdk_root()
+        let ref_str = try { std.sys.Fs.read_text(path_join(sdk_root, ".sdk-ref"))?.trim() } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        if !ref_str.is_empty() {
+            if ref_str.starts_with("v") { sdk_tag = move ref_str }
+            else { sdk_branch = move ref_str }
+        } else if DEFAULT_SDK_TAG == "v0.1.0" {
+            sdk_branch = "main"
+        } else {
+            sdk_tag = DEFAULT_SDK_TAG
+        }
+    }
 
     try {
         std.sys.Fs.make_dir_all(out)?
@@ -1471,20 +1504,22 @@ priv fn run_doctor_checks(sdk_root: str) -> Vec<DoctorCheck> needs { std.sys.Fs,
         }
     }
 
-    // 2. BLOOD_CC
+    // 2. BLOOD_CC (Blood 0.0.26 requires Clang on all platforms; MSVC cl.exe is checked separately below)
     let env_cc = (std.sys.Env.var("BLOOD_CC") ?? "").trim()
-    let cc_cands: [str; 6] = [
+    let cc_cands: [str; 8] = [
         env_cc.clone(),
         if mac { "/opt/homebrew/opt/llvm@22/bin/clang" } else { "" },
         if mac { "/usr/local/opt/llvm@22/bin/clang" } else { "" },
         "clang-22",
         "clang",
-        if win { "cl" } else { "" },
+        if win { "C:\\Program Files\\LLVM\\bin\\clang.exe" } else { "" },
+        if win { "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe" } else { "" },
+        if win { "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe" } else { "" },
     ]
     let cc_hint = if mac {
         "install via `brew install llvm@22` and export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang"
     } else if win {
-        "install LLVM/Clang (`winget install LLVM.LLVM`) or Visual Studio C++ Build Tools (`cl.exe`)"
+        "install LLVM/Clang (`winget install LLVM.LLVM` or VS Build Tools Clang component) — Blood requires clang.exe for BLOOD_CC"
     } else {
         "install via `sudo apt-get install clang` (Clang 18+ or Clang 22; avoid 23.1.1)"
     }
@@ -1492,18 +1527,16 @@ priv fn run_doctor_checks(sdk_root: str) -> Vec<DoctorCheck> needs { std.sys.Fs,
         .None => {
             checks.push(DoctorCheck {
                 name: "BLOOD_CC", status: "FAIL", path: env_cc, version: "",
-                detail: "C compiler not found; ${cc_hint}",
+                detail: "Clang compiler not found; ${cc_hint}",
             })
         }
         .Some(cc_path) => {
             let fname = to_lower_ascii(path_filename(cc_path))
             if win && (fname == "cl.exe" || fname == "cl") {
-                let (_, out) = probe_cmd_combined(cc_path, [])
-                let first = first_line_trimmed(out)
                 checks.push(DoctorCheck {
-                    name: "BLOOD_CC", status: "PASS", path: cc_path,
-                    version: if first.is_empty() { "MSVC cl.exe" } else { first },
-                    detail: "MSVC C/C++ compiler ready for Windows Direct2D/CLAP/VST3 shims",
+                    name: "BLOOD_CC", status: "FAIL", path: cc_path,
+                    version: "MSVC cl.exe",
+                    detail: "BLOOD_CC points to cl.exe, but Blood 0.0.26 requires clang.exe; unset BLOOD_CC or point it at clang.exe",
                 })
             } else {
                 let (rc, out) = probe_cmd_combined(cc_path, ["--version"])
@@ -1542,6 +1575,38 @@ priv fn run_doctor_checks(sdk_root: str) -> Vec<DoctorCheck> needs { std.sys.Fs,
                     }
                 }
                 checks.push(DoctorCheck { name: "BLOOD_CC", status: st, path: cc_path, version: first, detail: det })
+            }
+        }
+    }
+
+    // 2b. git (required by `blood pkg lock` and Git SDK dependencies)
+    let git_cands: [str; 3] = ["git", if win { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "" }, if win { "C:\\Program Files\\Git\\bin\\git.exe" } else { "" }]
+    let git_hint = if win { "install via `winget install Git.Git`" } else if mac { "install Xcode Command Line Tools (`xcode-select --install`)" } else { "install via `sudo apt-get install git`" }
+    check_simple_tool(mut checks, "git", git_cands, ["--version"], "FAIL", "missing; ${git_hint} (required for Git dependencies & `blood pkg lock`)", "ready for Blood Git package resolution")
+
+    // 2c. Platform GUI/link prerequisites
+    if win {
+        let lib_cands: [str; 5] = [
+            "llvm-lib",
+            "lib",
+            "C:\\Program Files\\LLVM\\bin\\llvm-lib.exe",
+            "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\llvm-lib.exe",
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\llvm-lib.exe",
+        ]
+        match find_first_binary(lib_cands) {
+            .Some(lp) => checks.push(DoctorCheck { name: "llvm-lib/lib", status: "PASS", path: lp, version: path_filename(lp), detail: "ready for Windows staticlib archiving during `blood-dsp bundle`" })
+            .None => checks.push(DoctorCheck { name: "llvm-lib/lib", status: "FAIL", path: "", version: "", detail: "missing; install LLVM (`llvm-lib.exe`) or run inside a Visual Studio Developer Prompt (`lib.exe`)" })
+        }
+    } else if !mac {
+        match which("pkg-config") {
+            .None => checks.push(DoctorCheck { name: "linux-gui-libs", status: "WARN", path: "", version: "", detail: "pkg-config not found; install `sudo apt-get install pkg-config libx11-dev libcairo2-dev libpango1.0-dev` for Linux GUI bundles" })
+            .Some(pc) => {
+                let (rc, _, _) = run_capture(pc, ["--exists", "x11", "cairo", "pangocairo"], "", .None)
+                if rc == 0i32 {
+                    checks.push(DoctorCheck { name: "linux-gui-libs", status: "PASS", path: pc, version: "x11 + cairo + pangocairo", detail: "Linux Canvas2D GUI dev headers ready" })
+                } else {
+                    checks.push(DoctorCheck { name: "linux-gui-libs", status: "WARN", path: pc, version: "incomplete", detail: "missing x11/cairo/pangocairo dev headers; run `sudo apt-get install libx11-dev libcairo2-dev libpango1.0-dev`" })
+                }
             }
         }
     }
@@ -1915,6 +1980,9 @@ priv fn collect_lv2_spec_ttls() -> Vec<str> needs { std.sys.Fs, std.sys.Process 
         dirs.push("/usr/local/opt/lv2/lib/lv2")
     }
     dirs.push("/usr/lib/lv2")
+    dirs.push("/usr/lib64/lv2")
+    dirs.push("/usr/lib/x86_64-linux-gnu/lv2")
+    dirs.push("/usr/lib/aarch64-linux-gnu/lv2")
     dirs.push("/usr/local/lib/lv2")
     let out_ttls = Vec.new<str>()
     let di = 0u64
@@ -2277,9 +2345,12 @@ pub fn cmd_test(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let proj = project_cwd(sdk_root)
     if sanitizers {
         if proj != sdk_root || !is_framework_repo(sdk_root) {
-            let flags: [str; 3] = ["--asan", "--tsan", "--ubsan"]
+            let flags = Vec.new<str>()
+            flags.push("--asan")
+            if !is_windows() { flags.push("--tsan") }
+            flags.push("--ubsan")
             let fi = 0u64
-            while fi < 3u64 {
+            while fi < flags.len() {
                 let rc = run_blood_cmd(proj, ["test", flags[fi].clone()])
                 if rc != 0i32 { return rc }
                 fi = fi + 1u64

@@ -28,12 +28,12 @@ if (-not $BinDir)  { $BinDir  = if ($env:BLOOD_DSP_BIN)  { $env:BLOOD_DSP_BIN } 
 
 if ($Uninstall) {
     if (Test-Path $HomeDir) { Remove-Item -Recurse -Force $HomeDir }
-    foreach ($f in @("blood-dsp.exe", "blood-dsp.cmd")) {
+    foreach ($f in @("blood-dsp.exe", "blood-dsp.exe.old", "blood-dsp.cmd")) {
         $p = Join-Path $BinDir $f
         if (Test-Path $p) { Remove-Item -Force $p }
     }
     Write-Host "[OK] Uninstalled Blood DSP from $HomeDir and $BinDir"
-    exit 0
+    return
 }
 
 $bloodCmd = Get-Command blood -ErrorAction SilentlyContinue
@@ -47,8 +47,33 @@ if (-not $bloodExe) {
     }
 }
 if (-not $bloodExe) {
-    Write-Error "Blood compiler ('blood.exe' 0.0.26) not found in PATH. Install Blood first: https://github.com/anomalyco/blood"
-    exit 1
+    throw "Blood compiler ('blood.exe' 0.0.26) not found in PATH. Install Blood first: https://github.com/anomalyco/blood"
+}
+
+# Auto-discover clang.exe (required by Blood 0.0.26 for BLOOD_CC on Windows) and git.exe
+if (-not $env:BLOOD_CC) {
+    $clangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($clangCmd) {
+        $env:BLOOD_CC = $clangCmd.Source
+    } else {
+        foreach ($cand in @(
+            "C:\Program Files\LLVM\bin\clang.exe",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clang.exe"
+        )) {
+            if (Test-Path $cand) { $env:BLOOD_CC = $cand; break }
+        }
+    }
+}
+if (-not $env:BLOOD_GIT) {
+    $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        $env:BLOOD_GIT = $gitCmd.Source
+    } elseif (Test-Path "C:\Program Files\Git\cmd\git.exe") {
+        $env:BLOOD_GIT = "C:\Program Files\Git\cmd\git.exe"
+    }
 }
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-dsp-install-" + [System.Guid]::NewGuid().ToString("N"))
@@ -93,7 +118,7 @@ try {
     if (Test-Path $fontsSrc) {
         Copy-Item -Recurse -Force $fontsSrc (Join-Path $stageDir "assets\fonts")
     }
-    foreach ($f in @("workspace.blood", "package.lock", "LICENSE")) {
+    foreach ($f in @("package.lock", "LICENSE")) {
         $fp = Join-Path $srcDir.FullName $f
         if (Test-Path $fp) { Copy-Item -Force $fp (Join-Path $stageDir $f) }
     }
@@ -156,7 +181,23 @@ try {
     $legacyCmd = Join-Path $BinDir "blood-dsp.cmd"
     if (Test-Path $legacyCmd) { Remove-Item -Force $legacyCmd }
     $installedExe = Join-Path $BinDir "blood-dsp.exe"
+    $oldExe = Join-Path $BinDir "blood-dsp.exe.old"
+    if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }
+    # Windows locks running executables against overwrite, but allows renaming them first.
+    if (Test-Path $installedExe) {
+        try {
+            Move-Item -Force $installedExe $oldExe
+        } catch { }
+    }
     Copy-Item -Force $builtExe $installedExe
+    if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }
+
+    $defaultHome = Join-Path $userHome ".blood-dsp"
+    if ($HomeDir -ne $defaultHome) {
+        [Environment]::SetEnvironmentVariable("BLOOD_DSP_HOME", $HomeDir, "User")
+        $env:BLOOD_DSP_HOME = $HomeDir
+        Write-Host "[OK] Set User BLOOD_DSP_HOME = $HomeDir"
+    }
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $parts = if ($userPath) { $userPath.Split(";") } else { @() }
