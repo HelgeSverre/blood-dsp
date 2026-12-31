@@ -46,9 +46,9 @@ curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/
 irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
 ```
 
-Both scripts install the v0.2.0 native CLI and SDK by default, check the archive against the release checksum and verify the embedded version before replacing an installation. New projects pin their SDK dependencies to the installed tag. Native releases start at v0.2.0.
+Both scripts install the v0.3.0 native CLI and SDK by default, check the archive against the release checksum and verify the embedded version before replacing an installation. New projects pin their SDK dependencies to the installed tag. Native releases start at v0.3.0.
 
-Use `blood-dsp update --version v0.2.0` to select a release. For a source build, select `--version main` in the shell installer or `-Version main` in PowerShell. To uninstall, rerun the installer with `--uninstall` or `-Uninstall`.
+Use `blood-dsp update --version v0.3.0` to select a release. For a source build, select `--version main` in the shell installer or `-Version main` in PowerShell. To uninstall, rerun the installer with `--uninstall` or `-Uninstall`.
 
 Verify your environment:
 
@@ -177,7 +177,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.2.0"
+                tag: "v0.3.0"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -185,7 +185,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.2.0"
+                tag: "v0.3.0"
                 path: "packages/blood_dsp_params"
             }
         }
@@ -193,7 +193,7 @@ Package {
             name: "blood_dsp_synth"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.2.0"
+                tag: "v0.3.0"
                 path: "packages/blood_dsp_synth"
             }
         }
@@ -201,7 +201,7 @@ Package {
             name: "blood_dsp_ui"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.2.0"
+                tag: "v0.3.0"
                 path: "packages/blood_dsp_ui"
             }
         }
@@ -227,7 +227,7 @@ blood test --release
 >         name: "blood_dsp_test"
 >         source: .Git {
 >             url: "https://github.com/HelgeSverre/blood-dsp.git"
->             tag: "v0.2.0"
+>             tag: "v0.3.0"
 >             path: "packages/blood_dsp_test"
 >         }
 >         caps: [.Stdio]

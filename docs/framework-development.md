@@ -137,7 +137,7 @@ export APPLE_TEAM_ID='YOURTEAMID'
 export APPLE_APPLICATION_SIGNING_IDENTITY='Developer ID Application: Your Name (YOURTEAMID)'
 export APPLE_INSTALLER_SIGNING_IDENTITY='Developer ID Installer: Your Name (YOURTEAMID)'
 export APPLE_NOTARY_PROFILE='your-notary-profile'
-node scripts/release/build.mjs v0.2.0 --sign-macos
+node scripts/release/build.mjs v0.3.0 --sign-macos
 ```
 
 Replace the tag with the version in `cli/blood_dsp/package.blood`. The command signs the CLI in place and submits the compiled code to Apple. It checks Apple's tickets against the signed binaries, staples the plugin and app bundles, then builds the individual downloads and SDK. Loose LV2 libraries and the CLI use online tickets. The PKG and DMG each get a separate signature, notarization, stapled ticket and Gatekeeper assessment before checksums are calculated.
@@ -174,7 +174,7 @@ The [release workflow](../.github/workflows/release.yml) builds on macOS arm64, 
 1. Test the CLI, build every reference plugin, and produce separate SDK archives and native installers. The release tag must match the CLI package and binary.
 2. Install from staged checksums outside the checkout, explicitly and by default. Reject a damaged SDK, verify the binary and resolved commit, run doctor and project tests, bundle and load CLAP and VST3, then uninstall.
 3. Extract every individual download, compare each file to the build and reject unexpected bundles. Exercise default and custom suite selections. Check the macOS payload, signatures and DMG, Windows shortcuts and uninstall, and Linux launchers, icons and DEB. The system installs run only on disposable hosted runners. Run the audio gate against the packaged binaries.
-4. After all four targets pass, verify every expected filename and checksum, generate direct download links from the verified files and publish the artifacts, comparison reports and combined `SHA256SUMS.txt` together. Test a published SDK locally with `node scripts/release/smoke.mjs v0.2.0`.
+4. After all four targets pass, verify every expected filename and checksum, generate direct download links from the verified files and publish the artifacts, comparison reports and combined `SHA256SUMS.txt` together. Test a published SDK locally with `node scripts/release/smoke.mjs v0.3.0`.
 
 For comparative performance work, see the [same-kernel CLAP benchmark](../benchmarks/clap/README.md). It reports the raw filter separately from each adapter's callback.
 

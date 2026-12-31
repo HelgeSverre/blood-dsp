@@ -7,12 +7,12 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh -s -- --version v0.2.0
+#   curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh -s -- --version v0.3.0
 #   sh scripts/install.sh --uninstall
 set -eu
 
 REPO="${BLOOD_DSP_REPO:-HelgeSverre/blood-dsp}"
-REF="${BLOOD_DSP_REF:-v0.2.0}"
+REF="${BLOOD_DSP_REF:-v0.3.0}"
 HOME_DIR="${BLOOD_DSP_HOME:-$HOME/.blood-dsp}"
 BIN_DIR="${BLOOD_DSP_BIN:-$HOME/.local/bin}"
 UNINSTALL=0
@@ -48,7 +48,7 @@ while [ "$#" -gt 0 ]; do
 Blood DSP Installer (pure-Blood native CLI)
 
 Options:
-  --version <ref>   Release tag (default: v0.2.0) or explicit development ref
+  --version <ref>   Release tag (default: v0.3.0) or explicit development ref
   --prefix <dir>    Install directory for SDK & shims (default: ~/.blood-dsp)
   --bin-dir <dir>   Directory for the `blood-dsp` binary (default: ~/.local/bin)
   --uninstall       Remove the installed Blood DSP SDK and binary
