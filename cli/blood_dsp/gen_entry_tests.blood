@@ -508,3 +508,83 @@ test "gen_entry_file_input_exports_and_assets_defines" {
         test_cleanup_dir(tmp)
     }
 }
+
+/// Writes a minimal 2->2 effect with an editor (the blob exports belong to the editor section) whose
+/// Shared struct gets `extra_hooks` appended, generates its
+/// entry and returns the entry source ("" on any failure).
+priv fn test_gen_rt_blob_entry(tag: str, extra_hooks: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = try { make_temp_dir("blood_dsp_gen_entry_blob_${tag}")? } catch { std.sys.IoError { .. } => { return "" } }
+    let pdir = path_join(tmp, "scope_fx")
+    let odir = path_join(tmp, "scope_fx_entry")
+    let mk_ok = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return "" }
+    let manifest_json = "{\n  \"id\": \"com.acme.scope-fx\",\n  \"name\": \"Scope FX\",\n  \"version\": \"0.1.0\",\n  \"in_buses\": [{\"id\": 0, \"symbol\": \"in\", \"name\": \"Main Input\", \"channels\": 2, \"is_main\": true}],\n  \"out_buses\": [{\"id\": 9, \"symbol\": \"out\", \"name\": \"Main Output\", \"channels\": 2, \"is_main\": true}],\n  \"params\": [{\"id\": 0, \"symbol\": \"gain\", \"name\": \"Gain\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5}]\n}\n"
+    let pkg_blood = "Package {\n    name: \"scope_fx\"\n    version: \"0.1.0\"\n    caps: []\n    deps: []\n}\n"
+    let dsp_blood = "namespace acme.scope_fx\n\npub const STATE_SCHEMA_VER: u32 = 1u32\n\npub linear struct ScopeShared {\n    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>\n}\n\npub linear struct ScopeAudio {\n    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>\n    pub last_gen: u64\n    pub gain: f32\n}\n\npub fn create_pair() -> (ScopeShared, ScopeAudio) {\n    panic(\"fixture\")\n}\n\npub fn ScopeAudio.set_param(mut a: ScopeAudio, id: u32, plain: f64) {\n    a.gain = plain.to_f32()\n}\n\npub fn ScopeAudio.process_stereo(mut a: ScopeAudio, in_l: f32, in_r: f32) -> (f32, f32) {\n    (in_l * a.gain, in_r * a.gain)\n}\n\npub fn ScopeShared.gui_size(s: ScopeShared) -> (u32, u32) {\n    (320u32, 200u32)\n}\n${extra_hooks}"
+    let w_ok = try {
+        write_text_mode(path_join(pdir, "plugin.json"), manifest_json, 420u32)?
+        write_text_mode(path_join(pdir, "package.blood"), pkg_blood, 420u32)?
+        write_text_mode(path_join(pdir, "scope_fx.blood"), dsp_blood, 420u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !w_ok { test_cleanup_dir(tmp); return "" }
+    let gen_ok = try {
+        generate_entry_package(path_join(pdir, "plugin.json"), pdir, odir, "", "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed => false
+    }
+    let entry_txt = if gen_ok {
+        try { std.sys.Fs.read_text(path_join(odir, "entry.blood"))? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+    } else { "" }
+    test_cleanup_dir(tmp)
+    entry_txt
+}
+
+test "gen_entry_rt_blob_exports" {
+    provide { std.sys.Host } {
+        let pack = "\npub fn ScopeShared.pack_rt_blob(mut s: ScopeShared, mut out: Vec<u8>) {\n    out.push(1u8)\n}\n"
+        let apply = "\npub fn ScopeShared.apply_rt_blob(mut s: ScopeShared, data: [u8]) -> bool {\n    data.len() > 0u64\n}\n"
+
+        // 1. Both hooks and a capacity constant: both exports, sized from the plugin's constant.
+        let e1 = test_gen_rt_blob_entry("both", "\npub const RT_BLOB_BYTES: u64 = 664u64\n${pack}${apply}")
+        assert e1.contains("@export(\"blood_dsp_v1_gui_get_rt_blob\")")
+        assert e1.contains("@export(\"blood_dsp_v1_gui_set_rt_blob\")")
+        assert e1.contains("let blob = Vec.with_capacity<u8>(acme.scope_fx.RT_BLOB_BYTES)")
+        assert e1.contains("s.pack_rt_blob(mut blob)")
+        assert e1.contains("if n > cap.to_u64() {")
+        assert e1.contains("return blood_dsp_cabi.abi.BLOOD_ERR_OVERFLOW")
+        assert e1.contains("if len == 0u32 || len > 8192u32 { return 0i32 }")
+        assert e1.contains("if s.apply_rt_blob(buf.view_of()) { 1i32 } else { 0i32 }")
+
+        // 2. No constant: the ABI maximum is the capacity.
+        let e2 = test_gen_rt_blob_entry("nocap", "${pack}${apply}")
+        assert e2.contains("let blob = Vec.with_capacity<u8>(8192u64)")
+
+        // 3. One hook only: only that export.
+        let e3 = test_gen_rt_blob_entry("pack", pack)
+        assert e3.contains("@export(\"blood_dsp_v1_gui_get_rt_blob\")")
+        assert !e3.contains("blood_dsp_v1_gui_set_rt_blob")
+
+        // 4. No hooks: nothing about the blob is emitted.
+        let e4 = test_gen_rt_blob_entry("none", "")
+        assert !e4.is_empty()
+        assert !e4.contains("rt_blob")
+
+        // 5. The Biopsy example's checked-in entry is exactly what the generator writes.
+        let sdk = resolve_sdk_root()
+        let check_args: [str; 7] = [
+            "--manifest", path_join(sdk, "examples/biopsy/plugin.json"),
+            "--plugin-dir", path_join(sdk, "examples/biopsy"),
+            "--out-dir", path_join(sdk, "examples/biopsy_entry"),
+            "--check",
+        ]
+        assert cmd_gen_entry(check_args) == 0i32
+    }
+}
