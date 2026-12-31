@@ -51,6 +51,8 @@ typedef union AnyEvent {
     clap_event_note_t       note;
     clap_event_midi_t       midi;
     clap_event_midi_sysex_t sysex;
+    clap_event_note_expression_t expr;
+    clap_event_midi2_t      midi2;
 } AnyEvent;
 static AnyEvent g_in[MAX_IN];
 static uint32_t g_n_in = 0u;
@@ -99,12 +101,31 @@ static void add_sysex(uint32_t time, const uint8_t *bytes, uint32_t len) {
     s->port_index = 0; s->buffer = bytes; s->size = len;
 }
 
+static void add_expr(uint32_t time, clap_note_expression what, int ch, int key, double value, int32_t id) {
+    clap_event_note_expression_t *x = &g_in[g_n_in++].expr;
+    memset(x, 0, sizeof(AnyEvent));
+    x->header.size = sizeof(*x); x->header.time = time; x->header.space_id = CLAP_CORE_EVENT_SPACE_ID; x->header.type = CLAP_EVENT_NOTE_EXPRESSION;
+    x->expression_id = what; x->note_id = id; x->port_index = 0; x->channel = (int16_t)ch; x->key = (int16_t)key; x->value = value;
+}
+static void add_midi2(uint32_t time, uint32_t w0, uint32_t w1) {
+    clap_event_midi2_t *m = &g_in[g_n_in++].midi2;
+    memset(m, 0, sizeof(AnyEvent));
+    m->header.size = sizeof(*m); m->header.time = time; m->header.space_id = CLAP_CORE_EVENT_SPACE_ID; m->header.type = CLAP_EVENT_MIDI2;
+    m->port_index = 0; m->data[0] = w0; m->data[1] = w1;
+}
+
 static bool same(const AnyEvent *a, const AnyEvent *b) {
     if (a->header.type != b->header.type || a->header.time != b->header.time) return false;
     if (a->header.type == CLAP_EVENT_MIDI) return memcmp(a->midi.data, b->midi.data, 3) == 0 && a->midi.port_index == b->midi.port_index;
     if (a->header.type == CLAP_EVENT_MIDI_SYSEX) {
         return a->sysex.size == b->sysex.size && memcmp(a->sysex.buffer, b->sysex.buffer, a->sysex.size) == 0;
     }
+    if (a->header.type == CLAP_EVENT_NOTE_EXPRESSION) {
+        return a->expr.expression_id == b->expr.expression_id && a->expr.note_id == b->expr.note_id
+            && a->expr.channel == b->expr.channel && a->expr.key == b->expr.key && a->expr.value == b->expr.value
+            && a->expr.port_index == b->expr.port_index;
+    }
+    if (a->header.type == CLAP_EVENT_MIDI2) return memcmp(a->midi2.data, b->midi2.data, sizeof(a->midi2.data)) == 0;
     return a->note.note_id == b->note.note_id && a->note.channel == b->note.channel && a->note.key == b->note.key
         && a->note.velocity == b->note.velocity && a->note.port_index == b->note.port_index;
 }
@@ -155,6 +176,8 @@ int main(int argc, char **argv) {
     check(np && np->count(pl, true) == 1u && np->count(pl, false) == 1u, "one note input and one note output");
     check(np && np->get(pl, 0u, true, &ni) && (ni.supported_dialects & CLAP_NOTE_DIALECT_MIDI) != 0u,
           "the note input takes the MIDI dialect");
+    check(np && (ni.supported_dialects & CLAP_NOTE_DIALECT_CLAP) != 0u && ni.preferred_dialect == CLAP_NOTE_DIALECT_MIDI,
+          "it prefers MIDI and still takes CLAP note events");
     check(pl->get_extension(pl, CLAP_EXT_PARAMS) == NULL, "no parameter extension: the plugin has no parameters");
     check(pl->get_extension(pl, CLAP_EXT_STATE) != NULL, "state extension (the settings are saved)");
 
@@ -174,14 +197,20 @@ int main(int argc, char **argv) {
     add_midi(101u, 0xFAu, 0u, 0u);
     add_midi(102u, 0xFCu, 0u, 0u);
     add_midi(103u, 0xF2u, 0x10u, 0x00u);
+    /* Per-note events of the CLAP dialect and a MIDI 2.0 packet: no MIDI 1.0 form, passed all the same. */
+    add_expr(104u, CLAP_NOTE_EXPRESSION_TUNING, 0, 60, 0.37, 17);
+    add_expr(104u, CLAP_NOTE_EXPRESSION_PRESSURE, 0, 60, 0.81, 17);
+    add_midi2(105u, 0x40B04A00u, 0xB6DB6DB6u);
+    add_note(CLAP_EVENT_NOTE_CHOKE, 106u, 9, 36, 0.0, -1);
     add_midi(110u, 0x91u, 0x40u, 0x58u);
     add_midi(111u, 0x81u, 0x40u, 0x40u);
     add_note(CLAP_EVENT_NOTE_OFF, 127u, 0, 60, 0.5, 17);
     check(run_block(pl, 128u), "process");
     check(g_n_out == g_n_in && g_refused == 0u, "as many events out as in");
+    printf("      %u events in, %u out\n", (unsigned)g_n_in, (unsigned)g_n_out);
     bool ok = (g_n_out == g_n_in);
     for (uint32_t i = 0u; ok && i < g_n_in; ++i) ok = same(&g_in[i], &g_out[i]);
-    check(ok, "notes, MIDI and SysEx come back unchanged, in order, at the same times");
+    check(ok, "notes, note expressions, a choke, MIDI, MIDI 2.0 and SysEx come back unchanged, in order, at the same times");
 
     /* 2. A dense block: 1500 controller messages over 16 channels. */
     g_n_in = 0u;

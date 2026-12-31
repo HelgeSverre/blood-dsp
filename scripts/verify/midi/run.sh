@@ -14,9 +14,13 @@
 #   VST3   vst3_thru   notes, poly pressure and SysEx as events; controllers, channel pressure,
 #                      pitch bend and program change as parameter changes through IMidiMapping;
 #                      one silent stereo output
+#   AUv2   au_thru     (macOS) MusicDeviceMIDIEvent and MusicDeviceSysEx in, the MIDI output
+#                      callback out: controllers, bend, pressure, program, clock, song position,
+#                      notes, SysEx, 200 messages in a block
 #   Web    web_thru    the playground worklet on the WASM core in Node: the same traffic comes back
 #                      in `midiOut`; a second instance fed only the worklet's rtBlob shows the log
 #
+# WRAPPED=output also checks the bundles `just build` makes through clap-wrapper.
 # Build output goes to $OUT (default build/verify-midi). Exit code 0 when everything passed.
 set -uo pipefail
 
@@ -41,7 +45,9 @@ if [ ! -x build/bin/blood-dsp ] || [ "${REBUILD_CLI:-0}" = 1 ]; then
 fi
 blood build bloodwork_entry --release --symbols --emit staticlib --rt-prefix bloodblwk -o "$OUT/libbloodwork_core.a" \
   || { echo "core build failed"; exit 1; }
-build/bin/blood-dsp bundle examples/bloodwork --formats clap,vst3 --entry-pkg bloodwork_entry --rt-prefix bloodblwk \
+formats="clap,vst3"
+[ "$(uname -s)" = Darwin ] && formats="clap,vst3,auv2"
+build/bin/blood-dsp bundle examples/bloodwork --formats "$formats" --entry-pkg bloodwork_entry --rt-prefix bloodblwk \
   --core "$OUT/libbloodwork_core.a" --out-dir "$OUT/bundle" >"$OUT/bundle.log" 2>&1 \
   || { echo "bundle failed"; tail -n 30 "$OUT/bundle.log"; exit 1; }
 
@@ -59,6 +65,7 @@ warn="-std=c11 -O2 -Wall -Wextra -Werror"
 "$CC" $warn -I shims/vendor/clap/include "$here/clap_thru.c" -o "$OUT/bin/clap_thru" -ldl || exit 1
 if [ "$(uname -s)" = Darwin ]; then
   "$CC" $warn -I shims/direct_vst3 "$here/vst3_thru.c" -o "$OUT/bin/vst3_thru" -framework CoreFoundation || exit 1
+  "$CC" $warn "$here/au_thru.c" -o "$OUT/bin/au_thru" -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation || exit 1
 else
   "$CC" $warn -I shims/direct_vst3 "$here/vst3_thru.c" -o "$OUT/bin/vst3_thru" -ldl -lpthread -lm || exit 1
 fi
@@ -66,6 +73,20 @@ fi
 run "C ABI: MIDI thru of the generated entry" "$OUT/bin/abi_thru"
 run "CLAP: MIDI thru" "$OUT/bin/clap_thru" "$(binary_of '*Bloodwork.clap')"
 run "VST3: MIDI thru, controllers through IMidiMapping" "$OUT/bin/vst3_thru" "$(binary_of '*Bloodwork.vst3')"
+if [ "$(uname -s)" = Darwin ]; then
+  run "AUv2: MIDI thru through the MIDI output callback" \
+    "$OUT/bin/au_thru" "$(binary_of '*Bloodwork.component')" --subtype Blwk --manufacturer BlDs
+  run "AUv2: MIDI 2.0 packets arrive as MIDI 1.0 (the unit made to declare the 2.0 protocol)" \
+    "$OUT/bin/au_thru" "$(binary_of '*Bloodwork.component')" --subtype Blwk --manufacturer BlDs --midi2
+fi
+
+# The same plugin as `just build` makes it, through clap-wrapper (set WRAPPED=output after `just build`).
+if [ -n "${WRAPPED:-}" ]; then
+  run "VST3 (clap-wrapper): MIDI thru" "$OUT/bin/vst3_thru" "$WRAPPED/Bloodwork.vst3/Contents/MacOS/Bloodwork" --wrapper
+  run "CLAP (wrapper build): MIDI thru" "$OUT/bin/clap_thru" "$WRAPPED/Bloodwork.clap/Contents/MacOS/Bloodwork"
+  run "AUv2 (clap-wrapper): MIDI thru" \
+    "$OUT/bin/au_thru" "$WRAPPED/Bloodwork.component/Contents/MacOS/Bloodwork" --subtype Blwk --manufacturer BlDs --factory wrapAsAUV2_inst0Factory
+fi
 
 wasm_ld="${BLOOD_WASM_LD:-$(command -v wasm-ld || command -v wasm-ld-18 || true)}"
 if command -v node >/dev/null 2>&1 && [ -n "$wasm_ld" ]; then

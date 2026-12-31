@@ -42,12 +42,15 @@
 #include <string.h>
 
 #define DAU_MAX_FRAMES         4096u
-#define DAU_MAX_EVENTS         256u
+#define DAU_MAX_EVENTS         2048u
 #define DAU_SYSEX_CAP          16384u
 #define DAU_IN_SYSEX_SLOTS     16u
 #define DAU_IN_SYSEX_SLOT_MASK (DAU_IN_SYSEX_SLOTS - 1u)
 #define DAU_IN_SYSEX_SLOT_MAX  1024u
-#define DAU_RING_CAP           128u
+/* One block of MIDI output as a MIDIPacketList: every event slot as a short message, plus the
+ * whole SysEx arena, plus a packet header per event. */
+#define DAU_MIDI_OUT_BYTES     (sizeof(UInt32) + DAU_MAX_EVENTS * (sizeof(MIDIPacket) - 256u + 4u + 4u) + DAU_SYSEX_CAP)
+#define DAU_RING_CAP           1024u
 #define DAU_RING_MASK          (DAU_RING_CAP - 1u)
 #define DAU_MAX_PROP_LISTENERS 32u
 
@@ -148,8 +151,15 @@ typedef struct DirectAu2Instance {
     BloodEventV1                  in_events[DAU_MAX_EVENTS];
     BloodEventV1                  out_events[DAU_MAX_EVENTS];
     uint8_t                       out_sysex[DAU_SYSEX_CAP];
+    /* Where the host wants this unit's MIDI output (kAudioUnitProperty_MIDIOutputCallback). */
+    AUMIDIOutputCallbackStruct    midi_out_cb;
+    _Alignas(8) uint8_t           midi_out_pkts[DAU_MIDI_OUT_BYTES];
     uint8_t                       in_sysex_slots[DAU_IN_SYSEX_SLOTS][DAU_IN_SYSEX_SLOT_MAX];
     atomic_uint                   in_sysex_w;
+    /* A SysEx message arriving as UMP SysEx7 packets, six bytes at a time, until its end packet. */
+    uint8_t                       sx_acc[DAU_IN_SYSEX_SLOT_MAX];
+    uint32_t                      sx_acc_len;
+    bool                          sx_acc_open;
 
     BloodEventV1                  midi_ring[DAU_RING_CAP];
     atomic_uint                   midi_w;
@@ -430,6 +440,14 @@ static OSStatus dau_get_prop_info(
             if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             sz = sizeof(SInt32); wr = true; break;
+        case kAudioUnitProperty_MIDIOutputCallbackInfo:
+            if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            sz = sizeof(CFArrayRef); wr = false; break;
+        case kAudioUnitProperty_MIDIOutputCallback:
+            if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            sz = sizeof(AUMIDIOutputCallbackStruct); wr = true; break;
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
         case kAudioUnitProperty_CocoaUI:
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
@@ -629,6 +647,16 @@ static OSStatus dau_get_prop(
             *(SInt32 *)outData = au->midi_protocol;
             *ioSize = sizeof(SInt32);
             return noErr;
+        case kAudioUnitProperty_MIDIOutputCallbackInfo: {
+            /* The names of the MIDI outputs; the host releases the array. */
+            if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (*ioSize < sizeof(CFArrayRef)) return kAudioUnitErr_InvalidPropertyValue;
+            CFStringRef name = CFSTR("MIDI Out");
+            *(CFArrayRef *)outData = CFArrayCreate(kCFAllocatorDefault, (const void **)&name, 1, &kCFTypeArrayCallBacks);
+            *ioSize = sizeof(CFArrayRef);
+            return noErr;
+        }
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
         case kAudioUnitProperty_CocoaUI: {
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
@@ -771,6 +799,12 @@ static OSStatus dau_set_prop(
             if (au->is_music_device) return kAudioUnitErr_InvalidProperty;
             if (inSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
             au->bypass = *(const UInt32 *)inData;
+            return noErr;
+        case kAudioUnitProperty_MIDIOutputCallback:
+            if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (inSize < sizeof(AUMIDIOutputCallbackStruct)) return kAudioUnitErr_InvalidPropertyValue;
+            au->midi_out_cb = *(const AUMIDIOutputCallbackStruct *)inData;
             return noErr;
         case kAudioUnitProperty_HostMIDIProtocol: {
             if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
@@ -923,22 +957,108 @@ static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, 
     return noErr;
 }
 
-static OSStatus dau_midi_sysex(void *self, const UInt8 *inData, UInt32 inLength) {
-    DirectAu2Instance *au = (DirectAu2Instance *)self;
-    if (!inData && inLength > 0u) return kAudio_ParamError;
-    if (inLength == 0u) return noErr;
+static void dau_push_sysex(DirectAu2Instance *au, const UInt8 *inData, UInt32 inLength, UInt32 offset) {
     uint32_t slot = atomic_fetch_add_explicit(&au->in_sysex_w, 1u, memory_order_relaxed) & DAU_IN_SYSEX_SLOT_MASK;
     uint32_t copy_len = (inLength > DAU_IN_SYSEX_SLOT_MAX) ? DAU_IN_SYSEX_SLOT_MAX : inLength;
     memcpy(au->in_sysex_slots[slot], inData, copy_len);
     BloodEventV1 ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = BLOOD_EVT_MIDI_SYSEX;
-    ev.sample_offset = 0u;
+    ev.sample_offset = offset;
     ev.note_id = -1;
     ev.sysex_ptr = au->in_sysex_slots[slot];
     ev.sysex_size = copy_len;
     dau_push_ring_event(au, &ev);
+}
+
+static OSStatus dau_midi_sysex(void *self, const UInt8 *inData, UInt32 inLength) {
+    DirectAu2Instance *au = (DirectAu2Instance *)self;
+    if (!inData && inLength > 0u) return kAudio_ParamError;
+    if (inLength == 0u) return noErr;
+    dau_push_sysex(au, inData, inLength, 0u);
     return noErr;
+}
+
+static void dau_push_midi1(DirectAu2Instance *au, UInt32 offset, uint32_t status, uint32_t d1, uint32_t d2) {
+    BloodEventV1 ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = BLOOD_EVT_MIDI1;
+    ev.sample_offset = offset;
+    ev.note_id = -1;
+    ev.channel = (int16_t)(status & 0x0Fu);
+    ev.midi_bytes[0] = (uint8_t)(status & 0xFFu);
+    ev.midi_bytes[1] = (uint8_t)(d1 & 0x7Fu);
+    ev.midi_bytes[2] = (uint8_t)(d2 & 0x7Fu);
+    dau_push_ring_event(au, &ev);
+}
+
+/*
+ * A MIDI 2.0 channel voice message other than a note, as the MIDI 1.0 messages it stands for
+ * (the downscaling of the MIDI 2.0 translation rules: the top bits of each value). Returns false
+ * for a message MIDI 1.0 has no form of (per-note controllers and the like).
+ */
+static bool dau_midi2_to_midi1(DirectAu2Instance *au, UInt32 offset, uint32_t w0, uint32_t w1) {
+    uint32_t st_hi = (w0 >> 16) & 0xF0u;
+    uint32_t ch = (w0 >> 16) & 0x0Fu;
+    uint32_t idx = (w0 >> 8) & 0x7Fu;
+    switch (st_hi) {
+        case 0xA0u: dau_push_midi1(au, offset, 0xA0u | ch, idx, w1 >> 25); return true;
+        case 0xB0u: dau_push_midi1(au, offset, 0xB0u | ch, idx, w1 >> 25); return true;
+        case 0xC0u:
+            if (w0 & 1u) { /* bank valid */
+                dau_push_midi1(au, offset, 0xB0u | ch, 0u, (w1 >> 8) & 0x7Fu);
+                dau_push_midi1(au, offset, 0xB0u | ch, 32u, w1 & 0x7Fu);
+            }
+            dau_push_midi1(au, offset, 0xC0u | ch, (w1 >> 24) & 0x7Fu, 0u);
+            return true;
+        case 0xD0u: dau_push_midi1(au, offset, 0xD0u | ch, w1 >> 25, 0u); return true;
+        case 0xE0u: {
+            uint32_t v14 = w1 >> 18;
+            dau_push_midi1(au, offset, 0xE0u | ch, v14 & 0x7Fu, v14 >> 7);
+            return true;
+        }
+        case 0x20u: case 0x30u: { /* registered / assignable controller: one RPN or NRPN reading */
+            uint32_t v14 = w1 >> 18;
+            bool rpn = st_hi == 0x20u;
+            dau_push_midi1(au, offset, 0xB0u | ch, rpn ? 101u : 99u, idx);
+            dau_push_midi1(au, offset, 0xB0u | ch, rpn ? 100u : 98u, w0 & 0x7Fu);
+            dau_push_midi1(au, offset, 0xB0u | ch, 6u, v14 >> 7);
+            dau_push_midi1(au, offset, 0xB0u | ch, 38u, v14 & 0x7Fu);
+            return true;
+        }
+        default: return false;
+    }
+}
+
+/* One UMP SysEx7 packet (the same in both protocols): up to six bytes of a message. */
+static void dau_sysex7_packet(DirectAu2Instance *au, UInt32 offset, uint32_t w0, uint32_t w1) {
+    uint32_t form = (w0 >> 20) & 0x0Fu; /* 0 complete, 1 start, 2 continue, 3 end */
+    uint32_t n = (w0 >> 16) & 0x0Fu;
+    if (n > 6u) n = 6u;
+    const uint8_t b[6] = {
+        (uint8_t)((w0 >> 8) & 0x7Fu), (uint8_t)(w0 & 0x7Fu), (uint8_t)((w1 >> 24) & 0x7Fu),
+        (uint8_t)((w1 >> 16) & 0x7Fu), (uint8_t)((w1 >> 8) & 0x7Fu), (uint8_t)(w1 & 0x7Fu)
+    };
+    if (form == 0u || form == 1u) {
+        au->sx_acc[0] = 0xF0u;
+        au->sx_acc_len = 1u;
+        au->sx_acc_open = true;
+    }
+    if (!au->sx_acc_open) return;
+    /* A message longer than a slot keeps its first bytes; the rest is dropped, as on the other path. */
+    for (uint32_t i = 0u; i < n && au->sx_acc_len < DAU_IN_SYSEX_SLOT_MAX - 1u; ++i) au->sx_acc[au->sx_acc_len++] = b[i];
+    if (form == 0u || form == 3u) {
+        au->sx_acc[au->sx_acc_len++] = 0xF7u;
+        dau_push_sysex(au, au->sx_acc, au->sx_acc_len, offset);
+        au->sx_acc_open = false;
+        au->sx_acc_len = 0u;
+    }
+}
+
+/* Words of the Universal MIDI Packet whose first word has this message type. */
+static uint32_t dau_ump_words(uint32_t mt) {
+    static const uint8_t n[16] = { 1u, 1u, 1u, 2u, 2u, 4u, 1u, 1u, 2u, 2u, 2u, 3u, 3u, 4u, 4u, 4u };
+    return n[mt & 0x0Fu];
 }
 
 static OSStatus dau_midi_event_list(void *self, UInt32 offset, const struct MIDIEventList *evtlist) {
@@ -947,9 +1067,15 @@ static OSStatus dau_midi_event_list(void *self, UInt32 offset, const struct MIDI
     UInt32 sample_off = offset & kMusicDeviceSampleFrameMask_SampleOffset;
     const MIDIEventPacket *pkt = &evtlist->packet[0];
     for (UInt32 i = 0u; i < evtlist->numPackets; ++i) {
-        if (pkt->wordCount > 0u) {
-            uint32_t w0 = pkt->words[0];
+        /* One packet holds one or more messages back to back. */
+        uint32_t at = 0u;
+        while (at < pkt->wordCount) {
+            uint32_t w0 = pkt->words[at];
             uint32_t mt = (w0 >> 28) & 0x0Fu;
+            uint32_t wc = dau_ump_words(mt);
+            if (wc > pkt->wordCount - at) break;
+            const UInt32 *words = &pkt->words[at];
+            at += wc;
             BloodEventV1 ev;
             memset(&ev, 0, sizeof(ev));
             ev.sample_offset = sample_off;
@@ -957,18 +1083,14 @@ static OSStatus dau_midi_event_list(void *self, UInt32 offset, const struct MIDI
 
             if (mt == 0x2u) {
                 /* UMP MIDI 1.0 Channel Voice -> lossless BLOOD_EVT_MIDI1 (universal across all Blood synths) */
-                ev.kind = BLOOD_EVT_MIDI1;
-                ev.channel = (int16_t)((w0 >> 16) & 0x0Fu);
-                ev.midi_bytes[0] = (uint8_t)((w0 >> 16) & 0xFFu);
-                ev.midi_bytes[1] = (uint8_t)((w0 >> 8) & 0x7Fu);
-                ev.midi_bytes[2] = (uint8_t)(w0 & 0x7Fu);
-                dau_push_ring_event(au, &ev);
-            } else if (mt == 0x4u && pkt->wordCount >= 2u) {
-                /* UMP MIDI 2.0 Channel Voice: decode NoteOn/NoteOff with full 16-bit velocity or pass raw UMP */
+                dau_push_midi1(au, sample_off, (w0 >> 16) & 0xFFu, (w0 >> 8) & 0x7Fu, w0 & 0x7Fu);
+            } else if (mt == 0x4u) {
+                /* UMP MIDI 2.0 Channel Voice: notes keep their 16-bit velocity; what MIDI 1.0 can
+                 * say goes on as MIDI 1.0; the rest is passed as raw UMP. */
                 uint8_t st_hi = (uint8_t)((w0 >> 16) & 0xF0u);
                 int16_t ch    = (int16_t)((w0 >> 16) & 0x0Fu);
                 int16_t key   = (int16_t)((w0 >> 8) & 0x7Fu);
-                uint32_t w1   = pkt->words[1];
+                uint32_t w1   = words[1];
                 if (st_hi == 0x90u) {
                     double vel = (double)((w1 >> 16) & 0xFFFFu) / 65535.0;
                     if (vel <= 0.0) vel = 1.0 / 65535.0;
@@ -983,24 +1105,89 @@ static OSStatus dau_midi_event_list(void *self, UInt32 offset, const struct MIDI
                     ev.key = key;
                     ev.value = (double)((w1 >> 16) & 0xFFFFu) / 65535.0;
                     dau_push_ring_event(au, &ev);
-                } else {
+                } else if (!dau_midi2_to_midi1(au, sample_off, w0, w1)) {
                     ev.kind = BLOOD_EVT_MIDI2_UMP;
-                    uint32_t wc = (pkt->wordCount > 4u) ? 4u : pkt->wordCount;
                     ev.ump_word_count = (uint16_t)wc;
-                    for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = pkt->words[w];
+                    for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = words[w];
                     dau_push_ring_event(au, &ev);
                 }
-            } else {
+            } else if (mt == 0x1u) {
+                /* System common and real time (clock, start, stop, song position ...). */
+                dau_push_midi1(au, sample_off, (w0 >> 16) & 0xFFu, (w0 >> 8) & 0x7Fu, w0 & 0x7Fu);
+            } else if (mt == 0x3u) {
+                dau_sysex7_packet(au, sample_off, w0, words[1]);
+            } else if (mt != 0x0u) {
                 ev.kind = BLOOD_EVT_MIDI2_UMP;
-                uint32_t wc = (pkt->wordCount > 4u) ? 4u : pkt->wordCount;
                 ev.ump_word_count = (uint16_t)wc;
-                for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = pkt->words[w];
+                for (uint32_t w = 0u; w < wc; ++w) ev.ump_words[w] = words[w];
                 dau_push_ring_event(au, &ev);
             }
         }
         pkt = MIDIEventPacketNext(pkt);
     }
     return noErr;
+}
+
+/* Bytes of a MIDI 1.0 message with this status byte (0 for a status that is not one message). */
+static uint32_t dau_midi1_len(uint8_t st) {
+    if (st < 0x80u) return 0u;
+    if (st < 0xF0u) return ((st & 0xF0u) == 0xC0u || (st & 0xF0u) == 0xD0u) ? 2u : 3u;
+    switch (st) {
+        case 0xF1u: case 0xF3u: return 2u;
+        case 0xF2u: return 3u;
+        case 0xF0u: case 0xF7u: return 0u;
+        default: return 1u;
+    }
+}
+
+/*
+ * Hands the block's output events to the host's MIDI output callback as one MIDIPacketList. The
+ * time stamp of each packet is its sample offset in the block, as the callback expects. The list
+ * is built by hand in a buffer sized for the worst case, so nothing here allocates or needs
+ * CoreMIDI at link time. Notes go out as MIDI 1.0 note messages.
+ */
+static void dau_send_midi_out(DirectAu2Instance *au, const AudioTimeStamp *ts, uint32_t count) {
+    if (!au->midi_out_cb.midiOutputCallback || count == 0u) return;
+    MIDIPacketList *list = (MIDIPacketList *)(void *)au->midi_out_pkts;
+    const uint8_t *end = au->midi_out_pkts + sizeof(au->midi_out_pkts);
+    list->numPackets = 0u;
+    MIDIPacket *pk = &list->packet[0];
+    for (uint32_t i = 0u; i < count; ++i) {
+        const BloodEventV1 *e = &au->out_events[i];
+        uint8_t msg[3] = { 0u, 0u, 0u };
+        const uint8_t *src = msg;
+        uint32_t len = 0u;
+        if (e->kind == BLOOD_EVT_NOTE_ON || e->kind == BLOOD_EVT_NOTE_OFF) {
+            if (e->key < 0 || e->key > 127) continue;
+            long vel = lround(e->value * 127.0);
+            if (vel > 127) vel = 127;
+            if (e->kind == BLOOD_EVT_NOTE_ON && vel < 1) vel = 1; /* velocity 0 would read as a note off */
+            if (vel < 0) vel = 0;
+            msg[0] = (uint8_t)((e->kind == BLOOD_EVT_NOTE_ON ? 0x90u : 0x80u) | ((uint32_t)(e->channel < 0 ? 0 : e->channel) & 0x0Fu));
+            msg[1] = (uint8_t)e->key;
+            msg[2] = (uint8_t)vel;
+            len = 3u;
+        } else if (e->kind == BLOOD_EVT_MIDI1) {
+            msg[0] = e->midi_bytes[0];
+            msg[1] = e->midi_bytes[1];
+            msg[2] = e->midi_bytes[2];
+            len = dau_midi1_len(msg[0]);
+        } else if (e->kind == BLOOD_EVT_MIDI_SYSEX && e->sysex_ptr && e->sysex_size > 0u && e->sysex_size <= 65535u) {
+            src = e->sysex_ptr;
+            len = e->sysex_size;
+        }
+        if (len == 0u) continue;
+        if ((const uint8_t *)pk->data + len > end) break;
+        pk->timeStamp = (MIDITimeStamp)e->sample_offset;
+        pk->length = (UInt16)len;
+        memcpy(pk->data, src, len);
+        list->numPackets++;
+        pk = MIDIPacketNext(pk);
+        if ((const uint8_t *)pk->data > end) break;
+    }
+    if (list->numPackets > 0u) {
+        (void)au->midi_out_cb.midiOutputCallback(au->midi_out_cb.userData, ts, 0u, list);
+    }
 }
 
 static OSStatus dau_render(
@@ -1142,6 +1329,7 @@ static OSStatus dau_render(
         ioData->mBuffers[c].mDataByteSize = inNumberFrames * sizeof(float);
     }
     if (ioActionFlags) *ioActionFlags &= ~kAudioUnitRenderAction_OutputIsSilence;
+    dau_send_midi_out(au, inTimeStamp, out_ev);
     return noErr;
 }
 
@@ -1273,6 +1461,17 @@ void *BloodDirectAuv2Factory(const AudioComponentDescription *inDesc) {
                            ctype == kAudioUnitType_MusicEffect ||
                            ctype == kAudioUnitType_MIDIProcessor);
     au->midi_protocol   = kMIDIProtocol_2_0;
+    /* A note effect sends MIDI 1.0 on (its output is a MIDIPacketList), so it asks for MIDI 1.0
+     * in: the bytes then arrive as they were sent. Under the 2.0 protocol the system rewrites
+     * them on the way in (controller pairs become one RPN message, values are rescaled). */
+    if (au->profile->in_bus_count == 0u && au->profile->out_bus_count == 0u
+        && au->profile->has_note_in && au->profile->has_note_out) {
+        au->midi_protocol = kMIDIProtocol_1_0;
+    }
+    /* For tests: BLOOD_AU_MIDI_PROTOCOL=1 or 2 overrides the choice (read once, here, off the audio thread). */
+    const char *forced_proto = getenv("BLOOD_AU_MIDI_PROTOCOL");
+    if (forced_proto && forced_proto[0] == '1') au->midi_protocol = kMIDIProtocol_1_0;
+    if (forced_proto && forced_proto[0] == '2') au->midi_protocol = kMIDIProtocol_2_0;
 
     au->iface.Open   = dau_open;
     au->iface.Close  = dau_close;

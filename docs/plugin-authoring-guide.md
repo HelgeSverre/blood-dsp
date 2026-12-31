@@ -573,7 +573,7 @@ A monitor, a logger or a filter that should not alter what it watches declares o
 pub const MIDI_THRU: bool = true
 ```
 
-With it the generated entry copies every note-on, note-off, MIDI 1.0 message and SysEx message from the input list to the output list before any hook runs: the same event, in the same order, at the same sample offset. Note events keep their note id and float velocity, so a CLAP host gets back exactly what it sent. The plugin's hooks then only observe; nothing they do can delay or drop a message. `blood-dsp gen-entry` prints `midi_thru=on`.
+With it the generated entry copies every note-on, note-off, MIDI 1.0 message and SysEx message from the input list to the output list before any hook runs: the same event, in the same order, at the same sample offset. Note events keep their note id and float velocity, so a CLAP host gets back exactly what it sent. Note chokes, note expressions and MIDI 2.0 packets have no hook and pass as well. The plugin's hooks then only observe; nothing they do can delay or drop a message. `blood-dsp gen-entry` prints `midi_thru=on`.
 
 The hooks on the Audio struct (all optional, all run on the audio thread, all `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`):
 
@@ -586,9 +586,10 @@ The hooks on the Audio struct (all optional, all run on the audio thread, all `@
 - **The output list belongs to the host.** Adapters size it from the input, so a drop needs a host that hands over more events than it accepts back. It is still possible, so count it instead of assuming it away.
 - **Logging must not block the thru.** Push to a preallocated `SpscU64Producer` and count a failed `try_push` as a dropped log entry. `SpscU64Producer.free_slots()` tells a writer whether a message of several words fits before it starts one.
 - **VST3 has no MIDI controller events.** The direct VST3 adapter takes controllers, channel pressure, pitch bend and program change the way the format provides them: a plugin with no audio buses, a note input and a note output gets 131 hidden, automatable proxy parameters per channel (2096 in all) and `IMidiMapping`, and each parameter change arrives in `on_midi1` at its sample offset and leaves as a `LegacyMIDICCOutEvent`. Notes, poly pressure and SysEx travel as VST3 events. MIDI clock, start, stop, continue and song position do not exist in VST3; read the transport from `set_transport` there.
-- **CLAP:** a plugin with no parameters offers no parameter extension (an empty one crashes `clap-validator`'s conversion test).
-- **Audio Unit v2:** SysEx input is kept up to 1024 bytes per message.
-- `scripts/verify/midi/run.sh` checks the guarantee with three hosts: the C ABI itself, CLAP and VST3.
+- **CLAP:** the note ports of a note effect (no audio buses, note in and out) prefer the MIDI dialect and still accept CLAP note events. A host or wrapper that honours the preference hands over the bytes; a float velocity does not survive every wrapper's trip back to 7 bits. A plugin with no parameters offers no parameter extension (an empty one crashes `clap-validator`'s conversion test), except to the VST3 wrapper, which needs it to build its controller parameters.
+- **Audio Unit v2:** MIDI output goes to the host's `kAudioUnitProperty_MIDIOutputCallback` as one `MIDIPacketList` per block, each packet stamped with its sample offset; notes leave as MIDI 1.0 note messages. A note effect declares the MIDI 1.0 protocol, so the bytes arrive as sent; under MIDI 2.0 the system rescales values and folds controller sequences into RPN messages before the plugin sees them. Other units keep MIDI 2.0 and now get controllers, pressure, pitch bend, program change, system messages and SysEx decoded into the same events as everywhere else (they were dropped before). Up to 1024 messages per block; SysEx input is kept up to 1024 bytes per message.
+- **VST3 built through clap-wrapper (`just build`):** controllers, pitch bend, channel and poly pressure pass; program change does not (the wrapper has no `IMidiMapping` entry for it). The direct VST3 adapter (`blood-dsp bundle`) carries it.
+- `scripts/verify/midi/run.sh` (`just midi-thru`) checks the guarantee with small hosts: the C ABI itself, CLAP, VST3, Audio Unit v2 and the web worklet. `WRAPPED=output` adds the bundles `just build` makes through clap-wrapper.
 
 `examples/bloodwork` is the reference: a 16-channel MIDI monitor whose audio side copies each message into a ring of 64-bit words and whose editor decodes them.
 

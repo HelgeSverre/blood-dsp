@@ -198,6 +198,7 @@ static inline double blood_bits_to_f64(uint64_t b) {
 /* --- C11-compatible ABI mirrors of clapwrapper/vst3.h and clapwrapper/auv2.h --- */
 static const char kClapFactoryInfoVst3Id[] = "clap.plugin-factory-info-as-vst3/0";
 static const char kClapFactoryInfoAuv2Id[] = "clap.plugin-factory-info-as-auv2.draft0";
+static const char kClapPluginAsVst3Id[] = "clap.plugin-info-as-vst3/0";
 static const char kClapPluginAuv2ParamOrderingId[] = "clap.plugin-auv2-param-ordering/0";
 
 typedef uint8_t blood_vst3_cid16_t[16];
@@ -216,6 +217,12 @@ typedef struct blood_clap_plugin_factory_as_vst3 {
         const struct blood_clap_plugin_factory_as_vst3 *factory,
         uint32_t index);
 } blood_clap_plugin_factory_as_vst3_t;
+
+/* clap-wrapper's per-plugin VST3 extension ("clap.plugin-info-as-vst3/0" asked of the plugin). */
+typedef struct blood_clap_plugin_as_vst3 {
+    uint32_t (CLAP_ABI *getNumMIDIChannels)(const clap_plugin_t *plugin, uint32_t note_port);
+    uint32_t (CLAP_ABI *supportedNoteExpressions)(const clap_plugin_t *plugin);
+} blood_clap_plugin_as_vst3_t;
 
 typedef struct blood_clap_plugin_info_as_auv2 {
     char au_type[5];
@@ -792,6 +799,49 @@ static void emit_clap_out_events(
             ne.key             = (e->key >= 0) ? e->key : 60;
             ne.velocity        = e->value;
             out->try_push(out, &ne.header);
+        } else if (e->kind == BLOOD_EVT_NOTE_CHOKE) {
+            clap_event_note_t ne;
+            SHIM_MEMSET(&ne, 0, sizeof(ne));
+            ne.header.size     = sizeof(ne);
+            ne.header.time     = t;
+            ne.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            ne.header.type     = CLAP_EVENT_NOTE_CHOKE;
+            ne.header.flags    = e->flags;
+            /* A choke may address every note of a port, channel or key with -1: keep them. */
+            ne.note_id         = e->note_id;
+            ne.port_index      = e->port_index;
+            ne.channel         = e->channel;
+            ne.key             = e->key;
+            out->try_push(out, &ne.header);
+        } else if (e->kind == BLOOD_EVT_NOTE_EXPR) {
+            clap_event_note_expression_t xe;
+            SHIM_MEMSET(&xe, 0, sizeof(xe));
+            xe.header.size     = sizeof(xe);
+            xe.header.time     = t;
+            xe.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            xe.header.type     = CLAP_EVENT_NOTE_EXPRESSION;
+            xe.header.flags    = e->flags;
+            xe.expression_id   = (clap_note_expression)e->target_id;
+            xe.note_id         = e->note_id;
+            xe.port_index      = e->port_index;
+            xe.channel         = e->channel;
+            xe.key             = e->key;
+            xe.value           = e->value;
+            out->try_push(out, &xe.header);
+        } else if (e->kind == BLOOD_EVT_MIDI2_UMP) {
+            clap_event_midi2_t m2;
+            SHIM_MEMSET(&m2, 0, sizeof(m2));
+            m2.header.size     = sizeof(m2);
+            m2.header.time     = t;
+            m2.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            m2.header.type     = CLAP_EVENT_MIDI2;
+            m2.header.flags    = e->flags;
+            m2.port_index      = (e->port_index >= 0) ? (uint16_t)e->port_index : 0u;
+            m2.data[0]         = e->ump_words[0];
+            m2.data[1]         = e->ump_words[1];
+            m2.data[2]         = e->ump_words[2];
+            m2.data[3]         = e->ump_words[3];
+            out->try_push(out, &m2.header);
         } else if (e->kind == BLOOD_EVT_MIDI1) {
             clap_event_midi_t me;
             SHIM_MEMSET(&me, 0, sizeof(me));
@@ -959,6 +1009,28 @@ static const clap_plugin_audio_ports_config_t kExtAudioPortsConfig = {
     .select = ext_audio_ports_config_select,
 };
 
+/* --- clap.plugin-info-as-vst3 (clap-wrapper), for note effects ---
+ * A note effect passes MIDI on, so the wrapper must hand it MIDI: all 16 channels, and no VST3
+ * note expression mapping (with one, poly pressure would arrive as a CLAP note expression that
+ * the wrapper cannot turn back into a VST3 event on the way out). */
+static uint32_t CLAP_ABI ext_as_vst3_midi_channels(const clap_plugin_t *pl, uint32_t note_port) {
+    (void)pl;
+    (void)note_port;
+    return 16u;
+}
+static uint32_t CLAP_ABI ext_as_vst3_note_expressions(const clap_plugin_t *pl) {
+    (void)pl;
+    return 0u;
+}
+static const blood_clap_plugin_as_vst3_t kExtAsVst3 = {
+    .getNumMIDIChannels = ext_as_vst3_midi_channels,
+    .supportedNoteExpressions = ext_as_vst3_note_expressions,
+};
+
+static bool shim_is_note_effect(const BloodPluginProfile *pr) {
+    return pr && pr->in_bus_count == 0u && pr->out_bus_count == 0u && pr->has_note_in && pr->has_note_out;
+}
+
 /* --- clap.note-ports --- */
 static uint32_t CLAP_ABI ext_note_ports_count(const clap_plugin_t *pl, bool is_input) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
@@ -978,6 +1050,11 @@ static bool CLAP_ABI ext_note_ports_get(
     info->id = 0u;
     info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI2;
     info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+    /* A note effect (no audio, notes in and out) works on the MIDI stream itself, so it asks for
+     * MIDI: a host or wrapper that honours this hands over the bytes instead of note events with
+     * a float velocity, which do not survive the trip back to 7 bits in every wrapper. Both
+     * dialects are still accepted. */
+    if (shim_is_note_effect(p->profile)) info->preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
     blood_cstr_copy(info->name, sizeof(info->name), is_input ? "MIDI / Note Input" : "MIDI / Note Output");
     return true;
 }
@@ -2511,6 +2588,9 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
     if (SHIM_STRCMP(id, CLAP_EXT_NOTE_PORTS) == 0) {
         return (p->profile->has_note_in || p->profile->has_note_out) ? &kExtNotePorts : NULL;
     }
+    if (SHIM_STRCMP(id, kClapPluginAsVst3Id) == 0) {
+        return shim_is_note_effect(p->profile) ? &kExtAsVst3 : NULL;
+    }
     if (SHIM_STRCMP(id, CLAP_EXT_VOICE_INFO) == 0) {
         return (p->profile->voice_count > 0u) ? &kExtVoiceInfo : NULL;
     }
@@ -2520,8 +2600,10 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
     }
     if (SHIM_STRCMP(id, CLAP_EXT_PARAMS) == 0) {
         /* A plugin without parameters has no parameter extension (hosts and validators need not
-         * handle an empty list). */
-        return (p->profile->param_count > 0u) ? &kExtParams : NULL;
+         * handle an empty list). The VST3 wrapper is the exception: it builds its MIDI controller
+         * parameters (IMidiMapping) only for a plugin that has the extension. */
+        if (p->profile->param_count > 0u) return &kExtParams;
+        return (p->host && shim_name_contains(p->host->name, "VST3")) ? &kExtParams : NULL;
     }
     if (SHIM_STRCMP(id, CLAP_EXT_CONTEXT_MENU) == 0
         || SHIM_STRCMP(id, CLAP_EXT_CONTEXT_MENU_COMPAT) == 0) {
