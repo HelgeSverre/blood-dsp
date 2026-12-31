@@ -725,3 +725,138 @@ test "gen_entry_drives_the_well_known_status_gate_and_state_fields" {
         assert own.contains("{ s => s.state_serial() }")
     }
 }
+
+/// Writes a 0->0 MIDI plugin crate into `<tmp>/<slug>` and returns its inspection and entry source.
+priv fn test_gen_midi_entry(tmp: str, slug: str, manifest_extra: str, dsp_blood: str) -> (Option<PluginInspection>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pdir = path_join(tmp, slug)
+    let mk_ok = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return (.None, "") }
+    let manifest_json = "{\n  \"id\": \"com.acme.${slug}\",\n  \"name\": \"${slug}\",\n  \"in_buses\": [],\n  \"out_buses\": [],\n  \"has_note_in\": true,\n  \"has_note_out\": true,${manifest_extra}\n  \"gui\": {\"width\": 640, \"height\": 360},\n  \"params\": []\n}\n"
+    let pkg_blood = "Package {\n    name: \"${slug}\"\n    version: \"0.2.0\"\n    caps: []\n    deps: []\n}\n"
+    let w_ok = try {
+        write_text_mode(path_join(pdir, "plugin.json"), manifest_json, 420u32)?
+        write_text_mode(path_join(pdir, "package.blood"), pkg_blood, 420u32)?
+        write_text_mode(path_join(pdir, "${slug}.blood"), dsp_blood, 420u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !w_ok { return (.None, "") }
+    let info_opt: Option<PluginInspection> = try {
+        .Some(inspect_plugin_crate(path_join(pdir, "plugin.json"), pdir, "", "")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed => .None
+    }
+    match move info_opt {
+        .Some(info) => {
+            let txt = render_entry_blood(info)
+            (.Some(move info), move txt)
+        }
+        .None => (.None, "")
+    }
+}
+
+test "gen_entry_midi_thru_copies_input_events_to_the_output_in_place" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_gen_entry_thru")? } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 1. MIDI_THRU with an observer, a SysEx scratch buffer and a drop hook.
+        let mon = "namespace acme.mon\n\npub const MIDI_THRU: bool = true\npub struct MonShared {}\npub struct MonAudio {\n    pub sysex_in: Vec<u8>\n}\npub fn create_pair() -> (MonShared, MonAudio) { (MonShared {}, MonAudio { sysex_in: Vec.filled<u8>(64u64, 0u8) }) }\npub fn MonAudio.on_midi1(mut a: MonAudio, off: u32, st: u8, d1: u8, d2: u8) {}\npub fn MonAudio.on_sysex(mut a: MonAudio, off: u32, len: u32) {}\npub fn MonAudio.on_thru_drop(mut a: MonAudio) {}\n"
+        let (info_opt, txt) = test_gen_midi_entry(tmp, "mon", "", mon)
+        let info = match move info_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+        assert info.midi_thru && info.audio_has_on_sysex && info.audio_has_on_thru_drop
+        assert !info.audio_has_pop_midi_out
+        // The event is pushed as it came, before any hook runs, and a full output list is reported.
+        assert txt.contains("if acme.mon.MIDI_THRU && (ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1) {")
+        assert txt.contains("if !push_out_event(proc, ev) { a.on_thru_drop() }")
+        let thru_at = txt.find("if acme.mon.MIDI_THRU") ?? 0u64
+        let param_at = txt.find("if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE {") ?? 0u64
+        assert thru_at > 0u64 && thru_at < param_at
+        // A note off reaches `on_midi1` with its release velocity.
+        assert txt.contains("a.on_midi1(ev.sample_offset, 0x80u8 | ch, key, rel7)")
+        // SysEx: copied into the plugin's own buffer (no allocation), then forwarded through the arena.
+        assert txt.contains("let keep = if ev.sysex_size.to_u64() < a.sysex_in.len() { ev.sysex_size.to_u64() } else { a.sysex_in.len() }")
+        assert txt.contains("a.on_sysex(ev.sample_offset, ev.sysex_size)")
+        let obs_at = txt.find("a.on_sysex(ev.sample_offset, ev.sysex_size)") ?? 0u64
+        let fwd_at = txt.find("if push_out_event(proc, sx_ev) {") ?? 0u64
+        assert obs_at > 0u64 && fwd_at > obs_at
+        // Nothing is queued in the plugin, so nothing is flushed after the block.
+        assert !txt.contains("a.pop_midi_out()")
+
+        // 2. Without the constant the same plugin forwards nothing by itself (SysEx is still relayed,
+        //    as for every plugin with a note output), and the drop hook is never called.
+        let plain = "namespace acme.plain\n\npub struct PlainShared {}\npub struct PlainAudio {}\npub fn create_pair() -> (PlainShared, PlainAudio) { (PlainShared {}, PlainAudio {}) }\npub fn PlainAudio.on_midi1(mut a: PlainAudio, off: u32, st: u8, d1: u8, d2: u8) {}\npub fn PlainAudio.on_thru_drop(mut a: PlainAudio) {}\n"
+        let (plain_opt, plain_txt) = test_gen_midi_entry(tmp, "plain", "", plain)
+        let plain_info = match move plain_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+        assert !plain_info.midi_thru && !plain_info.audio_has_on_sysex
+        assert !plain_txt.contains("MIDI_THRU")
+        assert !plain_txt.contains("a.on_thru_drop()")
+        assert !plain_txt.contains("a.on_sysex(")
+
+        test_cleanup_dir(tmp)
+    }
+}
+
+test "gen_entry_export_slot_becomes_two_exports_and_the_manifest_switches_hosts_on" {
+    provide { std.sys.Host } {
+        let tmp = try { make_temp_dir("blood_dsp_gen_entry_export")? } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 1. The well-known `exports` field on the Shared struct.
+        let exp = "namespace acme.exp\n\npub struct ExpShared {\n    pub exports: blood_dsp_ui.export.ExportSlot\n}\npub struct ExpAudio {}\npub fn create_pair() -> (ExpShared, ExpAudio) { (ExpShared { exports: blood_dsp_ui.export.ExportSlot.new() }, ExpAudio {}) }\npub fn ExpShared.gui_build_canvas(mut s: ExpShared) -> bool { true }\n"
+        let (info_opt, txt) = test_gen_midi_entry(tmp, "exp", "\n  \"editor_export\": true,", exp)
+        let info = match move info_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+        assert info.shared_exports_field
+        assert txt.contains("@export(\"blood_dsp_v1_gui_peek_export\")")
+        assert txt.contains("@export(\"blood_dsp_v1_gui_take_export\")")
+        // Too small a buffer leaves the export in place.
+        assert txt.contains("if nn > name_cap.to_u64() || n > cap.to_u64() { return blood_dsp_cabi.abi.BLOOD_ERR_OVERFLOW }")
+        assert txt.contains("s.exports.clear()")
+
+        // 2. A field of another type, or no field, exports nothing.
+        let other = "namespace acme.other\n\npub struct OtherShared {\n    pub exports: u32\n}\npub struct OtherAudio {}\npub fn create_pair() -> (OtherShared, OtherAudio) { (OtherShared { exports: 0u32 }, OtherAudio {}) }\npub fn OtherShared.gui_build_canvas(mut s: OtherShared) -> bool { true }\n"
+        let (other_opt, other_txt) = test_gen_midi_entry(tmp, "other", "", other)
+        let other_info = match move other_opt {
+            .Some(v) => move v
+            .None => { assert false; return }
+        }
+        assert !other_info.shared_exports_field
+        assert !other_txt.contains("blood_dsp_v1_gui_peek_export")
+        assert !other_txt.contains("blood_dsp_v1_gui_take_export")
+
+        // 3. "editor_export": true in the manifest switches the native hosts on through the assets header.
+        let hdr = path_join(tmp, "exp_assets.h")
+        let emit_ok = try { emit_plugin_assets_header(hdr, path_join(path_join(tmp, "exp"), "plugin.json"))?; true } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert emit_ok
+        let hdr_txt = try { std.sys.Fs.read_text(hdr)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert hdr_txt.contains("#define BLOOD_PLUGIN_EXPORT 1")
+        let hdr2 = path_join(tmp, "other_assets.h")
+        let emit2_ok = try { emit_plugin_assets_header(hdr2, path_join(path_join(tmp, "other"), "plugin.json"))?; true } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert emit2_ok
+        let hdr2_txt = try { std.sys.Fs.read_text(hdr2)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert !hdr2_txt.is_empty() && !hdr2_txt.contains("BLOOD_PLUGIN_EXPORT")
+
+        test_cleanup_dir(tmp)
+    }
+}

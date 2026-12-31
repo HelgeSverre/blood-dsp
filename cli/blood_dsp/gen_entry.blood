@@ -97,6 +97,13 @@ pub struct PluginInspection {
     pub audio_has_on_midi1: bool
     pub audio_has_pop_midi_out: bool
     pub audio_has_tick_midi: bool
+    /// `pub const MIDI_THRU: bool`: note, MIDI and SysEx input events are copied to the output
+    /// unchanged and in order while the plugin's hooks observe them.
+    pub midi_thru: bool
+    /// `Audio.on_sysex(off, len)` with a `pub sysex_in: Vec<u8>` scratch field the entry fills.
+    pub audio_has_on_sysex: bool
+    /// `Audio.on_thru_drop()`: called when the host's output list could not take a thru event.
+    pub audio_has_on_thru_drop: bool
     pub audio_has_process_stereo: bool
     /// `process_stereo_sc(in_l, in_r, sc_l, sc_r)` is present and the manifest has a sidechain input bus.
     pub audio_has_process_stereo_sc: bool
@@ -128,6 +135,8 @@ pub struct PluginInspection {
     pub has_gui_file: bool
     /// `Shared.gui_take_file_request() -> bool`: the editor asks the host for an open dialog.
     pub has_gui_take_file_request: bool
+    /// `pub exports: blood_dsp_ui.export.ExportSlot`: clipboard text and files the editor hands to the host.
+    pub shared_exports_field: bool
     /// `Shared.state_serial() -> u32`: a counter that moves when state outside the parameters changes.
     pub has_state_serial: bool
     /// `pub status: blood_dsp_core.rt_status.RtStatus`: the status word is exported from the field.
@@ -1108,6 +1117,7 @@ pub fn inspect_plugin_crate(
     let shared_gate_field = ge_has_pub_field(sh_body, "gate", 1u32, "blood_dsp_ui.frame.FrameGate")
     let shared_state_rev_field = ge_has_pub_field(sh_body, "state_rev", 1u32, "blood_dsp_params.state.StateRev")
     let shared_state_cells = ge_pub_fields_of_type(sh_body, "blood_dsp_params.state.StateCell<")
+    let shared_exports_field = ge_has_pub_field(sh_body, "exports", 1u32, "blood_dsp_ui.export.ExportSlot")
 
     let shared_has_destroy = match ge_extract_fn_signature(all_main_ns_code, "${shared_short}.destroy") { .Some(_) => true, .None => false }
     let shared_has_get_param_plain = match ge_extract_fn_signature(all_main_ns_code, "${shared_short}.get_param_plain") { .Some(_) => true, .None => false }
@@ -1163,6 +1173,10 @@ pub fn inspect_plugin_crate(
     let audio_has_on_midi1 = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.on_midi1") { .Some(_) => true, .None => false }
     let audio_has_pop_midi_out = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.pop_midi_out") { .Some(_) => true, .None => false }
     let audio_has_tick_midi = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.tick_midi") { .Some(_) => true, .None => false }
+    let midi_thru = ge_has_pub_const(all_main_ns_code, "MIDI_THRU")
+    let audio_has_on_sysex = ge_has_pub_field(au_body, "sysex_in", 1u32, "Vec<u8>")
+        && (match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.on_sysex") { .Some(_) => true, .None => false })
+    let audio_has_on_thru_drop = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.on_thru_drop") { .Some(_) => true, .None => false }
     let audio_has_process_stereo = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.process_stereo") { .Some(_) => true, .None => false }
     let sc_hook = match ge_extract_fn_signature(all_main_ns_code, "${audio_short}.process_stereo_sc") { .Some(_) => true, .None => false }
     let sidechain_bus_index = 0u64
@@ -1307,6 +1321,9 @@ pub fn inspect_plugin_crate(
         audio_has_on_midi1: audio_has_on_midi1
         audio_has_pop_midi_out: audio_has_pop_midi_out
         audio_has_tick_midi: audio_has_tick_midi
+        midi_thru: midi_thru
+        audio_has_on_sysex: audio_has_on_sysex
+        audio_has_on_thru_drop: audio_has_on_thru_drop
         audio_has_process_stereo: audio_has_process_stereo
         audio_has_process_stereo_sc: audio_has_process_stereo_sc
         sidechain_bus_index: sidechain_bus_index
@@ -1330,6 +1347,7 @@ pub fn inspect_plugin_crate(
         has_gui_key: has_gui_key
         has_gui_file: has_gui_file
         has_gui_take_file_request: has_gui_take_file_request
+        shared_exports_field: shared_exports_field
         has_state_serial: has_state_serial
         shared_status_field: shared_status_field
         shared_gate_field: shared_gate_field
@@ -1717,7 +1735,7 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
     ge_ln(mut b, "}")
     ge_blank(mut b)
 
-    let need_out_events = info.has_note_out || info.audio_has_pop_midi_out
+    let need_out_events = info.has_note_out || info.audio_has_pop_midi_out || info.midi_thru
     if need_out_events {
         ge_ln(mut b, "priv fn push_out_event(proc: blood_dsp_cabi.abi.BloodProcessV1, ev: blood_dsp_cabi.abi.BloodEventV1) -> bool needs { std.Unsafe } {")
         ge_ln(mut b, "    if std.ffi.MutPtr.is_null(proc.out_events) || std.ffi.MutPtr.is_null(proc.out_event_count) { return false }")
@@ -1806,6 +1824,17 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
     if !need_out_events && !info.audio_has_set_transport {
         ge_ln(mut b, "    let _ = proc")
     }
+    if info.midi_thru {
+        // MIDI thru: the event goes to the output as it came (kind, offset, note id, velocity as a
+        // float, port), before the plugin's hooks see it. Order in = order out.
+        ge_ln(mut b, "    if ${info.plugin_ns}.MIDI_THRU && (ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1) {")
+        if info.audio_has_on_thru_drop {
+            ge_ln(mut b, "        if !push_out_event(proc, ev) { a.on_thru_drop() }")
+        } else {
+            ge_ln(mut b, "        let _ = push_out_event(proc, ev)")
+        }
+        ge_ln(mut b, "    }")
+    }
     let apply_ev_param = ge_apply_audio_param_stmt(info, "ev.target_id", "ev.value")
     let apply_ramp_param = ge_apply_audio_param_stmt(info, "ev.target_id", "ev.value2")
     ge_ln(mut b, "    if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE {")
@@ -1868,7 +1897,9 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
         if info.audio_has_note_off {
             ge_ln(mut b, "            a.note_off(ch, key)")
         } else {
-            ge_ln(mut b, "            a.on_midi1(ev.sample_offset, 0x80u8 | ch, key, 0u8)")
+            // The release velocity travels with the note off.
+            ge_ln(mut b, "            let rel7 = blood_dsp_core.math.clamp_f64(std.f64.round(ev.value * 127.0), 0.0, 127.0).to_u8()")
+            ge_ln(mut b, "            a.on_midi1(ev.sample_offset, 0x80u8 | ch, key, rel7)")
         }
         ge_ln(mut b, "        }")
     }
@@ -1924,8 +1955,19 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
         }
     }
 
-    if need_out_events {
+    if need_out_events || info.audio_has_on_sysex {
         ge_ln(mut b, "    } else if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI_SYSEX {")
+        if info.audio_has_on_sysex {
+            // The plugin reads the message from its own preallocated `sysex_in` (as much as fits).
+            ge_ln(mut b, "        if !std.ffi.Ptr.is_null(ev.sysex_ptr) && ev.sysex_size > 0u32 {")
+            ge_ln(mut b, "            let keep = if ev.sysex_size.to_u64() < a.sysex_in.len() { ev.sysex_size.to_u64() } else { a.sysex_in.len() }")
+            ge_ln(mut b, "            let k = 0u64")
+            ge_ln(mut b, "            while k < keep { a.sysex_in[k] = std.ffi.Ptr.read_at(ev.sysex_ptr, k); k = k + 1u64 }")
+            ge_ln(mut b, "            a.on_sysex(ev.sample_offset, ev.sysex_size)")
+            ge_ln(mut b, "        }")
+        }
+    }
+    if need_out_events {
         ge_ln(mut b, "        if !std.ffi.MutPtr.is_null(proc.out_sysex_arena)")
         ge_ln(mut b, "            && !std.ffi.MutPtr.is_null(proc.out_sysex_used)")
         ge_ln(mut b, "            && !std.ffi.Ptr.is_null(ev.sysex_ptr)")
@@ -1959,11 +2001,19 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
         ge_ln(mut b, "                    ump_words: [0u32; 4]")
         ge_ln(mut b, "                    sysex_ptr: out_ptr")
         ge_ln(mut b, "                }")
+        let sx_hook = info.midi_thru && info.audio_has_on_thru_drop
         ge_ln(mut b, "                if push_out_event(proc, sx_ev) {")
         ge_ln(mut b, "                    std.ffi.MutPtr.write(proc.out_sysex_used, used + sz)")
+        if sx_hook {
+            ge_ln(mut b, "                } else {")
+            ge_ln(mut b, "                    a.on_thru_drop()")
+        }
         ge_ln(mut b, "                }")
-        ge_ln(mut b, "            } else if !std.ffi.MutPtr.is_null(proc.out_dropped_events) {")
-        ge_ln(mut b, "                std.ffi.MutPtr.write(proc.out_dropped_events, std.ffi.MutPtr.read(proc.out_dropped_events) + 1u32)")
+        ge_ln(mut b, "            } else {")
+        ge_ln(mut b, "                if !std.ffi.MutPtr.is_null(proc.out_dropped_events) {")
+        ge_ln(mut b, "                    std.ffi.MutPtr.write(proc.out_dropped_events, std.ffi.MutPtr.read(proc.out_dropped_events) + 1u32)")
+        ge_ln(mut b, "                }")
+        if sx_hook { ge_ln(mut b, "                a.on_thru_drop()") }
         ge_ln(mut b, "            }")
         ge_ln(mut b, "        }")
     }
@@ -2501,6 +2551,62 @@ priv fn ge_render_gui_exports(mut b: std.bytes.Bytes, info: view PluginInspectio
             ge_ln(mut b, "    let _ = shared_handle")
             ge_ln(mut b, "    0i32")
         }
+        ge_ln(mut b, "}")
+        ge_blank(mut b)
+    }
+
+    // Optional editor export (ONLY emitted when the Shared struct has the `exports` slot; shims
+    // enable it from the manifest's "editor_export"): clipboard text and files for the save dialog.
+    if info.shared_exports_field {
+        ge_ln(mut b, "@export(\"blood_dsp_v1_gui_peek_export\")")
+        ge_ln(mut b, "pub fn cabi_gui_peek_export(")
+        ge_ln(mut b, "    shared_handle: u64,")
+        ge_ln(mut b, "    out_kind: std.ffi.MutPtr<u32>,")
+        ge_ln(mut b, "    out_name_len: std.ffi.MutPtr<u32>,")
+        ge_ln(mut b, "    out_len: std.ffi.MutPtr<u32>,")
+        ge_ln(mut b, ") -> i32 {")
+        ge_ln(mut b, "    match std.hot.try_with_box_mut<${info.shared_fq}, i32>(shared_handle, { mut s =>")
+        ge_ln(mut b, "        let (kind, name_len, len) = s.exports.peek()")
+        ge_ln(mut b, "        provide { std.Unsafe } {")
+        ge_ln(mut b, "            if !std.ffi.MutPtr.is_null(out_kind) { std.ffi.MutPtr.write(out_kind, kind) }")
+        ge_ln(mut b, "            if !std.ffi.MutPtr.is_null(out_name_len) { std.ffi.MutPtr.write(out_name_len, name_len) }")
+        ge_ln(mut b, "            if !std.ffi.MutPtr.is_null(out_len) { std.ffi.MutPtr.write(out_len, len) }")
+        ge_ln(mut b, "        }")
+        ge_ln(mut b, "        if kind != 0u32 { 1i32 } else { 0i32 }")
+        ge_ln(mut b, "    }) {")
+        ge_ln(mut b, "        .Some(rc) => rc")
+        ge_ln(mut b, "        .None => 0i32")
+        ge_ln(mut b, "    }")
+        ge_ln(mut b, "}")
+        ge_blank(mut b)
+        ge_ln(mut b, "@export(\"blood_dsp_v1_gui_take_export\")")
+        ge_ln(mut b, "pub fn cabi_gui_take_export(")
+        ge_ln(mut b, "    shared_handle: u64,")
+        ge_ln(mut b, "    name_dst: std.ffi.MutPtr<u8>,")
+        ge_ln(mut b, "    name_cap: u32,")
+        ge_ln(mut b, "    dst: std.ffi.MutPtr<u8>,")
+        ge_ln(mut b, "    cap: u32,")
+        ge_ln(mut b, ") -> i32 {")
+        ge_ln(mut b, "    match std.hot.try_with_box_mut<${info.shared_fq}, i32>(shared_handle, { mut s =>")
+        ge_ln(mut b, "        if !s.exports.pending() { return 0i32 }")
+        ge_ln(mut b, "        let nn = s.exports.name.len()")
+        ge_ln(mut b, "        let n = s.exports.bytes.len()")
+        ge_ln(mut b, "        if nn > name_cap.to_u64() || n > cap.to_u64() { return blood_dsp_cabi.abi.BLOOD_ERR_OVERFLOW }")
+        ge_ln(mut b, "        provide { std.Unsafe } {")
+        ge_ln(mut b, "            if (nn > 0u64 && std.ffi.MutPtr.is_null(name_dst)) || (n > 0u64 && std.ffi.MutPtr.is_null(dst)) {")
+        ge_ln(mut b, "                return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG")
+        ge_ln(mut b, "            }")
+        ge_ln(mut b, "            let k = 0u64")
+        ge_ln(mut b, "            while k < nn { std.ffi.MutPtr.write_at(name_dst, k, s.exports.name[k]); k = k + 1u64 }")
+        ge_ln(mut b, "            let i = 0u64")
+        ge_ln(mut b, "            while i < n { std.ffi.MutPtr.write_at(dst, i, s.exports.bytes[i]); i = i + 1u64 }")
+        ge_ln(mut b, "        }")
+        ge_ln(mut b, "        s.exports.clear()")
+        ge_ln(mut b, "        1i32")
+        ge_ln(mut b, "    }) {")
+        ge_ln(mut b, "        .Some(rc) => rc")
+        ge_ln(mut b, "        .None => 0i32")
+        ge_ln(mut b, "    }")
         ge_ln(mut b, "}")
         ge_blank(mut b)
     }
@@ -3381,7 +3487,9 @@ pub fn cmd_gen_entry(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sy
     // What the generator found, so a misspelt well-known field shows up here instead of silently doing nothing.
     let status_s = if info.shared_status_field { "field" } else if !info.gui_get_rt_status_method.is_empty() { "hooks" } else { "none" }
     let gate_s = if info.shared_gate_field { "field" } else { "none" }
+    let export_s = if info.shared_exports_field { "field" } else { "none" }
+    let thru_s = if info.midi_thru { "const" } else { "none" }
     let state_s = if info.has_state_serial { "method" } else if info.shared_state_rev_field || info.shared_state_cells.len() > 0u64 { "fields" } else if info.has_encode_state_payload && info.has_decode_state_payload { "unknown" } else { "params" }
-    println_out("[OK] Generated C-ABI entry '${info.entry_pkg_name}' -> ${out_resolved} (ns=${info.plugin_ns}, params=${std.text.show(info.params.len())}, in=${std.text.show(info.in_channels)}ch, out=${std.text.show(info.out_channels)}ch, gui=${gui_s}, status=${status_s}, gate=${gate_s}, state=${state_s})")
+    println_out("[OK] Generated C-ABI entry '${info.entry_pkg_name}' -> ${out_resolved} (ns=${info.plugin_ns}, params=${std.text.show(info.params.len())}, in=${std.text.show(info.in_channels)}ch, out=${std.text.show(info.out_channels)}ch, gui=${gui_s}, status=${status_s}, gate=${gate_s}, state=${state_s}, export=${export_s}, midi_thru=${thru_s})")
     0i32
 }

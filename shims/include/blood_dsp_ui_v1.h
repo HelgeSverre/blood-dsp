@@ -270,6 +270,47 @@ extern int32_t blood_dsp_v1_gui_file(
 );
 extern int32_t blood_dsp_v1_gui_take_file_request(uint64_t shared_handle);
 
+/*
+ * Optional editor export (present only when the plugin's Shared struct has an
+ * `exports: blood_dsp_ui.export.ExportSlot` field; native shims enable it from the manifest's
+ * "editor_export": true, see BLOOD_PLUGIN_EXPORT in blood_ui_export.h).
+ *
+ * The editor asks the host to put something where plugin code cannot reach: text on the
+ * clipboard, or a file through the platform's save dialog. Hosts poll once a frame:
+ *
+ *   - blood_dsp_v1_gui_peek_export returns > 0 when an export waits and writes its kind, the
+ *     length of the suggested file name and the length of its bytes. It changes nothing.
+ *   - blood_dsp_v1_gui_take_export copies the name (UTF-8, not NUL-terminated, a base name
+ *     without directory; empty for clipboard text) and the bytes into the caller's buffers and
+ *     removes the export. Returns > 0 on success, 0 when nothing waits, BLOOD_ERR_OVERFLOW (-4)
+ *     when a buffer is smaller than peek reported (the export stays).
+ *
+ * BLOOD_EXPORT_CLIPBOARD_TEXT: the bytes are UTF-8 text for the system clipboard.
+ * BLOOD_EXPORT_SAVE_FILE: the bytes are a whole file; the host shows a save dialog that starts
+ * at the suggested name and writes them to the path the user chose.
+ * The plugin is not told how the export ended. Both calls run on the UI thread.
+ */
+enum BloodExportKindV1 {
+    BLOOD_EXPORT_NONE           = 0u,
+    BLOOD_EXPORT_CLIPBOARD_TEXT = 1u,
+    BLOOD_EXPORT_SAVE_FILE      = 2u,
+};
+#define BLOOD_EXPORT_MAX_BYTES 67108864u
+#define BLOOD_EXPORT_NAME_MAX  255u
+extern int32_t blood_dsp_v1_gui_peek_export(
+    uint64_t  shared_handle,
+    uint32_t *out_kind,
+    uint32_t *out_name_len,
+    uint32_t *out_len
+);
+extern int32_t blood_dsp_v1_gui_take_export(
+    uint64_t  shared_handle,
+    uint8_t  *name_dst,
+    uint32_t  name_cap,
+    uint8_t  *dst,
+    uint32_t  cap
+);
+
 /* Optional per-frame timing & reduced-motion entrypoint for opt-in plugins. */
 extern int32_t blood_dsp_v1_gui_set_frame_info(
     uint64_t shared_handle,
