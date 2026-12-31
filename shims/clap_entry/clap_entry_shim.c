@@ -316,6 +316,19 @@ typedef struct BloodClapPlugin {
     ShimState                       state;
     uint32_t                        render_mode;
     uint32_t                        cached_latency;
+    /* Latency / tail changes while running. The getters take the shared handle, which the audio
+     * thread must not touch, so the audio thread only decides when to ask for a main-thread look
+     * (`rt_watch_pending` + `request_callback`). The main thread compares; a new latency becomes
+     * `request_restart` (CLAP allows `latency.changed` only inside `activate`), a new tail is handed
+     * back to the audio thread, where `clap_host_tail.changed` belongs. */
+    uint32_t                        cached_tail;
+    const clap_host_tail_t         *host_tail;
+    uint32_t                        seen_latency;       /* main thread: last value compared */
+    uint32_t                        rt_watch_period;    /* frames per second of the active config */
+    uint32_t                        rt_watch_frames;    /* audio thread only */
+    uint32_t                        rt_watch_followups; /* audio thread only */
+    BLOOD_ATOMIC_INT                rt_watch_pending;   /* audio -> main */
+    BLOOD_ATOMIC_INT                tail_changed_pending; /* main -> audio */
     uint32_t                        active_main_in_ch;
     uint32_t                        active_main_out_ch;
     uint16_t                        tuning_event_space_id;
@@ -1646,6 +1659,7 @@ static bool CLAP_ABI plugin_init(const clap_plugin_t *pl) {
             (const clap_host_tuning_t *)p->host->get_extension(p->host, CLAP_EXT_TUNING);
         p->host_thread_pool =
             (const clap_host_thread_pool_t *)p->host->get_extension(p->host, CLAP_EXT_THREAD_POOL);
+        p->host_tail = (const clap_host_tail_t *)p->host->get_extension(p->host, CLAP_EXT_TAIL);
         const clap_host_event_registry_t *her =
             (const clap_host_event_registry_t *)p->host->get_extension(p->host, CLAP_EXT_EVENT_REGISTRY);
         if (her && her->query) {
@@ -1752,7 +1766,14 @@ static bool CLAP_ABI plugin_activate(
         p->state = SHIM_DEACTIVATED;
         return false;
     }
+    p->rt_watch_period = (sample_rate >= 1000.0 && sample_rate <= 4.0e6) ? (uint32_t)sample_rate : 48000u;
+    p->rt_watch_frames = 0u;
+    p->rt_watch_followups = 0u;
+    BLOOD_ATOMIC_STORE(&p->rt_watch_pending, 0);
+    BLOOD_ATOMIC_STORE(&p->tail_changed_pending, 0);
+    p->cached_tail = blood_dsp_v1_tail_samples(p->handles.shared_handle);
     uint32_t new_lat = blood_dsp_v1_latency_samples(p->handles.shared_handle);
+    p->seen_latency = new_lat;
     if (new_lat != p->cached_latency) {
         p->cached_latency = new_lat;
         if (p->host && p->host->get_extension) {
@@ -1769,6 +1790,57 @@ static void CLAP_ABI plugin_deactivate(const clap_plugin_t *pl) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     blood_dsp_v1_deactivate(&p->handles);
     p->state = SHIM_DEACTIVATED;
+}
+
+/*
+ * Audio thread, once per block. Asks for a main-thread look at latency and tail:
+ *   - shortly after parameter traffic (host events or editor edits), twice, because the DSP may
+ *     apply an editor edit one block after the shim sees it;
+ *   - otherwise once a second, which catches changes with any other cause.
+ * No shared-handle call, no lock, no allocation: one counter and, when due, one atomic exchange.
+ */
+static inline void shim_rt_watch_tick(BloodClapPlugin *p, uint32_t frames, bool param_traffic) {
+    if (param_traffic) p->rt_watch_followups = 2u;
+    p->rt_watch_frames += frames;
+    uint32_t period = p->rt_watch_period ? p->rt_watch_period : 48000u;
+    bool due = p->rt_watch_frames >= period
+        || (p->rt_watch_followups > 0u && p->rt_watch_frames >= period / 16u);
+    if (due) {
+        p->rt_watch_frames = 0u;
+        if (p->rt_watch_followups > 0u) p->rt_watch_followups--;
+        if (BLOOD_ATOMIC_XCHG_INT(&p->rt_watch_pending, 1) == 0
+            && p->host && p->host->request_callback) {
+            p->host->request_callback(p->host);
+        }
+    }
+    if (BLOOD_ATOMIC_LOAD(&p->tail_changed_pending) != 0
+        && BLOOD_ATOMIC_XCHG_INT(&p->tail_changed_pending, 0) != 0
+        && p->host_tail && p->host_tail->changed) {
+        p->host_tail->changed(p->host); /* [audio-thread] per clap/ext/tail.h */
+    }
+}
+
+/* Main thread (`on_main_thread`): compares what the plugin reports now with what the host knows. */
+static void shim_main_check_latency_tail(BloodClapPlugin *p) {
+    if (BLOOD_ATOMIC_XCHG_INT(&p->rt_watch_pending, 0) == 0) return;
+    if (BLOOD_ATOMIC_LOAD(&p->fault_latched) != 0) return;
+    if (p->state != SHIM_ACTIVE && p->state != SHIM_PROCESSING) return; /* `activate` reports it */
+    blood_inst_lock(p);
+    uint32_t lat = blood_dsp_v1_latency_samples(p->handles.shared_handle);
+    uint32_t tail = blood_dsp_v1_tail_samples(p->handles.shared_handle);
+    blood_inst_unlock(p);
+    if (SHIM_TRAP_CODE() != 0) return;
+    if (tail != p->cached_tail) {
+        p->cached_tail = tail;
+        BLOOD_ATOMIC_STORE(&p->tail_changed_pending, 1);
+    }
+    if (lat != p->seen_latency) {
+        /* One request per new value. The host deactivates and activates again, and
+         * `plugin_activate` then calls `latency.changed`. A wrapper that cannot restart (clap-wrapper
+         * as an Audio Unit) reads `latency.get` instead, so a value that goes back is requested too. */
+        p->seen_latency = lat;
+        if (p->host && p->host->request_restart) p->host->request_restart(p->host);
+    }
 }
 
 static bool CLAP_ABI plugin_start_processing(const clap_plugin_t *pl) {
@@ -1903,6 +1975,8 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
     BloodFtzGuard ftz = blood_ftz_enter();
 
     /* Emit time=0 GUI / context-menu parameter gestures/values first to keep out_events sample-sorted. */
+    bool param_traffic = total_in > 0u
+        || BLOOD_ATOMIC_ULOAD(&p->param_out_w) != BLOOD_ATOMIC_ULOAD(&p->param_out_r);
     drain_param_out_ring(p, proc->out_events);
 
     if (total_in <= BLOOD_SHIM_MAX_EVENTS) {
@@ -1998,6 +2072,7 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *pl, cons
         zero_clap_outputs(proc);
         return CLAP_PROCESS_ERROR;
     }
+    shim_rt_watch_tick(p, proc->frames_count, param_traffic);
     if (rc == BLOOD_PROC_SLEEP) return CLAP_PROCESS_SLEEP;
     if (rc == BLOOD_PROC_TAIL) return CLAP_PROCESS_TAIL;
     if (rc == BLOOD_PROC_CONTINUE_IF_NOT_QUIET) return CLAP_PROCESS_CONTINUE_IF_NOT_QUIET;
@@ -2399,7 +2474,10 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *pl, const 
     return NULL;
 }
 
-static void CLAP_ABI plugin_on_main_thread(const clap_plugin_t *pl) { (void)pl; }
+static void CLAP_ABI plugin_on_main_thread(const clap_plugin_t *pl) {
+    BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (p) shim_main_check_latency_tail(p);
+}
 
 /* --- Factory --- */
 static uint32_t CLAP_ABI factory_get_plugin_count(const clap_plugin_factory_t *f) {
