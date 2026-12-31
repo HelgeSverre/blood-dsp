@@ -4,7 +4,6 @@
  *   cc -std=c11 -Wall -Wextra -Werror -I shims/include -I shims/clap_entry scripts/verify/gui_frame_cache_test.c -o t && ./t
  *   cl /W3 /WX /TP /I shims\include /I shims\clap_entry scripts\verify\gui_frame_cache_test.c && gui_frame_cache_test.exe
  */
-#include <stdbool.h>
 #include <stdio.h>
 #include "blood_dsp_ui_v1.h"
 #include "blood_gui_frame_cache.h"
@@ -61,6 +60,16 @@ int main(void) {
     blood_gui_frame_cache_put(7u, cmds, 6u, segs, 3u, text, 9u);
     CHECK("a second close replaces the first frame",
           blood_gui_frame_cache_take(7u, out_cmds, CAP, &cl, out_segs, CAP, &sl, out_text, CAP, &tl) && cl == 6u);
+
+    blood_gui_frame_cache_put(11u, cmds, 4u, segs, 2u, text, 5u);
+    blood_gui_frame_cache_put(12u, cmds, 7u, segs, 2u, text, 5u);
+    blood_gui_frame_cache_drop(0u);
+    blood_gui_frame_cache_drop(999u);
+    blood_gui_frame_cache_drop(11u);
+    CHECK("drop removes the matching handle's cached frame",
+          !blood_gui_frame_cache_take(11u, out_cmds, CAP, &cl, out_segs, CAP, &sl, out_text, CAP, &tl));
+    CHECK("drop leaves other handles' cached frames untouched",
+          blood_gui_frame_cache_take(12u, out_cmds, CAP, &cl, out_segs, CAP, &sl, out_text, CAP, &tl) && cl == 7u);
 
     printf("== Result: %d check(s) failed\n", g_failed);
     return g_failed == 0 ? 0 : 1;

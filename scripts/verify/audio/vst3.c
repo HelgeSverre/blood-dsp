@@ -12,22 +12,24 @@ typedef struct {
 static Queue queues[2];
 static BloodVst3Event notes[CAP];
 static int reversed, n_notes, n_queues;
-static uint32_t q_id(void *s) { return ((Queue *)s)->id; }
-static int32_t q_count(void *s) { return ((Queue *)s)->count; }
-static blood_tresult q_point(void *s, int32_t i, int32_t *offset, double *value) {
+static uint32_t BLOOD_VST3_API q_id(void *s) { return ((Queue *)s)->id; }
+static int32_t BLOOD_VST3_API q_count(void *s) { return ((Queue *)s)->count; }
+static blood_tresult BLOOD_VST3_API q_point(void *s, int32_t i, int32_t *offset, double *value) {
     Queue *q = s;
     assert(i >= 0 && i < q->count);
     *offset = q->offsets[i];
     *value = q->values[i];
     return BLOOD_K_OK;
 }
-static int32_t queue_count(void *s) { return n_queues; }
-static BloodIParamValueQueue *queue_at(void *s, int32_t i) {
+static int32_t BLOOD_VST3_API queue_count(void *s) { (void)s; return n_queues; }
+static BloodIParamValueQueue *BLOOD_VST3_API queue_at(void *s, int32_t i) {
+    (void)s;
     assert(i >= 0 && i < n_queues);
     return &queues[reversed ? n_queues - 1 - i : i].iface;
 }
-static int32_t note_count(void *s) { return n_notes; }
-static blood_tresult note_at(void *s, int32_t i, BloodVst3Event *e) {
+static int32_t BLOOD_VST3_API note_count(void *s) { (void)s; return n_notes; }
+static blood_tresult BLOOD_VST3_API note_at(void *s, int32_t i, BloodVst3Event *e) {
+    (void)s;
     assert(i >= 0 && i < n_notes);
     *e = notes[i];
     return BLOOD_K_OK;

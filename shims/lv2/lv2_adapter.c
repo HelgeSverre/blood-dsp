@@ -30,6 +30,7 @@
 #include <lv2/urid/urid.h>
 
 #include "blood_dsp_v1.h"
+#include "blood_event_order.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
 
@@ -513,6 +514,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         }
         lv2_atomic_u_store(&p->gui_midi_r, r);
     }
+    blood_order_events(p->in_events, p->out_events, ev_count);
 
     uint32_t proc_flags = 0u;
     if (p->freewheel_in && *p->freewheel_in >= 0.5f) proc_flags |= BLOOD_PROCESS_OFFLINE;
@@ -540,6 +542,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
         bp.out_sysex_used = &total_sysex_used;
         bp.out_dropped_events = &out_dropped;
         rc = blood_dsp_v1_process(p->handles.audio_handle, &bp);
+        if (total_out_events > BLOOD_LV2_MAX_EVENTS) total_out_events = BLOOD_LV2_MAX_EVENTS;
     } else {
         uint32_t done = 0u;
         while (done < sample_count) {
@@ -594,10 +597,16 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
             bp.out_dropped_events = &out_dropped;
 
             rc = blood_dsp_v1_process(p->handles.audio_handle, &bp);
+            if (chunk_ev_out > BLOOD_LV2_MAX_EVENTS - total_out_events) {
+                chunk_ev_out = BLOOD_LV2_MAX_EVENTS - total_out_events;
+            }
             for (uint32_t k = 0u; k < chunk_ev_out; ++k) {
                 p->out_events[total_out_events + k].sample_offset += done;
             }
             total_out_events += chunk_ev_out;
+            if (chunk_sx_used > BLOOD_LV2_SYSEX_CAP - total_sysex_used) {
+                chunk_sx_used = BLOOD_LV2_SYSEX_CAP - total_sysex_used;
+            }
             total_sysex_used += chunk_sx_used;
             done += chunk;
             if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc < 0) break;

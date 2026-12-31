@@ -40,6 +40,49 @@
 /* Posted by the editor to itself with a heap BloodUiExport* in lParam: show the save dialog. */
 #define BLOOD_WM_EXPORT_SAVE (WM_APP + 0x4B2)
 
+/* Outlives the editor while a modal save dialog is open, so the code after the dialog can tell. */
+struct BloodWinExportAlive {
+    LONG refs;
+    bool alive;
+};
+
+struct BloodWinExportState {
+    bool                 dialog_up;
+    BloodWinExportAlive *alive;
+};
+
+static inline void blood_win_export_attach(BloodWinExportState *st) {
+    if (!st) return;
+    if (st->alive) {
+        st->alive->alive = false;
+        if (--st->alive->refs == 0) delete st->alive;
+    }
+    st->dialog_up = false;
+    st->alive = new BloodWinExportAlive{ 1, true };
+}
+
+/* Drains any queued BLOOD_WM_EXPORT_SAVE messages before DestroyWindow so their heap payloads
+ * are never leaked, and marks the editor dead for any modal save dialog already on the stack. */
+static inline void blood_win_export_detach(BloodWinExportState *st, HWND hwnd) {
+    if (hwnd) {
+        MSG m;
+        while (PeekMessageW(&m, hwnd, BLOOD_WM_EXPORT_SAVE, BLOOD_WM_EXPORT_SAVE, PM_REMOVE)) {
+            BloodUiExport *held = reinterpret_cast<BloodUiExport *>(m.lParam);
+            if (held) {
+                blood_ui_export_log(held, BLOOD_EXPORT_CANCELLED, nullptr);
+                blood_ui_export_free(held);
+                free(held);
+            }
+        }
+    }
+    if (st && st->alive) {
+        st->alive->alive = false;
+        if (--st->alive->refs == 0) delete st->alive;
+        st->alive = nullptr;
+    }
+    if (st) st->dialog_up = false;
+}
+
 static inline std::string blood_win_export_to_utf8(const wchar_t *w) {
     if (!w || !w[0]) return std::string();
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
@@ -171,25 +214,27 @@ static inline bool blood_win_export_save_dialog(HWND owner, const wchar_t *title
 
 /*
  * Does the platform part of one export taken with blood_ui_export_poll (return value 1).
- * Clipboard text is set at once. A file is moved to the heap and posted to `hwnd` as
- * BLOOD_WM_EXPORT_SAVE; the window procedure answers it with blood_win_export_run_save.
+ * Clipboard text is set at once and returns false. A file is moved to the heap and posted to
+ * `hwnd` as BLOOD_WM_EXPORT_SAVE (returning true when posted); the window procedure answers it
+ * with blood_win_export_run_save.
  */
-static inline void blood_win_export_perform(BloodUiExport *e, HWND hwnd) {
+static inline bool blood_win_export_perform(BloodUiExport *e, HWND hwnd) {
     if (e->kind != BLOOD_EXPORT_SAVE_FILE) {
         blood_ui_export_log(e, blood_win_export_copy_text(hwnd, e->data, e->len), nullptr);
         blood_ui_export_free(e);
-        return;
+        return false;
     }
     BloodUiExport *held = static_cast<BloodUiExport *>(malloc(sizeof(BloodUiExport)));
     if (held) {
         *held = *e;
         e->data = nullptr;
-        if (PostMessageW(hwnd, BLOOD_WM_EXPORT_SAVE, 0, reinterpret_cast<LPARAM>(held))) return;
+        if (PostMessageW(hwnd, BLOOD_WM_EXPORT_SAVE, 0, reinterpret_cast<LPARAM>(held))) return true;
         e->data = held->data;
         free(held);
     }
     blood_ui_export_log(e, BLOOD_EXPORT_FAILED, nullptr);
     blood_ui_export_free(e);
+    return false;
 }
 
 /* Handles BLOOD_WM_EXPORT_SAVE: shows the dialog, writes the file, frees the export. Uses nothing

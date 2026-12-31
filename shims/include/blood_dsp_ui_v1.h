@@ -283,7 +283,9 @@ extern int32_t blood_dsp_v1_gui_take_file_request(uint64_t shared_handle);
  *   - blood_dsp_v1_gui_take_export copies the name (UTF-8, not NUL-terminated, a base name
  *     without directory; empty for clipboard text) and the bytes into the caller's buffers and
  *     removes the export. Returns > 0 on success, 0 when nothing waits, BLOOD_ERR_OVERFLOW (-4)
- *     when a buffer is smaller than peek reported (the export stays).
+ *     when a buffer is smaller than peek reported (the export stays). Calling
+ *     blood_dsp_v1_gui_take_export(shared_handle, NULL, 0, NULL, 0) clears/discards any waiting
+ *     export without copying and returns 0.
  *
  * BLOOD_EXPORT_CLIPBOARD_TEXT: the bytes are UTF-8 text for the system clipboard.
  * BLOOD_EXPORT_SAVE_FILE: the bytes are a whole file; the host shows a save dialog that starts

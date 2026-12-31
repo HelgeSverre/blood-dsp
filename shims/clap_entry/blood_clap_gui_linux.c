@@ -372,6 +372,14 @@ static void gui_apply_cursor(BloodClapGuiLinux *g, uint32_t cur) {
 }
 
 #include "blood_gui_frame_cache.h"
+static pthread_mutex_t g_linux_frame_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle);
+void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle) {
+    pthread_mutex_lock(&g_linux_frame_cache_mutex);
+    blood_gui_frame_cache_drop(shared_handle);
+    pthread_mutex_unlock(&g_linux_frame_cache_mutex);
+}
 
 static void gui_present(BloodClapGuiLinux *g, bool force_build) {
     if (!g || !g->xlib_surf || !g->back_surf || !g->cmds || !g->segs || !g->text) return;
@@ -696,10 +704,12 @@ BloodClapGuiLinux *blood_clap_gui_linux_create_ex(
     g->cmds = (BloodDrawCmdV1 *)calloc(LINUX_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1));
     g->segs = (BloodPathSegV1 *)calloc(LINUX_GUI_MAX_SEGS, sizeof(BloodPathSegV1));
     g->text = (uint8_t *)calloc(LINUX_GUI_MAX_TEXT, 1);
+    pthread_mutex_lock(&g_linux_frame_cache_mutex);
     blood_gui_frame_cache_take(g->shared_handle,
         g->cmds, LINUX_GUI_MAX_CMDS, &g->cmds_len,
         g->segs, LINUX_GUI_MAX_SEGS, &g->segs_len,
         g->text, LINUX_GUI_MAX_TEXT, &g->text_len);
+    pthread_mutex_unlock(&g_linux_frame_cache_mutex);
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     blood_linux_file_dialog_init(&g->file_dialog);
 #endif
@@ -752,7 +762,9 @@ void blood_clap_gui_linux_destroy(BloodClapGuiLinux *g) {
     free(g->pre_param_vals);
     free(g->post_param_vals);
     free(g->active_gestures);
+    pthread_mutex_lock(&g_linux_frame_cache_mutex);
     blood_gui_frame_cache_put(g->shared_handle, g->cmds, g->cmds_len, g->segs, g->segs_len, g->text, g->text_len);
+    pthread_mutex_unlock(&g_linux_frame_cache_mutex);
     free(g->cmds);
     free(g->segs);
     free(g->text);

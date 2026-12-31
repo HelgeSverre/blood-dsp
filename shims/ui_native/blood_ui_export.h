@@ -107,19 +107,28 @@ static inline void blood_ui_export_sanitise_name(char *name) {
     for (char *p = base; *p; ++p) {
         unsigned char c = (unsigned char)*p;
         if (c < 32u || c == 127u) continue;
+        if (c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') c = '_';
+        if (o == 0u && (c == '.' || c == '-')) continue;
         name[o++] = (char)c;
     }
     name[o] = '\0';
-    if (o == 0u || name[0] == '.') {
-        /* Nothing usable (or a hidden file): fall back to a neutral name. */
+    if (o == 0u) {
+        /* Nothing usable: fall back to a neutral name. */
         memcpy(name, "export", 7u);
     }
 }
 
-/* The extension of `name` without the dot, or "" when it has none. */
+/* The extension of `name` without the dot when it consists only of [A-Za-z0-9_-], else "". */
 static inline const char *blood_ui_export_extension(const char *name) {
     const char *dot = strrchr(name, '.');
-    return (dot && dot != name && dot[1]) ? dot + 1 : "";
+    if (!dot || dot == name || !dot[1]) return "";
+    for (const char *p = dot + 1; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+              || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return "";
+    }
+    return dot + 1;
 }
 
 static inline FILE *blood_ui_export_open_utf8(const char *path) {
@@ -182,7 +191,8 @@ static inline int blood_ui_export_take(uint64_t shared_handle, BloodUiExport *ou
     if (blood_dsp_v1_gui_peek_export(shared_handle, &kind, &name_len, &len) <= 0) return 0;
     if (kind == BLOOD_EXPORT_NONE) return 0;
     uint8_t *data = NULL;
-    int ok = name_len <= BLOOD_EXPORT_NAME_MAX && len <= BLOOD_EXPORT_MAX_BYTES;
+    int valid_kind = (kind == BLOOD_EXPORT_CLIPBOARD_TEXT || kind == BLOOD_EXPORT_SAVE_FILE);
+    int ok = valid_kind && name_len <= BLOOD_EXPORT_NAME_MAX && len <= BLOOD_EXPORT_MAX_BYTES;
     if (ok) {
         data = (uint8_t *)malloc((size_t)len + 1u);
         ok = data != NULL;
@@ -191,15 +201,15 @@ static inline int blood_ui_export_take(uint64_t shared_handle, BloodUiExport *ou
         ok = blood_dsp_v1_gui_take_export(shared_handle, (uint8_t *)out->name, name_len, data, len) > 0;
     }
     if (!ok) {
-        /* Too large, out of memory, or gone: drop it so the editor is not asked again every frame. */
-        uint8_t  scratch_name[BLOOD_EXPORT_NAME_MAX + 1u];
-        uint8_t *scratch = (uint8_t *)malloc((size_t)len + 1u);
-        if (scratch) (void)blood_dsp_v1_gui_take_export(shared_handle, scratch_name, (uint32_t)sizeof(scratch_name), scratch, len);
-        free(scratch);
+        /* Invalid kind, too large, out of memory, or failed take: discard without allocating so
+         * the editor is not asked again every frame. */
+        (void)blood_dsp_v1_gui_take_export(shared_handle, NULL, 0u, NULL, 0u);
         free(data);
         if (blood_ui_export_log_enabled()) {
+            const char *kname = (kind == BLOOD_EXPORT_SAVE_FILE) ? "save"
+                              : (kind == BLOOD_EXPORT_CLIPBOARD_TEXT ? "clipboard" : "unknown");
             fprintf(stderr, "[blood-export] kind=%s name=\"\" bytes=%u result=failed\n",
-                    kind == BLOOD_EXPORT_SAVE_FILE ? "save" : "clipboard", (unsigned)len);
+                    kname, (unsigned)len);
             fflush(stderr);
         }
         return 0;

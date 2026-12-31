@@ -29,6 +29,7 @@
 #include "blood_ui_macos.h"
 #import "blood_ui_file_macos.h"
 #import "blood_ui_export_macos.h"
+#include "blood_gui_frame_cache.h"
 
 #ifdef BLOOD_UI_METAL
 #import <Metal/Metal.h>
@@ -114,6 +115,7 @@ struct BloodClapGuiMac {
 };
 
 static pthread_mutex_t g_gui_cls_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_gui_frame_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static Class g_gui_view_cls = Nil;
 static Class g_gui_timer_cls = Nil;
 static atomic_uint g_gui_cls_seq = 0u;
@@ -268,8 +270,6 @@ static CGFloat gui_view_backing_scale(NSView *v) {
     if (!isfinite(sc) || sc < 1.0) sc = 1.0;
     return sc;
 }
-
-#include "blood_gui_frame_cache.h"
 
 static bool gui_metal_can_present(const BloodClapGuiMac *g) {
     if (!g || !g->metal || !g->metal_layer || !g->view) return false;
@@ -1181,10 +1181,6 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
         blood_clap_gui_mac_destroy(g);
         return NULL;
     }
-    blood_gui_frame_cache_take(g->shared_handle,
-        g->cmds, CLAP_GUI_MAX_CMDS, &g->cmds_len,
-        g->segs, CLAP_GUI_MAX_SEGS, &g->segs_len,
-        g->text, CLAP_GUI_MAX_TEXT, &g->text_len);
 #else
     g->canvas_ctx = blood_mac_canvas_create();
     g->surface = blood_mac_surface_create(w, h, 2.0f);
@@ -1193,6 +1189,12 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
         return NULL;
     }
 #endif
+    pthread_mutex_lock(&g_gui_frame_cache_mutex);
+    blood_gui_frame_cache_take(g->shared_handle,
+        g->cmds, CLAP_GUI_MAX_CMDS, &g->cmds_len,
+        g->segs, CLAP_GUI_MAX_SEGS, &g->segs_len,
+        g->text, CLAP_GUI_MAX_TEXT, &g->text_len);
+    pthread_mutex_unlock(&g_gui_frame_cache_mutex);
 
     NSRect frame = NSMakeRect(0.0, 0.0, (CGFloat)w, (CGFloat)h);
     g->view = [[g_gui_view_cls alloc] initWithFrame:frame];
@@ -1246,9 +1248,18 @@ void blood_clap_gui_mac_set_context_menu_cb(
     g->ctx_menu_user_data = user_data;
 }
 
+void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
+void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle) {
+    pthread_mutex_lock(&g_gui_frame_cache_mutex);
+    blood_gui_frame_cache_drop(shared_handle);
+    pthread_mutex_unlock(&g_gui_frame_cache_mutex);
+}
+
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
     if (!g) return;
+    pthread_mutex_lock(&g_gui_frame_cache_mutex);
     blood_gui_frame_cache_put(g->shared_handle, g->cmds, g->cmds_len, g->segs, g->segs_len, g->text, g->text_len);
+    pthread_mutex_unlock(&g_gui_frame_cache_mutex);
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     if (g->panel_alive) {
         *(uint8_t *)[g->panel_alive mutableBytes] = 0u;   /* an open panel finishing later does nothing */

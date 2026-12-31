@@ -248,7 +248,7 @@ static void ma_data_cb(ma_device *dev, void *pOut, const void *pIn, ma_uint32 fr
     BloodInF32ChanV1 in_chs[2] = { { ctx->in_l }, { ctx->in_r } };
     BloodOutF32ChanV1 out_chs[2] = { { ctx->out_l }, { ctx->out_r } };
     BloodAudioBusPtrsV1 in_bus = { in_chs, NULL, NULL, NULL, (ctx->audio_in_ch > 0u) ? 2u : 0u, 32u, 0u, 0u, 0u };
-    BloodAudioBusPtrsV1 out_bus = { NULL, out_chs, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
+    BloodAudioBusPtrsV1 out_bus = { NULL, (ctx->audio_out_ch > 0u) ? out_chs : NULL, NULL, NULL, (ctx->audio_out_ch > 0u) ? 2u : 0u, 32u, 0u, 0u, 0u };
     BloodEventV1 out_evs[64];
     uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
 
@@ -266,9 +266,9 @@ static void ma_data_cb(ma_device *dev, void *pOut, const void *pIn, ma_uint32 fr
     proc.frames_count = n;
     proc.transport = &tr;
     proc.audio_input_count = (ctx->audio_in_ch > 0u) ? 1u : 0u;
-    proc.audio_output_count = 1u;
+    proc.audio_output_count = (ctx->audio_out_ch > 0u) ? 1u : 0u;
     proc.audio_inputs = (ctx->audio_in_ch > 0u) ? &in_bus : NULL;
-    proc.audio_outputs = &out_bus;
+    proc.audio_outputs = (ctx->audio_out_ch > 0u) ? &out_bus : NULL;
     proc.in_events = (ev_count > 0u) ? evs : NULL;
     proc.in_event_count = ev_count;
     proc.out_event_cap = 64u;

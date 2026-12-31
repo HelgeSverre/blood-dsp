@@ -30,6 +30,7 @@
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
 #include <dlfcn.h>
 #include "direct_auv2_ui_bridge.h"
+extern void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
 #endif
 
 #include <math.h>
@@ -44,7 +45,7 @@
 #define DAU_MAX_FRAMES         4096u
 #define DAU_MAX_EVENTS         2048u
 #define DAU_SYSEX_CAP          16384u
-#define DAU_IN_SYSEX_SLOTS     16u
+#define DAU_IN_SYSEX_SLOTS     256u
 #define DAU_IN_SYSEX_SLOT_MASK (DAU_IN_SYSEX_SLOTS - 1u)
 #define DAU_IN_SYSEX_SLOT_MAX  1024u
 /* One block of MIDI output as a MIDIPacketList: every event slot as a short message, plus the
@@ -52,6 +53,8 @@
 #define DAU_MIDI_OUT_BYTES     (sizeof(UInt32) + DAU_MAX_EVENTS * (sizeof(MIDIPacket) - 256u + 4u + 4u) + DAU_SYSEX_CAP)
 #define DAU_RING_CAP           1024u
 #define DAU_RING_MASK          (DAU_RING_CAP - 1u)
+#define DAU_GUI_MIDI_CAP       64u
+#define DAU_GUI_MIDI_MASK      (DAU_GUI_MIDI_CAP - 1u)
 #define DAU_MAX_PROP_LISTENERS 32u
 
 enum {
@@ -151,11 +154,16 @@ typedef struct DirectAu2Instance {
     BloodEventV1                  in_events[DAU_MAX_EVENTS];
     BloodEventV1                  out_events[DAU_MAX_EVENTS];
     uint8_t                       out_sysex[DAU_SYSEX_CAP];
-    /* Where the host wants this unit's MIDI output (kAudioUnitProperty_MIDIOutputCallback). */
+    /* Where the host wants this unit's MIDI output (kAudioUnitProperty_MIDIOutputCallback).
+     * Synchronized by `midi_cb_mu` among writers and a lock-free seqlock (`midi_cb_gen`: even =
+     * stable, odd = update in progress) for the RT render thread. */
+    pthread_mutex_t               midi_cb_mu;
+    atomic_uint                   midi_cb_gen;
     AUMIDIOutputCallbackStruct    midi_out_cb;
     _Alignas(8) uint8_t           midi_out_pkts[DAU_MIDI_OUT_BYTES];
     uint8_t                       in_sysex_slots[DAU_IN_SYSEX_SLOTS][DAU_IN_SYSEX_SLOT_MAX];
     atomic_uint                   in_sysex_w;
+    atomic_uint                   in_sysex_r;
     /* A SysEx message arriving as UMP SysEx7 packets, six bytes at a time, until its end packet. */
     uint8_t                       sx_acc[DAU_IN_SYSEX_SLOT_MAX];
     uint32_t                      sx_acc_len;
@@ -164,10 +172,19 @@ typedef struct DirectAu2Instance {
     BloodEventV1                  midi_ring[DAU_RING_CAP];
     atomic_uint                   midi_w;
     atomic_uint                   midi_r;
-    /* Host automation and UI MIDI have independent producers. */
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+    /* Dedicated SPSC queue for UI keyboard/button MIDI so host MIDI and UI never share a producer. */
+    uint32_t                      gui_midi_ring[DAU_GUI_MIDI_CAP];
+    atomic_uint                   gui_midi_w;
+    atomic_uint                   gui_midi_r;
+#endif
+    /* Host automation has an independent producer; `param_clear_*` lets dau_reset advance the
+     * consumer cursor safely on the audio thread without racing `param_r`. */
     BloodEventV1                  param_ring[DAU_RING_CAP];
     atomic_uint                   param_w;
     atomic_uint                   param_r;
+    atomic_uint                   param_clear_to;
+    atomic_int                    param_clear_pending;
     atomic_int                    fault_latched;
 
     DauWatch                     *watch;
@@ -265,6 +282,43 @@ static void dau_watch_stop(DirectAu2Instance *au) {
     dispatch_async_f(dispatch_get_main_queue(), w, dau_watch_free_main);
 }
 
+static void dau_set_midi_out_cb(DirectAu2Instance *au, const AUMIDIOutputCallbackStruct *cb) {
+    pthread_mutex_lock(&au->midi_cb_mu);
+    uint32_t g = atomic_load_explicit(&au->midi_cb_gen, memory_order_relaxed);
+    atomic_store_explicit(&au->midi_cb_gen, g + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (cb) {
+        au->midi_out_cb = *cb;
+    } else {
+        memset(&au->midi_out_cb, 0, sizeof(au->midi_out_cb));
+    }
+    atomic_store_explicit(&au->midi_cb_gen, g + 2u, memory_order_release);
+    pthread_mutex_unlock(&au->midi_cb_mu);
+}
+
+static AUMIDIOutputCallbackStruct dau_get_midi_out_cb_locked(DirectAu2Instance *au) {
+    pthread_mutex_lock(&au->midi_cb_mu);
+    AUMIDIOutputCallbackStruct cb = au->midi_out_cb;
+    pthread_mutex_unlock(&au->midi_cb_mu);
+    return cb;
+}
+
+static bool dau_try_read_midi_out_cb_rt(DirectAu2Instance *au, AUMIDIOutputCallbackStruct *out) {
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t g1 = atomic_load_explicit(&au->midi_cb_gen, memory_order_acquire);
+        if ((g1 & 1u) != 0u) continue;
+        AUMIDIOutputCallbackStruct copy;
+        memcpy(&copy, &au->midi_out_cb, sizeof(copy));
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t g2 = atomic_load_explicit(&au->midi_cb_gen, memory_order_acquire);
+        if (g1 == g2) {
+            *out = copy;
+            return copy.midiOutputCallback != NULL;
+        }
+    }
+    return false;
+}
+
 static void dau_push_ring_event(DirectAu2Instance *au, const BloodEventV1 *ev) {
     uint32_t w = atomic_load_explicit(&au->midi_w, memory_order_relaxed);
     uint32_t r = atomic_load_explicit(&au->midi_r, memory_order_acquire);
@@ -277,12 +331,16 @@ static void dau_push_ring_event(DirectAu2Instance *au, const BloodEventV1 *ev) {
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
 void *BloodDirectAuv2Factory(const AudioComponentDescription *inDesc);
 
-static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, UInt32 offset);
-
 static void dau_ui_midi_push(void *ctx, uint8_t status, uint8_t d1, uint8_t d2) {
     DirectAu2Instance *au = (DirectAu2Instance *)ctx;
     if (!au) return;
-    (void)dau_midi_event(au, (UInt32)status, (UInt32)d1, (UInt32)d2, 0u);
+    uint32_t w = atomic_load_explicit(&au->gui_midi_w, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&au->gui_midi_r, memory_order_acquire);
+    if ((w - r) < DAU_GUI_MIDI_CAP) {
+        au->gui_midi_ring[w & DAU_GUI_MIDI_MASK] =
+            (uint32_t)status | ((uint32_t)d1 << 8u) | ((uint32_t)d2 << 16u);
+        atomic_store_explicit(&au->gui_midi_w, w + 1u, memory_order_release);
+    }
 }
 
 static CFURLRef dau_copy_bundle_url(void) {
@@ -341,11 +399,19 @@ static OSStatus dau_initialize(void *self) {
 static OSStatus dau_uninitialize(void *self) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
     if (!au->initialized) return noErr;
+    au->initialized = false;
     pthread_mutex_lock(&au->shared_mutex);
     blood_dsp_v1_deactivate(&au->handles);
     pthread_mutex_unlock(&au->shared_mutex);
+    atomic_store_explicit(&au->param_clear_pending, 0, memory_order_release);
     atomic_store_explicit(&au->param_r, atomic_load_explicit(&au->param_w, memory_order_acquire), memory_order_release);
-    au->initialized = false;
+    atomic_store_explicit(&au->midi_r, atomic_load_explicit(&au->midi_w, memory_order_acquire), memory_order_release);
+    atomic_store_explicit(&au->in_sysex_r, atomic_load_explicit(&au->in_sysex_w, memory_order_acquire), memory_order_release);
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+    atomic_store_explicit(&au->gui_midi_r, atomic_load_explicit(&au->gui_midi_w, memory_order_acquire), memory_order_release);
+#endif
+    au->sx_acc_open = false;
+    au->sx_acc_len = 0u;
     return noErr;
 }
 
@@ -353,7 +419,18 @@ static OSStatus dau_reset(void *self, AudioUnitScope scope, AudioUnitElement ele
     (void)scope; (void)elem;
     DirectAu2Instance *au = (DirectAu2Instance *)self;
     BLOOD_RT_THREAD_ENTER();
-    atomic_store_explicit(&au->param_r, atomic_load_explicit(&au->param_w, memory_order_acquire), memory_order_release);
+    au->sx_acc_open = false;
+    au->sx_acc_len = 0u;
+    if (!au->initialized) {
+        atomic_store_explicit(&au->param_clear_pending, 0, memory_order_release);
+        atomic_store_explicit(&au->param_r, atomic_load_explicit(&au->param_w, memory_order_acquire), memory_order_release);
+        atomic_store_explicit(&au->midi_r, atomic_load_explicit(&au->midi_w, memory_order_acquire), memory_order_release);
+        atomic_store_explicit(&au->in_sysex_r, atomic_load_explicit(&au->in_sysex_w, memory_order_acquire), memory_order_release);
+    } else {
+        uint32_t pw = atomic_load_explicit(&au->param_w, memory_order_acquire);
+        atomic_store_explicit(&au->param_clear_to, pw, memory_order_release);
+        atomic_store_explicit(&au->param_clear_pending, 1, memory_order_release);
+    }
     if (atomic_load_explicit(&au->fault_latched, memory_order_acquire) == 0 && au->handles.audio_handle) {
         blood_dsp_v1_reset(au->handles.audio_handle);
     }
@@ -657,6 +734,13 @@ static OSStatus dau_get_prop(
             *ioSize = sizeof(CFArrayRef);
             return noErr;
         }
+        case kAudioUnitProperty_MIDIOutputCallback:
+            if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            if (*ioSize < sizeof(AUMIDIOutputCallbackStruct)) return kAudioUnitErr_InvalidPropertyValue;
+            *(AUMIDIOutputCallbackStruct *)outData = dau_get_midi_out_cb_locked(au);
+            *ioSize = sizeof(AUMIDIOutputCallbackStruct);
+            return noErr;
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
         case kAudioUnitProperty_CocoaUI: {
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
@@ -754,7 +838,15 @@ static OSStatus dau_set_prop(
     const void *inData, UInt32 inSize
 ) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
-    if (!inData) return kAudio_ParamError;
+    if (!inData) {
+        if (id == kAudioUnitProperty_MIDIOutputCallback && inSize == 0u) {
+            if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            dau_set_midi_out_cb(au, NULL);
+            return noErr;
+        }
+        return kAudio_ParamError;
+    }
     switch (id) {
         case kAudioUnitProperty_StreamFormat: {
             if (inSize < sizeof(AudioStreamBasicDescription)) return kAudioUnitErr_InvalidPropertyValue;
@@ -804,7 +896,7 @@ static OSStatus dau_set_prop(
             if (!au->profile->has_note_out) return kAudioUnitErr_InvalidProperty;
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             if (inSize < sizeof(AUMIDIOutputCallbackStruct)) return kAudioUnitErr_InvalidPropertyValue;
-            au->midi_out_cb = *(const AUMIDIOutputCallbackStruct *)inData;
+            dau_set_midi_out_cb(au, (const AUMIDIOutputCallbackStruct *)inData);
             return noErr;
         case kAudioUnitProperty_HostMIDIProtocol: {
             if (!au->is_midi_device) return kAudioUnitErr_InvalidProperty;
@@ -958,9 +1050,16 @@ static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, 
 }
 
 static void dau_push_sysex(DirectAu2Instance *au, const UInt8 *inData, UInt32 inLength, UInt32 offset) {
-    uint32_t slot = atomic_fetch_add_explicit(&au->in_sysex_w, 1u, memory_order_relaxed) & DAU_IN_SYSEX_SLOT_MASK;
+    uint32_t mw = atomic_load_explicit(&au->midi_w, memory_order_relaxed);
+    uint32_t mr = atomic_load_explicit(&au->midi_r, memory_order_acquire);
+    if ((mw - mr) >= DAU_RING_CAP) return;
+    uint32_t sw = atomic_load_explicit(&au->in_sysex_w, memory_order_relaxed);
+    uint32_t sr = atomic_load_explicit(&au->in_sysex_r, memory_order_acquire);
+    if ((sw - sr) >= DAU_IN_SYSEX_SLOTS) return;
+    uint32_t slot = sw & DAU_IN_SYSEX_SLOT_MASK;
     uint32_t copy_len = (inLength > DAU_IN_SYSEX_SLOT_MAX) ? DAU_IN_SYSEX_SLOT_MAX : inLength;
     memcpy(au->in_sysex_slots[slot], inData, copy_len);
+    atomic_store_explicit(&au->in_sysex_w, sw + 1u, memory_order_release);
     BloodEventV1 ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = BLOOD_EVT_MIDI_SYSEX;
@@ -968,7 +1067,8 @@ static void dau_push_sysex(DirectAu2Instance *au, const UInt8 *inData, UInt32 in
     ev.note_id = -1;
     ev.sysex_ptr = au->in_sysex_slots[slot];
     ev.sysex_size = copy_len;
-    dau_push_ring_event(au, &ev);
+    au->midi_ring[mw & DAU_RING_MASK] = ev;
+    atomic_store_explicit(&au->midi_w, mw + 1u, memory_order_release);
 }
 
 static OSStatus dau_midi_sysex(void *self, const UInt8 *inData, UInt32 inLength) {
@@ -1033,6 +1133,7 @@ static bool dau_midi2_to_midi1(DirectAu2Instance *au, UInt32 offset, uint32_t w0
 /* One UMP SysEx7 packet (the same in both protocols): up to six bytes of a message. */
 static void dau_sysex7_packet(DirectAu2Instance *au, UInt32 offset, uint32_t w0, uint32_t w1) {
     uint32_t form = (w0 >> 20) & 0x0Fu; /* 0 complete, 1 start, 2 continue, 3 end */
+    if (form > 3u) return;
     uint32_t n = (w0 >> 16) & 0x0Fu;
     if (n > 6u) n = 6u;
     const uint8_t b[6] = {
@@ -1147,7 +1248,8 @@ static uint32_t dau_midi1_len(uint8_t st) {
  * CoreMIDI at link time. Notes go out as MIDI 1.0 note messages.
  */
 static void dau_send_midi_out(DirectAu2Instance *au, const AudioTimeStamp *ts, uint32_t count) {
-    if (!au->midi_out_cb.midiOutputCallback || count == 0u) return;
+    AUMIDIOutputCallbackStruct cb;
+    if (count == 0u || !dau_try_read_midi_out_cb_rt(au, &cb)) return;
     MIDIPacketList *list = (MIDIPacketList *)(void *)au->midi_out_pkts;
     const uint8_t *end = au->midi_out_pkts + sizeof(au->midi_out_pkts);
     list->numPackets = 0u;
@@ -1186,7 +1288,7 @@ static void dau_send_midi_out(DirectAu2Instance *au, const AudioTimeStamp *ts, u
         if ((const uint8_t *)pk->data > end) break;
     }
     if (list->numPackets > 0u) {
-        (void)au->midi_out_cb.midiOutputCallback(au->midi_out_cb.userData, ts, 0u, list);
+        (void)cb.midiOutputCallback(cb.userData, ts, 0u, list);
     }
 }
 
@@ -1234,20 +1336,46 @@ static OSStatus dau_render(
         }
     }
 
-    /* 2. Drain lock-free MIDI 1.0 / SysEx / MIDI 2.0 UMP ring */
+    /* 2. Drain lock-free MIDI 1.0 / SysEx / MIDI 2.0 UMP, parameter, and UI MIDI rings */
     uint32_t ev_cnt = 0u;
+    uint32_t sx_drained = 0u;
     uint32_t r = atomic_load_explicit(&au->midi_r, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&au->midi_w, memory_order_acquire);
     while (r != w && ev_cnt < DAU_MAX_EVENTS) {
-        au->in_events[ev_cnt++] = au->midi_ring[r & DAU_RING_MASK];
+        BloodEventV1 ev = au->midi_ring[r & DAU_RING_MASK];
+        if (ev.kind == BLOOD_EVT_MIDI_SYSEX) sx_drained++;
+        au->in_events[ev_cnt++] = ev;
         ++r;
     }
     if (ev_cnt > 0u) atomic_store_explicit(&au->midi_r, r, memory_order_release);
-    _Static_assert(2 * DAU_RING_CAP <= DAU_MAX_EVENTS, "Both queues must fit one render");
     r = atomic_load_explicit(&au->param_r, memory_order_relaxed);
     w = atomic_load_explicit(&au->param_w, memory_order_acquire);
-    while (r != w) au->in_events[ev_cnt++] = au->param_ring[r++ & DAU_RING_MASK];
+    if (atomic_exchange_explicit(&au->param_clear_pending, 0, memory_order_acq_rel) != 0) {
+        uint32_t target = atomic_load_explicit(&au->param_clear_to, memory_order_acquire);
+        if ((int32_t)(target - r) > 0 && (int32_t)(w - target) >= 0) r = target;
+    }
+    while (r != w && ev_cnt < DAU_MAX_EVENTS) {
+        au->in_events[ev_cnt++] = au->param_ring[r++ & DAU_RING_MASK];
+    }
     atomic_store_explicit(&au->param_r, r, memory_order_release);
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+    r = atomic_load_explicit(&au->gui_midi_r, memory_order_relaxed);
+    w = atomic_load_explicit(&au->gui_midi_w, memory_order_acquire);
+    while (r != w && ev_cnt < DAU_MAX_EVENTS) {
+        uint32_t packed = au->gui_midi_ring[r & DAU_GUI_MIDI_MASK];
+        ++r;
+        BloodEventV1 *ev = &au->in_events[ev_cnt++];
+        memset(ev, 0, sizeof(*ev));
+        ev->kind = BLOOD_EVT_MIDI1;
+        ev->sample_offset = 0u;
+        ev->note_id = -1;
+        ev->channel = (int16_t)(packed & 0x0Fu);
+        ev->midi_bytes[0] = (uint8_t)(packed & 0xFFu);
+        ev->midi_bytes[1] = (uint8_t)((packed >> 8u) & 0x7Fu);
+        ev->midi_bytes[2] = (uint8_t)((packed >> 16u) & 0x7Fu);
+    }
+    atomic_store_explicit(&au->gui_midi_r, r, memory_order_release);
+#endif
     blood_order_events(au->in_events, au->out_events, ev_cnt);
 
     /* 3. Optional host transport query */
@@ -1314,6 +1442,10 @@ static OSStatus dau_render(
     BloodFtzGuard ftz = blood_ftz_enter();
     int32_t rc = blood_dsp_v1_process(au->handles.audio_handle, &bp);
     blood_ftz_leave(ftz);
+    if (sx_drained > 0u) {
+        uint32_t sr = atomic_load_explicit(&au->in_sysex_r, memory_order_relaxed);
+        atomic_store_explicit(&au->in_sysex_r, sr + sx_drained, memory_order_release);
+    }
     if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc < 0) {
         atomic_store_explicit(&au->fault_latched, 1, memory_order_release);
         blood_dsp_v1_unstrand_after_trap(au->handles.audio_handle);
@@ -1329,7 +1461,8 @@ static OSStatus dau_render(
         ioData->mBuffers[c].mDataByteSize = inNumberFrames * sizeof(float);
     }
     if (ioActionFlags) *ioActionFlags &= ~kAudioUnitRenderAction_OutputIsSilence;
-    dau_send_midi_out(au, inTimeStamp, out_ev);
+    uint32_t n_emit = (out_ev > DAU_MAX_EVENTS) ? DAU_MAX_EVENTS : out_ev;
+    dau_send_midi_out(au, inTimeStamp, n_emit);
     return noErr;
 }
 
@@ -1414,12 +1547,18 @@ static OSStatus dau_close(void *self) {
     dau_uninitialize(au);
     pthread_mutex_lock(&au->shared_mutex);
     if (au->handles.shared_handle || au->handles.audio_handle) {
+#ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+        if (au->handles.shared_handle != 0u) {
+            blood_clap_gui_mac_drop_frame_cache(au->handles.shared_handle);
+        }
+#endif
         blood_dsp_v1_destroy(&au->handles);
         au->handles.shared_handle = 0;
         au->handles.audio_handle = 0;
     }
     pthread_mutex_unlock(&au->shared_mutex);
     pthread_mutex_destroy(&au->shared_mutex);
+    pthread_mutex_destroy(&au->midi_cb_mu);
     for (uint32_t c = 0u; c < BLOOD_SHIM_MAX_CHANNELS_PER_BUS; ++c) {
         free(au->in_bufs[c]);
         free(au->out_bufs[c]);
@@ -1487,6 +1626,7 @@ void *BloodDirectAuv2Factory(const AudioComponentDescription *inDesc) {
     if (au->in_channels > 0u) dau_init_asbd(&au->in_fmt, au->sample_rate, au->in_channels);
     if (au->out_channels > 0u) dau_init_asbd(&au->out_fmt, au->sample_rate, au->out_channels);
     pthread_mutex_init(&au->shared_mutex, NULL);
+    pthread_mutex_init(&au->midi_cb_mu, NULL);
     return &au->iface;
 }
 

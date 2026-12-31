@@ -1,7 +1,6 @@
 // Offline CLAP adapter microbenchmark. Exactly one instance of each adapter.
 #include "filter.h"
 #include <clap/clap.h>
-#include <assert.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,11 +16,11 @@ typedef struct {
     float data[2][Frames];
 } Trial;
 
-static uint32_t size(const clap_input_events_t *ev) { return 0; }
-static const clap_event_header_t *get(const clap_input_events_t *ev, uint32_t i) { abort(); }
-static bool push(const clap_output_events_t *ev, const clap_event_header_t *e) { abort(); }
-static const void *extension(const clap_host_t *h, const char *id) { return NULL; }
-static void noop(const clap_host_t *h) {}
+static uint32_t size(const clap_input_events_t *ev) { (void)ev; return 0; }
+static const clap_event_header_t *get(const clap_input_events_t *ev, uint32_t i) { (void)ev; (void)i; abort(); }
+static bool push(const clap_output_events_t *ev, const clap_event_header_t *e) { (void)ev; (void)e; abort(); }
+static const void *extension(const clap_host_t *h, const char *id) { (void)h; (void)id; return NULL; }
+static void noop(const clap_host_t *h) { (void)h; }
 static const clap_host_t host = {CLAP_VERSION,
                                  NULL,
                                  "Callback probe",
@@ -33,20 +32,35 @@ static const clap_host_t host = {CLAP_VERSION,
                                  noop,
                                  noop};
 
-static void open_trial(Trial *t, const char *path) {
+static int open_trial(Trial *t, const char *path) {
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
         fprintf(stderr, "%s\n", dlerror());
-        exit(1);
+        return 1;
     }
     t->entry = dlsym(lib, "clap_entry");
-    assert(t->entry && t->entry->init(path));
+    if (!t->entry || !t->entry->init || !t->entry->init(path)) {
+        fprintf(stderr, "Failed to initialize CLAP entry for %s\n", path);
+        return 1;
+    }
     const clap_plugin_factory_t *factory = t->entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
-    assert(factory && factory->get_plugin_count(factory) == 1);
-    t->plugin = factory->create_plugin(factory, &host, factory->get_plugin_descriptor(factory, 0)->id);
+    if (!factory || factory->get_plugin_count(factory) != 1) {
+        fprintf(stderr, "Expected single-plugin CLAP factory for %s\n", path);
+        return 1;
+    }
+    const clap_plugin_descriptor_t *desc = factory->get_plugin_descriptor(factory, 0);
+    if (!desc || !desc->id) {
+        fprintf(stderr, "Missing plugin descriptor for %s\n", path);
+        return 1;
+    }
+    t->plugin = factory->create_plugin(factory, &host, desc->id);
     const clap_plugin_t *p = t->plugin;
-    assert(p && p->init(p) && p->activate(p, 48000, Frames, Frames) && p->start_processing(p));
+    if (!p || !p->init(p) || !p->activate(p, 48000, Frames, Frames) || !p->start_processing(p)) {
+        fprintf(stderr, "Failed to start CLAP plugin lifecycle for %s\n", path);
+        return 1;
+    }
     t->name = path;
+    return 0;
 }
 static uint64_t now(void) {
     struct timespec ts;
@@ -58,12 +72,17 @@ static int compare(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 int main(int argc, char **argv) {
-    assert(argc == Count);
+    if (argc != Count) {
+        fprintf(stderr, "Usage: %s <blood.clap> <vessel.clap> <cplug.clap> <dpf.clap>\n",
+                argc > 0 ? argv[0] : "host");
+        return 1;
+    }
     static Trial trials[Count];
     trials[0].name = "raw";
     Filter state = {0};
-    for (int k = 1; k < Count; k++)
-        open_trial(&trials[k], argv[k]);
+    for (int k = 1; k < Count; k++) {
+        if (open_trial(&trials[k], argv[k]) != 0) return 1;
+    }
     clap_input_events_t events = {NULL, size, get};
     clap_output_events_t emitted = {NULL, push};
     float input[2][Frames];
@@ -97,7 +116,10 @@ int main(int argc, char **argv) {
             else
                 filter(&state, in[0], in[1], out[0], out[1], Frames);
             uint64_t duration = now() - start;
-            assert(status > 0);
+            if (status <= 0) {
+                fprintf(stderr, "Process failed for %s in block %d (status=%d)\n", t->name, b, status);
+                return 1;
+            }
             if (b >= Warmup)
                 t->elapsed[b - Warmup] = duration;
         }

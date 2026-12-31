@@ -26,12 +26,15 @@
 #if defined(BLOOD_CLAP_HAS_CANVAS_GUI)
 #if defined(__APPLE__)
 #include "blood_clap_gui_macos.h"
+extern void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
 #define BLOOD_CLAP_HAS_NATIVE_GUI 1
 #elif defined(_WIN32)
 #include "blood_clap_gui_win32.h"
+extern void blood_clap_gui_win_drop_frame_cache(uint64_t shared_handle);
 #define BLOOD_CLAP_HAS_NATIVE_GUI 1
 #elif defined(__linux__)
 #include "blood_clap_gui_linux.h"
+extern void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle);
 #define BLOOD_CLAP_HAS_NATIVE_GUI 1
 #endif
 #endif
@@ -874,6 +877,7 @@ static void emit_clap_out_events(
 }
 
 static void zero_clap_outputs(const clap_process_t *proc) {
+    if (!proc || !proc->audio_outputs) return;
     for (uint32_t b = 0; b < proc->audio_outputs_count; ++b) {
         const clap_audio_buffer_t *bus = &proc->audio_outputs[b];
         if (!bus->data32) continue;
@@ -1845,6 +1849,15 @@ static void CLAP_ABI plugin_destroy(const clap_plugin_t *pl) {
     }
 #endif
     if (p->handles.shared_handle != 0 || p->handles.audio_handle != 0) {
+#ifdef BLOOD_CLAP_HAS_NATIVE_GUI
+#if defined(__APPLE__)
+        if (p->handles.shared_handle != 0) blood_clap_gui_mac_drop_frame_cache(p->handles.shared_handle);
+#elif defined(_WIN32)
+        if (p->handles.shared_handle != 0) blood_clap_gui_win_drop_frame_cache(p->handles.shared_handle);
+#elif defined(__linux__)
+        if (p->handles.shared_handle != 0) blood_clap_gui_linux_drop_frame_cache(p->handles.shared_handle);
+#endif
+#endif
         blood_inst_lock(p);
         blood_dsp_v1_destroy(&p->handles);
         p->handles.shared_handle = 0;
@@ -2098,7 +2111,8 @@ static int32_t invoke_blood_slice(
 
     int32_t rc = blood_dsp_v1_process(p->handles.audio_handle, &bp);
     if (SHIM_TRAP_CODE() == 0 && rc >= 0 && out_ev_count > 0u) {
-        emit_clap_out_events(proc->out_events, p->out_events_buf, out_ev_count, slice_start);
+        uint32_t n_emit = (out_ev_count > BLOOD_SHIM_MAX_EVENTS) ? BLOOD_SHIM_MAX_EVENTS : out_ev_count;
+        emit_clap_out_events(proc->out_events, p->out_events_buf, n_emit, slice_start);
     }
     return rc;
 }

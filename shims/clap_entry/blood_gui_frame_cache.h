@@ -13,6 +13,7 @@
 #ifndef BLOOD_GUI_FRAME_CACHE_H
 #define BLOOD_GUI_FRAME_CACHE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,21 +32,21 @@ typedef struct {
 static BloodGuiFrameCacheSlot g_blood_gui_frame_cache[BLOOD_GUI_FRAME_CACHE_SLOTS];
 static uint64_t               g_blood_gui_frame_cache_stamp;
 
-static void blood_gui_frame_cache_clear(BloodGuiFrameCacheSlot *sl) {
+static inline void blood_gui_frame_cache_clear(BloodGuiFrameCacheSlot *sl) {
     free(sl->cmds);
     free(sl->segs);
     free(sl->text);
     memset(sl, 0, sizeof(*sl));
 }
 
-static void *blood_gui_frame_cache_copy(const void *src, size_t n) {
+static inline void *blood_gui_frame_cache_copy(const void *src, size_t n) {
     void *d = malloc(n > 0u ? n : 1u);
     if (d && n > 0u) memcpy(d, src, n);
     return d;
 }
 
 /* A closing editor that has a frame calls this before it frees its buffers. */
-static void blood_gui_frame_cache_put(
+static inline void blood_gui_frame_cache_put(
     uint64_t shared_handle,
     const BloodDrawCmdV1 *cmds, uint32_t cmds_len,
     const BloodPathSegV1 *segs, uint32_t segs_len,
@@ -74,7 +75,7 @@ static void blood_gui_frame_cache_put(
 
 /* A new editor calls this once its buffers exist. Returns true when it filled them; the entry is
  * used once. */
-static bool blood_gui_frame_cache_take(
+static inline bool blood_gui_frame_cache_take(
     uint64_t shared_handle,
     BloodDrawCmdV1 *cmds, uint32_t cmds_cap, uint32_t *cmds_len,
     BloodPathSegV1 *segs, uint32_t segs_cap, uint32_t *segs_len,
@@ -97,6 +98,17 @@ static bool blood_gui_frame_cache_take(
         return fits;
     }
     return false;
+}
+
+/* A destroyed plugin instance calls this so its cached frame is freed and never inherited by a
+ * recycled handle. */
+static inline void blood_gui_frame_cache_drop(uint64_t shared_handle) {
+    if (shared_handle == 0u) return;
+    for (uint32_t i = 0u; i < BLOOD_GUI_FRAME_CACHE_SLOTS; ++i) {
+        if (g_blood_gui_frame_cache[i].shared_handle == shared_handle) {
+            blood_gui_frame_cache_clear(&g_blood_gui_frame_cache[i]);
+        }
+    }
 }
 
 #endif /* BLOOD_GUI_FRAME_CACHE_H */

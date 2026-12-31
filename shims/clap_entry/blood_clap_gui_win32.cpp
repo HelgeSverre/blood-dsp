@@ -79,11 +79,15 @@ struct BloodClapGuiWin {
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     BloodWinFileInput       file_in;
 #endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    BloodWinExportState     export_state;
+#endif
 };
 
 static std::atomic<uint32_t> g_win_cls_seq{0u};
 static wchar_t g_win_cls_name[64] = {0};
 static bool g_win_cls_registered = false;
+static SRWLOCK g_win_frame_cache_lock = SRWLOCK_INIT;
 
 static inline void gui_lock(BloodClapGuiWin *g) {
     BLOOD_RT_THREAD_ENTER();
@@ -440,11 +444,14 @@ static void gui_run_file_dialog(BloodClapGuiWin *g, HWND hwnd) {
 #ifdef BLOOD_PLUGIN_EXPORT
 /* Once per frame: clipboard text goes out at once, a file is posted to the save dialog. */
 static void gui_poll_export(BloodClapGuiWin *g, HWND hwnd) {
+    if (g->export_state.dialog_up) return;
     BloodUiExport ex;
     gui_lock(g);
     int req = blood_ui_export_poll(g->shared_handle, &ex);
     gui_unlock(g);
-    if (req == 1) blood_win_export_perform(&ex, hwnd);
+    if (req == 1 && blood_win_export_perform(&ex, hwnd)) {
+        g->export_state.dialog_up = true;
+    }
 }
 #endif
 
@@ -452,9 +459,17 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
     BloodClapGuiWin *g = reinterpret_cast<BloodClapGuiWin *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 #ifdef BLOOD_PLUGIN_EXPORT
     if (msg == BLOOD_WM_EXPORT_SAVE) {
-        /* Carries its own data and runs a modal loop: nothing below may touch `g` afterwards. */
+        /* Carries its own data and runs a modal loop: hold `alive` across the dialog so we only
+         * clear `export_state.dialog_up` when the editor still exists. */
+        BloodWinExportAlive *alive = g ? g->export_state.alive : nullptr;
+        if (alive) alive->refs++;
         std::wstring title = g ? blood_win_utf8_to_wide(g->plugin_name) : std::wstring();
         blood_win_export_run_save(hwnd, lParam, title.c_str());
+        if (alive) {
+            bool live = alive->alive;
+            if (--alive->refs == 0) delete alive;
+            if (live) g->export_state.dialog_up = false;
+        }
         return 0;
     }
 #endif
@@ -759,10 +774,14 @@ BloodClapGuiWin *blood_clap_gui_win_create_ex(
     g->cmds = static_cast<BloodDrawCmdV1 *>(std::calloc(WIN_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1)));
     g->segs = static_cast<BloodPathSegV1 *>(std::calloc(WIN_GUI_MAX_SEGS, sizeof(BloodPathSegV1)));
     g->text = static_cast<uint8_t *>(std::calloc(WIN_GUI_MAX_TEXT, 1));
-    blood_gui_frame_cache_take(g->shared_handle,
-        g->cmds, WIN_GUI_MAX_CMDS, &g->cmds_len,
-        g->segs, WIN_GUI_MAX_SEGS, &g->segs_len,
-        g->text, WIN_GUI_MAX_TEXT, &g->text_len);
+    AcquireSRWLockExclusive(&g_win_frame_cache_lock);
+    if (blood_gui_frame_cache_take(g->shared_handle,
+            g->cmds, WIN_GUI_MAX_CMDS, &g->cmds_len,
+            g->segs, WIN_GUI_MAX_SEGS, &g->segs_len,
+            g->text, WIN_GUI_MAX_TEXT, &g->text_len)) {
+        g->has_frame = true;
+    }
+    ReleaseSRWLockExclusive(&g_win_frame_cache_lock);
 #ifdef BLOOD_PLUGIN_HW_MIDI
     g->hw_midi = blood_midi_hw_win_create(g->plugin_name);
     g->last_hw_tick_ms = GetTickCount64();
@@ -781,6 +800,12 @@ void blood_clap_gui_win_set_context_menu_cb(
     g->ctx_menu_user_data = user_data;
 }
 
+extern "C" void blood_clap_gui_win_drop_frame_cache(uint64_t shared_handle) {
+    AcquireSRWLockExclusive(&g_win_frame_cache_lock);
+    blood_gui_frame_cache_drop(shared_handle);
+    ReleaseSRWLockExclusive(&g_win_frame_cache_lock);
+}
+
 void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
     if (!g) return;
     gui_end_all_gestures(g);
@@ -791,6 +816,9 @@ void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
     }
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     blood_win_file_detach(&g->file_in, g->hwnd);
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    blood_win_export_detach(&g->export_state, g->hwnd);
 #endif
     if (g->hwnd) {
         KillTimer(g->hwnd, WIN_GUI_TIMER_ID);
@@ -807,7 +835,9 @@ void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
     std::free(g->pre_param_vals);
     std::free(g->post_param_vals);
     std::free(g->active_gestures);
+    AcquireSRWLockExclusive(&g_win_frame_cache_lock);
     blood_gui_frame_cache_put(g->shared_handle, g->cmds, g->cmds_len, g->segs, g->segs_len, g->text, g->text_len);
+    ReleaseSRWLockExclusive(&g_win_frame_cache_lock);
     std::free(g->cmds);
     std::free(g->segs);
     std::free(g->text);
@@ -867,6 +897,9 @@ bool blood_clap_gui_win_set_parent(BloodClapGuiWin *g, void *parent_hwnd) {
     SetWindowLongPtrW(g->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(g));
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     blood_win_file_attach(&g->file_in, g->hwnd, gui_deliver_hdrop, g);
+#endif
+#ifdef BLOOD_PLUGIN_EXPORT
+    blood_win_export_attach(&g->export_state);
 #endif
     SetTimer(g->hwnd, WIN_GUI_TIMER_ID, 16u, nullptr);
     gui_rebuild_frame(g);

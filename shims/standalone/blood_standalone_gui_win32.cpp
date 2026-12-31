@@ -190,8 +190,8 @@ static void ma_data_cb(ma_device *dev, void *pOut, const void *pIn, ma_uint32 fr
     in_bus.channel_count = (ctx->audio_in_ch > 0u) ? 2u : 0u;
     in_bus.sample_bits = 32u;
     BloodAudioBusPtrsV1 out_bus{};
-    out_bus.out_f32 = out_chs;
-    out_bus.channel_count = 2u;
+    out_bus.out_f32 = (ctx->audio_out_ch > 0u) ? out_chs : nullptr;
+    out_bus.channel_count = (ctx->audio_out_ch > 0u) ? 2u : 0u;
     out_bus.sample_bits = 32u;
     BloodEventV1 out_evs[64];
     uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
@@ -208,9 +208,9 @@ static void ma_data_cb(ma_device *dev, void *pOut, const void *pIn, ma_uint32 fr
     proc.frames_count = n;
     proc.transport = &tr;
     proc.audio_input_count = (ctx->audio_in_ch > 0u) ? 1u : 0u;
-    proc.audio_output_count = 1u;
+    proc.audio_output_count = (ctx->audio_out_ch > 0u) ? 1u : 0u;
     proc.audio_inputs = (ctx->audio_in_ch > 0u) ? &in_bus : nullptr;
-    proc.audio_outputs = &out_bus;
+    proc.audio_outputs = (ctx->audio_out_ch > 0u) ? &out_bus : nullptr;
     proc.in_events = (ev_count > 0u) ? evs : nullptr;
     proc.in_event_count = ev_count;
     proc.out_event_cap = 64u;
