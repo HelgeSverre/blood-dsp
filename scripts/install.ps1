@@ -50,20 +50,24 @@ if (-not $bloodExe) {
     throw "Blood compiler ('blood.exe' 0.0.26) not found in PATH. Install Blood first: https://github.com/anomalyco/blood"
 }
 
-# Auto-discover clang.exe (required by Blood 0.0.26 for BLOOD_CC on Windows) and git.exe
+# Auto-discover clang.exe (required by Blood 0.0.26 for BLOOD_CC on Windows) and git.exe.
+# Prefer official LLVM (includes wasm32 backend) ahead of VS Build Tools' bundled clang.exe.
 if (-not $env:BLOOD_CC) {
-    $clangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
-    if ($clangCmd) {
-        $env:BLOOD_CC = $clangCmd.Source
+    if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+        $env:BLOOD_CC = "C:\Program Files\LLVM\bin\clang.exe"
     } else {
-        foreach ($cand in @(
-            "C:\Program Files\LLVM\bin\clang.exe",
-            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clang.exe",
-            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
-            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\clang.exe",
-            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clang.exe"
-        )) {
-            if (Test-Path $cand) { $env:BLOOD_CC = $cand; break }
+        $clangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+        if ($clangCmd) {
+            $env:BLOOD_CC = $clangCmd.Source
+        } else {
+            foreach ($cand in @(
+                "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clang.exe",
+                "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+                "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\clang.exe",
+                "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clang.exe"
+            )) {
+                if (Test-Path $cand) { $env:BLOOD_CC = $cand; break }
+            }
         }
     }
 }
