@@ -164,6 +164,8 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     const latency = typeof ex.blood_dsp_v1_latency_samples === "function"
       ? ex.blood_dsp_v1_latency_samples(this._sharedHandle)
       : 0;
+    this._hasLatency = typeof ex.blood_dsp_v1_latency_samples === "function";
+    this._lastLatency = latency >>> 0;
     this.port.postMessage({
       type: "ready",
       transport: this._sabI32 ? "sab" : "messageport",
@@ -437,6 +439,17 @@ class BloodDspWorkletProcessor extends AudioWorkletProcessor {
     }
 
     // Publish lightweight RT telemetry (playhead step / voice lamps / peak meters / rtBlob) (~60 Hz)
+    // Latency changed while running (a look-ahead switch, for example). This instance's shared
+    // handle is only ever used on this thread, so one read per block is safe; a message is posted
+    // only when the value differs.
+    if (this._hasLatency) {
+      const lat = ex.blood_dsp_v1_latency_samples(this._sharedHandle) >>> 0;
+      if (lat !== this._lastLatency) {
+        this._lastLatency = lat;
+        this.port.postMessage({ type: "latency", latencySamples: lat });
+      }
+    }
+
     if (this._hasRtStatus || this._hasRtBlob) {
       const fire = this._rtTickDiv === 0;
       this._rtTickDiv = (this._rtTickDiv + 1) % 6;

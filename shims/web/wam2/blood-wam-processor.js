@@ -141,6 +141,10 @@ class BloodWamProcessor extends BaseProcessor {
       wamEnv.addWam(this);
     }
 
+    // The main-thread node answers getCompensationDelay() from what is posted here.
+    this._lastLatency = this.getCompensationDelay();
+    this.port.postMessage({ type: "latency", samples: this._lastLatency });
+
     this.port.onmessage = (e) => {
       const msg = e.data;
       if (!msg || typeof msg !== "object") return;
@@ -380,6 +384,15 @@ class BloodWamProcessor extends BaseProcessor {
     }
 
     if (ex.memory.buffer !== this._cachedBuf) this._refreshViews(ex.memory.buffer);
+
+    // Latency changed while running: tell the main-thread node, which updates
+    // getCompensationDelay() and raises `wam-info`. The shared handle of this instance is only
+    // used on this thread, so one read per block is safe; a message goes out only on a change.
+    const lat = this.getCompensationDelay();
+    if (lat !== this._lastLatency) {
+      this._lastLatency = lat;
+      this.port.postMessage({ type: "latency", samples: lat });
+    }
 
     if (this._outViews.length > 0 && outputs) {
       for (let b = 0; b < Math.min(this._outViews.length, outputs.length); b++) {

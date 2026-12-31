@@ -200,6 +200,8 @@ export async function createBloodPluginNode(audioCtx, config) {
   const faultListeners = new Set();
   const rtStatusListeners = new Set();
   const rtBlobListeners = new Set();
+  const latencyListeners = new Set();
+  let latencySamples = 0;
 
   let latestRtBlob = null;
   let latestRtBlobDirty = false;
@@ -277,8 +279,13 @@ export async function createBloodPluginNode(audioCtx, config) {
     node.port.onmessage = (e) => {
       const msg = e.data;
       if (!msg) return;
-      if (msg.type === "ready") resolve(msg);
-      else if (msg.type === "midiOut") {
+      if (msg.type === "ready") {
+        latencySamples = msg.latencySamples >>> 0;
+        resolve(msg);
+      } else if (msg.type === "latency") {
+        latencySamples = msg.latencySamples >>> 0;
+        for (const fn of latencyListeners) fn(latencySamples);
+      } else if (msg.type === "midiOut") {
         for (const fn of midiListeners) fn(msg.events, { frame: msg.frame, sampleRate: msg.sampleRate });
       } else if (msg.type === "rtStatus") {
         for (const fn of rtStatusListeners) fn(msg.status, msg.hits);
@@ -380,6 +387,7 @@ export async function createBloodPluginNode(audioCtx, config) {
       midiListeners.clear();
       faultListeners.clear();
       rtStatusListeners.clear();
+      latencyListeners.clear();
       rtBlobListeners.clear();
       latestRtBlob = null;
       for (const done of fileWaiters.values()) done(false);
@@ -392,6 +400,13 @@ export async function createBloodPluginNode(audioCtx, config) {
     onRtStatus(fn) {
       rtStatusListeners.add(fn);
       return () => rtStatusListeners.delete(fn);
+    },
+    /** The plugin's current latency in samples (kept up to date while it runs). */
+    get latencySamples() { return latencySamples; },
+    /** Calls `fn(samples)` whenever the plugin's latency changes while running. Returns an unsubscribe function. */
+    onLatency(fn) {
+      latencyListeners.add(fn);
+      return () => latencyListeners.delete(fn);
     },
     onRtBlob(fn) {
       rtBlobListeners.add(fn);
