@@ -274,6 +274,7 @@ test "gen_entry_synthetic_gui_synth_sparse_params" {
         assert entry_txt.contains("acme.neon_synth.create_pair()")
         assert entry_txt.contains("a.prepare(sample_rate)")
         assert entry_txt.contains("a.set_render_mode(mode)")
+        assert entry_txt.contains("if (tr.flags & ((1u32 << 0u32) | (1u32 << 1u32))) != 0u32 {")
         assert entry_txt.contains("a.set_transport(tempo, playing, tr.song_pos_beats)")
         assert entry_txt.contains("a.begin_block(proc.frames_count)")
         assert entry_txt.contains("let (y0, y1) = a.render_stereo()")
@@ -770,20 +771,26 @@ test "gen_entry_midi_thru_copies_input_events_to_the_output_in_place" {
         }
         assert info.midi_thru && info.audio_has_on_sysex && info.audio_has_on_thru_drop
         assert !info.audio_has_pop_midi_out
-        // The event is pushed as it came, before any hook runs, and a full output list is reported.
+        // The event is pushed as it came, before any hook runs, and a full output list is reported
+        // only for event kinds that invoke an observation hook (so `seen - thru_dropped` stays accurate).
         assert txt.contains("if acme.mon.MIDI_THRU && (ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_CHOKE || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_EXPR || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI2_UMP) {")
-        assert txt.contains("if !push_out_event(proc, ev) { a.on_thru_drop() }")
+        assert txt.contains("if !push_out_event(proc, ev) && ev.kind != blood_dsp_cabi.abi.BLOOD_EVT_NOTE_EXPR && ev.kind != blood_dsp_cabi.abi.BLOOD_EVT_MIDI2_UMP { a.on_thru_drop() }")
         let thru_at = txt.find("if acme.mon.MIDI_THRU") ?? 0u64
         let param_at = txt.find("if ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_PARAM_VALUE {") ?? 0u64
         assert thru_at > 0u64 && thru_at < param_at
         // A note off reaches `on_midi1` with its release velocity.
         assert txt.contains("a.on_midi1(ev.sample_offset, 0x80u8 | ch, key, rel7)")
-        // SysEx: copied into the plugin's own buffer (no allocation), then forwarded through the arena.
+        // SysEx: copied into the plugin's own buffer (no allocation), then forwarded through the arena
+        // only when MIDI_THRU is true and sysex_size > 0, counting drops when the arena is null.
         assert txt.contains("let keep = if ev.sysex_size.to_u64() < a.sysex_in.len() { ev.sysex_size.to_u64() } else { a.sysex_in.len() }")
         assert txt.contains("a.on_sysex(ev.sample_offset, ev.sysex_size)")
+        assert txt.contains("if acme.mon.MIDI_THRU && !std.ffi.Ptr.is_null(ev.sysex_ptr) && ev.sysex_size > 0u32 {")
+        assert txt.contains("if !std.ffi.MutPtr.is_null(proc.out_sysex_arena) && !std.ffi.MutPtr.is_null(proc.out_sysex_used) {")
         let obs_at = txt.find("a.on_sysex(ev.sample_offset, ev.sysex_size)") ?? 0u64
         let fwd_at = txt.find("if push_out_event(proc, sx_ev) {") ?? 0u64
         assert obs_at > 0u64 && fwd_at > obs_at
+        let null_arena_at = txt.find("} else {\n                if !std.ffi.MutPtr.is_null(proc.out_dropped_events) {") ?? 0u64
+        assert null_arena_at > fwd_at
         // Nothing is queued in the plugin, so nothing is flushed after the block.
         assert !txt.contains("a.pop_midi_out()")
 
@@ -818,6 +825,8 @@ test "gen_entry_export_slot_becomes_two_exports_and_the_manifest_switches_hosts_
         assert info.shared_exports_field
         assert txt.contains("@export(\"blood_dsp_v1_gui_peek_export\")")
         assert txt.contains("@export(\"blood_dsp_v1_gui_take_export\")")
+        // Zero-alloc discard path when host passes null pointers and zero capacities.
+        assert txt.contains("if name_cap == 0u32 && cap == 0u32 && std.ffi.MutPtr.is_null(name_dst) && std.ffi.MutPtr.is_null(dst) {")
         // Too small a buffer leaves the export in place.
         assert txt.contains("if nn > name_cap.to_u64() || n > cap.to_u64() { return blood_dsp_cabi.abi.BLOOD_ERR_OVERFLOW }")
         assert txt.contains("s.exports.clear()")
@@ -857,6 +866,57 @@ test "gen_entry_export_slot_becomes_two_exports_and_the_manifest_switches_hosts_
         }
         assert !hdr2_txt.is_empty() && !hdr2_txt.contains("BLOOD_PLUGIN_EXPORT")
 
+        // 4. Multi-plugin suite manifests union `editor_export` and `file_types` across all plugins.
+        let suite_manifest = path_join(tmp, "suite.json")
+        let suite_json = "{\n  \"plugins\": [\n    {\"id\": \"com.acme.s1\", \"name\": \"S1\", \"file_types\": [\"wav\"], \"params\": []},\n    {\"id\": \"com.acme.s2\", \"name\": \"S2\", \"editor_export\": true, \"file_types\": [\"wav\", \"mid\"], \"params\": []}\n  ]\n}\n"
+        let sw_ok = try { write_text_mode(suite_manifest, suite_json, 420u32)?; true } catch { std.sys.IoError { .. } => false }
+        assert sw_ok
+        let hdr3 = path_join(tmp, "suite_assets.h")
+        let emit3_ok = try { emit_plugin_assets_header(hdr3, suite_manifest)?; true } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed => false
+        }
+        assert emit3_ok
+        let hdr3_txt = try { std.sys.Fs.read_text(hdr3)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        assert hdr3_txt.contains("#define BLOOD_PLUGIN_EXPORT 1")
+        assert hdr3_txt.contains("#define BLOOD_PLUGIN_FILE_INPUT 1")
+        assert hdr3_txt.contains("#define BLOOD_PLUGIN_FILE_TYPES \"wav,mid\"")
+
         test_cleanup_dir(tmp)
+    }
+}
+
+test "gen_entry_all_auto_generated_entries_are_up_to_date" {
+    provide { std.sys.Host } {
+        let sdk = resolve_sdk_root()
+        let names: [str; 7] = [
+            "biopsy",
+            "bloodwork",
+            "file_probe",
+            "post",
+            "relapse",
+            "tourniquet",
+            "vitriol",
+        ]
+        let i = 0u64
+        while i < 7u64 {
+            let nm = names[i]
+            let pdir = path_join(path_join(sdk, "examples"), nm)
+            let mp = path_join(pdir, "plugin.json")
+            if is_file(mp) {
+                let odir = path_join(path_join(sdk, "examples"), "${nm}_entry")
+                let check_args: [str; 7] = [
+                    "--manifest", mp,
+                    "--plugin-dir", pdir,
+                    "--out-dir", odir,
+                    "--check",
+                ]
+                assert cmd_gen_entry(check_args) == 0i32
+            }
+            i = i + 1u64
+        }
     }
 }

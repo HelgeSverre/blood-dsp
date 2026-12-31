@@ -1826,11 +1826,12 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
     }
     if info.midi_thru {
         // MIDI thru: the event goes to the output as it came (kind, offset, note id, velocity as a
-        // float, port), before the plugin's hooks see it. Order in = order out. Note chokes, note
-        // expressions and MIDI 2.0 packets have no hook, and pass all the same.
+        // float, port), before the plugin's hooks see it. Order in = order out. Note expressions
+        // and MIDI 2.0 packets have no observation hook, so they pass through without calling
+        // `on_thru_drop` (which would otherwise make `seen - thru_dropped` under-count).
         ge_ln(mut b, "    if ${info.plugin_ns}.MIDI_THRU && (ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_ON || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_OFF || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI1 || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_CHOKE || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_NOTE_EXPR || ev.kind == blood_dsp_cabi.abi.BLOOD_EVT_MIDI2_UMP) {")
         if info.audio_has_on_thru_drop {
-            ge_ln(mut b, "        if !push_out_event(proc, ev) { a.on_thru_drop() }")
+            ge_ln(mut b, "        if !push_out_event(proc, ev) && ev.kind != blood_dsp_cabi.abi.BLOOD_EVT_NOTE_EXPR && ev.kind != blood_dsp_cabi.abi.BLOOD_EVT_MIDI2_UMP { a.on_thru_drop() }")
         } else {
             ge_ln(mut b, "        let _ = push_out_event(proc, ev)")
         }
@@ -1969,46 +1970,55 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
         }
     }
     if need_out_events {
-        ge_ln(mut b, "        if !std.ffi.MutPtr.is_null(proc.out_sysex_arena)")
-        ge_ln(mut b, "            && !std.ffi.MutPtr.is_null(proc.out_sysex_used)")
-        ge_ln(mut b, "            && !std.ffi.Ptr.is_null(ev.sysex_ptr)")
-        ge_ln(mut b, "        {")
-        ge_ln(mut b, "            let used = std.ffi.MutPtr.read(proc.out_sysex_used)")
-        ge_ln(mut b, "            let sz = ev.sysex_size")
-        ge_ln(mut b, "            if sz <= proc.out_sysex_cap && used <= proc.out_sysex_cap - sz {")
-        ge_ln(mut b, "                let b = 0u64")
-        ge_ln(mut b, "                let sz64 = sz.to_u64()")
-        ge_ln(mut b, "                let base_off = used.to_u64()")
-        ge_ln(mut b, "                while b < sz64 {")
-        ge_ln(mut b, "                    std.ffi.MutPtr.write_at(proc.out_sysex_arena, base_off + b, std.ffi.Ptr.read_at(ev.sysex_ptr, b))")
-        ge_ln(mut b, "                    b = b + 1u64")
-        ge_ln(mut b, "                }")
-        ge_ln(mut b, "                let out_ptr = std.ffi.Ptr.as_const(std.ffi.MutPtr.add(proc.out_sysex_arena, base_off))")
-        ge_ln(mut b, "                let sx_ev = blood_dsp_cabi.abi.BloodEventV1 {")
-        ge_ln(mut b, "                    kind: blood_dsp_cabi.abi.BLOOD_EVT_MIDI_SYSEX")
-        ge_ln(mut b, "                    sample_offset: ev.sample_offset")
-        ge_ln(mut b, "                    flags: ev.flags")
-        ge_ln(mut b, "                    target_id: 0u32")
-        ge_ln(mut b, "                    note_id: -1i32")
-        ge_ln(mut b, "                    port_index: ev.port_index")
-        ge_ln(mut b, "                    channel: -1i16")
-        ge_ln(mut b, "                    key: -1i16")
-        ge_ln(mut b, "                    ump_word_count: 0u16")
-        ge_ln(mut b, "                    sysex_size: sz")
-        ge_ln(mut b, "                    ramp_frames: 0u32")
-        ge_ln(mut b, "                    value: 0.0")
-        ge_ln(mut b, "                    value2: 0.0")
-        ge_ln(mut b, "                    midi_bytes: [0u8; 4]")
-        ge_ln(mut b, "                    ump_words: [0u32; 4]")
-        ge_ln(mut b, "                    sysex_ptr: out_ptr")
-        ge_ln(mut b, "                }")
-        let sx_hook = info.midi_thru && info.audio_has_on_thru_drop
-        ge_ln(mut b, "                if push_out_event(proc, sx_ev) {")
-        ge_ln(mut b, "                    std.ffi.MutPtr.write(proc.out_sysex_used, used + sz)")
-        if sx_hook {
-            ge_ln(mut b, "                } else {")
-            ge_ln(mut b, "                    a.on_thru_drop()")
+        let sx_guard = if info.midi_thru {
+            "${info.plugin_ns}.MIDI_THRU && !std.ffi.Ptr.is_null(ev.sysex_ptr) && ev.sysex_size > 0u32"
+        } else {
+            "!std.ffi.Ptr.is_null(ev.sysex_ptr) && ev.sysex_size > 0u32"
         }
+        let sx_hook = info.midi_thru && info.audio_has_on_thru_drop
+        ge_ln(mut b, "        if ${sx_guard} {")
+        ge_ln(mut b, "            if !std.ffi.MutPtr.is_null(proc.out_sysex_arena) && !std.ffi.MutPtr.is_null(proc.out_sysex_used) {")
+        ge_ln(mut b, "                let used = std.ffi.MutPtr.read(proc.out_sysex_used)")
+        ge_ln(mut b, "                let sz = ev.sysex_size")
+        ge_ln(mut b, "                if sz <= proc.out_sysex_cap && used <= proc.out_sysex_cap - sz {")
+        ge_ln(mut b, "                    let b = 0u64")
+        ge_ln(mut b, "                    let sz64 = sz.to_u64()")
+        ge_ln(mut b, "                    let base_off = used.to_u64()")
+        ge_ln(mut b, "                    while b < sz64 {")
+        ge_ln(mut b, "                        std.ffi.MutPtr.write_at(proc.out_sysex_arena, base_off + b, std.ffi.Ptr.read_at(ev.sysex_ptr, b))")
+        ge_ln(mut b, "                        b = b + 1u64")
+        ge_ln(mut b, "                    }")
+        ge_ln(mut b, "                    let out_ptr = std.ffi.Ptr.as_const(std.ffi.MutPtr.add(proc.out_sysex_arena, base_off))")
+        ge_ln(mut b, "                    let sx_ev = blood_dsp_cabi.abi.BloodEventV1 {")
+        ge_ln(mut b, "                        kind: blood_dsp_cabi.abi.BLOOD_EVT_MIDI_SYSEX")
+        ge_ln(mut b, "                        sample_offset: ev.sample_offset")
+        ge_ln(mut b, "                        flags: ev.flags")
+        ge_ln(mut b, "                        target_id: 0u32")
+        ge_ln(mut b, "                        note_id: -1i32")
+        ge_ln(mut b, "                        port_index: ev.port_index")
+        ge_ln(mut b, "                        channel: -1i16")
+        ge_ln(mut b, "                        key: -1i16")
+        ge_ln(mut b, "                        ump_word_count: 0u16")
+        ge_ln(mut b, "                        sysex_size: sz")
+        ge_ln(mut b, "                        ramp_frames: 0u32")
+        ge_ln(mut b, "                        value: 0.0")
+        ge_ln(mut b, "                        value2: 0.0")
+        ge_ln(mut b, "                        midi_bytes: [0u8; 4]")
+        ge_ln(mut b, "                        ump_words: [0u32; 4]")
+        ge_ln(mut b, "                        sysex_ptr: out_ptr")
+        ge_ln(mut b, "                    }")
+        ge_ln(mut b, "                    if push_out_event(proc, sx_ev) {")
+        ge_ln(mut b, "                        std.ffi.MutPtr.write(proc.out_sysex_used, used + sz)")
+        if sx_hook {
+            ge_ln(mut b, "                    } else {")
+            ge_ln(mut b, "                        a.on_thru_drop()")
+        }
+        ge_ln(mut b, "                    }")
+        ge_ln(mut b, "                } else {")
+        ge_ln(mut b, "                    if !std.ffi.MutPtr.is_null(proc.out_dropped_events) {")
+        ge_ln(mut b, "                        std.ffi.MutPtr.write(proc.out_dropped_events, std.ffi.MutPtr.read(proc.out_dropped_events) + 1u32)")
+        ge_ln(mut b, "                    }")
+        if sx_hook { ge_ln(mut b, "                    a.on_thru_drop()") }
         ge_ln(mut b, "                }")
         ge_ln(mut b, "            } else {")
         ge_ln(mut b, "                if !std.ffi.MutPtr.is_null(proc.out_dropped_events) {")
@@ -2016,11 +2026,6 @@ priv fn ge_render_sync_and_rt_helpers(mut b: std.bytes.Bytes, info: view PluginI
         ge_ln(mut b, "                }")
         if sx_hook { ge_ln(mut b, "                a.on_thru_drop()") }
         ge_ln(mut b, "            }")
-        if sx_hook {
-            // A host without a SysEx arena cannot take the message at all.
-            ge_ln(mut b, "        } else {")
-            ge_ln(mut b, "            a.on_thru_drop()")
-        }
         ge_ln(mut b, "        }")
     }
 
@@ -2055,9 +2060,11 @@ priv fn ge_render_process_body(mut b: std.bytes.Bytes, info: view PluginInspecti
     if info.audio_has_set_transport {
         ge_ln(mut b, "            if !std.ffi.Ptr.is_null(proc.transport) {")
         ge_ln(mut b, "                let tr = std.ffi.Ptr.read(proc.transport)")
-        ge_ln(mut b, "                let playing = (tr.flags & (1u32 << 4u32)) != 0u32")
-        ge_ln(mut b, "                let tempo = if (tr.flags & 1u32) != 0u32 && tr.tempo_bpm > 1.0 { tr.tempo_bpm } else { 120.0 }")
-        ge_ln(mut b, "                a.set_transport(tempo, playing, tr.song_pos_beats)")
+        ge_ln(mut b, "                if (tr.flags & ((1u32 << 0u32) | (1u32 << 1u32))) != 0u32 {")
+        ge_ln(mut b, "                    let playing = (tr.flags & (1u32 << 4u32)) != 0u32")
+        ge_ln(mut b, "                    let tempo = if (tr.flags & 1u32) != 0u32 && tr.tempo_bpm > 1.0 { tr.tempo_bpm } else { 120.0 }")
+        ge_ln(mut b, "                    a.set_transport(tempo, playing, tr.song_pos_beats)")
+        ge_ln(mut b, "                }")
         ge_ln(mut b, "            }")
     }
     if info.audio_has_begin_block {
@@ -2595,6 +2602,12 @@ priv fn ge_render_gui_exports(mut b: std.bytes.Bytes, info: view PluginInspectio
         ge_ln(mut b, ") -> i32 {")
         ge_ln(mut b, "    match std.hot.try_with_box_mut<${info.shared_fq}, i32>(shared_handle, { mut s =>")
         ge_ln(mut b, "        if !s.exports.pending() { return 0i32 }")
+        ge_ln(mut b, "        provide { std.Unsafe } {")
+        ge_ln(mut b, "            if name_cap == 0u32 && cap == 0u32 && std.ffi.MutPtr.is_null(name_dst) && std.ffi.MutPtr.is_null(dst) {")
+        ge_ln(mut b, "                s.exports.clear()")
+        ge_ln(mut b, "                return 0i32")
+        ge_ln(mut b, "            }")
+        ge_ln(mut b, "        }")
         ge_ln(mut b, "        let nn = s.exports.name.len()")
         ge_ln(mut b, "        let n = s.exports.bytes.len()")
         ge_ln(mut b, "        if nn > name_cap.to_u64() || n > cap.to_u64() { return blood_dsp_cabi.abi.BLOOD_ERR_OVERFLOW }")

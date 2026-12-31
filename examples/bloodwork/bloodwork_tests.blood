@@ -1044,3 +1044,217 @@ test "bloodwork_status_word_layout_fits" {
     let _ = l.flag()
     assert l.ok()
 }
+
+test "bloodwork_transport_framing_sanitizes_negative_zero_negative_bpm_and_negative_nan" {
+    let (sh, au) = pair()
+    let neg_zero = std.f64.from_bits(0x8000000000000000u64)
+    let neg_nan = std.f64.from_bits(0xFFF8000000000090u64)
+
+    // -0.0 beats and negative BPM must never set bit 63 on payload words or inject bogus MIDI.
+    au.set_transport(-120.0, true, neg_zero)
+    au.tick_midi(128u32)
+    sh.pull()
+    assert sh.cap.m.len == 0u64
+    assert sh.cap.m.host_known && sh.cap.m.host_playing
+    assert sh.cap.m.host_bpm == 120.0 && sh.cap.m.host_beats == 0.0
+
+    // Negative NaN (whose low byte 0x90 and bit 63 would spoof a Note On head) is sanitized.
+    au.set_transport(neg_nan, false, neg_nan)
+    au.tick_midi(128u32)
+    sh.pull()
+    assert sh.cap.m.len == 0u64
+    assert sh.cap.m.host_known && !sh.cap.m.host_playing
+    assert sh.cap.m.host_bpm == 120.0 && sh.cap.m.host_beats == 0.0
+
+    // Defense in depth: flush_marker itself sanitizes and masks bit 63 even if state was corrupted.
+    au.t.bpm = neg_nan
+    au.t.beats = neg_zero
+    au.t.sample_rate = neg_nan
+    au.t.marker_due = true
+    au.tick_midi(128u32)
+    sh.pull()
+    assert sh.cap.m.len == 0u64
+    assert sh.cap.m.sample_rate == 48000.0 && sh.cap.m.host_bpm == 120.0 && sh.cap.m.host_beats == 0.0
+
+    // Valid negative pre-roll and subsequent MIDI still decode cleanly.
+    au.t.sample_rate = 48000.0
+    au.set_transport(135.0, false, -2.5)
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.tick_midi(128u32)
+    sh.pull()
+    assert sh.cap.m.len == 1u64
+    assert sh.cap.m.host_bpm == 135.0 && near(sh.cap.m.host_beats, -2.5, 0.0001)
+    assert entry(sh, 1u32).status == 0x90u8 && entry(sh, 1u32).d1 == 60u8
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_smf_appends_trailing_f7_for_delimiter_stripped_sysex" {
+    let (sh, au) = pair()
+    // Host stripped both F0 and F7 delimiters.
+    let stripped: [u8] = [0x41u8, 0x10u8, 0x42u8, 0x12u8]
+    send_sysex(mut au, 0u32, stripped)
+    au.tick_midi(64u32)
+    sh.pull()
+    assert sh.cap.m.len == 1u64
+    let e = entry(sh, 1u32)
+    assert e.kind == bloodwork.decode.K_SYSEX && e.b == 6i32
+
+    let file = bloodwork.smf.build(sh.cap.m)
+    assert file.events == 1u32 && file.cut_sysex == 0u32
+    // Expected SMF tail: delta 0, 0xF0, VLQ 5 (4 body bytes + 0xF7), body, 0xF7, end-of-track.
+    let want_tail: [u8] = [0x00u8, 0xF0u8, 0x05u8, 0x41u8, 0x10u8, 0x42u8, 0x12u8, 0xF7u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8]
+    let b = file.bytes.view_of()
+    assert b.len() >= want_tail.len()
+    let off = b.len() - want_tail.len()
+    let i = 0u64
+    while i < want_tail.len() {
+        assert b[off + i] == want_tail[i]
+        i = i + 1u64
+    }
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_paused_display_stays_frozen_without_tripping_frame_gate" {
+    let (sh, au) = pair()
+    // Play a note so vials and held-note timers are live before pausing.
+    au.on_midi1(0u32, 0x90u8, 60u8, 100u8)
+    au.tick_midi(256u32)
+    assert sh.gui_build_canvas()
+
+    assert click(mut sh, bloodwork.ui.ACT_PAUSE, 0i32, 0u32)
+    assert sh.cap.paused
+    let _ = sh.gui_build_canvas()
+    let frozen_now = sh.cap.m.now
+    let frozen_level = sh.cap.m.activity(0u64)
+    let frozen_hash = sh.ui[0].canvas.content_hash()
+    assert frozen_level > 0.0f32
+
+    // Over 35 frames (> SETTLE_BUILDS + AUDIT_FRAMES) of running audio while paused:
+    // display stays frozen and FrameGate rests cleanly without tripping missed_inputs / never_rest.
+    let f = 0u32
+    while f < 45u32 {
+        au.tick_midi(800u32)
+        let _ = sh.gui_build_canvas()
+        assert sh.cap.m.now == frozen_now
+        assert sh.cap.m.activity(0u64) == frozen_level
+        f = f + 1u32
+    }
+    assert sh.ui[0].canvas.content_hash() == frozen_hash
+    assert sh.gate.missed_inputs == 0u32
+    assert !sh.gate.never_rest
+    assert sh.gate.rested_total > 0u64
+
+    // Unpausing catches m.now up and updates the display cleanly.
+    assert click(mut sh, bloodwork.ui.ACT_PAUSE, 1i32, 0u32)
+    assert !sh.cap.paused
+    assert sh.cap.m.now > frozen_now
+    assert sh.gui_build_canvas()
+    assert sh.cap.m.activity(0u64) < frozen_level
+    assert sh.ui[0].canvas.content_hash() != frozen_hash
+    assert sh.gate.missed_inputs == 0u32
+    sh.destroy()
+    au.destroy()
+}
+
+test "bloodwork_14_bit_bank_select_stays_off_live_panel_recent_slots" {
+    let (sh, au) = pair()
+    // Fill 3 performance controller slots on ch 1, then send 14-bit Bank Select (CC 0 + CC 32).
+    au.on_midi1(0u32, 0xB0u8, 1u8, 40u8)
+    au.on_midi1(1u32, 0xB0u8, 74u8, 90u8)
+    au.on_midi1(2u32, 0xB0u8, 7u8, 110u8)
+    au.on_midi1(3u32, 0xB0u8, 0u8, 2u8)
+    au.on_midi1(4u32, 0xB0u8, 32u8, 5u8)
+    // On ch 2, send only 14-bit Bank Select, then on ch 3 send 14-bit Mod Wheel (CC 1 + CC 33).
+    au.on_midi1(5u32, 0xB1u8, 0u8, 1u8)
+    au.on_midi1(6u32, 0xB1u8, 32u8, 3u8)
+    au.on_midi1(7u32, 0xB2u8, 1u8, 10u8)
+    au.on_midi1(8u32, 0xB2u8, 33u8, 20u8)
+    au.tick_midi(64u32)
+    sh.pull()
+
+    assert entry(sh, 4u32).kind == bloodwork.decode.K_CC14 && entry(sh, 5u32).fold
+    assert sh.cap.m.ch[0].bank_msb == 2i16 && sh.cap.m.ch[0].bank_lsb == 5i16
+    assert sh.cap.m.ch[0].recent[0] == 7i16 && sh.cap.m.ch[0].recent[1] == 74i16 && sh.cap.m.ch[0].recent[2] == 1i16
+    assert sh.cap.m.ch[0].recent[3] == bloodwork.model.ROW_NONE
+    assert sh.cap.m.ch[1].bank_msb == 1i16 && sh.cap.m.ch[1].bank_lsb == 3i16
+    assert sh.cap.m.ch[1].recent[0] == bloodwork.model.ROW_NONE
+    assert sh.cap.m.ch[2].recent[0] == 1i16
+    sh.destroy()
+    au.destroy()
+}
+
+priv fn test_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn test_push_u64_le(mut out: Vec<u8>, v: u64) {
+    test_push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    test_push_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn pack_test_blob(start: u64, seen: u64, now: u64, words: [u64]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(48u64 + words.len() * 8u64)
+    test_push_u32_le(mut out, 0x42525742u32) // "BWRB"
+    test_push_u32_le(mut out, words.len().to_u32())
+    test_push_u64_le(mut out, start)
+    test_push_u64_le(mut out, seen)
+    test_push_u64_le(mut out, 0u64)
+    test_push_u64_le(mut out, 0u64)
+    test_push_u64_le(mut out, now)
+    let i = 0u64
+    while i < words.len() { test_push_u64_le(mut out, words[i]); i = i + 1u64 }
+    out
+}
+
+test "bloodwork_split_memory_pause_with_relay_gap_does_not_stitch_truncated_packets" {
+    let cap = bloodwork.Capture.new()
+    cap.set_paused(true)
+
+    // Blob 1 ends with a truncated SysEx (header + total + 1 of 3 payload words).
+    let w1: [u64] = [
+        bloodwork.model.sysex_head_word(10u64, 21u32),
+        23u64,
+        0x06050403020141u64,
+    ]
+    let b1 = pack_test_blob(0u64, 1u64, 64u64, w1)
+    assert cap.apply_blob(b1.view_of())
+    assert cap.m.len == 0u64 && cap.m.now == 0u64
+
+    // Blob 2 arrives after a gap with 2 orphaned continuation words (which would complete the
+    // truncated pre-gap SysEx if stitched!), followed by a valid Note On.
+    let w2: [u64] = [
+        0x0D0C0B0A090807u64,
+        0xF7131211100F0Eu64,
+        bloodwork.model.midi_word(500u64, 0x90u8, 64u8, 110u8),
+    ]
+    let b2 = pack_test_blob(100u64, 50u64, 600u64, w2)
+    assert cap.apply_blob(b2.view_of())
+    assert cap.remote_lost == 97u64
+    assert cap.m.len == 0u64 && cap.m.now == 0u64
+
+    // A second gap where the post-gap blob holds only a continuation word, followed by a
+    // contiguous blob with another continuation word and a Note Off.
+    let w3: [u64] = [0x0011223344556677u64]
+    let b3 = pack_test_blob(200u64, 60u64, 700u64, w3)
+    assert cap.apply_blob(b3.view_of())
+    let w4: [u64] = [
+        0x00000000000000F7u64,
+        bloodwork.model.midi_word(750u64, 0x80u8, 64u8, 0u8),
+    ]
+    let b4 = pack_test_blob(201u64, 61u64, 800u64, w4)
+    assert cap.apply_blob(b4.view_of())
+
+    // Unpause: truncated SysEx is discarded cleanly, no corrupted SysEx is emitted, and both
+    // valid post-gap MIDI messages decode cleanly with m.now caught up.
+    cap.set_paused(false)
+    assert cap.m.sysex.len() == 0u64
+    assert cap.m.len == 2u64
+    assert cap.m.log[0].status == 0x90u8 && cap.m.log[0].d1 == 64u8 && cap.m.log[0].d2 == 110u8 && cap.m.log[0].time == 500u64
+    assert cap.m.log[1].status == 0x80u8 && cap.m.log[1].d1 == 64u8 && cap.m.log[1].time == 750u64
+    assert cap.m.now == 800u64
+}

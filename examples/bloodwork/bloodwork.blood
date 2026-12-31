@@ -146,7 +146,7 @@ pub fn BloodworkAudio.destroy(move a: BloodworkAudio) {
 }
 
 pub fn BloodworkAudio.prepare(mut a: BloodworkAudio, sample_rate: f64) {
-    a.t.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    a.t.sample_rate = if std.f64.is_finite(sample_rate) && sample_rate > 1000.0 { sample_rate } else { 48000.0 }
     a.t.marker_due = true
 }
 
@@ -162,14 +162,23 @@ priv fn BloodworkAudio.flush_marker(mut a: BloodworkAudio) {
     match a.tx {
         .Some(tx) => {
             if tx.free_slots() < 4u64 { return }
-            let neg = a.t.beats < 0.0
+            let sr = if std.f64.is_finite(a.t.sample_rate) && a.t.sample_rate > 1000.0 { a.t.sample_rate } else { 48000.0 }
+            let bpm = if std.f64.is_finite(a.t.bpm) && a.t.bpm > 1.0 { a.t.bpm } else { 120.0 }
+            let beats = if std.f64.is_finite(a.t.beats) {
+                if a.t.beats == 0.0 { 0.0 } else { a.t.beats }
+            } else {
+                0.0
+            }
+            let neg = beats < 0.0
+            let mag = if neg { 0.0 - beats } else { beats }
             let flags = (if a.t.playing { bloodwork.model.TRANSPORT_PLAYING } else { 0u8 })
                 | (if a.t.host_known { bloodwork.model.TRANSPORT_HOST } else { 0u8 })
                 | (if neg { bloodwork.model.TRANSPORT_NEGATIVE } else { 0u8 })
+            let payload_mask = ~bloodwork.model.WORD_HEAD
             let _ = tx.try_push(bloodwork.model.transport_head_word(a.t.time, flags))
-            let _ = tx.try_push(a.t.bpm.to_bits())
-            let _ = tx.try_push((if neg { 0.0 - a.t.beats } else { a.t.beats }).to_bits())
-            let _ = tx.try_push(a.t.sample_rate.to_bits())
+            let _ = tx.try_push(bpm.to_bits() & payload_mask)
+            let _ = tx.try_push(mag.to_bits() & payload_mask)
+            let _ = tx.try_push(sr.to_bits() & payload_mask)
             a.t.marker_due = false
         }
         .None => {}
@@ -179,20 +188,26 @@ priv fn BloodworkAudio.flush_marker(mut a: BloodworkAudio) {
 /// Called by the entry at the start of a block when the host gives a transport.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn BloodworkAudio.set_transport(mut a: BloodworkAudio, bpm: f64, playing: bool, pos_beats: f64) {
+    let clean_bpm = if std.f64.is_finite(bpm) && bpm > 1.0 { bpm } else { 120.0 }
+    let clean_beats = if std.f64.is_finite(pos_beats) {
+        if pos_beats == 0.0 { 0.0 } else { pos_beats }
+    } else {
+        0.0
+    }
     // Where the position should be if nothing happened but time passing.
     let expected = if a.t.playing {
         a.t.beats + a.t.last_frames.to_f64() / a.t.sample_rate * a.t.bpm / 60.0
     } else {
         a.t.beats
     }
-    let jump = pos_beats - expected
-    if !a.t.host_known || playing != a.t.playing || bpm != a.t.bpm || jump > 0.001 || jump < -0.001 {
+    let jump = clean_beats - expected
+    if !a.t.host_known || playing != a.t.playing || clean_bpm != a.t.bpm || jump > 0.001 || jump < -0.001 {
         a.t.marker_due = true
     }
     a.t.host_known = true
     a.t.playing = playing
-    a.t.bpm = bpm
-    a.t.beats = pos_beats
+    a.t.bpm = clean_bpm
+    a.t.beats = clean_beats
     a.flush_marker()
 }
 
@@ -216,10 +231,13 @@ pub fn BloodworkAudio.on_sysex(mut a: BloodworkAudio, off: u32, len: u32) {
     a.t.seen = a.t.seen + 1u64
     a.flush_marker()
     let have = if len.to_u64() < a.sysex_in.len() { len.to_u64() } else { a.sysex_in.len() }
-    // Hosts hand over the message with its F0; the log keeps what follows it.
+    // Hosts hand over the message with or without its F0 / F7 delimiters; the log keeps what follows F0.
     let skip = if have > 0u64 && a.sysex_in[0] == 0xF0u8 { 1u64 } else { 0u64 }
     let kept = if have - skip > bloodwork.model.SYSEX_KEEP { bloodwork.model.SYSEX_KEEP } else { have - skip }
-    let total = if skip == 1u64 { len.to_u64() } else { len.to_u64() + 1u64 }
+    let add_f0 = if skip == 1u64 { 0u64 } else { 1u64 }
+    let has_f7 = have > skip && have == len.to_u64() && a.sysex_in[have - 1u64] == 0xF7u8
+    let add_f7 = if has_f7 { 0u64 } else if have == len.to_u64() || skip == 0u64 { 1u64 } else { 0u64 }
+    let total = len.to_u64() + add_f0 + add_f7
     let ok = match a.tx {
         .Some(tx) => {
             if tx.free_slots() < bloodwork.model.sysex_words(kept) {
@@ -348,6 +366,7 @@ pub fn Capture.set_paused(mut c: Capture, on: bool) {
     let i = 0u64
     while i < c.backlog.len() { c.m.feed_word(c.backlog[i]); i = i + 1u64 }
     c.backlog = Vec.new<u64>()
+    c.m.set_now(c.now)
 }
 
 /// Empties the log and starts the counts again. A paused display keeps what it is holding back
@@ -436,24 +455,41 @@ pub fn Capture.apply_blob(mut c: Capture, data: [u8]) -> bool {
     c.dropped = dropped
     c.thru_dropped = thru
     c.now = now
+    let gap = false
     let end = start + count
     if end < c.remote_next {
         // The audio instance started again: its stream counts from zero.
         c.remote_next = start
-        c.m.reset_rx()
+        gap = true
     } else if start > c.remote_next {
         c.remote_lost = c.remote_lost + (start - c.remote_next)
         c.remote_next = start
-        c.m.reset_rx()
+        gap = true
+    }
+    if gap {
+        if c.paused {
+            if c.backlog.len() == 0u64 {
+                c.m.reset_rx()
+            } else if c.backlog[c.backlog.len() - 1u64] != bloodwork.model.WORD_HEAD {
+                c.backlog.push(bloodwork.model.WORD_HEAD)
+            }
+        } else {
+            c.m.reset_rx()
+        }
     }
     let i = c.remote_next - start
+    if gap {
+        while i < count && (get_u64_le(data, BLOB_HEAD + i * 8u64) & bloodwork.model.WORD_HEAD) == 0u64 {
+            i = i + 1u64
+        }
+    }
     while i < count && c.has_room() {
         c.take_word(get_u64_le(data, BLOB_HEAD + i * 8u64))
         i = i + 1u64
         changed = true
     }
     c.remote_next = start + i
-    c.m.set_now(now)
+    if !c.paused { c.m.set_now(now) }
     changed
 }
 
@@ -541,7 +577,7 @@ pub fn BloodworkShared.pull(mut s: BloodworkShared) {
         }
         left = left - 1u64
     }
-    s.cap.m.set_now(s.cap.now)
+    if !s.cap.paused { s.cap.m.set_now(s.cap.now) }
 }
 
 /// Audio instance of a split-memory host: packs the stream for the editor instance.
