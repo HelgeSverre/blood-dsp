@@ -170,15 +170,15 @@ static inline int blood_ui_file_deliver_path(uint64_t shared_handle, const char 
     if (_fseeki64(f, 0, SEEK_END) != 0) goto report;
     size = (int64_t)_ftelli64(f);
 #else
-    if (fseeko(f, 0, SEEK_END) != 0) goto report;
-    size = (int64_t)ftello(f);
+    if (fseek(f, 0, SEEK_END) != 0) goto report;
+    size = (int64_t)ftell(f);
 #endif
     if (size <= 0) goto report;
     if ((uint64_t)size > (uint64_t)BLOOD_FILE_MAX_BYTES) { rc = BLOOD_FILE_TOO_LARGE; goto report; }
 #if defined(_WIN32)
     if (_fseeki64(f, 0, SEEK_SET) != 0) goto report;
 #else
-    if (fseeko(f, 0, SEEK_SET) != 0) goto report;
+    if (fseek(f, 0, SEEK_SET) != 0) goto report;
 #endif
     buf = (uint8_t *)malloc((size_t)size);
     if (!buf) goto report;
