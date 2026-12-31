@@ -10,10 +10,6 @@ on:
         description: "Rehearse this version on the selected ref (no publication)"
         required: true
         type: string
-      windows_only:
-        description: "Rehearse Windows only"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -27,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(inputs.windows_only && '["windows-x86_64"]' || '["macos-arm64","linux-x86_64","linux-arm64","windows-x86_64"]') }}
+        target: [macos-arm64, linux-x86_64, linux-arm64, windows-x86_64]
     runs-on: ${{ fromJSON('{"macos-arm64":"macos-26","linux-x86_64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","windows-x86_64":"windows-2025"}')[matrix.target] }}
     steps:
       - uses: actions/checkout@v7
@@ -38,6 +34,7 @@ jobs:
       - name: Install toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           for p in llvm@22 lld; do brew list --formula "$p" >/dev/null 2>&1 || brew install "$p"; done
           echo "BLOOD_WASM_LD=$(brew --prefix lld)/bin/wasm-ld" >> "$GITHUB_ENV"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
@@ -50,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates pkg-config libx11-dev libxext-dev libcairo2-dev libpango1.0-dev
+          sudo apt-get install -y --no-install-recommends dpkg-dev clang lld curl ca-certificates pkg-config libx11-dev libxext-dev libcairo2-dev libpango1.0-dev
           ARCH_NAME="$(uname -m)"
           if [ "$ARCH_NAME" = "aarch64" ] || [ "$ARCH_NAME" = "arm64" ]; then
             BLOOD_TAR="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
@@ -74,6 +71,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "C:\Program Files*\Inno Setup *\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          "BLOOD_WASM_LD=$((Get-Command wasm-ld.exe).Source)" >> $env:GITHUB_ENV
           $zip = "$env:RUNNER_TEMP\blood.zip"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
           $dst = "$env:USERPROFILE\.blood"
@@ -108,13 +111,77 @@ jobs:
           ./build/bin/blood-dsp.exe --version
 
       - name: Build SDK, reference plugins and installers
+        id: package
         env:
           VERSION_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: node scripts/release/build.mjs "$VERSION_TAG"
+
+      - name: Stable CLI install, test a new project, bundle and uninstall
+        env:
+          VERSION_TAG: ${{ inputs.tag || github.ref_name }}
+          REHEARSE: ${{ github.event_name == 'workflow_dispatch' && '--rehearse' || '' }}
+        shell: bash
+        run: node scripts/release/smoke.mjs "$VERSION_TAG" "build/release/${{ matrix.target }}/assets" "$REHEARSE"
+
+      - name: Verify native installer payload and file contents
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        id: verify
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: node scripts/release/verify-plugins.mjs build/release/${{ matrix.target }}
+
+      - name: Audio equivalence gate — native, WASM and packaged host formats
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        id: audio
+        shell: bash
+        run: |
+          node scripts/verify/audio/run.mjs build/release/${{ matrix.target }}/verified
+          cd build/release/${{ matrix.target }}/assets
+          cp ../../../audio/report.json audio-equivalence-${{ matrix.target }}.json
+          if command -v sha256sum > /dev/null; then
+            sha256sum audio-equivalence-*.json >> SHA256SUMS.txt
+          else
+            shasum -a 256 audio-equivalence-*.json >> SHA256SUMS.txt
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() && steps.audio.outcome == 'failure' }}
+        with:
+          name: audio-failure-${{ matrix.target }}
+          path: |
+            build/audio/*.txt
+            build/audio/*.f32
+            build/audio/report.json
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: build/release/${{ matrix.target }}/assets
           if-no-files-found: error
+
+  publish:
+    name: Assemble verified installers and audio reports
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: incoming
+      - name: Verify all four platforms and assemble one checksum file
+        run: node scripts/release/assemble.mjs incoming publish
+      - name: Upload as a draft and publish only after every asset is present
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Blood DSP $GITHUB_REF_NAME" \
+            --notes-file docs/release-notes.md publish/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

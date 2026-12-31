@@ -34,6 +34,7 @@
 
 #include "blood_vst3_c_abi.h"
 #include "blood_dsp_v1.h"
+#include "blood_event_order.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
 #include "blood_main_timer.h"
@@ -1394,34 +1395,7 @@ static void vst3_emit_out_events(BloodIEventList *out, const BloodEventV1 *event
     }
 }
 
-/* VST3 orders each parameter queue independently. The DSP consumes a single
- * chronological stream, including notes and GUI MIDI. Stable merge preserves
- * the producer order at equal offsets. The output buffer is unused until
- * process(), so even a full 512-event block needs no allocation or recursion. */
-static void vst3_order_events(BloodDirectVst3 *d, uint32_t count) {
-    uint32_t i = 1;
-    while (i < count && d->in_events[i - 1].sample_offset <= d->in_events[i].sample_offset) ++i;
-    if (i >= count) return;
-
-    BloodEventV1 *src = d->in_events, *dst = d->out_events;
-    for (uint32_t width = 1; width < count; width *= 2) {
-        for (uint32_t start = 0; start < count; start += 2 * width) {
-            const uint32_t mid = start + width < count ? start + width : count;
-            const uint32_t end = mid + width < count ? mid + width : count;
-            uint32_t left = start, right = mid;
-            for (uint32_t k = start; k < end; ++k) {
-                if (right == end || (left < mid && src[left].sample_offset <= src[right].sample_offset))
-                    dst[k] = src[left++];
-                else
-                    dst[k] = src[right++];
-            }
-        }
-        BloodEventV1 *swap = src;
-        src = dst;
-        dst = swap;
-    }
-    if (src != d->in_events) memcpy(d->in_events, src, count * sizeof(*src));
-}
+/* Each VST3 parameter queue is independently time-ordered. */
 
 static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data) {
     BloodDirectVst3 *d = from_proc(s);
@@ -1523,7 +1497,7 @@ static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data
     }
 #endif
 
-    vst3_order_events(d, ev_count);
+    blood_order_events(d->in_events, d->out_events, ev_count);
     if (data->numSamples <= 0) {
         if (ev_count > 0u) {
 #if BLOOD_DIRECT_VST3_GUI_ENABLED

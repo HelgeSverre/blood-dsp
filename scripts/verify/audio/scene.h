@@ -32,3 +32,12 @@ typedef struct {
 extern Block block;
 int next_block(void);
 void save_block(void);
+
+// Post uses MIDI 1.0 on LV2 and AUv2. Require the same float velocity as on native.
+static inline void encode_note(BloodEventV1 e, uint8_t msg[3]) {
+    assert(e.kind == BLOOD_EVT_NOTE_ON || e.kind == BLOOD_EVT_NOTE_OFF);
+    msg[0] = e.kind == BLOOD_EVT_NOTE_ON ? 0x90 : 0x80;
+    msg[1] = (uint8_t)e.key;
+    msg[2] = (uint8_t)(e.value * 127.0 + 0.5);
+    assert((float)e.value == msg[2] / 127.0f);
+}

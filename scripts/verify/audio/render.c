@@ -3,6 +3,7 @@
 #include <lv2/core/lv2.h>
 #include <lv2/urid/urid.h>
 #include <lv2/atom/atom.h>
+#include <lv2/midi/midi.h>
 Block block;
 static FILE *scene, *input, *output;
 
@@ -160,7 +161,7 @@ static LV2_URID map_uri(void *context, const char *uri) {
 
 // Gain's control ports have block resolution. Split at each event so the
 // automation timeline is exact, including LV2's inverted "enabled" port.
-static void render_lv2(void *lib) {
+static void render_lv2(void *lib, int params, char **defaults) {
     LV2_Descriptor_Function descriptor = (LV2_Descriptor_Function)symbol(lib, "lv2_descriptor");
     assert(descriptor);
     const LV2_Descriptor *d = descriptor(0);
@@ -169,18 +170,46 @@ static void render_lv2(void *lib) {
     const LV2_Feature *features[] = {&mapping, NULL};
     LV2_Handle h = d->instantiate(d, 48000, "", features);
     assert(h);
-    float controls[] = {0, 1, 1, 0};
-    LV2_Atom_Sequence in = {0};
-    in.atom.type = map_uri(NULL, LV2_ATOM__Sequence);
-    in.atom.size = sizeof(in.body);
+    assert(params > 0 && params < CAP);
+    float controls[CAP + 2] = {0};
+    for (int i = 0; i < params; i++)
+        controls[i + 1] = strtof(defaults[i], NULL);
+    // Events have a 3-byte body, padded to LV2's 64-bit alignment.
+    struct Note {
+        LV2_Atom_Event event;
+        uint8_t bytes[8];
+    };
+    struct {
+        LV2_Atom_Sequence seq;
+        struct Note notes[CAP];
+    } in = {0};
+    in.seq.atom.type = map_uri(NULL, LV2_ATOM__Sequence);
+    in.seq.atom.size = sizeof(in.seq.body);
+    const LV2_URID midi = map_uri(NULL, LV2_MIDI__MidiEvent);
     uint64_t out[1024] = {0};
-    d->connect_port(h, 4, &in);
-    d->connect_port(h, 5, out);
-    for (int i = 0; i < 4; i++)
-        d->connect_port(h, 6 + i, controls + i);
+    int base = block.inputs ? 4 : 2;
+    d->connect_port(h, base, &in.seq);
+    d->connect_port(h, base + 1, out);
+    for (int i = 0; i < params + 2; i++)
+        d->connect_port(h, base + 2 + i, controls + i);
     if (d->activate)
         d->activate(h);
     while (next_block()) {
+        if (!block.inputs) {
+            in.seq.atom.size = sizeof(in.seq.body) + block.count * sizeof(struct Note);
+            for (int i = 0; i < block.count; i++) {
+                struct Note *note = &in.notes[i];
+                note->event.time.frames = block.events[i].sample_offset;
+                note->event.body = (LV2_Atom){3, midi};
+                encode_note(block.events[i], note->bytes);
+            }
+            for (int c = 0; c < 2; c++)
+                d->connect_port(h, c, block.out[c]);
+            ((LV2_Atom *)out)->size = sizeof(out) - sizeof(LV2_Atom);
+            d->run(h, block.frames);
+            save_block();
+            continue;
+        }
         int start = 0;
         for (int i = 0; i <= block.count; i++) {
             int end = i < block.count ? (int)block.events[i].sample_offset : block.frames;
@@ -207,7 +236,7 @@ static void render_lv2(void *lib) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 7);
+    assert(argc >= 7);
     const char *kind = argv[1], *path = argv[2];
     block.inputs = atoi(argv[3]);
     scene = fopen(argv[4], "r");
@@ -224,7 +253,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(kind, "clap"))
             render_clap(lib, path);
         else if (!strcmp(kind, "lv2"))
-            render_lv2(lib);
+            render_lv2(lib, argc - 7, argv + 7);
 #ifdef __APPLE__
         else if (!strcmp(kind, "au"))
             render_au(lib);

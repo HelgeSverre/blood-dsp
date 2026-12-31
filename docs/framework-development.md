@@ -37,7 +37,7 @@ Optional host conformance validators: `clap-validator`, `pluginval`, `lv2lint` (
 Run `just` (with no arguments) to print all categorized recipes:
 
 ```sh
-# Static RT-safety lint (25 pure packages), workspace typecheck, and all 1,071 release tests
+# Static RT-safety lint (25 pure packages), workspace typecheck, and all workspace release tests
 just lint && just check && just test
 
 # Sanitizers (ASan, TSan, UBSan) and Blood VM fuzzer
@@ -93,7 +93,8 @@ just web-assets    # regenerate WebP rail thumbnails & WOFF2 font subset
 just validate
 
 # Reproducible 48 kHz / 128-sample LUFS, True Peak, DC, T60 & 16-voice CPU benchmark
-build/bin/blood-dsp bench --markdown docs/reports/audio-benchmark.md
+just bench-cores
+build/bin/blood-dsp bench --check --markdown docs/reports/audio-benchmark.md
 
 # Capture 2x Retina Metal GPU PNG screenshots for all reference GUI plugins
 build/bin/blood-dsp screenshots --out-dir probes
@@ -108,6 +109,30 @@ build/bin/blood-dsp auv3 --ios \
   --name Bloody --slug bloody --rt-prefix bloodbdy \
   --manifest examples/bloody/plugin.json --subtype Bldy
 ```
+
+### Release gates
+
+Run `just audio-equivalence` to build and compare Gain and Post, or pass a directory of candidate plugins to `node scripts/verify/audio/run.mjs`. The release workflow checks the files from the installer payload. Each host renders the same 4,096 frames at 48 kHz with 63, 128 and 512 frame blocks, including the last partial block.
+
+| Scene | Inputs | Compared with the native C ABI | Maximum absolute error | RMS error |
+| --- | --- | --- | --- | --- |
+| Gain | Stereo, gain steps and bypass crossfades | CLAP, VST3 in both queue orders, LV2, macOS AUv2, WASM via MessagePort and SharedArrayBuffer | 0 | 0 |
+| Post | Overlapping note on/off events | CLAP, VST3, LV2, macOS AUv2, WASM via MessagePort and SharedArrayBuffer | 0.00001 | 0.000001 |
+
+Offsets come from a single absolute timeline. Post uses velocities on the MIDI 1.0 grid so LV2 MIDI atoms and AUv2 MIDI events match the other paths. LV2 control ports have block resolution, so the LV2 host splits its calls at automation boundaries. Node runs the shipped AudioWorklet processor with simulated browser endpoints. These offline probes cover selected DSP and adapter behavior. Browser scheduling, editors, physical devices, other plugins and DAW compatibility need separate tests.
+
+A missing or silent reference, nonfinite sample, length mismatch or error above either limit fails the run. Inspect `build/audio/report.json` for peak, RMS and the first differing frame. Failed comparisons save a float32 difference file. The workflow attaches failed renders and timelines for diagnosis. A generated consumer effect also checks the exact expected stereo values before, during and after a mute at frames 8–89.
+
+Pushes to main and pull requests also exercise the published stable SDK on macOS, Linux and Windows.
+
+The [release workflow](../.github/workflows/release.yml) builds on macOS arm64, Ubuntu 24.04 x86-64 and ARM64, and Windows x64. A manual dispatch rehearses the selected commit with a temporary Git tag. A version tag push uses the public Git dependency and is the only path to publication.
+
+1. Test the CLI, build every reference plugin, and produce separate SDK archives and native installers. The release tag must match the CLI package and binary.
+2. Install from staged checksums outside the checkout, explicitly and by default. Reject a damaged SDK, verify the binary and resolved commit, run doctor and project tests, bundle and load CLAP and VST3, then uninstall.
+3. Verify the PKG payload, signatures and DMG integrity on macOS. On hosted Linux and Windows runners, install and remove the package. Compare the packaged files to the build and run the audio gate.
+4. After all four targets pass, verify each checksum set and publish the artifacts, comparison reports and combined `SHA256SUMS.txt` together. Test a published SDK locally with `node scripts/release/smoke.mjs v0.2.0`.
+
+For comparative performance work, see the [same-kernel CLAP benchmark](../benchmarks/clap/README.md). It reports the raw filter separately from each adapter's callback.
 
 ### Rack Generated Tables
 
