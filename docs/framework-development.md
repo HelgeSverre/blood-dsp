@@ -110,6 +110,22 @@ build/bin/blood-dsp auv3 --ios \
   --manifest examples/bloody/plugin.json --subtype Bldy
 ```
 
+### Plugin downloads for the next release
+
+The release workflow reads the [example registry](../examples/examples.json) and skips development probes. Each native bundle gets one ZIP on macOS and Windows and one tarball per Linux architecture. Extract a single download to copy only the formats you use. Pathogen FX and ARP share one binary and one download. Gain has no standalone app.
+
+The suite starts with all plugins and plugin formats selected. **Standalone apps start unchecked** and apply only to the plugins you select. Deselecting a format skips it for this install. It does not uninstall earlier copies.
+
+| System | Selectable suite | Alternative |
+| --- | --- | --- |
+| macOS on Apple silicon | In the PKG, choose Customize and select CLAP, VST3, LV2, Audio Units or apps. | Open the DMG for manual copying. |
+| Windows x64 | Run the setup EXE. Expand Formats and Plugins to change the selection. | Extract the ZIP for manual copying. |
+| Linux x86-64 and ARM64 | Extract the suite tarball. Run `./install.sh` as your own user and follow the prompts. | Install the DEB for all plugin formats system-wide, without standalone apps. |
+
+On Linux, choose plugin numbers or IDs separated by commas, then formats such as `clap,vst3`. Answer `y` at the last prompt to include apps. To install only apps, enter `none` for formats and answer `y`. Plugins go in `~/.clap`, `~/.vst3` and `~/.lv2`. Apps go in `~/.local/bin` with launchers and icons under `~/.local/share`. Add the plugin folders to the host's scan paths if needed.
+
+The separate SDK archives and the developer installers in `scripts/install.sh` and `scripts/install.ps1` contain no prebuilt reference plugins. The Linux suite's `install.sh` is the menu for the downloaded plugins.
+
 ### Release gates
 
 Run `just audio-equivalence` to build and compare Gain and Post, or pass a directory of candidate plugins to `node scripts/verify/audio/run.mjs`. The release workflow checks the files from the installer payload. Each host renders the same 4,096 frames at 48 kHz with 63, 128 and 512 frame blocks, including the last partial block.
@@ -129,8 +145,8 @@ The [release workflow](../.github/workflows/release.yml) builds on macOS arm64, 
 
 1. Test the CLI, build every reference plugin, and produce separate SDK archives and native installers. The release tag must match the CLI package and binary.
 2. Install from staged checksums outside the checkout, explicitly and by default. Reject a damaged SDK, verify the binary and resolved commit, run doctor and project tests, bundle and load CLAP and VST3, then uninstall.
-3. Verify the PKG payload, signatures and DMG integrity on macOS. On hosted Linux and Windows runners, install and remove the package. Compare the packaged files to the build and run the audio gate.
-4. After all four targets pass, verify each checksum set and publish the artifacts, comparison reports and combined `SHA256SUMS.txt` together. Test a published SDK locally with `node scripts/release/smoke.mjs v0.2.0`.
+3. Extract every individual download, compare each file to the build and reject unexpected bundles. Exercise default and custom suite selections. Check the macOS payload, signatures and DMG, Windows shortcuts and uninstall, and Linux launchers, icons and DEB. The system installs run only on disposable hosted runners. Run the audio gate against the packaged binaries.
+4. After all four targets pass, verify every expected filename and checksum, generate direct download links from the verified files and publish the artifacts, comparison reports and combined `SHA256SUMS.txt` together. Test a published SDK locally with `node scripts/release/smoke.mjs v0.2.0`.
 
 For comparative performance work, see the [same-kernel CLAP benchmark](../benchmarks/clap/README.md). It reports the raw filter separately from each adapter's callback.
 

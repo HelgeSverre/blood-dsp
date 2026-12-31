@@ -23,6 +23,19 @@ export function verifyLinux(root, archive, compare) {
   const custom = install("custom", "jt4000_editor\nvst3\nn\n");
   assert.deepEqual(readdirSync(custom), [".vst3"]);
   assert.deepEqual(readdirSync(join(custom, ".vst3")), ["JT4000Editor.vst3"]);
+  const ids = readFileSync(join(dir, "plugins.tsv"), "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((line) => line.split("\t")[0]);
+  const choices = ["gain", "jt4000_editor"].map((slug) => ids.indexOf(slug) + 1);
+  const one = install("numeric choice", choices.join(",") + "\nclap,lv2\ny\n");
+  for (const format of ["clap", "lv2"]) {
+    assert.deepEqual(readdirSync(join(one, "." + format)).sort(), [
+      "Gain." + format,
+      "JT4000Editor." + format,
+    ]);
+  }
+  assert.deepEqual(readdirSync(join(one, ".local/bin")), ["JT4000Editor_standalone"]);
   const full = install("apps", "\nnone\ny\n");
   assert.deepEqual(readdirSync(full), [".local"]);
   const launchers = files(full)

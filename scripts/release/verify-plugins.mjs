@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { verifyLinux } from "./verify-linux.mjs";
 import { catalog, download, target, suiteFiles } from "./catalog.mjs";
-import { verifyChoices } from "./verify-macos.mjs";
+import { verifyChoices, verifyEditor } from "./verify-macos.mjs";
 
 const root = resolve(process.argv[2]);
 const assets = join(root, "assets"),
@@ -45,6 +45,7 @@ function installed(name) {
 }
 function compare(a, b) {
   if (statSync(a).isDirectory()) {
+    assert.deepEqual(readdirSync(b).sort(), readdirSync(a).sort(), "Unexpected files in " + b);
     for (const f of readdirSync(a)) compare(join(a, f), join(b, f));
   } else {
     assert(readFileSync(a).equals(readFileSync(b)), "Installed file differs: " + b);
@@ -52,8 +53,7 @@ function compare(a, b) {
   }
 }
 const names = readdirSync(build).filter((f) => dirs[extname(f)] || /_standalone(\.exe)?$/.test(f));
-// Extract each download separately. A subscriber to one plugin must never get
-// another plugin, the SDK, or a launcher for software they didn't download.
+// Check membership separately from the archive builder. Each download contains one bundle.
 for (const { slug, bundle, app } of catalog) {
   const expected = [bundle + ".clap", bundle + ".vst3", bundle + ".lv2"];
   if (mac) expected.push(bundle + ".component");
@@ -138,20 +138,14 @@ try {
     }
     const source = installed(name);
     compare(join(build, name), source);
-    if (mac && name === "JT4000Editor.app") {
-      assert.equal(
-        execFileSync(
-          "plutil",
-          ["-extract", "CFBundleDisplayName", "raw", join(source, "Contents/Info.plist")],
-          { encoding: "utf8" },
-        ).trim(),
-        "JT-4000 Micro Editor",
-      );
-    }
-    if (mac && !name.endsWith(".lv2")) run("codesign", "--verify", "--deep", source);
+    if (mac && name.endsWith(".lv2")) {
+      for (const binary of readdirSync(source).filter((n) => n.endsWith(".dylib")))
+        run("codesign", "--verify", join(source, binary));
+    } else if (mac) run("codesign", "--verify", "--deep", source);
     cpSync(source, join(verified, name), { recursive: true });
   }
-  console.log("PASS installer payload", names.length, "bundles and apps");
+  if (mac) verifyEditor(verified);
+  console.log("PASS installer payload", readdirSync(verified).length, "bundles and apps");
 } finally {
   if (win) uninstall();
 }
