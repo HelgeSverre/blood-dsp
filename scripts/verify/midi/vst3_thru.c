@@ -184,6 +184,7 @@ int main(int argc, char **argv) {
     queue_cc(map, 2, 74, 5, 91.0 / 127.0);          /* B2 4A 5B */
     queue_cc(map, 3, 129, 5, 10732.0 / 16383.0);    /* E3 6C 53 */
     queue_cc(map, 4, 128, 17, 77.0 / 127.0);        /* D4 4D    */
+    queue_cc(map, 6, 129, 21, 0.5);                 /* E6 00 40: the centred wheel */
     if (!wrapper) queue_cc(map, 5, 130, 17, 11.0 / 127.0); /* C5 0B */
 
     float out_l[512], out_r[512];
@@ -220,8 +221,8 @@ int main(int argc, char **argv) {
         }
     }
     printf("\n");
-    if (wrapper) check(g_n_out == 7, "seven messages in, seven out");
-    else check(g_n_out == 8, "eight messages in, eight out");
+    if (wrapper) check(g_n_out == 8, "eight messages in, eight out");
+    else check(g_n_out == 9, "nine messages in, nine out");
     bool sorted = true;
     for (int i = 1; i < g_n_out; ++i) sorted = sorted && g_out[i - 1].sampleOffset <= g_out[i].sampleOffset;
     check(sorted, "output events are in time order");
@@ -244,6 +245,7 @@ int main(int argc, char **argv) {
     check(out_has_cc(5, 74, 2, 91, 0), "controller 74 on channel 3 comes back as B2 4A 5B at offset 5");
     check(out_has_cc(5, 129, 3, 0x6C, 0x53), "pitch bend on channel 4 comes back as E3 6C 53 at offset 5");
     check(out_has_cc(17, 128, 4, 77, 0), "channel pressure on channel 5 comes back as D4 4D at offset 17");
+    check(out_has_cc(21, 129, 6, 0x00, 0x40), "a centred pitch wheel (0.5) on channel 7 comes back as E6 00 40, not 8191");
     if (wrapper) {
         printf("SKIP  program change: the wrapper's VST3 has no IMidiMapping entry for it\n");
     } else {
