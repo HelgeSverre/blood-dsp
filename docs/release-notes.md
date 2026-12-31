@@ -8,11 +8,11 @@ System | Selectable suite | Other downloads
 --- | --- | ---
 {{suites}}
 
-- **macOS** includes Audio Units, CLAP, VST3 and LV2. Use the DMG for manual copying.
+- **macOS** includes Audio Units, CLAP, VST3 and LV2. The PKG and DMG in tagged releases are signed and notarized. Use the DMG for manual copying.
 - **Windows** includes CLAP, VST3 and LV2. Use the ZIP for manual copying.
 - **Linux** targets Ubuntu 24.04. Extract the suite tarball and run `./install.sh` as your user. The DEB installs all plugins system-wide without standalone apps.
 
-macOS bundles have ad hoc signatures. The installer is unnotarized and Windows setup is unsigned. Your OS may warn when opening downloads.
+The Windows setup EXE and plugins are unsigned. Windows may show a SmartScreen warning when you open the installer.
 
 ### Download one plugin
 

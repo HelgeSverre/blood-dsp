@@ -12,7 +12,7 @@ const locations = {
 };
 const escape = (s) => s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 
-export function macSuite(root, output) {
+export function macSuite(root, output, installerIdentity) {
   const dir = join(root, "pkg");
   mkdirSync(dir);
   const products = payloads("darwin").map((p) => ({
@@ -109,5 +109,8 @@ ${choices.join("\n")}
 ${refs.join("\n")}
 </installer-gui-script>\n`,
   );
-  execFileSync("productbuild", ["--distribution", dist, "--package-path", dir, output], { stdio: "inherit" });
+  const signature = installerIdentity ? ["--sign", installerIdentity, "--timestamp"] : [];
+  execFileSync("productbuild", ["--distribution", dist, "--package-path", dir, ...signature, output], {
+    stdio: "inherit",
+  });
 }
