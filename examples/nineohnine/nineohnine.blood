@@ -854,9 +854,11 @@ priv fn pack_lane_steps(pat: DrumPattern, lane: u64) -> u64 {
 
 pub struct NineOhNineShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
-    pub patterns: Vec<DrumPattern> // 48 patterns
-    pub mutes: [u8; 11]
-    pub ui_scale: u32
+    // The saved state outside the parameters. Each piece sits in a `StateCell`, so every write
+    // is counted and `state_serial` moves; the audio side keeps its own plain copies.
+    pub patterns: blood_dsp_params.state.StateCell<Vec<DrumPattern>> // 48 patterns
+    pub mutes: blood_dsp_params.state.StateCell<[u8; 11]>
+    pub ui_scale: blood_dsp_params.state.StateCell<u32>
     pub peak_l: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
     pub peak_r: std.sync.Shared<blood_dsp_core.rt_sync.AtomicF32>
     pub ui_ring: std.sync.Shared<UiCmdRingState>
@@ -906,9 +908,9 @@ pub fn create_pair() -> (NineOhNineShared, NineOhNineAudio) {
     let rhits = std.sync.Shared.new(std.sync.Atomic.new(0u32))
     let shared = NineOhNineShared {
         store: std.sync.Shared.share(store)
-        patterns: move pats_s
-        mutes: [0u8; 11]
-        ui_scale: 100u32
+        patterns: blood_dsp_params.state.StateCell.new<Vec<DrumPattern>>(move pats_s)
+        mutes: blood_dsp_params.state.StateCell.new<[u8; 11]>([0u8; 11])
+        ui_scale: blood_dsp_params.state.StateCell.new<u32>(100u32)
         peak_l: std.sync.Shared.share(pk_l)
         peak_r: std.sync.Shared.share(pk_r)
         ui_ring: std.sync.Shared.share(ring)
@@ -976,16 +978,40 @@ pub fn NineOhNineAudio.destroy(move a: NineOhNineAudio) {
     match move rt_hit_mask { .Some(x) => x.release(), .None => {} }
 }
 
+/// The serial of the saved state outside the parameters (patterns, mutes, UI scale): it moves on
+/// every change to one of them and on a state load. Parameters and audio telemetry never move it.
+pub fn NineOhNineShared.state_serial(s: NineOhNineShared) -> u32 {
+    let n = blood_dsp_params.state.serial_add(s.patterns.rev(), s.mutes.rev())
+    blood_dsp_params.state.serial_add(n, s.ui_scale.rev())
+}
+
+pub fn NineOhNineShared.pattern_count(s: NineOhNineShared) -> u64 {
+    s.patterns.read({ p => p.len() })
+}
+
+/// Pattern `idx`, or an empty pattern when out of range.
+pub fn NineOhNineShared.pattern_at(s: NineOhNineShared, idx: u64) -> DrumPattern {
+    s.patterns.read({ p => if idx < p.len() { p[idx] } else { DrumPattern.empty() } })
+}
+
+pub fn NineOhNineShared.mutes_now(s: NineOhNineShared) -> [u8; 11] {
+    s.mutes.read({ m => m })
+}
+
+pub fn NineOhNineShared.ui_scale_now(s: NineOhNineShared) -> u32 {
+    s.ui_scale.read({ v => v })
+}
+
 pub fn NineOhNineShared.push_lane_to_rt(s: NineOhNineShared, pat_idx: u64, lane: u64) {
-    if pat_idx >= s.patterns.len() || lane >= LANE_COUNT { return }
-    let packed = pack_lane_steps(s.patterns[pat_idx], lane)
+    if pat_idx >= s.pattern_count() || lane >= LANE_COUNT { return }
+    let packed = pack_lane_steps(s.pattern_at(pat_idx), lane)
     let word = CMD_SET_LANE | ((pat_idx & 0xFFu64) << 8u64) | ((lane & 0xFFu64) << 16u64) | (packed << 32u64)
     let _ = ui_ring_push(s.ui_ring, word)
 }
 
 pub fn NineOhNineShared.push_pattern_to_rt(s: NineOhNineShared, pat_idx: u64) {
-    if pat_idx >= s.patterns.len() { return }
-    let pat = s.patterns[pat_idx]
+    if pat_idx >= s.pattern_count() { return }
+    let pat = s.pattern_at(pat_idx)
     let meta = CMD_SET_PAT_META
         | ((pat_idx & 0xFFu64) << 8u64)
         | (pat.scale.to_u64() << 16u64)
@@ -1002,7 +1028,7 @@ pub fn NineOhNineShared.push_pattern_to_rt(s: NineOhNineShared, pat_idx: u64) {
 
 pub fn NineOhNineShared.push_mute_to_rt(s: NineOhNineShared, voice: u64) {
     if voice >= VOICE_COUNT { return }
-    let word = CMD_SET_MUTE | ((voice & 0xFFu64) << 8u64) | ((s.mutes[voice].to_u64() & 0xFFu64) << 16u64)
+    let word = CMD_SET_MUTE | ((voice & 0xFFu64) << 8u64) | ((s.mutes_now()[voice].to_u64() & 0xFFu64) << 16u64)
     let _ = ui_ring_push(s.ui_ring, word)
 }
 
@@ -1010,7 +1036,7 @@ pub fn NineOhNineShared.sync_all_to_rt(s: NineOhNineShared) {
     let v = 0u64
     while v < VOICE_COUNT { s.push_mute_to_rt(v); v = v + 1u64 }
     let p = 0u64
-    while p < PATTERN_COUNT && p < s.patterns.len() {
+    while p < PATTERN_COUNT && p < s.pattern_count() {
         s.push_pattern_to_rt(p)
         p = p + 1u64
     }
@@ -1105,13 +1131,13 @@ pub fn NineOhNineShared.gui_build_canvas(mut s: NineOhNineShared) -> bool {
     let pat_f = match s.get_param_plain(PARAM_PATTERN) { .Some(v) => v, .None => 0.0 }
     let cur_idx = std.f64.round(blood_dsp_core.math.clamp_f64(pat_f, 0.0, 47.0)).to_i32()
     let cur_u = cur_idx.to_u64()
-    let cur_pat = if cur_u < s.patterns.len() { s.patterns[cur_u] } else { DrumPattern.empty() }
+    let cur_pat = s.pattern_at(cur_u)
     let cur_mod = cur_pat != factory_pattern(cur_u)
     let mod_mask = 0u64
     if s.ui[0].wctx.is_menu_open(example.nineohnine.ui.MENU_PATTERN) {
         let p = 0u64
-        while p < PATTERN_COUNT && p < s.patterns.len() {
-            if s.patterns[p] != factory_pattern(p) {
+        while p < PATTERN_COUNT && p < s.pattern_count() {
+            if s.pattern_at(p) != factory_pattern(p) {
                 mod_mask = mod_mask | (1u64 << p)
             }
             p = p + 1u64
@@ -1119,7 +1145,7 @@ pub fn NineOhNineShared.gui_build_canvas(mut s: NineOhNineShared) -> bool {
     }
     let rstat = std.sync.Shared.with(s.rt_status, { x => x.load(std.sync.Ordering.Relaxed) })
     let rhits = std.sync.Shared.with(s.rt_hit_mask, { x => x.swap(0u32, std.sync.Ordering.Relaxed) })
-    s.ui[0].build_canvas(s.store, cur_idx, cur_pat, cur_mod, mod_mask, s.mutes, s.ui_scale, rstat, rhits)
+    s.ui[0].build_canvas(s.store, cur_idx, cur_pat, cur_mod, mod_mask, s.mutes_now(), s.ui_scale_now(), rstat, rhits)
 }
 
 pub fn NineOhNineShared.gui_pointer(
@@ -1137,15 +1163,19 @@ pub fn NineOhNineShared.gui_pointer(
     let pat_f = match s.get_param_plain(PARAM_PATTERN) { .Some(v) => v, .None => 0.0 }
     let cur_idx = std.f64.round(blood_dsp_core.math.clamp_f64(pat_f, 0.0, 47.0)).to_i32()
     let cur_u = cur_idx.to_u64()
-    let pat = if cur_u < s.patterns.len() { s.patterns[cur_u] } else { DrumPattern.empty() }
-    let mutes = s.mutes
-    let sc = s.ui_scale
+    let pat = s.pattern_at(cur_u)
+    let mutes_before = s.mutes_now()
+    let mutes = mutes_before
+    let sc_before = s.ui_scale_now()
+    let sc = sc_before
     let act = s.ui[0].handle_pointer(s.store, cur_idx, mut pat, mut mutes, mut sc, kind, x, y, delta, modifiers)
-    s.mutes = mutes
-    s.ui_scale = sc
-    if act.pat_dirty && cur_u < s.patterns.len() {
+    // Written back only when changed: a write moves the state serial, and a pointer event that
+    // edits nothing (a hover, a knob drag) must not.
+    if mutes != mutes_before { s.mutes.set(mutes) }
+    if sc != sc_before { s.ui_scale.set(sc) }
+    if act.pat_dirty && cur_u < s.pattern_count() {
         pat.sanitise()
-        s.patterns[cur_u] = pat
+        if pat != s.pattern_at(cur_u) { s.patterns.edit({ mut p => p[cur_u] = pat }) }
         if act.lane_dirty >= 0i32 && act.lane_dirty < 12i32 {
             s.push_lane_to_rt(cur_u, act.lane_dirty.to_u64())
         } else {
@@ -1160,8 +1190,9 @@ pub fn NineOhNineShared.gui_pointer(
     }
     if act.restore_pat >= 0i32 && act.restore_pat < 48i32 {
         let ri = act.restore_pat.to_u64()
-        if ri < s.patterns.len() {
-            s.patterns[ri] = factory_pattern(ri)
+        if ri < s.pattern_count() {
+            let fp = factory_pattern(ri)
+            if s.pattern_at(ri) != fp { s.patterns.edit({ mut p => p[ri] = fp }) }
             let _ = ui_ring_push(s.ui_ring, CMD_RESTORE_PAT | ((ri & 0xFFu64) << 8u64))
         }
     }
@@ -1233,12 +1264,13 @@ pub fn encode_state_payload(s: NineOhNineShared) -> Vec<u8> {
         out.push(((b >> 24u32) & 0xFFu32).to_u8())
         i = i + 1u32
     }
-    out.push((s.ui_scale & 0xFFu32).to_u8())
+    out.push((s.ui_scale_now() & 0xFFu32).to_u8())
+    let mutes = s.mutes_now()
     let m = 0u64
-    while m < VOICE_COUNT { out.push(s.mutes[m]); m = m + 1u64 }
+    while m < VOICE_COUNT { out.push(mutes[m]); m = m + 1u64 }
     let p = 0u64
-    while p < PATTERN_COUNT && p < s.patterns.len() {
-        pattern_to_text(s.patterns[p], mut out)
+    while p < PATTERN_COUNT && p < s.pattern_count() {
+        pattern_to_text(s.pattern_at(p), mut out)
         p = p + 1u64
     }
     out
@@ -1262,24 +1294,30 @@ pub fn decode_state_payload(mut s: NineOhNineShared, payload: [u8]) -> bool {
         i = i + 1u32
     }
     if payload.len() >= min_len + 12u64 {
-        s.ui_scale = payload[min_len].to_u32()
+        s.ui_scale.set(payload[min_len].to_u32())
+        let new_mutes = [0u8; 11]
         let m = 0u64
         while m < VOICE_COUNT {
             let mv = payload[min_len + 1u64 + m]
-            s.mutes[m] = if mv <= MUTE_SOLO { mv } else { MUTE_OFF }
+            new_mutes[m] = if mv <= MUTE_SOLO { mv } else { MUTE_OFF }
             m = m + 1u64
         }
+        s.mutes.set(new_mutes)
     }
     let pat_start = min_len + 12u64
-    let p = 0u64
-    while p < PATTERN_COUNT && pat_start + (p + 1u64) * PATTERN_TEXT_LEN <= payload.len() {
-        let sl = payload[(pat_start + p * PATTERN_TEXT_LEN)..(pat_start + (p + 1u64) * PATTERN_TEXT_LEN)]
-        match pattern_from_text(sl) {
-            .Some(pat) => if p < s.patterns.len() { s.patterns[p] = pat }
-            .None => {}
+    // One edit for the whole load, made even when the payload carries no patterns: a successful
+    // state load always moves the state serial.
+    s.patterns.edit({ mut pats =>
+        let p = 0u64
+        while p < PATTERN_COUNT && pat_start + (p + 1u64) * PATTERN_TEXT_LEN <= payload.len() {
+            let sl = payload[(pat_start + p * PATTERN_TEXT_LEN)..(pat_start + (p + 1u64) * PATTERN_TEXT_LEN)]
+            match pattern_from_text(sl) {
+                .Some(pat) => if p < pats.len() { pats[p] = pat }
+                .None => {}
+            }
+            p = p + 1u64
         }
-        p = p + 1u64
-    }
+    })
     s.sync_all_to_rt()
     true
 }
@@ -1304,8 +1342,8 @@ pub fn migrate_legacy_dpf_state(mut s: NineOhNineShared, raw: [u8]) -> bool {
     let k_scale: [u8] = "ui_scale"
     let k_mutes: [u8] = "mutes"
     let applied = 0u32
-    let new_mutes = s.mutes
-    let new_scale = s.ui_scale
+    let new_mutes = s.mutes_now()
+    let new_scale = s.ui_scale_now()
     let staged_idx = Vec.new<u64>()
     let staged_pat = Vec.new<DrumPattern>()
 
@@ -1347,14 +1385,16 @@ pub fn migrate_legacy_dpf_state(mut s: NineOhNineShared, raw: [u8]) -> bool {
     }
     if applied == 0u32 { return false }
     // Commit atomically after full validation
-    s.ui_scale = new_scale
-    s.mutes = new_mutes
-    let k = 0u64
-    while k < staged_idx.len() {
-        let idx = staged_idx[k]
-        if idx < s.patterns.len() { s.patterns[idx] = staged_pat[k] }
-        k = k + 1u64
-    }
+    s.ui_scale.set(new_scale)
+    s.mutes.set(new_mutes)
+    s.patterns.edit({ mut pats =>
+        let k = 0u64
+        while k < staged_idx.len() {
+            let idx = staged_idx[k]
+            if idx < pats.len() { pats[idx] = staged_pat[k] }
+            k = k + 1u64
+        }
+    })
     s.sync_all_to_rt()
     true
 }
@@ -1368,19 +1408,21 @@ pub fn render_ui_png(s: NineOhNineShared, scale: f32) -> Vec<u8> {
     fb.push_text(280.0f32, 30.0f32, 1.0f32, theme.text_muted, "0->12 MULTI-OUT TR-909 + 48-PATTERN SEQUENCER + SMF EXPORT")
 
     let voice_labels: [str; 10] = ["BD", "SD", "LT", "MT", "HT", "RS", "CP", "HH", "CR", "RD"]
+    let mutes = s.mutes_now()
+    let pat0 = s.pattern_at(0u64)
     let c = 0u64
     while c < 10u64 {
         let cx = 24.0f32 + c.to_f32() * 124.0f32
         blood_dsp_ui.widgets.draw_panel(mut fb, blood_dsp_ui.scene.Rect.new(cx, 92.0f32, 114.0f32, 420.0f32), 6.0f32, theme)
         fb.push_text(cx + 40.0f32, 108.0f32, 1.5f32, theme.text, voice_labels[c])
-        let active = s.mutes[c] == MUTE_SOLO
+        let active = mutes[c] == MUTE_SOLO
         blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(cx + 12.0f32, 468.0f32, 90.0f32, 28.0f32), active, false, voice_labels[c], theme)
         c = c + 1u64
     }
     let st = 0u64
     while st < 16u64 {
         let sx = 24.0f32 + st.to_f32() * 77.0f32
-        let lit = s.patterns[0].steps[16u64 + st] != 0u8
+        let lit = pat0.steps[16u64 + st] != 0u8
         blood_dsp_ui.widgets.draw_toggle_button(mut fb, blood_dsp_ui.scene.Rect.new(sx, 690.0f32, 68.0f32, 96.0f32), lit, false, "S", theme)
         st = st + 1u64
     }
