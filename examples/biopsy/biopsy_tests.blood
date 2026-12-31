@@ -138,7 +138,7 @@ test "biopsy_every_factory_specimen_is_non_silent_bounded_and_analysed" {
 
 test "biopsy_selecting_a_specimen_works_in_bounded_steps_per_block_and_mutes_meanwhile" {
     let (sh, au) = example.biopsy.create_pair()
-    assert sh.poll_overview()                               // the one published by prepare
+    assert !sh.poll_overview()                              // create_pair took the one published by prepare
     assert sh.last_ov.source == 0u32 && sh.last_ov.len == 192000u32
     au.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
     au.begin_block(512u32)
@@ -197,10 +197,10 @@ test "biopsy_take_sample_records_the_input_for_the_set_length" {
     au.set_param(example.biopsy.PARAM_TAKE, 0.0)
     au.set_param(example.biopsy.PARAM_TAKE, 1.0)
     assert au.d.rec_len == 384000u64
-    // Picking a factory specimen replaces the live one.
-    au.set_param(example.biopsy.PARAM_SPECIMEN, 0.0)
+    // Picking another factory specimen replaces the live one.
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 1.0)
     au.d.settle()
-    assert !au.d.live && !au.d.recording && au.d.len == 192000u64
+    assert !au.d.live && !au.d.recording && au.d.len == 192000u64 && au.d.cur_spec == 1u32
     sh.destroy()
     au.destroy()
 }
@@ -556,11 +556,595 @@ test "biopsy_editor_selects_and_auditions_slides_and_pulses_take_sample" {
     sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOUBLE_CLICK, kx, ky, 0.0f32, 0u32)
     assert std.f64.abs(plain(sh, example.biopsy.PARAM_PITCH)) < 0.01
     // TAKE SAMPLE is a pulse: up on the click, down again a few frames later.
-    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 770.0f32, 40.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 686.0f32, 40.0f32, 0.0f32, 0u32)
     assert plain(sh, example.biopsy.PARAM_TAKE) == 1.0
     let f = 0u32
     while f < 8u32 { let _ = sh.gui_build_canvas(); f = f + 1u32 }
     assert plain(sh, example.biopsy.PARAM_TAKE) == 0.0
+    // LOAD asks the host for its open dialog, once.
+    assert !sh.gui_take_file_request()
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 800.0f32, 40.0f32, 0.0f32, 0u32)
+    assert sh.gui_take_file_request()
+    assert !sh.gui_take_file_request()
     sh.destroy()
     au.destroy()
+}
+
+// ============================================================================
+// File input and session state
+// ============================================================================
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// A 16-bit PCM WAVE file; `signal(frame, channel)` gives each sample.
+priv fn wav16(rate: u32, channels: u32, frames: u64, signal: (u64, u32) -> f64) -> Vec<u8> {
+    let data_len = (frames * 2u64 * channels.to_u64()).to_u32()
+    let out = Vec.with_capacity<u8>(44u64 + data_len.to_u64())
+    out.push(0x52u8); out.push(0x49u8); out.push(0x46u8); out.push(0x46u8)      // RIFF
+    push_u32(mut out, 36u32 + data_len)
+    out.push(0x57u8); out.push(0x41u8); out.push(0x56u8); out.push(0x45u8)      // WAVE
+    out.push(0x66u8); out.push(0x6Du8); out.push(0x74u8); out.push(0x20u8)      // fmt
+    push_u32(mut out, 16u32)
+    out.push(1u8); out.push(0u8)
+    out.push(channels.to_u8()); out.push(0u8)
+    push_u32(mut out, rate)
+    push_u32(mut out, rate * 2u32 * channels)
+    out.push((2u32 * channels).to_u8()); out.push(0u8)
+    out.push(16u8); out.push(0u8)
+    out.push(0x64u8); out.push(0x61u8); out.push(0x74u8); out.push(0x61u8)      // data
+    push_u32(mut out, data_len)
+    let i = 0u64
+    while i < frames {
+        let c = 0u32
+        while c < channels {
+            let w = example.biopsy.pcm16(signal(i, c).to_f32())
+            out.push((w & 0xFFu64).to_u8())
+            out.push(((w >> 8u64) & 0xFFu64).to_u8())
+            c = c + 1u32
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// 220 Hz at `rate`: full level on the left, half on the right.
+priv fn file_tone(rate: f64, i: u64, c: u32) -> f64 {
+    let amp: f64 = if c == 0u32 { 0.6 } else { 0.3 }
+    amp * std.f64.sin(6.283185307179586 * 220.0 * i.to_f64() / rate)
+}
+
+/// Runs `blocks` empty blocks: adoption, the persisted-store copy and the analysis all advance.
+priv fn pump(mut au: example.biopsy.BiopsyAudio, blocks: u32) {
+    let b = 0u32
+    while b < blocks { au.begin_block(512u32); b = b + 1u32 }
+}
+
+priv fn slice_of(buf: Vec<f32>, from: u64, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n { out.push(buf[from + i]); i = i + 1u64 }
+    out
+}
+
+test "biopsy_a_wav_at_another_rate_is_resampled_handed_over_and_played" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_CUT_HITS, 0.0)
+    // One second at 24 kHz, loaded into a 48 kHz session.
+    let bytes = wav16(24000u32, 2u32, 24000u64, { i, c => file_tone(24000.0, i, c) })
+    assert sh.gui_file("tone 220.wav", bytes.view_of())
+    assert !au.d.file                                       // nothing changes until the audio side takes it
+    pump(mut au, 1u32)
+    assert au.d.file && !au.d.live
+    assert au.d.len == 48000u64                             // twice the frames, the same second
+    assert au.d.buf_l.len() == 384000u64 && au.d.buf_r.len() == 384000u64   // still the full buffer
+    let mid_l = slice_of(au.d.buf_l, 8000u64, 8192u64)
+    let mid_r = slice_of(au.d.buf_r, 8000u64, 8192u64)
+    assert std.f64.abs(tone(mid_l, 220.0) - 0.6) < 0.02     // same pitch, same level
+    assert std.f64.abs(tone(mid_r, 220.0) - 0.3) < 0.02
+    assert tone(mid_l, 440.0) < 0.01 && tone(mid_l, 110.0) < 0.01
+    au.d.settle()
+    pump(mut au, 1u32)
+    sh.sync()
+    assert sh.last_ov.source == example.biopsy.SOURCE_FILE && sh.last_ov.millis == 1000u32
+    assert sh.last_ov.bounds[16] == 48000u32
+    assert sh.user_name == "tone 220.wav" && !sh.file_cut
+    // Slice 1 plays the file.
+    au.note_on(0u8, 36u8, 1.0f32)
+    let x = render(mut au, 2800u64)
+    assert tone(x, 220.0) > 0.2
+    // A specimen parameter change still brings a factory specimen back.
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 3.0)
+    au.d.settle()
+    assert !au.d.file && au.d.cur_spec == 3u32 && au.d.len == 192000u64
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_a_mono_wav_fills_both_channels" {
+    let (sh, au) = example.biopsy.create_pair()
+    let bytes = wav16(48000u32, 1u32, 12000u64, { i, _c => file_tone(48000.0, i, 0u32) })
+    assert sh.gui_file("mono.wav", bytes.view_of())
+    pump(mut au, 1u32)
+    assert au.d.file && au.d.len == 12000u64
+    let i = 0u64
+    while i < 12000u64 {
+        assert au.d.buf_l[i] == au.d.buf_r[i]
+        i = i + 97u64
+    }
+    assert std.f32.abs(au.d.buf_l[3000] - example.biopsy.pcm16_to_f32(example.biopsy.pcm16(file_tone(48000.0, 3000u64, 0u32).to_f32()))) < 1.0e-4f32
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_a_wav_longer_than_the_buffer_is_cut_at_eight_seconds_and_says_so" {
+    let (sh, au) = example.biopsy.create_pair()
+    // Ten seconds at 8 kHz.
+    let bytes = wav16(8000u32, 1u32, 80000u64, { i, _c => 0.5 * std.f64.sin(6.283185307179586 * 100.0 * i.to_f64() / 8000.0) })
+    assert sh.gui_file("long.wav", bytes.view_of())
+    pump(mut au, 1u32)
+    assert au.d.file && au.d.len == 384000u64
+    assert sh.file_cut
+    au.d.settle()
+    pump(mut au, 1u32)
+    sh.sync()
+    assert sh.last_ov.millis == 8000u32
+    // A file that fits clears the mark again.
+    let short = wav16(48000u32, 1u32, 4800u64, { i, _c => file_tone(48000.0, i, 0u32) })
+    assert sh.gui_file("short.wav", short.view_of())
+    assert !sh.file_cut
+    sh.destroy()
+    au.destroy()
+}
+
+test "biopsy_garbage_is_refused_and_leaves_the_specimen_alone" {
+    let (sh, au) = example.biopsy.create_pair()
+    let junk = Vec.with_capacity<u8>(4096u64)
+    let i = 0u64
+    while i < 4096u64 { junk.push(((i * 31u64 + 7u64) % 251u64).to_u8()); i = i + 1u64 }
+    assert !sh.gui_file("junk.wav", junk.view_of())
+    // A WAVE header with its data cut off, and one with no frames.
+    let whole = wav16(48000u32, 2u32, 1000u64, { i, c => file_tone(48000.0, i, c) })
+    let head = slice_bytes(whole, 30u64)
+    assert !sh.gui_file("cut.wav", head.view_of())
+    let empty = wav16(48000u32, 2u32, 0u64, { i, c => file_tone(48000.0, i, c) })
+    assert !sh.gui_file("empty.wav", empty.view_of())
+    assert sh.files_rejected == 3u32
+    pump(mut au, 2u32)
+    assert !au.d.file && !au.d.live && au.d.len == 192000u64 && au.d.cur_spec == 0u32
+    assert sh.user_name == ""
+    let payload = example.biopsy.encode_state_payload(sh)
+    assert payload.len() < 600u64                           // still a factory specimen: no audio saved
+    sh.destroy()
+    au.destroy()
+}
+
+priv fn slice_bytes(b: Vec<u8>, n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n { out.push(b[i]); i = i + 1u64 }
+    out
+}
+
+/// Records one bar with different left and right signals.
+priv fn take_stereo(mut au: example.biopsy.BiopsyAudio, n: u64) {
+    au.set_param(example.biopsy.PARAM_TAKE, 0.0)
+    au.set_param(example.biopsy.PARAM_TAKE, 1.0)
+    let i = 0u64
+    while i < n {
+        let _ = au.process_stereo(rec_left(i), rec_right(i))
+        i = i + 1u64
+    }
+    au.d.settle()
+}
+
+priv fn rec_left(i: u64) -> f32 { sine_440(i) }
+priv fn rec_right(i: u64) -> f32 {
+    (0.37 * std.f64.sin(6.283185307179586 * 613.0 * i.to_f64() / 48000.0 + 0.4)).to_f32()
+}
+
+test "biopsy_state_restores_a_recorded_specimen_exactly_at_16_bit" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
+    au.d.settle()
+    take_stereo(mut au, BAR)
+    // The recording reaches the persisted store a bounded number of frames per block.
+    pump(mut au, 1u32)
+    let partial = example.biopsy.encode_state_payload(sh)
+    assert partial.len() > 30000u64 && partial.len() < 40000u64     // 8192 frames so far
+    pump(mut au, 12u32)
+    std.sync.Shared.with(sh.store, { st => st.set_normalized_from(example.biopsy.PARAM_PITCH.to_u64(), 0.75f32, .PluginUi) })
+    std.sync.Shared.with(sh.store, { st => st.set_normalized_from(example.biopsy.PARAM_SPECIMEN.to_u64(), 0.6666667f32, .PluginUi) })
+    let payload = example.biopsy.encode_state_payload(sh)
+    assert payload.len() > 384000u64 && payload.len() < 384600u64   // 96000 frames x 2 channels x 2 bytes
+
+    // A fresh instance, as after reopening the session.
+    let (sh2, au2) = example.biopsy.create_pair()
+    assert example.biopsy.decode_state_payload(mut sh2, payload.view_of())
+    assert std.f64.abs(plain(sh2, example.biopsy.PARAM_PITCH) - 12.0) < 0.01
+    pump(mut au2, 1u32)
+    assert au2.d.live && !au2.d.file && au2.d.len == BAR
+    let i = 0u64
+    while i < BAR {
+        assert au2.d.buf_l[i] == example.biopsy.pcm16_to_f32(example.biopsy.pcm16(rec_left(i)))
+        assert au2.d.buf_r[i] == example.biopsy.pcm16_to_f32(example.biopsy.pcm16(rec_right(i)))
+        i = i + 1u64
+    }
+    assert au2.d.buf_l[BAR + 5u64] == 0.0f32
+    // The restored specimen parameter arriving afterwards does not swap in a factory specimen.
+    au2.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
+    assert au2.d.live && au2.d.job != 1u32
+    au2.d.settle()
+    pump(mut au2, 1u32)
+    sh2.sync()
+    assert sh2.last_ov.source == example.biopsy.SOURCE_LIVE && sh2.last_ov.len == 96000u32
+    // Saving again gives the same bytes: nothing degrades from one session to the next.
+    let again = example.biopsy.encode_state_payload(sh2)
+    assert again.len() == payload.len()
+    let k = 0u64
+    while k < payload.len() { assert again[k] == payload[k]; k = k + 1u64 }
+
+    // The other order: the parameter first (a factory job starts), then the specimen.
+    let (sh3, au3) = example.biopsy.create_pair()
+    assert example.biopsy.decode_state_payload(mut sh3, payload.view_of())
+    au3.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
+    pump(mut au3, 1u32)
+    au3.d.settle()
+    assert au3.d.live && au3.d.len == BAR && au3.d.buf_r[4321] == example.biopsy.pcm16_to_f32(example.biopsy.pcm16(rec_right(4321u64)))
+    // A session opened at another rate gets the specimen resampled: same length in time.
+    let (sh4, au4) = example.biopsy.create_pair()
+    au4.prepare(96000.0, 512u32)
+    assert example.biopsy.decode_state_payload(mut sh4, payload.view_of())
+    pump(mut au4, 1u32)
+    assert au4.d.live && au4.d.len == 192000u64 && au4.d.buf_l.len() == 768000u64
+    sh.destroy(); au.destroy(); sh2.destroy(); au2.destroy(); sh3.destroy(); au3.destroy(); sh4.destroy(); au4.destroy()
+}
+
+priv fn find_tag(b: Vec<u8>, t0: u8, t1: u8, t2: u8, t3: u8) -> u64 {
+    let i = 0u64
+    while i + 4u64 <= b.len() {
+        if b[i] == t0 && b[i + 1u64] == t1 && b[i + 2u64] == t2 && b[i + 3u64] == t3 { return i }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+test "biopsy_state_rejects_short_and_wrong_version_payloads_and_restores_factory_by_index" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    take(mut au, BAR, { i => sine_440(i) })
+    pump(mut au, 13u32)
+    let payload = example.biopsy.encode_state_payload(sh)
+    // Both channels were the same: saved as one.
+    assert payload.len() > 192000u64 && payload.len() < 192600u64
+
+    let (sh2, au2) = example.biopsy.create_pair()
+    std.sync.Shared.with(sh2.store, { st => st.set_normalized_from(example.biopsy.PARAM_PITCH.to_u64(), 0.25f32, .PluginUi) })
+    let short = slice_bytes(payload, payload.len() - 100u64)
+    assert !example.biopsy.decode_state_payload(mut sh2, short.view_of())
+    let empty = Vec.new<u8>()
+    assert !example.biopsy.decode_state_payload(mut sh2, empty.view_of())
+    let at = find_tag(payload, 0x53u8, 0x50u8, 0x45u8, 0x43u8)
+    assert at < payload.len()
+    let bad = slice_bytes(payload, payload.len())
+    bad[at + 8u64] = 9u8                                     // the specimen chunk's version
+    assert !example.biopsy.decode_state_payload(mut sh2, bad.view_of())
+    // Nothing was touched by the refused payloads: parameters and specimen are as before.
+    assert std.f64.abs(plain(sh2, example.biopsy.PARAM_PITCH) + 12.0) < 0.01
+    pump(mut au2, 2u32)
+    assert !au2.d.live && !au2.d.file && au2.d.cur_spec == 0u32 && au2.d.job == 0u32
+    // The good payload loads.
+    assert example.biopsy.decode_state_payload(mut sh2, payload.view_of())
+    pump(mut au2, 1u32)
+    assert au2.d.live && au2.d.len == BAR && au2.d.buf_r[777] == au2.d.buf_l[777]
+
+    // A factory specimen is saved as its index only, and loading it replaces a live sample.
+    let (sh3, au3) = example.biopsy.create_pair()
+    std.sync.Shared.with(sh3.store, { st => st.set_normalized_from(example.biopsy.PARAM_SPECIMEN.to_u64(), 1.0f32, .PluginUi) })
+    au3.set_param(example.biopsy.PARAM_SPECIMEN, 3.0)
+    au3.d.settle()
+    pump(mut au3, 1u32)
+    let small = example.biopsy.encode_state_payload(sh3)
+    assert small.len() < 600u64
+    assert example.biopsy.decode_state_payload(mut sh2, small.view_of())
+    pump(mut au2, 1u32)
+    au2.d.settle()
+    assert !au2.d.live && au2.d.cur_spec == 3u32 && au2.d.len == 192000u64
+    sh.destroy(); au.destroy(); sh2.destroy(); au2.destroy(); sh3.destroy(); au3.destroy()
+}
+
+test "biopsy_state_keeps_a_loaded_files_name_and_cut_mark_and_tops_out_at_eight_seconds" {
+    let (sh, au) = example.biopsy.create_pair()
+    // Ten seconds of two different channels at 12 kHz: cut to 8 s = 384000 frames at 48 kHz.
+    let bytes = wav16(12000u32, 2u32, 120000u64, { i, c => file_tone(12000.0, i, c) })
+    assert sh.gui_file("a long take.wav", bytes.view_of())
+    pump(mut au, 1u32)
+    let payload = example.biopsy.encode_state_payload(sh)
+    // The largest state at 48 kHz: 384000 frames x 4 bytes, plus under 1 kB of header and parameters.
+    assert payload.len() > 1536000u64 && payload.len() < 1537000u64
+    let (sh2, au2) = example.biopsy.create_pair()
+    assert example.biopsy.decode_state_payload(mut sh2, payload.view_of())
+    assert sh2.user_name == "a long take.wav" && sh2.file_cut
+    pump(mut au2, 1u32)
+    assert au2.d.file && au2.d.len == 384000u64
+    assert au2.d.buf_l[100000] == au.d.buf_l[100000] || std.f32.abs(au2.d.buf_l[100000] - au.d.buf_l[100000]) < 0.0001f32
+    sh.destroy(); au.destroy(); sh2.destroy(); au2.destroy()
+}
+
+test "biopsy_a_user_specimen_survives_a_sample_rate_change" {
+    let (sh, au) = example.biopsy.create_pair()
+    au.set_param(example.biopsy.PARAM_LENGTH, 0.0)
+    take(mut au, BAR, { i => sine_440(i) })
+    au.prepare(96000.0, 512u32)
+    assert au.d.live && au.d.len == 192000u64 && au.d.buf_l.len() == 768000u64
+    // Still 440 Hz at the new rate: the 48 kHz helper reads a 96 kHz buffer an octave low.
+    let mid = slice_of(au.d.buf_l, 20000u64, 8192u64)
+    assert std.f64.abs(tone(mid, 220.0) - 0.5) < 0.02 && tone(mid, 440.0) < 0.01
+    // A file dropped now is decoded for the new rate.
+    let bytes = wav16(48000u32, 1u32, 24000u64, { i, _c => file_tone(48000.0, i, 0u32) })
+    assert sh.gui_file("half.wav", bytes.view_of())
+    pump(mut au, 1u32)
+    assert au.d.file && au.d.len == 48000u64
+    sh.destroy()
+    au.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Split memory (the web): editor and audio are two instances. Only files, parameters, the
+// status word and the overview blob cross, and the editor instance's audio half never runs.
+// ---------------------------------------------------------------------------
+
+/// Decaying 1 kHz hits every quarter second at 22.05 kHz.
+priv fn drop_hits(i: u64, _c: u32) -> f64 {
+    let step = i / 5512u64
+    let t = (i - step * 5512u64).to_f64() / 22050.0
+    0.8 * std.f64.sin(6.283185307179586 * 1000.0 * t) * std.f64.exp(-t / 0.05)
+}
+
+priv fn set_store(sh: example.biopsy.BiopsyShared, pid: u32, value: f64) {
+    let spec = example.biopsy.param_spec_of(pid)
+    let n = blood_dsp_params.spec.normalize_plain(spec, value).to_f32()
+    std.sync.Shared.with(sh.store, { st => st.set_normalized_from(pid.to_u64(), n, .PluginUi) })
+}
+
+priv fn same_overview(a: example.biopsy.Overview, b: example.biopsy.Overview) -> bool {
+    if a.len != b.len || a.slices != b.slices || a.source != b.source || a.millis != b.millis { return false }
+    let i = 0u64
+    while i < example.biopsy.OVERVIEW_COLS { if a.cols[i] != b.cols[i] { return false }; i = i + 1u64 }
+    let j = 0u64
+    while j <= example.biopsy.MAX_SLICES { if a.bounds[j] != b.bounds[j] { return false }; j = j + 1u64 }
+    true
+}
+
+test "biopsy_split_memory_editor_shows_a_dropped_file_before_and_after_the_audio_instance_reports" {
+    let (sh_a, au_a) = example.biopsy.create_pair()     // the audio instance
+    let (sh_b, au_b) = example.biopsy.create_pair()     // the editor instance: au_b never runs
+    pump(mut au_a, 2u32)
+    let _ = render(mut au_a, 512u64)
+    // The audio instance's blob and status reach the editor: the first factory specimen.
+    let blob0 = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    sh_a.pack_rt_blob(mut blob0)
+    assert sh_b.apply_rt_blob(blob0.view_of())
+    let (st0, _h0) = sh_a.pack_rt_status()
+    sh_b.apply_rt_status(st0)
+    let _ = sh_b.gui_build_canvas()
+    assert sh_b.last_ov.source == 0u32 && sh_b.last_ov.millis == 4000u32
+
+    // The same file goes to both. Two seconds at 22.05 kHz.
+    let bytes = wav16(22050u32, 1u32, 44100u64, { i, c => drop_hits(i, c) })
+    assert sh_b.gui_file("webdrop.wav", bytes.view_of())
+    assert sh_a.gui_file("webdrop.wav", bytes.view_of())
+
+    // The editor shows it at once, with no audio block run anywhere: name, duration, overview.
+    assert sh_b.user_name == "webdrop.wav" && !sh_b.file_cut
+    assert sh_b.last_ov.source == example.biopsy.SOURCE_FILE
+    assert sh_b.last_ov.millis == 2000u32 && sh_b.last_ov.len == 96000u32
+    assert sh_b.last_ov.slices == 16u32 && sh_b.last_ov.bounds[16] == 96000u32
+    let loud = 0u32
+    let c = 0u64
+    while c < example.biopsy.OVERVIEW_COLS {
+        if example.biopsy.col_level(sh_b.last_ov.cols[c]) > 0.3f32 { loud = loud + 1u32 }
+        c = c + 1u64
+    }
+    assert loud > 40u32
+    let own = sh_b.last_ov
+
+    // The audio instance has not run yet: its blob still says factory. A repeat of a blob the
+    // editor already had is not news and must not put the old specimen back.
+    assert !au_a.d.file
+    let stale = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    sh_a.pack_rt_blob(mut stale)
+    assert sh_b.apply_rt_blob(stale.view_of())
+    let _ = sh_b.gui_build_canvas()
+    assert sh_b.last_ov.source == example.biopsy.SOURCE_FILE && sh_b.last_ov.millis == 2000u32
+    // Neither does a new blob that is still about the factory specimen (a web host sends one
+    // when audio starts): the editor holds the file until the audio side shows it too.
+    au_a.set_param(example.biopsy.PARAM_SLICES, 2.0)
+    au_a.set_param(example.biopsy.PARAM_SLICES, 1.0)
+    pump(mut au_a, 0u32)
+    let older = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    example.biopsy.encode_overview(au_a.d.overview(), mut older)
+    assert older[8] != stale[8] && older[20] == 0u8      // another serial, still factory
+    assert sh_b.apply_rt_blob(older.view_of())
+    assert sh_b.last_ov.source == example.biopsy.SOURCE_FILE && sh_b.hold
+
+    // Only instance A runs audio. Its status and blob are copied to B.
+    pump(mut au_a, 40u32)
+    let _ = render(mut au_a, 1024u64)
+    assert au_a.d.file && au_a.d.len == 96000u64
+    let (st1, _h1) = sh_a.pack_rt_status()
+    assert example.biopsy.status_beat(st1) != example.biopsy.status_beat(st0)
+    sh_b.apply_rt_status(st1)
+    let blob1 = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    sh_a.pack_rt_blob(mut blob1)
+    assert sh_b.apply_rt_blob(blob1.view_of())
+    let _ = sh_b.gui_build_canvas()
+    let theirs = au_a.d.overview()
+    assert sh_b.last_ov.serial == theirs.serial
+    assert same_overview(sh_b.last_ov, theirs)
+    // The editor's own analysis was the same picture.
+    assert same_overview(own, theirs)
+    assert sh_b.user_name == "webdrop.wav" && !sh_b.hold
+
+    // A factory specimen picked in the audio instance comes back through the blob.
+    au_a.set_param(example.biopsy.PARAM_SPECIMEN, 2.0)
+    pump(mut au_a, 40u32)
+    let blob2 = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    sh_a.pack_rt_blob(mut blob2)
+    assert sh_b.apply_rt_blob(blob2.view_of())
+    assert sh_b.last_ov.source == 2u32 && sh_b.last_ov.millis == 4000u32
+    sh_a.destroy()
+    au_a.destroy()
+    sh_b.destroy()
+    au_b.destroy()
+}
+
+test "biopsy_editor_alone_shows_specimen_and_slicing_changes_when_no_audio_runs" {
+    let (sh, au) = example.biopsy.create_pair()         // `au` never runs a block
+    let _ = sh.gui_build_canvas()
+    assert sh.last_ov.source == 0u32 && sh.last_ov.slices == 16u32
+    // The `>` button of the specimen box.
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 596.0f32, 40.0f32, 0.0f32, 0u32)
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_UP, 596.0f32, 40.0f32, 0.0f32, 0u32)
+    assert plain(sh, example.biopsy.PARAM_SPECIMEN) == 1.0
+    let _ = sh.gui_build_canvas()
+    assert sh.last_ov.source == 1u32 && sh.last_ov.millis == 4000u32 && sh.last_ov.len == 192000u32
+    // The same specimen the audio side would have made.
+    let (sh2, au2) = example.biopsy.create_pair()
+    au2.set_param(example.biopsy.PARAM_SPECIMEN, 1.0)
+    au2.d.settle()
+    assert same_overview(sh.last_ov, au2.d.overview())
+    // Slice count and cut-at-hits re-cut what is shown.
+    set_store(sh, example.biopsy.PARAM_SLICES, 2.0)
+    set_store(sh, example.biopsy.PARAM_CUT_HITS, 0.0)
+    let _ = sh.gui_build_canvas()
+    assert sh.last_ov.source == 1u32 && sh.last_ov.slices == 32u32
+    assert sh.last_ov.bounds[1] == 6000u32 && sh.last_ov.bounds[32] == 192000u32
+    // A loaded file is re-cut from the stored copy and stays the file.
+    let bytes = wav16(22050u32, 1u32, 44100u64, { i, c => drop_hits(i, c) })
+    assert sh.gui_file("webdrop.wav", bytes.view_of())
+    assert sh.last_ov.source == example.biopsy.SOURCE_FILE && sh.last_ov.slices == 32u32
+    set_store(sh, example.biopsy.PARAM_SLICES, 0.0)
+    let _ = sh.gui_build_canvas()
+    assert sh.last_ov.source == example.biopsy.SOURCE_FILE && sh.last_ov.slices == 8u32
+    assert sh.last_ov.bounds[4] == 48000u32 && sh.last_ov.millis == 2000u32
+    // Restoring a session without a user specimen brings its factory specimen back.
+    let saved = example.biopsy.encode_state_payload(sh2)
+    assert example.biopsy.decode_state_payload(mut sh, saved.view_of())
+    let _ = sh.gui_build_canvas()
+    assert sh.last_ov.source == 0u32 && sh.last_ov.slices == 16u32
+    sh.destroy()
+    au.destroy()
+    sh2.destroy()
+    au2.destroy()
+}
+
+test "biopsy_editor_leaves_the_overview_to_a_running_audio_side" {
+    let (sh, au) = example.biopsy.create_pair()
+    // Audio runs: the status heartbeat moves between editor frames.
+    let _ = render(mut au, 512u64)
+    let _ = sh.gui_build_canvas()
+    set_store(sh, example.biopsy.PARAM_SPECIMEN, 3.0)
+    let _ = render(mut au, 512u64)
+    let _ = sh.gui_build_canvas()
+    // Nothing was analysed on the editor thread: the old overview stays until audio answers.
+    assert sh.last_ov.source == 0u32 && sh.pend
+    au.set_param(example.biopsy.PARAM_SPECIMEN, 3.0)
+    pump(mut au, 40u32)
+    let _ = render(mut au, 512u64)
+    let _ = sh.gui_build_canvas()
+    assert sh.last_ov.source == 3u32 && !sh.pend
+    assert same_overview(sh.last_ov, au.d.overview())
+    sh.destroy()
+    au.destroy()
+}
+
+/// A web host sends the editor instance's whole state to the audio instance each time it changes.
+priv fn push_state(sh_editor: example.biopsy.BiopsyShared, mut sh_audio: example.biopsy.BiopsyShared) {
+    let st = example.biopsy.encode_state_payload(sh_editor)
+    assert example.biopsy.decode_state_payload(mut sh_audio, st.view_of())
+}
+
+priv fn set_both(sh_editor: example.biopsy.BiopsyShared, mut au: example.biopsy.BiopsyAudio, pid: u32, value: f64) {
+    set_store(sh_editor, pid, value)
+    au.set_param(pid, value)
+}
+
+test "biopsy_split_memory_state_pushes_leave_the_audio_instances_specimen_alone" {
+    let (sh_a, au_a) = example.biopsy.create_pair()     // the audio instance
+    let (sh_b, au_b) = example.biopsy.create_pair()     // the editor instance
+    // A knob moves: parameters cross, and the state names the factory specimen already playing.
+    au_a.note_on(0u8, 36u8, 1.0f32)
+    let _ = render(mut au_a, 256u64)
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_GAIN, -6.0)
+    push_state(sh_b, mut sh_a)
+    pump(mut au_a, 2u32)
+    assert !example.biopsy.status_busy(au_a.d.status_word())    // nothing synthesized again
+    assert au_a.d.active_voices() == 1u32                       // and the note still sounds
+    assert std.f64.abs(plain(sh_a, example.biopsy.PARAM_GAIN) - (-6.0)) < 1.0e-4
+
+    // TAKE SAMPLE pulses a parameter: two more state pushes while the recording runs.
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_LENGTH, 0.0)
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_TAKE, 1.0)
+    push_state(sh_b, mut sh_a)
+    pump(mut au_a, 1u32)
+    assert au_a.d.recording
+    let want = au_a.d.rec_len
+    assert want == 96000u64
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_TAKE, 0.0)
+    push_state(sh_b, mut sh_a)
+    let i = 0u64
+    while i < want {
+        if i % 512u64 == 0u64 { au_a.begin_block(512u32) }
+        let _ = au_a.process_stereo(sine_440(i), sine_440(i))
+        i = i + 1u64
+    }
+    pump(mut au_a, 40u32)
+    assert au_a.d.live && au_a.d.len == want && !au_a.d.recording
+
+    // The editor learns of the recording from the blob and shows it.
+    let blob = Vec.with_capacity<u8>(example.biopsy.RT_BLOB_BYTES)
+    sh_a.pack_rt_blob(mut blob)
+    assert sh_b.apply_rt_blob(blob.view_of())
+    let _ = sh_b.gui_build_canvas()
+    assert sh_b.last_ov.source == example.biopsy.SOURCE_LIVE && sh_b.last_ov.millis == 2000u32
+
+    // The editor instance has no copy of it. Its next state must not send the audio instance
+    // back to the factory specimen.
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_GAIN, -3.0)
+    push_state(sh_b, mut sh_a)
+    pump(mut au_a, 4u32)
+    assert au_a.d.live && au_a.d.len == want
+    assert std.f64.abs(plain(sh_a, example.biopsy.PARAM_GAIN) - (-3.0)) < 1.0e-4
+    // Picking a factory specimen still replaces it, through the parameter.
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_SPECIMEN, 2.0)
+    push_state(sh_b, mut sh_a)
+    pump(mut au_a, 40u32)
+    assert !au_a.d.live && au_a.d.cur_spec == 2u32 && au_a.d.len == 192000u64
+
+    // A short file is small enough to travel inside the state. The same state again, with only
+    // a knob moved, does not load it a second time: a held note keeps sounding.
+    let bytes = wav16(48000u32, 1u32, 9600u64, { i, _c => file_tone(48000.0, i, 0u32) })
+    assert sh_b.gui_file("short.wav", bytes.view_of())
+    assert sh_a.gui_file("short.wav", bytes.view_of())
+    push_state(sh_b, mut sh_a)
+    pump(mut au_a, 4u32)
+    assert au_a.d.file && au_a.d.len == 9600u64
+    au_a.note_on(0u8, 36u8, 1.0f32)
+    let _ = render(mut au_a, 64u64)
+    assert au_a.d.active_voices() == 1u32
+    set_both(sh_b, mut au_a, example.biopsy.PARAM_GAIN, -9.0)
+    push_state(sh_b, mut sh_a)
+    pump(mut au_a, 2u32)
+    assert au_a.d.file && au_a.d.active_voices() == 1u32
+    assert !example.biopsy.status_busy(au_a.d.status_word())
+    sh_a.destroy()
+    au_a.destroy()
+    sh_b.destroy()
+    au_b.destroy()
 }

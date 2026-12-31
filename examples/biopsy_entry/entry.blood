@@ -150,61 +150,6 @@ priv fn shared_set_plain(mut s: example.biopsy.BiopsyShared, param_id: u32, plai
     }
 }
 
-priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
-    out.push((v & 0xFFu32).to_u8())
-    out.push(((v >> 8u32) & 0xFFu32).to_u8())
-    out.push(((v >> 16u32) & 0xFFu32).to_u8())
-    out.push(((v >> 24u32) & 0xFFu32).to_u8())
-}
-
-priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
-    bytes[off].to_u32()
-        | (bytes[off + 1u64].to_u32() << 8u32)
-        | (bytes[off + 2u64].to_u32() << 16u32)
-        | (bytes[off + 3u64].to_u32() << 24u32)
-}
-
-priv fn auto_encode_state(s: example.biopsy.BiopsyShared) -> Vec<u8> {
-    let n = ENTRY_PARAM_COUNT
-    let out = Vec.with_capacity<u8>(4u64 + n.to_u64() * 8u64)
-    push_u32_le(mut out, n)
-    let slot = 0u32
-    while slot < n {
-        let id = param_id_of(slot)
-        let v = match shared_get_plain(s, id) {
-            .Some(x) => x
-            .None => 0.0
-        }
-        push_u32_le(mut out, id)
-        push_u32_le(mut out, v.to_f32().to_bits())
-        slot = slot + 1u32
-    }
-    out
-}
-
-priv fn auto_decode_state(mut s: example.biopsy.BiopsyShared, payload: [u8]) -> bool {
-    if payload.len() < 4u64 { return false }
-    let n = read_u32_le(payload, 0u64)
-    if payload.len() != 4u64 + n.to_u64() * 8u64 { return false }
-    // Validate all encoded values are finite before mutating live state
-    let i = 0u64
-    while i < n.to_u64() {
-        let bits = read_u32_le(payload, 4u64 + i * 8u64 + 4u64)
-        let v = std.f32.from_bits(bits).to_f64()
-        if !(v == v && (v - v) == 0.0) { return false }
-        i = i + 1u64
-    }
-    let j = 0u64
-    while j < n.to_u64() {
-        let id = read_u32_le(payload, 4u64 + j * 8u64)
-        let bits = read_u32_le(payload, 4u64 + j * 8u64 + 4u64)
-        let v = std.f32.from_bits(bits).to_f64()
-        let _ = shared_set_plain(mut s, id, v, .StateRestore)
-        j = j + 1u64
-    }
-    true
-}
-
 priv fn sync_store_to_audio(mut a: example.biopsy.BiopsyAudio) {
     let lg = a.last_gen
     let ids: [u32; 16] = [0u32; 16]
@@ -526,7 +471,7 @@ pub fn cabi_state_save(
 ) -> i32 {
     let _ = context
     let payload_opt = std.hot.try_with_box_mut<example.biopsy.BiopsyShared, Vec<u8>>(shared_handle, { s =>
-        auto_encode_state(s)
+        example.biopsy.encode_state_payload(s)
     })
     let payload = match move payload_opt {
         .Some(p) => move p
@@ -561,7 +506,7 @@ pub fn cabi_state_load(
         return blood_dsp_cabi.abi.BLOOD_ERR_CORRUPT
     }
     match std.hot.try_with_box_mut<example.biopsy.BiopsyShared, i32>(handles.shared_handle, { mut s =>
-        if auto_decode_state(mut s, payload.view_of()) {
+        if example.biopsy.decode_state_payload(mut s, payload.view_of()) {
             blood_dsp_cabi.abi.BLOOD_OK
         } else {
             blood_dsp_cabi.abi.BLOOD_ERR_CORRUPT
@@ -580,7 +525,7 @@ pub fn cabi_state_save_bytes(
     out_len: std.ffi.MutPtr<u32>,
 ) -> i32 {
     let payload_opt = std.hot.try_with_box_mut<example.biopsy.BiopsyShared, Vec<u8>>(shared_handle, { s =>
-        auto_encode_state(s)
+        example.biopsy.encode_state_payload(s)
     })
     let payload = match move payload_opt {
         .Some(p) => move p
@@ -616,7 +561,7 @@ pub fn cabi_state_load_bytes(
     }
     if schema_ver != ENTRY_SCHEMA_VER { return 0i32 }
     match std.hot.try_with_box_mut<example.biopsy.BiopsyShared, i32>(shared_handle, { mut s =>
-        if auto_decode_state(mut s, payload.view_of()) { 1i32 } else { 0i32 }
+        if example.biopsy.decode_state_payload(mut s, payload.view_of()) { 1i32 } else { 0i32 }
     }) {
         .Some(rc) => rc
         .None => 0i32
@@ -853,6 +798,44 @@ pub fn cabi_gui_key(
     }
 }
 
+@export("blood_dsp_v1_gui_file")
+pub fn cabi_gui_file(
+    shared_handle: u64,
+    name_ptr: std.ffi.Ptr<u8>,
+    name_len: u32,
+    data: std.ffi.Ptr<u8>,
+    len: u32,
+) -> i32 {
+    if len == 0u32 || len > 268435456u32 || name_len > 4096u32 { return 0i32 }
+    let name_bytes = Vec.filled<u8>(name_len.to_u64(), 0u8)
+    let buf = Vec.filled<u8>(len.to_u64(), 0u8)
+    provide { std.Unsafe } {
+        if std.ffi.Ptr.is_null(data) { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+        if name_len > 0u32 && std.ffi.Ptr.is_null(name_ptr) { return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG }
+        let k = 0u64
+        while k < name_len.to_u64() { name_bytes[k] = std.ffi.Ptr.read_at(name_ptr, k); k = k + 1u64 }
+        let i = 0u64
+        while i < len.to_u64() { buf[i] = std.ffi.Ptr.read_at(data, i); i = i + 1u64 }
+    }
+    let name = std.text.from_utf8(name_bytes) ?? ""
+    match std.hot.try_with_box_mut<example.biopsy.BiopsyShared, i32>(shared_handle, { mut s =>
+        if s.gui_file(name, buf.view_of()) { 1i32 } else { 0i32 }
+    }) {
+        .Some(rc) => rc
+        .None => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_gui_take_file_request")
+pub fn cabi_gui_take_file_request(shared_handle: u64) -> i32 {
+    match std.hot.try_with_box_mut<example.biopsy.BiopsyShared, i32>(shared_handle, { mut s =>
+        if s.gui_take_file_request() { 1i32 } else { 0i32 }
+    }) {
+        .Some(rc) => rc
+        .None => 0i32
+    }
+}
+
 @export("blood_dsp_v1_gui_pop_midi")
 pub fn cabi_gui_pop_midi(
     shared_handle: u64,
@@ -913,7 +896,8 @@ pub fn cabi_gui_set_rt_status(
     }
 }
 
-// Hand-added: the overview blob for hosts where audio and editor do not share memory.
+// Hand-added (gen-entry does not emit these): the overview blob for hosts where audio and
+// editor do not share memory.
 @export("blood_dsp_v1_gui_get_rt_blob")
 pub fn cabi_gui_get_rt_blob(
     shared_handle: u64,
