@@ -287,6 +287,8 @@ static void gui_map_client_xy(BloodClapGuiWin *g, HWND hwnd, int raw_x, int raw_
     *out_y = (ch > 0.0f) ? ((float)raw_y * (float)g->logical_h / ch) : (float)raw_y;
 }
 
+#include "blood_gui_frame_cache.h"
+
 static bool gui_rebuild_frame(BloodClapGuiWin *g) {
     if (!g) return false;
     uint32_t cl = 0, sl = 0, tl = 0, cur = 0;
@@ -734,6 +736,10 @@ BloodClapGuiWin *blood_clap_gui_win_create_ex(
     g->cmds = static_cast<BloodDrawCmdV1 *>(std::calloc(WIN_GUI_MAX_CMDS, sizeof(BloodDrawCmdV1)));
     g->segs = static_cast<BloodPathSegV1 *>(std::calloc(WIN_GUI_MAX_SEGS, sizeof(BloodPathSegV1)));
     g->text = static_cast<uint8_t *>(std::calloc(WIN_GUI_MAX_TEXT, 1));
+    blood_gui_frame_cache_take(g->shared_handle,
+        g->cmds, WIN_GUI_MAX_CMDS, &g->cmds_len,
+        g->segs, WIN_GUI_MAX_SEGS, &g->segs_len,
+        g->text, WIN_GUI_MAX_TEXT, &g->text_len);
 #ifdef BLOOD_PLUGIN_HW_MIDI
     g->hw_midi = blood_midi_hw_win_create(g->plugin_name);
     g->last_hw_tick_ms = GetTickCount64();
@@ -778,6 +784,7 @@ void blood_clap_gui_win_destroy(BloodClapGuiWin *g) {
     std::free(g->pre_param_vals);
     std::free(g->post_param_vals);
     std::free(g->active_gestures);
+    blood_gui_frame_cache_put(g->shared_handle, g->cmds, g->cmds_len, g->segs, g->segs_len, g->text, g->text_len);
     std::free(g->cmds);
     std::free(g->segs);
     std::free(g->text);

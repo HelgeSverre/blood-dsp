@@ -268,10 +268,16 @@ static CGFloat gui_view_backing_scale(NSView *v) {
     return sc;
 }
 
+#include "blood_gui_frame_cache.h"
+
 static bool gui_metal_can_present(const BloodClapGuiMac *g) {
     if (!g || !g->metal || !g->metal_layer || !g->view) return false;
     if (!g->visible || !g->attached) return false;
-    if ([g->view isHidden]) return false;
+    /* A present while the view is off screen (no window, or a host that hides a container above
+     * it, as FL Studio does for its wrapper settings page) is dropped by Core Animation, and an
+     * idle editor would never draw again: wait, and `viewDidUnhide` presents the frame. */
+    if ([g->view window] == nil) return false;
+    if ([g->view isHiddenOrHasHiddenAncestor]) return false;
     NSRect b = [g->view bounds];
     if (!isfinite(b.size.width) || !isfinite(b.size.height) || b.size.width < 1.0 || b.size.height < 1.0) {
         return false;
@@ -686,9 +692,37 @@ static void imp_gui_viewDidMoveToWindow(id self, SEL _cmd) {
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
 #ifdef BLOOD_UI_METAL
-    if (g->metal && [(NSView *)self window] != nil) {
-        gui_sync_metal_layer(g, true, true);
+    if (g->metal) {
+        g->metal_presented_once = false;
+        if ([(NSView *)self window] != nil) gui_sync_metal_layer(g, true, true);
     }
+#endif
+}
+
+/* Sent when this view or any view above it is shown again. The layer has lost what it showed, and
+ * the plugin may have nothing new to draw, so the last frame is presented again. */
+static void imp_gui_viewDidUnhide(id self, SEL _cmd) {
+    struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return;
+#ifdef BLOOD_UI_METAL
+    if (g->metal) {
+        g->metal_presented_once = false;
+        gui_sync_metal_layer(g, true, true);
+        return;
+    }
+#endif
+    [(NSView *)self setNeedsDisplay:YES];
+}
+
+static void imp_gui_viewDidHide(id self, SEL _cmd) {
+    struct objc_super sup = { .receiver = self, .super_class = [NSView class] };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    BloodClapGuiMac *g = gui_from_obj(self);
+    if (!g) return;
+#ifdef BLOOD_UI_METAL
+    g->metal_presented_once = false;
 #endif
 }
 
@@ -997,6 +1031,8 @@ static void ensure_gui_classes(void) {
             class_addMethod(vc, @selector(setFrameSize:), (IMP)imp_gui_setFrameSize, sig_set_frame_size);
             class_addMethod(vc, @selector(viewDidMoveToWindow), (IMP)imp_gui_viewDidMoveToWindow, "v@:");
             class_addMethod(vc, @selector(viewDidChangeBackingProperties), (IMP)imp_gui_viewDidChangeBackingProperties, "v@:");
+            class_addMethod(vc, @selector(viewDidUnhide), (IMP)imp_gui_viewDidUnhide, "v@:");
+            class_addMethod(vc, @selector(viewDidHide), (IMP)imp_gui_viewDidHide, "v@:");
             class_addMethod(vc, @selector(updateTrackingAreas), (IMP)imp_gui_updateTrackingAreas, "v@:");
             class_addMethod(vc, @selector(mouseDown:), (IMP)imp_gui_mouseDown, "v@:@");
             class_addMethod(vc, @selector(rightMouseDown:), (IMP)imp_gui_rightMouseDown, "v@:@");
@@ -1128,6 +1164,10 @@ BloodClapGuiMac *blood_clap_gui_mac_create_ex(
         blood_clap_gui_mac_destroy(g);
         return NULL;
     }
+    blood_gui_frame_cache_take(g->shared_handle,
+        g->cmds, CLAP_GUI_MAX_CMDS, &g->cmds_len,
+        g->segs, CLAP_GUI_MAX_SEGS, &g->segs_len,
+        g->text, CLAP_GUI_MAX_TEXT, &g->text_len);
 #else
     g->canvas_ctx = blood_mac_canvas_create();
     g->surface = blood_mac_surface_create(w, h, 2.0f);
@@ -1191,6 +1231,7 @@ void blood_clap_gui_mac_set_context_menu_cb(
 
 void blood_clap_gui_mac_destroy(BloodClapGuiMac *g) {
     if (!g) return;
+    blood_gui_frame_cache_put(g->shared_handle, g->cmds, g->cmds_len, g->segs, g->segs_len, g->text, g->text_len);
 #ifdef BLOOD_PLUGIN_FILE_INPUT
     if (g->panel_alive) {
         *(uint8_t *)[g->panel_alive mutableBytes] = 0u;   /* an open panel finishing later does nothing */
