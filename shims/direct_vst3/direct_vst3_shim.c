@@ -983,8 +983,21 @@ static blood_tresult BLOOD_VST3_API comp_get_ctrl_cid(void *s, blood_tuid cid) {
 
 static blood_tresult BLOOD_VST3_API comp_set_io_mode(void *s, int32_t mode) { (void)s; (void)mode; return BLOOD_K_OK; }
 
+/* A note effect has no audio buses. VST3 has no such plugin kind, and Ableton Live refuses a VST3
+ * without an audio output, so one stereo output is declared and kept silent, and the class is
+ * listed as an instrument. The core never sees that bus. */
+static bool vst3_silent_out(const BloodPluginProfile *pr) {
+    return pr->in_bus_count == 0u && pr->out_bus_count == 0u && pr->has_note_out;
+}
+
+static const char *vst3_sub_categories(const BloodPluginProfile *pr) {
+    if (vst3_silent_out(pr)) return "Instrument";
+    return pr->vst3_features ? pr->vst3_features : "Fx";
+}
+
 static int32_t BLOOD_VST3_API comp_get_bus_count(void *s, int32_t type, int32_t dir) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)s;
+    if (type == 0 && vst3_silent_out(d->profile)) return (dir == 0) ? 0 : 1;
     if (type == 0) {
         uint32_t cnt = (dir == 0) ? d->profile->in_bus_count : d->profile->out_bus_count;
         if (cnt > BLOOD_SHIM_MAX_BUSES) cnt = BLOOD_SHIM_MAX_BUSES;
@@ -1000,6 +1013,14 @@ static blood_tresult BLOOD_VST3_API comp_get_bus_info(void *s, int32_t type, int
     memset(info, 0, sizeof(*info));
     info->mediaType = type;
     info->direction = dir;
+    if (type == 0 && vst3_silent_out(d->profile)) {
+        if (dir != 1 || idx != 0) return BLOOD_K_INVALID_ARG;
+        info->channelCount = 2;
+        info->busType = 0;
+        info->flags = 1u;
+        ascii_to_utf16(info->name, 128, "Output");
+        return BLOOD_K_OK;
+    }
     if (type == 0) {
         const BloodAudioBusMeta *buses = (dir == 0) ? d->profile->in_buses : d->profile->out_buses;
         uint32_t cnt = (dir == 0) ? d->profile->in_bus_count : d->profile->out_bus_count;
@@ -1030,6 +1051,9 @@ static blood_tresult BLOOD_VST3_API comp_get_routing(void *s, void *a, void *b) 
 static blood_tresult BLOOD_VST3_API comp_activate_bus(void *s, int32_t type, int32_t dir, int32_t idx, uint8_t state) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)s;
     if (idx < 0 || (dir != 0 && dir != 1)) return BLOOD_K_INVALID_ARG;
+    if (type == 0 && vst3_silent_out(d->profile)) {
+        return (dir == 1 && idx == 0) ? BLOOD_K_OK : BLOOD_K_INVALID_ARG;
+    }
     if (type == 0) {
         uint32_t cnt = (dir == 0) ? d->profile->in_bus_count : d->profile->out_bus_count;
         if (cnt > BLOOD_SHIM_MAX_BUSES) cnt = BLOOD_SHIM_MAX_BUSES;
@@ -1171,6 +1195,10 @@ static blood_tresult BLOOD_VST3_API proc_set_arr(void *s, uint64_t *in, int32_t 
     BloodDirectVst3 *d = from_proc(s);
     const BloodPluginProfile *pr = d->profile;
     if (ni < 0 || no < 0) return BLOOD_K_INVALID_ARG;
+    if (vst3_silent_out(pr)) {
+        if (ni != 0 || no != 1 || !out) return BLOOD_K_FALSE;
+        return (out[0] == 3u) ? BLOOD_K_OK : BLOOD_K_FALSE; /* stereo only */
+    }
     uint32_t exp_in  = pr->in_bus_count > BLOOD_SHIM_MAX_BUSES ? BLOOD_SHIM_MAX_BUSES : pr->in_bus_count;
     uint32_t exp_out = pr->out_bus_count > BLOOD_SHIM_MAX_BUSES ? BLOOD_SHIM_MAX_BUSES : pr->out_bus_count;
     if ((uint32_t)ni != exp_in || (uint32_t)no != exp_out) return BLOOD_K_FALSE;
@@ -1204,6 +1232,11 @@ static blood_tresult BLOOD_VST3_API proc_set_arr(void *s, uint64_t *in, int32_t 
 static blood_tresult BLOOD_VST3_API proc_get_arr(void *s, int32_t dir, int32_t idx, uint64_t *arr) {
     BloodDirectVst3 *d = from_proc(s);
     if (!arr || idx < 0 || (dir != 0 && dir != 1)) return BLOOD_K_INVALID_ARG;
+    if (vst3_silent_out(d->profile)) {
+        if (dir != 1 || idx != 0) return BLOOD_K_INVALID_ARG;
+        *arr = 3u; /* stereo */
+        return BLOOD_K_OK;
+    }
     uint32_t cnt = (dir == 0) ? d->profile->in_bus_count : d->profile->out_bus_count;
     if (cnt > BLOOD_SHIM_MAX_BUSES) cnt = BLOOD_SHIM_MAX_BUSES;
     if ((uint32_t)idx >= cnt) return BLOOD_K_INVALID_ARG;
@@ -1528,7 +1561,17 @@ static blood_tresult BLOOD_VST3_API proc_process(void *s, BloodProcessData *data
     }
 
     uint32_t nob = 0u;
-    if (data->outputs && data->numOutputs > 0) {
+    if (vst3_silent_out(d->profile)) {
+        for (int32_t b = 0; data->outputs && b < data->numOutputs; ++b) {
+            int32_t nc = data->outputs[b].numChannels;
+            for (int32_t c = 0; c < nc && data->outputs[b].channelBuffers32; ++c) {
+                if (data->outputs[b].channelBuffers32[c]) {
+                    memset(data->outputs[b].channelBuffers32[c], 0, (size_t)data->numSamples * sizeof(float));
+                }
+            }
+            data->outputs[b].silenceFlags = (nc >= 64) ? ~0ull : ((1ull << (nc > 0 ? nc : 0)) - 1ull);
+        }
+    } else if (data->outputs && data->numOutputs > 0) {
         nob = (uint32_t)data->numOutputs;
         if (nob > BLOOD_SHIM_MAX_BUSES) nob = BLOOD_SHIM_MAX_BUSES;
         for (uint32_t b = 0u; b < nob; ++b) {
@@ -1897,7 +1940,7 @@ static blood_tresult BLOOD_VST3_API fac_cinfo2(void *s, int32_t idx, BloodPClass
     snprintf(info->category, sizeof(info->category), "Audio Module Class");
     snprintf(info->name, sizeof(info->name), "%s", pr->name);
     info->classFlags = 0u;
-    snprintf(info->subCategories, sizeof(info->subCategories), "%s", pr->vst3_features ? pr->vst3_features : "Fx");
+    snprintf(info->subCategories, sizeof(info->subCategories), "%s", vst3_sub_categories(pr));
     snprintf(info->vendor, sizeof(info->vendor), "%s", pr->vendor ? pr->vendor : "Blood DSP");
     snprintf(info->version, sizeof(info->version), "%s", pr->version ? pr->version : "0.1.0");
     snprintf(info->sdkVersion, sizeof(info->sdkVersion), "VST 3.8.1");
@@ -1914,7 +1957,7 @@ static blood_tresult BLOOD_VST3_API fac_cinfo_w(void *s, int32_t idx, BloodPClas
     snprintf(info->category, sizeof(info->category), "Audio Module Class");
     ascii_to_utf16(info->name, 64, pr->name);
     info->classFlags = 0u;
-    snprintf(info->subCategories, sizeof(info->subCategories), "%s", pr->vst3_features ? pr->vst3_features : "Fx");
+    snprintf(info->subCategories, sizeof(info->subCategories), "%s", vst3_sub_categories(pr));
     ascii_to_utf16(info->vendor, 64, pr->vendor ? pr->vendor : "Blood DSP");
     ascii_to_utf16(info->version, 64, pr->version ? pr->version : "0.1.0");
     ascii_to_utf16(info->sdkVersion, 64, "VST 3.8.1");

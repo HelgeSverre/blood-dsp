@@ -282,7 +282,9 @@ static void ensure_descriptors(void) {
 
         g_vst3_infos[i].vendor      = vendor;
         g_vst3_infos[i].componentId = &pr->vst3_cid;
-        g_vst3_infos[i].features    = pr->vst3_features;
+        /* A note effect is listed as an instrument: hosts refuse a VST3 "Fx" with no audio input. */
+        g_vst3_infos[i].features    = (pr->in_bus_count == 0u && pr->out_bus_count == 0u && pr->has_note_out)
+                                          ? "Instrument" : pr->vst3_features;
     }
     const BloodPluginProfile *p0 = &kBloodPlugins[0];
     g_vst3_factory.vendor        = p0->vendor ? p0->vendor : "Blood DSP";
@@ -330,6 +332,7 @@ typedef struct BloodClapPlugin {
     uint32_t                        seen_state_serial;
     bool                            state_serial_known;
     uint32_t                        seen_latency;       /* main thread: last value compared */
+    bool                            silent_out;         /* see `shim_wants_silent_out` */
     uint32_t                        rt_watch_period;    /* frames per second of the active config */
     uint32_t                        rt_watch_frames;    /* audio thread only */
     uint32_t                        rt_watch_followups; /* audio thread only */
@@ -830,9 +833,20 @@ static void zero_clap_outputs(const clap_process_t *proc) {
     }
 }
 
+/* A note effect has no audio buses. VST3 has no such plugin kind: Ableton Live refuses a VST3 that
+ * has no audio output, so under clap-wrapper's VST3 host one stereo output is declared and kept
+ * silent. CLAP and Audio Unit hosts see the plugin as declared, with no audio ports. */
+#define BLOOD_SILENT_OUT_PORT_ID 0x534C4E54u /* 'SLNT' */
+
+static bool shim_wants_silent_out(const BloodPluginProfile *pr, const clap_host_t *host) {
+    if (!pr || pr->in_bus_count != 0u || pr->out_bus_count != 0u || !pr->has_note_out) return false;
+    return host && host->name && strstr(host->name, "VST3") != NULL;
+}
+
 /* --- clap.audio-ports (declarative arbitrary bus topology) --- */
 static uint32_t CLAP_ABI ext_audio_ports_count(const clap_plugin_t *pl, bool is_input) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    if (p->silent_out) return is_input ? 0u : 1u;
     return is_input ? p->profile->in_bus_count : p->profile->out_bus_count;
 }
 
@@ -845,6 +859,17 @@ static bool CLAP_ABI ext_audio_ports_get(
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
     if (!info) return false;
     const BloodPluginProfile *pr = p->profile;
+    if (p->silent_out) {
+        if (is_input || index != 0u) return false;
+        SHIM_MEMSET(info, 0, sizeof(*info));
+        info->id = BLOOD_SILENT_OUT_PORT_ID;
+        blood_cstr_copy(info->name, sizeof(info->name), "Output");
+        info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+        info->channel_count = 2u;
+        info->port_type = CLAP_PORT_STEREO;
+        info->in_place_pair = CLAP_INVALID_ID;
+        return true;
+    }
     uint32_t cnt = is_input ? pr->in_bus_count : pr->out_bus_count;
     if (index >= cnt) return false;
     const BloodAudioBusMeta *bus = is_input ? &pr->in_buses[index] : &pr->out_buses[index];
@@ -1926,7 +1951,9 @@ static int32_t invoke_blood_slice(
     }
 
     uint32_t out_bus_n = 0u;
-    if (proc->audio_outputs_count > 0u && proc->audio_outputs) {
+    if (p->silent_out) {
+        zero_clap_outputs(proc); /* the core has no output bus: it is not handed this one */
+    } else if (proc->audio_outputs_count > 0u && proc->audio_outputs) {
         out_bus_n = (proc->audio_outputs_count > BLOOD_SHIM_MAX_BUSES)
                         ? BLOOD_SHIM_MAX_BUSES
                         : proc->audio_outputs_count;
@@ -2541,6 +2568,7 @@ static const clap_plugin_t *CLAP_ABI factory_create_plugin(
     p->host = host;
     p->plugin_index = found;
     p->profile = &kBloodPlugins[found];
+    p->silent_out = shim_wants_silent_out(p->profile, host);
     if (p->profile->bus_config_count > 0u) {
         p->active_main_in_ch = p->profile->bus_configs[0].main_in_channels;
         p->active_main_out_ch = p->profile->bus_configs[0].main_out_channels;
