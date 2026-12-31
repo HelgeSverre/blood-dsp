@@ -324,6 +324,19 @@ rack-tables-check: _ensure-cli
 web-demo port="8787": _ensure-cli
     build/bin/blood-dsp serve --port "{{port}}"
 
+# Regenerate the web demo's thumbnails and WOFF2 fonts
+[group('run')]
+web-assets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p assets/examples/thumbs assets/fonts/woff2
+    for f in assets/examples/*.png; do
+        cwebp -quiet -q 82 -resize 400 0 "$f" -o "assets/examples/thumbs/$(basename "$f" .png).webp"
+    done
+    for f in assets/fonts/*.ttf; do
+        uvx --quiet --from fonttools --with brotli fonttools ttLib.woff2 compress -o "assets/fonts/woff2/$(basename "$f" .ttf).woff2" "$f"
+    done
+
 # ── check ─────────────────────────────────────────────────────────────
 
 # Type-check the workspace

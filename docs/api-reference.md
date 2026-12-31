@@ -135,6 +135,7 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
 - **`blood_dsp_ui_v1.h`** — 20-opcode vector canvas ABI (`BloodDrawCmdV1` = 72 B, `BloodPathSegV1` = 28 B, `blood_ui_frame_info_v1` = 24 B):
   - `blood_dsp_v1_gui_size`, `gui_pointer`, `gui_key`, `gui_build_canvas`, `gui_pop_midi`, `gui_set_frame_info`
   - File input (optional, `BLOOD_FILE_MAX_BYTES = 268435456`): `blood_dsp_v1_gui_file(shared, name, name_len, data, len)` returns > 0 when the plugin took the file; `blood_dsp_v1_gui_take_file_request(shared)` returns > 0 once after the editor asked for an open dialog. Native hosts reference them only when the plugin's manifest has `file_types`
+  - State serial (optional): `blood_dsp_v1_state_serial(shared)` returns a counter that moves when state outside the parameters changes. Split-memory hosts (web) copy the editor's state to the audio instance only when it moved
   - Hardware MIDI bridge: `blood_dsp_v1_hw_sync_ports`, `hw_tick`, `hw_push_rx_sysex`, `hw_pop_tx_sysex`, `hw_get_selected_port`, `hw_pop_file_action`, `hw_apply_imported_syx`, `hw_build_export_syx`
 - **`blood_dsp_a11y_v1.h`** — Pointer-free 80-byte `BloodA11yNodeV1` + `BloodA11yRoleV1` + `blood_dsp_v1_gui_build_a11y`.
 - **`blood_rt_guard.h`** — Inline hardware FTZ/DAZ guard (`blood_ftz_enter`, `blood_ftz_leave`, `blood_ftz_read_raw`).

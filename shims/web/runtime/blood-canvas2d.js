@@ -248,6 +248,9 @@ function fillStyleForCmd(ctx, paintKind, c0, c1, gx0, gy0, gx1, gy1) {
   return rgbaCss(c0);
 }
 
+const NO_DASH = [];
+
+/** Sets the stroke state. Returns true when it set a dash, which the caller clears after stroking. */
 function applyStrokeStyle(ctx, flags, c0, strokeW, gx0, gy0, gx1) {
   ctx.strokeStyle = rgbaCss(c0);
   ctx.lineWidth = strokeW;
@@ -256,10 +259,25 @@ function applyStrokeStyle(ctx, flags, c0, strokeW, gx0, gy0, gx1) {
   if ((flags & BLOOD_STROKE_DASHED) && gx0 > 0.001 && gy0 > 0.001) {
     ctx.setLineDash([gx0, gy0]);
     ctx.lineDashOffset = gx1 || 0;
-  } else {
-    ctx.setLineDash([]);
-    ctx.lineDashOffset = 0;
+    return true;
   }
+  return false;
+}
+
+function clearDash(ctx) {
+  ctx.setLineDash(NO_DASH);
+  ctx.lineDashOffset = 0;
+}
+
+/** The CSS font string of a slot at a size, cached on the slot (a re-registered slot is a new object). */
+function fontCss(f, size) {
+  if (!f.css) f.css = new Map();
+  let css = f.css.get(size);
+  if (css === undefined) {
+    css = `${f.style ? f.style + " " : ""}${f.weight} ${size}px ${f.family}`;
+    if (f.css.size < 256) f.css.set(size, css);
+  }
+  return css;
 }
 
 function drawTextCmd(ctx, flags, c0, x, y, size, tracking, str) {
@@ -268,16 +286,21 @@ function drawTextCmd(ctx, flags, c0, x, y, size, tracking, str) {
   const alignH = (flags >>> 4) & 0x0f;
   const alignV = (flags >>> 8) & 0x0f;
   const f = FONT_SLOTS[slot < FONT_SLOTS.length ? slot : 0];
-  ctx.font = `${f.style ? f.style + " " : ""}${f.weight} ${size}px ${f.family}`;
+  ctx.font = fontCss(f, size);
   ctx.fillStyle = rgbaCss(c0);
   ctx.textBaseline = alignV === 1 ? "top" : (alignV === 2 ? "bottom" : "middle");
 
   const hasLetterSpacing = typeof ctx.letterSpacing === "string";
   if (hasLetterSpacing) {
-    ctx.letterSpacing = tracking > 0.001 ? `${tracking}px` : "0px";
     ctx.textAlign = alignH === 1 ? "center" : (alignH === 2 ? "right" : "left");
-    ctx.fillText(str, x, y);
-    ctx.letterSpacing = "0px";
+    if (tracking > 0.001) {
+      // Only text draws touch letter spacing, so it is reset here and is "0px" everywhere else.
+      ctx.letterSpacing = `${tracking}px`;
+      ctx.fillText(str, x, y);
+      ctx.letterSpacing = "0px";
+    } else {
+      ctx.fillText(str, x, y);
+    }
     return;
   }
 
@@ -468,9 +491,7 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
         break;
       case BLOOD_DRAW_STROKE_RRECT:
         addRoundedRectPath(ctx, x, y, w, h, radius, (flags & BLOOD_RRECT_BOTTOM_ONLY) !== 0);
-        applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1)) { ctx.stroke(); clearDash(ctx); } else ctx.stroke();
         break;
       case BLOOD_DRAW_FILL_CIRCLE:
         ctx.beginPath();
@@ -481,24 +502,18 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
       case BLOOD_DRAW_STROKE_CIRCLE:
         ctx.beginPath();
         ctx.arc(x, y, Math.max(0, w), 0, Math.PI * 2);
-        applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1)) { ctx.stroke(); clearDash(ctx); } else ctx.stroke();
         break;
       case BLOOD_DRAW_LINE:
         ctx.beginPath();
         ctx.moveTo(x, y);
         ctx.lineTo(w, h);
-        applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1)) { ctx.stroke(); clearDash(ctx); } else ctx.stroke();
         break;
       case BLOOD_DRAW_ARC:
         ctx.beginPath();
         ctx.arc(x, y, Math.max(0, w), h, radius, false);
-        applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1)) { ctx.stroke(); clearDash(ctx); } else ctx.stroke();
         break;
       case BLOOD_DRAW_FILL_PATH:
         if (segView) {
@@ -510,9 +525,7 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
       case BLOOD_DRAW_STROKE_PATH:
         if (segView) {
           addSegmentsPath(ctx, segView, segsLen, u0, u1);
-          applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1);
-          ctx.stroke();
-          ctx.setLineDash([]);
+          if (applyStrokeStyle(ctx, flags, color0, strokeW, gx0, gy0, gx1)) { ctx.stroke(); clearDash(ctx); } else ctx.stroke();
         }
         break;
       case BLOOD_DRAW_TEXT:
@@ -555,7 +568,9 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
           const slot = flags & 0x0f;
           const fam = UTF8_DECODER.decode(textBytes.subarray(u0, u0 + u1)).trim();
           if (slot < FONT_SLOTS.length && fam) {
-            FONT_SLOTS[slot] = { weight: "400", style: "", family: `'${fam.replace(/'/g, "")}', 'BloodInter', system-ui, sans-serif` };
+            const family = `'${fam.replace(/'/g, "")}', 'BloodInter', system-ui, sans-serif`;
+            // Plugins register their fonts every frame: keep the slot (and its cache) when nothing changed.
+            if (FONT_SLOTS[slot].family !== family) FONT_SLOTS[slot] = { weight: "400", style: "", family };
           }
         }
         break;
@@ -565,6 +580,10 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
   }
   ctx.restore();
 }
+
+/** Without a state serial: the largest state compared while the pointer is held, and how often. */
+const STATE_DRAG_SYNC_MAX_BYTES = 65536;
+const STATE_DRAG_SYNC_MS = 100;
 
 /** Largest file a plugin is handed (matches BLOOD_FILE_MAX_BYTES in blood_dsp_ui_v1.h). */
 export const BLOOD_FILE_MAX_BYTES = 268435456;
@@ -655,6 +674,12 @@ export class BloodCanvas2DHost {
       this._statePtr = this.ex.blood_alloc(this._stateCap, 1);
       this._stateLenPtr = this.ex.blood_alloc(4, 4);
       this._lastStateHash = 0;
+      // Editor-to-audio state sync (see _syncStateIfDirty): checked once per frame at most.
+      this._hasStateSerial = typeof this.ex.blood_dsp_v1_state_serial === "function";
+      this._lastStateSerial = this._hasStateSerial ? this.ex.blood_dsp_v1_state_serial(this.sharedHandle) >>> 0 : 0;
+      this._stateCheckPending = false;
+      this._lastStateLen = 0;
+      this._lastStateCheckMs = 0;
     }
 
     const detectedParams = typeof this.ex.blood_dsp_v1_param_count === "function"
@@ -723,9 +748,10 @@ export class BloodCanvas2DHost {
   _syncParams(silent = false) {
     if (this.paramCount <= 0 || typeof this.ex.blood_dsp_v1_param_get !== "function") return 0;
     let changed = 0;
+    let dv = new DataView(this.ex.memory.buffer);
     for (let id = 0; id < this.paramCount; id++) {
       if (this.ex.blood_dsp_v1_param_get(this.sharedHandle, id, this._paramValPtr) === 1) {
-        const dv = new DataView(this.ex.memory.buffer);
+        if (dv.buffer !== this.ex.memory.buffer) dv = new DataView(this.ex.memory.buffer);
         const v = dv.getFloat64(this._paramValPtr, true);
         const wasValid = this._lastParamsValid[id] === 1;
         const prev = this._lastParams[id];
@@ -929,28 +955,61 @@ export class BloodCanvas2DHost {
     return this.ex.blood_dsp_v1_gui_set_rt_blob(this.sharedHandle, this._rtBlobInPtr, len) > 0;
   }
 
-  saveStateBytes() {
+  /** Saves the state into the module's own buffer and returns a view of it (valid until the next call into the module). */
+  _saveStateView() {
     if (!this.hasStateBytes) return null;
     if (this.ex.blood_dsp_v1_state_save_bytes(this.sharedHandle, this._statePtr, this._stateCap, this._stateLenPtr) <= 0) {
       return null;
     }
     const len = new DataView(this.ex.memory.buffer).getUint32(this._stateLenPtr, true);
     if (len === 0) return null;
-    return new Uint8Array(this.ex.memory.buffer, this._statePtr, len).slice();
+    return new Uint8Array(this.ex.memory.buffer, this._statePtr, len);
   }
 
+  saveStateBytes() {
+    const view = this._saveStateView();
+    return view ? view.slice() : null;
+  }
+
+  /**
+   * Copies the editor's state to the audio instance (`onStateChange`) when it changed. Parameters
+   * travel on their own (`onParamChange`), so this is for everything else: patterns, samples.
+   *
+   * It runs once per frame at most, from `tick`, and only after an interaction asked for it.
+   *   - A plugin that exports `blood_dsp_v1_state_serial` is asked for that counter: the state is
+   *     saved and sent only when it moved, so a knob drag costs one cheap call per frame.
+   *   - Otherwise the saved state is hashed and compared. A state over 64 KiB waits for the
+   *     pointer to be released; a small one is checked every 100 ms during a drag.
+   */
   _syncStateIfDirty() {
-    if (!this.hasStateBytes || !this.onStateChange) return;
-    const bytes = this.saveStateBytes();
-    if (!bytes) return;
+    if (!this.hasStateBytes || !this.onStateChange || !this._stateCheckPending) return;
+    if (this._hasStateSerial) {
+      this._stateCheckPending = false;
+      const serial = this.ex.blood_dsp_v1_state_serial(this.sharedHandle) >>> 0;
+      if (serial === this._lastStateSerial) return;
+      this._lastStateSerial = serial;
+      const bytes = this.saveStateBytes();
+      if (bytes) this.onStateChange(bytes);
+      return;
+    }
+    if (this._pointerDown) {
+      if (this._lastStateLen > STATE_DRAG_SYNC_MAX_BYTES) return;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - this._lastStateCheckMs < STATE_DRAG_SYNC_MS) return;
+      this._lastStateCheckMs = now;
+    }
+    this._stateCheckPending = false;
+    const view = this._saveStateView();
+    if (!view) return;
+    this._lastStateLen = view.length;
     let h = 2166136261 >>> 0;
-    for (let i = 0; i < bytes.length; i++) {
-      h ^= bytes[i];
+    for (let i = 0; i < view.length; i++) {
+      h ^= view[i];
       h = Math.imul(h, 16777619) >>> 0;
     }
     if (h !== this._lastStateHash) {
       this._lastStateHash = h;
-      this.onStateChange(bytes);
+      this.onStateChange(view.slice());
     }
   }
 
@@ -1023,7 +1082,9 @@ export class BloodCanvas2DHost {
     this._drainMidi();
     this._drainHw();
     this._syncParams(false);
-    this._syncStateIfDirty();
+    // The state check is deferred to the next frame so a burst of pointer events pays for it once.
+    this._stateCheckPending = true;
+    if (!this._raf) this._syncStateIfDirty();
     if (this.canvas) this.renderNow(false);
   }
 
@@ -1087,6 +1148,7 @@ export class BloodCanvas2DHost {
     this._drainMidi();
     this._drainHw();
     this._syncParams(false);
+    this._syncStateIfDirty();
     if (this.canvas) this.renderNow(false);
   }
 

@@ -111,7 +111,9 @@ export function readSabRtBlob(sab, outBuf = null, maxRetries = 8) {
   return readSabRtBlobWithSeq(i32, blobU8, outBuf, maxRetries).bytes;
 }
 
-export async function compileBloodWasm(wasmUrl) {
+const WASM_MODULE_CACHE = new Map();
+
+async function fetchAndCompileBloodWasm(wasmUrl) {
   const resp = await fetch(wasmUrl);
   if (typeof WebAssembly.compileStreaming === "function") {
     try {
@@ -123,6 +125,21 @@ export async function compileBloodWasm(wasmUrl) {
   return WebAssembly.compile(await resp.arrayBuffer());
 }
 
+/**
+ * Fetches and compiles a plugin module once per URL. The editor and the audio worklet instantiate
+ * the same compiled `WebAssembly.Module`, and going back to a plugin does not compile it again.
+ */
+export function compileBloodWasm(wasmUrl) {
+  const key = new URL(wasmUrl, globalThis.location ? globalThis.location.href : undefined).href;
+  let pending = WASM_MODULE_CACHE.get(key);
+  if (!pending) {
+    pending = fetchAndCompileBloodWasm(wasmUrl);
+    WASM_MODULE_CACHE.set(key, pending);
+    pending.catch(() => { if (WASM_MODULE_CACHE.get(key) === pending) WASM_MODULE_CACHE.delete(key); });
+  }
+  return pending;
+}
+
 export function canUseSabTransport() {
   return Boolean(globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function");
 }
@@ -130,6 +147,8 @@ export function canUseSabTransport() {
 export async function createBloodPluginNode(audioCtx, config) {
   const {
     wasmUrl,
+    // An already compiled module (for example the editor's) is used as it is.
+    wasmModule: givenModule = null,
     workletUrl = new URL("./blood-worklet.js", import.meta.url).href,
     pluginIndex = 0,
     audioInBuses = 1,
@@ -139,7 +158,7 @@ export async function createBloodPluginNode(audioCtx, config) {
   } = config;
 
   const [wasmModule] = await Promise.all([
-    compileBloodWasm(wasmUrl),
+    givenModule || compileBloodWasm(wasmUrl),
     audioCtx.audioWorklet.addModule(workletUrl),
   ]);
 

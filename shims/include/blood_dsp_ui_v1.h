@@ -270,6 +270,18 @@ extern int32_t blood_dsp_v1_gui_file(
 );
 extern int32_t blood_dsp_v1_gui_take_file_request(uint64_t shared_handle);
 
+/*
+ * Optional state serial (present only when the plugin defines `Shared.state_serial`).
+ *
+ * A counter that changes whenever state outside the parameters changes (a loaded sample, an
+ * edited pattern kept outside the parameter store). Split-memory hosts (web) copy the editor
+ * instance's state to the audio instance after an interaction; with this export they do so only
+ * when the serial moved, and never save or compare the state for a plain parameter change
+ * (parameters travel on their own). Without it they compare the saved state instead. Hosts that
+ * share memory between editor and audio have no use for it.
+ */
+extern uint32_t blood_dsp_v1_state_serial(uint64_t shared_handle);
+
 /* Optional per-frame timing & reduced-motion entrypoint for opt-in plugins. */
 extern int32_t blood_dsp_v1_gui_set_frame_info(
     uint64_t shared_handle,
