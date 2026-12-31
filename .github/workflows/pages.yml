@@ -1,0 +1,119 @@
+name: Deploy Live Web Playground
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/**"
+      - "packages/**"
+      - "shims/web/**"
+      - "assets/fonts/**"
+      - "assets/examples/thumbs/**"
+      - "docs/assets/**"
+      - "cli/blood_dsp/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build:
+    name: Build GitHub Pages Playground
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Install Clang, LLD & Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Blood compiler store & packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-cache-pages-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'cli/blood_dsp/package.lock') }}-${{ github.sha }}
+          restore-keys: |
+            blood-cache-pages-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'cli/blood_dsp/package.lock') }}-
+            blood-cache-linux-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'cli/blood_dsp/package.lock') }}-
+            blood-cache-pages-${{ env.BLOOD_VERSION }}-
+            blood-cache-linux-${{ env.BLOOD_VERSION }}-
+
+      - name: Build pure-Blood `blood-dsp` CLI
+        env:
+          BLOOD_CC: clang
+        run: |
+          mkdir -p build/bin
+          (cd cli/blood_dsp && blood build --release -o ../../build/bin/blood-dsp)
+          ./build/bin/blood-dsp --version
+
+      - name: Build zero-import WASM plugin cores
+        env:
+          BLOOD_CC: clang
+          BLOOD_WASM_LD: wasm-ld
+        run: |
+          mkdir -p build/core
+          pids=()
+          while IFS=$'\t' read -r bname slug manifest dylib pfx core ui entry wasm <&3; do
+            while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge 2 ]; do sleep 0.2; done
+            (
+              blood build "$entry" --release --target wasm32-unknown --emit cdylib --rt-prefix "$pfx" -o "$wasm"
+            ) 3<&- &
+            pids+=($!)
+          done 3< <(./build/bin/blood-dsp examples plugins)
+          fail=0
+          for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+          exit "$fail"
+
+      - name: Assemble GitHub Pages site
+        run: |
+          base_url="${{ steps.pages.outputs.base_url }}"
+          if [ -z "$base_url" ]; then
+            base_url="https://helgesverre.github.io/blood-dsp"
+          fi
+          ./build/bin/blood-dsp pages --out-dir dist/pages --url "${base_url}/"
+          test -f dist/pages/index.html
+          test -f dist/pages/coi-serviceworker.js
+          test -f dist/pages/build/gen/examples.web.json
+          test -f dist/pages/build/core/bloodwork_core.wasm
+          if grep -q '\.\./\.\./\.\./' dist/pages/index.html; then
+            echo "ERROR: unrewritten relative path in dist/pages/index.html" >&2
+            exit 1
+          fi
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist/pages
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-26.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
