@@ -324,7 +324,9 @@ typedef struct BloodClapPlugin {
     BloodInstanceHandlesV1          handles;
     ShimState                       state;
     uint32_t                        render_mode;
-    uint32_t                        cached_latency;
+    uint32_t                        cached_latency;     /* the latency at the last activation */
+    bool                            host_read_latency;  /* `latency.get` was called at least once */
+    bool                            activated_once;
     /* Latency / tail changes while running. The getters take the shared handle, which the audio
      * thread must not touch, so the audio thread only decides when to ask for a main-thread look
      * (`rt_watch_pending` + `request_callback`). The main thread compares; a new latency becomes
@@ -1344,6 +1346,7 @@ static const clap_plugin_params_t kExtParams = {
 /* --- clap.latency & clap.tail & clap.render --- */
 static uint32_t CLAP_ABI ext_latency_get(const clap_plugin_t *pl) {
     BloodClapPlugin *p = (BloodClapPlugin *)pl->plugin_data;
+    p->host_read_latency = true;
     return blood_dsp_v1_latency_samples(p->handles.shared_handle);
 }
 static const clap_plugin_latency_t kExtLatency = { .get = ext_latency_get };
@@ -1895,8 +1898,13 @@ static bool CLAP_ABI plugin_activate(
     p->cached_tail = blood_dsp_v1_tail_samples(p->handles.shared_handle);
     uint32_t new_lat = blood_dsp_v1_latency_samples(p->handles.shared_handle);
     p->seen_latency = new_lat;
-    if (new_lat != p->cached_latency) {
-        p->cached_latency = new_lat;
+    /* Tell the host when it holds a different value. On the first activation a host that has not
+     * read the latency yet holds none and reads it afterwards; announcing a change there makes
+     * Bitwig restart processing while it is still setting the plugin up. */
+    bool tell_host = new_lat != p->cached_latency && (p->activated_once || p->host_read_latency);
+    p->cached_latency = new_lat;
+    p->activated_once = true;
+    if (tell_host) {
         if (p->host && p->host->get_extension) {
             const clap_host_latency_t *hl =
                 (const clap_host_latency_t *)p->host->get_extension(p->host, CLAP_EXT_LATENCY);

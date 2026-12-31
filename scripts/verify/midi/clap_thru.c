@@ -40,7 +40,7 @@ static void check(bool ok, const char *what) {
 static const void *host_get_extension(const clap_host_t *h, const char *id) { (void)h; (void)id; return NULL; }
 static void host_noop(const clap_host_t *h) { (void)h; }
 static const clap_host_t k_host = {
-    CLAP_VERSION, NULL, "midi-thru-host", "Blood DSP", "", "1.0",
+    CLAP_VERSION_INIT, NULL, "midi-thru-host", "Blood DSP", "", "1.0",
     host_get_extension, host_noop, host_noop, host_noop
 };
 
