@@ -46,7 +46,9 @@ curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/
 irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
 ```
 
-*(Update anytime with `blood-dsp update`, pin a specific tag with `--version v0.2.0` / `-Version v0.2.0`, or uninstall with `--uninstall` / `-Uninstall`.)*
+Both scripts install the v0.2.0 native CLI and SDK by default, check the archive against the release checksum and verify the embedded version before replacing an installation. New projects pin their SDK dependencies to the installed tag. Native releases start at v0.2.0.
+
+Use `blood-dsp update --version v0.2.0` to select a release. For a source build, select `--version main` in the shell installer or `-Version main` in PowerShell. To uninstall, rerun the installer with `--uninstall` or `-Uninstall`.
 
 Verify your environment:
 

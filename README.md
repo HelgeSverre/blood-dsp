@@ -31,9 +31,24 @@
 
 ---
 
+## [Download Blood DSP v0.2.0](https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.2.0)
+
+For a DAW, choose a **plugins** download. It includes 15 CLAP, VST3 and LV2 plugins and 14 standalone apps. Gain runs inside a host. No compiler is required.
+
+| System | Installer | Manual install |
+| --- | --- | --- |
+| Windows x64 | [Setup EXE](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-windows-x86_64-setup.exe) | [ZIP](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-windows-x86_64.zip) |
+| Linux x86-64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins_0.2.0_amd64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-linux-x86_64.tar.gz) |
+| Linux ARM64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins_0.2.0_arm64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-linux-arm64.tar.gz) |
+| macOS Apple silicon | [PKG](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-macos-arm64.pkg) | [DMG with AUv2 and other formats](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-macos-arm64.dmg) |
+
+Linux builds target Ubuntu 24.04. Windows setup is unsigned. Both macOS downloads include AUv2 and use ad hoc bundle signatures without notarization. Check downloads against [SHA256SUMS.txt](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/SHA256SUMS.txt).
+
+For plugin development, [install the native CLI and SDK](#quick-start). Each release must pass a [clean installation test and audio comparisons](docs/framework-development.md#release-gates) across native DSP, WASM and the packaged host formats. Run `just audio-equivalence` locally.
+
 ## Example Plugins
 
-All 15 GUI plugins (plus the headless `Gain` utility and `File Probe` test fixture) are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
+The GUI plugins shown below are built from pure `caps: []` Blood cores and run natively via Metal GPU (`1.1–3.3 ms` @ 2× Retina) and **[live in your browser](https://helgesverre.github.io/blood-dsp/)** with zero WASM imports.
 
 <table>
   <tr>
@@ -304,6 +319,8 @@ flowchart LR
 ---
 
 ## Framework Comparison
+
+The [four-way CLAP benchmark](benchmarks/clap/README.md) compares Blood DSP, Vessel, DPF and CPLUG using one compiled filter. The [portfolio benchmark](docs/reports/audio-benchmark.md) covers the sound and CPU use of individual Blood DSP plugins.
 
 ### Audio Plugin Frameworks
 

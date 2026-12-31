@@ -6,7 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Fixed
+- Direct VST3 processes parameter queues, notes and MIDI in sample order, preserving the original order at equal offsets. AUv2 now applies scheduled immediate parameter changes at the requested frame.
+- Native SDK installers verify checksums and the installed CLI version. New projects pin dependencies to the installed tag. Native release support starts at v0.2.0.
+
 ### Added
+- Windows x64 setup and ZIP, Linux amd64 and arm64 DEBs and portable archives, macOS arm64 PKG and DMG, and separate SDK archives for all four targets.
+- Required installation, consumer build and audio equivalence checks with per-target reports.
 - **Typed realtime status word with a heartbeat (`blood_dsp_core.rt_status`):** `Layout` hands out named fields in order so they cannot overlap, `put_uint` / `put_flag` / `put_unit` / `put_range` and their `get_*` write and read them, and the top six bits are a framework heartbeat: `RtStatus.running()` tells the editor whether audio is being processed, on every host including the web. A Shared field `pub status: blood_dsp_core.rt_status.RtStatus` is exported by `gen-entry` with no `pack_rt_status` / `apply_rt_status` in the plugin. Three examples had each invented this.
 - **Frame gate (`blood_dsp_ui.frame.FrameGate`):** an editor declares what a frame depends on (`watch`, `watch_store`, `touch`, `animate`, `wake_for`) and returns from `gui_build_canvas` before drawing anything when none of it changed. It rests only after three identical builds, and audits itself: every 30th rested frame is built anyway, and a mismatch counts in `missed_inputs` and turns resting off. `gen-entry` touches a `pub gate` field on every pointer, key, file, state-load and new RT-blob event it delivers.
 - **State outside the parameters is counted by the framework (`blood_dsp_params.state.StateCell<T>`, `StateRev`):** a `StateCell` is read freely and written only through `edit` / `set`, which count the change. `gen-entry` sums the cells and a `state_rev` field into `blood_dsp_v1_state_serial`, which every entry now exports: 0 means the state is the parameters, `BLOOD_STATE_SERIAL_UNKNOWN` means not counted.
@@ -89,5 +97,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **9 Reference Plugins (`examples/`):** Bloody, JT-4000 Micro Hardware Editor, Awakth, NineOhNine, Reverberb, Pathogen FX, Pathogen ARP, Spectral Afterimage, and Rack.
 - **Verified across macOS, Linux (Ubuntu 24.04), and Windows (MSVC `/W3 /WX`)** including Ableton Live, Bitwig Studio, FL Studio, iOS Simulator, `clap-validator`, `pluginval` (strictness 10), `auval -strict`, and `sord_validate`.
 
-[Unreleased]: https://github.com/HelgeSverre/blood-dsp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/HelgeSverre/blood-dsp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.2.0
 [0.1.0]: https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.1.0

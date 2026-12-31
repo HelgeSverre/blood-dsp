@@ -305,6 +305,21 @@ rack-tables-check: _ensure-cli
 test: _preflight
     BLOOD_CC="{{blood_cc}}" blood test --release
 
+# Compare identical event timelines through native DSP, the AudioWorklet and plugin hosts
+[group('test')]
+audio-equivalence: _ensure-cli
+    BLOOD_CC="{{blood_cc}}" BLOOD_WASM_LD="{{wasm_ld}}" node scripts/verify/audio/run.mjs
+
+# Prepare the shared libraries used by the portfolio benchmark on macOS
+[group('test')]
+bench-cores: _ensure-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/core
+    while IFS=$'\t' read -r name slug manifest dylib prefix core ui entry wasm <&3; do
+      BLOOD_CC="{{blood_cc}}" blood build "$entry" --release --emit cdylib --rt-prefix "$prefix" -o "build/core/lib${slug}_core.dylib"
+    done 3< <(build/bin/blood-dsp examples plugins)
+
 # Run the sanitizer passes
 [group('test')]
 sanitizers: _preflight
