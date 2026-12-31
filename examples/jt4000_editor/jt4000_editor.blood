@@ -927,6 +927,11 @@ pub fn RtMidiBridge.pop_main(r: RtMidiBridge) -> Option<(u8, u8, u8)> {
 // ============================================================================
 
 pub linear struct JT4000Shared {
+    // Counts changes to the saved state outside the parameters (A/B buffers and their names,
+    // the 32-slot bank, pending marks, the library and its favorites, locks, morph, octave).
+    // That state is written in far too many places to wrap, so it is bumped by hand where a
+    // user action, a file, a state load or data from the hardware changes it. See `state_serial`.
+    pub state_rev: blood_dsp_params.state.StateRev
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
     pub rt_midi: std.sync.Shared<RtMidiBridge>
     pub lib: example.jt4000_editor.library.JT4000Library
@@ -1045,6 +1050,7 @@ pub fn create_pair() -> (JT4000Shared, JT4000Audio) {
     ports.push("NO DEVICE")
 
     let sh = JT4000Shared {
+        state_rev: blood_dsp_params.state.StateRev.new()
         store: std.sync.Shared.share(store)
         rt_midi: std.sync.Shared.share(rt_midi)
         lib: move lib
@@ -1142,7 +1148,7 @@ pub fn JT4000Audio.empty_sentinel() -> JT4000Audio {
 
 pub fn JT4000Shared.destroy(move s: JT4000Shared) {
     let JT4000Shared {
-        store, rt_midi, lib, buf_a: _, buf_b: _, ab_is_b: _, active_slot: _, cur_patch_id: _, edited: _,
+        state_rev: _, store, rt_midi, lib, buf_a: _, buf_b: _, ab_is_b: _, active_slot: _, cur_patch_id: _, edited: _,
         bank_slots: _, bank_patch_ids: _, pending: _, locks: _, morph_open: _, morph_active: _,
         morph_pct: _, sidebar_tab: _, search_query, active_chip: _, mod_wheel: _, hold: _,
         octave_offset: _, active_note: _, active_notes_mask: _,
@@ -1210,6 +1216,19 @@ pub fn morph_patches(
         id = id + 1u32
     }
     out
+}
+
+/// The serial of the saved state outside the parameters. It moves when a user action, an
+/// imported `.syx`, a state load or a patch received from the hardware changes what
+/// `encode_state_payload` would write beyond the parameter values.
+///
+/// It does not move for a parameter change, whoever makes it (host, automation, an editor knob,
+/// a hardware CC): the active buffer's values are the patch parameters, and the `edited` mark
+/// and the end of a morph that such a change causes travel with that parameter. It does not move
+/// for display or transport activity either: LEDs, port lists, notes, the commit dialog, the
+/// library search and tab, firmware replies.
+pub fn JT4000Shared.state_serial(s: JT4000Shared) -> u32 {
+    blood_dsp_params.state.serial_add(0u32, s.state_rev.get())
 }
 
 pub fn JT4000Shared.effective_patch(s: JT4000Shared) -> example.jt4000_editor.contract.JT4000Patch {
@@ -1551,6 +1570,7 @@ priv fn load_patch_audition(mut s: JT4000Shared, patch: example.jt4000_editor.co
     s.cur_patch_id = patch_id
     s.edited = false
     s.morph_active = false
+    s.state_rev.bump()
     sync_patch_to_store(s, patch, .PluginUi)
     diff_hydrate_to_patch(mut s, patch)
     s.oled_last_msg = "AUDITION VIA CC"
@@ -1622,6 +1642,8 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
         .SelectSlot { slot } => {
             let sl = slot % 32u8
             s.active_slot = sl
+            // Loads the slot's patch into both buffers and clears the edit mark.
+            s.state_rev.bump()
             sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, sl.to_f64(), .PluginUi)
             let p = s.bank_slots[sl.to_u64()]
             let pid = s.bank_patch_ids[sl.to_u64()]
@@ -1690,17 +1712,21 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             set_active_buf(mut s, p)
             s.morph_active = false
             s.edited = true
+            s.state_rev.bump()
             s.oled_last_msg = "NAME: SENT ON COMMIT"
         }
         .ToggleCurFavorite => {
             let _ = s.lib.toggle_favorite(s.cur_patch_id)
+            s.state_rev.bump()
         }
         .TogglePatchFavorite { patch_id } => {
             let _ = s.lib.toggle_favorite(patch_id)
+            s.state_rev.bump()
         }
         .ToggleAB => {
             s.ab_is_b = !s.ab_is_b
             s.morph_active = false
+            s.state_rev.bump()
             let p = s.effective_patch()
             sync_patch_to_store(s, p, .PluginUi)
             diff_hydrate_to_patch(mut s, p)
@@ -1711,6 +1737,7 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             set_active_buf(mut s, p)
             s.edited = true
             s.morph_active = false
+            s.state_rev.bump()
             sync_patch_to_store(s, p, .PluginUi)
             diff_hydrate_to_patch(mut s, p)
             s.oled_last_msg = "INIT PATCH"
@@ -1737,6 +1764,7 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             set_active_buf(mut s, p)
             s.edited = true
             s.morph_active = false
+            s.state_rev.bump()
             sync_patch_to_store(s, p, .PluginUi)
             diff_hydrate_to_patch(mut s, p)
             let locked_n = 0u32
@@ -1749,6 +1777,7 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
             if section < 9u8 {
                 let idx = section.to_u64()
                 s.locks[idx] = !s.locks[idx]
+                s.state_rev.bump()
             }
         }
         .ToggleMorphPopover => {
@@ -1756,6 +1785,7 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
         }
         .SetMorph { pct } => {
             let p = if pct > 100u8 { 100u8 } else { pct }
+            if s.morph_pct != p || !s.morph_active { s.state_rev.bump() }
             s.morph_pct = p
             s.morph_active = true
             let morphed = morph_patches(s.buf_a, s.buf_b, p)
@@ -1918,6 +1948,7 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
                     s.bank_slots[sl.to_u64()] = p
                     s.bank_patch_ids[sl.to_u64()] = patch_id
                     s.pending[sl.to_u64()] = true
+                    s.state_rev.bump()
                     let sl2 = example.jt4000_editor.contract.fmt_pad2(sl.to_u32() + 1u32)
                     s.oled_last_msg = "SLOT ${sl2} PENDING"
                 }
@@ -1935,7 +1966,9 @@ pub fn JT4000Shared.apply_ui_action(mut s: JT4000Shared, act: example.jt4000_edi
         }
         .StepOctave { delta } => {
             let next = s.octave_offset.to_i32() + delta.to_i32()
+            let was = s.octave_offset
             s.octave_offset = if next < -2i32 { -2i8 } else if next > 2i32 { 2i8 } else { next.to_i8() }
+            if s.octave_offset != was { s.state_rev.bump() }
         }
         .NoteOn { key_idx } => {
             let k = if key_idx > 36u8 { 36u8 } else { key_idx }
@@ -2066,6 +2099,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                     let sl = s.commit_target_slot.to_u64()
                     s.bank_slots[sl] = patch
                     s.pending[sl] = false
+                    s.state_rev.bump()
                     if s.commit_target_slot == s.active_slot {
                         s.edited = false
                     }
@@ -2090,6 +2124,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                     si = si + 1u64
                 }
                 s.active_slot = matched
+                s.state_rev.bump()
                 sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, matched.to_f64(), .BulkSync)
                 s.bank_slots[matched.to_u64()] = patch
                 s.pending[matched.to_u64()] = false
@@ -2106,6 +2141,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                 let sl = s.active_slot.to_u64()
                 s.bank_slots[sl] = patch
                 s.pending[sl] = false
+                s.state_rev.bump()
                 s.buf_a = patch
                 s.buf_b = patch
                 s.ab_is_b = false
@@ -2142,6 +2178,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                     }
                     s.hw_bank_synced = true
                     s.edited = false
+                    s.state_rev.bump()
                     s.oled_last_msg = "VERIFIED 32 SLOTS  CS ${hx}"
                 } else {
                     s.commit_verified = false
@@ -2157,6 +2194,7 @@ pub fn JT4000Shared.push_rx_sysex(mut s: JT4000Shared, data: [u8]) {
                     i = i + 1u64
                 }
                 s.hw_bank_synced = true
+                s.state_rev.bump()
                 let cur = s.bank_slots[s.active_slot.to_u64()]
                 s.buf_a = cur
                 s.buf_b = cur
@@ -2349,6 +2387,8 @@ pub fn JT4000Shared.push_rx_midi(mut s: JT4000Shared, status: u8, d1: u8, d2: u8
     } else if hi == 0xC0u8 {
         let sl = b1 & 31u8
         s.active_slot = sl
+        // A program change on the hardware loads that slot's patch into both buffers.
+        s.state_rev.bump()
         sync_param_to_store(s, example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, sl.to_f64(), .HardwarePanel)
         let p = s.bank_slots[sl.to_u64()]
         s.buf_a = p
@@ -2429,6 +2469,7 @@ pub fn JT4000Shared.apply_imported_syx(mut s: JT4000Shared, data: [u8]) -> bool 
     match example.jt4000_editor.library.import_syx_bytes(data) {
         .Single { patch } => {
             let new_id = s.lib.add_patch(patch, "IMP")
+            s.state_rev.bump()
             load_patch_audition(mut s, patch, new_id)
             s.rx_timer_ms = LED_PULSE_MS
             let nm = patch.name_trimmed()
@@ -2446,6 +2487,7 @@ pub fn JT4000Shared.apply_imported_syx(mut s: JT4000Shared, data: [u8]) -> bool 
                 i = i + 1u64
             }
             s.active_slot = 0u8
+            s.state_rev.bump()
             load_patch_audition(mut s, s.bank_slots[0], s.bank_patch_ids[0])
             s.rx_timer_ms = LED_PULSE_MS
             s.oled_last_msg = "IMPORTED 32-SLOT BANK"
@@ -2683,6 +2725,8 @@ pub fn decode_state_payload(mut s: JT4000Shared, payload: [u8]) -> bool {
     s.bank_slots = next_bank
     s.bank_patch_ids = next_ids
     s.lib = move next_lib
+    // A successful load always counts.
+    s.state_rev.bump()
 
     let eff = s.effective_patch()
     s.last_sent_patch = eff

@@ -616,3 +616,219 @@ test "jt4000_silent_controller_and_svf_headroom_bounded" {
     sh.destroy()
     au.destroy()
 }
+
+test "jt4000_state_serial_moves_on_patch_bank_library_edits_hardware_patches_and_state_load" {
+    let (sh, au) = example.jt4000_editor.create_pair()
+    assert sh.state_serial() == 0u32
+    let n = sh.state_serial()
+
+    // Patch librarian actions.
+    sh.apply_ui_action(.AuditionPatch { patch_id: 5u32 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.SelectSlot { slot: 3u8 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.StepSlot { delta: 1i8 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.SetPatchName { name: "MYLEAD" })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.ToggleCurFavorite)
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.TogglePatchFavorite { patch_id: 2u32 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.AssignPatchToSlot { patch_id: 32u32, slot: 7u8 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+
+    // Buffer actions: A/B, init, randomize, locks, morph, keyboard octave.
+    sh.apply_ui_action(.ToggleAB)
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.InitPatch)
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.ToggleLock { section: example.jt4000_editor.contract.SEC_VCF })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.RandomizeUnlocked)
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.SetMorph { pct: 40u8 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.SetMorph { pct: 40u8 }) // the same position again: nothing changed
+    assert sh.state_serial() == n
+    sh.apply_ui_action(.StepOctave { delta: 1i8 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.StepOctave { delta: 1i8 })
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.StepOctave { delta: 1i8 }) // already at +2
+    assert sh.state_serial() == n
+
+    // Imported `.syx` files: a single preset, a 32-slot bank, and a rejected file.
+    let syx_single = sh.build_export_syx(example.jt4000_editor.FILE_ACTION_EXPORT_SINGLE_SYX)
+    let syx_bank = sh.build_export_syx(example.jt4000_editor.FILE_ACTION_EXPORT_BANK32_SYX)
+    assert sh.state_serial() == n
+    assert sh.apply_imported_syx(syx_single.view_of())
+    assert sh.state_serial() != n; n = sh.state_serial()
+    assert sh.apply_imported_syx(syx_bank.view_of())
+    assert sh.state_serial() != n; n = sh.state_serial()
+    let junk: [u8] = "not a sysex file"
+    assert !sh.apply_imported_syx(junk)
+    assert sh.state_serial() == n
+
+    // Patches received from the hardware: a 32-slot bank pull, a single-slot pull, and a
+    // program change made on the synth (it loads that slot into the buffers).
+    let hw = example.jt4000_editor.FakeJT4000.new()
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_pull_bank32().view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    assert sh.state_serial() != n; n = sh.state_serial()
+    assert !sh.snapshot().bank_slots[7].pending
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_pull_single().view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.push_rx_midi(0xC0u8, 9u8, 0u8)
+    assert sh.state_serial() != n; n = sh.state_serial()
+    assert sh.active_slot == 9u8
+
+    // A verified commit clears the slot's pending and edited marks. The dialog steps before it
+    // change nothing that is saved.
+    sh.apply_ui_action(.SetPatchName { name: "KEEPER" })
+    n = sh.state_serial()
+    sh.apply_ui_action(.OpenCommitModal)
+    sh.apply_ui_action(.CommitToggleArmed)
+    sh.apply_ui_action(.CommitSend)
+    sh.tick_ms(600u32)
+    assert sh.commit_sent && sh.state_serial() == n
+    sh.apply_ui_action(.CommitVerify)
+    assert sh.snapshot().commit.verified
+    assert sh.state_serial() != n; n = sh.state_serial()
+    sh.apply_ui_action(.CloseCommitModal)
+    assert sh.state_serial() == n
+
+    // Saving does not move it. A successful load does, a rejected one does not.
+    let saved = example.jt4000_editor.save_bdsp_state(sh)
+    assert sh.state_serial() == n
+    assert example.jt4000_editor.load_bdsp_state(mut sh, saved.view_of())
+    assert sh.state_serial() != n; n = sh.state_serial()
+    assert !example.jt4000_editor.load_bdsp_state(mut sh, junk)
+    assert !example.jt4000_editor.decode_state_payload(mut sh, junk)
+    assert sh.state_serial() == n
+
+    // A fresh instance that loads a state leaves 0.
+    let (sh2, au2) = example.jt4000_editor.create_pair()
+    assert sh2.state_serial() == 0u32
+    assert example.jt4000_editor.load_bdsp_state(mut sh2, saved.view_of())
+    assert sh2.state_serial() != 0u32 && sh2.snapshot().name == "KEEPER"
+
+    sh.destroy(); au.destroy()
+    sh2.destroy(); au2.destroy()
+}
+
+test "jt4000_state_serial_holds_for_parameters_display_activity_and_running_audio" {
+    let (sh, au) = example.jt4000_editor.create_pair()
+    // One real edit first, so the value held below is not the initial 0.
+    sh.apply_ui_action(.AuditionPatch { patch_id: 5u32 })
+    let n = sh.state_serial()
+    assert n != 0u32
+
+    // Parameters set by the host: patch values and the five global parameters.
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_VCF_CUTOFF, 42.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_O1_WAVE, 2.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_MOD_WHEEL, 64.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_HOLD, 1.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_HOLD, 0.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_ACTIVE_SLOT, 4.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_MIDI_CHANNEL, 3.0)
+    assert sh.set_param_plain(example.jt4000_editor.contract.PARAM_CC_PACING_MS, 50.0)
+    assert sh.state_serial() == n
+    // The same parameters from the editor's own controls.
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_VCF_CUTOFF, raw_val: 19u8 })
+    sh.apply_ui_action(.ResetPatchParam { param: example.jt4000_editor.contract.PARAM_VCF_RESO })
+    sh.apply_ui_action(.SetPatchParam { param: example.jt4000_editor.contract.PARAM_CC_PACING_MS, raw_val: 30u8 })
+    sh.apply_ui_action(.SetModWheel { val: 100u8 })
+    sh.apply_ui_action(.ToggleHold)
+    sh.apply_ui_action(.ToggleHold)
+    sh.apply_ui_action(.SelectMidiChannel { ch: 5u8 })
+    assert sh.state_serial() == n
+    // And from the hardware panel: a filter cutoff CC, the mod wheel, the hold pedal.
+    sh.push_rx_midi(0xB0u8, 74u8, 80u8)
+    sh.push_rx_midi(0xB0u8, 1u8, 33u8)
+    sh.push_rx_midi(0xB0u8, 64u8, 127u8)
+    sh.push_rx_midi(0xB0u8, 64u8, 0u8)
+    assert sh.state_serial() == n
+
+    // Display and transport activity: library view, popovers, keyboard notes, hardware notes,
+    // port lists, the commit dialog, firmware and model replies, a bad checksum, file dialogs.
+    sh.apply_ui_action(.SetSidebarTab { tab: example.jt4000_editor.contract.TAB_SYNTH32 })
+    sh.apply_ui_action(.SetSearchQuery { query: "bell" })
+    sh.apply_ui_action(.SetFilterChip { chip: example.jt4000_editor.contract.CHIP_FAV })
+    sh.apply_ui_action(.ToggleMorphPopover)
+    sh.apply_ui_action(.NoteOn { key_idx: 12u8 })
+    sh.apply_ui_action(.NoteSlide { from_key: 12u8, to_key: 14u8 })
+    sh.apply_ui_action(.NoteOff { key_idx: 14u8 })
+    sh.push_rx_midi(0x90u8, 47u8, 100u8)
+    sh.push_rx_midi(0x80u8, 47u8, 0u8)
+    sh.apply_ui_action(.OpenCommitModal)
+    sh.apply_ui_action(.CommitSetBankMode { bank_mode: true })
+    sh.apply_ui_action(.CommitStepSlot { delta: 1i8 })
+    sh.apply_ui_action(.CloseCommitModal)
+    sh.apply_ui_action(.ImportSyx)
+    assert sh.pop_file_action() == example.jt4000_editor.FILE_ACTION_IMPORT_SYX
+    sh.apply_ui_action(.BackupBank32)
+    let _ = sh.pop_file_action()
+    let hw = example.jt4000_editor.FakeJT4000.new()
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_query_fw().view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_query_model().view_of()) {
+        .Some(rep) => sh.push_rx_sysex(rep.view_of())
+        .None => assert false
+    }
+    match hw.handle_sysex(example.jt4000_editor.protocol.build_pull_single().view_of()) {
+        .Some(rep) => {
+            let broken = rep.clone()
+            let last = broken.len() - 2u64
+            broken[last] = broken[last] ^ 0x55u8
+            sh.push_rx_sysex(broken.view_of())
+        }
+        .None => assert false
+    }
+    assert sh.state_serial() == n
+    // A real port appears (the editor only queues its queries), then the list changes again.
+    let ports = Vec.with_capacity<str>(2u64)
+    ports.push("JT-4000M MICRO")
+    ports.push("NO DEVICE")
+    sh.set_hw_ports(ports)
+    sh.apply_ui_action(.SelectPort { idx: 1u32 })
+    sh.apply_ui_action(.SelectPort { idx: 0u32 })
+    assert sh.state_serial() == n
+
+    // Audio runs: notes and automation through the audio side, the editor ticking, draining
+    // its MIDI queues and taking snapshots every block. Saving in between does not count.
+    au.prepare(48000.0)
+    let out_l = Vec.filled<f32>(256u64, 0.0f32)
+    let out_r = Vec.filled<f32>(256u64, 0.0f32)
+    let blk = 0u64
+    while blk < 64u64 {
+        let ev = blood_dsp_core.events.EventBuffer.with_capacity(8u64, 64u64)
+        let _ = ev.try_push(blood_dsp_core.events.AudioEvent {
+            sample_offset: 0u32
+            kind: .Midi1 { port: 0u16, status: if (blk & 1u64) == 0u64 { 0x90u8 } else { 0x80u8 }, data1: 60u8, data2: 100u8 }
+        })
+        let _ = run_jt4000_rt_process(mut au, ev, mut out_l, mut out_r, 256u64)
+        sh.tick_ms(5u32)
+        let iter = 0u32
+        while iter < 16u32 {
+            match sh.pop_tx_midi() { .Some(_) => {}, .None => break }
+            iter = iter + 1u32
+        }
+        let _ = sh.pop_tx_sysex()
+        let _ = sh.snapshot()
+        blk = blk + 1u64
+    }
+    let _ = example.jt4000_editor.save_bdsp_state(sh)
+    sh.pull_store_automation()
+    assert sh.state_serial() == n
+
+    sh.destroy()
+    au.destroy()
+}
