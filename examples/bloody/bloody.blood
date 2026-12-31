@@ -3,6 +3,16 @@ namespace example.bloody
 // Bloody (B — Circulation Concept) Out-of-Process Safe Shared / Audio Pair (`caps: []`).
 // Connects `example.bloody.dsp.BloodyDsp` (RT audio thread) and `example.bloody.ui.BloodyUiState`
 // (main/UI thread) via lock-free `ParamStore` + wait-free `TripleBuffer<BloodyTelemetry>`.
+//
+// Telemetry travels on two channels:
+//   - the status word (`blood_dsp_core.rt_status`): heart phase and pulse, artery position, SpO2,
+//     voice count and MIDI activity, named in `status_fields()`, plus the framework heartbeat the
+//     editor reads as "audio is running". It is one u64, so it reaches the editor in every host,
+//     including the web host where the editor is a separate instance;
+//   - the triple buffer: what does not fit a word (held keys, peaks, the scope trace). It only
+//     reaches an editor that shares memory with the audio side.
+// The editor takes the six word fields from the word in every host, so the native and the web
+// editor draw from the same numbers.
 
 pub const PARAM_COUNT: u32 = example.bloody.params.PARAM_COUNT
 pub const STATE_SCHEMA_VER: u32 = example.bloody.params.STATE_SCHEMA_VER
@@ -22,6 +32,12 @@ pub linear struct BloodyShared {
     pub telem_key: std.hot.BoxKey<example.bloody.params.BloodyTelemetry>
     pub telem_rx: blood_dsp_core.rt_sync.TripleReader<example.bloody.params.BloodyTelemetry>
     pub last_telem: example.bloody.params.BloodyTelemetry
+    /// Counts the telemetry snapshots taken from the triple buffer: a number the frame gate watches.
+    pub telem_seq: u64
+    /// The status word from the audio side; its heartbeat says whether audio is running.
+    pub status: blood_dsp_core.rt_status.RtStatus
+    /// Skips building a frame when nothing it shows has changed.
+    pub gate: blood_dsp_ui.frame.FrameGate
     pub ui_recall: example.bloody.ui.BloodyUiRecall
     pub ui: Vec<example.bloody.ui.BloodyUiState>
 }
@@ -31,8 +47,8 @@ pub linear struct BloodyAudio {
     pub tail_atomic: Option<std.sync.Shared<std.sync.Atomic<u32>>>
     pub telem_key: std.hot.BoxKey<example.bloody.params.BloodyTelemetry>
     pub telem_tx: blood_dsp_core.rt_sync.TripleWriter<example.bloody.params.BloodyTelemetry>
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
     pub last_gen: u64
-    pub telem_frames: u32
     pub dsp: example.bloody.dsp.BloodyDsp
 }
 
@@ -54,12 +70,17 @@ pub fn create_pair() -> (BloodyShared, BloodyAudio) {
         { => example.bloody.params.BloodyTelemetry.empty() },
     )
 
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
+
     let shared = BloodyShared {
         store: std.sync.Shared.share(store)
         tail_atomic: std.sync.Shared.share(tail)
         telem_key: key
         telem_rx: move trx
         last_telem: example.bloody.params.BloodyTelemetry.empty()
+        telem_seq: 0u64
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
         ui_recall: example.bloody.ui.BloodyUiRecall.default_state()
         ui: Vec.new<example.bloody.ui.BloodyUiState>()
     }
@@ -68,19 +89,20 @@ pub fn create_pair() -> (BloodyShared, BloodyAudio) {
         tail_atomic: .Some(move tail)
         telem_key: key
         telem_tx: move ttx
+        status: move status_tx
         last_gen: 0u64
-        telem_frames: 0u32
         dsp: move dsp
     }
     (move shared, move audio_st)
 }
 
 pub fn BloodyShared.destroy(move s: BloodyShared) {
-    let BloodyShared { store, tail_atomic, telem_key, telem_rx, last_telem: _, ui_recall, ui } = move s
+    let BloodyShared { store, tail_atomic, telem_key, telem_rx, last_telem: _, telem_seq: _, status, gate: _, ui_recall, ui } = move s
     let _ = telem_key
     let _ = move ui_recall
     let _ = move ui
     telem_rx.close_off_rt()
+    status.release()
     store.release()
     tail_atomic.release()
 }
@@ -91,17 +113,18 @@ pub fn BloodyAudio.empty_sentinel() -> BloodyAudio {
         tail_atomic: .None
         telem_key: std.hot.box_key<example.bloody.params.BloodyTelemetry>()
         telem_tx: blood_dsp_core.rt_sync.TripleWriter.empty<example.bloody.params.BloodyTelemetry>()
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
         last_gen: 0u64
-        telem_frames: 0u32
         dsp: example.bloody.dsp.BloodyDsp.new(48000.0)
     }
 }
 
 pub fn BloodyAudio.destroy(move a: BloodyAudio) {
-    let BloodyAudio { store, tail_atomic, telem_key, telem_tx, last_gen: _, telem_frames: _, dsp } = move a
+    let BloodyAudio { store, tail_atomic, telem_key, telem_tx, status, last_gen: _, dsp } = move a
     let _ = telem_key
     let _ = move dsp
     telem_tx.destroy_off_rt()
+    status.release()
     match move store { .Some(s) => s.release(), .None => {} }
     match move tail_atomic { .Some(t) => t.release(), .None => {} }
 }
@@ -388,6 +411,8 @@ priv fn apply_decoded_state(
     if s.ui.len() > 0u64 {
         s.ui[0].apply_recall(s.ui_recall, s.store)
     }
+    // Loaded state changes what the editor shows (preset name, A/B, locks) without a pointer event.
+    s.gate.touch()
 }
 
 pub fn decode_state_payload(mut s: BloodyShared, payload: [u8]) -> bool {
@@ -577,6 +602,77 @@ priv fn ensure_ui(mut s: BloodyShared) {
     }
 }
 
+// ============================================================================
+// Status word (audio -> editor)
+// ============================================================================
+
+pub struct StatusFields {
+    /// 0..1 within the current heart cycle.
+    pub heart_phase: blood_dsp_core.rt_status.Field
+    /// 0..1 lub-dub pulse envelope.
+    pub heart_pulse: blood_dsp_core.rt_status.Field
+    /// 0..1 travel of the blood cells along the artery.
+    pub artery_pos: blood_dsp_core.rt_status.Field
+    /// 0..1 oxygen level of the sounding voice.
+    pub spo2: blood_dsp_core.rt_status.Field
+    /// Sounding voices, 0..16.
+    pub voices: blood_dsp_core.rt_status.Field
+    /// The low eight bits of the incoming-MIDI counter: a change lights the MIDI lamp.
+    pub midi: blood_dsp_core.rt_status.Field
+}
+
+pub fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields {
+        heart_phase: l.bits(10u8)
+        heart_pulse: l.bits(8u8)
+        artery_pos: l.bits(10u8)
+        spo2: l.bits(8u8)
+        voices: l.bits(5u8)
+        midi: l.bits(8u8)
+    }
+}
+
+/// The fields of the status word for a telemetry snapshot. Audio side.
+pub fn status_word(t: example.bloody.params.BloodyTelemetry) -> u64 {
+    let f = status_fields()
+    let w = blood_dsp_core.rt_status.put_unit(0u64, f.heart_phase, t.heart_phase)
+    w = blood_dsp_core.rt_status.put_unit(w, f.heart_pulse, t.heart_pulse)
+    w = blood_dsp_core.rt_status.put_unit(w, f.artery_pos, t.artery_pos)
+    w = blood_dsp_core.rt_status.put_unit(w, f.spo2, t.spo2_live)
+    w = blood_dsp_core.rt_status.put_uint(w, f.voices, t.active_voices.to_u64())
+    // A counter wraps in its field; `put_uint` alone would stick at the field's maximum.
+    blood_dsp_core.rt_status.put_uint(w, f.midi, (t.midi_activity & 0xFFu32).to_u64())
+}
+
+/// `base` with the six word fields replaced by those in `word`. Editor side. Held keys, peaks
+/// and the scope trace are not in the word and stay as they are in `base`.
+pub fn telemetry_from_status(
+    base: example.bloody.params.BloodyTelemetry,
+    word: u64,
+) -> example.bloody.params.BloodyTelemetry {
+    let f = status_fields()
+    let t = base
+    t.heart_phase = blood_dsp_core.rt_status.get_unit(word, f.heart_phase)
+    t.heart_pulse = blood_dsp_core.rt_status.get_unit(word, f.heart_pulse)
+    t.artery_pos = blood_dsp_core.rt_status.get_unit(word, f.artery_pos)
+    t.spo2_live = blood_dsp_core.rt_status.get_unit(word, f.spo2)
+    t.active_voices = blood_dsp_core.rt_status.get_uint(word, f.voices).to_u32()
+    t.midi_activity = blood_dsp_core.rt_status.get_uint(word, f.midi).to_u32()
+    t
+}
+
+/// Audio side, once per block with the frames just processed: about 190 times a second it
+/// publishes a telemetry snapshot on the triple buffer and its word fields on the status word.
+/// The snapshot goes first, so an editor that sees the new word also finds the new snapshot.
+pub fn BloodyAudio.publish_telemetry(mut a: BloodyAudio, frames: u32) {
+    if !a.status.due(frames) { return }
+    let t = a.dsp.telemetry()
+    let _ = a.telem_tx.publish(a.telem_key, t)
+    a.status.publish(status_word(t))
+}
+
+/// Takes the newest snapshot from the triple buffer, if there is one. Editor side.
 pub fn BloodyShared.poll_telemetry(mut s: BloodyShared) -> bool {
     let updated = false
     let latest = s.last_telem
@@ -584,15 +680,37 @@ pub fn BloodyShared.poll_telemetry(mut s: BloodyShared) -> bool {
         latest = t
         updated = true
     })
-    if updated { s.last_telem = latest }
+    if updated {
+        s.last_telem = latest
+        s.telem_seq = s.telem_seq + 1u64
+    }
     updated
 }
 
 pub fn BloodyShared.gui_build_canvas(mut s: BloodyShared) -> bool {
     ensure_ui(mut s)
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
     let _ = s.poll_telemetry()
-    s.ui[0].tick_anim(0.0166667f32)
-    s.ui[0].build_canvas(s.store, s.last_telem)
+    let st = s.status.poll(dt)
+    let running = s.status.running()
+    // What the frame shows: the status word, the telemetry snapshot, whether audio is running
+    // (the circulation moves only then), the parameters, and (through `touch`) pointer, keys
+    // and loaded state.
+    s.gate.watch(st)
+    s.gate.watch(s.telem_seq)
+    s.gate.watch(if running { 1u64 } else { 0u64 })
+    s.gate.watch_store(s.store)
+    if s.gate.can_rest(dt) { return false }
+    // Before the first word the telemetry keeps its defaults (a zero word would read SpO2 as 0).
+    if s.status.seen() { s.last_telem = telemetry_from_status(s.last_telem, st) }
+    s.ui[0].tick_anim(dt, running)
+    let _ = s.ui[0].build_canvas(s.store, s.last_telem)
+    // The heart and the angiogram move while audio runs; the MIDI lamp and the undo toast
+    // change the picture when their time is up.
+    s.gate.animate(running)
+    s.gate.wake_for(s.ui[0].timers_sec())
+    // `build_canvas` has hashed the frame already.
+    s.gate.finish_hash(s.ui[0].last_hash)
 }
 
 pub fn BloodyShared.gui_pointer(
@@ -608,6 +726,7 @@ pub fn BloodyShared.gui_pointer(
         let _ = s.ui[0].build_canvas(s.store, s.last_telem)
     }
     s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+    s.gate.touch()
 }
 
 pub fn BloodyShared.gui_key(
@@ -617,38 +736,13 @@ pub fn BloodyShared.gui_key(
     modifiers: u32,
 ) -> bool {
     ensure_ui(mut s)
-    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    let used = s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    // A key that was not used can still close the name field (Cmd+Z while typing a name).
+    s.gate.touch()
+    used
 }
 
 pub fn BloodyShared.gui_pop_midi(mut s: BloodyShared) -> Option<example.bloody.ui.UiMidiEvent> {
     if s.ui.len() == 0u64 { return .None }
     s.ui[0].pop_midi()
-}
-
-/// Packs live Heart/Artery/SpO2/Voices telemetry for Web Demo AudioWorklet -> UI bridge.
-pub fn BloodyShared.pack_rt_status(mut s: BloodyShared) -> (u64, u32) {
-    let _ = s.poll_telemetry()
-    let t = s.last_telem
-    let hp = blood_dsp_core.math.clamp_f32(t.heart_phase * 1000.0f32, 0.0f32, 1000.0f32).to_u64()
-    let hpl = blood_dsp_core.math.clamp_f32(t.heart_pulse * 255.0f32, 0.0f32, 255.0f32).to_u64()
-    let ap = blood_dsp_core.math.clamp_f32(t.artery_pos * 1000.0f32, 0.0f32, 1000.0f32).to_u64()
-    let o2 = blood_dsp_core.math.clamp_f32(t.spo2_live * 255.0f32, 0.0f32, 255.0f32).to_u64()
-    let vc = (t.active_voices & 0x1Fu32).to_u64()
-    let ma = (t.midi_activity & 0xFFu32).to_u64()
-    let packed = (hp & 0x3FFu64)
-        | ((hpl & 0xFFu64) << 10u64)
-        | ((ap & 0x3FFu64) << 18u64)
-        | ((o2 & 0xFFu64) << 28u64)
-        | ((vc & 0x1Fu64) << 36u64)
-        | ((ma & 0xFFu64) << 41u64)
-    (packed, t.active_voices)
-}
-
-pub fn BloodyShared.apply_rt_status(mut s: BloodyShared, packed: u64) {
-    s.last_telem.heart_phase = (packed & 0x3FFu64).to_f32() * 0.001f32
-    s.last_telem.heart_pulse = ((packed >> 10u64) & 0xFFu64).to_f32() / 255.0f32
-    s.last_telem.artery_pos = ((packed >> 18u64) & 0x3FFu64).to_f32() * 0.001f32
-    s.last_telem.spo2_live = ((packed >> 28u64) & 0xFFu64).to_f32() / 255.0f32
-    s.last_telem.active_voices = ((packed >> 36u64) & 0x1Fu64).to_u32()
-    s.last_telem.midi_activity = ((packed >> 41u64) & 0xFFu64).to_u32()
 }

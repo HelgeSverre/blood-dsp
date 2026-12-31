@@ -9,6 +9,8 @@ namespace tourniquet.ui
 //   - Seven dials, then the sidechain source, its high-pass, look-ahead and auto release.
 // The chart history is a ring the editor fills once a frame from the status word, so it
 // also works where the editor and the audio engine do not share memory.
+// The paper moves only while the audio side is running. When it stops, the trace stays where
+// it is and the needle and the columns fall back to rest.
 // Dials: drag up and down (Shift for fine), scroll, double-click for the default.
 
 pub const GUI_W: u32 = 960u32
@@ -60,7 +62,6 @@ pub struct TourniquetUiState {
     pub drag_start_pos: f32
     pub hover_kind: u32
     pub hover_id: i32
-    pub last_hash: u64
 }
 
 pub fn TourniquetUiState.new() -> TourniquetUiState {
@@ -79,7 +80,6 @@ pub fn TourniquetUiState.new() -> TourniquetUiState {
         drag_start_pos: 0.0f32
         hover_kind: HIT_NONE
         hover_id: -1i32
-        last_hash: 0u64
     }
 }
 
@@ -449,13 +449,13 @@ priv fn draw_segments(
     ui.canvas.stroke_rrect(rect(x, cy - 14.0f32, w, 28.0f32), c_ink(), 6.0f32, 2.0f32)
 }
 
-priv fn draw_side(mut ui: TourniquetUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, status: u64) {
+priv fn draw_side(mut ui: TourniquetUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, status: u64, running: bool) {
     let lx = 660.0f32
     let rx = 926.0f32
     label(mut ui, lx, 424.0f32, "SIDECHAIN", 12.5f32, c_ink(), blood_dsp_ui.canvas.ALIGN_LEFT)
     // A lamp shows whether the external bus is carrying signal.
     let ext = get_plain(store, tourniquet.PARAM_SC_SOURCE) >= 0.5
-    let live = ext && tourniquet.status_external(status) && tourniquet.status_det_db(status) > -50.0f32
+    let live = running && ext && tourniquet.status_external(status) && tourniquet.status_det_db(status) > -50.0f32
     ui.canvas.fill_circle(lx + 92.0f32, 424.0f32, 4.5f32, if live { c_red() } else { c_dial() })
     ui.canvas.stroke_circle(lx + 92.0f32, 424.0f32, 4.5f32, c_ink(), 1.5f32)
     draw_segments(mut ui, store, tourniquet.PARAM_SC_SOURCE, rx, 424.0f32, 52.0f32, "INT", "EXT", "", 2u32)
@@ -582,26 +582,45 @@ pub fn TourniquetUiState.handle_pointer(
 // Frame
 // ============================================================================
 
-/// Advances the chart by one column and moves the needle and columns toward the new reading.
-pub fn TourniquetUiState.feed(mut ui: TourniquetUiState, status: u64) {
-    let gr = tourniquet.status_gr_db(status)
-    ui.hist_level[ui.head] = tourniquet.status_det_db(status)
-    ui.hist_gr[ui.head] = gr
-    ui.head = (ui.head + 1u64) % HISTORY
+/// The meters' resting place: no reduction, columns empty.
+const REST_DB: f32 = -60.0f32
+
+/// One frame of the instrument's mechanics. While the audio side is running the chart advances
+/// by one column and the needle and columns move toward the reading in `status`. When it is not,
+/// the paper stands still and the needle and columns fall back to rest: the last word is old.
+pub fn TourniquetUiState.feed(mut ui: TourniquetUiState, status: u64, running: bool) {
+    let gr = if running { tourniquet.status_gr_db(status) } else { 0.0f32 }
+    let i = if running { tourniquet.status_in_db(status) } else { REST_DB }
+    let o = if running { tourniquet.status_out_db(status) } else { REST_DB }
+    if running {
+        ui.hist_level[ui.head] = tourniquet.status_det_db(status)
+        ui.hist_gr[ui.head] = gr
+        ui.head = (ui.head + 1u64) % HISTORY
+    }
     ui.needle = ui.needle + (if gr > ui.needle { 0.5f32 } else { 0.18f32 }) * (gr - ui.needle)
     if ui.needle < 0.01f32 { ui.needle = 0.0f32 }
-    let i = tourniquet.status_in_db(status)
-    let o = tourniquet.status_out_db(status)
     ui.in_s = if i > ui.in_s { i } else { ui.in_s + 0.2f32 * (i - ui.in_s) }
     ui.out_s = if o > ui.out_s { o } else { ui.out_s + 0.2f32 * (o - ui.out_s) }
+    // Within a tenth of a dB of the floor the column is empty: the fall ends instead of creeping.
+    if ui.in_s < REST_DB + 0.1f32 { ui.in_s = REST_DB }
+    if ui.out_s < REST_DB + 0.1f32 { ui.out_s = REST_DB }
 }
 
+/// True while the needle or a column is away from rest: with the audio stopped they are still
+/// falling, so the next frame differs from this one.
+pub fn TourniquetUiState.settling(ui: TourniquetUiState) -> bool {
+    ui.needle > 0.0f32 || ui.in_s > REST_DB || ui.out_s > REST_DB
+}
+
+/// Draws one frame into `ui.canvas`. `status` is the fields of the status word and `running`
+/// says whether the audio side is processing.
 pub fn TourniquetUiState.build_canvas(
     mut ui: TourniquetUiState,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
     status: u64,
-) -> bool {
-    ui.feed(status)
+    running: bool,
+) {
+    ui.feed(status, running)
     ui.hits.clear()
     ui.canvas.clear(GUI_W, GUI_H)
     ui.canvas.cursor = if ui.drag_kind == HIT_KNOB || ui.hover_kind == HIT_KNOB || ui.drag_kind == HIT_THRESH || ui.hover_kind == HIT_THRESH { blood_dsp_ui.canvas.CURSOR_UP_DOWN }
@@ -622,10 +641,5 @@ pub fn TourniquetUiState.build_canvas(
     draw_knob(mut ui, store, tourniquet.PARAM_KNEE, 424.0f32, "KNEE", c_ink())
     draw_knob(mut ui, store, tourniquet.PARAM_MAKEUP, 511.0f32, "MAKEUP", c_ink())
     draw_knob(mut ui, store, tourniquet.PARAM_MIX, 598.0f32, "MIX", c_ink())
-    draw_side(mut ui, store, status)
-
-    let h = ui.canvas.content_hash()
-    if h == ui.last_hash { return false }
-    ui.last_hash = h
-    true
+    draw_side(mut ui, store, status, running)
 }
