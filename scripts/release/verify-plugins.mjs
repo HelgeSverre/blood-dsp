@@ -68,7 +68,25 @@ if (win) {
   run("dpkg-deb", "--extract", asset(".deb"), extracted);
 }
 try {
+  const launchers = new Set();
+  if (!mac && !win) {
+    const apps = join(extracted, "usr/share/applications");
+    for (const file of readdirSync(apps).filter((f) => f.endsWith(".desktop"))) {
+      const entry = readFileSync(join(apps, file), "utf8");
+      launchers.add(entry.match(/^Exec=(.+)$/m)[1]);
+    }
+  }
   for (const name of names) {
+    if (name.endsWith("_standalone")) assert(launchers.has(name), "Missing desktop launcher for " + name);
+    if (win && name.endsWith("_standalone.exe")) {
+      const shortcut = join(
+        process.env.ProgramData,
+        "Microsoft/Windows/Start Menu/Programs",
+        "blood-dsp-plugins",
+        name.replace(/_standalone\.exe$/, ".lnk"),
+      );
+      assert(existsSync(shortcut), "Missing Start menu shortcut " + shortcut);
+    }
     const source = installed(name);
     compare(join(build, name), source);
     if (mac && !name.endsWith(".lv2")) run("codesign", "--verify", "--deep", source);
