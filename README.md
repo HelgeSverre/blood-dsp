@@ -190,7 +190,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -198,7 +198,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
                 path: "packages/blood_dsp_params"
             }
         }

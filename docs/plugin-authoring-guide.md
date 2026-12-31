@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/
 irm https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.ps1 | iex
 ```
 
-*(Update anytime with `blood-dsp update`, pin a specific tag with `--version v0.1.0` / `-Version v0.1.0`, or uninstall with `--uninstall` / `-Uninstall`.)*
+*(Update anytime with `blood-dsp update`, pin a specific tag with `--version v0.2.0` / `-Version v0.2.0`, or uninstall with `--uninstall` / `-Uninstall`.)*
 
 Verify your environment:
 
@@ -69,7 +69,7 @@ cd blood_drive
 Available archetypes:
 - `fx` — `2→2` stereo audio effect (`aufx` / `Fx|Tools`)
 - `synth` — `0→2` synthesizer (`aumu` / `Instrument|Synth`)
-- `midi-fx` — `0→0` sample-accurate MIDI note effect (`aumi` / `note-effect`)
+- `midi-fx` — `0→0` sample-accurate MIDI note effect (`aumi` / `note-effect`). VST3 has no note-effect kind, so the VST3 build is listed as `Instrument` with one silent stereo output (Ableton Live refuses a VST3 without an audio output); route its note output to another track or MIDI port in the host
 - `hw-editor` — `0→2` hardware synth editor with MIDI CC/SysEx output + audio preview (`aumu`)
 
 `blood-dsp new` creates:
@@ -175,7 +175,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -183,7 +183,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
                 path: "packages/blood_dsp_params"
             }
         }
@@ -191,7 +191,7 @@ Package {
             name: "blood_dsp_synth"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
                 path: "packages/blood_dsp_synth"
             }
         }
@@ -199,7 +199,7 @@ Package {
             name: "blood_dsp_ui"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
                 path: "packages/blood_dsp_ui"
             }
         }
@@ -225,7 +225,7 @@ blood test --release
 >         name: "blood_dsp_test"
 >         source: .Git {
 >             url: "https://github.com/HelgeSverre/blood-dsp.git"
->             tag: "v0.1.0"
+>             tag: "v0.2.0"
 >             path: "packages/blood_dsp_test"
 >         }
 >         caps: [.Stdio]
