@@ -144,20 +144,46 @@ pub fn Overview.empty() -> Overview {
 pub fn col_level(c: u8) -> f32 { (c & 63u8).to_f32() / 63.0f32 }
 pub fn col_class(c: u8) -> u32 { (c >> 6u8).to_u32() }
 
-// Status word:
-//   bits 0-9 playhead (0..1023 of the specimen)   bit 10 sounding   bit 11 recording
-//   bits 12-19 recording progress   bits 20-25 live grains   bit 26 job running
-//   bits 27-34 output peak   bits 35-40 sounding slice
-pub fn status_playhead(st: u64) -> f32 { (st & 1023u64).to_f32() / 1023.0f32 }
-pub fn status_sounding(st: u64) -> bool { ((st >> 10u64) & 1u64) != 0u64 }
-pub fn status_recording(st: u64) -> bool { ((st >> 11u64) & 1u64) != 0u64 }
-pub fn status_progress(st: u64) -> f32 { ((st >> 12u64) & 255u64).to_f32() / 255.0f32 }
-pub fn status_grains(st: u64) -> u32 { ((st >> 20u64) & 63u64).to_u32() }
-pub fn status_busy(st: u64) -> bool { ((st >> 26u64) & 1u64) != 0u64 }
-pub fn status_peak(st: u64) -> f32 { ((st >> 27u64) & 255u64).to_f32() / 255.0f32 }
-pub fn status_slice(st: u64) -> u32 { ((st >> 35u64) & 63u64).to_u32() }
-/// A counter the audio side steps with every status it publishes: while it changes, audio runs.
-pub fn status_beat(st: u64) -> u32 { ((st >> 41u64) & 63u64).to_u32() }
+// Status word (audio -> editor). The fields are named once here; `blood_dsp_core.rt_status`
+// places them and adds the heartbeat the editor reads as "audio is running"
+// (`BiopsyShared.status.running()`). 41 of the 58 bits are in use.
+
+pub struct StatusFields {
+    /// Where the last voice or grain reads, 0..1 of the specimen.
+    pub playhead: blood_dsp_core.rt_status.Field
+    pub sounding: blood_dsp_core.rt_status.Field
+    pub recording: blood_dsp_core.rt_status.Field
+    /// Progress of the recording, or of the job when none runs.
+    pub progress: blood_dsp_core.rt_status.Field
+    pub grains: blood_dsp_core.rt_status.Field
+    /// A factory specimen is being synthesized or the specimen analysed.
+    pub busy: blood_dsp_core.rt_status.Field
+    pub peak: blood_dsp_core.rt_status.Field
+    pub slice: blood_dsp_core.rt_status.Field
+}
+
+pub fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields {
+        playhead: l.bits(10u8)
+        sounding: l.flag()
+        recording: l.flag()
+        progress: l.bits(8u8)
+        grains: l.bits(6u8)
+        busy: l.flag()
+        peak: l.bits(8u8)
+        slice: l.bits(6u8)
+    }
+}
+
+pub fn status_playhead(st: u64) -> f32 { blood_dsp_core.rt_status.get_unit(st, status_fields().playhead) }
+pub fn status_sounding(st: u64) -> bool { blood_dsp_core.rt_status.get_flag(st, status_fields().sounding) }
+pub fn status_recording(st: u64) -> bool { blood_dsp_core.rt_status.get_flag(st, status_fields().recording) }
+pub fn status_progress(st: u64) -> f32 { blood_dsp_core.rt_status.get_unit(st, status_fields().progress) }
+pub fn status_grains(st: u64) -> u32 { blood_dsp_core.rt_status.get_uint(st, status_fields().grains).to_u32() }
+pub fn status_busy(st: u64) -> bool { blood_dsp_core.rt_status.get_flag(st, status_fields().busy) }
+pub fn status_peak(st: u64) -> f32 { blood_dsp_core.rt_status.get_unit(st, status_fields().peak) }
+pub fn status_slice(st: u64) -> u32 { blood_dsp_core.rt_status.get_uint(st, status_fields().slice).to_u32() }
 
 // ============================================================================
 // Shared / Audio pair
@@ -208,7 +234,10 @@ pub fn pcm16_to_f32(w: u64) -> f32 {
 
 pub linear struct BiopsyShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
-    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    /// The status word from the audio side: `gen-entry` exports it from this field.
+    pub status: blood_dsp_core.rt_status.RtStatus
+    /// Skips building a frame when nothing it shows has changed.
+    pub gate: blood_dsp_ui.frame.FrameGate
     /// The session sample rate in hertz, written by the audio side in `prepare`.
     pub rate: std.sync.Shared<std.sync.Atomic<u64>>
     pub clip_tx: blood_dsp_core.rt_sync.SnapshotWriter<Clip>
@@ -218,14 +247,15 @@ pub linear struct BiopsyShared {
     pub user_name: str
     pub file_cut: bool
     pub files_rejected: u32
-    /// Moves when the user specimen kept here changes: the part of the state that is no parameter.
-    pub state_rev: u32
+    /// Counts changes of the user specimen kept here, the part of the state that is no parameter.
+    /// The generated entry steps it after an accepted file and after a state load; nothing here does.
+    pub state_rev: blood_dsp_params.state.StateRev
     pub ov_key: std.hot.BoxKey<Overview>
     pub ov_rx: blood_dsp_core.rt_sync.TripleReader<Overview>
     pub last_ov: Overview
+    /// Steps each time `last_ov` is replaced: what the frame gate watches for the overview.
+    pub ov_rev: u64
     // The editor's own analysis, for when no audio block runs (see "Editor-side preview").
-    pub beat_seen: u32
-    pub idle: u32
     pub seen_spec: u32
     pub seen_slices: u32
     pub seen_cut: bool
@@ -325,13 +355,11 @@ pub struct Dsp {
     pub peak: f32
     pub play_pos: f64
     pub play_slice: u32
-    pub status_count: u32
-    pub beat: u32
 }
 
 pub linear struct BiopsyAudio {
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
-    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
     pub last_gen: u64
     pub ov_key: std.hot.BoxKey<Overview>
     pub ov_tx: blood_dsp_core.rt_sync.TripleWriter<Overview>
@@ -412,8 +440,6 @@ pub fn Dsp.new() -> Dsp {
         peak: 0.0f32
         play_pos: 0.0
         play_slice: 0u32
-        status_count: 0u32
-        beat: 0u32
     }
     let i = 0u32
     while i < PARAM_COUNT {
@@ -435,7 +461,7 @@ pub fn create_pair() -> (BiopsyShared, BiopsyAudio) {
         i = i + 1u32
     }
     let st = std.sync.Shared.new(move store)
-    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
     let key = std.hot.box_key<Overview>()
     let (ov_tx, ov_rx) = blood_dsp_core.rt_sync.triple_buffer_pair<Overview>(key, { => Overview.empty() })
     let rate = std.sync.Shared.new(std.sync.Atomic.new(48000u64))
@@ -452,7 +478,8 @@ pub fn create_pair() -> (BiopsyShared, BiopsyAudio) {
     })
     let sh = BiopsyShared {
         store: std.sync.Shared.share(st)
-        status: std.sync.Shared.share(status)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
         rate: std.sync.Shared.share(rate)
         clip_tx: move clip_tx
         retired_rx: move retired_rx
@@ -460,12 +487,11 @@ pub fn create_pair() -> (BiopsyShared, BiopsyAudio) {
         user_name: ""
         file_cut: false
         files_rejected: 0u32
-        state_rev: 0u32
+        state_rev: blood_dsp_params.state.StateRev.new()
         ov_key: key
         ov_rx: move ov_rx
         last_ov: Overview.empty()
-        beat_seen: 0u32
-        idle: STALL_BUILDS
+        ov_rev: 0u64
         seen_spec: std.f64.round(param_spec_of(PARAM_SPECIMEN).default_plain).to_u32()
         seen_slices: slice_count_of(param_spec_of(PARAM_SLICES).default_plain)
         seen_cut: param_spec_of(PARAM_CUT_HITS).default_plain >= 0.5
@@ -483,7 +509,7 @@ pub fn create_pair() -> (BiopsyShared, BiopsyAudio) {
     }
     let au = BiopsyAudio {
         store: .Some(move st)
-        status: .Some(move status)
+        status: move status_tx
         last_gen: 0u64
         ov_key: key
         ov_tx: move ov_tx
@@ -502,7 +528,7 @@ pub fn create_pair() -> (BiopsyShared, BiopsyAudio) {
 pub fn BiopsyAudio.empty_sentinel() -> BiopsyAudio {
     BiopsyAudio {
         store: .None
-        status: .None
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
         last_gen: 0u64
         ov_key: std.hot.box_key<Overview>()
         ov_tx: blood_dsp_core.rt_sync.TripleWriter.empty<Overview>()
@@ -516,8 +542,8 @@ pub fn BiopsyAudio.empty_sentinel() -> BiopsyAudio {
 
 pub fn BiopsyShared.destroy(move s: BiopsyShared) {
     let BiopsyShared {
-        store, status, rate, clip_tx, retired_rx, user, user_name: _, file_cut: _, files_rejected: _, state_rev: _,
-        ov_key, ov_rx, last_ov: _, beat_seen: _, idle: _, seen_spec: _, seen_slices: _, seen_cut: _,
+        store, status, gate: _, rate, clip_tx, retired_rx, user, user_name: _, file_cut: _, files_rejected: _, state_rev: _,
+        ov_key, ov_rx, last_ov: _, ov_rev: _, seen_spec: _, seen_slices: _, seen_cut: _,
         pend: _, want_factory: _, blob_seen: _, blob_hash: _, hold: _, hold_source: _, seen_take: _,
         sent_valid: _, sent_hash: _, sent_gen: _, ui
     } = move s
@@ -542,7 +568,7 @@ pub fn BiopsyAudio.destroy(move a: BiopsyAudio) {
     match move rate { .Some(s) => s.release(), .None => {} }
     match move user { .Some(s) => s.release(), .None => {} }
     match move store { .Some(s) => s.release(), .None => {} }
-    match move status { .Some(s) => s.release(), .None => {} }
+    status.release()
 }
 
 // ============================================================================
@@ -1330,43 +1356,30 @@ pub fn BiopsyAudio.process_stereo(mut a: BiopsyAudio, in_l: f32, in_r: f32) -> (
     let yr = blood_dsp_core.math.safe_output_f32(blood_dsp_core.math.soft_clip_f32(wet_r), 2.0f32)
     let ay = if std.f32.abs(yl) > std.f32.abs(yr) { std.f32.abs(yl) } else { std.f32.abs(yr) }
     if ay > a.d.peak { a.d.peak = ay }
-    a.d.status_count = a.d.status_count + 1u32
-    if a.d.status_count >= 256u32 {
-        a.d.status_count = 0u32
-        a.publish_status()
-    }
+    if a.status.due(1u32) { a.publish_status() }
     (yl, yr)
 }
 
-priv fn unit_bits(x: f64, max: u64) -> u64 {
-    let c = blood_dsp_core.math.clamp_f64(x, 0.0, 1.0)
-    std.f64.round(c * max.to_f64()).to_u64()
-}
-
+/// The fields of the status word, as the audio side publishes them.
 pub fn Dsp.status_word(d: Dsp) -> u64 {
+    let f = status_fields()
     let grains = d.active_grains()
     let sounding = grains > 0u32 || d.active_voices() > 0u32
     let head = if d.len > 0u64 { d.play_pos / d.len.to_f64() } else { 0.0 }
     let prog = if d.recording && d.rec_len > 0u64 { d.rec_pos.to_f64() / d.rec_len.to_f64() }
         else if d.job != JOB_NONE && d.len > 0u64 { d.job_pos.to_f64() / d.len.to_f64() } else { 0.0 }
-    unit_bits(head, 1023u64)
-        | ((if sounding { 1u64 } else { 0u64 }) << 10u64)
-        | ((if d.recording { 1u64 } else { 0u64 }) << 11u64)
-        | (unit_bits(prog, 255u64) << 12u64)
-        | ((grains.to_u64() & 63u64) << 20u64)
-        | ((if d.job != JOB_NONE { 1u64 } else { 0u64 }) << 26u64)
-        | (unit_bits(d.peak.to_f64(), 255u64) << 27u64)
-        | ((d.play_slice.to_u64() & 63u64) << 35u64)
-        | ((d.beat.to_u64() & 63u64) << 41u64)
+    let w = blood_dsp_core.rt_status.put_range(0u64, f.playhead, head, 0.0, 1.0)
+    w = blood_dsp_core.rt_status.put_flag(w, f.sounding, sounding)
+    w = blood_dsp_core.rt_status.put_flag(w, f.recording, d.recording)
+    w = blood_dsp_core.rt_status.put_range(w, f.progress, prog, 0.0, 1.0)
+    w = blood_dsp_core.rt_status.put_uint(w, f.grains, grains.to_u64())
+    w = blood_dsp_core.rt_status.put_flag(w, f.busy, d.job != JOB_NONE)
+    w = blood_dsp_core.rt_status.put_unit(w, f.peak, d.peak)
+    blood_dsp_core.rt_status.put_uint(w, f.slice, d.play_slice.to_u64())
 }
 
 priv fn BiopsyAudio.publish_status(mut a: BiopsyAudio) {
-    a.d.beat = (a.d.beat + 1u32) & 63u32
-    let st = a.d.status_word()
-    match a.status {
-        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
-        .None => {}
-    }
+    a.status.publish(a.d.status_word())
     a.d.peak = 0.0f32
 }
 
@@ -1395,33 +1408,56 @@ pub fn BiopsyShared.poll_overview(mut s: BiopsyShared) -> bool {
 /// specimen the audio side has not caught up with yet.
 priv fn BiopsyShared.accept_overview(mut s: BiopsyShared, ov: Overview) -> bool {
     if s.hold && ov.source != s.hold_source { return false }
-    s.last_ov = ov
+    s.show_overview(ov)
     s.hold = false
     s.pend = false
     s.want_factory = false
     true
 }
 
+/// Replaces the overview the editor draws.
+priv fn BiopsyShared.show_overview(mut s: BiopsyShared, ov: Overview) {
+    s.last_ov = ov
+    s.ov_rev = s.ov_rev + 1u64
+}
+
 pub fn BiopsyShared.gui_build_canvas(mut s: BiopsyShared) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.biopsy.ui.BiopsyUiState.new()) }
-    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
-    // Order matters: a change is noted first, then an overview from the audio side answers it,
-    // and only an unanswered change with no audio running is analysed here.
-    s.watch_params(st)
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    let st = s.status.poll(dt)
+    // Every frame, drawn or not. Order matters: a change is noted first, then an overview from
+    // the audio side answers it, and only an unanswered change with no audio running is
+    // analysed here.
+    s.watch_params()
     s.sync()
     s.preview_if_stalled()
-    s.ui[0].build_canvas(s.store, st, s.last_ov, s.user_name, s.file_cut)
+    // What the frame shows: the status word, the parameters, the overview, and whether audio
+    // runs (the grains in the loupe move only then). The pointer, a key, a file and a loaded
+    // state reach the gate through `touch`.
+    let running = s.status.running()
+    s.gate.watch(st)
+    s.gate.watch_store(s.store)
+    s.gate.watch(s.ov_rev)
+    s.gate.watch(if running { 1u64 } else { 0u64 })
+    if s.gate.can_rest(dt) { return false }
+    s.ui[0].build_canvas(s.store, st, running, s.last_ov, s.user_name, s.file_cut)
+    // The TAKE SAMPLE pulse and a keyboard audition count frames, and live grains are redrawn.
+    s.gate.animate(s.ui[0].counts_frames(st, running))
+    s.gate.finish(s.ui[0].canvas)
 }
 
 pub fn BiopsyShared.gui_pointer(mut s: BiopsyShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
     if s.ui.len() == 0u64 { s.ui.push(example.biopsy.ui.BiopsyUiState.new()) }
     if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
     s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+    s.gate.touch()
 }
 
 pub fn BiopsyShared.gui_key(mut s: BiopsyShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(example.biopsy.ui.BiopsyUiState.new()) }
-    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    let used = s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    if used { s.gate.touch() }
+    used
 }
 
 pub fn BiopsyShared.gui_pop_midi(mut s: BiopsyShared) -> Option<example.biopsy.ui.GuiMidiEvent> {
@@ -1447,24 +1483,20 @@ pub fn BiopsyShared.sync(mut s: BiopsyShared) {
 // WebAudio is on, and the web editor's own instance, whose audio half never runs. So the
 // editor analyses too, on its own thread with a throwaway `Dsp`:
 //   - a file or a restored user specimen, at once;
-//   - a specimen, slice-count or cut-at-hits change, when the audio side has published no
-//     status for STALL_BUILDS editor frames and has not answered the change.
+//   - a specimen, slice-count or cut-at-hits change, when the audio side is not running
+//     (`status.running()`: its heartbeat stood still for `rt_status.RUN_HOLD_SEC`, a quarter
+//     of a second) and has not answered the change.
 // The audio side's overview of the same specimen replaces it (same analysis, same result).
 // Until that arrives the editor holds its own: an older overview of another specimen, which a
 // web host sends when audio starts, does not put the old picture back. A new specimen choice
 // or TAKE SAMPLE ends the hold.
 
-/// Editor frames without a new status after which the audio side counts as not running.
-pub const STALL_BUILDS: u32 = 45u32
-
 priv fn BiopsyShared.plain_or(s: BiopsyShared, id: u32, fallback: f64) -> f64 {
     match s.get_param_plain(id) { .Some(v) => v, .None => fallback }
 }
 
-/// Notes the audio heartbeat and any change of the parameters the overview depends on.
-priv fn BiopsyShared.watch_params(mut s: BiopsyShared, status: u64) {
-    let beat = status_beat(status)
-    if beat != s.beat_seen { s.beat_seen = beat; s.idle = 0u32 } else if s.idle < STALL_BUILDS { s.idle = s.idle + 1u32 }
+/// Notes any change of the parameters the overview depends on.
+priv fn BiopsyShared.watch_params(mut s: BiopsyShared) {
     let spec = std.f64.round(s.plain_or(PARAM_SPECIMEN, 0.0)).to_u32()
     let slices = slice_count_of(s.plain_or(PARAM_SLICES, 1.0))
     let cut = s.plain_or(PARAM_CUT_HITS, 1.0) >= 0.5
@@ -1476,7 +1508,7 @@ priv fn BiopsyShared.watch_params(mut s: BiopsyShared, status: u64) {
 }
 
 priv fn BiopsyShared.preview_if_stalled(mut s: BiopsyShared) {
-    if !s.pend || s.idle < STALL_BUILDS { return }
+    if !s.pend || s.status.running() { return }
     let factory = s.want_factory
     s.pend = false
     s.want_factory = false
@@ -1503,7 +1535,7 @@ priv fn BiopsyShared.preview_factory(mut s: BiopsyShared, spec: u32) {
     d.cap = n
     d.start_factory(spec)
     d.settle()
-    s.last_ov = d.overview()
+    s.show_overview(d.overview())
     s.hold = true
     s.hold_source = s.last_ov.source
 }
@@ -1522,7 +1554,7 @@ priv fn BiopsyShared.preview_clip(mut s: BiopsyShared, kind: u32, rate: f64, mov
     d.file = kind == KIND_FILE
     d.begin_analysis()
     d.settle()
-    s.last_ov = d.overview()
+    s.show_overview(d.overview())
     s.hold = true
     s.hold_source = s.last_ov.source
     s.pend = false
@@ -1629,14 +1661,9 @@ pub fn BiopsyShared.gui_file(mut s: BiopsyShared, name: str, bytes: [u8]) -> boo
     s.user_name = name.clone()
     s.file_cut = cut
     s.sent_valid = false
-    s.state_rev = s.state_rev + 1u32
+    // The name and the cut mark are drawn. (`state_rev` is stepped by the generated entry.)
+    s.gate.touch()
     true
-}
-
-/// A counter for hosts whose editor and audio are separate instances (web): they copy the state
-/// across only when it moved. Parameters do not move it; they are sent one by one.
-pub fn BiopsyShared.state_serial(s: BiopsyShared) -> u32 {
-    s.state_rev
 }
 
 /// True once after LOAD was pressed: the host then shows its open dialog.
@@ -1762,6 +1789,8 @@ pub fn decode_state_payload(mut s: BiopsyShared, bytes: [u8]) -> bool {
         .None => false
     }
     if !reader.apply_params_chunk(tag_params(), s.store) { return false }
+    // The name and the cut mark may change below, and they are drawn.
+    s.gate.touch()
     s.sync()
     let spec_plain: f64 = match s.get_param_plain(PARAM_SPECIMEN) { .Some(v) => v, .None => 0.0 }
     let spec_idx = std.f64.round(spec_plain).to_i32()
@@ -1816,7 +1845,6 @@ pub fn decode_state_payload(mut s: BiopsyShared, bytes: [u8]) -> bool {
     }
     // The store keeps the specimen at the rate it was saved at, so saving again is lossless.
     s.store_user(kind, rate.to_u64(), left.view_of(), right.view_of(), frames, flags)
-    s.state_rev = s.state_rev + 1u32
     s.user_name = std.text.from_utf8(name_bytes) ?? ""
     s.file_cut = (flags & FLAG_CUT) != 0u64
     let session = s.session_rate()
@@ -1831,16 +1859,6 @@ pub fn decode_state_payload(mut s: BiopsyShared, bytes: [u8]) -> bool {
     let n = nl.len()
     let (nl, nr) = s.preview_clip(kind, session, move nl, move nr, n)
     s.send_clip(kind, session, spec_idx, move nl, move nr, n)
-}
-
-/// Packs the RT status word for hosts where audio and editor do not share memory.
-pub fn BiopsyShared.pack_rt_status(s: BiopsyShared) -> (u64, u32) {
-    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
-    (st, status_grains(st))
-}
-
-pub fn BiopsyShared.apply_rt_status(s: BiopsyShared, status: u64) {
-    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
 }
 
 // ----------------------------------------------------------------------------
@@ -1913,6 +1931,9 @@ pub fn BiopsyShared.pack_rt_blob(mut s: BiopsyShared, mut out: Vec<u8>) {
 
 /// Takes an overview from the audio instance. This instance's own audio half published one
 /// at start-up; that is drained first so it cannot replace the received one at the next poll.
+/// True when the blob changed what the editor shows: the generated entry then wakes the frame
+/// gate. A repeat, a blob the editor is holding its own analysis against and a malformed one
+/// are all not news.
 pub fn BiopsyShared.apply_rt_blob(mut s: BiopsyShared, data: [u8]) -> bool {
     let _ = s.poll_overview()
     match decode_overview(data) {
@@ -1925,8 +1946,9 @@ pub fn BiopsyShared.apply_rt_blob(mut s: BiopsyShared, data: [u8]) -> bool {
             if (!s.blob_seen || h != s.blob_hash) && s.accept_overview(ov) {
                 s.blob_seen = true
                 s.blob_hash = h
+                return true
             }
-            true
+            false
         }
         .None => false
     }
