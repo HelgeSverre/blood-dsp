@@ -5,15 +5,14 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, w
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
+import { windowsSuite } from "./windows.mjs";
+import { macSuite } from "./macos.mjs";
+import { catalog, download, payloads, target, version } from "./catalog.mjs";
+
 const win = process.platform === "win32",
   mac = process.platform === "darwin";
-const target = [
-  mac ? "macos" : win ? "windows" : "linux",
-  process.arch === "arm64" ? "arm64" : "x86_64",
-].join("-");
 const exe = win ? ".exe" : "";
 const cli = resolve("build/bin/blood-dsp" + exe);
-const version = readFileSync("cli/blood_dsp/package.blood", "utf8").match(/version: "([^"]+)"/)[1];
 const tag = "v" + version;
 assert.equal(process.argv[2], tag, "release tag must match CLI package");
 assert(execFileSync(cli, ["--version"], { encoding: "utf8" }).startsWith("blood-dsp " + version + " "));
@@ -85,14 +84,27 @@ if (!process.argv.includes("--package-only")) {
       renameSync(join(bundles, name + "_standalone"), join(root, name + "_standalone"));
   }
 }
-for (const [name, , , , , , ui] of registry) {
-  const extensions = [".clap", ".vst3", ".lv2"];
-  if (mac) extensions.push(".component");
-  if (ui !== "none") extensions.push(mac ? ".app" : "_standalone" + exe);
-  for (const suffix of extensions)
-    assert(existsSync(join(bundles, name + suffix)), "missing " + name + suffix);
-}
+assert.deepEqual(
+  registry.map(([name, slug]) => [name, slug]),
+  catalog.map((p) => [p.bundle, p.slug]),
+);
+const files = payloads(process.platform);
+for (const { name } of files) assert(existsSync(join(bundles, name)), "missing " + name);
 mkdirSync(assets);
+for (const { slug } of catalog) {
+  const entries = files.filter((f) => f.slug === slug).map((f) => f.name);
+  const path = join(assets, download(slug, target));
+  if (mac) execFileSync("zip", ["-qry", path, ...entries], { cwd: bundles });
+  else
+    run(
+      win ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar",
+      win ? "-acf" : "-czf",
+      path,
+      "-C",
+      bundles,
+      ...entries,
+    );
+}
 mkdirSync(join(sdk, "bin"), { recursive: true });
 for (const path of [
   "packages",
@@ -107,15 +119,34 @@ for (const path of [
 cpSync(cli, join(sdk, "bin", "blood-dsp" + exe));
 writeFileSync(join(sdk, ".sdk-ref"), tag + "\n");
 archive(sdkName, root, ["sdk"]);
-for (const kind of mac ? ["pkg", "dmg"] : win ? ["inno"] : ["deb"]) {
+const suite = [pluginName, version, target].join("-");
+if (mac) macSuite(root, join(assets, suite + ".pkg"));
+if (win) {
+  windowsSuite(root, suite);
+  archive(suite, root, ["plugins"]);
+} else {
+  const kind = mac ? "dmg" : "deb";
   const dest = join(root, kind);
+  const inputDir = mac ? bundles : join(root, "deb-plugins");
+  if (!mac) {
+    // A DEB is a fixed installation. Only the interactive suite can opt into apps.
+    mkdirSync(inputDir);
+    for (const { name, format } of files)
+      if (format !== "standalone") cpSync(join(bundles, name), join(inputDir, name), { recursive: true });
+    cpSync("scripts/release/install-plugins.sh", join(root, "install.sh"));
+    writeFileSync(
+      join(root, "plugins.tsv"),
+      catalog.map((p) => [p.slug, p.bundle, p.label].join("\t") + "\n").join(""),
+    );
+    archive(suite, root, ["plugins", "plugins.tsv", "install.sh"]);
+  }
   run(
     cli,
     "package",
     "--installer",
     kind,
     "--input-dir",
-    bundles,
+    inputDir,
     "--out-dir",
     dest,
     "--name",
@@ -123,10 +154,10 @@ for (const kind of mac ? ["pkg", "dmg"] : win ? ["inno"] : ["deb"]) {
     "--version",
     version,
   );
-  const files = readdirSync(dest).filter((f) => f.endsWith(kind === "inno" ? "-setup.exe" : "." + kind));
-  assert.equal(files.length, 1, "missing installer for " + kind);
-  const input = join(dest, files[0]);
-  const output = join(assets, win ? pluginName + "-" + version + "-" + target + "-setup.exe" : files[0]);
+  const installers = readdirSync(dest).filter((f) => f.endsWith("." + kind));
+  assert.equal(installers.length, 1, "missing installer for " + kind);
+  const input = join(dest, installers[0]);
+  const output = join(assets, installers[0]);
   if (kind === "deb") {
     // Resolve runtime dependencies from the actual ELF files for this architecture.
     const tree = join(dest, "tree");
@@ -134,7 +165,7 @@ for (const kind of mac ? ["pkg", "dmg"] : win ? ["inno"] : ["deb"]) {
     const control = join(tree, "DEBIAN/control");
     mkdirSync(join(dest, "debian"));
     writeFileSync(join(dest, "debian/control"), "Source: blood-dsp-plugins\n");
-    const elf = readdirSync(tree, { recursive: true }).filter((f) => /\.so$|\.clap$|_standalone$/.test(f));
+    const elf = readdirSync(tree, { recursive: true }).filter((f) => /\.so$|\.clap$/.test(f));
     assert(elf.length);
     const deps = execFileSync("dpkg-shlibdeps", ["-O", ...elf.map((f) => join(tree, f))], {
       cwd: dest,
@@ -143,15 +174,11 @@ for (const kind of mac ? ["pkg", "dmg"] : win ? ["inno"] : ["deb"]) {
     assert(deps.startsWith("shlibs:Depends=") && deps.includes("libc6"), deps);
     writeFileSync(
       control,
-      readFileSync(control, "utf8").trimEnd() +
-        "\nDepends: " +
-        deps.split("shlibs:Depends=")[1] +
-        "\nRecommends: libasound2t64 | libasound2, libpulse0\n",
+      readFileSync(control, "utf8").trimEnd() + "\nDepends: " + deps.split("shlibs:Depends=")[1] + "\n",
     );
     run("dpkg-deb", "--build", "-Zgzip", "--root-owner-group", tree, output);
   } else cpSync(input, output);
 }
-if (!mac) archive([pluginName, version, target].join("-"), root, ["plugins"]);
 const sums = readdirSync(assets)
   .sort()
   .map(

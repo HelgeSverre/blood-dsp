@@ -4,6 +4,10 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } fr
 import { join, resolve, extname } from "node:path";
 import assert from "node:assert/strict";
 
+import { verifyLinux } from "./verify-linux.mjs";
+import { catalog, download, target, suiteFiles } from "./catalog.mjs";
+import { verifyChoices, verifyEditor } from "./verify-macos.mjs";
+
 const root = resolve(process.argv[2]);
 const assets = join(root, "assets"),
   build = join(root, "plugins");
@@ -30,8 +34,9 @@ function installed(name) {
   const suffix = extname(name);
   if (win) return join(suffix === ".exe" ? extracted : join(common, dirs[suffix]), name);
   if (mac) {
-    const kind = suffix === ".component" ? "auv2" : suffix.slice(1);
-    const pkg = join(extracted, "blood-dsp-plugins_" + kind + ".pkg");
+    const kind = suffix === ".app" ? "standalone" : suffix === ".component" ? "auv2" : suffix.slice(1);
+    const { slug } = catalog.find((p) => name === p.bundle + suffix);
+    const pkg = join(extracted, slug + "." + kind + ".pkg");
     const dest = suffix === ".app" ? "/Applications" : "/Library/Audio/Plug-Ins/" + dirs[suffix];
     assert(readFileSync(join(pkg, "PackageInfo"), "utf8").includes('install-location="' + dest + '"'));
     return join(pkg, "Payload", name);
@@ -40,6 +45,7 @@ function installed(name) {
 }
 function compare(a, b) {
   if (statSync(a).isDirectory()) {
+    assert.deepEqual(readdirSync(b).sort(), readdirSync(a).sort(), "Unexpected files in " + b);
     for (const f of readdirSync(a)) compare(join(a, f), join(b, f));
   } else {
     assert(readFileSync(a).equals(readFileSync(b)), "Installed file differs: " + b);
@@ -47,6 +53,56 @@ function compare(a, b) {
   }
 }
 const names = readdirSync(build).filter((f) => dirs[extname(f)] || /_standalone(\.exe)?$/.test(f));
+// Check membership separately from the archive builder. Each download contains one bundle.
+for (const { slug, bundle, app } of catalog) {
+  const expected = [bundle + ".clap", bundle + ".vst3", bundle + ".lv2"];
+  if (mac) expected.push(bundle + ".component");
+  if (app) expected.push(bundle + (mac ? ".app" : win ? "_standalone.exe" : "_standalone"));
+  const archive = download(slug, target);
+  assert(existsSync(join(assets, archive)), "Missing individual download for " + slug);
+  const dir = join(root, "downloads", slug);
+  mkdirSync(dir, { recursive: true });
+  run(
+    win ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar",
+    "-xf",
+    join(assets, archive),
+    "-C",
+    dir,
+  );
+  assert.deepEqual(readdirSync(dir).sort(), expected.sort(), archive);
+  for (const name of expected) compare(join(build, name), join(dir, name));
+}
+console.log("PASS individual downloads", catalog.length);
+function shortcut(title) {
+  return join(
+    process.env.ProgramData,
+    "Microsoft/Windows/Start Menu/Programs",
+    "blood-dsp-plugins",
+    title + ".lnk",
+  );
+}
+function windowsSetup(program, step, ...options) {
+  const log = join(root, step + ".log");
+  console.log("Windows setup", step);
+  try {
+    run(program, ...flags, "/LOG=" + log, ...options);
+  } catch (error) {
+    if (existsSync(log)) console.error(readFileSync(log, "utf8").slice(-3000));
+    throw error;
+  }
+}
+async function uninstall() {
+  const binary = join(extracted, "unins000.exe");
+  windowsSetup(binary, "uninstall");
+  // Inno returns before its helper removes the running uninstaller. Reusing
+  // the directory early can leave us running the previous uninstaller.
+  for (let i = 0; i < 100 && existsSync(binary); ++i)
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  assert(!existsSync(binary), "Uninstaller did not finish cleaning up");
+  for (const name of names) assert(!existsSync(installed(name)), "Uninstall left " + name);
+  for (const { label } of catalog)
+    assert(!existsSync(shortcut(label)), "Uninstall left a shortcut for " + label);
+}
 mkdirSync(verified);
 if (win) {
   assert(
@@ -54,11 +110,31 @@ if (win) {
     "Only run the system installer on a disposable hosted runner",
   );
   for (const name of names) assert(!existsSync(installed(name)), "Already installed: " + name);
-  run(asset("-setup.exe"), ...flags, "/DIR=" + extracted);
+  const install = (step, ...args) => windowsSetup(asset("-setup.exe"), step, "/DIR=" + extracted, ...args);
+  install("defaults");
+  for (const name of names) {
+    const plugin = !name.endsWith(".exe");
+    assert.equal(existsSync(installed(name)), plugin, "Wrong default selection: " + name);
+    if (plugin) compare(join(build, name), installed(name));
+  }
+  for (const { label } of catalog) assert(!existsSync(shortcut(label)), "Unexpected shortcut for " + label);
+  await uninstall();
+  install("custom", "/COMPONENTS=plugins\\jt4000_editor,formats\\vst3");
+  for (const name of names)
+    assert.equal(
+      existsSync(installed(name)),
+      name === "JT4000Editor.vst3",
+      "Wrong custom selection: " + name,
+    );
+  compare(join(build, "JT4000Editor.vst3"), installed("JT4000Editor.vst3"));
+  await uninstall();
+  install("full", "/TYPE=full");
 } else if (mac) {
+  verifyChoices(root, asset(".pkg"));
   run("hdiutil", "verify", asset(".dmg"));
   run("pkgutil", "--expand-full", asset(".pkg"), extracted);
 } else {
+  verifyLinux(root, join(assets, suiteFiles(target)[0]), compare);
   run("dpkg-deb", "--info", asset(".deb"));
   if (process.env.RUNNER_ENVIRONMENT === "github-hosted") {
     run("sudo", "apt-get", "install", "--no-install-recommends", "-y", asset(".deb"));
@@ -68,34 +144,26 @@ if (win) {
   run("dpkg-deb", "--extract", asset(".deb"), extracted);
 }
 try {
-  const launchers = new Set();
-  if (!mac && !win) {
-    const apps = join(extracted, "usr/share/applications");
-    for (const file of readdirSync(apps).filter((f) => f.endsWith(".desktop"))) {
-      const entry = readFileSync(join(apps, file), "utf8");
-      launchers.add(entry.match(/^Exec=(.+)$/m)[1]);
-    }
-  }
+  if (!mac && !win) assert(!existsSync(join(extracted, "usr/share/applications")));
   for (const name of names) {
-    if (name.endsWith("_standalone")) assert(launchers.has(name), "Missing desktop launcher for " + name);
-    if (win && name.endsWith("_standalone.exe")) {
-      const shortcut = join(
-        process.env.ProgramData,
-        "Microsoft/Windows/Start Menu/Programs",
-        "blood-dsp-plugins",
-        name.replace(/_standalone\.exe$/, ".lnk"),
-      );
-      assert(existsSync(shortcut), "Missing Start menu shortcut " + shortcut);
+    if (name.endsWith("_standalone")) {
+      assert(!existsSync(installed(name)), "DEB installed a standalone app");
+      continue;
+    }
+    if (win && name.endsWith(".exe")) {
+      const { label } = catalog.find((p) => p.bundle + "_standalone.exe" === name);
+      assert(existsSync(shortcut(label)), "Missing shortcut for " + label);
     }
     const source = installed(name);
     compare(join(build, name), source);
-    if (mac && !name.endsWith(".lv2")) run("codesign", "--verify", "--deep", source);
+    if (mac && name.endsWith(".lv2")) {
+      for (const binary of readdirSync(source).filter((n) => n.endsWith(".dylib")))
+        run("codesign", "--verify", join(source, binary));
+    } else if (mac) run("codesign", "--verify", "--deep", source);
     cpSync(source, join(verified, name), { recursive: true });
   }
-  console.log("PASS installer payload", names.length, "bundles and apps");
+  if (mac) verifyEditor(verified);
+  console.log("PASS installer payload", readdirSync(verified).length, "bundles and apps");
 } finally {
-  if (win) {
-    run(join(extracted, "unins000.exe"), ...flags);
-    for (const name of names) assert(!existsSync(installed(name)), "Uninstall left " + name);
-  }
+  if (win) await uninstall();
 }

@@ -71,7 +71,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
   <tr>
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#jt4000"><img src="assets/examples/jt4000.png" alt="JT-4000 Micro Hardware Editor" width="300"></a><br>
-      <strong><a href="https://helgesverre.github.io/blood-dsp/#jt4000">JT-4000 Micro</a></strong><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#jt4000">JT-4000 Micro Editor</a></strong><br>
       <sub>0→2 · Hardware synth editor, CoreMIDI/WebMIDI SysEx librarian, 32-slot bank &amp; 4-voice preview</sub>
     </td>
     <td align="center" width="33%">

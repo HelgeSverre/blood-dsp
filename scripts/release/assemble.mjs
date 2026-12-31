@@ -4,9 +4,11 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const [input, output] = process.argv.slice(2);
+import { catalog, download, suiteFiles, targets, version } from "./catalog.mjs";
+
+const [input, output, notes] = process.argv.slice(2);
 const files = new Map();
-for (const target of ["macos-arm64", "linux-arm64", "linux-x86_64", "windows-x86_64"]) {
+for (const target of targets) {
   const dir = join(input, "release-" + target);
   const manifest = readFileSync(join(dir, "SHA256SUMS.txt"), "utf8").trimEnd().split(/\r?\n/);
   const report = "audio-equivalence-" + target + ".json";
@@ -30,8 +32,9 @@ for (const target of ["macos-arm64", "linux-arm64", "linux-x86_64", "windows-x86
   }
   assert(names.includes(report), "Missing " + report);
   assert(names.includes("blood-dsp-sdk-" + target + (target.startsWith("windows") ? ".zip" : ".tar.gz")));
-  assert.equal(names.filter((name) => name.startsWith("blood-dsp-plugins")).length, 2);
-  assert.equal(names.length, 4, target);
+  const plugins = [...suiteFiles(target), ...catalog.map((p) => download(p.slug, target))];
+  for (const name of plugins) assert(names.includes(name), "Missing " + name);
+  assert.equal(names.length, plugins.length + 2, target);
 }
 
 mkdirSync(output);
@@ -43,3 +46,42 @@ for (const name of [...files.keys()].sort()) {
 }
 writeFileSync(join(output, "SHA256SUMS.txt"), sums.join("\n") + "\n");
 console.log("Verified and collected", files.size, "release files");
+
+if (notes) {
+  const link = (text, name) => {
+    assert(files.has(name), "Missing download " + name);
+    return (
+      "[" +
+      text +
+      "](https://github.com/HelgeSverre/blood-dsp/releases/download/v" +
+      version +
+      "/" +
+      name +
+      ")"
+    );
+  };
+  const index = catalog
+    .map((p) =>
+      [
+        p.label,
+        ...targets.map((t) => link(t.startsWith("linux") ? "tar.gz" : "ZIP", download(p.slug, t))),
+      ].join(" | "),
+    )
+    .join("\n");
+  const labels = [
+    ["macOS Apple silicon", "PKG", "DMG"],
+    ["Windows x64", "Setup EXE", "ZIP"],
+    ["Linux x86-64", "tar.gz", "DEB"],
+    ["Linux ARM64", "tar.gz", "DEB"],
+  ];
+  const suites = targets
+    .map((t, i) => [labels[i][0], ...suiteFiles(t).map((f, j) => link(labels[i][j + 1], f))].join(" | "))
+    .join("\n");
+  writeFileSync(
+    notes,
+    readFileSync("docs/release-notes.md", "utf8")
+      .replaceAll("{{version}}", version)
+      .replace("{{suites}}", suites)
+      .replace("{{plugins}}", index),
+  );
+}
