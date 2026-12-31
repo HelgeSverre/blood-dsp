@@ -143,11 +143,12 @@ static inline int blood_ui_file_deliver_bytes(
 static inline FILE *blood_ui_file_open_utf8(const char *path) {
 #ifdef _WIN32
     FILE *f = NULL;
-    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    /* Every caller passes UTF-8. Invalid input is refused, never opened under a substituted name. */
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (n <= 0) return NULL;
     wchar_t *wpath = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
     if (!wpath) return NULL;
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, n) <= 0 || _wfopen_s(&f, wpath, L"rb") != 0) f = NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, n) <= 0 || _wfopen_s(&f, wpath, L"rb") != 0) f = NULL;
     free(wpath);
     return f;
 #else
@@ -265,10 +266,23 @@ static inline int blood_ui_file_deliver_uri_list(uint64_t shared_handle, const c
     return BLOOD_FILE_BAD_TYPE;
 }
 
-/* The path a test wants an open-dialog request to return, or NULL to show the real dialog. */
+/*
+ * The path a test wants an open-dialog request to return (UTF-8), or NULL to show the real dialog.
+ * On Windows the variable is read as UTF-16: `getenv` would hand back the ANSI code page's bytes,
+ * which are not UTF-8 and lose every character that code page lacks.
+ */
 static inline const char *blood_ui_file_dialog_override(void) {
+#ifdef _WIN32
+    static char utf8[4096];
+    wchar_t wide[2048];
+    DWORD n = GetEnvironmentVariableW(L"BLOOD_FILE_DIALOG_RESULT", wide, (DWORD)(sizeof(wide) / sizeof(wide[0])));
+    if (n == 0u || n >= (DWORD)(sizeof(wide) / sizeof(wide[0]))) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, (int)sizeof(utf8), NULL, NULL) <= 1) return NULL;
+    return utf8;
+#else
     const char *v = getenv("BLOOD_FILE_DIALOG_RESULT");
     return (v && v[0]) ? v : NULL;
+#endif
 }
 
 /*

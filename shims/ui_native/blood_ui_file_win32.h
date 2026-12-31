@@ -289,6 +289,10 @@ static inline bool blood_win_file_open_dialog(HWND owner, const wchar_t *title, 
         HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
         if (SUCCEEDED(hr) && dlg) {
             shown = true;
+            if (blood_ui_file_log_enabled()) {
+                fprintf(stderr, "[blood-file] dialog: IFileOpenDialog\n");
+                fflush(stderr);
+            }
             COMDLG_FILTERSPEC spec[2] = {
                 { L"Supported files", pattern.c_str() },
                 { L"All files", L"*.*" }
@@ -320,6 +324,10 @@ static inline bool blood_win_file_open_dialog(HWND owner, const wchar_t *title, 
         /* COM is unusable on this thread: the older common dialog needs none of it from us. */
         wchar_t file[2048];
         file[0] = L'\0';
+        if (blood_ui_file_log_enabled()) {
+            fprintf(stderr, "[blood-file] dialog: GetOpenFileNameW (COM unavailable on this thread)\n");
+            fflush(stderr);
+        }
         std::wstring filter;
         if (!pattern.empty()) {
             filter.append(L"Supported files");
