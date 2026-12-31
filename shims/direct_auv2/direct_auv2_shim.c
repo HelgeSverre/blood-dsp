@@ -23,6 +23,7 @@
 #include <dispatch/dispatch.h>
 
 #include "blood_dsp_v1.h"
+#include "blood_event_order.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
 #include "blood_main_timer.h"
@@ -153,6 +154,10 @@ typedef struct DirectAu2Instance {
     BloodEventV1                  midi_ring[DAU_RING_CAP];
     atomic_uint                   midi_w;
     atomic_uint                   midi_r;
+    /* Host automation and UI MIDI have independent producers. */
+    BloodEventV1                  param_ring[DAU_RING_CAP];
+    atomic_uint                   param_w;
+    atomic_uint                   param_r;
     atomic_int                    fault_latched;
 
     DauWatch                     *watch;
@@ -329,6 +334,7 @@ static OSStatus dau_uninitialize(void *self) {
     pthread_mutex_lock(&au->shared_mutex);
     blood_dsp_v1_deactivate(&au->handles);
     pthread_mutex_unlock(&au->shared_mutex);
+    atomic_store_explicit(&au->param_r, atomic_load_explicit(&au->param_w, memory_order_acquire), memory_order_release);
     au->initialized = false;
     return noErr;
 }
@@ -337,6 +343,7 @@ static OSStatus dau_reset(void *self, AudioUnitScope scope, AudioUnitElement ele
     (void)scope; (void)elem;
     DirectAu2Instance *au = (DirectAu2Instance *)self;
     BLOOD_RT_THREAD_ENTER();
+    atomic_store_explicit(&au->param_r, atomic_load_explicit(&au->param_w, memory_order_acquire), memory_order_release);
     if (atomic_load_explicit(&au->fault_latched, memory_order_acquire) == 0 && au->handles.audio_handle) {
         blood_dsp_v1_reset(au->handles.audio_handle);
     }
@@ -858,29 +865,47 @@ static OSStatus dau_get_param(
     return noErr;
 }
 
+static OSStatus dau_sched_params(void *self, const AudioUnitParameterEvent *events, UInt32 count) {
+    DirectAu2Instance *au = (DirectAu2Instance *)self;
+    if (!events && count > 0u) return kAudio_ParamError;
+    uint32_t w = atomic_load_explicit(&au->param_w, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&au->param_r, memory_order_acquire);
+    if (count > DAU_RING_CAP - (w - r)) return kAudioUnitErr_TooManyFramesToProcess;
+    for (UInt32 i = 0; i < count; ++i) {
+        const AudioUnitParameterEvent *point = &events[i];
+        if (point->scope != kAudioUnitScope_Global || !dau_find_param(au->profile, point->parameter))
+            return kAudioUnitErr_InvalidParameter;
+        /* The adapter does not advertise kAudioUnitParameterFlag_CanRamp. */
+        if (point->eventType != kParameterEvent_Immediate) return kAudio_ParamError;
+        au->param_ring[w++ & DAU_RING_MASK] = (BloodEventV1){
+            .kind = BLOOD_EVT_PARAM_VALUE,
+            .target_id = point->parameter,
+            .note_id = -1,
+            .sample_offset = point->eventValues.immediate.bufferOffset,
+            .value = point->eventValues.immediate.value,
+        };
+    }
+    atomic_store_explicit(&au->param_w, w, memory_order_release);
+    return noErr;
+}
+
 static OSStatus dau_set_param(
     void *self, AudioUnitParameterID id, AudioUnitScope scope, AudioUnitElement elem,
     AudioUnitParameterValue val, UInt32 offset
 ) {
-    (void)elem; (void)offset;
+    if (offset) {
+        AudioUnitParameterEvent point = {.scope = scope, .element = elem, .parameter = id,
+                                         .eventType = kParameterEvent_Immediate};
+        point.eventValues.immediate.bufferOffset = offset;
+        point.eventValues.immediate.value = val;
+        return dau_sched_params(self, &point, 1);
+    }
     DirectAu2Instance *au = (DirectAu2Instance *)self;
     if (scope != kAudioUnitScope_Global || !dau_find_param(au->profile, id)) return kAudioUnitErr_InvalidParameter;
     pthread_mutex_lock(&au->shared_mutex);
     int32_t rc = blood_dsp_v1_param_set(au->handles.shared_handle, id, (double)val);
     pthread_mutex_unlock(&au->shared_mutex);
     return (rc == BLOOD_OK) ? noErr : kAudioUnitErr_InvalidParameter;
-}
-
-static OSStatus dau_sched_params(void *self, const AudioUnitParameterEvent *events, UInt32 count) {
-    DirectAu2Instance *au = (DirectAu2Instance *)self;
-    if (!events && count > 0u) return kAudio_ParamError;
-    for (UInt32 i = 0u; i < count; ++i) {
-        if (events[i].eventType == kParameterEvent_Immediate) {
-            dau_set_param(au, events[i].parameter, events[i].scope, events[i].element,
-                          events[i].eventValues.immediate.value, events[i].eventValues.immediate.bufferOffset);
-        }
-    }
-    return noErr;
 }
 
 static OSStatus dau_midi_event(void *self, UInt32 status, UInt32 d1, UInt32 d2, UInt32 offset) {
@@ -1031,6 +1056,12 @@ static OSStatus dau_render(
         ++r;
     }
     if (ev_cnt > 0u) atomic_store_explicit(&au->midi_r, r, memory_order_release);
+    _Static_assert(2 * DAU_RING_CAP <= DAU_MAX_EVENTS, "Both queues must fit one render");
+    r = atomic_load_explicit(&au->param_r, memory_order_relaxed);
+    w = atomic_load_explicit(&au->param_w, memory_order_acquire);
+    while (r != w) au->in_events[ev_cnt++] = au->param_ring[r++ & DAU_RING_MASK];
+    atomic_store_explicit(&au->param_r, r, memory_order_release);
+    blood_order_events(au->in_events, au->out_events, ev_cnt);
 
     /* 3. Optional host transport query */
     BloodTransportV1 tr;

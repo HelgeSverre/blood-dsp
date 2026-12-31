@@ -16,7 +16,7 @@ assert(execFileSync(cli, ["--version"], {encoding:"utf8"}).startsWith("blood-dsp
 const root = resolve("build/release", target);
 const bundles = join(root, "plugins"), assets = join(root, "assets"), sdk = join(root, "sdk");
 const run = (bin, ...args) => execFileSync(bin, args, {stdio: "inherit"});
-const archive = (name, dir, entries) => run("tar", win ? "-acf" : "-czf", join(assets, name + (win ? ".zip" : ".tar.gz")), "-C", dir, ...entries);
+const archive = (name, dir, entries) => run(win ? join(process.env.SystemRoot,"System32","tar.exe") : "tar", win ? "-acf" : "-czf", join(assets, name + (win ? ".zip" : ".tar.gz")), "-C", dir, ...entries);
 const sdkName = "blood-dsp-sdk-" + target;
 const pluginName = "blood-dsp-plugins";
 const registry = execFileSync(cli, ["examples", "plugins"], {encoding:"utf8"}).trim().split(/\r?\n/).map(line => line.split("\t"));
