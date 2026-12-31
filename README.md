@@ -13,7 +13,7 @@
 <p>
   <a href="https://helgesverre.github.io/blood-dsp/"><img src="https://img.shields.io/badge/Live%20Playground-Try%20in%20Browser-dc1f3a?style=flat" alt="Try Live in Browser"></a>
   <a href="https://github.com/HelgeSverre/blood-dsp/actions/workflows/ci.yml"><img src="https://github.com/HelgeSverre/blood-dsp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-1f2937?style=flat" alt="Blood 0.0.26"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.28-1f2937?style=flat" alt="Blood 0.0.28"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat" alt="License: MIT"></a>
   <a href="docs/reports/audio-benchmark.md"><img src="https://img.shields.io/badge/audio%20bench-10%2F10%20PASS-16a34a?style=flat" alt="Audio Benchmark: 10/10 PASS"></a>
   <br>
@@ -140,7 +140,7 @@ All 15 GUI plugins (plus the headless `Gain` utility and `File Probe` test fixtu
 
 ### 1. Install the `blood-dsp` CLI & SDK
 
-Requires **[Blood `0.0.26`](https://github.com/anomalyco/blood)**, **Clang 22** (or Clang 18+ on Linux / MSVC or Clang on Windows; avoid Clang 23.1.1), and **`wasm-ld`** (`lld`). No repository clone required:
+Requires **[Blood `0.0.28`](https://github.com/anomalyco/blood)**, **Clang 22** (or Clang 18+ on Linux / MSVC or Clang on Windows; avoid Clang 23.1.1), and **`wasm-ld`** (`lld`). No repository clone required:
 
 ```sh
 # macOS / Linux

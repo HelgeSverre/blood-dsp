@@ -2,7 +2,7 @@
 #
 # Installs the pure-Blood `blood-dsp` CLI, C/C++/JS format shims, and Blood SDK packages
 # into `$env:BLOOD_DSP_HOME` (default: "$HOME\.blood-dsp"), compiles the native
-# `blood-dsp.exe` binary with Blood 0.0.26 (zero Python required!), and installs it into
+# `blood-dsp.exe` binary with Blood 0.0.28 (zero Python required!), and installs it into
 # `$env:BLOOD_DSP_BIN` (default: "$HOME\.local\bin").
 #
 # Usage:
@@ -47,10 +47,10 @@ if (-not $bloodExe) {
     }
 }
 if (-not $bloodExe) {
-    throw "Blood compiler ('blood.exe' 0.0.26) not found in PATH. Install Blood first: https://github.com/anomalyco/blood"
+    throw "Blood compiler ('blood.exe' 0.0.28) not found in PATH. Install Blood first: https://github.com/anomalyco/blood"
 }
 
-# Auto-discover clang.exe (required by Blood 0.0.26 for BLOOD_CC on Windows) and git.exe.
+# Auto-discover clang.exe (required by Blood 0.0.28 for BLOOD_CC on Windows) and git.exe.
 # Prefer official LLVM (includes wasm32 backend) ahead of VS Build Tools' bundled clang.exe.
 if (-not $env:BLOOD_CC) {
     if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {

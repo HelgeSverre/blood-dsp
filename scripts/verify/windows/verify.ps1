@@ -25,7 +25,7 @@
 
 param(
     [switch]$SkipRealDialog,
-    [string]$BloodVersion = "0.0.26"
+    [string]$BloodVersion = "0.0.28"
 )
 
 $ErrorActionPreference = "Stop"

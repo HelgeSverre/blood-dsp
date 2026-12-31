@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libx11-dev libxext-dev libcairo2-dev libpango1.0-dev \
       xvfb xauth xdotool xclip x11-utils openbox zenity \
     && rm -rf /var/lib/apt/lists/*
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.28
 RUN set -eu; \
     case "$(uname -m)" in \
       x86_64) arch=x86_64 ;; \

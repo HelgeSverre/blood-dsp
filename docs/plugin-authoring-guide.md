@@ -8,7 +8,7 @@ This guide covers building, testing, linting, and bundling your own audio plugin
 
 ## 1. Prerequisites & Installation
 
-Blood DSP targets **[Blood `0.0.26`](https://github.com/anomalyco/blood)** and **Clang 22** (or Clang 23.1.8+; on Linux, system Clang 18+ works for native C shims; avoid **Clang 23.1.1** due to an upstream LLVM loop-vectorization miscompile).
+Blood DSP targets **[Blood `0.0.28`](https://github.com/anomalyco/blood)** and **Clang 22** (or Clang 23.1.8+; on Linux, system Clang 18+ works for native C shims; avoid **Clang 23.1.1** due to an upstream LLVM loop-vectorization miscompile).
 
 ### Platform Toolchain Dependencies
 
@@ -29,7 +29,7 @@ sudo apt-get update && sudo apt-get install -y \
 ```powershell
 winget install Git.Git LLVM.LLVM OpenJS.NodeJS.LTS
 # Plus Visual Studio Build Tools (Desktop development with C++) for Direct2D/DirectWrite native shims
-# Note: Blood 0.0.26 uses clang.exe for BLOOD_CC (auto-discovered by blood-dsp); cl.exe is used for C/C++ shims.
+# Note: Blood 0.0.28 uses clang.exe for BLOOD_CC (auto-discovered by blood-dsp); cl.exe is used for C/C++ shims.
 ```
 
 *(Optional format validators: `clap-validator`, `pluginval`, `lv2lint`, plus macOS `auval` included with Xcode Command Line Tools.)*
@@ -215,7 +215,7 @@ blood check
 blood test --release
 ```
 
-> **Strict direct dependencies:** Blood `0.0.26` requires declaring every package whose namespace you reference directly in `deps` (e.g., if your code calls both `blood_dsp_core.*` and `blood_dsp_params.*`, list both). Transitive dependencies (such as Blood's first-party `audio` package) are fetched and locked automatically by `blood pkg lock`.
+> **Strict direct dependencies:** Blood `0.0.28` requires declaring every package whose namespace you reference directly in `deps` (e.g., if your code calls both `blood_dsp_core.*` and `blood_dsp_params.*`, list both). Transitive dependencies (such as Blood's first-party `audio` package) are fetched and locked automatically by `blood pkg lock`.
 >
 > **Using `blood_dsp_test` from a `caps: []` package:** `blood_dsp_test` declares `caps: [.Stdio]` + `ffi` (for hardware FTZ test scopes). Add `test_caps: [.Stdio]` to your `Package` and place `blood_dsp_test` in `test_deps` with `caps: [.Stdio], allow_ffi: true`:
 > ```blood

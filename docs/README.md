@@ -1,6 +1,6 @@
 # Blood DSP Documentation
 
-Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and multi-format build toolchain written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`).
+Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and multi-format build toolchain written in [Blood](https://github.com/anomalyco/blood) (`0.0.28`).
 
 ## For Plugin Authors
 

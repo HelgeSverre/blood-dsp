@@ -165,7 +165,7 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | Command | Purpose |
 | :--- | :--- |
 | `--version` (`-V`) | Prints the installed SDK version, Git ref, Blood target version, and SDK path. |
-| `doctor [--json]` | Checks Blood `0.0.26`, Clang/MSVC (`BLOOD_CC`), `wasm-ld`, validators, Node, and platform tools (OS-aware on macOS, Linux, and Windows). |
+| `doctor [--json]` | Checks Blood `0.0.28`, Clang/MSVC (`BLOOD_CC`), `wasm-ld`, validators, Node, and platform tools (OS-aware on macOS, Linux, and Windows). |
 | `update [--version <ref>]` | Updates an installed Blood DSP SDK & CLI to the latest release or specified Git tag/branch. |
 | `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin + starter unit tests (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--gui`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`, `--force`). |
 | `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` — `vst3`/`auv2`/`au` alias `direct-vst3`/`direct-auv2`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,vst3,lv2,wasm,wam2,wclap,standalone` on Linux and Windows. |

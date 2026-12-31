@@ -3,7 +3,7 @@
 #
 # Installs the pure-Blood `blood-dsp` CLI + C/ObjC/JS format shims + Blood SDK packages
 # into `$BLOOD_DSP_HOME` (default: ~/.blood-dsp), compiles the native `blood-dsp` binary
-# with Blood 0.0.26, and installs it into `$BLOOD_DSP_BIN` (default: ~/.local/bin).
+# with Blood 0.0.28, and installs it into `$BLOOD_DSP_BIN` (default: ~/.local/bin).
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/HelgeSverre/blood-dsp/main/scripts/install.sh | sh
@@ -80,7 +80,7 @@ elif [ -x "$HOME/.local/bin/blood" ]; then
   BLOOD_BIN="$HOME/.local/bin/blood"
 fi
 if [ -z "$BLOOD_BIN" ]; then
-  printf 'ERROR: `blood` (0.0.26) not found in PATH. Install Blood first: https://github.com/anomalyco/blood\n' >&2
+  printf 'ERROR: `blood` (0.0.28) not found in PATH. Install Blood first: https://github.com/anomalyco/blood\n' >&2
   exit 1
 fi
 

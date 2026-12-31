@@ -1,5 +1,5 @@
 # Blood DSP
-# Uses Blood 0.0.26 + Clang 22 / 23.1.8+ (avoids Clang 23.1.1 vectorization bug).
+# Uses Blood 0.0.28 + Clang 22 / 23.1.8+ (avoids Clang 23.1.1 vectorization bug).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
@@ -404,5 +404,5 @@ _preflight:
     fi
     @ver="$("{{blood_cc}}" --version | head -n1)"; \
     if echo "$ver" | grep -q "23\.1\.1"; then \
-      echo "ERROR: Clang 23.1.1 has an upstream loop-vectorization miscompile with Blood 0.0.26." >&2; exit 1; \
+      echo "ERROR: Clang 23.1.1 has an upstream loop-vectorization miscompile with Blood." >&2; exit 1; \
     fi

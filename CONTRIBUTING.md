@@ -8,8 +8,8 @@ This guide is for contributors modifying the **Blood DSP SDK packages, native/we
 
 ## Toolchain Requirements
 
-- **Blood `0.0.26`** (pinned in `workspace.blood`)
-- **Clang 22** (or Clang 23.1.8+; avoid Clang 23.1.1 due to a known loop-vectorization miscompile on Blood `0.0.26`)
+- **Blood `0.0.28`** (pinned in `workspace.blood`)
+- **Clang 22** (or Clang 23.1.8+; avoid Clang 23.1.1 due to a known loop-vectorization miscompile)
   - macOS: `brew install llvm@22 ninja cmake just lv2 sord lld node` and `export BLOOD_CC=/opt/homebrew/opt/llvm@22/bin/clang`
   - Linux (Ubuntu 24.04+): `sudo apt-get install git curl clang lld ninja-build cmake pkg-config nodejs libx11-dev libxext-dev libcairo2-dev libpango1.0-dev lv2-dev sordi`
   - Windows: LLVM/Clang (`clang.exe` for `BLOOD_CC`) + Visual Studio 2022 C++ Build Tools (`cl.exe` for native shims) + Git + Node.js

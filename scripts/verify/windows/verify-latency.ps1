@@ -21,7 +21,7 @@
 #
 # Exit code 0 when every check passed.
 
-param([string]$BloodVersion = "0.0.26")
+param([string]$BloodVersion = "0.0.28")
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
