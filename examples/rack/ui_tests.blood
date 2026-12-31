@@ -252,6 +252,164 @@ test "ui_canvas_is_valid_and_idle_frames_are_skipped" {
     shared.destroy()
 }
 
+priv fn rest_builds(mut s: example.rack.RackShared, n: u32) -> bool {
+    let all = true
+    let i = 0u32
+    while i < n {
+        if s.gui_build_canvas() { all = false }
+        i = i + 1u32
+    }
+    all
+}
+
+/// Builds until the editor skips its frames without building them (`still` has run up).
+priv fn settle(mut s: example.rack.RackShared) {
+    let i = 0u32
+    while i < 2u32 * example.rack.ui.REST_BUILDS + 4u32 {
+        let _ = s.gui_build_canvas()
+        i = i + 1u32
+    }
+}
+
+test "ui_editor_at_rest_is_not_rebuilt_and_every_input_wakes_it" {
+    let (shared, audio) = example.rack.create_pair()
+    assert shared.gui_build_canvas()
+    // the first unchanged frames are still built (hover and display latches play out) ...
+    assert rest_builds(mut shared, example.rack.ui.REST_BUILDS)
+    let built = shared.ui[0].frame
+    assert built == example.rack.ui.REST_BUILDS + 1u32
+    // ... after that a frame costs nothing: the frame counter stands still, the answer is false
+    assert rest_builds(mut shared, 10u32)
+    assert shared.ui[0].frame == built
+    assert shared.ui[0].canvas.cmds.len() > 1500u64            // the last picture is still there
+
+    // a parameter set through the store (host automation) is drawn on the very next frame
+    let tune = param_of("ar.tune")
+    let h0 = shared.ui[0].last_hash
+    assert shared.set_param_plain(tune, 7.0)
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].last_hash != h0 && shared.ui[0].vals[tune.to_u64()] == 7.0
+    settle(mut shared)
+    let rest = shared.ui[0].frame
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == rest
+    // writing the value it already has still counts as a change of the store: rebuilt, same picture
+    assert shared.set_param_plain(tune, 7.0)
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == rest + 1u32
+    settle(mut shared)
+
+    // pointer move: the hover look arrives one frame after the pointer (as before)
+    let k = example.rack.layout.knob(ctl_of("ar.tune"), origin_of(shared.patch, "ar"))
+    let h1 = shared.ui[0].last_hash
+    shared.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, k.cx, k.cy, 0.0f32, 0u32)
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].last_hash != h1
+    assert shared.ui[0].canvas.cursor == blood_dsp_ui.canvas.CURSOR_UP_DOWN
+    settle(mut shared)
+    // moving off it again restores the idle picture
+    shared.gui_pointer(blood_dsp_ui.canvas.PTR_MOVE, 2.0f32, 2.0f32, 0.0f32, 0u32)
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].canvas.cursor == blood_dsp_ui.canvas.CURSOR_ARROW
+    settle(mut shared)
+
+    // a key press
+    let fr = shared.ui[0].frame
+    let _ = shared.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 122u32, 0u32)
+    let _ = shared.gui_build_canvas()
+    assert shared.ui[0].frame == fr + 1u32
+    settle(mut shared)
+
+    // a patch edit made directly (state load, mount): the patch signature sees it
+    let h2 = shared.ui[0].last_hash
+    assert shared.patch.connect(out_of("ar.saw"), in_of("dr.inl"))
+    let _ = shared.publish_plan_if_changed()
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].last_hash != h2
+    settle(mut shared)
+
+    // a state load
+    let state = example.rack.encode_state_payload(shared)
+    assert shared.set_param_plain(tune, -3.0)
+    settle(mut shared)
+    assert example.rack.decode_state_payload(mut shared, state.view_of())
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].vals[tune.to_u64()] == 7.0
+    settle(mut shared)
+
+    // telemetry and traces from the audio thread
+    let h3 = shared.ui[0].last_hash
+    audio.begin_block()
+    audio.engine.note_on(36i32, 100i32)
+    let i = 0u32
+    while i < 24000u32 { let _ = audio.tick(); i = i + 1u32 }
+    audio.end_block(24000u32)
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].sim.live && shared.ui[0].last_hash != h3
+    settle(mut shared)
+    assert !shared.gui_build_canvas()
+    // more audio: the traces moved on, so the frame is built again
+    let fr2 = shared.ui[0].frame
+    audio.begin_block()
+    i = 0u32
+    while i < 4800u32 { let _ = audio.tick(); i = i + 1u32 }
+    audio.end_block(4800u32)
+    assert shared.gui_build_canvas()
+    assert shared.ui[0].frame == fr2 + 1u32
+    audio.destroy()
+    shared.destroy()
+}
+
+test "ui_animations_and_bridge_telemetry_keep_the_editor_awake" {
+    let (shared, audio) = example.rack.create_pair()
+    settle(mut shared)
+    let fr = shared.ui[0].frame
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == fr
+
+    // a pending cable pulses with the frame counter: every frame is built and differs
+    let j = example.rack.layout.output_center(out_of("ar.saw"), origin_of(shared.patch, "ar"))
+    click(mut shared, j.x, j.y)
+    assert shared.ui[0].pending == out_of("ar.saw").to_i32()
+    let n = 0u32
+    while n < 30u32 {
+        assert shared.gui_build_canvas()
+        n = n + 1u32
+    }
+    // Escape puts the cable away and the editor comes to rest again
+    let _ = shared.gui_key(blood_dsp_ui.canvas.KEY_ESCAPE, 0u32, 0u32)
+    assert shared.ui[0].pending < 0i32
+    settle(mut shared)
+    let fr1 = shared.ui[0].frame
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == fr1
+
+    // the status word of the web bridge: a new word wakes the editor, the same word does not
+    let (word, _) = shared.pack_rt_status()
+    shared.apply_rt_status(word)
+    settle(mut shared)
+    let fr2 = shared.ui[0].frame
+    shared.apply_rt_status(word)
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == fr2
+    shared.apply_rt_status(word | (200u64 << 10u64))              // left output peak
+    let _ = shared.gui_build_canvas()
+    assert shared.ui[0].frame == fr2 + 1u32                       // built, whatever it shows
+    settle(mut shared)
+
+    // the telemetry blob of the web bridge likewise
+    let blob = Vec.with_capacity<u8>(1100u64)
+    shared.pack_rt_blob(mut blob)
+    assert shared.apply_rt_blob(blob.view_of())
+    settle(mut shared)
+    let fr3 = shared.ui[0].frame
+    assert shared.apply_rt_blob(blob.view_of())
+    assert !shared.gui_build_canvas() && shared.ui[0].frame == fr3
+    shared.last_telem.peak_r = 0.5f32
+    shared.pack_rt_blob(mut blob)
+    shared.last_telem.peak_r = 0.0f32
+    assert shared.apply_rt_blob(blob.view_of())
+    let _ = shared.gui_build_canvas()
+    assert shared.ui[0].frame == fr3 + 1u32
+    audio.destroy()
+    shared.destroy()
+}
+
 test "ui_knob_drag_shift_double_click_and_arrow_keys_write_the_parameter" {
     let (shared, audio) = example.rack.create_pair()
     let _ = shared.gui_build_canvas()
