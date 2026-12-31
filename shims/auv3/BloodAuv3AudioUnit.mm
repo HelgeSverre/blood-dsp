@@ -70,6 +70,11 @@ typedef struct Auv3DspState {
     AUAudioUnitBusArray *_inputBusArray;
     AUAudioUnitBusArray *_outputBusArray;
     AUParameterTree     *_parameterTree;
+    /* Main-queue timer that turns a run-time change of latency or tail into the key-value
+     * notification AUv3 hosts observe on `latency` and `tailTime`. */
+    dispatch_source_t    _latencyWatch;
+    uint32_t             _knownLatency;
+    uint32_t             _knownTail;
 }
 @end
 
@@ -258,10 +263,54 @@ typedef struct Auv3DspState {
         }
         return NO;
     }
+    [self startLatencyWatch];
     return YES;
 }
 
+/* The getters take the shared handle, so the comparison runs on the main queue, never in the
+ * render block. */
+- (void)startLatencyWatch {
+    if (_latencyWatch) return;
+    [self lockBloodShared];
+    _knownLatency = blood_dsp_v1_latency_samples(_dsp.handles.shared_handle);
+    _knownTail = blood_dsp_v1_tail_samples(_dsp.handles.shared_handle);
+    [self unlockBloodShared];
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!timer) return;
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 125 * NSEC_PER_MSEC),
+                              125 * NSEC_PER_MSEC, 60 * NSEC_PER_MSEC);
+    __weak BloodAuv3AudioUnit *weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        BloodAuv3AudioUnit *me = weakSelf;
+        if (me) [me checkLatencyAndTail];
+    });
+    _latencyWatch = timer;
+    dispatch_resume(timer);
+}
+
+- (void)checkLatencyAndTail {
+    if (_dsp.handles.shared_handle == 0) return;
+    [self lockBloodShared];
+    uint32_t lat = blood_dsp_v1_latency_samples(_dsp.handles.shared_handle);
+    uint32_t tail = blood_dsp_v1_tail_samples(_dsp.handles.shared_handle);
+    [self unlockBloodShared];
+    if (lat != _knownLatency) {
+        [self willChangeValueForKey:@"latency"];
+        _knownLatency = lat;
+        [self didChangeValueForKey:@"latency"];
+    }
+    if (tail != _knownTail) {
+        [self willChangeValueForKey:@"tailTime"];
+        _knownTail = tail;
+        [self didChangeValueForKey:@"tailTime"];
+    }
+}
+
 - (void)deallocateRenderResources {
+    if (_latencyWatch) {
+        dispatch_source_cancel(_latencyWatch);
+        _latencyWatch = nil;
+    }
     [self lockBloodShared];
     blood_dsp_v1_deactivate(&_dsp.handles);
     [self unlockBloodShared];

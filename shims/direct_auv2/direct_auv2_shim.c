@@ -24,7 +24,9 @@
 #include "blood_dsp_v1.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
+#include "blood_main_timer.h"
 #ifdef BLOOD_DIRECT_AUV2_HAS_GUI
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include "direct_auv2_ui_bridge.h"
 #endif
@@ -95,6 +97,21 @@ static OSType dau_fourcc(const char *s, OSType fallback) {
            ((OSType)(uint8_t)s[3]);
 }
 
+struct DirectAu2Instance;
+
+/*
+ * Main-thread watch for latency and tail changes. It is its own allocation because a host may close
+ * the Audio Unit from another thread while the timer is firing: `owner` is cleared under `mu`, and
+ * the watch itself is freed later on the main queue.
+ */
+typedef struct DauWatch {
+    pthread_mutex_t            mu; /* recursive: a property listener may close the unit */
+    struct DirectAu2Instance  *owner;
+    BloodMainTimer             timer;
+} DauWatch;
+
+#define DAU_WATCH_POLL_MS 125u
+
 typedef struct DirectAu2Instance {
     AudioComponentPlugInInterface iface;
     AudioComponentInstance        comp_inst;
@@ -137,6 +154,10 @@ typedef struct DirectAu2Instance {
     atomic_uint                   midi_w;
     atomic_uint                   midi_r;
     atomic_int                    fault_latched;
+
+    DauWatch                     *watch;
+    atomic_uint                   host_latency; /* samples the host last read or was told about */
+    atomic_uint                   host_tail;
 } DirectAu2Instance;
 
 static void dau_init_asbd(AudioStreamBasicDescription *d, double sr, UInt32 ch) {
@@ -166,6 +187,67 @@ static void dau_notify_prop(DirectAu2Instance *au, AudioUnitPropertyID id, Audio
             au->prop_listeners[i].proc(au->prop_listeners[i].user_data, (AudioUnit)au->comp_inst, id, scope, elem);
         }
     }
+}
+
+/*
+ * Main thread, about 8 times a second. An Audio Unit host learns about a new latency or tail from a
+ * property-changed notification and then reads the property again. The getters take the shared
+ * handle, so the comparison is done here and never in the render call.
+ */
+static void dau_watch_fire(void *user) {
+    DauWatch *w = (DauWatch *)user;
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    DirectAu2Instance *au = w->owner;
+    if (au && au->handles.shared_handle && atomic_load_explicit(&au->fault_latched, memory_order_acquire) == 0) {
+        pthread_mutex_lock(&au->shared_mutex);
+        uint32_t lat = blood_dsp_v1_latency_samples(au->handles.shared_handle);
+        uint32_t tail = blood_dsp_v1_tail_samples(au->handles.shared_handle);
+        pthread_mutex_unlock(&au->shared_mutex);
+        bool lat_changed = atomic_exchange_explicit(&au->host_latency, lat, memory_order_acq_rel) != lat;
+        bool tail_changed = atomic_exchange_explicit(&au->host_tail, tail, memory_order_acq_rel) != tail;
+        if (lat_changed) dau_notify_prop(au, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0u);
+        /* A listener may have closed the unit: look again before touching it. */
+        if (tail_changed && w->owner == au) {
+            dau_notify_prop(au, kAudioUnitProperty_TailTime, kAudioUnitScope_Global, 0u);
+        }
+    }
+    pthread_mutex_unlock(&w->mu);
+}
+
+static void dau_watch_free_main(void *ctx) {
+    DauWatch *w = (DauWatch *)ctx;
+    blood_main_timer_stop(&w->timer);
+    pthread_mutex_destroy(&w->mu);
+    free(w);
+}
+
+static void dau_watch_start(DirectAu2Instance *au) {
+    if (au->watch) return;
+    DauWatch *w = (DauWatch *)calloc(1, sizeof(DauWatch));
+    if (!w) return;
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&w->mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+    w->owner = au;
+    if (!blood_main_timer_start(&w->timer, DAU_WATCH_POLL_MS, dau_watch_fire, w)) {
+        pthread_mutex_destroy(&w->mu);
+        free(w);
+        return;
+    }
+    au->watch = w;
+}
+
+static void dau_watch_stop(DirectAu2Instance *au) {
+    DauWatch *w = au->watch;
+    if (!w) return;
+    au->watch = NULL;
+    pthread_mutex_lock(&w->mu);
+    w->owner = NULL; /* a firing in progress has finished; later ones do nothing */
+    pthread_mutex_unlock(&w->mu);
+    dispatch_async_f(dispatch_get_main_queue(), w, dau_watch_free_main);
 }
 
 static void dau_push_ring_event(DirectAu2Instance *au, const BloodEventV1 *ev) {
@@ -473,6 +555,7 @@ static OSStatus dau_get_prop(
             pthread_mutex_lock(&au->shared_mutex);
             uint32_t lat = blood_dsp_v1_latency_samples(au->handles.shared_handle);
             pthread_mutex_unlock(&au->shared_mutex);
+            atomic_store_explicit(&au->host_latency, lat, memory_order_release);
             *(Float64 *)outData = (au->sample_rate > 0.0) ? ((double)lat / au->sample_rate) : 0.0;
             *ioSize = sizeof(Float64);
             return noErr;
@@ -482,6 +565,7 @@ static OSStatus dau_get_prop(
             pthread_mutex_lock(&au->shared_mutex);
             uint32_t tl = blood_dsp_v1_tail_samples(au->handles.shared_handle);
             pthread_mutex_unlock(&au->shared_mutex);
+            atomic_store_explicit(&au->host_tail, tl, memory_order_release);
             *(Float64 *)outData = (au->sample_rate > 0.0) ? ((double)tl / au->sample_rate) : 0.0;
             *ioSize = sizeof(Float64);
             return noErr;
@@ -1101,11 +1185,13 @@ static OSStatus dau_open(void *self, AudioComponentInstance inst) {
     au->comp_inst = inst;
     if (blood_dsp_v1_module_init() != BLOOD_OK) return kAudioUnitErr_FailedInitialization;
     if (blood_dsp_v1_create(au->plugin_index, &au->handles) != BLOOD_OK) return kAudioUnitErr_FailedInitialization;
+    dau_watch_start(au);
     return noErr;
 }
 
 static OSStatus dau_close(void *self) {
     DirectAu2Instance *au = (DirectAu2Instance *)self;
+    dau_watch_stop(au);
     dau_uninitialize(au);
     pthread_mutex_lock(&au->shared_mutex);
     if (au->handles.shared_handle || au->handles.audio_handle) {
