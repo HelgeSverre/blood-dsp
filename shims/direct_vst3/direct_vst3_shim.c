@@ -140,6 +140,17 @@ static const blood_tuid kIPlugViewIID               = BLOOD_UID(0x5BC32507u, 0xD
  * timer a VST3 plugin has on Linux. */
 static const blood_tuid kIRunLoopIID                = BLOOD_UID(0x18C35366u, 0x97764F1Au, 0x9C5B8385u, 0x7A871389u);
 static const blood_tuid kITimerHandlerIID           = BLOOD_UID(0x10BDD94Fu, 0x41424774u, 0x821FAD8Fu, 0xECA72CA9u);
+static const blood_tuid kIComponentHandler2IID      = BLOOD_UID(0xF040B4B3u, 0xA36045ECu, 0xABCDC045u, 0xB4D5A2CCu);
+
+/* Vst::IComponentHandler2: only setDirty is called. */
+typedef struct BloodIComponentHandler2Vtbl {
+    BloodFUnknownVtbl base;
+    blood_tresult (BLOOD_VST3_API *setDirty)(void *self, uint8_t state);
+    blood_tresult (BLOOD_VST3_API *requestOpenEditor)(void *self, const char *name);
+    blood_tresult (BLOOD_VST3_API *startGroupEdit)(void *self);
+    blood_tresult (BLOOD_VST3_API *finishGroupEdit)(void *self);
+} BloodIComponentHandler2Vtbl;
+typedef struct BloodIComponentHandler2 { const BloodIComponentHandler2Vtbl *vtbl; } BloodIComponentHandler2;
 
 typedef struct BloodIRunLoopVtbl {
     BloodFUnknownVtbl base;
@@ -294,6 +305,10 @@ typedef struct BloodDirectVst3 {
     /* Latency the host last heard about (through getLatencySamples or a restart request), and the
      * main-thread timer that compares it with what the plugin reports now. */
     uint32_t                                    host_latency;
+    /* State serial (`blood_dsp_v1_state_serial`), main thread only. The first value read, and
+     * the first after a state load, is the baseline and tells the host nothing. */
+    uint32_t                                    seen_state_serial;
+    bool                                        state_serial_known;
     bool                                        latency_watch_on;
 #if defined(__linux__)
     BloodIRunLoop                              *run_loop;
@@ -374,9 +389,33 @@ static void vst3_set_handler_ref(BloodDirectVst3 *d, BloodIComponentHandler *h) 
  * value the host has. The getter takes the shared handle, so this never runs on the audio thread.
  * VST3 has no flag for the tail: hosts call getTailSamples, which asks the plugin every time.
  */
+/* Main thread: tells the host the state has unsaved changes when the plugin's state serial moved. */
+static void vst3_check_state_dirty_main(BloodDirectVst3 *d) {
+    if (!d->handles.shared_handle) return;
+    vst3_lock(d);
+    uint32_t serial = blood_dsp_v1_state_serial(d->handles.shared_handle);
+    vst3_unlock(d);
+    if (serial == BLOOD_STATE_SERIAL_UNKNOWN) return;
+    if (!d->state_serial_known) {
+        d->state_serial_known = true;
+        d->seen_state_serial = serial;
+        return;
+    }
+    if (serial == d->seen_state_serial) return;
+    d->seen_state_serial = serial;
+    BloodIComponentHandler *h = d->comp_handler;
+    void *h2v = NULL;
+    if (!h || !h->vtbl || !h->vtbl->base.queryInterface
+        || h->vtbl->base.queryInterface(h, kIComponentHandler2IID, &h2v) != BLOOD_K_OK || !h2v) return;
+    BloodIComponentHandler2 *h2 = (BloodIComponentHandler2 *)h2v;
+    if (h2->vtbl && h2->vtbl->setDirty) h2->vtbl->setDirty(h2, 1u);
+    if (h2->vtbl && h2->vtbl->base.release) h2->vtbl->base.release(h2);
+}
+
 static void vst3_check_latency_main(void *user) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)user;
     if (!d || !d->initialized) return;
+    vst3_check_state_dirty_main(d);
     BloodIComponentHandler *h = d->comp_handler;
     if (!h || !h->vtbl || !h->vtbl->restartComponent) return;
     vst3_lock(d);
@@ -1054,6 +1093,7 @@ static blood_tresult BLOOD_VST3_API comp_set_state(void *s, void *state) {
     if (!d->handles.shared_handle) { vst3_unlock(d); return BLOOD_K_INVALID_ARG; }
     BloodStreamV1 bs = { state, vst3_ibstream_read, NULL };
     int32_t rc = blood_dsp_v1_state_load(&d->handles, &bs, 0u);
+    d->state_serial_known = false; /* a loaded state is the new baseline, not an unsaved change */
     vst3_unlock(d);
     return (rc == BLOOD_OK) ? BLOOD_K_OK : BLOOD_K_FALSE;
 }

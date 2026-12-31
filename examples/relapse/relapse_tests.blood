@@ -501,13 +501,28 @@ test "relapse_head_lights_with_the_level_in_the_status_word" {
     let _ = sh.gui_build_canvas()
     let quiet = sh.ui[0].canvas.cmds.len()
     // Head 1 at full level, head 2 silent.
-    sh.apply_rt_status(63u64 | (128u64 << 18u64) | (100u64 << 27u64))
-    assert relapse.status_head_level(63u64, 0u64) == 1.0f32 && relapse.status_head_level(63u64, 1u64) == 0.0f32
+    let lit = lit_head_word()
+    sh.status.accept(blood_dsp_core.rt_status.wire_word(lit, 1u64))
+    assert relapse.status_head_level(lit, 0u64) == 1.0f32 && relapse.status_head_level(lit, 1u64) == 0.0f32
+    assert std.f32.abs(relapse.status_speed_error(lit)) < 0.01f32 && relapse.status_tempo(lit) == 120.0
+    // A word that was never written reads as defaults.
+    assert relapse.status_speed_error(0u64) == 0.0f32 && relapse.status_tempo(0u64) == 120.0
+    // 42 of the 58 bits are in use.
+    assert relapse.status_fields().live.shift == 42u8
     let _ = sh.gui_build_canvas()
     // The lit head adds a glow and a level bar: two more draw commands.
     assert sh.ui[0].canvas.cmds.len() == quiet + 2u64
     sh.destroy()
     au.destroy()
+}
+
+/// A status word as the audio side would publish it: head 1 at full level, no speed error.
+priv fn lit_head_word() -> u64 {
+    let f = relapse.status_fields()
+    let w = blood_dsp_core.rt_status.put_flag(0u64, f.live, true)
+    w = blood_dsp_core.rt_status.put_unit(w, f.head[0], 1.0f32)
+    w = blood_dsp_core.rt_status.put_range(w, f.speed_error, 0.0, -1.0, 1.0)
+    blood_dsp_core.rt_status.put_range(w, f.tempo, 120.0, 20.0, 531.0)
 }
 
 priv fn idle_builds_all_skipped(mut sh: relapse.RelapseShared, n: u32) -> bool {
@@ -562,13 +577,16 @@ test "relapse_editor_rests_without_audio_and_wakes_on_param_pointer_and_status" 
     assert idle_builds_all_skipped(mut sh, 10u32)
 
     // A new status word (a lit head) repaints and sets the tape moving for the hold time.
-    sh.apply_rt_status(63u64 | (128u64 << 18u64) | (100u64 << 27u64))
+    sh.status.accept(blood_dsp_core.rt_status.wire_word(lit_head_word(), 1u64))
     assert sh.gui_build_canvas()
     assert sh.ui[0].tape_px > 0.0f32
+    // One word, then nothing: the heartbeat stands still and the tape coasts for the hold (0.25 s).
     let coast = 0u32
     while coast < 60u32 && sh.gui_build_canvas() { coast = coast + 1u32 }
-    assert coast == relapse.ui.RUN_HOLD_FRAMES - 1u32
+    assert coast >= 13u32 && coast <= 16u32
     assert idle_builds_all_skipped(mut sh, 10u32)
+    // Nothing the frame reads went undeclared, and the gate did rest.
+    assert sh.gate.missed_inputs == 0u32 && sh.gate.rested_total > 0u64
     sh.destroy()
     au.destroy()
 }
@@ -581,25 +599,29 @@ test "relapse_running_audio_steps_the_status_word_and_keeps_the_tape_turning" {
     assert !sh.gui_build_canvas()
     let frame = 0u32
     while frame < 30u32 {
-        let (before, _) = sh.pack_rt_status()
+        let before = sh.status.wire()
         let i = 0u32
         while i < 800u32 { let _ = au.process_stereo(0.0f32, 0.0f32); i = i + 1u32 }   // one display frame of audio
-        let (after, _) = sh.pack_rt_status()
-        assert after != before && relapse.status_beat(after) != relapse.status_beat(before)
+        let after = sh.status.wire()
+        // Same fields, different heartbeat.
+        assert after != before
+        assert (after & blood_dsp_core.rt_status.FIELD_MASK) == (before & blood_dsp_core.rt_status.FIELD_MASK) || frame == 0u32
         let px = sh.ui[0].tape_px
         assert sh.gui_build_canvas()
         assert sh.ui[0].tape_px > px
         frame = frame + 1u32
     }
     // The heartbeat changes nothing the editor reads from the word.
-    let (st, _) = sh.pack_rt_status()
+    let st = sh.status.word()
     assert relapse.status_head_level(st, 0u64) == 0.0f32 && relapse.status_peak(st) == 0.0f32
-    assert relapse.status_speed_error(st) == 0.0f32 && !relapse.status_frozen(st)
+    // An 8-bit field has no exact middle: no error reads as 0.004 of full scale.
+    assert std.f32.abs(relapse.status_speed_error(st)) < 0.005f32 && !relapse.status_frozen(st)
     // Audio stops: the reels run out the hold time and the editor rests.
     let coast = 0u32
     while coast < 60u32 && sh.gui_build_canvas() { coast = coast + 1u32 }
-    assert coast <= relapse.ui.RUN_HOLD_FRAMES
+    assert coast <= 16u32
     assert idle_builds_all_skipped(mut sh, 10u32)
+    assert sh.gate.missed_inputs == 0u32
     sh.destroy()
     au.destroy()
 }

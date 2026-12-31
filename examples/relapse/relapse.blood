@@ -178,24 +178,49 @@ pub fn tail_seconds(longest_head_s: f64, loop_gain: f64, frozen: bool) -> f64 {
 // ============================================================================
 // Status word (audio -> editor), packed so it also crosses a split-memory host
 // ============================================================================
-//   bits 0-5, 6-11, 12-17  head 1-3 level     bits 18-25  speed error (128 = none)
-//   bit 26  frozen     bits 27-35  host tempo - 20     bits 36-41  output peak
-//   bits 42-45  heartbeat: steps on every publish, so the editor can tell a running deck
-//               from a stopped one even when nothing else in the word moves
+// The fields are named once here; `blood_dsp_core.rt_status` places them and adds the heartbeat
+// the editor reads as "the deck is running".
 
-pub fn status_head_level(st: u64, head: u64) -> f32 { ((st >> (head * 6u64)) & 63u64).to_f32() / 63.0f32 }
+pub struct StatusFields {
+    pub head: [blood_dsp_core.rt_status.Field; 3]
+    pub speed_error: blood_dsp_core.rt_status.Field
+    pub frozen: blood_dsp_core.rt_status.Field
+    pub tempo: blood_dsp_core.rt_status.Field
+    pub peak: blood_dsp_core.rt_status.Field
+    /// Set in every published word, so a word that was never written reads as defaults.
+    pub live: blood_dsp_core.rt_status.Field
+}
+
+pub fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields {
+        head: [l.bits(6u8), l.bits(6u8), l.bits(6u8)]
+        speed_error: l.bits(8u8)
+        frozen: l.flag()
+        tempo: l.bits(9u8)
+        peak: l.bits(6u8)
+        live: l.flag()
+    }
+}
+
+pub fn status_head_level(st: u64, head: u64) -> f32 {
+    if head > 2u64 { return 0.0f32 }
+    blood_dsp_core.rt_status.get_unit(st, status_fields().head[head])
+}
 /// The live speed error, -1..1 of the most wow and flutter can add up to. A word that was
-/// never written (all zero) reads as no error and 120 BPM.
+/// never written reads as no error and 120 BPM.
 pub fn status_speed_error(st: u64) -> f32 {
-    let raw = (st >> 18u64) & 255u64
-    if raw == 0u64 { 0.0f32 } else { (raw.to_f32() - 128.0f32) / 127.0f32 }
+    let f = status_fields()
+    if !blood_dsp_core.rt_status.get_flag(st, f.live) { return 0.0f32 }
+    blood_dsp_core.rt_status.get_range(st, f.speed_error, -1.0, 1.0).to_f32()
 }
-pub fn status_frozen(st: u64) -> bool { ((st >> 26u64) & 1u64) != 0u64 }
+pub fn status_frozen(st: u64) -> bool { blood_dsp_core.rt_status.get_flag(st, status_fields().frozen) }
 pub fn status_tempo(st: u64) -> f64 {
-    if st == 0u64 { 120.0 } else { ((st >> 27u64) & 511u64).to_f64() + 20.0 }
+    let f = status_fields()
+    if !blood_dsp_core.rt_status.get_flag(st, f.live) { return 120.0 }
+    blood_dsp_core.rt_status.get_uint(st, f.tempo).to_f64() + 20.0
 }
-pub fn status_peak(st: u64) -> f32 { ((st >> 36u64) & 63u64).to_f32() / 63.0f32 }
-pub fn status_beat(st: u64) -> u64 { (st >> 42u64) & 15u64 }
+pub fn status_peak(st: u64) -> f32 { blood_dsp_core.rt_status.get_unit(st, status_fields().peak) }
 
 // ============================================================================
 // Shared / Audio pair
@@ -203,7 +228,10 @@ pub fn status_beat(st: u64) -> u64 { (st >> 42u64) & 15u64 }
 
 pub linear struct RelapseShared {
     pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
-    pub status: std.sync.Shared<std.sync.Atomic<u64>>
+    /// The status word from the audio side: `gen-entry` exports it from this field.
+    pub status: blood_dsp_core.rt_status.RtStatus
+    /// Skips building a frame when nothing it shows has changed.
+    pub gate: blood_dsp_ui.frame.FrameGate
     pub tail_samples: std.sync.Shared<std.sync.Atomic<u32>>
     pub ui: Vec<relapse.ui.RelapseUiState>
 }
@@ -264,13 +292,11 @@ pub struct Deck {
     pub k_gain: f64
     pub peak: f32
     pub ctl_count: u32
-    pub status_count: u32
-    pub status_beat: u64
 }
 
 pub linear struct RelapseAudio {
     pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
-    pub status: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
     pub tail: Option<std.sync.Shared<std.sync.Atomic<u32>>>
     pub last_gen: u64
     pub d: Deck
@@ -323,8 +349,6 @@ pub fn Deck.new() -> Deck {
         k_gain: 0.01
         peak: 0.0f32
         ctl_count: 0u32
-        status_count: 0u32
-        status_beat: 0u64
     }
     let i = 0u32
     while i < PARAM_COUNT {
@@ -344,17 +368,18 @@ pub fn create_pair() -> (RelapseShared, RelapseAudio) {
         i = i + 1u32
     }
     let st = std.sync.Shared.new(move store)
-    let status = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
     let tail = std.sync.Shared.new(std.sync.Atomic.new(0u32))
     let sh = RelapseShared {
         store: std.sync.Shared.share(st)
-        status: std.sync.Shared.share(status)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
         tail_samples: std.sync.Shared.share(tail)
         ui: Vec.new<relapse.ui.RelapseUiState>()
     }
     let au = RelapseAudio {
         store: .Some(move st)
-        status: .Some(move status)
+        status: move status_tx
         tail: .Some(move tail)
         last_gen: 0u64
         d: Deck.new()
@@ -365,11 +390,11 @@ pub fn create_pair() -> (RelapseShared, RelapseAudio) {
 }
 
 pub fn RelapseAudio.empty_sentinel() -> RelapseAudio {
-    RelapseAudio { store: .None, status: .None, tail: .None, last_gen: 0u64, d: Deck.new(), tape: Vec.new<f32>() }
+    RelapseAudio { store: .None, status: blood_dsp_core.rt_status.RtStatusWriter.detached(), tail: .None, last_gen: 0u64, d: Deck.new(), tape: Vec.new<f32>() }
 }
 
 pub fn RelapseShared.destroy(move s: RelapseShared) {
-    let RelapseShared { store, status, tail_samples, ui } = move s
+    let RelapseShared { store, status, gate: _, tail_samples, ui } = move s
     store.release()
     status.release()
     tail_samples.release()
@@ -380,7 +405,7 @@ pub fn RelapseAudio.destroy(move a: RelapseAudio) {
     let RelapseAudio { store, status, tail, last_gen: _, d: _, tape } = move a
     let _ = move tape
     match move store { .Some(s) => s.release(), .None => {} }
-    match move status { .Some(s) => s.release(), .None => {} }
+    status.release()
     match move tail { .Some(s) => s.release(), .None => {} }
 }
 
@@ -700,38 +725,22 @@ pub fn RelapseAudio.process_stereo(mut a: RelapseAudio, in_l: f32, in_r: f32) ->
     let pk = std.f32.abs(ol)
     if pk > a.d.peak { a.d.peak = pk }
 
-    a.d.status_count = a.d.status_count + 1u32
-    if a.d.status_count >= 256u32 {
-        a.d.status_count = 0u32
-        a.publish_status()
-    }
+    if a.status.due(1u32) { a.publish_status() }
     (ol, o_r)
 }
 
-priv fn six(x: f32) -> u64 {
-    let c = blood_dsp_core.math.clamp_f32(x, 0.0f32, 1.0f32)
-    std.f32.round(c * 63.0f32).to_u64()
-}
-
 priv fn RelapseAudio.publish_status(mut a: RelapseAudio) {
+    let f = status_fields()
     let total = WOW_DEPTH + 1.5 * FLUTTER_DEPTH
-    let err = blood_dsp_core.math.clamp_f64(a.d.speed_err / total, -1.0, 1.0)
-    let err_raw = std.f64.round(128.0 + 127.0 * err).to_u64() & 255u64
-    let err_u = if err_raw == 0u64 { 1u64 } else { err_raw }
-    let tempo = blood_dsp_core.math.clamp_f64(std.f64.round(a.d.host_tempo), 20.0, 531.0)
-    let st = six(a.d.level[0])
-        | (six(a.d.level[1]) << 6u64)
-        | (six(a.d.level[2]) << 12u64)
-        | (err_u << 18u64)
-        | ((if a.d.frozen { 1u64 } else { 0u64 }) << 26u64)
-        | (((tempo - 20.0).to_u64() & 511u64) << 27u64)
-        | (six(a.d.peak) << 36u64)
-        | (a.d.status_beat << 42u64)
-    a.d.status_beat = (a.d.status_beat + 1u64) & 15u64
-    match a.status {
-        .Some(s) => { std.sync.Shared.with(s, { x => x.store(st, std.sync.Ordering.Relaxed) }) }
-        .None => {}
-    }
+    let w = blood_dsp_core.rt_status.put_flag(0u64, f.live, true)
+    w = blood_dsp_core.rt_status.put_unit(w, f.head[0], a.d.level[0])
+    w = blood_dsp_core.rt_status.put_unit(w, f.head[1], a.d.level[1])
+    w = blood_dsp_core.rt_status.put_unit(w, f.head[2], a.d.level[2])
+    w = blood_dsp_core.rt_status.put_range(w, f.speed_error, a.d.speed_err / total, -1.0, 1.0)
+    w = blood_dsp_core.rt_status.put_flag(w, f.frozen, a.d.frozen)
+    w = blood_dsp_core.rt_status.put_range(w, f.tempo, std.f64.round(a.d.host_tempo), 20.0, 531.0)
+    w = blood_dsp_core.rt_status.put_unit(w, f.peak, a.d.peak)
+    a.status.publish(w)
     a.d.level[0] = a.d.level[0] * 0.6f32
     a.d.level[1] = a.d.level[1] * 0.6f32
     a.d.level[2] = a.d.level[2] * 0.6f32
@@ -751,27 +760,29 @@ pub fn RelapseShared.get_param_plain(s: RelapseShared, id: u32) -> Option<f64> {
 
 pub fn RelapseShared.gui_build_canvas(mut s: RelapseShared) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(relapse.ui.RelapseUiState.new()) }
-    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
-    s.ui[0].build_canvas(s.store, st)
+    let st = s.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
+    // What the frame shows: the status word, the parameters, and (through `touch`) the pointer.
+    s.gate.watch(st)
+    s.gate.watch_store(s.store)
+    if s.gate.can_rest(blood_dsp_core.rt_status.FRAME_SEC) { return false }
+    // The tape turns while the audio side runs, so those frames depend on time.
+    let running = s.status.running()
+    s.gate.animate(running)
+    s.ui[0].build_canvas(s.store, st, running)
+    s.gate.finish(s.ui[0].canvas)
 }
 
 pub fn RelapseShared.gui_pointer(mut s: RelapseShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
     if s.ui.len() == 0u64 { s.ui.push(relapse.ui.RelapseUiState.new()) }
     if s.ui[0].hits.len() == 0u64 { let _ = s.gui_build_canvas() }
     s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+    s.gate.touch()
 }
 
 pub fn RelapseShared.gui_key(mut s: RelapseShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
     if s.ui.len() == 0u64 { s.ui.push(relapse.ui.RelapseUiState.new()) }
-    s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    let used = s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    if used { s.gate.touch() }
+    used
 }
 
-/// Packs the RT status word for hosts where audio and editor do not share memory.
-pub fn RelapseShared.pack_rt_status(s: RelapseShared) -> (u64, u32) {
-    let st = std.sync.Shared.with(s.status, { x => x.load(std.sync.Ordering.Relaxed) })
-    (st, (st & 0xFFFFFFFFu64).to_u32())
-}
-
-pub fn RelapseShared.apply_rt_status(s: RelapseShared, status: u64) {
-    std.sync.Shared.with(s.status, { x => x.store(status, std.sync.Ordering.Relaxed) })
-}

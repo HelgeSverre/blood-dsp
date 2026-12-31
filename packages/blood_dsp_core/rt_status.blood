@@ -1,0 +1,249 @@
+namespace blood_dsp_core.rt_status
+
+// Blood DSP — the realtime status word: one u64 the audio side publishes for the editor.
+//
+// It carries what an editor draws from the audio side: meter levels, a playhead, flags. It is a
+// plain u64 on the wire, so every host carries it the same way, including the web host where the
+// editor and the audio processor are two instances that share no memory.
+//
+// A plugin names its fields once with `Layout`, writes them with `put_*` on the audio side and
+// reads them with `get_*` in the editor. Fields are handed out in order, so two can never overlap.
+//
+// The top six bits belong to the framework: a heartbeat that steps on every publish. The editor
+// asks `RtStatus.running()` to know whether audio is being processed right now, which a word that
+// merely stays the same cannot tell (stopped, or running with nothing moving).
+//
+//   pub struct St { pub level: Field, pub frozen: Field }
+//   pub fn st() -> St { let l = Layout.new(); St { level: l.bits(6u8), frozen: l.flag() } }
+//
+//   // audio side, once per sample or per block
+//   if a.status.due(1u32) { a.status.publish(put_flag(put_unit(0u64, st().level, lvl), st().frozen, frozen)) }
+//
+//   // editor, once per frame
+//   let w = s.status.poll(FRAME_SEC)
+//   let level = get_unit(w, st().level)
+//   if s.status.running() { /* animate */ }
+//
+// A Shared struct with a field `pub status: blood_dsp_core.rt_status.RtStatus` needs no
+// `pack_rt_status` / `apply_rt_status`: `blood-dsp gen-entry` exports the word from the field.
+//
+// More than 58 bits, arrays or full-precision floats belong in the RT blob (`pack_rt_blob`).
+
+/// Bits a plugin can use; the six above them are the heartbeat.
+pub const FIELD_BITS: u8 = 58u8
+pub const FIELD_MASK: u64 = 288230376151711743u64 // (1 << 58) - 1
+priv const BEAT_SHIFT: u64 = 58u64
+priv const BEAT_MASK: u64 = 63u64
+
+/// How long `running()` stays true after the last heartbeat step.
+pub const RUN_HOLD_SEC: f32 = 0.25f32
+/// The frame time to pass to `poll` when the host does not report one.
+pub const FRAME_SEC: f32 = 0.0166667f32
+/// `due` fires once per this many frames: about 190 times a second at 48 kHz.
+pub const PUBLISH_PERIOD_FRAMES: u32 = 256u32
+
+// ── Layout ──────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub struct Field {
+    pub shift: u8
+    pub bits: u8
+}
+
+/// Hands out fields from bit 0 upward.
+pub struct Layout {
+    pub next: u8
+    pub over: bool
+}
+
+pub fn Layout.new() -> Layout {
+    Layout { next: 0u8, over: false }
+}
+
+/// The next `n` bits (1 to 32). Asking for more than the word holds marks the layout as not `ok`
+/// and returns an empty field, which reads as zero and ignores writes.
+pub fn Layout.bits(mut l: Layout, n: u8) -> Field {
+    let want = if n < 1u8 { 1u8 } else if n > 32u8 { 32u8 } else { n }
+    if l.next.to_u32() + want.to_u32() > FIELD_BITS.to_u32() {
+        l.over = true
+        return Field { shift: 0u8, bits: 0u8 }
+    }
+    let f = Field { shift: l.next, bits: want }
+    l.next = l.next + want
+    f
+}
+
+/// One bit.
+pub fn Layout.flag(mut l: Layout) -> Field {
+    l.bits(1u8)
+}
+
+/// False once more bits were asked for than the word holds. Assert it in a test.
+pub fn Layout.ok(l: Layout) -> bool {
+    !l.over
+}
+
+/// Bits handed out so far.
+pub fn Layout.used(l: Layout) -> u8 {
+    l.next
+}
+
+// ── Fields ──────────────────────────────────────────────────────────────────────────────────
+
+/// Largest value a field holds.
+pub fn field_max(f: Field) -> u64 {
+    if f.bits == 0u8 { 0u64 } else { (1u64 << f.bits.to_u64()) - 1u64 }
+}
+
+/// Writes an unsigned value, saturating at the field's maximum.
+pub fn put_uint(w: u64, f: Field, v: u64) -> u64 {
+    if f.bits == 0u8 { return w }
+    let max = field_max(f)
+    let x = if v > max { max } else { v }
+    (w & ~(max << f.shift.to_u64())) | (x << f.shift.to_u64())
+}
+
+pub fn get_uint(w: u64, f: Field) -> u64 {
+    if f.bits == 0u8 { return 0u64 }
+    (w >> f.shift.to_u64()) & field_max(f)
+}
+
+pub fn put_flag(w: u64, f: Field, on: bool) -> u64 {
+    put_uint(w, f, if on { 1u64 } else { 0u64 })
+}
+
+pub fn get_flag(w: u64, f: Field) -> bool {
+    get_uint(w, f) != 0u64
+}
+
+/// Writes `x` in `lo..hi`, clamped, to the field's resolution. Not-a-number writes `lo`.
+pub fn put_range(w: u64, f: Field, x: f64, lo: f64, hi: f64) -> u64 {
+    let max = field_max(f)
+    if max == 0u64 || !(hi > lo) { return w }
+    let t0 = (x - lo) / (hi - lo)
+    let t = if !(t0 > 0.0) { 0.0 } else if t0 > 1.0 { 1.0 } else { t0 }
+    put_uint(w, f, std.f64.round(t * max.to_f64()).to_u64())
+}
+
+pub fn get_range(w: u64, f: Field, lo: f64, hi: f64) -> f64 {
+    let max = field_max(f)
+    if max == 0u64 { return lo }
+    lo + (hi - lo) * get_uint(w, f).to_f64() / max.to_f64()
+}
+
+/// Writes `x` in 0..1, clamped: a level, a position, a meter.
+pub fn put_unit(w: u64, f: Field, x: f32) -> u64 {
+    put_range(w, f, x.to_f64(), 0.0, 1.0)
+}
+
+pub fn get_unit(w: u64, f: Field) -> f32 {
+    get_range(w, f, 0.0, 1.0).to_f32()
+}
+
+// ── Channel ─────────────────────────────────────────────────────────────────────────────────
+
+/// The editor's end. Keep it in the Shared struct as `pub status`.
+pub struct RtStatus {
+    pub cell: std.sync.Shared<std.sync.Atomic<u64>>
+    pub raw: u64
+    pub hold_sec: f32
+    pub changes: u64
+}
+
+/// The audio side's end. `detached()` is the placeholder for an Audio value made without a pair.
+pub struct RtStatusWriter {
+    pub cell: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+    pub beat: u64
+    pub count: u32
+}
+
+pub fn rt_status_pair() -> (RtStatus, RtStatusWriter) {
+    let cell = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let r = RtStatus { cell: std.sync.Shared.share(cell), raw: 0u64, hold_sec: 0.0f32, changes: 0u64 }
+    let w = RtStatusWriter { cell: .Some(move cell), beat: 0u64, count: 0u32 }
+    (move r, move w)
+}
+
+pub fn RtStatusWriter.detached() -> RtStatusWriter {
+    RtStatusWriter { cell: .None, beat: 0u64, count: 0u32 }
+}
+
+/// True once per `PUBLISH_PERIOD_FRAMES`: call it with the frames just processed and publish when
+/// it fires, so the word is built a couple of hundred times a second instead of every sample.
+pub fn RtStatusWriter.due(mut w: RtStatusWriter, frames: u32) -> bool {
+    w.count = w.count + frames
+    if w.count < PUBLISH_PERIOD_FRAMES { return false }
+    w.count = 0u32
+    true
+}
+
+/// Publishes the fields and steps the heartbeat. One relaxed atomic store; no allocation, no lock.
+pub fn RtStatusWriter.publish(mut w: RtStatusWriter, fields: u64) {
+    // The heartbeat runs 1..63 and never rests on 0, so a published word is never all zero.
+    w.beat = if w.beat >= BEAT_MASK { 1u64 } else { w.beat + 1u64 }
+    let raw = (fields & FIELD_MASK) | (w.beat << BEAT_SHIFT)
+    match w.cell {
+        .Some(c) => { std.sync.Shared.with(c, { x => x.store(raw, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+pub fn RtStatusWriter.release(move w: RtStatusWriter) {
+    let RtStatusWriter { cell, beat: _, count: _ } = move w
+    match move cell { .Some(c) => c.release(), .None => {} }
+}
+
+/// Reads the latest word once per editor frame and returns its fields. `dt_sec` is the time since
+/// the last poll (`FRAME_SEC` when the host does not say).
+pub fn RtStatus.poll(mut s: RtStatus, dt_sec: f32) -> u64 {
+    let raw = std.sync.Shared.with(s.cell, { x => x.load(std.sync.Ordering.Relaxed) })
+    if raw != s.raw {
+        if (raw >> BEAT_SHIFT) != (s.raw >> BEAT_SHIFT) { s.hold_sec = RUN_HOLD_SEC }
+        s.raw = raw
+        s.changes = s.changes + 1u64
+    } else if s.hold_sec > 0.0f32 {
+        let dt = if dt_sec > 0.0f32 { dt_sec } else { FRAME_SEC }
+        s.hold_sec = if s.hold_sec > dt { s.hold_sec - dt } else { 0.0f32 }
+    }
+    raw & FIELD_MASK
+}
+
+/// The fields as of the last `poll`.
+pub fn RtStatus.word(s: RtStatus) -> u64 {
+    s.raw & FIELD_MASK
+}
+
+/// True while the audio side is publishing: its heartbeat stepped within `RUN_HOLD_SEC`.
+pub fn RtStatus.running(s: RtStatus) -> bool {
+    s.hold_sec > 0.0f32
+}
+
+/// True once anything was ever published.
+pub fn RtStatus.seen(s: RtStatus) -> bool {
+    s.raw != 0u64
+}
+
+/// Counts the polls that found a different word: a cheap "did the audio side say something new".
+pub fn RtStatus.seq(s: RtStatus) -> u64 {
+    s.changes
+}
+
+/// The word as it travels to another instance, heartbeat included (hosts without shared memory).
+pub fn RtStatus.wire(s: RtStatus) -> u64 {
+    std.sync.Shared.with(s.cell, { x => x.load(std.sync.Ordering.Relaxed) })
+}
+
+/// A word as it travels, from its fields and a heartbeat value (1..63). For tests and hosts.
+pub fn wire_word(fields: u64, beat: u64) -> u64 {
+    (fields & FIELD_MASK) | ((beat & BEAT_MASK) << BEAT_SHIFT)
+}
+
+/// Takes a word that travelled from another instance; the next `poll` sees it.
+pub fn RtStatus.accept(s: RtStatus, raw: u64) {
+    std.sync.Shared.with(s.cell, { x => x.store(raw, std.sync.Ordering.Relaxed) })
+}
+
+pub fn RtStatus.release(move s: RtStatus) {
+    let RtStatus { cell, raw: _, hold_sec: _, changes: _ } = move s
+    cell.release()
+}
