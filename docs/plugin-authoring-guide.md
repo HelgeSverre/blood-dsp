@@ -357,7 +357,7 @@ let level = blood_dsp_core.rt_status.get_unit(w, status_fields().level)
 ```
 
 - **`s.status.running()` says whether audio is being processed right now.** The framework keeps a heartbeat in the top six bits of the word, so a word that stands still is told apart from a stopped host. Use it to animate only while there is something to show. It stays true for 0.25 s after the last publish.
-- **58 bits are yours.** `put_uint`, `put_flag`, `put_unit` (0..1) and `put_range` (any range) write a field and saturate; `get_*` read it. `Layout.ok()` is false when you asked for more than fit: assert it in a test.
+- **58 bits are yours.** `put_uint`, `put_flag`, `put_unit` (0..1) and `put_range` (any range) write a field and saturate; `put_counter` wraps; `get_*` read it. A word that was never published is all zero: check `status.seen()` where zero is not a sensible reading. `Layout.ok()` is false when you asked for more than fit: assert it in a test.
 - **No hooks to write.** With the `status` field, `blood-dsp gen-entry` exports the word itself. `pack_rt_status` / `apply_rt_status` are still honoured for a plugin that needs all 64 bits.
 - **Use the RT blob instead** (`pack_rt_blob` / `apply_rt_blob`, up to 8192 bytes) for arrays, more than 58 bits or full-precision floats.
 
@@ -368,7 +368,7 @@ Hosts ask for a frame about 60 times a second. Building the whole command list e
 ```blood
 pub fn MyShared.gui_build_canvas(mut s: MyShared) -> bool {
     let st = s.status.poll(blood_dsp_core.rt_status.FRAME_SEC)
-    s.gate.watch(st)                 // a number the frame reads
+    s.gate.watch_status(s.status)    // the status word, and whether audio is running
     s.gate.watch_store(s.store)      // the parameters
     if s.gate.can_rest(blood_dsp_core.rt_status.FRAME_SEC) { return false }
     s.gate.animate(s.status.running())   // this frame depends on time
@@ -377,7 +377,9 @@ pub fn MyShared.gui_build_canvas(mut s: MyShared) -> bool {
 }
 ```
 
-- **`watch(value)`** for every number the frame reads, **`touch()`** when something changed that no watched number shows (call it in `gui_pointer`, and in `gui_key` when the key was used), **`animate(on)`** while the picture depends on time, **`wake_for(sec)`** for a toast or a meter falling back.
+- **`watch(value)`** for every other number the frame reads (a counter, a hash of shared data), **`touch()`** when something changed that no watched number shows (call it in `gui_pointer`, and in `gui_key` when the key was used), **`animate(on)`** while the picture depends on time (a running animation, a meter falling back until it arrives), **`wake_for(sec)`** for something that lasts a fixed time (a toast, a blink).
+- **A rested frame runs nothing after `can_rest`.** A timer the editor counts in frames, or anything else with a side effect, must be declared with `animate` or done before `can_rest`.
+- **`apply_rt_blob` returns true only when the blob changed what is shown.** The entry touches the gate on true, and the web host delivers the same blob about 60 times a second.
 - **The generated entry also touches the gate** on every pointer, key, file, state-load and new RT-blob event it delivers.
 - **A stale frame cannot last.** The gate rests only after three identical builds in a row, and every 30th rested frame is built anyway. If that one differs, an input was not declared: `gate.missed_inputs` counts it and the gate stops resting for the session. Assert `missed_inputs == 0` in your editor tests.
 
@@ -392,9 +394,11 @@ pub patterns: blood_dsp_params.state.StateCell<Vec<Pattern>>
 
 s.patterns.edit({ mut p => p[i].steps[step] = on })
 let n = s.patterns.read({ p => p.len() })
+// a write-back that runs on every pointer event: count it only when it changed something
+s.mutes.update({ mut m => if m == new_mutes { false } else { m = new_mutes; true } })
 ```
 
-- **For state that cannot live in a cell,** add `pub state_rev: blood_dsp_params.state.StateRev` and call `s.state_rev.bump()` after each change. The generated entry bumps it for you after a state load and an accepted file.
+- **For state that cannot live in a cell** (it is tangled with parameters, or written in a hundred places), add `pub state_rev: blood_dsp_params.state.StateRev` and call `s.state_rev.bump()` after each change. The generated entry bumps it for you after a state load and an accepted file. A plugin can also derive the serial from revisions it already keeps: define `Shared.state_serial()` and return `serial_of_hash(...)`.
 - **`blood-dsp gen-entry` sums the cells and `state_rev`** into `blood_dsp_v1_state_serial`. A plugin with no state codec of its own always reports 0: its state is its parameters.
 - **Do not count what the audio side writes for display** (a playhead, a meter). The serial is for what the user changed and what a load replaced.
 - **A plugin with its own codec and neither field reports "unknown".** It keeps working: the web host then saves and compares the whole state after each interaction, and native hosts get no notification.

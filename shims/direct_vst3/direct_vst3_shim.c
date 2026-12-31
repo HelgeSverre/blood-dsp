@@ -135,11 +135,6 @@ static const blood_tuid kIEditControllerIID         = BLOOD_UID(0xDCD7BBE3u, 0x7
 #if BLOOD_DIRECT_VST3_GUI_ENABLED
 static const blood_tuid kIPlugViewIID               = BLOOD_UID(0x5BC32507u, 0xD06049EAu, 0xA6151B52u, 0x2B755B29u);
 #endif
-#if defined(__linux__)
-/* Steinberg::Linux::IRunLoop / ITimerHandler (pluginterfaces/gui/iplugview.h): the only main-thread
- * timer a VST3 plugin has on Linux. */
-static const blood_tuid kIRunLoopIID                = BLOOD_UID(0x18C35366u, 0x97764F1Au, 0x9C5B8385u, 0x7A871389u);
-static const blood_tuid kITimerHandlerIID           = BLOOD_UID(0x10BDD94Fu, 0x41424774u, 0x821FAD8Fu, 0xECA72CA9u);
 static const blood_tuid kIComponentHandler2IID      = BLOOD_UID(0xF040B4B3u, 0xA36045ECu, 0xABCDC045u, 0xB4D5A2CCu);
 
 /* Vst::IComponentHandler2: only setDirty is called. */
@@ -151,6 +146,11 @@ typedef struct BloodIComponentHandler2Vtbl {
     blood_tresult (BLOOD_VST3_API *finishGroupEdit)(void *self);
 } BloodIComponentHandler2Vtbl;
 typedef struct BloodIComponentHandler2 { const BloodIComponentHandler2Vtbl *vtbl; } BloodIComponentHandler2;
+#if defined(__linux__)
+/* Steinberg::Linux::IRunLoop / ITimerHandler (pluginterfaces/gui/iplugview.h): the only main-thread
+ * timer a VST3 plugin has on Linux. */
+static const blood_tuid kIRunLoopIID                = BLOOD_UID(0x18C35366u, 0x97764F1Au, 0x9C5B8385u, 0x7A871389u);
+static const blood_tuid kITimerHandlerIID           = BLOOD_UID(0x10BDD94Fu, 0x41424774u, 0x821FAD8Fu, 0xECA72CA9u);
 
 typedef struct BloodIRunLoopVtbl {
     BloodFUnknownVtbl base;
