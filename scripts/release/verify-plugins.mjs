@@ -81,8 +81,18 @@ function shortcut(title) {
     title + ".lnk",
   );
 }
+function windowsSetup(program, step, ...options) {
+  const log = join(root, step + ".log");
+  console.log("Windows setup", step);
+  try {
+    run(program, ...flags, "/LOG=" + log, ...options);
+  } catch (error) {
+    if (existsSync(log)) console.error(readFileSync(log, "utf8").slice(-3000));
+    throw error;
+  }
+}
 function uninstall() {
-  run(join(extracted, "unins000.exe"), ...flags);
+  windowsSetup(join(extracted, "unins000.exe"), "uninstall");
   for (const name of names) assert(!existsSync(installed(name)), "Uninstall left " + name);
   for (const { label } of catalog)
     assert(!existsSync(shortcut(label)), "Uninstall left a shortcut for " + label);
@@ -94,23 +104,25 @@ if (win) {
     "Only run the system installer on a disposable hosted runner",
   );
   for (const name of names) assert(!existsSync(installed(name)), "Already installed: " + name);
-  const install = (...args) => run(asset("-setup.exe"), ...flags, "/DIR=" + extracted, ...args);
-  for (const [components, keep] of [
-    [[], (name) => !name.endsWith(".exe")],
-    [["/COMPONENTS=plugins\\jt4000_editor,formats\\vst3"], (name) => name === "JT4000Editor.vst3"],
-  ]) {
-    install(...components);
-    try {
-      for (const name of names) {
-        assert.equal(existsSync(installed(name)), keep(name), "Wrong Windows selection: " + name);
-        if (keep(name)) compare(join(build, name), installed(name));
-      }
-      assert(!existsSync(shortcut("JT-4000 Micro Editor")));
-    } finally {
-      uninstall();
-    }
+  const install = (step, ...args) => windowsSetup(asset("-setup.exe"), step, "/DIR=" + extracted, ...args);
+  // Exercise the same additive upgrade path as macOS. The final uninstall must
+  // remove everything from all three installations, including shell shortcuts.
+  install("custom", "/COMPONENTS=plugins\\jt4000_editor,formats\\vst3");
+  for (const name of names)
+    assert.equal(
+      existsSync(installed(name)),
+      name === "JT4000Editor.vst3",
+      "Wrong custom selection: " + name,
+    );
+  compare(join(build, "JT4000Editor.vst3"), installed("JT4000Editor.vst3"));
+  install("defaults");
+  for (const name of names) {
+    const plugin = !name.endsWith(".exe");
+    assert.equal(existsSync(installed(name)), plugin, "Wrong default selection: " + name);
+    if (plugin) compare(join(build, name), installed(name));
   }
-  install("/TYPE=full");
+  for (const { label } of catalog) assert(!existsSync(shortcut(label)), "Unexpected shortcut for " + label);
+  install("full", "/TYPE=full");
 } else if (mac) {
   verifyChoices(root, asset(".pkg"));
   run("hdiutil", "verify", asset(".dmg"));
