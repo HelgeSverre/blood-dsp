@@ -57,6 +57,26 @@ export class BloodWamNode {
       this._values[k] = { id: k, value: p.defaultValue, normalized: false };
     }
     this._latency = 0;
+    // The processor posts its latency at start and whenever it changes. WAM 2.0 has no event for
+    // "compensation delay changed"; `wam-info` is its "ask this plugin again" signal, so that is
+    // what is dispatched on the audio node, after the new value is in place.
+    const port = workletNode && workletNode.port;
+    if (port && typeof port.addEventListener === "function") {
+      port.addEventListener("message", (e) => {
+        const msg = e.data;
+        if (!msg || msg.type !== "latency") return;
+        const next = Number(msg.samples) >>> 0;
+        if (next === this._latency) return;
+        this._latency = next;
+        if (typeof this.onCompensationDelayChanged === "function") this.onCompensationDelayChanged(next);
+        if (typeof workletNode.dispatchEvent === "function" && typeof CustomEvent === "function") {
+          workletNode.dispatchEvent(new CustomEvent("wam-info", {
+            detail: { type: "wam-info", data: { instanceId: this.instanceId } },
+          }));
+        }
+      });
+      if (typeof port.start === "function") port.start();
+    }
   }
 
   get audioNode() { return this._node; }

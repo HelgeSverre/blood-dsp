@@ -131,6 +131,7 @@ Pure-Blood vector drawing, widgets, accessibility, software rasterization, and G
   - Audio & events: `blood_dsp_v1_process`, `flush`, `latency_samples`, `tail_samples`
   - Parameters & state: `blood_dsp_v1_param_count`, `param_get`, `param_set`, `param_format`, `param_parse`, `state_save`, `state_load`
   - RT → GUI telemetry: `blood_dsp_v1_gui_get_rt_status`, `gui_set_rt_status`, `gui_get_rt_blob`, `gui_set_rt_blob`
+  - `blood_dsp_v1_latency_samples` / `tail_samples` take the shared handle and are read on the main thread only; adapters compare them there and notify the host when they change while running (`shims/include/blood_main_timer.h` is the main-thread timer VST3 and Audio Unit v2 use)
 - **`blood_dsp_ui_v1.h`** — 20-opcode vector canvas ABI (`BloodDrawCmdV1` = 72 B, `BloodPathSegV1` = 28 B, `blood_ui_frame_info_v1` = 24 B):
   - `blood_dsp_v1_gui_size`, `gui_pointer`, `gui_key`, `gui_build_canvas`, `gui_pop_midi`, `gui_set_frame_info`
   - File input (optional, `BLOOD_FILE_MAX_BYTES = 268435456`): `blood_dsp_v1_gui_file(shared, name, name_len, data, len)` returns > 0 when the plugin took the file; `blood_dsp_v1_gui_take_file_request(shared)` returns > 0 once after the editor asked for an open dialog. Native hosts reference them only when the plugin's manifest has `file_types`

@@ -159,6 +159,8 @@ typedef struct BloodLv2Plugin {
     const LV2_Atom_Sequence *events_in;
     LV2_Atom_Sequence       *events_out;
     float                   *latency_out;
+    uint32_t                 latency_reported;  /* value written to the latency port */
+    uint32_t                 latency_candidate; /* last value read, when it differed */
     const float            **param_ports;      /* allocated once in instantiate */
     const float             *freewheel_in;
 
@@ -349,6 +351,9 @@ static void lv2_activate(LV2_Handle instance) {
     if (!p || lv2_atomic_i_load(&p->fault_latched) != 0) return;
     blood_dsp_v1_reset(p->handles.audio_handle);
     p->have_port_baseline = false;
+    /* Not the audio thread yet: nothing else holds the shared state, so this read is exact. */
+    p->latency_reported = blood_dsp_v1_latency_samples(p->handles.shared_handle);
+    p->latency_candidate = p->latency_reported;
 }
 
 static void lv2_deactivate(LV2_Handle instance) { (void)instance; }
@@ -383,8 +388,21 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
     BloodLv2Plugin *p = (BloodLv2Plugin *)instance;
     if (!p) return;
 
+    /*
+     * LV2 reports latency through an output control port (lv2:reportsLatency), so "telling the host"
+     * is writing the port on every run. The getter answers 0 for an instant while another thread
+     * holds the shared state (a state save, for example); a host would take that for a latency
+     * change. A new value is therefore written once two runs in a row agree on it.
+     */
     if (p->latency_out) {
-        *p->latency_out = (float)blood_dsp_v1_latency_samples(p->handles.shared_handle);
+        uint32_t lat = blood_dsp_v1_latency_samples(p->handles.shared_handle);
+        if (lat != p->latency_reported) {
+            if (lat == p->latency_candidate) p->latency_reported = lat;
+            p->latency_candidate = lat;
+        } else {
+            p->latency_candidate = lat;
+        }
+        *p->latency_out = (float)p->latency_reported;
     }
 
     uint32_t out_seq_cap = 0u;

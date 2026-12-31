@@ -36,6 +36,7 @@
 #include "blood_dsp_v1.h"
 #include "blood_plugin_profile.h"
 #include "blood_rt_guard.h"
+#include "blood_main_timer.h"
 
 #if defined(BLOOD_DIRECT_VST3_HAS_GUI) && (defined(__APPLE__) || defined(_WIN32) || defined(__linux__))
 #define BLOOD_DIRECT_VST3_GUI_ENABLED 1
@@ -134,6 +135,39 @@ static const blood_tuid kIEditControllerIID         = BLOOD_UID(0xDCD7BBE3u, 0x7
 #if BLOOD_DIRECT_VST3_GUI_ENABLED
 static const blood_tuid kIPlugViewIID               = BLOOD_UID(0x5BC32507u, 0xD06049EAu, 0xA6151B52u, 0x2B755B29u);
 #endif
+#if defined(__linux__)
+/* Steinberg::Linux::IRunLoop / ITimerHandler (pluginterfaces/gui/iplugview.h): the only main-thread
+ * timer a VST3 plugin has on Linux. */
+static const blood_tuid kIRunLoopIID                = BLOOD_UID(0x18C35366u, 0x97764F1Au, 0x9C5B8385u, 0x7A871389u);
+static const blood_tuid kITimerHandlerIID           = BLOOD_UID(0x10BDD94Fu, 0x41424774u, 0x821FAD8Fu, 0xECA72CA9u);
+
+typedef struct BloodIRunLoopVtbl {
+    BloodFUnknownVtbl base;
+    blood_tresult (BLOOD_VST3_API *registerEventHandler)(void *self, void *handler, int fd);
+    blood_tresult (BLOOD_VST3_API *unregisterEventHandler)(void *self, void *handler);
+    blood_tresult (BLOOD_VST3_API *registerTimer)(void *self, void *handler, uint64_t milliseconds);
+    blood_tresult (BLOOD_VST3_API *unregisterTimer)(void *self, void *handler);
+} BloodIRunLoopVtbl;
+
+typedef struct BloodIRunLoop {
+    const BloodIRunLoopVtbl *vtbl;
+} BloodIRunLoop;
+
+typedef struct BloodITimerHandlerVtbl {
+    BloodFUnknownVtbl base;
+    void (BLOOD_VST3_API *onTimer)(void *self);
+} BloodITimerHandlerVtbl;
+
+struct BloodDirectVst3;
+typedef struct BloodVst3TimerHandler {
+    const BloodITimerHandlerVtbl *vtbl;
+    struct BloodDirectVst3       *owner;
+} BloodVst3TimerHandler;
+#endif
+
+#define BLOOD_VST3_RESTART_LATENCY_CHANGED (1 << 3) /* Vst::RestartFlags::kLatencyChanged */
+#define BLOOD_VST3_LATENCY_POLL_MS         125u
+
 static const blood_tuid kIMidiMapping2IID           = BLOOD_UID(0x6DE14B88u, 0x03F94F09u, 0xA2552F0Fu, 0x9326593Eu);
 
 /* CLAP-compatible BloodTransportV1 flags used by Blood DSP entry packages */
@@ -257,6 +291,16 @@ typedef struct BloodDirectVst3 {
     bool                                        initialized;
     bool                                        active;
     BloodIComponentHandler                     *comp_handler;
+    /* Latency the host last heard about (through getLatencySamples or a restart request), and the
+     * main-thread timer that compares it with what the plugin reports now. */
+    uint32_t                                    host_latency;
+    bool                                        latency_watch_on;
+#if defined(__linux__)
+    BloodIRunLoop                              *run_loop;
+    BloodVst3TimerHandler                       timer_handler;
+#else
+    BloodMainTimer                              latency_timer;
+#endif
 
     uint64_t                                    in_arr[BLOOD_SHIM_MAX_BUSES];
     uint64_t                                    out_arr[BLOOD_SHIM_MAX_BUSES];
@@ -325,10 +369,95 @@ static void vst3_set_handler_ref(BloodDirectVst3 *d, BloodIComponentHandler *h) 
     }
 }
 
+/*
+ * Main thread, about 8 times a second: tells the host when the plugin's latency is no longer the
+ * value the host has. The getter takes the shared handle, so this never runs on the audio thread.
+ * VST3 has no flag for the tail: hosts call getTailSamples, which asks the plugin every time.
+ */
+static void vst3_check_latency_main(void *user) {
+    BloodDirectVst3 *d = (BloodDirectVst3 *)user;
+    if (!d || !d->initialized) return;
+    BloodIComponentHandler *h = d->comp_handler;
+    if (!h || !h->vtbl || !h->vtbl->restartComponent) return;
+    vst3_lock(d);
+    uint32_t lat = d->handles.shared_handle
+        ? blood_dsp_v1_latency_samples(d->handles.shared_handle) : d->host_latency;
+    vst3_unlock(d);
+    if (lat == d->host_latency) return;
+    d->host_latency = lat;
+    h->vtbl->restartComponent(h, BLOOD_VST3_RESTART_LATENCY_CHANGED);
+}
+
+#if defined(__linux__)
+static blood_tresult BLOOD_VST3_API th_qi(void *s, const blood_tuid iid, void **obj) {
+    if (!obj) return BLOOD_K_INVALID_ARG;
+    if (tuid_eq(iid, kFUnknownIID) || tuid_eq(iid, kITimerHandlerIID)) {
+        *obj = s;
+        return BLOOD_K_OK;
+    }
+    *obj = NULL;
+    return BLOOD_K_NO_INTERFACE;
+}
+/* Lives inside the plugin instance, which unregisters it before it goes away. */
+static uint32_t BLOOD_VST3_API th_ar(void *s) { (void)s; return 2u; }
+static uint32_t BLOOD_VST3_API th_rl(void *s) { (void)s; return 1u; }
+static void BLOOD_VST3_API th_on_timer(void *s) {
+    BloodVst3TimerHandler *t = (BloodVst3TimerHandler *)s;
+    if (t) vst3_check_latency_main(t->owner);
+}
+static const BloodITimerHandlerVtbl kTimerHandlerVtbl = { { th_qi, th_ar, th_rl }, th_on_timer };
+
+/* `unknown` is the host context of initialize() or the IPlugFrame of the editor. */
+static void vst3_latency_watch_start_linux(BloodDirectVst3 *d, void *unknown) {
+    if (!d || d->latency_watch_on || !unknown) return;
+    const BloodFUnknownVtbl *uv = *(const BloodFUnknownVtbl *const *)unknown;
+    void *rl = NULL;
+    if (!uv || !uv->queryInterface || uv->queryInterface(unknown, kIRunLoopIID, &rl) != BLOOD_K_OK || !rl) return;
+    BloodIRunLoop *loop = (BloodIRunLoop *)rl;
+    d->timer_handler.vtbl = &kTimerHandlerVtbl;
+    d->timer_handler.owner = d;
+    if (loop->vtbl && loop->vtbl->registerTimer
+        && loop->vtbl->registerTimer(loop, &d->timer_handler, (uint64_t)BLOOD_VST3_LATENCY_POLL_MS) == BLOOD_K_OK) {
+        d->run_loop = loop;
+        d->latency_watch_on = true;
+    } else if (loop->vtbl && loop->vtbl->base.release) {
+        loop->vtbl->base.release(loop);
+    }
+}
+#endif
+
+static void vst3_latency_watch_start(BloodDirectVst3 *d, void *host_context) {
+    if (!d || d->latency_watch_on) return;
+#if defined(__linux__)
+    vst3_latency_watch_start_linux(d, host_context);
+#else
+    (void)host_context;
+    d->latency_watch_on = blood_main_timer_start(
+        &d->latency_timer, BLOOD_VST3_LATENCY_POLL_MS, vst3_check_latency_main, d
+    );
+#endif
+}
+
+static void vst3_latency_watch_stop(BloodDirectVst3 *d) {
+    if (!d || !d->latency_watch_on) return;
+    d->latency_watch_on = false;
+#if defined(__linux__)
+    BloodIRunLoop *loop = d->run_loop;
+    d->run_loop = NULL;
+    if (loop && loop->vtbl) {
+        if (loop->vtbl->unregisterTimer) loop->vtbl->unregisterTimer(loop, &d->timer_handler);
+        if (loop->vtbl->base.release) loop->vtbl->base.release(loop);
+    }
+#else
+    blood_main_timer_stop(&d->latency_timer);
+#endif
+}
+
 static uint32_t BLOOD_VST3_API inst_add_ref(BloodDirectVst3 *d) { return ++d->ref_count; }
 
 static uint32_t BLOOD_VST3_API inst_release(BloodDirectVst3 *d) {
     if (d->ref_count > 1u) return --d->ref_count;
+    vst3_latency_watch_stop(d);
     vst3_set_handler_ref(d, NULL);
     vst3_lock(d);
     if (d->active) {
@@ -669,6 +798,10 @@ static blood_tresult BLOOD_VST3_API pv_focus(void *s, uint8_t st) { (void)s; (vo
 static blood_tresult BLOOD_VST3_API pv_frame(void *s, void *f) {
     BloodDirectPlugView *v = (BloodDirectPlugView *)s;
     if (v) v->frame = f;
+#if defined(__linux__)
+    /* Hosts that offer no run loop through the host context offer it on the plug frame. */
+    if (v && f) vst3_latency_watch_start(v->owner, f);
+#endif
     return BLOOD_K_OK;
 }
 static blood_tresult BLOOD_VST3_API pv_can_resize(void *s) {
@@ -774,8 +907,8 @@ static uint32_t      BLOOD_VST3_API comp_ar(void *s) { return inst_add_ref((Bloo
 static uint32_t      BLOOD_VST3_API comp_rl(void *s) { return inst_release((BloodDirectVst3 *)s); }
 
 static blood_tresult BLOOD_VST3_API comp_init(void *s, void *ctx) {
-    (void)ctx;
     BloodDirectVst3 *d = (BloodDirectVst3 *)s;
+    vst3_latency_watch_start(d, ctx); /* initialize() is called on the UI thread */
     vst3_lock(d);
     if (d->initialized) { vst3_unlock(d); return BLOOD_K_OK; }
     if (blood_dsp_v1_create(d->plugin_index, &d->handles) != BLOOD_OK) {
@@ -789,6 +922,7 @@ static blood_tresult BLOOD_VST3_API comp_init(void *s, void *ctx) {
 
 static blood_tresult BLOOD_VST3_API comp_term(void *s) {
     BloodDirectVst3 *d = (BloodDirectVst3 *)s;
+    vst3_latency_watch_stop(d);
     vst3_set_handler_ref(d, NULL);
     vst3_lock(d);
     if (d->active) { blood_dsp_v1_deactivate(&d->handles); d->active = false; }
@@ -1043,6 +1177,7 @@ static uint32_t BLOOD_VST3_API proc_lat(void *s) {
     BloodDirectVst3 *d = from_proc(s);
     vst3_lock(d);
     uint32_t v = d->handles.shared_handle ? blood_dsp_v1_latency_samples(d->handles.shared_handle) : 0u;
+    d->host_latency = v; /* what the host knows from now on */
     vst3_unlock(d);
     return v;
 }

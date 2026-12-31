@@ -131,6 +131,9 @@ pub struct PluginInspection {
     pub gui_pop_midi_kind: str // "" | "struct" | "tuple"
     pub gui_get_rt_status_method: str // "" | "get_rt_status" | "pack_rt_status"
     pub gui_set_rt_status_method: str // "" | "set_rt_status" | "apply_rt_status"
+    pub has_pack_rt_blob: bool        // Shared.pack_rt_blob(mut s, mut out: Vec<u8>)
+    pub has_apply_rt_blob: bool       // Shared.apply_rt_blob(mut s, data: [u8]) -> bool
+    pub has_rt_blob_bytes_const: bool // pub const RT_BLOB_BYTES: u64 (capacity hint for pack_rt_blob)
     pub extra_deps: Vec<str>
 }
 
@@ -1185,6 +1188,9 @@ pub fn inspect_plugin_crate(
         }
     }
 
+    let has_pack_rt_blob = match ge_extract_fn_signature(all_main_ns_code, "${shared_short}.pack_rt_blob") { .Some(_) => true, .None => false }
+    let has_apply_rt_blob = match ge_extract_fn_signature(all_main_ns_code, "${shared_short}.apply_rt_blob") { .Some(_) => true, .None => false }
+    let has_rt_blob_bytes_const = ge_has_pub_const(all_main_ns_code, "RT_BLOB_BYTES")
     let gui_set_rt_status_method: str = match ge_extract_fn_signature(all_main_ns_code, "${shared_short}.set_rt_status") {
         .Some(_) => "set_rt_status"
         .None => match ge_extract_fn_signature(all_main_ns_code, "${shared_short}.apply_rt_status") {
@@ -1289,6 +1295,9 @@ pub fn inspect_plugin_crate(
         gui_pop_midi_kind: move gui_pop_midi_kind
         gui_get_rt_status_method: move gui_get_rt_status_method
         gui_set_rt_status_method: move gui_set_rt_status_method
+        has_pack_rt_blob: has_pack_rt_blob
+        has_apply_rt_blob: has_apply_rt_blob
+        has_rt_blob_bytes_const: has_rt_blob_bytes_const
         extra_deps: move extra_deps
     }
 }
@@ -2536,6 +2545,70 @@ priv fn ge_render_gui_exports(mut b: std.bytes.Bytes, info: view PluginInspectio
             ge_ln(mut b, "        .None => 0i32")
             ge_ln(mut b, "    }")
         }
+        ge_ln(mut b, "}")
+        ge_blank(mut b)
+    }
+
+    // Optional variable-length RT telemetry blob (ONLY emitted when detected): scopes, meters and
+    // overviews for hosts where audio and editor do not share memory (Web AudioWorklet). The audio
+    // instance packs with `Shared.pack_rt_blob`, the editor instance takes it with `Shared.apply_rt_blob`.
+    if info.has_pack_rt_blob {
+        let blob_cap: str = if info.has_rt_blob_bytes_const { "${info.plugin_ns}.RT_BLOB_BYTES" } else { "8192u64" }
+        ge_ln(mut b, "@export(\"blood_dsp_v1_gui_get_rt_blob\")")
+        ge_ln(mut b, "pub fn cabi_gui_get_rt_blob(")
+        ge_ln(mut b, "    shared_handle: u64,")
+        ge_ln(mut b, "    out_buf: std.ffi.MutPtr<u8>,")
+        ge_ln(mut b, "    cap: u32,")
+        ge_ln(mut b, "    out_len: std.ffi.MutPtr<u32>,")
+        ge_ln(mut b, ") -> i32 {")
+        ge_ln(mut b, "    match std.hot.try_with_box_mut<${info.shared_fq}, i32>(shared_handle, { mut s =>")
+        ge_ln(mut b, "        let blob = Vec.with_capacity<u8>(${blob_cap})")
+        ge_ln(mut b, "        s.pack_rt_blob(mut blob)")
+        ge_ln(mut b, "        let n = blob.len()")
+        ge_ln(mut b, "        if n > cap.to_u64() {")
+        ge_ln(mut b, "            provide { std.Unsafe } {")
+        ge_ln(mut b, "                if !std.ffi.MutPtr.is_null(out_len) { std.ffi.MutPtr.write(out_len, 0u32) }")
+        ge_ln(mut b, "            }")
+        ge_ln(mut b, "            return blood_dsp_cabi.abi.BLOOD_ERR_OVERFLOW")
+        ge_ln(mut b, "        }")
+        ge_ln(mut b, "        provide { std.Unsafe } {")
+        ge_ln(mut b, "            if std.ffi.MutPtr.is_null(out_buf) {")
+        ge_ln(mut b, "                if !std.ffi.MutPtr.is_null(out_len) { std.ffi.MutPtr.write(out_len, 0u32) }")
+        ge_ln(mut b, "                return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG")
+        ge_ln(mut b, "            }")
+        ge_ln(mut b, "            let i = 0u64")
+        ge_ln(mut b, "            while i < n { std.ffi.MutPtr.write_at(out_buf, i, blob[i]); i = i + 1u64 }")
+        ge_ln(mut b, "            if !std.ffi.MutPtr.is_null(out_len) { std.ffi.MutPtr.write(out_len, n.to_u32()) }")
+        ge_ln(mut b, "        }")
+        ge_ln(mut b, "        1i32")
+        ge_ln(mut b, "    }) {")
+        ge_ln(mut b, "        .Some(rc) => rc")
+        ge_ln(mut b, "        .None => 0i32")
+        ge_ln(mut b, "    }")
+        ge_ln(mut b, "}")
+        ge_blank(mut b)
+    }
+
+    if info.has_apply_rt_blob {
+        ge_ln(mut b, "@export(\"blood_dsp_v1_gui_set_rt_blob\")")
+        ge_ln(mut b, "pub fn cabi_gui_set_rt_blob(")
+        ge_ln(mut b, "    shared_handle: u64,")
+        ge_ln(mut b, "    in_buf: std.ffi.Ptr<u8>,")
+        ge_ln(mut b, "    len: u32,")
+        ge_ln(mut b, ") -> i32 {")
+        ge_ln(mut b, "    if len == 0u32 || len > 8192u32 { return 0i32 }")
+        ge_ln(mut b, "    let buf = Vec.filled<u8>(len.to_u64(), 0u8)")
+        ge_ln(mut b, "    provide { std.Unsafe } {")
+        ge_ln(mut b, "        if std.ffi.Ptr.is_null(in_buf) { return 0i32 }")
+        ge_ln(mut b, "        let i = 0u64")
+        ge_ln(mut b, "        while i < len.to_u64() { buf[i] = std.ffi.Ptr.read_at(in_buf, i); i = i + 1u64 }")
+        ge_ln(mut b, "    }")
+        ge_ln(mut b, "    match std.hot.try_with_box_mut<${info.shared_fq}, i32>(shared_handle, { mut s =>")
+        ge_ln(mut b, "        if s.apply_rt_blob(buf.view_of()) { 1i32 } else { 0i32 }")
+        ge_ln(mut b, "    }) {")
+        ge_ln(mut b, "        .Some(rc) => rc")
+        ge_ln(mut b, "        .None => 0i32")
+        ge_ln(mut b, "    }")
         ge_ln(mut b, "}")
         ge_blank(mut b)
     }
