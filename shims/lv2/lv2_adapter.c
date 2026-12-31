@@ -86,6 +86,19 @@ typedef struct BloodLv2StateBuf {
     size_t   pos;
 } BloodLv2StateBuf;
 
+/* Bytes in a MIDI 1.0 message with this status byte. A midi:MidiEvent atom holds exactly one
+ * complete message, so a program change is two bytes and a clock tick is one. */
+static inline uint32_t lv2_midi1_length(uint8_t status) {
+    if (status < 0x80u) return 3u;
+    if (status < 0xF0u) {
+        uint8_t hi = (uint8_t)(status & 0xF0u);
+        return (hi == 0xC0u || hi == 0xD0u) ? 2u : 3u;
+    }
+    if (status == 0xF2u) return 3u;
+    if (status == 0xF1u || status == 0xF3u) return 2u;
+    return 1u;
+}
+
 typedef struct BloodLv2PortMap {
     int32_t  in_port[BLOOD_SHIM_MAX_BUSES][BLOOD_SHIM_MAX_CHANNELS_PER_BUS];
     uint32_t in_ch[BLOOD_SHIM_MAX_BUSES];
@@ -618,7 +631,7 @@ static void lv2_run(LV2_Handle instance, uint32_t sample_count) {
                 payload_sz = oe->sysex_size;
             } else if (oe->kind == BLOOD_EVT_MIDI1) {
                 payload = oe->midi_bytes;
-                payload_sz = 3u;
+                payload_sz = lv2_midi1_length(oe->midi_bytes[0]);
             } else if (oe->kind == BLOOD_EVT_NOTE_ON || oe->kind == BLOOD_EVT_NOTE_OFF) {
                 uint8_t st = (oe->kind == BLOOD_EVT_NOTE_ON) ? 0x90u : 0x80u;
                 uint8_t ch = (oe->channel >= 0) ? (uint8_t)(oe->channel & 0x0F) : 0u;
