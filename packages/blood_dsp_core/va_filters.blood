@@ -1,0 +1,316 @@
+namespace blood_dsp_core.va_filters
+
+// Nonlinear virtual-analog filters in f64, built from trapezoidal one-poles with zero-delay feedback.
+// Everything works at +-1 signal level: scale the input to drive a filter harder. None of them
+// oversample, so run them inside an oversampler (`rates`, `cv.Oversampler4x`) when driven hard.
+//
+// Related filters elsewhere in this package:
+// - `filters.TptLadder4` (`audio.LadderFilter`) is a ladder with a tanh in every stage, f32, with
+//   resonance limited to k = 3.99 and bass compensation built in. `ZdfLadder` has one tanh, exact
+//   linear behaviour (DC gain 1/(1+k)) and reaches self-oscillation.
+// - `filters.DiodeLadder4` is four separate one-poles with a one-sample feedback delay and built-in
+//   oversampling. `ZdfDiodeLadder` has the coupled stages of the diode circuit and no loop delay.
+
+/// Newton iteration cap of a new filter. The solver stops earlier once converged, normally after 2-4.
+pub const DEFAULT_ITERATIONS: u32 = 8u32
+
+/// Solves the scalar zero-delay-feedback equation `u + b*tanh(u) = a` for `u` by Newton iteration.
+///
+/// Filters reduce to this form: a loop `u = x - k*(Gamma*tanh(u) + S)` has `a = x - k*S`,
+/// `b = k*Gamma`. There is exactly one solution for `b > -1`; smaller `b` is clamped to -0.999.
+///
+/// Plain Newton can cycle when `b` is large. Here the iterate is kept inside the interval known to
+/// hold the root. There the equation is monotone with curvature of one sign, so every step after the
+/// first approaches the root from one side and it converges from any `guess` (normally the previous
+/// sample's solution). Stops after `max_iterations` steps (1 to 50), or earlier when a step is below
+/// 1e-12 relative.
+pub fn solve_tanh_loop(a: f64, b: f64, guess: f64, max_iterations: u32) -> f64 {
+    let bb = if b > -0.999 { b } else { -0.999 }
+    // Odd symmetry: solve for |a|, where the root is not negative.
+    let sign = if a < 0.0 { -1.0 } else { 1.0 }
+    let aa = a * sign
+    let lo = if bb > 0.0 { (if aa > bb { aa - bb } else { 0.0 }) } else { aa }
+    let hi = if bb > 0.0 { aa } else { aa - bb }
+    let n = if max_iterations < 1u32 { 1u32 } else if max_iterations > 50u32 { 50u32 } else { max_iterations }
+    let u = blood_dsp_core.math.clamp_f64(guess * sign, lo, hi)
+    let i = 0u32
+    while i < n {
+        let t = std.f64.tanh(u)
+        let next = blood_dsp_core.math.clamp_f64(u - (u + bb * t - aa) / (1.0 + bb * (1.0 - t * t)), lo, hi)
+        let moved = std.f64.abs(next - u)
+        u = next
+        i = if moved <= 1.0e-12 * (1.0 + u) { n } else { i + 1u32 }
+    }
+    u * sign
+}
+
+priv fn valid_rate(sample_rate: f64) -> f64 {
+    if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+}
+
+priv fn prewarp(cutoff_hz: f64, sample_rate: f64) -> f64 {
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, 1.0, 0.49 * sample_rate)
+    std.f64.tan(std.f64.PI * fc / sample_rate)
+}
+
+/// Transistor (Moog) ladder low-pass, 24 dB/octave: four one-poles `y = G*x + (1-G)*s` in a
+/// zero-delay loop with one tanh at the loop input (Zavalishin 5.1 and Fig. 6.12):
+/// `u = x - k*(G^4*tanh(u) + S)`, then `tanh(u)` runs through the stages.
+///
+/// Small signals see `H(s) = 1/((1+s)^4 + k)`: DC gain `1/(1+k)`, gain `1/|4-k|` at the cutoff, and
+/// self-oscillation at the cutoff from `k = 4`.
+pub struct ZdfLadder {
+    pub sample_rate: f64
+    pub gain: f64
+    pub k: f64
+    pub iterations: u32
+    pub u: f64
+    pub s: [f64; 4]
+}
+
+/// Cutoff 1 kHz, no resonance. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn ZdfLadder.new(sample_rate: f64) -> ZdfLadder {
+    let f = ZdfLadder {
+        sample_rate: valid_rate(sample_rate)
+        gain: 0.0, k: 0.0
+        iterations: DEFAULT_ITERATIONS
+        u: 0.0
+        s: [0.0; 4]
+    }
+    f.set_params(1000.0, 0.0)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_params` afterwards.
+pub fn ZdfLadder.prepare(mut f: ZdfLadder, sample_rate: f64) {
+    f.sample_rate = valid_rate(sample_rate)
+    f.reset()
+}
+
+pub fn ZdfLadder.reset(mut f: ZdfLadder) {
+    f.u = 0.0
+    f.s = [0.0; 4]
+}
+
+/// `cutoff_hz` 1 Hz to `0.49 * sample_rate`; feedback `k` 0 to 10, self-oscillating from 4.
+pub fn ZdfLadder.set_params(mut f: ZdfLadder, cutoff_hz: f64, k: f64) {
+    f.gain = blood_dsp_core.filters.tpt_gain(cutoff_hz, 1.0, f.sample_rate)
+    f.k = blood_dsp_core.math.clamp_f64(k, 0.0, 10.0)
+}
+
+pub fn ZdfLadder.tick(mut f: ZdfLadder, x: f64) -> f64 {
+    let g = f.gain
+    // Part of the output that depends only on the states (Horner form of G^3 s0 + .. + s3).
+    let state_sum = (((f.s[0] * g + f.s[1]) * g + f.s[2]) * g + f.s[3]) * (1.0 - g)
+    let g2 = g * g
+    f.u = solve_tanh_loop(x - f.k * state_sum, f.k * g2 * g2, f.u, f.iterations)
+    let y = std.f64.tanh(f.u)
+    let i = 0u64
+    while i < 4u64 {
+        let v = (y - f.s[i]) * g
+        y = v + f.s[i]
+        f.s[i] = blood_dsp_core.math.flush_denormal_f64(y + v)
+        i = i + 1u64
+    }
+    y
+}
+
+/// Diode ladder low-pass (TB-303 and EMS style): four coupled stages, where each loads its neighbour,
+/// with one tanh at the loop input. Zavalishin 5.10 in normalised time:
+/// `y1' = u + y2 - y1`, `y2' = (y1+y3)/2 - y2`, `y3' = (y2+y4)/2 - y3`, `y4' = y3/2 - y4`.
+/// The trapezoidal stages form a tridiagonal system that is eliminated in closed form to
+/// `y4 = Gamma*tanh(u) + Sigma`, which leaves the same scalar loop as `ZdfLadder`.
+///
+/// Small signals see `H(s) = 1/(8(1+s)^4 - 8(1+s)^2 + 1 + k)`: DC gain `1/(1+k)`. Self-oscillation
+/// starts at `k = 17`, and not at the cutoff but at `(fs/pi)*atan(tan(pi*fc/fs)/sqrt(2))`, which is
+/// about `0.707*fc` at low cutoffs.
+pub struct ZdfDiodeLadder {
+    pub sample_rate: f64
+    pub g: f64
+    pub k: f64
+    /// Reciprocal pivots `1/d1 .. 1/d4` of the elimination.
+    pub inv_d: [f64; 4]
+    /// Stage gains: `y1 = a[0]*u + b1`, `y2 = a[1]*y1 + b2`, and so on.
+    pub a: [f64; 4]
+    pub gamma: f64
+    pub iterations: u32
+    pub u: f64
+    pub s: [f64; 4]
+}
+
+/// Cutoff 1 kHz, no resonance. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn ZdfDiodeLadder.new(sample_rate: f64) -> ZdfDiodeLadder {
+    let f = ZdfDiodeLadder {
+        sample_rate: valid_rate(sample_rate)
+        g: 0.0, k: 0.0
+        inv_d: [1.0; 4]
+        a: [0.0; 4]
+        gamma: 0.0
+        iterations: DEFAULT_ITERATIONS
+        u: 0.0
+        s: [0.0; 4]
+    }
+    f.set_params(1000.0, 0.0)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_params` afterwards.
+pub fn ZdfDiodeLadder.prepare(mut f: ZdfDiodeLadder, sample_rate: f64) {
+    f.sample_rate = valid_rate(sample_rate)
+    f.reset()
+}
+
+pub fn ZdfDiodeLadder.reset(mut f: ZdfDiodeLadder) {
+    f.u = 0.0
+    f.s = [0.0; 4]
+}
+
+/// `cutoff_hz` 1 Hz to `0.49 * sample_rate`; feedback `k` 0 to 20, self-oscillating from 17.
+pub fn ZdfDiodeLadder.set_params(mut f: ZdfDiodeLadder, cutoff_hz: f64, k: f64) {
+    let g = prewarp(cutoff_hz, f.sample_rate)
+    let h = 0.5 * g
+    f.g = g
+    f.k = blood_dsp_core.math.clamp_f64(k, 0.0, 20.0)
+    f.inv_d[3] = 1.0 / (1.0 + g)
+    f.a[3] = h * f.inv_d[3]
+    f.inv_d[2] = 1.0 / (1.0 + g - h * f.a[3])
+    f.a[2] = h * f.inv_d[2]
+    f.inv_d[1] = 1.0 / (1.0 + g - h * f.a[2])
+    f.a[1] = h * f.inv_d[1]
+    f.inv_d[0] = 1.0 / (1.0 + g - g * f.a[1])
+    f.a[0] = g * f.inv_d[0]
+    f.gamma = f.a[0] * f.a[1] * f.a[2] * f.a[3]
+}
+
+pub fn ZdfDiodeLadder.tick(mut f: ZdfDiodeLadder, x: f64) -> f64 {
+    let h = 0.5 * f.g
+    let b4 = f.s[3] * f.inv_d[3]
+    let b3 = (f.s[2] + h * b4) * f.inv_d[2]
+    let b2 = (f.s[1] + h * b3) * f.inv_d[1]
+    let b1 = (f.s[0] + f.g * b2) * f.inv_d[0]
+    let sigma = f.a[3] * (f.a[2] * (f.a[1] * b1 + b2) + b3) + b4
+    f.u = solve_tanh_loop(x - f.k * sigma, f.k * f.gamma, f.u, f.iterations)
+    let y1 = f.a[0] * std.f64.tanh(f.u) + b1
+    let y2 = f.a[1] * y1 + b2
+    let y3 = f.a[2] * y2 + b3
+    let y4 = f.a[3] * y3 + b4
+    f.s[0] = blood_dsp_core.math.flush_denormal_f64(2.0 * y1 - f.s[0])
+    f.s[1] = blood_dsp_core.math.flush_denormal_f64(2.0 * y2 - f.s[1])
+    f.s[2] = blood_dsp_core.math.flush_denormal_f64(2.0 * y3 - f.s[2])
+    f.s[3] = blood_dsp_core.math.flush_denormal_f64(2.0 * y4 - f.s[3])
+    y4
+}
+
+/// Sallen-Key low-pass, 12 dB/octave (MS-20 / Korg35 style), as Zavalishin's transposed form (5.8):
+/// two one-poles with positive feedback `k` from the second stage's high-pass output, limited by a
+/// tanh in the feedback path: `u = x + k*tanh(bp)`, `bp = G(1-G)*u + c`. Solved for `bp`, this is the
+/// shared scalar loop with `b = -k*G(1-G)`, which stays above -1 for `k < 4`.
+///
+/// Small signals see `H(s) = 1/(s^2 + (2-k)s + 1)`: DC gain 1, gain `1/(2-k)` at the cutoff (so
+/// `Q = 1/(2-k)`), and self-oscillation at the cutoff from `k = 2`. The input itself is not limited,
+/// so the output follows loud input linearly while resonance fades.
+pub struct SallenKeyLp {
+    pub sample_rate: f64
+    pub gain: f64
+    pub k: f64
+    pub iterations: u32
+    pub bp: f64
+    pub s1: f64
+    pub s2: f64
+}
+
+/// Cutoff 1 kHz, no resonance. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn SallenKeyLp.new(sample_rate: f64) -> SallenKeyLp {
+    let f = SallenKeyLp {
+        sample_rate: valid_rate(sample_rate)
+        gain: 0.0, k: 0.0
+        iterations: DEFAULT_ITERATIONS
+        bp: 0.0, s1: 0.0, s2: 0.0
+    }
+    f.set_params(1000.0, 0.0)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_params` afterwards.
+pub fn SallenKeyLp.prepare(mut f: SallenKeyLp, sample_rate: f64) {
+    f.sample_rate = valid_rate(sample_rate)
+    f.reset()
+}
+
+pub fn SallenKeyLp.reset(mut f: SallenKeyLp) {
+    f.bp = 0.0
+    f.s1 = 0.0
+    f.s2 = 0.0
+}
+
+/// `cutoff_hz` 1 Hz to `0.49 * sample_rate`; feedback `k` 0 to 3.5, self-oscillating from 2.
+pub fn SallenKeyLp.set_params(mut f: SallenKeyLp, cutoff_hz: f64, k: f64) {
+    f.gain = blood_dsp_core.filters.tpt_gain(cutoff_hz, 1.0, f.sample_rate)
+    f.k = blood_dsp_core.math.clamp_f64(k, 0.0, 3.5)
+}
+
+pub fn SallenKeyLp.tick(mut f: SallenKeyLp, x: f64) -> f64 {
+    let g = f.gain
+    let loop_gain = g * (1.0 - g)
+    let c = (1.0 - g) * ((1.0 - g) * f.s1 - f.s2)
+    f.bp = solve_tanh_loop(loop_gain * x + c, -f.k * loop_gain, f.bp, f.iterations)
+    let u = x + f.k * std.f64.tanh(f.bp)
+    let y1 = g * (u - f.s1) + f.s1
+    let lp = g * (y1 - f.s2) + f.s2
+    f.s1 = blood_dsp_core.math.flush_denormal_f64(2.0 * y1 - f.s1)
+    f.s2 = blood_dsp_core.math.flush_denormal_f64(2.0 * lp - f.s2)
+    lp
+}
+
+/// State-variable filter in the style of the Oberheim SEM: the linear high-pass-first SVF with the
+/// band-pass integrator output clipped by tanh (after Pirkle AN-7). The loop is solved as if linear,
+/// so no iteration is needed. Small signals see the plain SVF with damping `k = 1/Q`.
+///
+/// The clip sits on the state and not on the damping path on purpose: a tanh there removes damping
+/// at high level and the filter grows without bound. Negative `k` gives a bounded self-oscillation.
+pub struct SemSvf {
+    pub sample_rate: f64
+    pub g: f64
+    pub k: f64
+    pub d: f64
+    pub s1: f64
+    pub s2: f64
+}
+
+/// Cutoff 1 kHz, `k = 1.4142`. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn SemSvf.new(sample_rate: f64) -> SemSvf {
+    let f = SemSvf { sample_rate: valid_rate(sample_rate), g: 0.0, k: 0.0, d: 1.0, s1: 0.0, s2: 0.0 }
+    f.set_params(1000.0, 1.4142135623730951)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_params` afterwards.
+pub fn SemSvf.prepare(mut f: SemSvf, sample_rate: f64) {
+    f.sample_rate = valid_rate(sample_rate)
+    f.reset()
+}
+
+pub fn SemSvf.reset(mut f: SemSvf) {
+    f.s1 = 0.0
+    f.s2 = 0.0
+}
+
+/// `cutoff_hz` 1 Hz to `0.49 * sample_rate`; damping `k = 1/Q` from -0.2 to 10, self-oscillating
+/// below 0.
+pub fn SemSvf.set_params(mut f: SemSvf, cutoff_hz: f64, k: f64) {
+    f.g = prewarp(cutoff_hz, f.sample_rate)
+    f.k = blood_dsp_core.math.clamp_f64(k, -0.2, 10.0)
+    f.d = 1.0 / (1.0 + f.g * (f.k + f.g))
+}
+
+/// One sample, returning `(low, band, high)`. Low + high is the notch.
+pub fn SemSvf.tick(mut f: SemSvf, x: f64) -> (f64, f64, f64) {
+    let hp = (x - (f.k + f.g) * f.s1 - f.s2) * f.d
+    let w = f.g * hp
+    let bp = std.f64.tanh(w + f.s1)
+    f.s1 = blood_dsp_core.math.flush_denormal_f64(w + bp)
+    let v = f.g * bp
+    let lp = v + f.s2
+    f.s2 = blood_dsp_core.math.flush_denormal_f64(lp + v)
+    (lp, bp, hp)
+}
