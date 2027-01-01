@@ -1,0 +1,639 @@
+namespace blood_dsp_core.utility_filters_tests
+
+priv const TAU: f64 = 6.28318530717958647692
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn db(x: f64) -> f64 {
+    blood_dsp_core.math.lin_to_db_f64(x)
+}
+
+priv fn finite(x: f64) -> bool {
+    (x - x) == 0.0
+}
+
+/// The first `n` samples of the impulse response of `step`.
+priv fn impulse(n: u64, step: (f64) -> f64) -> Vec<f64> {
+    let h = Vec.filled<f64>(n, 0.0)
+    let i = 0u64
+    while i < n {
+        h[i] = step(if i == 0u64 { 1.0 } else { 0.0 })
+        i = i + 1u64
+    }
+    h
+}
+
+/// Transfer function `(re, im)` at `freq`, advanced by `advance` samples.
+priv fn dft(h: Vec<f64>, freq: f64, sr: f64, advance: f64) -> (f64, f64) {
+    let w = TAU * freq / sr
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < h.len() {
+        let ph = w * (i.to_f64() - advance)
+        re = re + h[i] * std.f64.cos(ph)
+        im = im - h[i] * std.f64.sin(ph)
+        i = i + 1u64
+    }
+    (re, im)
+}
+
+priv fn dft_mag(h: Vec<f64>, freq: f64, sr: f64) -> f64 {
+    let (re, im) = dft(h, freq, sr, 0.0)
+    std.f64.sqrt(re * re + im * im)
+}
+
+/// Phase delay at `freq` minus `nominal`, in samples.
+priv fn delay_error(h: Vec<f64>, freq: f64, sr: f64, nominal: f64) -> f64 {
+    let (re, im) = dft(h, freq, sr, nominal)
+    -std.f64.atan2(im, re) / (TAU * freq / sr)
+}
+
+/// Runs silence, a full-scale step, alternating full scale and silence again.
+priv fn survives(step: (f64) -> f64) -> bool {
+    let ok = true
+    let i = 0u32
+    while i < 4000u32 {
+        let x = if i < 500u32 || i >= 3000u32 { 0.0 } else if i < 2000u32 { 1.0 } else if (i & 1u32) == 0u32 { 1.0 } else { -1.0 }
+        let y = step(x)
+        if !finite(y) || std.f64.abs(y) > 1.0e6 { ok = false }
+        if i < 500u32 && y != 0.0 { ok = false }
+        i = i + 1u32
+    }
+    ok
+}
+
+test "utility_exp_one_pole_time_constant_and_magnitude" {
+    let f = blood_dsp_core.utility_filters.ExpOnePole.new(10.0, 48000.0)
+    let lp = 0.0
+    let i = 0u32
+    while i < 480u32 {
+        let (l, h) = f.tick(1.0)
+        assert near(l + h, 1.0, 1.0e-15)
+        lp = l
+        i = i + 1u32
+    }
+    // 480 samples is one time constant at 48 kHz.
+    assert near(lp, 1.0 - std.f64.exp(-1.0), 1.0e-12)
+
+    // tau = 1 / (2 pi 1 kHz): -3.004 dB at 1 kHz and -2.434 dB for the 10 kHz equivalent.
+    let t = blood_dsp_core.utility_filters.ExpOnePole.new(1000.0 / (TAU * 1000.0), 48000.0)
+    let (m1, h1) = t.magnitude(1000.0, 48000.0)
+    assert near(db(m1), -3.004, 0.001)
+    assert near(db(h1), -3.585, 0.001)
+    let (_ln, hn) = t.magnitude(24000.0, 48000.0)
+    assert near(db(hn), -0.587, 0.001)
+    let u = blood_dsp_core.utility_filters.ExpOnePole.new(1000.0 / (TAU * 10000.0), 48000.0)
+    let (m10, _h10) = u.magnitude(10000.0, 48000.0)
+    assert near(db(m10), -2.434, 0.001)
+
+    let hl = impulse(2000u64, { x => { let (l, _h) = t.tick(x); l } })
+    t.reset()
+    let hh = impulse(2000u64, { x => { let (_l, h) = t.tick(x); h } })
+    let freqs: [f64; 4] = [50.0, 1000.0, 6000.0, 20000.0]
+    let k = 0u64
+    while k < 4u64 {
+        let (ml, mh) = t.magnitude(freqs[k], 48000.0)
+        assert near(dft_mag(hl, freqs[k], 48000.0), ml, 1.0e-9)
+        assert near(dft_mag(hh, freqs[k], 48000.0), mh, 1.0e-9)
+        k = k + 1u64
+    }
+}
+
+test "utility_dc_blocker_corner_dc_and_passband" {
+    // R values from the closed form.
+    assert near(blood_dsp_core.utility_filters.DcBlocker64.new(5.0, 44100.0).r, 0.99928787, 1.0e-8)
+    assert near(blood_dsp_core.utility_filters.DcBlocker64.new(10.0, 48000.0).r, 0.99869186, 1.0e-8)
+    assert near(blood_dsp_core.utility_filters.DcBlocker64.new(30.0, 192000.0).r, 0.99901873, 1.0e-8)
+
+    let rates: [f64; 3] = [44100.0, 48000.0, 96000.0]
+    let k = 0u64
+    while k < 3u64 {
+        let sr = rates[k]
+        let d = blood_dsp_core.utility_filters.DcBlocker64.new(10.0, sr)
+        assert d.magnitude(0.0, sr) == 0.0
+        assert near(db(d.magnitude(10.0, sr)), -3.0103, 0.0001)
+        assert near(db(d.magnitude(0.5 * sr, sr)), 0.0, 1.0e-9)
+        let h = impulse(60000u64, { x => d.tick(x) })
+        assert near(dft_mag(h, 0.0, sr), 0.0, 1.0e-9)
+        assert near(db(dft_mag(h, 10.0, sr)), -3.0103, 0.0001)
+        let g1k = db(dft_mag(h, 1000.0, sr))
+        assert g1k <= 0.0 && g1k > -0.1
+        k = k + 1u64
+    }
+
+    // A constant input decays to nothing.
+    let d = blood_dsp_core.utility_filters.DcBlocker64.new(10.0, 48000.0)
+    let y = 1.0
+    let i = 0u32
+    while i < 48000u32 {
+        y = d.tick(1.0)
+        i = i + 1u32
+    }
+    assert std.f64.abs(y) < 1.0e-12
+}
+
+test "utility_combs_peaks_dips_and_damping" {
+    let c = blood_dsp_core.utility_filters.FeedbackComb.new(100u64)
+    c.set_params(100u64, 0.9, 0.0)
+    let h = impulse(24000u64, { x => c.tick(x) })
+    let peaks: [f64; 4] = [0.0, 480.0, 960.0, 4800.0]
+    let dips: [f64; 3] = [240.0, 720.0, 5040.0]
+    let k = 0u64
+    while k < 4u64 {
+        assert near(db(dft_mag(h, peaks[k], 48000.0)), 20.0, 0.001)
+        assert near(db(c.magnitude(peaks[k], 48000.0)), 20.0, 1.0e-6)
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < 3u64 {
+        assert near(db(dft_mag(h, dips[k], 48000.0)), -5.575, 0.001)
+        assert near(db(c.magnitude(dips[k], 48000.0)), -5.575, 0.001)
+        k = k + 1u64
+    }
+
+    // T60 mapping: D = 100 and g = 0.9 decay by 60 dB in 0.1366 s.
+    assert near(blood_dsp_core.utility_filters.comb_gain_for_t60(100u64, 0.136586, 48000.0), 0.9, 1.0e-5)
+    assert blood_dsp_core.utility_filters.comb_gain_for_t60(100u64, 0.0, 48000.0) == 0.0
+
+    // Damping keeps the DC gain and lowers the upper peaks.
+    let d = blood_dsp_core.utility_filters.FeedbackComb.new(100u64)
+    d.set_params(100u64, 0.9, 0.4)
+    let hd = impulse(24000u64, { x => d.tick(x) })
+    assert near(db(dft_mag(hd, 0.0, 48000.0)), 20.0, 0.001)
+    let freqs: [f64; 4] = [100.0, 480.0, 4800.0, 15000.0]
+    k = 0u64
+    while k < 4u64 {
+        assert near(db(dft_mag(hd, freqs[k], 48000.0)), db(d.magnitude(freqs[k], 48000.0)), 0.001)
+        k = k + 1u64
+    }
+    assert db(d.magnitude(4800.0, 48000.0)) < 15.0
+    // g = 0.98 gives 33.98 dB at DC.
+    d.set_params(100u64, 0.98, 0.5)
+    assert near(db(d.magnitude(0.0, 48000.0)), 33.98, 0.001)
+
+    let f = blood_dsp_core.utility_filters.FeedforwardComb.new(100u64)
+    f.set_params(100u64, 1.0)
+    let hf = impulse(200u64, { x => f.tick(x) })
+    assert near(db(dft_mag(hf, 480.0, 48000.0)), 6.0206, 0.0001)
+    assert dft_mag(hf, 240.0, 48000.0) < 1.0e-12
+    assert near(f.magnitude(480.0, 48000.0), 2.0, 1.0e-12)
+    assert f.magnitude(240.0, 48000.0) < 1.0e-12
+
+    // Out-of-range settings are clamped to a stable loop and a valid delay.
+    c.set_params(0u64, 5.0, 2.0)
+    assert c.delay == 1u64 && c.gain == blood_dsp_core.utility_filters.MAX_LOOP_GAIN
+    c.set_params(1000000u64, -5.0, -1.0)
+    assert c.delay == c.line.max_delay() && c.gain == -blood_dsp_core.utility_filters.MAX_LOOP_GAIN
+}
+
+test "utility_schroeder_allpass_unit_magnitude" {
+    let a = blood_dsp_core.utility_filters.SchroederAllpass.new(113u64)
+    a.set_params(113u64, 0.7)
+    let h = impulse(12000u64, { x => a.tick(x.to_f32()).to_f64() })
+    assert near(h[0], -0.7, 1.0e-6)
+    assert near(h[113], 1.0 - 0.49, 1.0e-6)
+    let freqs: [f64; 5] = [0.0, 100.0, 1234.0, 7777.0, 20000.0]
+    let k = 0u64
+    while k < 5u64 {
+        assert near(dft_mag(h, freqs[k], 48000.0), 1.0, 2.0e-6)
+        k = k + 1u64
+    }
+    let energy = 0.0
+    let i = 0u64
+    while i < h.len() {
+        energy = energy + h[i] * h[i]
+        i = i + 1u64
+    }
+    assert near(energy, 1.0, 2.0e-6)
+}
+
+/// Impulse response of a fractional read. The read follows the write, so the delay seen by the
+/// signal is `delay - 1`.
+priv fn lagrange_response(delay: f64) -> Vec<f64> {
+    let line = blood_dsp_core.cv.HermiteDelayLine.new(32u64)
+    impulse(64u64, { x => { line.write(x); blood_dsp_core.utility_filters.read_lagrange3(line, delay) } })
+}
+
+priv fn linear_response(delay: f64) -> Vec<f64> {
+    let line = blood_dsp_core.cv.HermiteDelayLine.new(32u64)
+    impulse(64u64, { x => { line.write(x); line.read_linear(delay) } })
+}
+
+priv fn thiran_response(delay: f64) -> Vec<f64> {
+    let line = blood_dsp_core.cv.HermiteDelayLine.new(32u64)
+    let t = blood_dsp_core.utility_filters.ThiranRead.new(delay)
+    impulse(64u64, { x => { line.write(x); t.read(line) } })
+}
+
+priv fn is_pure_delay(h: Vec<f64>, delay: u64) -> bool {
+    let ok = true
+    let i = 0u64
+    while i < h.len() {
+        let want = if i == delay { 1.0 } else { 0.0 }
+        if !near(h[i], want, 1.0e-12) { ok = false }
+        i = i + 1u64
+    }
+    ok
+}
+
+test "utility_interpolators_integer_delays_and_error_table" {
+    let n = 2u64
+    while n < 20u64 {
+        assert is_pure_delay(linear_response(n.to_f64()), n - 1u64)
+        assert is_pure_delay(lagrange_response(n.to_f64()), n - 1u64)
+        assert is_pure_delay(thiran_response(n.to_f64()), n - 1u64)
+        n = n + 1u64
+    }
+
+    let freqs: [f64; 5] = [1000.0, 5000.0, 10000.0, 15000.0, 20000.0]
+    let linear_db: [f64; 5] = [-0.019, -0.474, -2.011, -5.105, -11.74]
+    let lagrange_db: [f64; 5] = [0.0, -0.036, -0.534, -2.526, -8.414]
+    let thiran_err: [f64; 5] = [-0.003, -0.061, -0.193, -0.327, -0.435]
+    let hl = linear_response(6.5)
+    let hg = lagrange_response(6.5)
+    let ht = thiran_response(6.5)
+    let k = 0u64
+    while k < 5u64 {
+        let f = freqs[k]
+        assert near(db(dft_mag(hl, f, 48000.0)), linear_db[k], 0.006)
+        assert near(db(dft_mag(hg, f, 48000.0)), lagrange_db[k], 0.001)
+        assert near(delay_error(hg, f, 48000.0, 5.5), 0.0, 1.0e-9)
+        assert near(dft_mag(ht, f, 48000.0), 1.0, 1.0e-9)
+        assert near(delay_error(ht, f, 48000.0, 5.5), thiran_err[k], 0.001)
+        k = k + 1u64
+    }
+
+    // Lagrange reproduces a cubic, and delays below the range are clamped.
+    assert near(blood_dsp_core.utility_filters.lagrange3_f64(0.0, 1.0, 8.0, 27.0, 1.3), 2.197, 1.0e-12)
+    assert is_pure_delay(lagrange_response(0.0), 1u64)
+
+    // Thiran: a = (1 - D) / (1 + D) with D in 0.618..1.618 across the whole delay range.
+    let d: f64 = 1.0
+    while d < 30.0 {
+        let t = blood_dsp_core.utility_filters.ThiranRead.new(d)
+        let total = t.whole.to_f64() + (1.0 - t.a) / (1.0 + t.a)
+        let want = if d < 1.618 { 1.618 } else { d }
+        assert near(total, want, 1.0e-9)
+        assert t.a <= 0.2362 && t.a >= -0.2361
+        d = d + 0.0137
+    }
+}
+
+test "utility_resonator_peak_gain_and_frequency" {
+    let freqs: [f64; 5] = [100.0, 1000.0, 5000.0, 12000.0, 20000.0]
+    // R = 0.9, 0.99 and 0.999 at 48 kHz.
+    let widths: [f64; 3] = [1609.8, 153.56, 15.287]
+    let k = 0u64
+    while k < 5u64 {
+        let j = 0u64
+        while j < 3u64 {
+            let fc = freqs[k]
+            let r = blood_dsp_core.utility_filters.PeakResonator.new(fc, widths[j], 48000.0)
+            assert near(db(r.magnitude(fc, 48000.0)), 0.0, 1.0e-6)
+            // No higher on either side, so the peak is on fc.
+            assert r.magnitude(fc * 0.999, 48000.0) < 1.0
+            assert r.magnitude(fc * 1.001, 48000.0) < 1.0
+            let h = impulse(30000u64, { x => r.tick(x) })
+            assert near(db(dft_mag(h, fc, 48000.0)), 0.0, 0.01)
+            assert dft_mag(h, 0.0, 48000.0) < 1.0e-9
+            assert dft_mag(h, 24000.0, 48000.0) < 1.0e-9
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+
+    // The -3 dB points of the 153.56 Hz setting are 153.55 Hz apart.
+    let r = blood_dsp_core.utility_filters.PeakResonator.new(1000.0, 153.56, 48000.0)
+    let half = std.f64.sqrt(0.5)
+    let lo = 1000.0
+    while r.magnitude(lo, 48000.0) > half { lo = lo - 0.01 }
+    let hi = 1000.0
+    while r.magnitude(hi, 48000.0) > half { hi = hi + 0.01 }
+    assert near(hi - lo, 153.55, 0.05)
+}
+
+/// Samples until `f` reaches `target` from below (`rising`) or above, for a constant input.
+priv fn samples_to(mut f: blood_dsp_core.utility_filters.EnvelopeFollower, x: f64, target: f64, rising: bool) -> u32 {
+    let n = 0u32
+    while n < 200000u32 {
+        let y = f.tick(x)
+        n = n + 1u32
+        if rising && y >= target { return n }
+        if !rising && y <= target { return n }
+    }
+    n
+}
+
+priv fn settle(mut f: blood_dsp_core.utility_filters.EnvelopeFollower) {
+    let i = 0u32
+    while i < 48000u32 {
+        let _ = f.tick(1.0)
+        i = i + 1u32
+    }
+}
+
+test "utility_envelope_attack_release_convention" {
+    let kinds: [blood_dsp_core.utility_filters.EnvelopeTopology; 4] = [.Branching, .SmoothBranching, .Decoupled, .SmoothDecoupled]
+    // Mean reading of a 100 Hz unit sine, and release time to 1/e in samples, per topology.
+    let sine_mean: [f64; 4] = [0.8125, 0.8754, 0.9785, 0.9917]
+    let release: [f64; 4] = [4800.0, 4800.0, 5304.0, 5304.0]
+    let k = 0u64
+    while k < 4u64 {
+        let e = blood_dsp_core.utility_filters.EnvelopeFollower.new(.Peak, kinds[k], 10.0, 100.0, 48000.0)
+        // Attack: 1 - 1/e after 10 ms.
+        let up = samples_to(mut e, -1.0, 1.0 - std.f64.exp(-1.0) - 1.0e-9, true)
+        assert near(up.to_f64(), 480.0, 1.0)
+        settle(mut e)
+        assert near(e.tick(1.0), 1.0, 1.0e-6)
+        // Release: 1/e after 100 ms, or 110.5 ms for the decoupled types.
+        let down = samples_to(mut e, 0.0, std.f64.exp(-1.0) + 1.0e-9, false)
+        assert near(down.to_f64(), release[k], 4.0)
+
+        e.reset()
+        let sum = 0.0
+        let i = 0u32
+        while i < 96000u32 {
+            let y = e.tick(std.f64.sin(TAU * 100.0 * i.to_f64() / 48000.0))
+            if i >= 48000u32 { sum = sum + y }
+            i = i + 1u32
+        }
+        assert near(sum / 48000.0, sine_mean[k], 0.0005)
+        k = k + 1u64
+    }
+}
+
+test "utility_envelope_rms_of_full_scale_sine" {
+    let e = blood_dsp_core.utility_filters.EnvelopeFollower.new(.Rms, .SmoothBranching, 0.0, 0.0, 48000.0)
+    e.set_rms_window_ms(100.0, 48000.0)
+    let lo = 10.0
+    let hi = 0.0
+    let i = 0u32
+    while i < 144000u32 {
+        let y = e.tick(std.f64.sin(TAU * 1000.0 * i.to_f64() / 48000.0))
+        if i >= 96000u32 {
+            if y < lo { lo = y }
+            if y > hi { hi = y }
+        }
+        i = i + 1u32
+    }
+    assert near(db(lo), -3.0103, 0.01)
+    assert near(db(hi), -3.0103, 0.01)
+
+    // The mean square follows the same time constant: sqrt(1 - 1/e) after one window.
+    e.reset()
+    let y = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        y = e.tick(1.0)
+        i = i + 1u32
+    }
+    assert near(y, std.f64.sqrt(1.0 - std.f64.exp(-1.0)), 1.0e-9)
+}
+
+priv fn stage_near(c: blood_dsp_core.utility_filters.StageCoeffs64, want: [f64; 5], tol: f64) -> bool {
+    near(c.b0, want[0], tol) && near(c.b1, want[1], tol) && near(c.b2, want[2], tol) && near(c.a1, want[3], tol) && near(c.a2, want[4], tol)
+}
+
+test "utility_k_weighting_reference_coefficients" {
+    let (s48, h48) = blood_dsp_core.utility_filters.KWeighting.new(48000.0).stages()
+    assert stage_near(s48, [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585], 1.0e-9)
+    assert stage_near(h48, [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621], 1.0e-9)
+    let (s44, h44) = blood_dsp_core.utility_filters.KWeighting.new(44100.0).stages()
+    assert stage_near(s44, [1.5308412300503, -2.6509799951547, 1.1690790799216, -1.6636551132560, 0.7125954280732], 1.0e-9)
+    assert stage_near(h44, [1.0, -2.0, 1.0, -1.9891696736298, 0.9891990357870], 1.0e-9)
+    let (s96, h96) = blood_dsp_core.utility_filters.KWeighting.new(96000.0).stages()
+    assert stage_near(s96, [1.5597142289758, -2.9267415782511, 1.3782612023158, -1.8446094698901, 0.8558433229306], 1.0e-9)
+    assert stage_near(h96, [1.0, -2.0, 1.0, -1.9950175447247, 0.9950237590409], 1.0e-9)
+}
+
+test "utility_k_weighting_response_and_rate_drift" {
+    let k48 = blood_dsp_core.utility_filters.KWeighting.new(48000.0)
+    let freqs: [f64; 7] = [20.0, 38.0, 100.0, 997.0, 2000.0, 10000.0, 20000.0]
+    let want: [f64; 7] = [-13.275, -6.003, -1.134, 0.691, 3.071, 4.042, 4.043]
+    let h = impulse(20000u64, { x => k48.tick(x) })
+    let i = 0u64
+    while i < 7u64 {
+        assert near(db(k48.magnitude(freqs[i], 48000.0)), want[i], 0.001)
+        assert near(db(dft_mag(h, freqs[i], 48000.0)), want[i], 0.001)
+        i = i + 1u64
+    }
+
+    let rates: [f64; 3] = [44100.0, 96000.0, 192000.0]
+    let bound: [f64; 3] = [0.005, 0.028, 0.040]
+    let at_997: [f64; 3] = [0.6938, 0.6737, 0.6639]
+    i = 0u64
+    while i < 3u64 {
+        let sr = rates[i]
+        let k = blood_dsp_core.utility_filters.KWeighting.new(sr)
+        assert near(db(k.magnitude(997.0, sr)), at_997[i], 0.0001)
+        let worst = 0.0
+        let f: f64 = 10.0
+        while f <= 20000.0 {
+            let d = std.f64.abs(db(k.magnitude(f, sr)) - db(k48.magnitude(f, 48000.0)))
+            if d > worst { worst = d }
+            f = f * 1.01
+        }
+        // The published bounds are rounded to 0.001 dB.
+        assert near(worst, bound[i], 0.0006)
+        i = i + 1u64
+    }
+}
+
+/// Half the spread of the response around a -10 dB/decade line, in dB.
+priv fn pink_deviation(p: blood_dsp_core.utility_filters.PinkFilter, f_lo: f64, f_hi: f64, sr: f64) -> f64 {
+    let lo = 1.0e9
+    let hi = -1.0e9
+    let f = f_lo
+    while f <= f_hi {
+        let e = db(p.magnitude(f, sr)) + 10.0 * std.f64.log10(f)
+        if e < lo { lo = e }
+        if e > hi { hi = e }
+        f = f * 1.002
+    }
+    0.5 * (hi - lo)
+}
+
+test "utility_kellett_pink_slope" {
+    let r = blood_dsp_core.utility_filters.PinkFilter.new(.Refined)
+    let e = blood_dsp_core.utility_filters.PinkFilter.new(.Economy)
+    assert pink_deviation(r, 9.2, 22050.0, 44100.0) < 0.05
+    assert pink_deviation(e, 10.0, 22050.0, 44100.0) < 0.5
+    // The accurate range scales with the rate: it starts at 20 Hz at 96 kHz, not at 9.2 Hz.
+    assert pink_deviation(r, 9.2 * 96000.0 / 44100.0, 48000.0, 96000.0) < 0.05
+    assert near(pink_deviation(r, 9.2, 20000.0, 96000.0), 0.67, 0.01)
+
+    assert near(r.magnitude(22050.0, 44100.0), 1.003, 0.001)
+    assert near(db(r.magnitude(1000.0, 44100.0)), 13.46, 0.01)
+    assert near(db(r.magnitude(10.0, 44100.0)), 33.43, 0.01)
+
+    let hr = impulse(30000u64, { x => r.tick(x) })
+    let he = impulse(30000u64, { x => e.tick(x) })
+    let freqs: [f64; 5] = [10.0, 100.0, 1000.0, 10000.0, 22050.0]
+    let k = 0u64
+    while k < 5u64 {
+        assert near(db(dft_mag(hr, freqs[k], 44100.0)), db(r.magnitude(freqs[k], 44100.0)), 1.0e-6)
+        assert near(db(dft_mag(he, freqs[k], 44100.0)), db(e.magnitude(freqs[k], 44100.0)), 1.0e-6)
+        k = k + 1u64
+    }
+}
+
+test "utility_linear_slew_rates" {
+    let s = blood_dsp_core.utility_filters.LinearSlewLimiter.new(100.0, 50.0, 48000.0)
+    let i = 0u32
+    while i < 240u32 {
+        let _ = s.tick(1.0)
+        i = i + 1u32
+    }
+    assert near(s.value, 0.5, 1.0e-12)
+    i = 0u32
+    while i < 240u32 {
+        let _ = s.tick(-1.0)
+        i = i + 1u32
+    }
+    assert near(s.value, 0.25, 1.0e-12)
+    // Lands on the target without overshoot.
+    i = 0u32
+    while i < 1000u32 {
+        let _ = s.tick(0.3)
+        i = i + 1u32
+    }
+    assert s.value == 0.3
+
+    // A sine at 99 % of the rate limit passes unchanged, and one above it does not.
+    let rate = TAU * 100.0
+    let pass = blood_dsp_core.utility_filters.LinearSlewLimiter.new(rate, rate, 48000.0)
+    let limited = blood_dsp_core.utility_filters.LinearSlewLimiter.new(0.5 * rate, 0.5 * rate, 48000.0)
+    let worst_pass = 0.0
+    let worst_limited = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        let x = 0.99 * std.f64.sin(TAU * 100.0 * i.to_f64() / 48000.0)
+        let dp = std.f64.abs(pass.tick(x) - x)
+        let dl = std.f64.abs(limited.tick(x) - x)
+        if dp > worst_pass { worst_pass = dp }
+        if dl > worst_limited { worst_limited = dl }
+        i = i + 1u32
+    }
+    assert worst_pass == 0.0
+    assert worst_limited > 0.1
+}
+
+/// True if `m` is one of the values and no more than `half` of them lie on either side.
+priv fn is_median(v: [f64], m: f64, half: u32) -> bool {
+    let below = 0u32
+    let above = 0u32
+    let found = false
+    let i = 0u64
+    while i < v.len() {
+        if v[i] < m { below = below + 1u32 }
+        if v[i] > m { above = above + 1u32 }
+        if v[i] == m { found = true }
+        i = i + 1u64
+    }
+    found && below <= half && above <= half
+}
+
+test "utility_median_exhaustive_and_streaming" {
+    let n = 0u32
+    while n < 27u32 {
+        let v: [f64; 3] = [(n % 3u32).to_f64(), (n / 3u32 % 3u32).to_f64(), (n / 9u32).to_f64()]
+        assert is_median(v[0u64..3u64], blood_dsp_core.utility_filters.median3_f64(v[0], v[1], v[2]), 1u32)
+        n = n + 1u32
+    }
+    n = 0u32
+    while n < 3125u32 {
+        let v: [f64; 5] = [
+            (n % 5u32).to_f64(),
+            (n / 5u32 % 5u32).to_f64(),
+            (n / 25u32 % 5u32).to_f64(),
+            (n / 125u32 % 5u32).to_f64(),
+            (n / 625u32).to_f64(),
+        ]
+        assert is_median(v[0u64..5u64], blood_dsp_core.utility_filters.median5_f64(v[0], v[1], v[2], v[3], v[4]), 2u32)
+        n = n + 1u32
+    }
+
+    // Spikes vanish, and a ramp comes out delayed by 1 and 2 samples.
+    let a = blood_dsp_core.utility_filters.MedianFilter3.new()
+    let b = blood_dsp_core.utility_filters.MedianFilter5.new()
+    let i = 0u32
+    while i < 40u32 {
+        let y3 = a.tick(if i == 20u32 { 9.0 } else { 0.0 })
+        let y5 = b.tick(if i == 20u32 || i == 21u32 { 9.0 } else { 0.0 })
+        assert y3 == 0.0 && y5 == 0.0
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < 40u32 {
+        let y3 = a.tick(i.to_f64())
+        let y5 = b.tick(i.to_f64())
+        if i >= 4u32 { assert y3 == i.to_f64() - 1.0 && y5 == i.to_f64() - 2.0 }
+        i = i + 1u32
+    }
+}
+
+test "utility_filters_stay_finite_at_extremes" {
+    let inf = 1.0 / 0.0
+    let nan = inf - inf
+    let vals: [f64; 8] = [0.0, -1.0, 1.0e-9, 1.0, 20000.0, 1.0e12, inf, nan]
+    let rates: [f64; 6] = [48000.0, 0.0, 8000.0, 768000.0, inf, nan]
+    let kinds: [blood_dsp_core.utility_filters.EnvelopeTopology; 4] = [.Branching, .SmoothBranching, .Decoupled, .SmoothDecoupled]
+    let r = 0u64
+    while r < 6u64 {
+        let sr = rates[r]
+        let k = blood_dsp_core.utility_filters.KWeighting.new(sr)
+        assert survives({ x => k.tick(x) })
+        let i = 0u64
+        while i < 8u64 {
+            let a = vals[i]
+            let b = vals[7u64 - i]
+            let p = blood_dsp_core.utility_filters.ExpOnePole.new(a, sr)
+            assert survives({ x => { let (l, h) = p.tick(x); l + std.f64.abs(h) } })
+            let (ml, mh) = p.magnitude(b, sr)
+            assert finite(ml) && finite(mh)
+            let d = blood_dsp_core.utility_filters.DcBlocker64.new(a, sr)
+            assert survives({ x => d.tick(x) })
+            assert finite(d.magnitude(b, sr))
+            let q = blood_dsp_core.utility_filters.PeakResonator.new(a, b, sr)
+            assert survives({ x => q.tick(x) })
+            assert finite(q.magnitude(b, sr))
+            let s = blood_dsp_core.utility_filters.LinearSlewLimiter.new(a, b, sr)
+            assert survives({ x => s.tick(x) })
+            let j = 0u64
+            while j < 4u64 {
+                let e = blood_dsp_core.utility_filters.EnvelopeFollower.new(.Rms, kinds[j], a, b, sr)
+                e.set_rms_window_ms(a, sr)
+                assert survives({ x => e.tick(x) })
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        r = r + 1u64
+    }
+
+    let i = 0u64
+    while i < 8u64 {
+        let g = vals[i]
+        let c = blood_dsp_core.utility_filters.FeedbackComb.new(64u64)
+        c.set_params(i * 9u64, g, vals[7u64 - i])
+        assert survives({ x => c.tick(x) })
+        assert finite(c.magnitude(0.0, 48000.0))
+        let f = blood_dsp_core.utility_filters.FeedforwardComb.new(i)
+        f.set_params(i * 9u64, g)
+        assert survives({ x => f.tick(x) })
+        let a = blood_dsp_core.utility_filters.SchroederAllpass.new(i)
+        a.set_params(i * 9u64, g)
+        assert survives({ x => a.tick(x.to_f32()).to_f64() })
+        let line = blood_dsp_core.cv.HermiteDelayLine.new(64u64)
+        let t = blood_dsp_core.utility_filters.ThiranRead.new(g)
+        assert survives({ x => { line.write(x); t.read(line) + blood_dsp_core.utility_filters.read_lagrange3(line, g) } })
+        i = i + 1u64
+    }
+    let p6 = blood_dsp_core.utility_filters.PinkFilter.new(.Refined)
+    let p3 = blood_dsp_core.utility_filters.PinkFilter.new(.Economy)
+    assert survives({ x => p6.tick(x) })
+    assert survives({ x => p3.tick(x) })
+}
