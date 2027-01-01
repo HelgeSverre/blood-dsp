@@ -1,0 +1,578 @@
+namespace blood_dsp_core.cascade
+
+// Filters built by cascading first- and second-order sections: Butterworth cuts, high-order
+// shelves, Linkwitz-Riley crossovers, tilt and fixed dB-per-octave slopes. All f64, fixed
+// capacity, no allocation.
+
+/// Highest Butterworth and shelf order.
+pub const MAX_ORDER: u32 = 16u32
+
+priv const PI: f64 = 3.14159265358979323846
+
+priv fn clamp_order(order: u32) -> u32 {
+    if order < 1u32 { return 1u32 }
+    if order > MAX_ORDER { return MAX_ORDER }
+    order
+}
+
+/// Number of second-order sections of an order-`order` filter, `floor(order/2)`. Odd orders add
+/// one first-order section. `order` is clamped to `1 .. 16`.
+pub fn section_count(order: u32) -> u64 {
+    (clamp_order(order) / 2u32).to_u64()
+}
+
+/// Q of second-order section `index` of an order-`order` Butterworth filter,
+/// `Q = 1/(2*sin((2k - 1)*pi/(2N)))`, with `index` 0 the lowest Q and `section_count(order) - 1`
+/// the highest (k = 1). `order` is clamped to `1 .. 16`, `index` to the last section; order 1 has
+/// no second-order section and returns `1/sqrt(2)`.
+pub fn butterworth_q(order: u32, index: u64) -> f64 {
+    let n = clamp_order(order)
+    let count = section_count(n)
+    if count == 0u64 { return blood_dsp_core.biquad.BUTTERWORTH_Q }
+    let i = if index < count { index } else { count - 1u64 }
+    let odd = (2u64 * (count - i) - 1u64).to_f64()
+    0.5 / std.f64.sin(odd * PI / (2.0 * n.to_f64()))
+}
+
+/// How the sections of a Butterworth cascade are designed.
+@derive(Copy, Eq)
+pub enum SectionDesign {
+    /// RBJ cookbook (bilinear): `|H|^2 = 1/(1 + W^(2N))` exactly, `W = tan(pi f/fs)/tan(pi fc/fs)`.
+    Cookbook
+    /// Vicanek matched sections: close to the analog Butterworth up to Nyquist. High-pass
+    /// cascades are almost exact; low-pass cascades with a high cutoff read several dB high deep
+    /// in the stopband next to Nyquist, because the section errors add up.
+    Matched
+}
+
+/// Up to eight second-order sections and one first-order section in series, with the designs that
+/// fill them. The first-order section runs first, then the second-order ones in order of
+/// increasing Q, which limits internal peaks.
+///
+/// Setting a design keeps the filter state, so cutoff, gain and resonance can move while audio
+/// runs. Changing the order or the filter type is a discontinuity: crossfade two cascades.
+pub struct SectionCascade {
+    pub sample_rate: f64
+    pub sections: [blood_dsp_core.biquad.Biquad; 8]
+    pub section_count: u64
+    pub first: blood_dsp_core.biquad.FirstOrder
+    pub has_first: bool
+}
+
+/// An empty (pass-through) cascade. `sample_rate` in Hz; 48000 is used when it is not usable.
+pub fn SectionCascade.new(sample_rate: f64) -> SectionCascade {
+    SectionCascade {
+        sample_rate: blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+        sections: [blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.identity()); 8]
+        section_count: 0u64
+        first: blood_dsp_core.biquad.FirstOrder.new(blood_dsp_core.biquad.FirstOrderCoeffs.identity())
+        has_first: false
+    }
+}
+
+/// Changes the sample rate and clears the state. Set the design again afterwards.
+pub fn SectionCascade.prepare(mut f: SectionCascade, sample_rate: f64) {
+    f.sample_rate = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    f.reset()
+}
+
+/// Clears the state of every section.
+pub fn SectionCascade.reset(mut f: SectionCascade) {
+    f.first.reset()
+    let i = 0u64
+    while i < 8u64 {
+        f.sections[i].reset()
+        i = i + 1u64
+    }
+}
+
+// Selects the active sections for `order`; sections that become active start cleared.
+priv fn set_order(mut f: SectionCascade, order: u32) {
+    let count = section_count(order)
+    let i = f.section_count
+    while i < count {
+        f.sections[i].reset()
+        i = i + 1u64
+    }
+    f.section_count = count
+    let odd = clamp_order(order) % 2u32 == 1u32
+    if odd && !f.has_first { f.first.reset() }
+    f.has_first = odd
+}
+
+priv fn set_butterworth(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, resonance_q: f64, design: SectionDesign, high: bool,
+) {
+    set_order(mut f, order)
+    let sr = f.sample_rate
+    f.first.set_coeffs(match design {
+        .Cookbook => if high {
+            blood_dsp_core.biquad.FirstOrderCoeffs.highpass(sr, cutoff_hz)
+        } else {
+            blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(sr, cutoff_hz)
+        }
+        .Matched => if high {
+            blood_dsp_core.biquad.FirstOrderCoeffs.matched_highpass(sr, cutoff_hz)
+        } else {
+            blood_dsp_core.biquad.FirstOrderCoeffs.matched_lowpass(sr, cutoff_hz)
+        }
+    })
+    let scale = blood_dsp_core.biquad.clamp_q(resonance_q) / blood_dsp_core.biquad.BUTTERWORTH_Q
+    let i = 0u64
+    while i < f.section_count {
+        let base = butterworth_q(order, i)
+        let q = if i + 1u64 == f.section_count { base * scale } else { base }
+        f.sections[i].set_coeffs(match design {
+            .Cookbook => if high {
+                blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, cutoff_hz, q)
+            } else {
+                blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, cutoff_hz, q)
+            }
+            .Matched => if high {
+                blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(sr, cutoff_hz, q)
+            } else {
+                blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(sr, cutoff_hz, q)
+            }
+        })
+        i = i + 1u64
+    }
+}
+
+/// Butterworth low-pass of `order` 1 to 16 (6 to 96 dB/oct), -3.0103 dB at `cutoff_hz`.
+///
+/// `resonance_q` scales the Q of the highest-Q section by `resonance_q / 0.7071`, as on a two-pole
+/// filter: `BUTTERWORTH_Q` is the plain Butterworth response, 1.414 peaks at about +3.7 dB and
+/// 2.83 at about +9.2 dB for orders 4 and 8. The gain at the cutoff moves by the same factor.
+/// Clamped to `0.1 .. 100`, as is the resulting section Q. Order 1 has no resonance.
+pub fn SectionCascade.set_butterworth_lowpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, resonance_q: f64, design: SectionDesign,
+) {
+    set_butterworth(mut f, order, cutoff_hz, resonance_q, design, false)
+}
+
+/// Butterworth high-pass of `order` 1 to 16; parameters as in `set_butterworth_lowpass`.
+pub fn SectionCascade.set_butterworth_highpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, resonance_q: f64, design: SectionDesign,
+) {
+    set_butterworth(mut f, order, cutoff_hz, resonance_q, design, true)
+}
+
+priv fn set_shelf(mut f: SectionCascade, order: u32, freq_hz: f64, gain_db: f64, high: bool) {
+    set_order(mut f, order)
+    let sr = f.sample_rate
+    let g = blood_dsp_core.biquad.clamp_gain_db(gain_db)
+    // gamma = gain^(1/(2M)); poles sit at 1/gamma and zeros at gamma for the low shelf.
+    let y = std.f64.pow(10.0, g / (40.0 * clamp_order(order).to_f64()))
+    let yy = y * y
+    f.first.set_coeffs(if high {
+        blood_dsp_core.biquad.FirstOrderCoeffs.bilinear(sr, freq_hz, y, yy, y, 1.0)
+    } else {
+        blood_dsp_core.biquad.FirstOrderCoeffs.bilinear(sr, freq_hz, y, 1.0, 1.0 / y, 1.0)
+    })
+    let i = 0u64
+    while i < f.section_count {
+        let d = 1.0 / butterworth_q(order, i)
+        f.sections[i].set_coeffs(if high {
+            blood_dsp_core.biquad.BiquadCoeffs.bilinear(sr, freq_hz, yy, d * yy * y, yy * yy, yy, d * y, 1.0)
+        } else {
+            blood_dsp_core.biquad.BiquadCoeffs.bilinear(sr, freq_hz, yy, d * y, 1.0, 1.0 / yy, d / y, 1.0)
+        })
+        i = i + 1u64
+    }
+}
+
+/// High-order low shelf, the symmetric variant of Holters and Zoelzer, "Parametric Higher-Order
+/// Shelving Filters" (EUSIPCO 2006), bilinear: with linear gain g and `W` the warped frequency
+/// ratio, `|H|^2 = (W^(2M) + g)/(W^(2M) + 1/g)`. `gain_db` (clamped to +-48) at DC, exactly half of
+/// it at `freq_hz`, 0 dB at Nyquist. `order` M (1 to 16) sets the steepness: the slope at
+/// `freq_hz` is `6.02*M*(g - 1)/(g + 1)` dB/oct. A cut is the exact inverse of the boost.
+pub fn SectionCascade.set_low_shelf(mut f: SectionCascade, order: u32, freq_hz: f64, gain_db: f64) {
+    set_shelf(mut f, order, freq_hz, gain_db, false)
+}
+
+/// High-order high shelf, the mirror image of `set_low_shelf`: 0 dB at DC, `gain_db` at Nyquist.
+pub fn SectionCascade.set_high_shelf(mut f: SectionCascade, order: u32, freq_hz: f64, gain_db: f64) {
+    set_shelf(mut f, order, freq_hz, gain_db, true)
+}
+
+/// Filters one sample through every active section.
+pub fn SectionCascade.process(mut f: SectionCascade, x: f64) -> f64 {
+    let y = if f.has_first { f.first.process(x) } else { x }
+    let i = 0u64
+    while i < f.section_count {
+        y = f.sections[i].process(y)
+        i = i + 1u64
+    }
+    y
+}
+
+/// Linear magnitude of the whole cascade at `freq_hz`.
+pub fn SectionCascade.magnitude(f: SectionCascade, freq_hz: f64) -> f64 {
+    let m = if f.has_first { f.first.c.magnitude(freq_hz, f.sample_rate) } else { 1.0 }
+    let i = 0u64
+    while i < f.section_count {
+        m = m * f.sections[i].c.magnitude(freq_hz, f.sample_rate)
+        i = i + 1u64
+    }
+    m
+}
+
+/// Magnitude of the whole cascade in dB, floored at `blood_dsp_core.biquad.DB_FLOOR`.
+pub fn SectionCascade.magnitude_db(f: SectionCascade, freq_hz: f64) -> f64 {
+    blood_dsp_core.biquad.magnitude_to_db(f.magnitude(freq_hz))
+}
+
+/// Phase of the whole cascade at `freq_hz` in radians, wrapped to `(-pi, pi]`.
+pub fn SectionCascade.phase(f: SectionCascade, freq_hz: f64) -> f64 {
+    let p = if f.has_first { f.first.c.phase(freq_hz, f.sample_rate) } else { 0.0 }
+    let i = 0u64
+    while i < f.section_count {
+        p = p + f.sections[i].c.phase(freq_hz, f.sample_rate)
+        i = i + 1u64
+    }
+    blood_dsp_core.biquad.wrap_phase(p)
+}
+
+/// Group delay of the whole cascade at `freq_hz`, in samples.
+pub fn SectionCascade.group_delay(f: SectionCascade, freq_hz: f64) -> f64 {
+    let d = if f.has_first { f.first.c.group_delay(freq_hz, f.sample_rate) } else { 0.0 }
+    let i = 0u64
+    while i < f.section_count {
+        d = d + f.sections[i].c.group_delay(freq_hz, f.sample_rate)
+        i = i + 1u64
+    }
+    d
+}
+
+/// True when every active section is stable.
+pub fn SectionCascade.is_stable(f: SectionCascade) -> bool {
+    if f.has_first && !f.first.c.is_stable() { return false }
+    let i = 0u64
+    while i < f.section_count {
+        if !f.sections[i].c.is_stable() { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// Linkwitz-Riley crossovers
+// ============================================================================
+
+/// Linkwitz-Riley slope: each branch is two Butterworth filters of half the order in series.
+@derive(Copy, Eq)
+pub enum LinkwitzRileyOrder {
+    /// 12 dB/oct.
+    Lr2
+    /// 24 dB/oct.
+    Lr4
+    /// 48 dB/oct.
+    Lr8
+}
+
+// Section Qs per branch. LR2 is two one-poles, which is one section with Q = 0.5.
+priv fn lr_sections(order: LinkwitzRileyOrder) -> u64 {
+    match order {
+        .Lr2 => 1u64
+        .Lr4 => 2u64
+        .Lr8 => 4u64
+    }
+}
+
+priv fn lr_q(order: LinkwitzRileyOrder, index: u64) -> f64 {
+    match order {
+        .Lr2 => 0.5
+        .Lr4 => blood_dsp_core.biquad.BUTTERWORTH_Q
+        .Lr8 => butterworth_q(4u32, index / 2u64)
+    }
+}
+
+/// Two-band Linkwitz-Riley crossover. Both bands read -6.0206 dB at the crossover and their sum is
+/// an all-pass: flat magnitude, but not flat phase (`LinkwitzRileyAllpass` has the same phase).
+/// The high band of `Lr2` comes out polarity-inverted, which is what makes `low + high` flat for
+/// every order. Sections are bilinear; matched sections would not sum flat.
+pub struct LinkwitzRiley {
+    pub sample_rate: f64
+    pub order: LinkwitzRileyOrder
+    pub low: [blood_dsp_core.biquad.Biquad; 4]
+    pub high: [blood_dsp_core.biquad.Biquad; 4]
+}
+
+/// A crossover at `crossover_hz` (clamped to `1 Hz .. 0.4995 * sample_rate`).
+pub fn LinkwitzRiley.new(sample_rate: f64, order: LinkwitzRileyOrder, crossover_hz: f64) -> LinkwitzRiley {
+    let idle = blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.identity())
+    let f = LinkwitzRiley {
+        sample_rate: blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+        order: order
+        low: [idle; 4]
+        high: [idle; 4]
+    }
+    f.set_crossover(crossover_hz)
+    f
+}
+
+/// Moves the crossover frequency and keeps the filter state.
+pub fn LinkwitzRiley.set_crossover(mut f: LinkwitzRiley, crossover_hz: f64) {
+    let i = 0u64
+    while i < lr_sections(f.order) {
+        let q = lr_q(f.order, i)
+        f.low[i].set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(f.sample_rate, crossover_hz, q))
+        let hp = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(f.sample_rate, crossover_hz, q)
+        f.high[i].set_coeffs(if f.order == .Lr2 { hp.scaled(-1.0) } else { hp })
+        i = i + 1u64
+    }
+}
+
+/// Clears the filter state.
+pub fn LinkwitzRiley.reset(mut f: LinkwitzRiley) {
+    let i = 0u64
+    while i < 4u64 {
+        f.low[i].reset()
+        f.high[i].reset()
+        i = i + 1u64
+    }
+}
+
+/// Splits one sample into `(low, high)`. `low + high` is the all-pass filtered input.
+pub fn LinkwitzRiley.process(mut f: LinkwitzRiley, x: f64) -> (f64, f64) {
+    let lo = x
+    let hi = x
+    let n = lr_sections(f.order)
+    let i = 0u64
+    while i < n {
+        lo = f.low[i].process(lo)
+        hi = f.high[i].process(hi)
+        i = i + 1u64
+    }
+    (lo, hi)
+}
+
+/// Linear magnitudes of the `(low, high)` bands at `freq_hz`.
+pub fn LinkwitzRiley.magnitudes(f: LinkwitzRiley, freq_hz: f64) -> (f64, f64) {
+    let lo = 1.0
+    let hi = 1.0
+    let i = 0u64
+    while i < lr_sections(f.order) {
+        lo = lo * f.low[i].c.magnitude(freq_hz, f.sample_rate)
+        hi = hi * f.high[i].c.magnitude(freq_hz, f.sample_rate)
+        i = i + 1u64
+    }
+    (lo, hi)
+}
+
+/// The all-pass that `low + high` of a `LinkwitzRiley` split equals. When a band is split again,
+/// run every band that skips the second split through this filter at the second crossover;
+/// otherwise the bands no longer sum flat (-3.5 dB for LR4 splits at 1 and 2 kHz).
+/// `Lr2` is a first-order all-pass, `Lr4` one second-order all-pass with Q = 0.7071, `Lr8` two with
+/// Q = 0.5412 and 1.3066.
+pub struct LinkwitzRileyAllpass {
+    pub sample_rate: f64
+    pub order: LinkwitzRileyOrder
+    pub first: blood_dsp_core.biquad.FirstOrder
+    pub second: [blood_dsp_core.biquad.Biquad; 2]
+}
+
+/// Compensation all-pass for a split of `order` at `crossover_hz`.
+pub fn LinkwitzRileyAllpass.new(
+    sample_rate: f64, order: LinkwitzRileyOrder, crossover_hz: f64,
+) -> LinkwitzRileyAllpass {
+    let idle = blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.identity())
+    let f = LinkwitzRileyAllpass {
+        sample_rate: blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+        order: order
+        first: blood_dsp_core.biquad.FirstOrder.new(blood_dsp_core.biquad.FirstOrderCoeffs.identity())
+        second: [idle; 2]
+    }
+    f.set_crossover(crossover_hz)
+    f
+}
+
+/// Moves the crossover frequency and keeps the filter state.
+pub fn LinkwitzRileyAllpass.set_crossover(mut f: LinkwitzRileyAllpass, crossover_hz: f64) {
+    let sr = f.sample_rate
+    match f.order {
+        .Lr2 => f.first.set_coeffs(blood_dsp_core.biquad.FirstOrderCoeffs.allpass(sr, crossover_hz))
+        .Lr4 => f.second[0].set_coeffs(
+            blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(sr, crossover_hz, blood_dsp_core.biquad.BUTTERWORTH_Q),
+        )
+        .Lr8 => {
+            f.second[0].set_coeffs(
+                blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(sr, crossover_hz, butterworth_q(4u32, 0u64)),
+            )
+            f.second[1].set_coeffs(
+                blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(sr, crossover_hz, butterworth_q(4u32, 1u64)),
+            )
+        }
+    }
+}
+
+/// Clears the filter state.
+pub fn LinkwitzRileyAllpass.reset(mut f: LinkwitzRileyAllpass) {
+    f.first.reset()
+    f.second[0].reset()
+    f.second[1].reset()
+}
+
+/// Filters one sample.
+pub fn LinkwitzRileyAllpass.process(mut f: LinkwitzRileyAllpass, x: f64) -> f64 {
+    match f.order {
+        .Lr2 => f.first.process(x)
+        .Lr4 => f.second[0].process(x)
+        .Lr8 => {
+            let y = f.second[0].process(x)
+            f.second[1].process(y)
+        }
+    }
+}
+
+/// Three-band Linkwitz-Riley splitter, an example of phase compensation: the input is split at the
+/// lower crossover, the upper part again at the higher one, and the low band passes through the
+/// second split's `LinkwitzRileyAllpass`. `low + mid + high` has unit magnitude.
+pub struct ThreeBandSplit {
+    pub lower: LinkwitzRiley
+    pub upper: LinkwitzRiley
+    pub compensation: LinkwitzRileyAllpass
+}
+
+/// A splitter with crossovers at `low_hz` and `high_hz`. `high_hz` below `low_hz` is raised to it.
+pub fn ThreeBandSplit.new(
+    sample_rate: f64, order: LinkwitzRileyOrder, low_hz: f64, high_hz: f64,
+) -> ThreeBandSplit {
+    let hi = if high_hz > low_hz { high_hz } else { low_hz }
+    ThreeBandSplit {
+        lower: LinkwitzRiley.new(sample_rate, order, low_hz)
+        upper: LinkwitzRiley.new(sample_rate, order, hi)
+        compensation: LinkwitzRileyAllpass.new(sample_rate, order, hi)
+    }
+}
+
+/// Moves both crossovers and keeps the filter state.
+pub fn ThreeBandSplit.set_crossovers(mut f: ThreeBandSplit, low_hz: f64, high_hz: f64) {
+    let hi = if high_hz > low_hz { high_hz } else { low_hz }
+    f.lower.set_crossover(low_hz)
+    f.upper.set_crossover(hi)
+    f.compensation.set_crossover(hi)
+}
+
+/// Clears the filter state.
+pub fn ThreeBandSplit.reset(mut f: ThreeBandSplit) {
+    f.lower.reset()
+    f.upper.reset()
+    f.compensation.reset()
+}
+
+/// Splits one sample into `(low, mid, high)`.
+pub fn ThreeBandSplit.process(mut f: ThreeBandSplit, x: f64) -> (f64, f64, f64) {
+    let (lo, rest) = f.lower.process(x)
+    let (mid, hi) = f.upper.process(rest)
+    (f.compensation.process(lo), mid, hi)
+}
+
+// ============================================================================
+// Tilt and fixed slopes
+// ============================================================================
+
+/// First-order tilt around `pivot_hz`: `H(s) = (A s + 1)/(s + A)`, `A = 10^(gain_db/20)`, `s`
+/// normalised to the pivot, bilinear. `-gain_db` at DC, 0 dB at the pivot, `+gain_db` at Nyquist;
+/// a negative gain darkens. `gain_db` is clamped to +-48, `pivot_hz` to
+/// `1 Hz .. 0.4995 * sample_rate`. The slope stays below 6 dB/oct; use `SlopeFilter` for a
+/// straight line across the band.
+pub fn tilt(sample_rate: f64, pivot_hz: f64, gain_db: f64) -> blood_dsp_core.biquad.FirstOrderCoeffs {
+    let a = std.f64.pow(10.0, blood_dsp_core.biquad.clamp_gain_db(gain_db) / 20.0)
+    blood_dsp_core.biquad.FirstOrderCoeffs.bilinear(sample_rate, pivot_hz, 1.0, a, a, 1.0)
+}
+
+/// Slope of pink noise from white noise, in dB per octave (`|H| ~ f^-0.5`).
+pub const PINK_DB_PER_OCTAVE: f64 = -3.01029995663981195
+
+/// Approximates a constant dB-per-octave slope with first-order pole/zero pairs spaced two octaves
+/// apart (J. O. Smith and H. F. Smith, arXiv 1606.06154). For a falling slope
+/// `alpha = db_per_octave/6.0206`, section i has its pole at `p_i` and its zero at
+/// `p_i * 4^(-alpha)`, each prewarped on its own. Poles run down from `0.45 * sample_rate` until
+/// at or below 5.5 Hz. Zeros that would pass Nyquist stop at `0.48 * sample_rate`. A rising slope is the
+/// exact inverse of the falling one, so the two cancel.
+///
+/// Pink (-3.01 dB/oct) at 48 kHz: within +0.02/-0.62 dB of the ideal line from 20 Hz to 16 kHz, unity
+/// at the reference. The error is the sag in the top octave; it grows with the slope (about 4.3 dB
+/// at 16 kHz for 6 dB/oct) and shrinks at higher sample rates.
+pub struct SlopeFilter {
+    pub sample_rate: f64
+    pub sections: [blood_dsp_core.biquad.FirstOrder; 16]
+    pub section_count: u64
+}
+
+/// A slope filter; parameters as in `set_slope`.
+pub fn SlopeFilter.new(sample_rate: f64, db_per_octave: f64, reference_hz: f64) -> SlopeFilter {
+    let f = SlopeFilter {
+        sample_rate: blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+        sections: [blood_dsp_core.biquad.FirstOrder.new(blood_dsp_core.biquad.FirstOrderCoeffs.identity()); 16]
+        section_count: 0u64
+    }
+    f.set_slope(db_per_octave, reference_hz)
+    f
+}
+
+/// Sets the slope in dB per octave (clamped to +-6.0206, NaN becomes 0) and the frequency with
+/// unity gain in Hz. Keeps the filter state.
+pub fn SlopeFilter.set_slope(mut f: SlopeFilter, db_per_octave: f64, reference_hz: f64) {
+    let sr = f.sample_rate
+    let slope = if db_per_octave == db_per_octave { db_per_octave } else { 0.0 }
+    let alpha = blood_dsp_core.math.clamp_f64(slope / 6.02059991327962390, -1.0, 1.0)
+    let ratio = std.f64.pow(4.0, std.f64.abs(alpha))
+    let ref_hz = blood_dsp_core.biquad.clamp_design_hz(reference_hz, sr)
+    let pole = 0.45 * sr
+    let i = 0u64
+    let more = true
+    while more && i < 16u64 {
+        let z = std.f64.min(pole * ratio, 0.48 * sr)
+        let pt = std.f64.tan(PI * pole / sr)
+        let zt = std.f64.tan(PI * z / sr)
+        // (s + zt)/(s + pt) in the prewarped s-plane.
+        let n = 1.0 / (1.0 + pt)
+        let fall = blood_dsp_core.biquad.FirstOrderCoeffs {
+            b0: (1.0 + zt) * n, b1: (zt - 1.0) * n, a1: (pt - 1.0) * n
+        }
+        let c = if alpha > 0.0 { fall.inverse() } else { fall }
+        f.sections[i].set_coeffs(c.scaled(1.0 / c.magnitude(ref_hz, sr)))
+        more = pole > 5.5
+        pole = pole * 0.25
+        i = i + 1u64
+    }
+    f.section_count = i
+}
+
+/// Clears the filter state.
+pub fn SlopeFilter.reset(mut f: SlopeFilter) {
+    let i = 0u64
+    while i < 16u64 {
+        f.sections[i].reset()
+        i = i + 1u64
+    }
+}
+
+/// Filters one sample.
+pub fn SlopeFilter.process(mut f: SlopeFilter, x: f64) -> f64 {
+    let y = x
+    let i = 0u64
+    while i < f.section_count {
+        y = f.sections[i].process(y)
+        i = i + 1u64
+    }
+    y
+}
+
+/// Linear magnitude at `freq_hz`.
+pub fn SlopeFilter.magnitude(f: SlopeFilter, freq_hz: f64) -> f64 {
+    let m = 1.0
+    let i = 0u64
+    while i < f.section_count {
+        m = m * f.sections[i].c.magnitude(freq_hz, f.sample_rate)
+        i = i + 1u64
+    }
+    m
+}
+
+/// Magnitude in dB at `freq_hz`.
+pub fn SlopeFilter.magnitude_db(f: SlopeFilter, freq_hz: f64) -> f64 {
+    blood_dsp_core.biquad.magnitude_to_db(f.magnitude(freq_hz))
+}
