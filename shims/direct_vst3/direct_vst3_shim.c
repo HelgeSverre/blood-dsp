@@ -226,6 +226,44 @@ static const blood_tuid kIMidiMappingIID            = BLOOD_UID(0xDF0FF9F7u, 0x4
 #define VST3_CC_PARAM_COUNT (16u * VST3_CC_PER_CHANNEL)
 #define VST3_CC_PARAM_BASE  0x4D430000u /* "MC": far from any plugin parameter id, below 2^31 */
 
+/* Program change is the one channel message VST3 gives no controller number a host must honour:
+ * the format's own route is a program selector parameter (`kIsProgramChange`) on a unit, with the
+ * unit found by bus and channel (`IUnitInfo::getUnitByBus`). A note effect therefore describes one
+ * unit per MIDI channel, each with the 128-entry program list, and flags that channel's program
+ * parameter. Hosts that follow `IMidiMapping` controller 130 reach the same parameter. */
+static const blood_tuid kIUnitInfoIID = BLOOD_UID(0x3D4BD6B5u, 0x913A4FD2u, 0xA886E768u, 0xA5EB92C1u);
+#define VST3_PROGRAM_LIST_ID 1
+#define VST3_PARAM_IS_PROGRAM_CHANGE (1 << 15)
+
+typedef struct BloodUnitInfo {
+    int32_t      id;
+    int32_t      parentUnitId;
+    blood_char16 name[128];
+    int32_t      programListId;
+} BloodUnitInfo;
+
+typedef struct BloodProgramListInfo {
+    int32_t      id;
+    blood_char16 name[128];
+    int32_t      programCount;
+} BloodProgramListInfo;
+
+typedef struct BloodIUnitInfoVtbl {
+    BloodFUnknownVtbl base;
+    int32_t       (BLOOD_VST3_API *getUnitCount)(void *self);
+    blood_tresult (BLOOD_VST3_API *getUnitInfo)(void *self, int32_t unitIndex, BloodUnitInfo *info);
+    int32_t       (BLOOD_VST3_API *getProgramListCount)(void *self);
+    blood_tresult (BLOOD_VST3_API *getProgramListInfo)(void *self, int32_t listIndex, BloodProgramListInfo *info);
+    blood_tresult (BLOOD_VST3_API *getProgramName)(void *self, int32_t listId, int32_t programIndex, blood_char16 *name);
+    blood_tresult (BLOOD_VST3_API *getProgramInfo)(void *self, int32_t listId, int32_t programIndex, const char *attributeId, blood_char16 *value);
+    blood_tresult (BLOOD_VST3_API *hasProgramPitchNames)(void *self, int32_t listId, int32_t programIndex);
+    blood_tresult (BLOOD_VST3_API *getProgramPitchName)(void *self, int32_t listId, int32_t programIndex, int16_t midiPitch, blood_char16 *name);
+    int32_t       (BLOOD_VST3_API *getSelectedUnit)(void *self);
+    blood_tresult (BLOOD_VST3_API *selectUnit)(void *self, int32_t unitId);
+    blood_tresult (BLOOD_VST3_API *getUnitByBus)(void *self, int32_t type, int32_t dir, int32_t busIndex, int32_t channel, int32_t *unitId);
+    blood_tresult (BLOOD_VST3_API *setUnitProgramData)(void *self, int32_t listOrUnitId, int32_t programIndex, void *data);
+} BloodIUnitInfoVtbl;
+
 typedef struct BloodIMidiMappingVtbl {
     BloodFUnknownVtbl base;
     blood_tresult (BLOOD_VST3_API *getMidiControllerAssignment)(
@@ -342,6 +380,7 @@ typedef struct BloodDirectVst3 {
     const void                                 *ctrl_vtbl;
     const BloodIMidiMapping2Vtbl               *midi2_vtbl;
     const BloodIMidiMappingVtbl                *midi1_vtbl;
+    const BloodIUnitInfoVtbl                   *unit_vtbl;
     /* Last value of each MIDI controller parameter (see VST3_CC_PARAM_COUNT), stored atomically as
      * IEEE-754 float32 bits, or NULL. */
     blood_vst3_u32_t                           *cc_norm;
@@ -408,6 +447,7 @@ static BloodDirectVst3 *from_ctxreq(void *p) { return (BloodDirectVst3 *)((uint8
 static BloodDirectVst3 *from_ctrl(void *p)   { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, ctrl_vtbl)); }
 static BloodDirectVst3 *from_midi2(void *p)  { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, midi2_vtbl)); }
 static BloodDirectVst3 *from_midi1(void *p)  { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, midi1_vtbl)); }
+static BloodDirectVst3 *from_unit(void *p)   { return (BloodDirectVst3 *)((uint8_t *)p - offsetof(BloodDirectVst3, unit_vtbl)); }
 
 static bool vst3_midi_cc_in(const BloodPluginProfile *pr) {
     return pr->in_bus_count == 0u && pr->out_bus_count == 0u && pr->has_note_in && pr->has_note_out;
@@ -639,6 +679,9 @@ static blood_tresult BLOOD_VST3_API inst_qi(BloodDirectVst3 *d, const blood_tuid
     }
     if (d->cc_norm && tuid_eq(iid, kIMidiMappingIID)) {
         *obj = &d->midi1_vtbl; inst_add_ref(d); return BLOOD_K_OK;
+    }
+    if (d->cc_norm && tuid_eq(iid, kIUnitInfoIID)) {
+        *obj = &d->unit_vtbl; inst_add_ref(d); return BLOOD_K_OK;
     }
     *obj = NULL;
     return BLOOD_K_NO_INTERFACE;
@@ -1797,6 +1840,11 @@ static blood_tresult BLOOD_VST3_API ctrl_pinfo(void *s, int32_t idx, BloodParame
         ascii_to_utf16(info->shortTitle, 128, name);
         info->stepCount = (ctl == 129u) ? 16383 : 127;
         info->defaultNormalizedValue = (ctl == 129u) ? 0.5 : 0.0;
+        if (ctl == 130u) {
+            /* The program selector of this channel's unit. */
+            info->unitId = (int32_t)(k / VST3_CC_PER_CHANNEL) + 1;
+            info->flags = VST3_PARAM_IS_PROGRAM_CHANGE;
+        }
         return BLOOD_K_OK;
     }
     if ((uint32_t)idx >= d->profile->param_count) return BLOOD_K_INVALID_ARG;
@@ -2058,6 +2106,83 @@ static const BloodIMidiMappingVtbl kMidi1Vtbl = {
     m1_assignment
 };
 
+/* --- `IUnitInfo`: one unit per MIDI channel, so a host can send that channel's program change --- */
+static blood_tresult BLOOD_VST3_API un_qi(void *s, const blood_tuid iid, void **o) { return inst_qi(from_unit(s), iid, o); }
+static uint32_t      BLOOD_VST3_API un_ar(void *s) { return inst_add_ref(from_unit(s)); }
+static uint32_t      BLOOD_VST3_API un_rl(void *s) { return inst_release(from_unit(s)); }
+
+static int32_t BLOOD_VST3_API un_unit_count(void *s) { (void)s; return 17; } /* the root and 16 channels */
+static blood_tresult BLOOD_VST3_API un_unit_info(void *s, int32_t idx, BloodUnitInfo *info) {
+    BloodDirectVst3 *d = from_unit(s);
+    if (!info || idx < 0 || idx > 16) return BLOOD_K_INVALID_ARG;
+    memset(info, 0, sizeof(*info));
+    info->id = idx;
+    if (idx == 0) {
+        info->parentUnitId = -1;  /* kNoParentUnitId */
+        info->programListId = -1; /* kNoProgramListId */
+        ascii_to_utf16(info->name, 128, d->profile->name ? d->profile->name : "Root");
+    } else {
+        char name[24];
+        snprintf(name, sizeof(name), "MIDI Channel %d", (int)idx);
+        info->parentUnitId = 0;
+        info->programListId = VST3_PROGRAM_LIST_ID;
+        ascii_to_utf16(info->name, 128, name);
+    }
+    return BLOOD_K_OK;
+}
+static int32_t BLOOD_VST3_API un_list_count(void *s) { (void)s; return 1; }
+static blood_tresult BLOOD_VST3_API un_list_info(void *s, int32_t idx, BloodProgramListInfo *info) {
+    (void)s;
+    if (!info || idx != 0) return BLOOD_K_INVALID_ARG;
+    memset(info, 0, sizeof(*info));
+    info->id = VST3_PROGRAM_LIST_ID;
+    info->programCount = 128;
+    ascii_to_utf16(info->name, 128, "MIDI Programs");
+    return BLOOD_K_OK;
+}
+static blood_tresult BLOOD_VST3_API un_program_name(void *s, int32_t list, int32_t program, blood_char16 *name) {
+    (void)s;
+    if (!name || list != VST3_PROGRAM_LIST_ID || program < 0 || program > 127) return BLOOD_K_INVALID_ARG;
+    char text[16];
+    snprintf(text, sizeof(text), "Program %d", (int)program + 1);
+    ascii_to_utf16(name, 128, text);
+    return BLOOD_K_OK;
+}
+static blood_tresult BLOOD_VST3_API un_program_info(void *s, int32_t list, int32_t program, const char *attr, blood_char16 *value) {
+    (void)s; (void)list; (void)program; (void)attr; (void)value;
+    return BLOOD_K_FALSE;
+}
+static blood_tresult BLOOD_VST3_API un_has_pitch_names(void *s, int32_t list, int32_t program) {
+    (void)s; (void)list; (void)program;
+    return BLOOD_K_FALSE;
+}
+static blood_tresult BLOOD_VST3_API un_pitch_name(void *s, int32_t list, int32_t program, int16_t pitch, blood_char16 *name) {
+    (void)s; (void)list; (void)program; (void)pitch; (void)name;
+    return BLOOD_K_FALSE;
+}
+static int32_t BLOOD_VST3_API un_selected(void *s) { (void)s; return 0; }
+static blood_tresult BLOOD_VST3_API un_select(void *s, int32_t unit) {
+    (void)s;
+    return (unit >= 0 && unit <= 16) ? BLOOD_K_OK : BLOOD_K_INVALID_ARG;
+}
+static blood_tresult BLOOD_VST3_API un_by_bus(void *s, int32_t type, int32_t dir, int32_t bus, int32_t channel, int32_t *unit) {
+    (void)s;
+    /* The event input (media type 1, direction 0), one unit per channel. */
+    if (!unit || type != 1 || dir != 0 || bus != 0 || channel < 0 || channel > 15) return BLOOD_K_FALSE;
+    *unit = channel + 1;
+    return BLOOD_K_OK;
+}
+static blood_tresult BLOOD_VST3_API un_set_program_data(void *s, int32_t id, int32_t program, void *data) {
+    (void)s; (void)id; (void)program; (void)data;
+    return BLOOD_K_NOT_IMPL;
+}
+
+static const BloodIUnitInfoVtbl kUnitVtbl = {
+    { un_qi, un_ar, un_rl },
+    un_unit_count, un_unit_info, un_list_count, un_list_info, un_program_name, un_program_info,
+    un_has_pitch_names, un_pitch_name, un_selected, un_select, un_by_bus, un_set_program_data
+};
+
 static const BloodIMidiMapping2Vtbl kMidi2Vtbl = {
     { m2_qi, m2_ar, m2_rl },
     m2_num_midi2,
@@ -2169,6 +2294,7 @@ static blood_tresult BLOOD_VST3_API fac_create(void *s, const char *cid, const c
     d->ctrl_vtbl    = &kCtrlVtbl;
     d->midi2_vtbl   = &kMidi2Vtbl;
     d->midi1_vtbl   = &kMidi1Vtbl;
+    d->unit_vtbl    = &kUnitVtbl;
     d->ref_count    = 1u;
     d->plugin_index = found;
     d->profile      = &kBloodPlugins[found];

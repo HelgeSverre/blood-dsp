@@ -25,6 +25,27 @@ typedef struct IMidiMappingVtbl {
 } IMidiMappingVtbl;
 typedef struct { const IMidiMappingVtbl *v; } IMidiMapping;
 
+/* IUnitInfo (ivstunits.h), as far as a host needs it to send a program change. */
+static const blood_tuid kIUnitInfoIID = UID(0x3D4BD6B5u, 0x913A4FD2u, 0xA886E768u, 0xA5EB92C1u);
+typedef struct { int32_t id; int32_t parentUnitId; blood_char16 name[128]; int32_t programListId; } UnitInfo;
+typedef struct { int32_t id; blood_char16 name[128]; int32_t programCount; } ProgramListInfo;
+typedef struct IUnitInfoVtbl {
+    BloodFUnknownVtbl base;
+    int32_t       (BLOOD_VST3_API *getUnitCount)(void *self);
+    blood_tresult (BLOOD_VST3_API *getUnitInfo)(void *self, int32_t idx, UnitInfo *info);
+    int32_t       (BLOOD_VST3_API *getProgramListCount)(void *self);
+    blood_tresult (BLOOD_VST3_API *getProgramListInfo)(void *self, int32_t idx, ProgramListInfo *info);
+    blood_tresult (BLOOD_VST3_API *getProgramName)(void *self, int32_t list, int32_t program, blood_char16 *name);
+    blood_tresult (BLOOD_VST3_API *getProgramInfo)(void *self, int32_t list, int32_t program, const char *attr, blood_char16 *value);
+    blood_tresult (BLOOD_VST3_API *hasProgramPitchNames)(void *self, int32_t list, int32_t program);
+    blood_tresult (BLOOD_VST3_API *getProgramPitchName)(void *self, int32_t list, int32_t program, int16_t pitch, blood_char16 *name);
+    int32_t       (BLOOD_VST3_API *getSelectedUnit)(void *self);
+    blood_tresult (BLOOD_VST3_API *selectUnit)(void *self, int32_t unit);
+    blood_tresult (BLOOD_VST3_API *getUnitByBus)(void *self, int32_t type, int32_t dir, int32_t bus, int32_t channel, int32_t *unit);
+    blood_tresult (BLOOD_VST3_API *setUnitProgramData)(void *self, int32_t id, int32_t program, void *data);
+} IUnitInfoVtbl;
+typedef struct { const IUnitInfoVtbl *v; } IUnitInfo;
+
 static int g_fail = 0;
 static void check(bool ok, const char *what) {
     printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
@@ -187,6 +208,51 @@ int main(int argc, char **argv) {
     queue_cc(map, 6, 129, 21, 0.5);                 /* E6 00 40: the centred wheel */
     if (!wrapper) queue_cc(map, 5, 130, 17, 11.0 / 127.0); /* C5 0B */
 
+    /* The format's own route for a program change: the unit of the event bus and channel, then
+     * that unit's program selector parameter. */
+    uint32_t unit_program_id = 0u;
+    if (!wrapper) {
+        IUnitInfo *units = NULL;
+        comp->v->base.queryInterface(comp, kIUnitInfoIID, (void **)&units);
+        check(units != NULL, "IUnitInfo is offered");
+        if (units) {
+            UnitInfo root, ch9;
+            ProgramListInfo list;
+            int32_t unit = -1;
+            check(units->v->getUnitCount(units) == 17, "17 units: the root and one per MIDI channel");
+            check(units->v->getUnitInfo(units, 0, &root) == BLOOD_K_OK && root.id == 0 && root.programListId == -1,
+                  "the root unit has id 0 and no program list");
+            check(units->v->getUnitByBus(units, 1, 0, 0, 8, &unit) == BLOOD_K_OK && unit == 9,
+                  "the event input's channel 9 belongs to unit 9");
+            check(units->v->getUnitInfo(units, 9, &ch9) == BLOOD_K_OK && ch9.id == 9 && ch9.parentUnitId == 0
+                  && units->v->getProgramListCount(units) == 1
+                  && units->v->getProgramListInfo(units, 0, &list) == BLOOD_K_OK
+                  && list.id == ch9.programListId && list.programCount == 128,
+                  "that unit uses the one program list, with 128 programs");
+            int selectors = 0;
+            int32_t n_params = ctrl->v->getParameterCount(ctrl);
+            for (int32_t i = 0; i < n_params; ++i) {
+                BloodParameterInfo pi;
+                if (ctrl->v->getParameterInfo(ctrl, i, &pi) != BLOOD_K_OK) continue;
+                if ((pi.flags & (1 << 15)) == 0) continue; /* kIsProgramChange */
+                selectors++;
+                if (pi.unitId == unit) unit_program_id = pi.id;
+            }
+            uint32_t mapped = 0u;
+            check(selectors == 16, "16 program selector parameters, one per channel unit");
+            check(unit_program_id != 0u && map->v->getMidiControllerAssignment(map, 0, 8, 130, &mapped) == BLOOD_K_OK
+                  && mapped == unit_program_id, "the selector of unit 9 is the parameter controller 130 of channel 9 maps to");
+            units->v->base.release(units);
+        }
+        if (unit_program_id != 0u && g_n_queues < MAX_Q) {
+            Queue *q = &g_queues[g_n_queues++];
+            q->iface.vtbl = &k_queue_vtbl;
+            q->id = unit_program_id;
+            q->offset = 23;
+            q->value = 42.0 / 127.0; /* C8 2A */
+        }
+    }
+
     float out_l[512], out_r[512];
     for (int i = 0; i < 512; ++i) { out_l[i] = 1.0f; out_r[i] = -1.0f; }
     float *out_ch[2] = { out_l, out_r };
@@ -222,7 +288,7 @@ int main(int argc, char **argv) {
     }
     printf("\n");
     if (wrapper) check(g_n_out == 8, "eight messages in, eight out");
-    else check(g_n_out == 9, "nine messages in, nine out");
+    else check(g_n_out == 10, "ten messages in, ten out");
     bool sorted = true;
     for (int i = 1; i < g_n_out; ++i) sorted = sorted && g_out[i - 1].sampleOffset <= g_out[i].sampleOffset;
     check(sorted, "output events are in time order");
@@ -250,6 +316,7 @@ int main(int argc, char **argv) {
         printf("SKIP  program change: the wrapper's VST3 has no IMidiMapping entry for it\n");
     } else {
         check(out_has_cc(17, 130, 5, 11, 0), "program change on channel 6 comes back as C5 0B at offset 17");
+        check(out_has_cc(23, 130, 8, 42, 0), "a program change sent to unit 9's selector comes back as C8 2A at offset 23");
         check(fabs(ctrl->v->getParamNormalized(ctrl, id_a) - 91.0 / 127.0) < 1.0e-6,
               "the controller parameter reads back the last value");
     }
