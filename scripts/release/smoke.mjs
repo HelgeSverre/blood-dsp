@@ -47,8 +47,15 @@ try {
   );
   if (assets)
     assert(readFileSync(cli).equals(readFileSync(resolve("build/bin", win ? "blood-dsp.exe" : "blood-dsp"))));
-  run(shell, ...args);
-  check();
+  // The installers' default moves to the next version in the commit that prepares it. Until that
+  // version is published, a run against the public release cannot install the default.
+  const fallback = readFileSync(resolve("scripts/install.sh"), "utf8").match(/BLOOD_DSP_REF:-(v[\d.]+)\}/)?.[1];
+  if (assets || fallback === tag) {
+    run(shell, ...args);
+    check();
+  } else {
+    console.log("Skipped the default install: the installers default to " + fallback + ", checked here is " + tag);
+  }
   if (assets) {
     const bad = join(cwd, "damaged");
     mkdirSync(bad);
