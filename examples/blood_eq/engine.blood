@@ -1,0 +1,636 @@
+namespace blood_eq.engine
+
+// The audio side: 24 bands over one stereo pair, in f64, with no allocation, lock or log.
+//
+// Work is split in two. Every 16 samples `control` moves each live band's settings towards their
+// targets, runs the dynamics, and designs the filter it should have 16 samples later. Every
+// sample `tick` runs the filters while their coefficients slide to that design, so nothing steps.
+// A band that is off and has faded out is on no list and costs nothing.
+
+pub const CTL: u64 = 16u64
+pub const CURVE_POINTS: u64 = 32u64
+pub const NO_BAND: u32 = 24u32
+const BAND_N: u64 = 24u64
+
+/// A band's filter memory for one channel: two past samples at the input of each section and at
+/// the output of the last.
+@derive(Copy)
+pub struct Memory {
+    pub z1: [f64; 9]
+    pub z2: [f64; 9]
+}
+
+pub fn Memory.new() -> Memory { Memory { z1: [0.0; 9], z2: [0.0; 9] } }
+
+@derive(Copy)
+pub struct Band {
+    // What the parameters ask for.
+    pub on: bool
+    pub shape: u32
+    pub slope: u32
+    pub place: u32
+    pub freq: f64       // position 0..1
+    pub gain: f64
+    pub q: f64          // position 0..1
+    pub dyn_on: bool
+    pub range: f64
+    pub auto_thr: bool
+    pub threshold: f64
+    pub k_att: f64
+    pub k_rel: f64
+    pub detector: u32
+    // What is running now.
+    pub live: bool
+    pub r_shape: u32
+    pub r_slope: u32
+    pub r_place: u32
+    pub s_freq: f64
+    pub s_gain: f64
+    pub s_q: f64
+    pub n: u64
+    pub c: [blood_eq.design.Section; 8]
+    pub step: [blood_eq.design.Section; 8]
+    pub goal: [blood_eq.design.Section; 8]
+    pub sliding: bool
+    pub made_gain: f64  // the gain `goal` was designed for
+    pub wet: f64
+    pub wet_to: f64
+    pub ml: Memory
+    pub mr: Memory
+    // Dynamics.
+    pub det: blood_eq.design.Design
+    pub dl: Memory
+    pub dr: Memory
+    pub env: f64
+    pub amount: f64
+    pub average: f64
+    pub average_n: f64
+    pub thr_now: f64
+}
+
+pub fn Band.new() -> Band {
+    let u = blood_eq.design.Section.unit()
+    Band {
+        on: false, shape: 2u32, slope: 1u32, place: 0u32, freq: 0.5, gain: 0.0, q: 0.5
+        dyn_on: false, range: 0.0, auto_thr: true, threshold: -24.0, k_att: 0.1, k_rel: 0.01, detector: 0u32
+        live: false, r_shape: 2u32, r_slope: 1u32, r_place: 0u32, s_freq: 0.5, s_gain: 0.0, s_q: 0.5
+        n: 0u64, c: [u; 8], step: [u; 8], goal: [u; 8], sliding: false, made_gain: 0.0
+        wet: 0.0, wet_to: 0.0, ml: Memory.new(), mr: Memory.new()
+        det: blood_eq.design.Design.empty(), dl: Memory.new(), dr: Memory.new()
+        env: 0.0, amount: 0.0, average: -24.0, average_n: 0.0, thr_now: -24.0
+    }
+}
+
+/// What the editor shows about the dynamics.
+@derive(Copy)
+pub struct Live {
+    /// The gain change in use, in dB, on top of the band's own gain.
+    pub move_db: [f32; 24]
+    /// The threshold in use.
+    pub thr_db: [f32; 24]
+}
+
+pub fn Live.new() -> Live { Live { move_db: [0.0f32; 24], thr_db: [-24.0f32; 24] } }
+
+pub struct Engine {
+    pub sr: f64
+    pub bands: Vec<Band>
+    pub fresh: bool
+    pub clock: u64
+    pub k_move: f64
+    pub wet_step: f64
+    pub k_env: f64
+    pub k_slow: f64
+    pub dt: f64
+    // Live bands in processing order: left/right stage, then mid/side stage, then detectors.
+    pub lr: [u64; 24]
+    pub n_lr: u64
+    pub ms: [u64; 24]
+    pub n_ms: u64
+    pub dy: [u64; 24]
+    pub n_dy: u64
+    // Output.
+    pub out_db: f64
+    pub scale: f64
+    pub auto_on: bool
+    pub g_db: f64
+    pub g: f64
+    pub g_step: f64
+    pub g_goal: f64
+    pub bypass: bool
+    pub dry: f64
+    pub dry_step: f64
+    // Auto gain: each band's power response at a few frequencies, refreshed one band at a time.
+    pub power: Vec<[f64; 32]>
+    pub power_old: [bool; 24]
+    pub auto_db: f64
+    pub auto_old: bool
+    pub phis: [f64; 32]
+    // Solo.
+    pub solo_ask: u32
+    pub solo: u32
+    pub solo_wet: f64
+    pub solo_place: u32
+    pub solo_d: blood_eq.design.Design
+    pub sl: Memory
+    pub srr: Memory
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        sr: 48000.0, bands: Vec.filled<Band>(BAND_N, Band.new()), fresh: true, clock: 0u64
+        k_move: 0.1, wet_step: 0.01, k_env: 0.99, k_slow: 0.001, dt: 0.001
+        lr: [0u64; 24], n_lr: 0u64, ms: [0u64; 24], n_ms: 0u64, dy: [0u64; 24], n_dy: 0u64
+        out_db: 0.0, scale: 1.0, auto_on: false, g_db: 0.0, g: 1.0, g_step: 0.0, g_goal: 1.0
+        bypass: false, dry: 0.0, dry_step: 0.01
+        power: Vec.filled<[f64; 32]>(BAND_N, [1.0; 32]), power_old: [true; 24], auto_db: 0.0, auto_old: true, phis: [0.0; 32]
+        solo_ask: NO_BAND, solo: NO_BAND, solo_wet: 0.0, solo_place: 0u32, solo_d: blood_eq.design.Design.empty()
+        sl: Memory.new(), srr: Memory.new()
+    }
+}
+
+/// An engine without its tables, for a slot whose real engine has been moved out.
+pub fn Engine.hollow() -> Engine {
+    let e = Engine.new()
+    e.bands = Vec.new<Band>()
+    e.power = Vec.new<[f64; 32]>()
+    e
+}
+
+priv fn lag(seconds: f64, rate: f64) -> f64 { 1.0 - std.f64.exp(-1.0 / (seconds * rate)) }
+
+/// The frequency of auto gain's point `i`: even steps per octave from 30 Hz to 15 kHz, which is
+/// where pink noise, and most music, has its power.
+pub fn auto_point_hz(i: u64) -> f64 {
+    30.0 * std.f64.exp(i.to_f64() / 31.0 * 6.214608098422191)
+}
+
+pub fn Engine.prepare(mut e: Engine, sample_rate: f64) {
+    e.sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let rate = e.sr / CTL.to_f64()
+    e.dt = 1.0 / rate
+    e.k_move = lag(0.006, rate)
+    e.wet_step = 1.0 / (0.005 * e.sr)
+    e.dry_step = 1.0 / (0.01 * e.sr)
+    e.k_env = std.f64.exp(-1.0 / (0.02 * e.sr))
+    e.k_slow = lag(3.0, rate)
+    let i = 0u64
+    while i < CURVE_POINTS {
+        let hz = auto_point_hz(i)
+        e.phis[i] = blood_eq.design.phi_of(if hz > e.sr * 0.49 { e.sr * 0.49 } else { hz }, e.sr)
+        i = i + 1u64
+    }
+    e.reset()
+}
+
+/// Clears every memory. The next sample starts from the parameters as they are, without a fade.
+pub fn Engine.reset(mut e: Engine) {
+    e.fresh = true
+    e.clock = 0u64
+    let i = 0u64
+    while i < e.bands.len() {
+        e.bands[i].clear()
+        e.power_old[i] = true
+        i = i + 1u64
+    }
+    e.auto_old = true
+    e.sl = Memory.new()
+    e.srr = Memory.new()
+}
+
+priv fn Band.clear(mut b: Band) {
+    b.ml = Memory.new()
+    b.mr = Memory.new()
+    b.dl = Memory.new()
+    b.dr = Memory.new()
+    b.env = 0.0
+    b.amount = 0.0
+    b.average = b.threshold
+    b.average_n = 0.0
+}
+
+pub fn Engine.set_param(mut e: Engine, id: u32, plain: f64) {
+    if plain != plain || e.bands.len() == 0u64 { return }
+    let d = blood_eq.params.def_of(id)
+    let v = blood_dsp_core.math.clamp_f64(plain, d.min, d.max)
+    if d.stepped() { v = std.f64.round(v) }
+    if id == blood_eq.params.OUTPUT { e.out_db = v; return }
+    if id == blood_eq.params.GAIN_SCALE {
+        e.scale = v * 0.01
+        e.power_old = [true; 24]
+        return
+    }
+    if id == blood_eq.params.AUTO_GAIN { e.auto_on = v >= 0.5; return }
+    if id == blood_eq.params.BYPASS { e.bypass = v >= 0.5; return }
+    let bi = blood_eq.params.band_of(id).to_u64()
+    if bi >= BAND_N { return }
+    let f = blood_eq.params.field_of(id)
+    let rate = e.sr / CTL.to_f64()
+    if f == blood_eq.params.ON { e.bands[bi].on = v >= 0.5 }
+    else if f == blood_eq.params.SHAPE { e.bands[bi].shape = v.to_u32() }
+    else if f == blood_eq.params.FREQ { e.bands[bi].freq = v }
+    else if f == blood_eq.params.GAIN { e.bands[bi].gain = v }
+    else if f == blood_eq.params.Q { e.bands[bi].q = v }
+    else if f == blood_eq.params.SLOPE { e.bands[bi].slope = v.to_u32() }
+    else if f == blood_eq.params.PLACE { e.bands[bi].place = v.to_u32() }
+    else if f == blood_eq.params.DYN { e.bands[bi].dyn_on = v >= 0.5 }
+    else if f == blood_eq.params.RANGE { e.bands[bi].range = v }
+    else if f == blood_eq.params.AUTO_THR { e.bands[bi].auto_thr = v >= 0.5; e.bands[bi].average_n = 0.0 }
+    else if f == blood_eq.params.THRESHOLD { e.bands[bi].threshold = v }
+    else if f == blood_eq.params.ATTACK { e.bands[bi].k_att = lag(blood_eq.params.to_shown(id, v) * 0.001, rate) }
+    else if f == blood_eq.params.RELEASE { e.bands[bi].k_rel = lag(blood_eq.params.to_shown(id, v) * 0.001, rate) }
+    else { e.bands[bi].detector = v.to_u32() }
+    if f <= blood_eq.params.PLACE { e.power_old[bi] = true }
+}
+
+// ============================================================================
+// Control: every 16 samples
+// ============================================================================
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    d < eps && d > -eps
+}
+
+/// How far into its range a dynamic band is for a level `over` dB above the threshold: nothing
+/// below, all of it from about 12 dB above, with a 6 dB knee at the start.
+pub fn amount_of(over: f64) -> f64 {
+    let soft = if over <= -3.0 { 0.0 } else if over >= 3.0 { over } else { (over + 3.0) * (over + 3.0) / 12.0 }
+    if soft >= 12.0 { 1.0 } else { soft / 12.0 }
+}
+
+priv fn blend(a: blood_eq.design.Section, b: blood_eq.design.Section, k: f64) -> blood_eq.design.Section {
+    blood_eq.design.Section {
+        b0: (b.b0 - a.b0) * k, b1: (b.b1 - a.b1) * k, b2: (b.b2 - a.b2) * k
+        a1: (b.a1 - a.a1) * k, a2: (b.a2 - a.a2) * k
+    }
+}
+
+priv fn Memory.flush(mut m: Memory, n: u64) {
+    let i = 0u64
+    while i <= n {
+        if near(m.z1[i], 0.0, 1.0e-30) { m.z1[i] = 0.0 }
+        if near(m.z2[i], 0.0, 1.0e-30) { m.z2[i] = 0.0 }
+        i = i + 1u64
+    }
+}
+
+/// Takes over the settings that cannot slide (shape, slope, placement) and starts from the
+/// targets, with empty memories. Only called while the band is silent.
+priv fn Band.adopt(mut b: Band) {
+    b.r_shape = b.shape
+    b.r_slope = b.slope
+    b.r_place = b.place
+    b.s_freq = b.freq
+    b.s_gain = b.gain
+    b.s_q = b.q
+    b.clear()
+}
+
+priv fn Band.control(mut b: Band, sr: f64, scale: f64, k_move: f64, k_slow: f64, snap: bool) {
+    if b.sliding {
+        b.c = b.goal
+        b.sliding = false
+    }
+    let same = b.shape == b.r_shape && b.slope == b.r_slope && b.place == b.r_place
+    let remake = false
+    if !b.live || (b.wet == 0.0 && !same) || snap {
+        b.adopt()
+        b.live = true
+        same = true
+        remake = true
+    }
+    b.wet_to = if b.on && same { 1.0 } else { 0.0 }
+    if snap { b.wet = b.wet_to }
+
+    // Settings on their way to their targets, in octaves and dB so that they move evenly.
+    let moved = remake
+    if b.s_freq != b.freq {
+        b.s_freq = if near(b.s_freq, b.freq, 2.0e-6) { b.freq } else { b.s_freq + k_move * (b.freq - b.s_freq) }
+        moved = true
+    }
+    if b.s_q != b.q {
+        b.s_q = if near(b.s_q, b.q, 2.0e-5) { b.q } else { b.s_q + k_move * (b.q - b.s_q) }
+        moved = true
+    }
+    if b.s_gain != b.gain {
+        b.s_gain = if near(b.s_gain, b.gain, 0.0005) { b.gain } else { b.s_gain + k_move * (b.gain - b.s_gain) }
+    }
+    let hz = blood_eq.params.freq_at(b.s_freq)
+    let q = blood_eq.params.q_at(b.s_q)
+
+    // Dynamics: level, threshold, amount.
+    if b.dyn_on && blood_eq.design.can_move(b.r_shape) {
+        if moved || b.det.n == 0u64 { b.det = blood_eq.design.region_of(b.r_shape, hz, q, 1u32, sr) }
+        let level = if b.env > 0.000001 { 20.0 * std.f64.log10(b.env) } else { -120.0 }
+        if b.auto_thr {
+            // The average of what is heard: fast at first, then slow, and frozen in silence.
+            if level > -70.0 {
+                b.average_n = b.average_n + 1.0
+                let k = 1.0 / b.average_n
+                if k < k_slow { k = k_slow }
+                b.average = b.average + k * (level - b.average)
+            }
+            b.thr_now = b.average
+        } else {
+            b.thr_now = b.threshold
+        }
+        let want = amount_of(level - b.thr_now)
+        b.amount = b.amount + (if want > b.amount { b.k_att } else { b.k_rel }) * (want - b.amount)
+        if b.amount < 1.0e-6 { b.amount = 0.0 }
+    } else {
+        b.amount = if b.amount < 1.0e-4 { 0.0 } else { b.amount * (1.0 - k_move) }
+        b.thr_now = b.threshold
+    }
+
+    let g = (b.s_gain + b.amount * b.range) * scale
+    if moved || !near(g, b.made_gain, 1.0e-7) {
+        let d = blood_eq.design.design(b.r_shape, hz, g, q, b.r_slope, sr)
+        b.goal = d.s
+        b.made_gain = g
+        if remake || b.n != d.n {
+            b.c = d.s
+            b.n = d.n
+        } else {
+            let i = 0u64
+            while i < d.n {
+                b.step[i] = blend(b.c[i], b.goal[i], 0.0625)
+                i = i + 1u64
+            }
+            b.sliding = true
+        }
+    }
+    b.ml.flush(b.n)
+    b.mr.flush(b.n)
+}
+
+/// One control step for everything that is live.
+priv fn Engine.control(mut e: Engine) {
+    let snap = e.fresh
+    let i = 0u64
+    e.n_lr = 0u64
+    e.n_ms = 0u64
+    e.n_dy = 0u64
+    while i < BAND_N {
+        if !e.bands[i].on && (snap || (e.bands[i].live && e.bands[i].wet == 0.0)) { e.bands[i].live = false }
+        if e.bands[i].on || e.bands[i].live {
+            e.bands[i].control(e.sr, e.scale, e.k_move, e.k_slow, snap)
+            if e.bands[i].r_place >= 3u32 {
+                e.ms[e.n_ms] = i
+                e.n_ms = e.n_ms + 1u64
+            } else {
+                e.lr[e.n_lr] = i
+                e.n_lr = e.n_lr + 1u64
+            }
+            if e.bands[i].dyn_on && blood_eq.design.can_move(e.bands[i].r_shape) {
+                e.dy[e.n_dy] = i
+                e.n_dy = e.n_dy + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if e.auto_on { e.update_auto(snap) }
+
+    // Output gain slides in dB, and is exactly 1 at 0 dB.
+    if e.g_step != 0.0 { e.g = e.g_goal; e.g_step = 0.0 }
+    let want = e.out_db + (if e.auto_on { e.auto_db } else { 0.0 })
+    if e.g_db != want {
+        e.g_db = if snap || near(e.g_db, want, 0.0005) { want } else { e.g_db + e.k_move * (want - e.g_db) }
+        e.g_goal = if e.g_db == 0.0 { 1.0 } else { std.f64.exp(e.g_db * 0.11512925464970229) }
+        if snap { e.g = e.g_goal } else { e.g_step = (e.g_goal - e.g) * 0.0625 }
+    }
+    if snap { e.dry = if e.bypass { 1.0 } else { 0.0 } }
+    e.control_solo(snap)
+    e.fresh = false
+}
+
+priv fn Engine.control_solo(mut e: Engine, snap: bool) {
+    let want = if e.solo_ask < NO_BAND && e.bands[e.solo_ask.to_u64()].on { e.solo_ask } else { NO_BAND }
+    if want != e.solo && (e.solo_wet == 0.0 || snap) {
+        e.solo = want
+        e.sl = Memory.new()
+        e.srr = Memory.new()
+        if snap { e.solo_wet = if want < NO_BAND { 1.0 } else { 0.0 } }
+    }
+    if e.solo < NO_BAND {
+        let b = e.solo.to_u64()
+        e.solo_place = e.bands[b].r_place
+        e.solo_d = blood_eq.design.region_of(e.bands[b].r_shape, blood_eq.params.freq_at(e.bands[b].s_freq), blood_eq.params.q_at(e.bands[b].s_q), e.bands[b].r_slope, e.sr)
+    }
+}
+
+/// Auto gain is an estimate from the curve, not a meter: the gain that keeps the power of pink
+/// noise the same. At most one band is measured per call; the sum follows when all are current.
+priv fn Engine.update_auto(mut e: Engine, all: bool) {
+    let i = 0u64
+    while i < BAND_N {
+        if e.power_old[i] {
+            e.power_old[i] = false
+            e.auto_old = true
+            if e.bands[i].on {
+                let b = e.bands[i]
+                let d = blood_eq.design.design(b.shape, blood_eq.params.freq_at(b.freq), b.gain * e.scale, blood_eq.params.q_at(b.q), b.slope, e.sr)
+                let k = 0u64
+                while k < CURVE_POINTS {
+                    e.power[i][k] = d.power_at(e.phis[k])
+                    k = k + 1u64
+                }
+                if !all { return }
+            }
+        }
+        i = i + 1u64
+    }
+    if !e.auto_old { return }
+    e.auto_old = false
+    let sum: f64 = 0.0
+    let k = 0u64
+    while k < CURVE_POINTS {
+        let l = 1.0
+        let r = 1.0
+        let m = 1.0
+        let s = 1.0
+        let b = 0u64
+        while b < BAND_N {
+            if e.bands[b].on {
+                let p = e.power[b][k]
+                let pl = e.bands[b].place
+                if pl == 0u32 || pl == 1u32 { l = l * p }
+                if pl == 0u32 || pl == 2u32 { r = r * p }
+                if pl == 3u32 { m = m * p }
+                if pl == 4u32 { s = s * p }
+            }
+            b = b + 1u64
+        }
+        sum = sum + 0.25 * (l + r) * (m + s)
+        k = k + 1u64
+    }
+    e.auto_db = blood_dsp_core.math.clamp_f64(-10.0 * std.f64.log10(sum / CURVE_POINTS.to_f64() + 1.0e-9), -30.0, 30.0)
+}
+
+/// The dynamics as the editor shows them.
+pub fn Engine.live_view(e: Engine) -> Live {
+    let v = Live.new()
+    let i = 0u64
+    while i < e.n_dy {
+        let b = e.dy[i]
+        v.move_db[b] = (e.bands[b].amount * e.bands[b].range).to_f32()
+        v.thr_db[b] = e.bands[b].thr_now.to_f32()
+        i = i + 1u64
+    }
+    v
+}
+
+// ============================================================================
+// Audio: every sample
+// ============================================================================
+
+/// One sample through `n` sections in direct form I: the memories hold past signal, not filter
+/// state, so they stay meaningful while the coefficients move.
+priv fn run(c: [blood_eq.design.Section; 8], n: u64, mut m: Memory, x: f64) -> f64 {
+    let v = x
+    let i = 0u64
+    while i < n {
+        let y = c[i].b0 * v + c[i].b1 * m.z1[i] + c[i].b2 * m.z2[i] - c[i].a1 * m.z1[i + 1u64] - c[i].a2 * m.z2[i + 1u64]
+        m.z2[i] = m.z1[i]
+        m.z1[i] = v
+        v = y
+        i = i + 1u64
+    }
+    m.z2[n] = m.z1[n]
+    m.z1[n] = v
+    v
+}
+
+/// A fade without corners at its ends, from a position 0..1.
+priv fn ease(w: f64) -> f64 { w * w * (3.0 - 2.0 * w) }
+
+priv fn Band.slide(mut b: Band, wet_step: f64) {
+    if b.sliding {
+        let i = 0u64
+        while i < b.n {
+            b.c[i].b0 = b.c[i].b0 + b.step[i].b0
+            b.c[i].b1 = b.c[i].b1 + b.step[i].b1
+            b.c[i].b2 = b.c[i].b2 + b.step[i].b2
+            b.c[i].a1 = b.c[i].a1 + b.step[i].a1
+            b.c[i].a2 = b.c[i].a2 + b.step[i].a2
+            i = i + 1u64
+        }
+    }
+    if b.wet < b.wet_to {
+        b.wet = b.wet + wet_step
+        if b.wet > 1.0 { b.wet = 1.0 }
+    } else if b.wet > b.wet_to {
+        b.wet = b.wet - wet_step
+        if b.wet < 0.0 { b.wet = 0.0 }
+    }
+}
+
+priv fn Band.left(mut b: Band, x: f64) -> f64 {
+    let y = run(b.c, b.n, mut b.ml, x)
+    if b.wet == 1.0 { y } else { x + ease(b.wet) * (y - x) }
+}
+
+priv fn Band.right(mut b: Band, x: f64) -> f64 {
+    let y = run(b.c, b.n, mut b.mr, x)
+    if b.wet == 1.0 { y } else { x + ease(b.wet) * (y - x) }
+}
+
+priv fn Band.detect(mut b: Band, l: f64, r: f64, k_env: f64) {
+    let x = l
+    let y = r
+    let two = b.r_place == 0u32
+    if b.r_place == 2u32 { x = r } else if b.r_place == 3u32 { x = 0.5 * (l + r) } else if b.r_place == 4u32 { x = 0.5 * (l - r) }
+    if b.detector != 1u32 {
+        x = run(b.det.s, b.det.n, mut b.dl, x)
+        if two { y = run(b.det.s, b.det.n, mut b.dr, y) }
+    }
+    let p = std.f64.abs(x)
+    if two && std.f64.abs(y) > p { p = std.f64.abs(y) }
+    b.env = if p > b.env { p } else { b.env * k_env }
+}
+
+/// One stereo sample. `sc_l` and `sc_r` are the side-chain input, or zeros.
+pub fn Engine.tick(mut e: Engine, in_l: f64, in_r: f64, sc_l: f64, sc_r: f64) -> (f64, f64) {
+    if e.clock == 0u64 { e.control() }
+    e.clock = (e.clock + 1u64) % CTL
+    let l = in_l
+    let r = in_r
+
+    let i = 0u64
+    while i < e.n_dy {
+        let b = e.dy[i]
+        if e.bands[b].detector == 2u32 { e.bands[b].detect(sc_l, sc_r, e.k_env) } else { e.bands[b].detect(in_l, in_r, e.k_env) }
+        i = i + 1u64
+    }
+
+    i = 0u64
+    while i < e.n_lr {
+        let b = e.lr[i]
+        e.bands[b].slide(e.wet_step)
+        let pl = e.bands[b].r_place
+        if pl != 2u32 { l = e.bands[b].left(l) }
+        if pl != 1u32 { r = e.bands[b].right(r) }
+        i = i + 1u64
+    }
+    if e.n_ms > 0u64 {
+        let m = 0.5 * (l + r)
+        let s = 0.5 * (l - r)
+        i = 0u64
+        while i < e.n_ms {
+            let b = e.ms[i]
+            e.bands[b].slide(e.wet_step)
+            if e.bands[b].r_place == 3u32 { m = e.bands[b].left(m) } else { s = e.bands[b].left(s) }
+            i = i + 1u64
+        }
+        l = m + s
+        r = m - s
+    }
+    if e.n_lr + e.n_ms > 0u64 && !(std.f64.abs(l) + std.f64.abs(r) < 1.0e9) {
+        // A bad input sample must not stay in the filters.
+        i = 0u64
+        while i < BAND_N { e.bands[i].clear(); i = i + 1u64 }
+        l = 0.0
+        r = 0.0
+    }
+
+    if e.solo < NO_BAND || e.solo_ask < NO_BAND { let (a, b) = e.listen(l, r); l = a; r = b }
+
+    if e.g_step != 0.0 { e.g = e.g + e.g_step }
+    if e.g != 1.0 {
+        l = l * e.g
+        r = r * e.g
+    }
+    if e.bypass {
+        if e.dry < 1.0 { e.dry = e.dry + e.dry_step; if e.dry > 1.0 { e.dry = 1.0 } }
+    } else if e.dry > 0.0 {
+        e.dry = e.dry - e.dry_step
+        if e.dry < 0.0 { e.dry = 0.0 }
+    }
+    if e.dry == 1.0 { return (in_l, in_r) }
+    if e.dry > 0.0 {
+        let k = ease(e.dry)
+        return (l + k * (in_l - l), r + k * (in_r - r))
+    }
+    (l, r)
+}
+
+/// Solo: the processed signal through the region of the soloed band, on the channel it works on.
+priv fn Engine.listen(mut e: Engine, l: f64, r: f64) -> (f64, f64) {
+    let keep = e.solo < NO_BAND && e.solo == e.solo_ask && e.bands[e.solo.to_u64()].on
+    if keep {
+        if e.solo_wet < 1.0 { e.solo_wet = e.solo_wet + e.wet_step; if e.solo_wet > 1.0 { e.solo_wet = 1.0 } }
+    } else if e.solo_wet > 0.0 {
+        e.solo_wet = e.solo_wet - e.wet_step
+        if e.solo_wet < 0.0 { e.solo_wet = 0.0 }
+    }
+    if e.solo >= NO_BAND { return (l, r) }
+    let pl = e.solo_place
+    let x = if pl == 1u32 { l } else if pl == 2u32 { r } else if pl == 3u32 { 0.5 * (l + r) } else if pl == 4u32 { 0.5 * (l - r) } else { l }
+    x = run(e.solo_d.s, e.solo_d.n, mut e.sl, x)
+    let y = x
+    if pl == 0u32 { y = run(e.solo_d.s, e.solo_d.n, mut e.srr, r) }
+    if pl == 1u32 { y = 0.0 }
+    if pl == 2u32 { y = x; x = 0.0 }
+    let k = ease(e.solo_wet)
+    (l + k * (x - l), r + k * (y - r))
+}

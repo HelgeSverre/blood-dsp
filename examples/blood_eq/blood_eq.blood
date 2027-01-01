@@ -1,0 +1,455 @@
+namespace blood_eq
+
+// Blood EQ: a 24-band parametric and dynamic equalizer (2+2 -> 2, pure Blood, `caps: []`).
+//
+//   params.blood    the parameter list, its scales and its text
+//   design.blood    filter design and magnitude, shared by the audio side and the curve
+//   engine.blood    the audio side: bands, dynamics, solo, auto gain, bypass
+//   analyzer.blood  the spectrum, off the audio thread
+//   session.blood   what is saved with the project besides the parameters
+//   ui.blood        the editor
+//
+// This file is the seam between them and the host: the Shared/Audio pair `gen-entry` reads.
+
+pub const PARAM_COUNT: u32      = 340u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec { blood_eq.params.spec_of(id) }
+
+pub fn denormalize_norm_fast(id: u32, norm: f64) -> f64 { blood_eq.params.denormalize(id, norm) }
+pub fn normalize_plain_fast(id: u32, plain: f64) -> f64 { blood_eq.params.normalize(id, plain) }
+
+/// A value as the host shows it: Hz, Q, ms, dB or a name.
+pub fn format_param_bytes(id: u32, value: f64, mut tmp: Vec<u8>) -> bool {
+    if id >= PARAM_COUNT || value != value { return false }
+    let t = blood_eq.params.text_of(id, value)
+    let b = std.bytes.of_str(t)
+    let i = 0u64
+    while i < b.len() {
+        tmp.push(b[i])
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_param_bytes(id: u32, raw: [u8]) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    blood_eq.params.parse(id, raw)
+}
+
+// ============================================================================
+// Shared / Audio pair
+// ============================================================================
+
+/// Samples the rings hold: a third of a second at 48 kHz. When no editor reads them they stay
+/// full and the audio side skips them.
+const TAP_WORDS: u64 = 16384u64
+
+pub linear struct BloodEqShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: blood_dsp_core.rt_status.RtStatus
+    pub gate: blood_dsp_ui.frame.FrameGate
+    pub state_rev: blood_dsp_params.state.StateRev
+    pub session: blood_eq.session.Session
+    pub solo: std.sync.Shared<std.sync.Atomic<u32>>
+    pub rate: std.sync.Shared<std.sync.Atomic<u32>>
+    /// Input and output as pairs of f32, and the side-chain.
+    pub tap: blood_dsp_core.rt_sync.SpscU64Consumer
+    pub tap_side: blood_dsp_core.rt_sync.SpscU64Consumer
+    pub live_rx: blood_dsp_core.rt_sync.TripleReader<blood_eq.engine.Live>
+    pub live_key: std.hot.BoxKey<blood_eq.engine.Live>
+    pub live: blood_eq.engine.Live
+    pub analyzer: blood_eq.analyzer.Analyzer
+    /// The spectra come from another instance (the web page), not from the rings.
+    pub remote: bool
+    pub ui: Vec<blood_eq.ui.BloodEqUiState>
+}
+
+pub linear struct BloodEqAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub last_gen: u64
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
+    pub solo: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub rate: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub tap: blood_dsp_core.rt_sync.SpscU64Producer
+    pub tap_side: blood_dsp_core.rt_sync.SpscU64Producer
+    pub live_tx: blood_dsp_core.rt_sync.TripleWriter<blood_eq.engine.Live>
+    pub live_key: std.hot.BoxKey<blood_eq.engine.Live>
+    pub e: blood_eq.engine.Engine
+    pub peak_l: f32
+    pub peak_r: f32
+    pub peak_side: f32
+}
+
+pub fn create_pair() -> (BloodEqShared, BloodEqAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let e = blood_eq.engine.Engine.new()
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let d = blood_eq.params.def_of(i)
+        store.set_normalized_from(i.to_u64(), blood_eq.params.normalize(i, d.default).to_f32(), .StateRestore)
+        e.set_param(i, d.default)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
+    let solo = std.sync.Shared.new(std.sync.Atomic.new(blood_eq.session.NO_SOLO))
+    let rate = std.sync.Shared.new(std.sync.Atomic.new(48000u32))
+    let (tap_tx, tap_rx) = blood_dsp_core.rt_sync.spsc_u64_pair(TAP_WORDS)
+    let (side_tx, side_rx) = blood_dsp_core.rt_sync.spsc_u64_pair(TAP_WORDS)
+    let key = std.hot.box_key<blood_eq.engine.Live>()
+    let (live_tx, live_rx) = blood_dsp_core.rt_sync.triple_buffer_pair<blood_eq.engine.Live>(key, { => blood_eq.engine.Live.new() })
+    let sh = BloodEqShared {
+        store: std.sync.Shared.share(st)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
+        state_rev: blood_dsp_params.state.StateRev.new()
+        session: blood_eq.session.Session.new()
+        solo: std.sync.Shared.share(solo)
+        rate: std.sync.Shared.share(rate)
+        tap: move tap_rx
+        tap_side: move side_rx
+        live_rx: move live_rx
+        live_key: key
+        live: blood_eq.engine.Live.new()
+        analyzer: blood_eq.analyzer.Analyzer.new()
+        remote: false
+        ui: Vec.new<blood_eq.ui.BloodEqUiState>()
+    }
+    let au = BloodEqAudio {
+        store: .Some(move st)
+        last_gen: 0u64
+        status: move status_tx
+        solo: .Some(move solo)
+        rate: .Some(move rate)
+        tap: move tap_tx
+        tap_side: move side_tx
+        live_tx: move live_tx
+        live_key: key
+        e: move e
+        peak_l: 0.0f32
+        peak_r: 0.0f32
+        peak_side: 0.0f32
+    }
+    au.prepare(48000.0, 128u32)
+    (move sh, move au)
+}
+
+pub fn BloodEqAudio.empty_sentinel() -> BloodEqAudio {
+    let (tap_tx, tap_rx) = blood_dsp_core.rt_sync.spsc_u64_pair(2u64)
+    let (side_tx, side_rx) = blood_dsp_core.rt_sync.spsc_u64_pair(2u64)
+    tap_rx.close()
+    side_rx.close()
+    BloodEqAudio {
+        store: .None
+        last_gen: 0u64
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
+        solo: .None
+        rate: .None
+        tap: move tap_tx
+        tap_side: move side_tx
+        live_tx: blood_dsp_core.rt_sync.TripleWriter.empty<blood_eq.engine.Live>()
+        live_key: std.hot.box_key<blood_eq.engine.Live>()
+        e: blood_eq.engine.Engine.hollow()
+        peak_l: 0.0f32
+        peak_r: 0.0f32
+        peak_side: 0.0f32
+    }
+}
+
+pub fn BloodEqShared.destroy(move s: BloodEqShared) {
+    let BloodEqShared { store, status, gate: _, state_rev: _, session, solo, rate, tap, tap_side, live_rx, live_key: _, live: _, analyzer, remote: _, ui } = move s
+    store.release()
+    status.release()
+    solo.release()
+    rate.release()
+    tap.close()
+    tap_side.close()
+    live_rx.close_off_rt()
+    let _ = move session
+    let _ = move analyzer
+    let _ = move ui
+}
+
+pub fn BloodEqAudio.destroy(move a: BloodEqAudio) {
+    let BloodEqAudio { store, last_gen: _, status, solo, rate, tap, tap_side, live_tx, live_key: _, e, peak_l: _, peak_r: _, peak_side: _ } = move a
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move solo { .Some(s) => s.release(), .None => {} }
+    match move rate { .Some(s) => s.release(), .None => {} }
+    status.release()
+    tap.close()
+    tap_side.close()
+    live_tx.destroy_off_rt()
+    let _ = move e
+}
+
+// ============================================================================
+// Audio
+// ============================================================================
+
+pub fn BloodEqAudio.prepare(mut a: BloodEqAudio, sample_rate: f64, _max_block: u32) {
+    a.e.prepare(sample_rate)
+    match a.rate {
+        .Some(r) => { std.sync.Shared.with(r, { x => x.store(std.f64.round(a.e.sr).to_u32(), std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+pub fn BloodEqAudio.reset(mut a: BloodEqAudio) { a.e.reset() }
+
+pub fn BloodEqAudio.set_param(mut a: BloodEqAudio, id: u32, plain: f64) { a.e.set_param(id, plain) }
+
+pub fn BloodEqAudio.begin_block(mut a: BloodEqAudio, _frames: u32) {
+    match a.solo {
+        .Some(s) => { a.e.solo_ask = std.sync.Shared.with(s, { x => x.load(std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodEqAudio.process_stereo(mut a: BloodEqAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    a.process_stereo_sc(in_l, in_r, 0.0f32, 0.0f32)
+}
+
+/// One frame with the side-chain bus; an unconnected bus is zeros.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodEqAudio.process_stereo_sc(mut a: BloodEqAudio, in_l: f32, in_r: f32, sc_l: f32, sc_r: f32) -> (f32, f32) {
+    let (l, r) = a.e.tick(in_l.to_f64(), in_r.to_f64(), sc_l.to_f64(), sc_r.to_f64())
+    let yl = l.to_f32()
+    let yr = r.to_f32()
+    let w = (0.5f32 * (in_l + in_r)).to_bits().to_u64() | ((0.5f32 * (yl + yr)).to_bits().to_u64() << 32u64)
+    if a.tap.try_push(w) { let _ = a.tap_side.try_push((0.5f32 * (sc_l + sc_r)).to_bits().to_u64()) }
+    let pl = std.f32.abs(yl)
+    let pr = std.f32.abs(yr)
+    if pl > a.peak_l { a.peak_l = pl }
+    if pr > a.peak_r { a.peak_r = pr }
+    if a.status.due(1u32) { a.publish() }
+    (yl, yr)
+}
+
+// ============================================================================
+// Status word (audio -> editor)
+// ============================================================================
+
+pub const METER_FLOOR_DB: f64 = -60.0
+pub const METER_TOP_DB: f64 = 6.0
+
+priv struct StatusFields {
+    l: blood_dsp_core.rt_status.Field
+    r: blood_dsp_core.rt_status.Field
+    auto_db: blood_dsp_core.rt_status.Field
+}
+
+priv fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields { l: l.bits(10u8), r: l.bits(10u8), auto_db: l.bits(10u8) }
+}
+
+/// Output peaks are linear, auto gain is in dB.
+pub fn status_word(l: f32, r: f32, auto_db: f64) -> u64 {
+    let f = status_fields()
+    let w = blood_dsp_core.rt_status.put_range(0u64, f.l, blood_dsp_core.math.lin_to_db_f64(l.to_f64()), METER_FLOOR_DB, METER_TOP_DB)
+    w = blood_dsp_core.rt_status.put_range(w, f.r, blood_dsp_core.math.lin_to_db_f64(r.to_f64()), METER_FLOOR_DB, METER_TOP_DB)
+    blood_dsp_core.rt_status.put_range(w, f.auto_db, auto_db, -30.0, 30.0)
+}
+
+/// Output peaks in dB (left, right).
+pub fn status_peaks(st: u64) -> (f64, f64) {
+    let f = status_fields()
+    (
+        blood_dsp_core.rt_status.get_range(st, f.l, METER_FLOOR_DB, METER_TOP_DB),
+        blood_dsp_core.rt_status.get_range(st, f.r, METER_FLOOR_DB, METER_TOP_DB),
+    )
+}
+
+priv fn BloodEqAudio.publish(mut a: BloodEqAudio) {
+    a.status.publish(status_word(a.peak_l, a.peak_r, if a.e.auto_on { a.e.auto_db } else { 0.0 }))
+    a.peak_l = 0.0f32
+    a.peak_r = 0.0f32
+    let _ = a.live_tx.publish(a.live_key, a.e.live_view())
+}
+
+// ============================================================================
+// Parameters and state
+// ============================================================================
+
+pub fn BloodEqShared.get_param_plain(s: BloodEqShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_eq.params.denormalize(id, norm.to_f64()))
+}
+
+pub fn BloodEqShared.set_param_plain(mut s: BloodEqShared, id: u32, plain: f64, source: blood_dsp_params.store.ParamSource) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let norm = blood_eq.params.normalize(id, plain).to_f32()
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, source) })
+    true
+}
+
+priv fn tag_params() -> [u8; 4] { blood_dsp_params.state.make_tag(80u8, 82u8, 77u8, 83u8) }   // "PRMS"
+priv fn tag_session() -> [u8; 4] { blood_dsp_params.state.make_tag(83u8, 69u8, 83u8, 83u8) }  // "SESS"
+
+pub fn encode_state_payload(s: BloodEqShared) -> Vec<u8> {
+    let w = blood_dsp_params.state.StateChunkWriter.new()
+    w.write_params_store(tag_params(), s.store, false)
+    w.write_chunk(tag_session(), s.session.encode().view_of())
+    w.finish_raw()
+}
+
+/// Restores parameters and session. A damaged payload is refused before anything changes.
+pub fn decode_state_payload(mut s: BloodEqShared, bytes: [u8]) -> bool {
+    let r = match blood_dsp_params.state.StateChunkReader.from_raw(bytes) {
+        .Some(x) => move x
+        .None => return false
+    }
+    let next = match r.find_chunk(tag_session()) {
+        .Some(raw) => match blood_eq.session.decode(raw) {
+            .Some(x) => move x
+            .None => return false
+        }
+        .None => blood_eq.session.Session.new()
+    }
+    if !r.apply_params_chunk(tag_params(), s.store) { return false }
+    s.session = move next
+    s.apply_session()
+    if s.ui.len() > 0u64 { s.ui[0].after_load() }
+    s.gate.touch()
+    true
+}
+
+/// Hands the audio side what it needs from the session.
+priv fn BloodEqShared.apply_session(mut s: BloodEqShared) {
+    let solo = s.session.solo
+    std.sync.Shared.with(s.solo, { x => x.store(solo, std.sync.Ordering.Relaxed) })
+}
+
+// ============================================================================
+// Spectrum and dynamics: to the editor, directly or as a blob
+// ============================================================================
+
+/// Empties the rings into the analyzer and refreshes the dynamics. True when a picture changed.
+priv fn BloodEqShared.pull(mut s: BloodEqShared) -> bool {
+    let sr = std.sync.Shared.with(s.rate, { x => x.load(std.sync.Ordering.Relaxed) })
+    s.analyzer.set_rate(sr.to_f64())
+    let n = 0u64
+    while n < TAP_WORDS {
+        match s.tap.try_pop() {
+            .Some(w) => {
+                let side = match s.tap_side.try_pop() { .Some(x) => std.f32.from_bits((x & 0xFFFFFFFFu64).to_u32()), .None => 0.0f32 }
+                s.analyzer.feed(std.f32.from_bits((w & 0xFFFFFFFFu64).to_u32()), std.f32.from_bits((w >> 32u64).to_u32()), side)
+            }
+            .None => break
+        }
+        n = n + 1u64
+    }
+    let got = s.live
+    let _ = s.live_rx.try_read(s.live_key, { v => got = v })
+    s.live = got
+    s.analyzer.update(s.session.show)
+}
+
+const BLOB_MAGIC: u8 = 0xE0u8
+/// 4 bytes of header, 3 spectra of 300 x u16, and 24 gain moves and thresholds as i16.
+pub const RT_BLOB_BYTES: u64 = 1900u64
+
+priv fn push_u16(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+}
+
+// -160..+95 dB in 1/256 dB steps.
+priv fn db_word(v: f32) -> u32 { (blood_dsp_core.math.clamp_f32(v + 160.0f32, 0.0f32, 255.9f32) * 256.0f32).to_u32() }
+priv fn word_db(data: [u8], at: u64) -> f32 { (data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)).to_f32() / 256.0f32 - 160.0f32 }
+
+pub fn BloodEqShared.pack_rt_blob(mut s: BloodEqShared, mut out: Vec<u8>) {
+    let _ = s.pull()
+    out.clear()
+    out.push(BLOB_MAGIC)
+    out.push((s.analyzer.serial & 0xFFu32).to_u8())
+    out.push(((s.analyzer.serial >> 8u32) & 0xFFu32).to_u8())
+    out.push(((s.analyzer.serial >> 16u32) & 0xFFu32).to_u8())
+    let ch = 0u64
+    while ch < 3u64 {
+        let i = 0u64
+        while i < blood_eq.analyzer.POINTS {
+            push_u16(mut out, db_word(s.analyzer.db[ch][i]))
+            i = i + 1u64
+        }
+        ch = ch + 1u64
+    }
+    let b = 0u64
+    while b < 24u64 {
+        push_u16(mut out, db_word(s.live.move_db[b]))
+        push_u16(mut out, db_word(s.live.thr_db[b]))
+        b = b + 1u64
+    }
+}
+
+/// Takes a blob from the audio instance. True when it holds a new picture.
+pub fn BloodEqShared.apply_rt_blob(mut s: BloodEqShared, data: [u8]) -> bool {
+    if data.len() < RT_BLOB_BYTES || data[0] != BLOB_MAGIC { return false }
+    s.remote = true
+    let serial = data[1].to_u32() | (data[2].to_u32() << 8u32) | (data[3].to_u32() << 16u32)
+    if serial == s.analyzer.serial { return false }
+    s.analyzer.serial = serial
+    let at = 4u64
+    let ch = 0u64
+    while ch < 3u64 {
+        let i = 0u64
+        while i < blood_eq.analyzer.POINTS {
+            s.analyzer.db[ch][i] = word_db(data, at)
+            at = at + 2u64
+            i = i + 1u64
+        }
+        ch = ch + 1u64
+    }
+    let b = 0u64
+    while b < 24u64 {
+        s.live.move_db[b] = word_db(data, at)
+        s.live.thr_db[b] = word_db(data, at + 2u64)
+        at = at + 4u64
+        b = b + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn BloodEqShared.gui_build_canvas(mut s: BloodEqShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(blood_eq.ui.BloodEqUiState.new()) }
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    let st = s.status.poll(dt)
+    let running = s.status.running()
+    if !s.remote { let _ = s.pull() }
+    let sinking = if running { false } else { s.analyzer.fade(dt.to_f64()) }
+    s.gate.watch(st)
+    s.gate.watch_bool(running)
+    s.gate.watch(s.analyzer.serial.to_u64())
+    s.gate.watch_store(s.store)
+    if s.gate.can_rest(dt) { return false }
+    let sr = std.sync.Shared.with(s.rate, { x => x.load(std.sync.Ordering.Relaxed) }).to_f64()
+    let busy = s.ui[0].build(s.store, s.session, s.analyzer, s.live, st, running, sr)
+    s.gate.animate(running || sinking || busy)
+    s.gate.finish(s.ui[0].canvas)
+}
+
+pub fn BloodEqShared.gui_pointer(mut s: BloodEqShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { let _ = s.gui_build_canvas() }
+    if s.ui[0].pointer(s.store, mut s.session, kind, x, y, delta, modifiers) { s.session_changed() }
+    s.gate.touch()
+}
+
+pub fn BloodEqShared.gui_key(mut s: BloodEqShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { let _ = s.gui_build_canvas() }
+    let (used, changed) = s.ui[0].key(s.store, mut s.session, kind, codepoint, modifiers)
+    if changed { s.session_changed() }
+    if used { s.gate.touch() }
+    used
+}
+
+priv fn BloodEqShared.session_changed(mut s: BloodEqShared) {
+    s.apply_session()
+    s.state_rev.bump()
+}

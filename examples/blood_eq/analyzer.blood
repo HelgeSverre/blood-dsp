@@ -1,0 +1,186 @@
+namespace blood_eq.analyzer
+
+// The spectrum behind the curve. The audio thread only pushes samples into two rings; this side
+// runs the transforms, from the editor's frame (natively) or from `pack_rt_blob` (on the web,
+// where the finished points travel to the page).
+//
+// Each channel: 4096-point Hann FFT, averaged in power onto 300 points evenly spaced in octaves,
+// tilted 4.5 dB per octave around 1 kHz so that a balanced mix reads as level, then a fast rise
+// and a slow fall. The time constants run on the audio clock, so the picture does not depend on
+// how often a frame is drawn.
+
+pub const SIZE: u64       = 4096u64
+pub const POINTS: u64     = 300u64
+pub const FLOOR_DB: f32   = -120.0f32
+pub const TILT_DB: f64    = 4.5
+
+pub const INPUT: u64      = 0u64
+pub const OUTPUT: u64     = 1u64
+pub const SIDE: u64       = 2u64
+
+pub struct Analyzer {
+    pub sr: f64
+    priv fft: blood_dsp_core.spectral.RealFftF32
+    priv window: Vec<f32>
+    /// The last 4096 samples of each signal, in three rings that share `at`.
+    priv past: Vec<Vec<f32>>
+    priv at: u64
+    priv fresh: u64
+    priv time: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv lo: Vec<f64>       // each point's edges in bins
+    priv hi: Vec<f64>
+    priv tilt: Vec<f32>
+    /// The three spectra in dB, where a full-scale sine reads about 0 at 1 kHz.
+    pub db: Vec<Vec<f32>>
+    /// Counts transforms, so that a frame can tell a new spectrum from a repeated one.
+    pub serial: u32
+}
+
+/// The frequency of point `i`.
+pub fn point_hz(i: f64) -> f64 {
+    blood_eq.params.freq_at(i / (POINTS - 1u64).to_f64())
+}
+
+priv fn three(n: u64, v: f32) -> Vec<Vec<f32>> {
+    let out = Vec.with_capacity<Vec<f32>>(3u64)
+    let i = 0u64
+    while i < 3u64 { out.push(Vec.filled<f32>(n, v)); i = i + 1u64 }
+    out
+}
+
+pub fn Analyzer.new() -> Analyzer {
+    let a = Analyzer {
+        sr: 0.0
+        fft: blood_dsp_core.spectral.RealFftF32.new(SIZE)
+        window: Vec.filled<f32>(SIZE, 0.0f32)
+        past: three(SIZE, 0.0f32)
+        at: 0u64
+        fresh: 0u64
+        time: Vec.filled<f32>(SIZE, 0.0f32)
+        re: Vec.filled<f32>(SIZE, 0.0f32)
+        im: Vec.filled<f32>(SIZE, 0.0f32)
+        lo: Vec.filled<f64>(POINTS, 0.0)
+        hi: Vec.filled<f64>(POINTS, 0.0)
+        tilt: Vec.filled<f32>(POINTS, 0.0f32)
+        db: three(POINTS, FLOOR_DB)
+        serial: 0u32
+    }
+    let i = 0u64
+    while i < SIZE {
+        // Scaled so that a full-scale sine has a power of 1 in its bin.
+        a.window[i] = ((0.5 - 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() / SIZE.to_f64())) * 4.0 / SIZE.to_f64()).to_f32()
+        i = i + 1u64
+    }
+    a.set_rate(48000.0)
+    a
+}
+
+pub fn Analyzer.set_rate(mut a: Analyzer, sr: f64) {
+    if sr < 1000.0 || sr == a.sr { return }
+    a.sr = sr
+    let i = 0u64
+    while i < POINTS {
+        let per = SIZE.to_f64() / sr
+        a.lo[i] = point_hz(i.to_f64() - 0.5) * per
+        a.hi[i] = point_hz(i.to_f64() + 0.5) * per
+        a.tilt[i] = (TILT_DB * std.f64.log2(point_hz(i.to_f64()) / 1000.0)).to_f32()
+        i = i + 1u64
+    }
+}
+
+/// Takes one sample of each signal.
+pub fn Analyzer.feed(mut a: Analyzer, input: f32, output: f32, side: f32) {
+    a.past[0][a.at] = input
+    a.past[1][a.at] = output
+    a.past[2][a.at] = side
+    a.at = (a.at + 1u64) & (SIZE - 1u64)
+    a.fresh = a.fresh + 1u64
+}
+
+/// Updates the spectra that `show` asks for when enough new samples have come in.
+pub fn Analyzer.update(mut a: Analyzer, show: [bool; 3]) -> bool {
+    if a.fresh < (a.sr / 130.0).to_u64() { return false }
+    let dt = a.fresh.to_f64() / a.sr
+    a.fresh = 0u64
+    let ch = 0u64
+    while ch < 3u64 {
+        if show[ch] { a.transform(ch, dt) }
+        ch = ch + 1u64
+    }
+    a.serial = (a.serial + 1u32) & 0xFFFFFFu32
+    true
+}
+
+/// Lets the spectra sink while no audio arrives. True while there is something left to sink.
+pub fn Analyzer.fade(mut a: Analyzer, dt: f64) -> bool {
+    let left = false
+    let ch = 0u64
+    while ch < 3u64 {
+        let i = 0u64
+        while i < POINTS {
+            if a.db[ch][i] > FLOOR_DB {
+                a.db[ch][i] = a.db[ch][i] - (dt * 90.0).to_f32()
+                if a.db[ch][i] < FLOOR_DB { a.db[ch][i] = FLOOR_DB } else { left = true }
+            }
+            i = i + 1u64
+        }
+        ch = ch + 1u64
+    }
+    left
+}
+
+priv fn Analyzer.bin_power(a: Analyzer, k: u64) -> f64 {
+    let r = a.re[k].to_f64()
+    let i = a.im[k].to_f64()
+    r * r + i * i
+}
+
+priv fn db_of(p: f64) -> f64 { if p > 1.0e-14 { 10.0 * std.f64.log10(p) } else { -140.0 } }
+
+priv fn Analyzer.transform(mut a: Analyzer, ch: u64, dt: f64) {
+    let i = 0u64
+    while i < SIZE {
+        a.time[i] = a.past[ch][(a.at + i) & (SIZE - 1u64)] * a.window[i]
+        i = i + 1u64
+    }
+    a.fft.forward(a.time.view_of(), mut a.re, mut a.im)
+    let rise = (1.0 - std.f64.exp(-dt / 0.025)).to_f32()
+    let fall = (1.0 - std.f64.exp(-dt / 0.28)).to_f32()
+    let half = (SIZE / 2u64).to_f64()
+    i = 0u64
+    while i < POINTS {
+        let now = FLOOR_DB.to_f64()
+        if a.lo[i] < half {
+            if a.hi[i] - a.lo[i] < 2.0 {
+                // Fewer than two bins: a smooth line through the neighbouring bins' levels.
+                let c = 0.5 * (a.lo[i] + a.hi[i])
+                if c > half - 2.0 { c = half - 2.0 }
+                let k = c.to_u64()
+                let t = c - k.to_f64()
+                let p0 = db_of(a.bin_power(if k > 0u64 { k - 1u64 } else { 1u64 }))
+                let p1 = db_of(a.bin_power(k))
+                let p2 = db_of(a.bin_power(k + 1u64))
+                let p3 = db_of(a.bin_power(k + 2u64))
+                now = p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+            } else {
+                let k = std.f64.ceil(a.lo[i]).to_u64()
+                let end = if a.hi[i] < half { a.hi[i] } else { half }
+                let sum: f64 = 0.0
+                let n: f64 = 0.0
+                while k.to_f64() < end {
+                    sum = sum + a.bin_power(k)
+                    n = n + 1.0
+                    k = k + 1u64
+                }
+                if n > 0.0 { now = db_of(sum / n) }
+            }
+        }
+        let want = now.to_f32() + a.tilt[i]
+        if want < FLOOR_DB { want = FLOOR_DB }
+        let old = a.db[ch][i]
+        a.db[ch][i] = old + (if want > old { rise } else { fall }) * (want - old)
+        i = i + 1u64
+    }
+}
