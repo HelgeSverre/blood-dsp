@@ -1,0 +1,754 @@
+namespace blood_dsp_core.biquad
+
+// First- and second-order linear sections: coefficient designs (RBJ cookbook, Vicanek matched,
+// first-order bilinear), transposed direct form II processors and closed-form responses.
+// Everything is computed and processed in f64. Design functions are allocation-free and return
+// plain coefficient values, so the same coefficients can drive the audio path and an EQ curve.
+
+/// Q of a second-order Butterworth section, `1/sqrt(2)`.
+pub const BUTTERWORTH_Q: f64 = 0.70710678118654752440
+
+/// Lowest value returned by the `magnitude_db` functions, in dB.
+pub const DB_FLOOR: f64 = -600.0
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const LN2: f64 = 0.69314718055994530942
+
+// ============================================================================
+// Input conditioning
+// ============================================================================
+
+/// Returns `sample_rate` in Hz, or 48000 when it is NaN, infinite or at most 1000.
+pub fn safe_sample_rate(sample_rate: f64) -> f64 {
+    if sample_rate > 1000.0 && sample_rate < 1.0e9 { sample_rate } else { 48000.0 }
+}
+
+/// Clamps a design frequency to `1 Hz .. 0.4995 * sample_rate` (NaN becomes 1 Hz).
+pub fn clamp_design_hz(freq_hz: f64, sample_rate: f64) -> f64 {
+    blood_dsp_core.math.clamp_f64(freq_hz, 1.0, 0.4995 * safe_sample_rate(sample_rate))
+}
+
+/// Clamps a quality factor to `0.1 .. 100` (NaN becomes 0.1).
+pub fn clamp_q(q: f64) -> f64 {
+    blood_dsp_core.math.clamp_f64(q, 0.1, 100.0)
+}
+
+/// Clamps a gain to `-48 .. +48 dB` (NaN becomes 0 dB).
+pub fn clamp_gain_db(gain_db: f64) -> f64 {
+    if !(gain_db == gain_db) { return 0.0 }
+    blood_dsp_core.math.clamp_f64(gain_db, -48.0, 48.0)
+}
+
+/// Converts a linear magnitude to dB, floored at `DB_FLOOR`.
+pub fn magnitude_to_db(magnitude: f64) -> f64 {
+    if !(magnitude > 1.0e-30) { return DB_FLOOR }
+    20.0 * std.f64.log10(magnitude)
+}
+
+/// Wraps an angle in radians to `(-pi, pi]`.
+pub fn wrap_phase(radians: f64) -> f64 {
+    let p = radians - TAU * std.f64.floor(radians / TAU + 0.5)
+    if p <= -PI { p + TAU } else { p }
+}
+
+priv fn design_w0(sample_rate: f64, freq_hz: f64) -> f64 {
+    TAU * clamp_design_hz(freq_hz, sample_rate) / safe_sample_rate(sample_rate)
+}
+
+// Evaluation frequency in rad/sample, DC to Nyquist.
+priv fn eval_w(freq_hz: f64, sample_rate: f64) -> f64 {
+    let sr = safe_sample_rate(sample_rate)
+    TAU * blood_dsp_core.math.clamp_f64(freq_hz, 0.0, 0.5 * sr) / sr
+}
+
+priv fn sqr(x: f64) -> f64 { x * x }
+
+// Square root with rounding residue below zero clamped away.
+priv fn sqrt0(x: f64) -> f64 {
+    if x > 0.0 { std.f64.sqrt(x) } else { 0.0 }
+}
+
+// 10^(dB/40), the cookbook's `A`.
+priv fn amp_a(gain_db: f64) -> f64 {
+    std.f64.pow(10.0, clamp_gain_db(gain_db) / 40.0)
+}
+
+// ============================================================================
+// Q helpers
+// ============================================================================
+
+priv fn q_from_half_log_bandwidth(x: f64) -> f64 {
+    // 1/Q = 2*sinh(x)
+    let e = std.f64.exp(blood_dsp_core.math.clamp_f64(x, 1.0e-6, 20.0))
+    clamp_q(1.0 / (e - 1.0 / e))
+}
+
+/// Q of an analog (or matched) band-pass, notch or bell from its bandwidth in octaves:
+/// `1/Q = 2*sinh(ln(2)/2 * octaves)`. The bandwidth is measured between the -3 dB points
+/// (band-pass, notch) or the half-dB-gain points (bell). Result clamped to `0.1 .. 100`.
+pub fn q_from_bandwidth(octaves: f64) -> f64 {
+    q_from_half_log_bandwidth(0.5 * LN2 * octaves)
+}
+
+/// Q that gives an RBJ cookbook filter the bandwidth `octaves` at `freq_hz` after the bilinear
+/// transform has squeezed it: `1/Q = 2*sinh(ln(2)/2 * octaves * w0/sin(w0))`.
+/// Use it only with the `rbj_` designs. Result clamped to `0.1 .. 100`.
+pub fn q_from_bandwidth_rbj(octaves: f64, freq_hz: f64, sample_rate: f64) -> f64 {
+    let w0 = design_w0(sample_rate, freq_hz)
+    q_from_half_log_bandwidth(0.5 * LN2 * octaves * w0 / std.f64.sin(w0))
+}
+
+/// Q of an RBJ shelf from the shelf slope `S`: `1/Q = sqrt((A + 1/A)*(1/S - 1) + 2)`,
+/// `A = 10^(gain_db/40)`. `slope = 1` is the steepest monotonic shelf and always gives
+/// `1/sqrt(2)`. `slope` is clamped to `0.01 .. 10`, the result to `0.1 .. 100`.
+pub fn q_from_shelf_slope(slope: f64, gain_db: f64) -> f64 {
+    let a = amp_a(gain_db)
+    let s = blood_dsp_core.math.clamp_f64(slope, 0.01, 10.0)
+    let r = (a + 1.0 / a) * (1.0 / s - 1.0) + 2.0
+    clamp_q(1.0 / std.f64.sqrt(if r > 1.0e-4 { r } else { 1.0e-4 }))
+}
+
+// ============================================================================
+// Second-order coefficients
+// ============================================================================
+
+/// Coefficients of `H(z) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)`, a0 normalised to 1.
+///
+/// Design functions take the sample rate in Hz, the centre or corner frequency in Hz (clamped to
+/// `1 Hz .. 0.4995 * sample_rate`), Q (clamped to `0.1 .. 100`) and gain in dB (clamped to +-48).
+///
+/// `rbj_*` designs follow Robert Bristow-Johnson's Audio EQ Cookbook
+/// (https://www.w3.org/TR/audio-eq-cookbook/). Each equals its analog prototype at the warped
+/// frequency `w0*tan(w/2)/tan(w0/2)`: exact at DC and at the design frequency, compressed towards
+/// Nyquist. `matched_*` designs follow Martin Vicanek's fits and stay close to the analog
+/// magnitude up to Nyquist.
+@derive(Copy, Eq)
+pub struct BiquadCoeffs {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+}
+
+/// Pass-through coefficients (`H(z) = 1`).
+pub fn BiquadCoeffs.identity() -> BiquadCoeffs {
+    BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+}
+
+priv fn normalised(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> BiquadCoeffs {
+    let n = 1.0 / a0
+    BiquadCoeffs { b0: b0 * n, b1: b1 * n, b2: b2 * n, a1: a1 * n, a2: a2 * n }
+}
+
+/// Bilinear transform of `H(s) = (n0 + n1 s + n2 s^2) / (d0 + d1 s + d2 s^2)`, where `s` is
+/// normalised so that the design frequency is 1 rad/s and `freq_hz` is where it lands.
+/// The prototype must be stable (`d0`, `d1`, `d2` all positive).
+pub fn BiquadCoeffs.bilinear(
+    sample_rate: f64,
+    freq_hz: f64,
+    n0: f64, n1: f64, n2: f64,
+    d0: f64, d1: f64, d2: f64,
+) -> BiquadCoeffs {
+    let k = std.f64.tan(0.5 * design_w0(sample_rate, freq_hz))
+    let kk = k * k
+    normalised(
+        n0 * kk + n1 * k + n2, 2.0 * (n0 * kk - n2), n0 * kk - n1 * k + n2,
+        d0 * kk + d1 * k + d2, 2.0 * (d0 * kk - d2), d0 * kk - d1 * k + d2,
+    )
+}
+
+// ---- RBJ cookbook ----------------------------------------------------------
+
+/// RBJ low-pass, `H(s) = 1/(s^2 + s/Q + 1)`. Unity at DC, gain Q at `freq_hz`, zero at Nyquist.
+pub fn BiquadCoeffs.rbj_lowpass(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let alpha = std.f64.sin(w0) / (2.0 * clamp_q(q))
+    let h = sqr(std.f64.sin(0.5 * w0)) // (1 - cos w0)/2 without cancellation
+    normalised(h, 2.0 * h, h, 1.0 + alpha, -2.0 * std.f64.cos(w0), 1.0 - alpha)
+}
+
+/// RBJ high-pass, `H(s) = s^2/(s^2 + s/Q + 1)`. Zero at DC, gain Q at `freq_hz`, unity at Nyquist.
+pub fn BiquadCoeffs.rbj_highpass(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let alpha = std.f64.sin(w0) / (2.0 * clamp_q(q))
+    let h = sqr(std.f64.cos(0.5 * w0)) // (1 + cos w0)/2
+    normalised(h, -2.0 * h, h, 1.0 + alpha, -2.0 * std.f64.cos(w0), 1.0 - alpha)
+}
+
+/// RBJ band-pass with constant skirt gain, `H(s) = s/(s^2 + s/Q + 1)`. Peak gain is Q.
+pub fn BiquadCoeffs.rbj_bandpass_skirt(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let half = 0.5 * std.f64.sin(w0)
+    let alpha = half / clamp_q(q)
+    normalised(half, 0.0, -half, 1.0 + alpha, -2.0 * std.f64.cos(w0), 1.0 - alpha)
+}
+
+/// RBJ band-pass with constant 0 dB peak gain, `H(s) = (s/Q)/(s^2 + s/Q + 1)`.
+pub fn BiquadCoeffs.rbj_bandpass_peak(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let alpha = std.f64.sin(w0) / (2.0 * clamp_q(q))
+    normalised(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * std.f64.cos(w0), 1.0 - alpha)
+}
+
+/// RBJ notch, `H(s) = (s^2 + 1)/(s^2 + s/Q + 1)`. Null at `freq_hz`, unity at DC and Nyquist.
+pub fn BiquadCoeffs.rbj_notch(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let alpha = std.f64.sin(w0) / (2.0 * clamp_q(q))
+    let m = -2.0 * std.f64.cos(w0)
+    normalised(1.0, m, 1.0, 1.0 + alpha, m, 1.0 - alpha)
+}
+
+/// RBJ all-pass, `H(s) = (s^2 - s/Q + 1)/(s^2 + s/Q + 1)`. Unit magnitude everywhere, phase
+/// -180 degrees at `freq_hz`.
+pub fn BiquadCoeffs.rbj_allpass(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let alpha = std.f64.sin(w0) / (2.0 * clamp_q(q))
+    let n = 1.0 / (1.0 + alpha)
+    let a1 = -2.0 * std.f64.cos(w0) * n
+    let a2 = (1.0 - alpha) * n
+    BiquadCoeffs { b0: a2, b1: a1, b2: 1.0, a1: a1, a2: a2 }
+}
+
+/// RBJ peaking EQ, `H(s) = (s^2 + s*A/Q + 1)/(s^2 + s/(A*Q) + 1)`, `A = 10^(gain_db/40)`.
+/// Gain `gain_db` at `freq_hz`, 0 dB at DC and Nyquist. A cut is the exact inverse of the boost.
+pub fn BiquadCoeffs.rbj_peaking(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let a = amp_a(gain_db)
+    let alpha = std.f64.sin(w0) / (2.0 * clamp_q(q))
+    let m = -2.0 * std.f64.cos(w0)
+    normalised(1.0 + alpha * a, m, 1.0 - alpha * a, 1.0 + alpha / a, m, 1.0 - alpha / a)
+}
+
+/// RBJ low shelf, `H(s) = A*(s^2 + sqrt(A)/Q*s + A)/(A*s^2 + sqrt(A)/Q*s + 1)`. Gain `gain_db` at
+/// DC, half of it (in dB) at `freq_hz`, 0 dB at Nyquist. Use `q_from_shelf_slope` for slope input.
+pub fn BiquadCoeffs.rbj_low_shelf(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let a = amp_a(gain_db)
+    let c = std.f64.cos(w0)
+    let t = std.f64.sqrt(a) * std.f64.sin(w0) / clamp_q(q)
+    let p = a + 1.0
+    let m = a - 1.0
+    normalised(
+        a * (p - m * c + t), 2.0 * a * (m - p * c), a * (p - m * c - t),
+        p + m * c + t, -2.0 * (m + p * c), p + m * c - t,
+    )
+}
+
+/// RBJ high shelf, `H(s) = A*(A*s^2 + sqrt(A)/Q*s + 1)/(s^2 + sqrt(A)/Q*s + A)`. 0 dB at DC, half
+/// of `gain_db` at `freq_hz`, `gain_db` at Nyquist. Use `q_from_shelf_slope` for slope input.
+pub fn BiquadCoeffs.rbj_high_shelf(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let a = amp_a(gain_db)
+    let c = std.f64.cos(w0)
+    let t = std.f64.sqrt(a) * std.f64.sin(w0) / clamp_q(q)
+    let p = a + 1.0
+    let m = a - 1.0
+    normalised(
+        a * (p + m * c + t), -2.0 * a * (m + p * c), a * (p + m * c - t),
+        p - m * c + t, 2.0 * (m - p * c), p - m * c - t,
+    )
+}
+
+// ---- Vicanek matched -------------------------------------------------------
+
+// Impulse-invariant poles of `s^2 + (w0/Q) s + w0^2` (BiquadFits.pdf eq. 12) plus the
+// squared-magnitude terms shared by the matched designs.
+priv struct MatchedPoles {
+    a1: f64
+    a2: f64
+    phi0: f64
+    phi1: f64
+    r0: f64 // 1 + a1 + a2 = sqrt(A0)
+    aa0: f64
+    aa1: f64
+    aa2: f64
+    den: f64 // |1 + a1 z^-1 + a2 z^-2|^2 at w0
+}
+
+priv fn matched_poles(w0: f64, q: f64) -> MatchedPoles {
+    let d = 0.5 / q
+    let a1 = if d <= 1.0 {
+        -2.0 * std.f64.exp(-d * w0) * std.f64.cos(std.f64.sqrt(1.0 - d * d) * w0)
+    } else {
+        // -2 exp(-d w0) cosh(sqrt(d^2 - 1) w0)
+        let r = std.f64.sqrt(d * d - 1.0) * w0
+        -(std.f64.exp(r - d * w0) + std.f64.exp(-r - d * w0))
+    }
+    let a2 = std.f64.exp(-2.0 * d * w0)
+    let phi1 = sqr(std.f64.sin(0.5 * w0))
+    let r0 = 1.0 + a1 + a2
+    // Equal to A0 phi0 + A1 phi1 + A2 phi2, written as a sum of squares to avoid cancellation.
+    let den = sqr(r0 - 2.0 * (1.0 + a2) * phi1) + sqr((1.0 - a2) * std.f64.sin(w0))
+    MatchedPoles {
+        a1: a1, a2: a2
+        phi0: 1.0 - phi1, phi1: phi1
+        r0: r0
+        aa0: r0 * r0, aa1: sqr(1.0 - a1 + a2), aa2: -4.0 * a2
+        den: den
+    }
+}
+
+/// Vicanek matched low-pass (Matched Second Order Digital Filters, 2016, sec. 4.1,
+/// https://www.vicanek.de/articles/BiquadFits.pdf). Unity at DC, exact gain Q at `freq_hz`,
+/// `b2 = 0`. The stopband next to Nyquist reads up to about 1.7 dB high at Q = 0.7071.
+pub fn BiquadCoeffs.matched_lowpass(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let qq = clamp_q(q)
+    let p = matched_poles(design_w0(sample_rate, freq_hz), qq)
+    // Rounding can push B1 below zero at very low frequency and high Q.
+    let r1 = sqrt0((p.den * qq * qq - p.aa0 * p.phi0) / p.phi1)
+    let b0 = 0.5 * (p.r0 + r1)
+    BiquadCoeffs { b0: b0, b1: p.r0 - b0, b2: 0.0, a1: p.a1, a2: p.a2 }
+}
+
+/// Vicanek matched high-pass (2016, sec. 4.2). Double zero at DC, exact gain Q at `freq_hz`.
+pub fn BiquadCoeffs.matched_highpass(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let qq = clamp_q(q)
+    let p = matched_poles(design_w0(sample_rate, freq_hz), qq)
+    let b0 = std.f64.sqrt(p.den) * qq / (4.0 * p.phi1)
+    BiquadCoeffs { b0: b0, b1: -2.0 * b0, b2: b0, a1: p.a1, a2: p.a2 }
+}
+
+/// Vicanek matched band-pass (2016, sec. 4.3). Zero at DC, 0 dB maximum at `freq_hz`. Multiply by
+/// Q (see `scaled`) for the constant-skirt variant.
+pub fn BiquadCoeffs.matched_bandpass(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let p = matched_poles(design_w0(sample_rate, freq_hz), clamp_q(q))
+    let r2 = -p.aa0 + p.aa1 + 4.0 * (p.phi0 - p.phi1) * p.aa2
+    let bb2 = (p.den - r2 * p.phi1) / (4.0 * p.phi1 * p.phi1)
+    let bb1 = r2 + 4.0 * (p.phi1 - p.phi0) * bb2
+    let b1 = -0.5 * sqrt0(bb1)
+    let b0 = 0.5 * (sqrt0(bb2 + b1 * b1) - b1)
+    BiquadCoeffs { b0: b0, b1: b1, b2: -b0 - b1, a1: p.a1, a2: p.a2 }
+}
+
+priv fn matched_bell_boost(w0: f64, q: f64, gain_lin: f64) -> BiquadCoeffs {
+    let p = matched_poles(w0, std.f64.sqrt(gain_lin) * q)
+    let gg = gain_lin * gain_lin
+    let r1 = p.den * gg
+    let r2 = (-p.aa0 + p.aa1 + 4.0 * (p.phi0 - p.phi1) * p.aa2) * gg
+    let bb2 = (r1 - r2 * p.phi1 - p.aa0) / (4.0 * p.phi1 * p.phi1)
+    let bb1 = r2 + p.aa0 + 4.0 * (p.phi1 - p.phi0) * bb2
+    let s1 = sqrt0(bb1)
+    let w = 0.5 * (p.r0 + s1)
+    let b0 = 0.5 * (w + sqrt0(w * w + bb2))
+    BiquadCoeffs { b0: b0, b1: 0.5 * (p.r0 - s1), b2: -bb2 / (4.0 * b0), a1: p.a1, a2: p.a2 }
+}
+
+/// Vicanek matched bell (2016, sec. 4.4), prototype `(s^2 + s*A/Q + 1)/(s^2 + s/(A*Q) + 1)` as in
+/// `rbj_peaking`. 0 dB at DC, exactly `gain_db` and an extremum at `freq_hz`. A cut is built as the
+/// inverse of the matching boost, so the two cancel; the paper's direct cut does not mirror.
+pub fn BiquadCoeffs.matched_bell(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> BiquadCoeffs {
+    let g = clamp_gain_db(gain_db)
+    let w0 = design_w0(sample_rate, freq_hz)
+    let boost = matched_bell_boost(w0, clamp_q(q), std.f64.pow(10.0, std.f64.abs(g) / 20.0))
+    if g < 0.0 { boost.inverse() } else { boost }
+}
+
+/// Matched notch. Not from a Vicanek paper: our own construction, which keeps the
+/// impulse-invariant poles of `matched_poles`, puts the zeros on the unit circle at `freq_hz` and
+/// normalises DC to unity. It equals the matched bell equations with the gain set to zero.
+/// The null is exact. Nyquist is not constrained: narrow notches track the analog one closely,
+/// wide ones near Nyquist (Q below about 1 above 15 kHz at 44.1 kHz) deviate by several dB.
+pub fn BiquadCoeffs.matched_notch(sample_rate: f64, freq_hz: f64, q: f64) -> BiquadCoeffs {
+    let w0 = design_w0(sample_rate, freq_hz)
+    let p = matched_poles(w0, clamp_q(q))
+    let k = p.r0 / (4.0 * p.phi1) // (1 + a1 + a2)/(2 - 2 cos w0)
+    BiquadCoeffs { b0: k, b1: -2.0 * k * std.f64.cos(w0), b2: k, a1: p.a1, a2: p.a2 }
+}
+
+// Vicanek two-pole high shelf for a linear gain `g >= 1`, `fc` in units of Nyquist.
+// Same equations as the paper's appendix A.1. The factor (g - 1/g)^2, which cancels between the
+// numerators and the determinant of its 2x2 system, is divided out, and the back-substitution for
+// aa1 is replaced by Cramer's rule. That keeps the precision at low fc and needs no special case
+// at g = 1.
+priv fn matched_high_shelf_boost(fc: f64, g: f64) -> BiquadCoeffs {
+    let inv_g = 1.0 / g
+    let fc2 = fc * fc
+    let fc4 = fc2 * fc2
+    let hny = (fc4 + g) / (fc4 + inv_g)
+
+    let f12 = fc2 / (0.160 + 1.543 * fc2)
+    let f14 = f12 * f12
+    let phi1 = sqr(std.f64.sin(0.5 * PI * std.f64.sqrt(f12)))
+    let n1 = 1.0 / (fc4 + f14 * inv_g)
+    let d1 = f14 * n1 * (1.0 - phi1)                         // (h1 - 1)(1 - phi1)/(g - 1/g)
+    let e1 = fc4 * (1.0 - f14) * n1 / (fc4 + inv_g)          // (hny - h1)/(g - 1/g)
+
+    let f22 = fc2 / (0.947 + 3.806 * fc2)
+    let f24 = f22 * f22
+    let phi2 = sqr(std.f64.sin(0.5 * PI * std.f64.sqrt(f22)))
+    let n2 = 1.0 / (fc4 + f24 * inv_g)
+    let d2 = f24 * n2 * (1.0 - phi2)
+    let e2 = fc4 * (1.0 - f24) * n2 / (fc4 + inv_g)
+
+    let det = phi1 * phi2 * (phi1 * e1 * d2 - phi2 * e2 * d1)
+    let alfa1 = (phi2 * phi2 * e2 * d1 - phi1 * phi1 * e1 * d2) / det
+    let aa1 = d1 * d2 * (phi2 - phi1) / det
+    let bb1 = hny * aa1
+    let aa2 = 0.25 * (alfa1 - aa1)
+    let bb2 = 0.25 * (alfa1 - bb1)
+
+    let v = 0.5 * (1.0 + sqrt0(aa1))
+    let w = 0.5 * (1.0 + sqrt0(bb1))
+    let a0 = 0.5 * (v + sqrt0(v * v + aa2))
+    let b0 = 0.5 * (w + sqrt0(w * w + bb2))
+    normalised(b0, 1.0 - w, -0.25 * bb2 / b0, a0, 1.0 - v, -0.25 * aa2 / a0)
+}
+
+priv fn matched_shelf_unit(sample_rate: f64, freq_hz: f64, gain_db: f64) -> BiquadCoeffs {
+    let fc = 2.0 * clamp_design_hz(freq_hz, sample_rate) / safe_sample_rate(sample_rate)
+    matched_high_shelf_boost(fc, std.f64.pow(10.0, std.f64.abs(gain_db) / 20.0))
+}
+
+/// Vicanek two-pole Butterworth high shelf (Matched Two-Pole Digital Shelving Filters, 2024,
+/// https://vicanek.de/articles/2poleShelvingFits.pdf). Same prototype as `rbj_high_shelf` at
+/// Q = `1/sqrt(2)`; other Q values have no known matched closed form. 0 dB at DC, half of
+/// `gain_db` near `freq_hz`. A cut is the exact inverse of the matching boost.
+pub fn BiquadCoeffs.matched_high_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> BiquadCoeffs {
+    let g = clamp_gain_db(gain_db)
+    let boost = matched_shelf_unit(sample_rate, freq_hz, g)
+    if g < 0.0 { boost.inverse() } else { boost }
+}
+
+/// Vicanek two-pole Butterworth low shelf: the high shelf with the opposite gain, scaled by the
+/// shelf gain. Exactly `gain_db` at DC. A cut is the exact inverse of the matching boost.
+pub fn BiquadCoeffs.matched_low_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> BiquadCoeffs {
+    let g = clamp_gain_db(gain_db)
+    let boost = matched_shelf_unit(sample_rate, freq_hz, g)
+    let shelf = if g < 0.0 { boost } else { boost.inverse() }
+    shelf.scaled(std.f64.pow(10.0, g / 20.0))
+}
+
+// ---- Coefficient operations and responses ----------------------------------
+
+/// Exact inverse filter: numerator and denominator swapped, renormalised by `b0`. Only valid for
+/// a minimum-phase filter (see `is_minimum_phase`), otherwise the result is unstable.
+pub fn BiquadCoeffs.inverse(c: BiquadCoeffs) -> BiquadCoeffs {
+    normalised(1.0, c.a1, c.a2, c.b0, c.b1, c.b2)
+}
+
+/// The same filter with its output multiplied by the linear gain `gain`.
+pub fn BiquadCoeffs.scaled(c: BiquadCoeffs, gain: f64) -> BiquadCoeffs {
+    BiquadCoeffs { b0: c.b0 * gain, b1: c.b1 * gain, b2: c.b2 * gain, a1: c.a1, a2: c.a2 }
+}
+
+/// True when both poles lie strictly inside the unit circle: `|a1| - 1 < a2 < 1`.
+pub fn BiquadCoeffs.is_stable(c: BiquadCoeffs) -> bool {
+    c.a2 < 1.0 && 1.0 + c.a1 + c.a2 > 0.0 && 1.0 - c.a1 + c.a2 > 0.0
+}
+
+/// True when both zeros lie strictly inside the unit circle (and `b0 > 0`).
+pub fn BiquadCoeffs.is_minimum_phase(c: BiquadCoeffs) -> bool {
+    c.b0 > 0.0 && c.b2 < c.b0 && c.b0 + c.b1 + c.b2 > 0.0 && c.b0 - c.b1 + c.b2 > 0.0
+}
+
+// Real and imaginary part of `e^(jw) * (p0 + p1 e^(-jw) + p2 e^(-2jw))`, written around
+// sin^2(w/2) so that low frequencies do not lose precision.
+priv fn poly2(p0: f64, p1: f64, p2: f64, phi1: f64, sw: f64) -> (f64, f64) {
+    ((p0 + p1 + p2) - 2.0 * (p0 + p2) * phi1, (p0 - p2) * sw)
+}
+
+// Group delay contribution of `p0 + p1 z^-1 + p2 z^-2`, relative to one sample and negated.
+priv fn poly2_delay(p0: f64, p1: f64, p2: f64, phi1: f64, sw: f64) -> f64 {
+    let (re, im) = poly2(p0, p1, p2, phi1, sw)
+    let n = re * re + im * im
+    let t = (p0 - p2) * ((p0 + p1 + p2) - 2.0 * p1 * phi1)
+    if n > 0.0 { t / n } else { 0.0 }
+}
+
+/// Linear magnitude `|H|` at `freq_hz` (clamped to DC .. Nyquist).
+pub fn BiquadCoeffs.magnitude(c: BiquadCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let w = eval_w(freq_hz, sample_rate)
+    let phi1 = sqr(std.f64.sin(0.5 * w))
+    let sw = std.f64.sin(w)
+    let (nr, ni) = poly2(c.b0, c.b1, c.b2, phi1, sw)
+    let (dr, di) = poly2(1.0, c.a1, c.a2, phi1, sw)
+    std.f64.sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
+}
+
+/// Magnitude in dB at `freq_hz`, floored at `DB_FLOOR`.
+pub fn BiquadCoeffs.magnitude_db(c: BiquadCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    magnitude_to_db(c.magnitude(freq_hz, sample_rate))
+}
+
+/// Phase of `H` at `freq_hz` in radians, wrapped to `(-pi, pi]`.
+pub fn BiquadCoeffs.phase(c: BiquadCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let w = eval_w(freq_hz, sample_rate)
+    let phi1 = sqr(std.f64.sin(0.5 * w))
+    let sw = std.f64.sin(w)
+    let (nr, ni) = poly2(c.b0, c.b1, c.b2, phi1, sw)
+    let (dr, di) = poly2(1.0, c.a1, c.a2, phi1, sw)
+    wrap_phase(std.f64.atan2(ni, nr) - std.f64.atan2(di, dr))
+}
+
+/// Group delay `-d(phase)/dw` at `freq_hz`, in samples. A zero exactly on the unit circle at the
+/// evaluated frequency contributes nothing (the delay is undefined there).
+pub fn BiquadCoeffs.group_delay(c: BiquadCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let w = eval_w(freq_hz, sample_rate)
+    let phi1 = sqr(std.f64.sin(0.5 * w))
+    let sw = std.f64.sin(w)
+    poly2_delay(1.0, c.a1, c.a2, phi1, sw) - poly2_delay(c.b0, c.b1, c.b2, phi1, sw)
+}
+
+// ============================================================================
+// Second-order processor
+// ============================================================================
+
+/// Second-order section, transposed direct form II in f64:
+/// `y = b0 x + s1;  s1 = b1 x - a1 y + s2;  s2 = b2 x - a2 y`.
+/// Coefficients may change between samples, but this structure is not meant for audio-rate
+/// modulation; use a state-variable filter for that.
+@derive(Copy, Eq)
+pub struct Biquad {
+    pub c: BiquadCoeffs
+    pub s1: f64
+    pub s2: f64
+}
+
+/// A cleared section with coefficients `c`.
+pub fn Biquad.new(c: BiquadCoeffs) -> Biquad {
+    Biquad { c: c, s1: 0.0, s2: 0.0 }
+}
+
+/// Replaces the coefficients and keeps the filter state.
+pub fn Biquad.set_coeffs(mut f: Biquad, c: BiquadCoeffs) {
+    f.c = c
+}
+
+/// Clears the filter state.
+pub fn Biquad.reset(mut f: Biquad) {
+    f.s1 = 0.0
+    f.s2 = 0.0
+}
+
+/// Filters one sample.
+pub fn Biquad.process(mut f: Biquad, x: f64) -> f64 {
+    let y = f.c.b0 * x + f.s1
+    f.s1 = blood_dsp_core.math.flush_denormal_f64(f.c.b1 * x - f.c.a1 * y + f.s2)
+    f.s2 = blood_dsp_core.math.flush_denormal_f64(f.c.b2 * x - f.c.a2 * y)
+    y
+}
+
+// ============================================================================
+// First-order coefficients
+// ============================================================================
+
+/// Coefficients of `H(z) = (b0 + b1 z^-1) / (1 + a1 z^-1)`.
+///
+/// `lowpass`, `highpass`, `allpass`, `low_shelf` and `high_shelf` are bilinear transforms,
+/// prewarped with `K = tan(pi * freq_hz / sample_rate)`. `matched_*` designs stay close to the
+/// analog magnitude up to Nyquist. Frequencies are clamped to `1 Hz .. 0.4995 * sample_rate`,
+/// gains to +-48 dB.
+@derive(Copy, Eq)
+pub struct FirstOrderCoeffs {
+    pub b0: f64
+    pub b1: f64
+    pub a1: f64
+}
+
+/// Pass-through coefficients (`H(z) = 1`).
+pub fn FirstOrderCoeffs.identity() -> FirstOrderCoeffs {
+    FirstOrderCoeffs { b0: 1.0, b1: 0.0, a1: 0.0 }
+}
+
+/// Bilinear transform of `H(s) = (n0 + n1 s)/(d0 + d1 s)`, `s` normalised so that the design
+/// frequency is 1 rad/s and `freq_hz` is where it lands. `d0` and `d1` must be positive.
+pub fn FirstOrderCoeffs.bilinear(
+    sample_rate: f64, freq_hz: f64, n0: f64, n1: f64, d0: f64, d1: f64,
+) -> FirstOrderCoeffs {
+    let k = std.f64.tan(0.5 * design_w0(sample_rate, freq_hz))
+    let n = 1.0 / (d0 * k + d1)
+    FirstOrderCoeffs { b0: (n0 * k + n1) * n, b1: (n0 * k - n1) * n, a1: (d0 * k - d1) * n }
+}
+
+/// First-order low-pass, `H(s) = 1/(1 + s)`. -3.0103 dB at `freq_hz`, zero at Nyquist.
+pub fn FirstOrderCoeffs.lowpass(sample_rate: f64, freq_hz: f64) -> FirstOrderCoeffs {
+    FirstOrderCoeffs.bilinear(sample_rate, freq_hz, 1.0, 0.0, 1.0, 1.0)
+}
+
+/// First-order high-pass, `H(s) = s/(1 + s)`. -3.0103 dB at `freq_hz`, zero at DC.
+pub fn FirstOrderCoeffs.highpass(sample_rate: f64, freq_hz: f64) -> FirstOrderCoeffs {
+    FirstOrderCoeffs.bilinear(sample_rate, freq_hz, 0.0, 1.0, 1.0, 1.0)
+}
+
+/// First-order all-pass, `H(s) = (1 - s)/(1 + s)`. Phase 0 at DC, -90 degrees at `freq_hz`,
+/// -180 degrees at Nyquist.
+pub fn FirstOrderCoeffs.allpass(sample_rate: f64, freq_hz: f64) -> FirstOrderCoeffs {
+    let k = std.f64.tan(0.5 * design_w0(sample_rate, freq_hz))
+    let a = (k - 1.0) / (k + 1.0)
+    FirstOrderCoeffs { b0: a, b1: 1.0, a1: a }
+}
+
+/// First-order low shelf, `H(s) = (s + A)/(s + 1/A)`, `A = 10^(gain_db/40)`. `gain_db` at DC,
+/// half of it at `freq_hz`, 0 dB at Nyquist.
+pub fn FirstOrderCoeffs.low_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> FirstOrderCoeffs {
+    let a = amp_a(gain_db)
+    FirstOrderCoeffs.bilinear(sample_rate, freq_hz, a, 1.0, 1.0 / a, 1.0)
+}
+
+/// First-order high shelf, `H(s) = (1 + A s)/(1 + s/A)`, `A = 10^(gain_db/40)`. 0 dB at DC, half
+/// of `gain_db` at `freq_hz`, `gain_db` at Nyquist.
+pub fn FirstOrderCoeffs.high_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> FirstOrderCoeffs {
+    let a = amp_a(gain_db)
+    FirstOrderCoeffs.bilinear(sample_rate, freq_hz, 1.0, a, 1.0, 1.0 / a)
+}
+
+// Impulse-invariant pole `a1 = -exp(-w)` with |1 + a1 z^-1|^2 / 2 at w: the squared numerator
+// magnitude needed for -3.0103 dB there.
+priv fn matched_pole1(w0: f64) -> (f64, f64, f64) {
+    let a1 = -std.f64.exp(-w0)
+    let phi1 = sqr(std.f64.sin(0.5 * w0))
+    (a1, phi1, 0.5 * (sqr(1.0 + a1) * (1.0 - phi1) + sqr(1.0 - a1) * phi1))
+}
+
+/// Matched one-pole low-pass. Our own construction, by analogy with Vicanek's second-order
+/// low-pass: impulse-invariant pole, numerator solved for unity at DC and exactly -3.0103 dB at
+/// `freq_hz`. Against the analog one-pole at 44.1 kHz it is at most 1.5 dB high, near 20 kHz.
+pub fn FirstOrderCoeffs.matched_lowpass(sample_rate: f64, freq_hz: f64) -> FirstOrderCoeffs {
+    let (a1, phi1, target) = matched_pole1(design_w0(sample_rate, freq_hz))
+    let r0 = 1.0 + a1
+    let r1 = sqrt0((target - r0 * r0 * (1.0 - phi1)) / phi1)
+    FirstOrderCoeffs { b0: 0.5 * (r0 + r1), b1: 0.5 * (r0 - r1), a1: a1 }
+}
+
+/// Matched one-pole high-pass. Our own construction: impulse-invariant pole, zero at DC, scaled to
+/// exactly -3.0103 dB at `freq_hz`. Within 0.8 dB of the analog one-pole up to 18 kHz at 44.1 kHz.
+pub fn FirstOrderCoeffs.matched_highpass(sample_rate: f64, freq_hz: f64) -> FirstOrderCoeffs {
+    let (a1, phi1, target) = matched_pole1(design_w0(sample_rate, freq_hz))
+    let b0 = 0.5 * std.f64.sqrt(target / phi1)
+    FirstOrderCoeffs { b0: b0, b1: -b0, a1: a1 }
+}
+
+// Vicanek one-pole high shelf for linear gain `g >= 1` (ShelvingFits.pdf eq. 12, fm = 0.9).
+priv fn matched_high_shelf1_boost(fc: f64, g: f64) -> FirstOrderCoeffs {
+    let inv_phim = 1.0 / (1.0 - std.f64.cos(0.9 * PI))
+    let t = 2.0 / (PI * PI)
+    let inv_fm2 = 1.0 / 0.81
+    let alpha = t * (inv_fm2 + 1.0 / (g * fc * fc)) - inv_phim
+    let beta = t * (inv_fm2 + g / (fc * fc)) - inv_phim
+    let sa = std.f64.sqrt(1.0 + 2.0 * alpha)
+    let sb = std.f64.sqrt(1.0 + 2.0 * beta)
+    let da = 1.0 + alpha + sa
+    let db = 1.0 + beta + sb
+    // (1 + a1)/(1 + b) with both sums written out, so that low fc keeps its precision.
+    let b0 = (1.0 + sa) * db / (da * (1.0 + sb))
+    FirstOrderCoeffs { b0: b0, b1: -b0 * beta / db, a1: -alpha / da }
+}
+
+priv fn matched_shelf1_unit(sample_rate: f64, freq_hz: f64, gain_db: f64) -> FirstOrderCoeffs {
+    let fc = 2.0 * clamp_design_hz(freq_hz, sample_rate) / safe_sample_rate(sample_rate)
+    matched_high_shelf1_boost(fc, std.f64.pow(10.0, std.f64.abs(gain_db) / 20.0))
+}
+
+/// Vicanek one-pole high shelf (Matched One-Pole Digital Shelving Filters, 2019, eq. 12,
+/// https://www.vicanek.de/articles/ShelvingFits.pdf), same prototype as `high_shelf`. 0 dB at DC;
+/// the analog gain is matched at 0.9 of Nyquist. A cut is the exact inverse of the boost.
+pub fn FirstOrderCoeffs.matched_high_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> FirstOrderCoeffs {
+    let g = clamp_gain_db(gain_db)
+    let boost = matched_shelf1_unit(sample_rate, freq_hz, g)
+    if g < 0.0 { boost.inverse() } else { boost }
+}
+
+/// Vicanek one-pole low shelf: the high shelf with the opposite gain, scaled by the shelf gain.
+/// Exactly `gain_db` at DC. A cut is the exact inverse of the boost.
+pub fn FirstOrderCoeffs.matched_low_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> FirstOrderCoeffs {
+    let g = clamp_gain_db(gain_db)
+    let boost = matched_shelf1_unit(sample_rate, freq_hz, g)
+    let shelf = if g < 0.0 { boost } else { boost.inverse() }
+    shelf.scaled(std.f64.pow(10.0, g / 20.0))
+}
+
+/// Exact inverse filter. Only valid when the zero lies inside the unit circle (`|b1| < |b0|`).
+pub fn FirstOrderCoeffs.inverse(c: FirstOrderCoeffs) -> FirstOrderCoeffs {
+    let n = 1.0 / c.b0
+    FirstOrderCoeffs { b0: n, b1: c.a1 * n, a1: c.b1 * n }
+}
+
+/// The same filter with its output multiplied by the linear gain `gain`.
+pub fn FirstOrderCoeffs.scaled(c: FirstOrderCoeffs, gain: f64) -> FirstOrderCoeffs {
+    FirstOrderCoeffs { b0: c.b0 * gain, b1: c.b1 * gain, a1: c.a1 }
+}
+
+/// True when the pole lies strictly inside the unit circle.
+pub fn FirstOrderCoeffs.is_stable(c: FirstOrderCoeffs) -> bool {
+    c.a1 > -1.0 && c.a1 < 1.0
+}
+
+// Real and imaginary part of `e^(jw/2) * (p0 + p1 e^(-jw))`.
+priv fn poly1(p0: f64, p1: f64, ch: f64, sh: f64) -> (f64, f64) {
+    ((p0 + p1) * ch, (p0 - p1) * sh)
+}
+
+priv fn poly1_delay(p0: f64, p1: f64, ch: f64, sh: f64) -> f64 {
+    let (re, im) = poly1(p0, p1, ch, sh)
+    let n = re * re + im * im
+    if n > 0.0 { 0.5 * (p0 - p1) * (p0 + p1) / n } else { 0.0 }
+}
+
+/// Linear magnitude `|H|` at `freq_hz` (clamped to DC .. Nyquist).
+pub fn FirstOrderCoeffs.magnitude(c: FirstOrderCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let h = 0.5 * eval_w(freq_hz, sample_rate)
+    let ch = std.f64.cos(h)
+    let sh = std.f64.sin(h)
+    let (nr, ni) = poly1(c.b0, c.b1, ch, sh)
+    let (dr, di) = poly1(1.0, c.a1, ch, sh)
+    std.f64.sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
+}
+
+/// Magnitude in dB at `freq_hz`, floored at `DB_FLOOR`.
+pub fn FirstOrderCoeffs.magnitude_db(c: FirstOrderCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    magnitude_to_db(c.magnitude(freq_hz, sample_rate))
+}
+
+/// Phase of `H` at `freq_hz` in radians, wrapped to `(-pi, pi]`.
+pub fn FirstOrderCoeffs.phase(c: FirstOrderCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let h = 0.5 * eval_w(freq_hz, sample_rate)
+    let ch = std.f64.cos(h)
+    let sh = std.f64.sin(h)
+    let (nr, ni) = poly1(c.b0, c.b1, ch, sh)
+    let (dr, di) = poly1(1.0, c.a1, ch, sh)
+    wrap_phase(std.f64.atan2(ni, nr) - std.f64.atan2(di, dr))
+}
+
+/// Group delay `-d(phase)/dw` at `freq_hz`, in samples. A zero exactly on the unit circle at the
+/// evaluated frequency contributes nothing (the delay is undefined there).
+pub fn FirstOrderCoeffs.group_delay(c: FirstOrderCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let h = 0.5 * eval_w(freq_hz, sample_rate)
+    let ch = std.f64.cos(h)
+    let sh = std.f64.sin(h)
+    poly1_delay(1.0, c.a1, ch, sh) - poly1_delay(c.b0, c.b1, ch, sh)
+}
+
+// ============================================================================
+// First-order processor
+// ============================================================================
+
+/// First-order section, transposed direct form II in f64: `y = b0 x + s;  s = b1 x - a1 y`.
+@derive(Copy, Eq)
+pub struct FirstOrder {
+    pub c: FirstOrderCoeffs
+    pub s1: f64
+}
+
+/// A cleared section with coefficients `c`.
+pub fn FirstOrder.new(c: FirstOrderCoeffs) -> FirstOrder {
+    FirstOrder { c: c, s1: 0.0 }
+}
+
+/// Replaces the coefficients and keeps the filter state.
+pub fn FirstOrder.set_coeffs(mut f: FirstOrder, c: FirstOrderCoeffs) {
+    f.c = c
+}
+
+/// Clears the filter state.
+pub fn FirstOrder.reset(mut f: FirstOrder) {
+    f.s1 = 0.0
+}
+
+/// Filters one sample.
+pub fn FirstOrder.process(mut f: FirstOrder, x: f64) -> f64 {
+    let y = f.c.b0 * x + f.s1
+    f.s1 = blood_dsp_core.math.flush_denormal_f64(f.c.b1 * x - f.c.a1 * y)
+    y
+}
