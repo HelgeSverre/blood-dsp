@@ -1,0 +1,966 @@
+namespace blood_dsp_core.svf_va_tests
+
+// State-variable and virtual-analog filter tests. Expected values come from the closed-form analog
+// responses; audio checks run impulses, sines or noise through the filters.
+
+priv const PI: f64 = 3.14159265358979323846
+priv const FS: f64 = 48000.0
+priv const Q_BUTTER: f64 = 0.7071067811865476
+
+priv fn db(x: f64) -> f64 {
+    20.0 * std.f64.log10(if x > 1.0e-30 { x } else { 1.0e-30 })
+}
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool {
+    std.f64.abs(a - b) <= tolerance
+}
+
+/// Deterministic white noise in [-1, 1).
+@derive(Copy, Eq)
+priv struct Noise {
+    pub x: u64
+}
+
+@overflow(wrap)
+priv fn Noise.next(mut n: Noise) -> f64 {
+    n.x = n.x ^ (n.x << 13u64)
+    n.x = n.x ^ (n.x >> 7u64)
+    n.x = n.x ^ (n.x << 17u64)
+    (n.x >> 11u64).to_f64() / 4503599627370496.0 - 1.0
+}
+
+priv fn noise() -> Noise {
+    Noise { x: 0x9E3779B97F4A7C15u64 }
+}
+
+/// Single-bin DTFT of the response to an impulse of height `amp`, divided by `amp`.
+priv fn impulse_dtft(freq: f64, sr: f64, n: u64, amp: f64, step: (f64) -> f64) -> (f64, f64) {
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < n {
+        let y = step(if i == 0u64 { amp } else { 0.0 }) / amp
+        let w = 2.0 * PI * freq * i.to_f64() / sr
+        re = re + y * std.f64.cos(w)
+        im = im - y * std.f64.sin(w)
+        i = i + 1u64
+    }
+    (re, im)
+}
+
+priv fn impulse_gain(freq: f64, sr: f64, n: u64, amp: f64, step: (f64) -> f64) -> f64 {
+    let (re, im) = impulse_dtft(freq, sr, n, amp, step)
+    std.f64.hypot(re, im)
+}
+
+/// Largest |output| for white noise input of the given amplitude. Infinity if anything is not finite.
+priv fn noise_peak(n: u64, amp: f64, step: (f64) -> f64) -> f64 {
+    let r = noise()
+    let peak = 0.0
+    let i = 0u64
+    while i < n {
+        let y = std.f64.abs(step(amp * r.next()))
+        if !std.f64.is_finite(y) { return std.f64.INFINITY }
+        if y > peak { peak = y }
+        i = i + 1u64
+    }
+    peak
+}
+
+/// Free-running oscillation: impulse, skip half, then `(frequency, peak early, peak late)` of the
+/// second half, whose first and last quarter give the two peaks.
+priv fn oscillation(sr: f64, n: u64, impulse: f64, step: (f64) -> f64) -> (f64, f64, f64) {
+    let half = n / 2u64
+    let quarter = n / 8u64
+    let prev: f64 = 0.0
+    let first = 0.0
+    let last = 0.0
+    let count = 0u64
+    let early = 0.0
+    let late = 0.0
+    let i = 0u64
+    while i < n {
+        let y = step(if i == 0u64 { impulse } else { 0.0 })
+        if i > half {
+            if prev <= 0.0 && y > 0.0 {
+                let t = (i - 1u64).to_f64() - prev / (y - prev)
+                if count == 0u64 { first = t }
+                last = t
+                count = count + 1u64
+            }
+            let m = std.f64.abs(y)
+            if i < half + quarter && m > early { early = m }
+            if i >= n - quarter && m > late { late = m }
+        }
+        prev = y
+        i = i + 1u64
+    }
+    let freq = if count > 1u64 { (count - 1u64).to_f64() * sr / (last - first) } else { 0.0 }
+    (freq, early, late)
+}
+
+priv fn cents(f: f64, target: f64) -> f64 {
+    if f <= 0.0 { return 1.0e9 }
+    1200.0 * std.f64.log2(f / target)
+}
+
+priv fn modes() -> [blood_dsp_core.filters.SvfMode; 9] {
+    [.LowPass, .BandPass, .HighPass, .Notch, .Peak, .Allpass, .Bell, .LowShelf, .HighShelf]
+}
+
+/// Reference transposed direct form II in f64.
+@derive(Copy, Eq)
+priv struct Tdf2 {
+    pub c: blood_dsp_core.filters.NormBiquad
+    pub z1: f64
+    pub z2: f64
+}
+
+priv fn Tdf2.tick(mut f: Tdf2, x: f64) -> f64 {
+    let y = f.c.b0 * x + f.z1
+    f.z1 = f.c.b1 * x - f.c.a1 * y + f.z2
+    f.z2 = f.c.b2 * x - f.c.a2 * y
+    y
+}
+
+// ---------------------------------------------------------------------------
+// Linear SVF: response
+// ---------------------------------------------------------------------------
+
+test "svf_closed_form_lp_bp_hp_gain_at_cutoff_is_q_with_exact_phase" {
+    let qs: [f64; 2] = [Q_BUTTER, 4.0]
+    let i = 0u64
+    while i < 2u64 {
+        let q = qs[i]
+        let lp = blood_dsp_core.filters.SvfCoeffs.design(.LowPass, 1000.0, q, 0.0, FS)
+        let bp = blood_dsp_core.filters.SvfCoeffs.design(.BandPass, 1000.0, q, 0.0, FS)
+        let hp = blood_dsp_core.filters.SvfCoeffs.design(.HighPass, 1000.0, q, 0.0, FS)
+        assert near(lp.magnitude(1000.0, FS), q, 1.0e-12)
+        assert near(bp.magnitude(1000.0, FS), q, 1.0e-12)
+        assert near(hp.magnitude(1000.0, FS), q, 1.0e-12)
+        assert near(lp.phase(1000.0, FS), -0.5 * PI, 1.0e-12)
+        assert near(bp.phase(1000.0, FS), 0.0, 1.0e-12)
+        assert near(hp.phase(1000.0, FS), 0.5 * PI, 1.0e-12)
+        i = i + 1u64
+    }
+    let notch = blood_dsp_core.filters.SvfCoeffs.design(.Notch, 1000.0, 2.0, 0.0, FS)
+    let peak = blood_dsp_core.filters.SvfCoeffs.design(.Peak, 1000.0, 2.0, 0.0, FS)
+    let ap = blood_dsp_core.filters.SvfCoeffs.design(.Allpass, 1000.0, 2.0, 0.0, FS)
+    assert notch.magnitude(1000.0, FS) < 1.0e-12
+    assert near(peak.magnitude(1000.0, FS), 4.0, 1.0e-12)
+    assert near(std.f64.abs(ap.phase(1000.0, FS)), PI, 1.0e-12)
+    let f: f64 = 20.0
+    while f < 24000.0 {
+        assert near(ap.magnitude(f, FS), 1.0, 1.0e-12)
+        f = f * 1.37
+    }
+}
+
+test "svf_processed_audio_gain_at_cutoff_is_q" {
+    let qs: [f64; 2] = [Q_BUTTER, 4.0]
+    let ms: [blood_dsp_core.filters.SvfMode; 3] = [.LowPass, .BandPass, .HighPass]
+    let i = 0u64
+    while i < 2u64 {
+        let m = 0u64
+        while m < 3u64 {
+            let f = blood_dsp_core.filters.Svf64.new(FS)
+            f.set_params(ms[m], 1000.0, qs[i], 0.0)
+            assert near(impulse_gain(1000.0, FS, 48000u64, 1.0, { x => f.tick(x) }), qs[i], 1.0e-9)
+            m = m + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+test "svf_bell_and_shelves_reach_their_gain" {
+    let gains: [f64; 2] = [12.0, -12.0]
+    let i = 0u64
+    while i < 2u64 {
+        let g = gains[i]
+        let bell = blood_dsp_core.filters.SvfCoeffs.design(.Bell, 1000.0, Q_BUTTER, g, FS)
+        let low = blood_dsp_core.filters.SvfCoeffs.design(.LowShelf, 1000.0, Q_BUTTER, g, FS)
+        let high = blood_dsp_core.filters.SvfCoeffs.design(.HighShelf, 1000.0, Q_BUTTER, g, FS)
+        assert near(db(bell.magnitude(0.0, FS)), 0.0, 1.0e-9)
+        assert near(db(bell.magnitude(1000.0, FS)), g, 1.0e-9)
+        assert near(db(bell.magnitude(24000.0, FS)), 0.0, 1.0e-9)
+        assert near(db(low.magnitude(0.0, FS)), g, 1.0e-9)
+        assert near(db(low.magnitude(1000.0, FS)), 0.5 * g, 1.0e-9)
+        assert near(db(low.magnitude(24000.0, FS)), 0.0, 1.0e-9)
+        assert near(db(high.magnitude(0.0, FS)), 0.0, 1.0e-9)
+        assert near(db(high.magnitude(1000.0, FS)), 0.5 * g, 1.0e-9)
+        assert near(db(high.magnitude(24000.0, FS)), g, 1.0e-9)
+        let f = blood_dsp_core.filters.Svf64.new(FS)
+        f.set_params(.Bell, 1000.0, Q_BUTTER, g)
+        assert near(db(impulse_gain(1000.0, FS, 48000u64, 1.0, { x => f.tick(x) })), g, 1.0e-6)
+        f.reset()
+        f.set_params(.LowShelf, 1000.0, Q_BUTTER, g)
+        assert near(db(impulse_gain(0.0, FS, 48000u64, 1.0, { x => f.tick(x) })), g, 1.0e-6)
+        f.reset()
+        f.set_params(.HighShelf, 1000.0, Q_BUTTER, g)
+        assert near(db(impulse_gain(24000.0, FS, 48000u64, 1.0, { x => f.tick(x) })), g, 1.0e-6)
+        i = i + 1u64
+    }
+}
+
+test "svf_closed_form_magnitude_and_phase_match_processed_audio_in_every_mode" {
+    let ms = modes()
+    let m = 0u64
+    while m < 9u64 {
+        let freq: f64 = 50.0
+        while freq < 23000.0 {
+            let f = blood_dsp_core.filters.Svf64.new(FS)
+            f.set_params(ms[m], 1000.0, 2.0, 9.0)
+            let (re, im) = impulse_dtft(freq, FS, 24000u64, 1.0, { x => f.tick(x) })
+            let (cre, cim) = f.c.response(freq, FS)
+            assert std.f64.hypot(re - cre, im - cim) < 1.0e-10
+            let mag = f.magnitude_response(freq)
+            let ph = f.phase_response(freq)
+            assert std.f64.hypot(re - mag * std.f64.cos(ph), im - mag * std.f64.sin(ph)) < 1.0e-10
+
+            // The f32 filters, from the parameters they hold.
+            let a = blood_dsp_core.filters.CytomicSvf.new(FS)
+            a.set_params(ms[m], 1000.0, 2.0, 9.0)
+            let (ar, ai) = impulse_dtft(freq, FS, 24000u64, 1.0, { x => a.tick(x.to_f32()).to_f64() })
+            let amag = a.magnitude_response(freq)
+            let aph = a.phase_response(freq)
+            assert std.f64.hypot(ar - amag * std.f64.cos(aph), ai - amag * std.f64.sin(aph)) < 1.0e-5
+            freq = freq * 3.1
+        }
+        m = m + 1u64
+    }
+}
+
+test "svf_coeffs_design_reproduces_cytomic_svf_bit_for_bit" {
+    let ms = modes()
+    let cutoffs: [f64; 4] = [5.0, 20.0, 1234.5, 23900.0]
+    let m = 0u64
+    while m < 9u64 {
+        let i = 0u64
+        while i < 4u64 {
+            let a = blood_dsp_core.filters.CytomicSvf.new(FS)
+            let b = blood_dsp_core.filters.CytomicSvf.new(FS)
+            a.set_params(ms[m], cutoffs[i], 3.0, -7.5)
+            b.set_coeffs(blood_dsp_core.filters.SvfCoeffs.design(ms[m], cutoffs[i], 3.0, -7.5, FS))
+            assert a.coeffs() == b.coeffs()
+            assert a.a1 == b.a1 && a.a2 == b.a2 && a.a3 == b.a3
+            i = i + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Biquad mapping
+// ---------------------------------------------------------------------------
+
+test "svf_nulls_against_equivalent_biquad_below_minus_150_db" {
+    let ms = modes()
+    let cutoffs: [f64; 3] = [20.0, 1000.0, 15000.0]
+    let qs: [f64; 3] = [0.5, Q_BUTTER, 10.0]
+    let rates: [f64; 2] = [48000.0, 192000.0]
+    let n = 0u64
+    while n < 162u64 {
+        let sr = rates[n % 2u64]
+        let f = blood_dsp_core.filters.Svf64.new(sr)
+        f.set_params(ms[(n / 2u64) % 9u64], cutoffs[(n / 18u64) % 3u64], qs[n / 54u64], 6.0)
+        let bq = Tdf2 { c: f.c.to_biquad(), z1: 0.0, z2: 0.0 }
+        // And back: the biquad's coefficients running in an SVF.
+        let back = blood_dsp_core.filters.Svf64.new(sr)
+        assert back.set_biquad(bq.c)
+        let r = noise()
+        let peak = 0.0
+        let peak_back = 0.0
+        let energy = 0.0
+        let i = 0u64
+        while i < 20000u64 {
+            let x = r.next()
+            let y = f.tick(x)
+            let d = std.f64.abs(y - bq.tick(x))
+            let e = std.f64.abs(y - back.tick(x))
+            if d > peak { peak = d }
+            if e > peak_back { peak_back = e }
+            energy = energy + y * y
+            i = i + 1u64
+        }
+        let rms = std.f64.sqrt(energy / 20000.0)
+        assert db(peak / rms) < -150.0
+        assert db(peak_back / rms) < -120.0
+        n = n + 1u64
+    }
+}
+
+test "svf_biquad_round_trips_within_1e_minus_9" {
+    let ms = modes()
+    let cutoffs: [f64; 4] = [20.0, 300.0, 8000.0, 90000.0]
+    let m = 0u64
+    while m < 9u64 {
+        let i = 0u64
+        while i < 4u64 {
+            let a = blood_dsp_core.filters.SvfCoeffs.design(ms[m], cutoffs[i], 5.0, 11.0, 192000.0)
+            let b = a.to_biquad()
+            if b.to_svf() is .Some(s) {
+                assert near(s.g / a.g, 1.0, 1.0e-9)
+                assert near(s.k / a.k, 1.0, 1.0e-9)
+                let c = s.to_biquad()
+                assert near(c.b0, b.b0, 1.0e-9) && near(c.b1, b.b1, 1.0e-9) && near(c.b2, b.b2, 1.0e-9)
+                assert near(c.a1, b.a1, 1.0e-9) && near(c.a2, b.a2, 1.0e-9)
+            } else {
+                assert false
+            }
+            i = i + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+test "svf_from_biquad_accepts_every_stable_pole_pair_and_rejects_the_rest" {
+    // Random points of the stability triangle, real and complex poles alike, with arbitrary zeros.
+    let r = noise()
+    let real_poles = 0u64
+    let i = 0u64
+    while i < 2000u64 {
+        let a2 = 0.99 * r.next()
+        let a1 = 0.99 * r.next() * (1.0 + a2)
+        let b = blood_dsp_core.filters.NormBiquad { b0: r.next(), b1: r.next(), b2: r.next(), a1, a2 }
+        if b.to_svf() is .Some(s) {
+            assert s.g > 0.0 && s.k > 0.0
+            let is_real = a1 * a1 >= 4.0 * a2
+            if is_real { real_poles = real_poles + 1u64 }
+            assert near(s.k, 2.0, 1.0e-6) || is_real == (s.k > 2.0)
+            let c = s.to_biquad()
+            assert near(c.b0, b.b0, 1.0e-9) && near(c.b1, b.b1, 1.0e-9) && near(c.b2, b.b2, 1.0e-9)
+            assert near(c.a1, b.a1, 1.0e-9) && near(c.a2, b.a2, 1.0e-9)
+        } else {
+            assert false
+        }
+        i = i + 1u64
+    }
+    assert real_poles > 100u64
+
+    // A first-order section and a plain gain.
+    let f = blood_dsp_core.filters.Svf64.new(FS)
+    assert f.set_biquad(blood_dsp_core.filters.NormBiquad { b0: 0.1, b1: 0.0, b2: 0.0, a1: -0.9, a2: 0.0 })
+    assert near(impulse_gain(0.0, FS, 4000u64, 1.0, { x => f.tick(x) }), 1.0, 1.0e-12)
+    assert f.set_biquad(blood_dsp_core.filters.NormBiquad { b0: 0.5, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 })
+    f.reset()
+    assert near(f.tick(1.0), 0.5, 1.0e-15) && near(f.tick(0.0), 0.0, 1.0e-15)
+
+    // Poles outside or on the unit circle, and NaN: refused, filter untouched.
+    let bad: [(f64, f64); 7] = [
+        (0.0, 1.2), (-2.5, 1.0), (2.1, 1.05), (0.0, -1.5), (-2.0, 1.0), (-1.0, 0.0), (0.0, std.f64.NAN)
+    ]
+    let before = f.c
+    let s32 = blood_dsp_core.filters.CytomicSvf.new(FS)
+    let before32 = s32.coeffs()
+    let j = 0u64
+    while j < 7u64 {
+        let (a1, a2) = bad[j]
+        let b = blood_dsp_core.filters.NormBiquad { b0: 1.0, b1: 0.0, b2: 0.0, a1, a2 }
+        assert !f.set_biquad(b)
+        assert !s32.set_biquad(b)
+        j = j + 1u64
+    }
+    assert f.c == before
+    assert s32.coeffs() == before32
+}
+
+// ---------------------------------------------------------------------------
+// Modulation, ramping, precision
+// ---------------------------------------------------------------------------
+
+test "svf_audio_rate_cutoff_modulation_at_q_10_stays_bounded" {
+    let rates: [f64; 2] = [48000.0, 192000.0]
+    let mods: [f64; 2] = [500.0, 2000.0]
+    let r = 0u64
+    while r < 2u64 {
+        let sr = rates[r]
+        let n = sr.to_u64()
+        let st = blood_dsp_core.filters.Svf64.new(sr)
+        st.set_params(.LowPass, 1000.0, 10.0, 0.0)
+        let static_peak = noise_peak(n, 1.0, { x => st.tick(x) })
+        let m = 0u64
+        while m < 2u64 {
+            let f = blood_dsp_core.filters.Svf64.new(sr)
+            let g = blood_dsp_core.filters.SvfHpFirst.new(sr)
+            let i = 0.0
+            let worst = 0.0
+            let peak = noise_peak(n, 1.0, { x =>
+                let fc = 1000.0 * (1.0 + 0.9 * std.f64.sin(2.0 * PI * mods[m] * i / sr))
+                f.set_params(.LowPass, fc, 10.0, 0.0)
+                g.set_params(.LowPass, fc, 10.0, 0.0)
+                i = i + 1.0
+                let a = f.tick(x)
+                let d = std.f64.abs(a - g.tick(x.to_f32()).to_f64())
+                if d > worst { worst = d }
+                a
+            })
+            assert peak < 1.5 * static_peak
+            // Both solution orders are the same time-varying system, apart from f32 rounding.
+            assert worst < 1.0e-4
+            m = m + 1u64
+        }
+        r = r + 1u64
+    }
+}
+
+test "svf_random_cutoff_every_sample_stays_bounded" {
+    let f = blood_dsp_core.filters.Svf64.new(FS)
+    let a = blood_dsp_core.filters.CytomicSvf.new(FS)
+    let b = blood_dsp_core.filters.SvfHpFirst.new(FS)
+    let fq = blood_dsp_core.filters.Svf64.new(FS)
+    let r = Noise { x: 12345u64 }
+    let worst32 = 0.0
+    let worst_q = 0.0
+    let peak = noise_peak(48000u64, 1.0, { x =>
+        let fc = 10010.0 + 9990.0 * r.next()
+        let q = 10.25 + 9.75 * r.next()
+        f.set_params(.LowPass, fc, 10.0, 0.0)
+        a.set_params(.LowPass, fc, 10.0, 0.0)
+        b.set_params(.LowPass, fc, 10.0, 0.0)
+        fq.set_params(.LowPass, fc, q, 0.0)
+        let ya = std.f64.abs(a.tick(x.to_f32()).to_f64())
+        let yb = std.f64.abs(b.tick(x.to_f32()).to_f64())
+        let yq = std.f64.abs(fq.tick(x))
+        if !(ya <= worst32) { worst32 = ya }
+        if !(yb <= worst32) { worst32 = yb }
+        if !(yq <= worst_q) { worst_q = yq }
+        f.tick(x)
+    })
+    assert peak < 10.0
+    assert worst32 < 10.0
+    assert worst_q < 20.0
+}
+
+test "svf_cutoff_jumps_stay_bounded_where_direct_form_diverges" {
+    let st = blood_dsp_core.filters.Svf64.new(FS)
+    st.set_params(.LowPass, 1000.0, 10.0, 0.0)
+    let static_peak = noise_peak(48000u64, 1.0, { x => st.tick(x) })
+    let f = blood_dsp_core.filters.Svf64.new(FS)
+    let i = 0u64
+    let peak = noise_peak(48000u64, 1.0, { x =>
+        f.set_params(.LowPass, if (i / 6000u64) % 2u64 == 0u64 { 100.0 } else { 5000.0 }, 10.0, 0.0)
+        i = i + 1u64
+        f.tick(x)
+    })
+    assert peak < 2.5 * static_peak
+
+    // Why set_biquad exists: the same response sequence in a direct form blows up.
+    let bq = Tdf2 { c: st.c.to_biquad(), z1: 0.0, z2: 0.0 }
+    let j = 0.0
+    let direct = noise_peak(48000u64, 1.0, { x =>
+        let fc = 1000.0 * (1.0 + 0.9 * std.f64.sin(2.0 * PI * 500.0 * j / FS))
+        bq.c = blood_dsp_core.filters.SvfCoeffs.design(.LowPass, fc, 10.0, 0.0, FS).to_biquad()
+        j = j + 1.0
+        bq.tick(x)
+    })
+    assert direct > 1.0e6
+}
+
+test "svf_ramp_hits_target_exactly_and_interpolates_linearly" {
+    let a = blood_dsp_core.filters.SvfCoeffs.design(.Bell, 200.0, 0.7, -18.0, FS)
+    let b = blood_dsp_core.filters.SvfCoeffs.design(.Bell, 9000.0, 8.0, 18.0, FS)
+    let r = blood_dsp_core.filters.SvfRamp.new(a)
+    let f = blood_dsp_core.filters.Svf64.new(FS)
+    let _ = f.tick_ramped(mut r, 0.0)
+    assert f.c == a
+    assert !r.active()
+
+    r.set_target(b, 64u32)
+    let i = 1u32
+    while i <= 64u32 {
+        assert r.active()
+        let c = r.next()
+        let t = i.to_f64() / 64.0
+        assert near(c.g, a.g + t * (b.g - a.g), 1.0e-12)
+        assert near(c.k, a.k + t * (b.k - a.k), 1.0e-12)
+        assert near(c.m1, a.m1 + t * (b.m1 - a.m1), 1.0e-12)
+        f.set_coeffs(c)
+        // The dependent terms follow the interpolated g and k.
+        assert near(f.core.a1, 1.0 / (1.0 + c.g * (c.g + c.k)), 1.0e-15)
+        assert near(f.core.a3, c.g * c.g * f.core.a1, 1.0e-15)
+        i = i + 1u32
+    }
+    assert !r.active()
+    assert f.c == b
+    assert r.next() == b
+
+    // 0 samples jumps; retargeting half way starts from where it is.
+    r.set_target(a, 0u32)
+    assert r.next() == a
+    r.set_target(b, 10u32)
+    let mid = r.next()
+    r.set_target(a, 10u32)
+    let after = r.next()
+    assert near(after.g, mid.g + 0.1 * (a.g - mid.g), 1.0e-12)
+}
+
+test "svf_ramp_removes_the_step_of_a_block_rate_gain_change" {
+    // Low shelf jumping 0 -> +12 dB under a constant input of 1. A ramp spreads the change out.
+    let flat = blood_dsp_core.filters.SvfCoeffs.design(.LowShelf, 200.0, Q_BUTTER, 0.0, FS)
+    let boost = blood_dsp_core.filters.SvfCoeffs.design(.LowShelf, 200.0, Q_BUTTER, 12.0, FS)
+    let results: [f64; 2] = [0.0; 2]
+    let run = 0u64
+    while run < 2u64 {
+        let f = blood_dsp_core.filters.CytomicSvf.new(FS)
+        let r = blood_dsp_core.filters.SvfRamp.new(flat)
+        let prev: f64 = 0.0
+        let jump = 0.0
+        let i = 0u32
+        while i < 20000u32 {
+            if i == 10000u32 { r.set_target(boost, if run == 0u64 { 1u32 } else { 512u32 }) }
+            let y = f.tick_ramped(mut r, 1.0f32).to_f64()
+            let d = std.f64.abs(y - prev)
+            if i >= 10000u32 && d > jump { jump = d }
+            prev = y
+            i = i + 1u32
+        }
+        assert near(db(prev), 12.0, 1.0e-3)
+        results[run] = jump
+        run = run + 1u64
+    }
+    assert results[0] > 1.0
+    assert results[1] < 0.02
+}
+
+/// RMS error in dB, relative to the output, of both f32 SVFs against f64 (300k noise samples).
+priv fn precision_db(cutoff: f64, q: f64, sr: f64) -> (f64, f64) {
+    let reference = blood_dsp_core.filters.Svf64.new(sr)
+    let a = blood_dsp_core.filters.CytomicSvf.new(sr)
+    let b = blood_dsp_core.filters.SvfHpFirst.new(sr)
+    reference.set_params(.LowPass, cutoff, q, 0.0)
+    a.set_params(.LowPass, cutoff, q, 0.0)
+    b.set_params(.LowPass, cutoff, q, 0.0)
+    let r = noise()
+    let ea = 0.0
+    let eb = 0.0
+    let e = 0.0
+    let i = 0u32
+    while i < 300000u32 {
+        let x = r.next().to_f32()
+        let y = reference.tick(x.to_f64())
+        let da = a.tick(x).to_f64() - y
+        let dbb = b.tick(x).to_f64() - y
+        ea = ea + da * da
+        eb = eb + dbb * dbb
+        e = e + y * y
+        i = i + 1u32
+    }
+    (0.5 * db(ea / e), 0.5 * db(eb / e))
+}
+
+test "svf_high_pass_first_beats_band_first_at_20_hz_192_khz_in_f32" {
+    let (a, b) = precision_db(20.0, Q_BUTTER, 192000.0)
+    assert a < -90.0
+    assert b < -105.0
+    assert b < a - 6.0
+    let (a10, b10) = precision_db(20.0, 10.0, 192000.0)
+    assert a10 < -70.0
+    assert b10 < -100.0
+    assert b10 < a10 - 6.0
+    let (a1k, b1k) = precision_db(1000.0, Q_BUTTER, 48000.0)
+    assert a1k < -125.0
+    assert b1k < -125.0
+}
+
+// ---------------------------------------------------------------------------
+// One-pole
+// ---------------------------------------------------------------------------
+
+test "tpt_one_pole_is_minus_3_db_at_cutoff_and_splits_the_input_exactly" {
+    let cutoffs: [f64; 3] = [30.0, 1000.0, 15000.0]
+    let i = 0u64
+    while i < 3u64 {
+        let fc = cutoffs[i]
+        let l = blood_dsp_core.filters.TptOnePole.new(FS)
+        l.set_cutoff(fc)
+        let h = l
+        let a = l
+        let all = l
+        let (re, im) = impulse_dtft(fc, FS, 48000u64, 1.0, { x => l.tick_lp(x) })
+        assert near(db(std.f64.hypot(re, im)), -3.010299956639812, 1.0e-9)
+        assert near(std.f64.atan2(im, re), -0.25 * PI, 1.0e-9)
+        assert near(db(impulse_gain(fc, FS, 48000u64, 1.0, { x => h.tick_hp(x) })), -3.010299956639812, 1.0e-9)
+        let (ar, ai) = impulse_dtft(fc, FS, 48000u64, 1.0, { x => a.tick_ap(x) })
+        assert near(ar, 0.0, 1.0e-9) && near(ai, -1.0, 1.0e-9)
+        // Another frequency, against 1/(1+jW).
+        let b = all
+        let w = std.f64.tan(PI * 5000.0 / FS) / std.f64.tan(PI * fc / FS)
+        assert near(impulse_gain(5000.0, FS, 48000u64, 1.0, { x => b.tick_lp(x) }), 1.0 / std.f64.sqrt(1.0 + w * w), 1.0e-9)
+
+        l.reset()
+        h.reset()
+        a.reset()
+        all.reset()
+        let r = noise()
+        let n = 0u32
+        while n < 5000u32 {
+            let x = r.next()
+            let lp = l.tick_lp(x)
+            let hp = h.tick_hp(x)
+            assert near(lp + hp, x, 1.0e-15)
+            let (tl, th, ta) = all.tick(x)
+            assert tl == lp && th == hp
+            assert near(ta, a.tick_ap(x), 1.0e-14)
+            n = n + 1u32
+        }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nonlinear filters
+// ---------------------------------------------------------------------------
+
+test "zdf_solver_converges_from_any_guess_over_the_whole_range" {
+    let gains: [f64; 8] = [-0.95, -0.5, 0.0, 0.3, 1.0, 4.0, 10.0, 20.0]
+    let b = 0u64
+    while b < 8u64 {
+        let a: f64 = -60.0
+        while a <= 60.0 {
+            let guess: f64 = -100.0
+            while guess <= 100.0 {
+                let u = blood_dsp_core.va_filters.solve_tanh_loop(a, gains[b], guess, 50u32)
+                assert std.f64.abs(u + gains[b] * std.f64.tanh(u) - a) < 1.0e-11
+                // Even a single step stays inside the bracket of the root.
+                let one = blood_dsp_core.va_filters.solve_tanh_loop(a, gains[b], guess, 1u32)
+                assert std.f64.abs(one) <= std.f64.abs(a) + 1.0
+                guess = guess + 12.5
+            }
+            a = a + 0.37
+        }
+        b = b + 1u64
+    }
+}
+
+test "zdf_ladder_small_signal_response_matches_the_analog_prototype" {
+    let ks: [f64; 3] = [0.0, 1.0, 3.0]
+    let i = 0u64
+    while i < 3u64 {
+        let k = ks[i]
+        let f = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+        f.set_params(1000.0, k)
+        assert near(impulse_gain(0.0, FS, 48000u64, 1.0e-4, { x => f.tick(x) }), 1.0 / (1.0 + k), 1.0e-6)
+        f.reset()
+        assert near(impulse_gain(1000.0, FS, 48000u64, 1.0e-4, { x => f.tick(x) }), 1.0 / (4.0 - k), 1.0e-5)
+        i = i + 1u64
+    }
+}
+
+test "zdf_ladder_self_oscillates_at_cutoff_from_k_4" {
+    let cutoffs: [f64; 4] = [100.0, 1000.0, 5000.0, 15000.0]
+    let i = 0u64
+    while i < 4u64 {
+        let f = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+        f.set_params(cutoffs[i], 4.0)
+        let (freq, early, late) = oscillation(FS, 96000u64, 1.0e-4, { x => f.tick(x) })
+        assert std.f64.abs(cents(freq, cutoffs[i])) < 0.1
+        assert near(late / early, 1.0, 1.0e-2)
+
+        // Above the threshold the tanh sets a steady level of about 0.21 at any cutoff.
+        f.reset()
+        f.set_params(cutoffs[i], 5.0)
+        let (freq5, early5, late5) = oscillation(FS, 96000u64, 0.01, { x => f.tick(x) })
+        assert std.f64.abs(cents(freq5, cutoffs[i])) < 2.0
+        assert near(late5, 0.21, 0.02)
+        assert near(late5 / early5, 1.0, 1.0e-2)
+        i = i + 1u64
+    }
+    // Just below, it dies out.
+    let f = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+    f.set_params(1000.0, 3.9)
+    let (_f, early, late) = oscillation(FS, 48000u64, 1.0e-4, { x => f.tick(x) })
+    assert late < 0.01 * early || early < 1.0e-12
+}
+
+/// Output error in dB of an iteration-capped ladder against 50 iterations (110 Hz saw, amplitude 2).
+priv fn ladder_solver_error_db(cutoff: f64, k: f64, iterations: u32) -> f64 {
+    let f = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+    let g = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+    f.set_params(cutoff, k)
+    g.set_params(cutoff, k)
+    f.iterations = iterations
+    g.iterations = 50u32
+    let phase = 0.0
+    let err = 0.0
+    let sum = 0.0
+    let i = 0u32
+    while i < 48000u32 {
+        let x = 4.0 * phase - 2.0
+        phase = phase + 110.0 / FS
+        if phase >= 1.0 { phase = phase - 1.0 }
+        let y = g.tick(x)
+        let d = f.tick(x) - y
+        err = err + d * d
+        sum = sum + y * y
+        i = i + 1u32
+    }
+    0.5 * db(err / sum)
+}
+
+test "zdf_ladder_iteration_cap_accuracy" {
+    assert ladder_solver_error_db(500.0, 3.5, 1u32) < -120.0
+    assert ladder_solver_error_db(15000.0, 3.9, 2u32) < -60.0
+    assert ladder_solver_error_db(15000.0, 3.9, 3u32) < -130.0
+    assert ladder_solver_error_db(15000.0, 3.9, 4u32) < -250.0
+    assert ladder_solver_error_db(15000.0, 10.0, blood_dsp_core.va_filters.DEFAULT_ITERATIONS) < -250.0
+}
+
+/// |H| of the diode ladder prototype 1/(8(1+s)^4 - 8(1+s)^2 + 1 + k) at s = jW.
+priv fn diode_gain(freq: f64, cutoff: f64, k: f64) -> f64 {
+    let w = std.f64.tan(PI * freq / FS) / std.f64.tan(PI * cutoff / FS)
+    // q = (1+jW)^2, then 8q^2 - 8q + 1 + k
+    let qr = 1.0 - w * w
+    let qi = 2.0 * w
+    let re = 8.0 * (qr * qr - qi * qi) - 8.0 * qr + 1.0 + k
+    let im = 16.0 * qr * qi - 8.0 * qi
+    1.0 / std.f64.hypot(re, im)
+}
+
+test "zdf_diode_ladder_small_signal_response_matches_the_analog_prototype" {
+    let ks: [f64; 3] = [0.0, 8.0, 14.0]
+    let freqs: [f64; 4] = [0.0, 700.0, 1000.0, 3000.0]
+    let i = 0u64
+    while i < 12u64 {
+        let k = ks[i / 4u64]
+        let hz = freqs[i % 4u64]
+        let f = blood_dsp_core.va_filters.ZdfDiodeLadder.new(FS)
+        f.set_params(1000.0, k)
+        let want = diode_gain(hz, 1000.0, k)
+        assert near(impulse_gain(hz, FS, 48000u64, 1.0e-4, { x => f.tick(x) }) / want, 1.0, 1.0e-5)
+        if hz == 0.0 { assert near(want, 1.0 / (1.0 + k), 1.0e-15) }
+        i = i + 1u64
+    }
+}
+
+test "zdf_diode_ladder_self_oscillates_from_k_17" {
+    let cutoffs: [f64; 4] = [100.0, 1000.0, 5000.0, 12000.0]
+    let expected: [f64; 4] = [70.711, 707.612, 3599.30, 9403.84]
+    let i = 0u64
+    while i < 4u64 {
+        let f = blood_dsp_core.va_filters.ZdfDiodeLadder.new(FS)
+        f.set_params(cutoffs[i], 17.0)
+        let (freq, early, late) = oscillation(FS, 96000u64, 1.0e-4, { x => f.tick(x) })
+        assert std.f64.abs(cents(freq, expected[i])) < 0.1
+        assert near(late / early, 1.0, 1.0e-2)
+        f.reset()
+        f.set_params(cutoffs[i], 20.0)
+        let (freq20, _e, late20) = oscillation(FS, 96000u64, 0.01, { x => f.tick(x) })
+        assert std.f64.abs(cents(freq20, expected[i])) < 1.5
+        assert near(late20, 0.043, 0.005)
+        i = i + 1u64
+    }
+    let f = blood_dsp_core.va_filters.ZdfDiodeLadder.new(FS)
+    f.set_params(1000.0, 16.5)
+    let (_a, decay_early, decay_late) = oscillation(FS, 12000u64, 1.0e-4, { x => f.tick(x) })
+    assert decay_late < 0.5 * decay_early
+    f.reset()
+    f.set_params(1000.0, 17.5)
+    let (_b, grow_early, grow_late) = oscillation(FS, 2400u64, 1.0e-6, { x => f.tick(x) })
+    assert grow_late > 1.5 * grow_early
+}
+
+test "sallen_key_small_signal_gain_and_self_oscillation_from_k_2" {
+    let ks: [f64; 3] = [0.0, 1.0, 1.9]
+    let i = 0u64
+    while i < 3u64 {
+        let f = blood_dsp_core.va_filters.SallenKeyLp.new(FS)
+        f.set_params(1000.0, ks[i])
+        let want = 1.0 / (2.0 - ks[i])
+        assert near(impulse_gain(1000.0, FS, 48000u64, 1.0e-4, { x => f.tick(x) }) / want, 1.0, 1.0e-5)
+        f.reset()
+        assert near(impulse_gain(0.0, FS, 48000u64, 1.0e-4, { x => f.tick(x) }), 1.0, 1.0e-6)
+        i = i + 1u64
+    }
+    let cutoffs: [f64; 3] = [100.0, 1000.0, 10000.0]
+    let c = 0u64
+    while c < 3u64 {
+        let f = blood_dsp_core.va_filters.SallenKeyLp.new(FS)
+        f.set_params(cutoffs[c], 2.0)
+        let (freq, early, late) = oscillation(FS, 96000u64, 1.0e-4, { x => f.tick(x) })
+        assert std.f64.abs(cents(freq, cutoffs[c])) < 0.1
+        assert near(late / early, 1.0, 1.0e-2)
+        f.reset()
+        f.set_params(cutoffs[c], 2.5)
+        let (freq25, early25, late25) = oscillation(FS, 96000u64, 0.01, { x => f.tick(x) })
+        assert std.f64.abs(cents(freq25, cutoffs[c])) < 25.0
+        assert near(late25, 1.06, 0.1)
+        assert near(late25 / early25, 1.0, 1.0e-2)
+        c = c + 1u64
+    }
+    let f = blood_dsp_core.va_filters.SallenKeyLp.new(FS)
+    f.set_params(1000.0, 1.95)
+    let (_f, early, late) = oscillation(FS, 12000u64, 1.0e-4, { x => f.tick(x) })
+    assert late < 0.1 * early
+}
+
+test "sem_svf_matches_linear_svf_when_quiet_and_stays_bounded_when_loud" {
+    let sem = blood_dsp_core.va_filters.SemSvf.new(FS)
+    sem.set_params(1000.0, 0.25)
+    let lp = blood_dsp_core.filters.Svf64.new(FS)
+    let bp = blood_dsp_core.filters.Svf64.new(FS)
+    let hp = blood_dsp_core.filters.Svf64.new(FS)
+    lp.set_params(.LowPass, 1000.0, 4.0, 0.0)
+    bp.set_params(.BandPass, 1000.0, 4.0, 0.0)
+    hp.set_params(.HighPass, 1000.0, 4.0, 0.0)
+    let r = noise()
+    let amp = 1.0e-6
+    let i = 0u32
+    while i < 20000u32 {
+        let x = amp * r.next()
+        let (l, b, h) = sem.tick(x)
+        assert near(l, lp.tick(x), 1.0e-9 * amp)
+        assert near(b, bp.tick(x), 1.0e-9 * amp)
+        assert near(h, hp.tick(x), 1.0e-9 * amp)
+        i = i + 1u32
+    }
+
+    let ks: [f64; 3] = [0.5, 0.0, -0.2]
+    let n = 0u64
+    while n < 3u64 {
+        let f = blood_dsp_core.va_filters.SemSvf.new(FS)
+        f.set_params(1000.0, ks[n])
+        let peak = 0.0
+        let j = 0u32
+        while j < 96000u32 {
+            let (l, _b, _h) = f.tick(std.f64.sin(2.0 * PI * 1000.0 * j.to_f64() / FS))
+            // Skip the start-up transient: the report gives the steady level.
+            if j > 48000u32 && !(std.f64.abs(l) <= peak) { peak = std.f64.abs(l) }
+            j = j + 1u32
+        }
+        assert peak < 1.0
+        n = n + 1u64
+    }
+    let f = blood_dsp_core.va_filters.SemSvf.new(FS)
+    f.set_params(1000.0, -0.2)
+    let (freq, early, late) = oscillation(FS, 96000u64, 0.01, { x =>
+        let (l, _b, _h) = f.tick(x)
+        l
+    })
+    assert std.f64.abs(cents(freq, 1000.0)) < 25.0
+    assert near(late, 0.32, 0.03)
+    assert near(late / early, 1.0, 1.0e-2)
+}
+
+test "nonlinear_filters_stay_bounded_under_heavy_drive" {
+    let cutoffs: [f64; 5] = [1.0, 200.0, 5000.0, 12000.0, 23520.0]
+    let amps: [f64; 3] = [1.0, 10.0, 1000.0]
+    let i = 0u64
+    while i < 15u64 {
+        let fc = cutoffs[i % 5u64]
+        let amp = amps[i / 5u64]
+        let lad = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+        let dio = blood_dsp_core.va_filters.ZdfDiodeLadder.new(FS)
+        let sk = blood_dsp_core.va_filters.SallenKeyLp.new(FS)
+        let sem = blood_dsp_core.va_filters.SemSvf.new(FS)
+        lad.set_params(fc, 10.0)
+        dio.set_params(fc, 20.0)
+        sk.set_params(fc, 3.5)
+        sem.set_params(fc, -0.2)
+        // At most 1 enters the stages, whatever the drive. The largest gain of one trapezoidal
+        // one-pole (L1 norm of its impulse response) is 1 up to fs/4 and 2G above.
+        let stage = std.f64.max(1.0, 2.0 * lad.gain)
+        let limit = stage * stage * stage * stage + 1.0e-9
+        assert noise_peak(48000u64, amp, { x => lad.tick(x) }) <= limit
+        assert noise_peak(48000u64, amp, { x => dio.tick(x) }) <= limit
+        // These two pass the input on, so the bound scales with it.
+        assert noise_peak(48000u64, amp, { x => sk.tick(x) }) < 2.0 * amp + 4.0
+        assert noise_peak(48000u64, amp, { x =>
+            let (l, _b, _h) = sem.tick(x)
+            l
+        }) < 2.0 * amp + 4.0
+        i = i + 1u64
+    }
+}
+
+test "nonlinear_filters_survive_random_cutoff_every_sample" {
+    let lad = blood_dsp_core.va_filters.ZdfLadder.new(FS)
+    let dio = blood_dsp_core.va_filters.ZdfDiodeLadder.new(FS)
+    let sk = blood_dsp_core.va_filters.SallenKeyLp.new(FS)
+    let sem = blood_dsp_core.va_filters.SemSvf.new(FS)
+    let r = Noise { x: 777u64 }
+    assert noise_peak(96000u64, 1.0, { x =>
+        let fc = 10010.0 + 9990.0 * r.next()
+        lad.set_params(fc, 4.0)
+        dio.set_params(fc, 17.0)
+        sk.set_params(fc, 2.0)
+        sem.set_params(fc, 0.0)
+        let a = std.f64.abs(lad.tick(x))
+        let b = std.f64.abs(dio.tick(x))
+        let c = std.f64.abs(sk.tick(x))
+        let (l, _b, _h) = sem.tick(x)
+        a + b + c + std.f64.abs(l)
+    }) < 40.0
+}
+
+// ---------------------------------------------------------------------------
+// Parameter extremes
+// ---------------------------------------------------------------------------
+
+/// Silence, then a full-scale step: silence must stay exactly 0 and the step finite and bounded.
+priv fn survives_silence_and_step(limit: f64, step: (f64) -> f64) -> bool {
+    let i = 0u32
+    while i < 100u32 {
+        if step(0.0) != 0.0 { return false }
+        i = i + 1u32
+    }
+    while i < 4900u32 {
+        let y = step(1.0)
+        if !(std.f64.abs(y) <= limit) { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+test "filters_stay_finite_for_silence_steps_and_parameter_extremes" {
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let cutoffs: [f64; 7] = [-5.0, 0.0, 10.0, 24000.0, 1.0e9, nan, inf]
+    let shapes: [f64; 6] = [-1.0, 0.0, 1.0, 1.0e9, nan, inf]
+    let rates: [f64; 4] = [0.0, 44100.0, 768000.0, nan]
+    let ms = modes()
+    let n = 0u64
+    while n < 168u64 {
+        let fc = cutoffs[n % 7u64]
+        let p = shapes[(n / 7u64) % 6u64]
+        let sr = rates[n / 42u64]
+        let m = 0u64
+        while m < 9u64 {
+            let f = blood_dsp_core.filters.Svf64.new(sr)
+            let h = blood_dsp_core.filters.SvfHpFirst.new(sr)
+            f.set_params(ms[m], fc, p, 12.0)
+            h.set_params(ms[m], fc, p, 12.0)
+            assert survives_silence_and_step(400.0, { x => f.tick(x) })
+            assert survives_silence_and_step(400.0, { x => h.tick(x.to_f32()).to_f64() })
+            assert std.f64.is_finite(f.magnitude_response(fc)) && std.f64.is_finite(f.phase_response(fc))
+            m = m + 1u64
+        }
+        let o = blood_dsp_core.filters.TptOnePole.new(sr)
+        o.set_cutoff(fc)
+        // Worst-case gain 2G < 2: above fs/4 a trapezoidal one-pole overshoots a step slightly.
+        assert survives_silence_and_step(2.0, { x => o.tick_lp(x) })
+        let lad = blood_dsp_core.va_filters.ZdfLadder.new(sr)
+        lad.set_params(fc, p)
+        assert survives_silence_and_step(2.0, { x => lad.tick(x) })
+        let dio = blood_dsp_core.va_filters.ZdfDiodeLadder.new(sr)
+        dio.set_params(fc, p)
+        assert survives_silence_and_step(2.0, { x => dio.tick(x) })
+        let sk = blood_dsp_core.va_filters.SallenKeyLp.new(sr)
+        sk.set_params(fc, p)
+        assert survives_silence_and_step(6.0, { x => sk.tick(x) })
+        let sem = blood_dsp_core.va_filters.SemSvf.new(sr)
+        sem.set_params(fc, p)
+        assert survives_silence_and_step(6.0, { x =>
+            let (l, b, h) = sem.tick(x)
+            std.f64.abs(l) + std.f64.abs(b) + std.f64.abs(h)
+        })
+        n = n + 1u64
+    }
+
+    // Garbage loaded directly into a filter is made finite.
+    let f = blood_dsp_core.filters.Svf64.new(FS)
+    f.set_coeffs(blood_dsp_core.filters.SvfCoeffs { g: nan, k: -3.0, m0: inf, m1: nan, m2: 1.0 })
+    assert std.f64.is_finite(f.tick(1.0))
+    // Undamped filter evaluated on its pole: very large, but not infinite.
+    let z = blood_dsp_core.filters.SvfCoeffs { g: std.f64.tan(PI * 1000.0 / FS), k: 0.0, m0: 0.0, m1: 0.0, m2: 1.0 }
+    assert std.f64.is_finite(z.magnitude(1000.0, FS))
+}
