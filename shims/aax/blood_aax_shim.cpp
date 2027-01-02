@@ -136,10 +136,23 @@ struct BloodLockGuard {
 
 std::mutex g_module_mtx;
 int32_t    g_module_refs = 0;
+#if defined(_WIN32)
+int        g_aax_win_pin_anchor = 0;
+#endif
 
 bool blood_module_acquire() {
     std::lock_guard<std::mutex> g(g_module_mtx);
     if (g_module_refs == 0) {
+#if defined(_WIN32)
+        // Pin the DLL so host FreeLibrary() during Pro Tools plugin scanning
+        // cannot unmap Blood runtime TLS/FLS destructors before process exit.
+        HMODULE self_mod = nullptr;
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCSTR>(&g_aax_win_pin_anchor),
+            &self_mod
+        );
+#endif
         if (blood_dsp_v1_module_init() != BLOOD_OK) {
             return false;
         }
