@@ -1,0 +1,242 @@
+namespace blood_brigade
+
+// Blood Brigade: stereo chorus and bucket-brigade delay (2 -> 2, pure Blood, `caps: []`).
+//
+//   params.blood    the parameter list, its scales and its text
+//   engine.blood    the audio side: chorus, delay, order, level, bypass
+//   presets.blood   the eight keys
+//   fonts.blood     the lettering
+//   ui.blood        the panel
+//
+// This file is the seam between them and the host: the Shared/Audio pair `gen-entry` reads.
+
+pub const PARAM_COUNT: u32      = 12u32
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec { blood_brigade.params.spec_of(id) }
+
+pub fn denormalize_norm_fast(id: u32, norm: f64) -> f64 { blood_brigade.params.denormalize(id, norm) }
+pub fn normalize_plain_fast(id: u32, plain: f64) -> f64 { blood_brigade.params.normalize(id, plain) }
+
+/// A value as the host shows it: ms, Hz, %, dB or a name.
+pub fn format_param_bytes(id: u32, value: f64, mut tmp: Vec<u8>) -> bool {
+    if id >= PARAM_COUNT || value != value { return false }
+    let t = blood_brigade.params.text_of(id, value)
+    let b = std.bytes.of_str(t)
+    let i = 0u64
+    while i < b.len() {
+        tmp.push(b[i])
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_param_bytes(id: u32, raw: [u8]) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    blood_brigade.params.parse(id, raw)
+}
+
+// ============================================================================
+// Shared / Audio pair
+// ============================================================================
+
+pub linear struct BloodBrigadeShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: blood_dsp_core.rt_status.RtStatus
+    pub gate: blood_dsp_ui.frame.FrameGate
+    pub tail_samples: std.sync.Shared<std.sync.Atomic<u32>>
+    /// Frames the host has asked for: the tap key's clock while no audio runs.
+    pub frames: u64
+    pub ui: Vec<blood_brigade.ui.BloodBrigadeUiState>
+}
+
+pub linear struct BloodBrigadeAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub last_gen: u64
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
+    pub tail: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub e: blood_brigade.engine.Engine
+    /// Audio time in ms, for the tap key.
+    pub clock: f64
+}
+
+pub fn create_pair() -> (BloodBrigadeShared, BloodBrigadeAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let i = 0u32
+    while i < PARAM_COUNT {
+        store.set_normalized_from(i.to_u64(), blood_brigade.params.normalize(i, blood_brigade.params.def_of(i).default).to_f32(), .StateRestore)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
+    let tail = std.sync.Shared.new(std.sync.Atomic.new(0u32))
+    let sh = BloodBrigadeShared {
+        store: std.sync.Shared.share(st)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
+        tail_samples: std.sync.Shared.share(tail)
+        frames: 0u64
+        ui: Vec.new<blood_brigade.ui.BloodBrigadeUiState>()
+    }
+    let au = BloodBrigadeAudio {
+        store: .Some(move st)
+        last_gen: 0u64
+        status: move status_tx
+        tail: .Some(move tail)
+        e: blood_brigade.engine.Engine.new()
+        clock: 0.0
+    }
+    au.prepare(48000.0, 128u32)
+    (move sh, move au)
+}
+
+pub fn BloodBrigadeAudio.empty_sentinel() -> BloodBrigadeAudio {
+    BloodBrigadeAudio {
+        store: .None
+        last_gen: 0u64
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
+        tail: .None
+        e: blood_brigade.engine.Engine.new()
+        clock: 0.0
+    }
+}
+
+pub fn BloodBrigadeShared.destroy(move s: BloodBrigadeShared) {
+    let BloodBrigadeShared { store, status, gate: _, tail_samples, frames: _, ui } = move s
+    store.release()
+    status.release()
+    tail_samples.release()
+    let _ = move ui
+}
+
+pub fn BloodBrigadeAudio.destroy(move a: BloodBrigadeAudio) {
+    let BloodBrigadeAudio { store, last_gen: _, status, tail, e, clock: _ } = move a
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move tail { .Some(s) => s.release(), .None => {} }
+    status.release()
+    let _ = move e
+}
+
+// ============================================================================
+// Audio
+// ============================================================================
+
+pub fn BloodBrigadeAudio.prepare(mut a: BloodBrigadeAudio, sample_rate: f64, _max_block: u32) {
+    a.e.prepare(sample_rate)
+    a.publish_tail()
+}
+
+pub fn BloodBrigadeAudio.reset(mut a: BloodBrigadeAudio) { a.e.reset() }
+
+pub fn BloodBrigadeAudio.set_param(mut a: BloodBrigadeAudio, id: u32, plain: f64) {
+    a.e.set_param(id, plain)
+    a.publish_tail()
+}
+
+/// Host transport, once per block. Only the tempo matters, and only when the delay is synced.
+pub fn BloodBrigadeAudio.set_transport(mut a: BloodBrigadeAudio, tempo_bpm: f64, _playing: bool, _song_pos_beats: f64) {
+    let t = if tempo_bpm > 1.0 { tempo_bpm } else { 120.0 }
+    if t != a.e.tempo {
+        a.e.set_tempo(t)
+        a.publish_tail()
+    }
+}
+
+priv fn BloodBrigadeAudio.publish_tail(a: BloodBrigadeAudio) {
+    let n = std.f64.round(a.e.tail_seconds() * a.e.sr)
+    let v = if n < 0.0 { 0u32 } else if n > 4000000000.0 { 4000000000u32 } else { n.to_u32() }
+    match a.tail {
+        .Some(t) => { std.sync.Shared.with(t, { x => x.store(v, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodBrigadeAudio.process_stereo(mut a: BloodBrigadeAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    let (l, r) = a.e.tick(in_l.to_f64(), in_r.to_f64())
+    if a.status.due(1u32) {
+        a.clock = a.clock + blood_dsp_core.rt_status.PUBLISH_PERIOD_FRAMES.to_f64() * 1000.0 / a.e.sr
+        if a.clock >= CLOCK_SPAN { a.clock = a.clock - CLOCK_SPAN }
+        a.status.publish(status_word(a.clock, a.e.tempo))
+    }
+    (l.to_f32(), r.to_f32())
+}
+
+// ============================================================================
+// Status word (audio -> editor)
+// ============================================================================
+
+/// The audio clock the tap key reads wraps after this many milliseconds.
+pub const CLOCK_SPAN: f64 = 8192.0
+
+priv struct StatusFields {
+    clock: blood_dsp_core.rt_status.Field
+    tempo: blood_dsp_core.rt_status.Field
+}
+
+priv fn status_fields() -> StatusFields {
+    let l = blood_dsp_core.rt_status.Layout.new()
+    StatusFields { clock: l.bits(13u8), tempo: l.bits(14u8) }
+}
+
+pub fn status_word(clock_ms: f64, tempo: f64) -> u64 {
+    let f = status_fields()
+    let w = blood_dsp_core.rt_status.put_counter(0u64, f.clock, clock_ms.to_u64())
+    blood_dsp_core.rt_status.put_uint(w, f.tempo, std.f64.round(tempo * 16.0).to_u64())
+}
+
+pub fn status_clock(w: u64) -> u32 { blood_dsp_core.rt_status.get_uint(w, status_fields().clock).to_u32() }
+
+/// The host's tempo. 120 until the audio side has said anything.
+pub fn status_tempo(w: u64) -> f64 {
+    let t = blood_dsp_core.rt_status.get_uint(w, status_fields().tempo).to_f64() / 16.0
+    if t > 1.0 { t } else { 120.0 }
+}
+
+// ============================================================================
+// Editor glue
+// ============================================================================
+
+pub fn BloodBrigadeShared.get_param_plain(s: BloodBrigadeShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_brigade.params.denormalize(id, norm.to_f64()))
+}
+
+pub fn BloodBrigadeShared.set_param_plain(mut s: BloodBrigadeShared, id: u32, plain: f64, source: blood_dsp_params.store.ParamSource) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let norm = blood_brigade.params.normalize(id, plain).to_f32()
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, source) })
+    true
+}
+
+pub fn BloodBrigadeShared.gui_build_canvas(mut s: BloodBrigadeShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(blood_brigade.ui.BloodBrigadeUiState.new()) }
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    s.frames = s.frames + 1u64
+    let tempo = status_tempo(s.status.poll(dt))
+    // The clock in the word moves with every block and is not on the panel, so it is not watched.
+    s.gate.watch(tempo.to_bits())
+    s.gate.watch_store(s.store)
+    if s.gate.can_rest(dt) { return false }
+    let busy = s.ui[0].build(s.store, tempo)
+    s.gate.animate(busy)
+    s.gate.finish(s.ui[0].canvas)
+}
+
+pub fn BloodBrigadeShared.gui_pointer(mut s: BloodBrigadeShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { let _ = s.gui_build_canvas() }
+    // Taps are timed by the audio clock, which is finer than a frame; by frames without audio.
+    let heard = s.status.running()
+    let word = s.status.wire()
+    let now = if heard { status_clock(word).to_f64() } else { s.frames.to_f64() * 1000.0 / 60.0 }
+    s.ui[0].pointer(s.store, kind, x, y, delta, modifiers, now, if heard { CLOCK_SPAN } else { 0.0 })
+    s.gate.touch()
+}
+
+pub fn BloodBrigadeShared.gui_key(mut s: BloodBrigadeShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { let _ = s.gui_build_canvas() }
+    let used = s.ui[0].key(s.store, kind, codepoint, modifiers)
+    if used { s.gate.touch() }
+    used
+}

@@ -1,0 +1,554 @@
+namespace blood_brigade.ui
+
+// The panel (pure Blood, `caps: []`), drawn from the parameters alone: there is no picture of a
+// switch or a lamp that could disagree with what is heard.
+//
+//   - Chorus keys: I or II alone, or both when the second is clicked with Shift held.
+//   - Slide switches: click to flip.
+//   - Sliders: drag, Shift for fine, wheel, double-click for the default. TIME moves the time in
+//     ms, or the note when the delay follows the host.
+//   - TAP: two presses or more set the time.
+//   - Cmd/Ctrl+Z undoes, with Shift (or Ctrl+Y) it does again.
+
+pub const GUI_W: u32 = 1160u32
+pub const GUI_H: u32 = 372u32
+
+pub const AT_NOTHING: u32 = 0u32
+pub const AT_OFF: u32     = 1u32
+pub const AT_ONE: u32     = 2u32
+pub const AT_TWO: u32     = 3u32
+pub const AT_SWITCH: u32  = 4u32   // id = parameter
+pub const AT_SLIDER: u32  = 5u32   // id = slider 0..4
+pub const AT_TAP: u32     = 6u32
+pub const AT_PRESET: u32  = 7u32   // id = preset
+pub const AT_BYPASS: u32  = 8u32
+
+// Slider travel: the value is 1 at SLIDE_TOP and 0 at the other end.
+pub const SLIDE_TOP: f32  = 106.0f32
+pub const SLIDE_LEN: f32  = 170.0f32
+
+/// The time between taps starts over after this many milliseconds.
+const TAP_LIMIT: f64 = 2500.0
+/// Within this many dB of unity a dragged LEVEL rests on it.
+const DETENT_DB: f64 = 0.6
+/// Frames a run of wheel steps may pause and still be one undo step.
+const WHEEL_FRAMES: u32 = 24u32
+
+@derive(Copy, Eq)
+pub struct Spot { pub kind: u32, pub id: u32 }
+
+pub struct BloodBrigadeUiState {
+    pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub hover: Spot
+    pub held: Spot
+    /// Where the held slider stands before rounding to a note or the detent, and the last y.
+    pub at: f64
+    pub last_y: f32
+    pub undo: blood_dsp_params.undo.UndoStack
+    // The undo step that is open: the normalised values it started from.
+    pub open: bool
+    pub before: [f32; 12]
+    pub wheel: u32
+    pub wheel_id: u32
+    // Taps: the last one's time, whether it was on the audio clock, and the run so far.
+    pub tap_last: f64
+    pub tap_audio: bool
+    pub taps: u32
+    pub tap_sum: f64
+}
+
+pub fn BloodBrigadeUiState.new() -> BloodBrigadeUiState {
+    BloodBrigadeUiState {
+        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        hover: nowhere(), held: nowhere(), at: 0.0, last_y: 0.0f32
+        undo: blood_dsp_params.undo.UndoStack.new(200u64), open: false, before: [0.0f32; 12], wheel: 0u32, wheel_id: 0u32
+        tap_last: 0.0, tap_audio: false, taps: 0u32, tap_sum: 0.0
+    }
+}
+
+priv fn nowhere() -> Spot { Spot { kind: AT_NOTHING, id: 0u32 } }
+
+// ============================================================================
+// Where things are
+// ============================================================================
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> blood_dsp_ui.scene.Rect { blood_dsp_ui.layout.rect(x, y, w, h) }
+
+pub fn slider_x(i: u32) -> f32 {
+    if i == 0u32 { 432.0f32 } else if i == 1u32 { 508.0f32 } else if i == 2u32 { 584.0f32 } else if i == 3u32 { 660.0f32 } else { 762.0f32 }
+}
+
+/// The parameter a slider moves. TIME moves the note while the delay follows the host.
+pub fn slider_param(i: u32, synced: bool) -> u32 {
+    if i == 0u32 { return if synced { blood_brigade.params.NOTE } else { blood_brigade.params.TIME } }
+    if i == 1u32 { blood_brigade.params.FEEDBACK } else if i == 2u32 { blood_brigade.params.TONE } else if i == 3u32 { blood_brigade.params.MIX } else { blood_brigade.params.LEVEL }
+}
+
+/// The middle of the cap at a position 0..1.
+pub fn cap_y(pos: f64) -> f32 { SLIDE_TOP + (1.0 - pos).to_f32() * SLIDE_LEN }
+pub fn pos_at(y: f32) -> f64 { blood_dsp_core.math.clamp_f64(1.0 - ((y - SLIDE_TOP) / SLIDE_LEN).to_f64(), 0.0, 1.0) }
+
+priv fn switch_id(i: u32) -> u32 {
+    if i == 0u32 { blood_brigade.params.HISS } else if i == 1u32 { blood_brigade.params.WIDTH } else if i == 2u32 { blood_brigade.params.SYNC } else { blood_brigade.params.ORDER }
+}
+
+pub fn switch_x(id: u32) -> f32 {
+    if id == blood_brigade.params.HISS { 82.0f32 } else if id == blood_brigade.params.WIDTH { 170.0f32 } else if id == blood_brigade.params.SYNC { 290.0f32 } else { 842.0f32 }
+}
+
+pub fn preset_x(i: u32) -> f32 { 903.0f32 + i.to_f32() * 28.6f32 }
+
+priv fn key_box(kind: u32, id: u32) -> blood_dsp_ui.scene.Rect {
+    if kind == AT_OFF { rect(39.0f32, 120.0f32, 56.0f32, 42.0f32) }
+    else if kind == AT_ONE { rect(98.0f32, 120.0f32, 56.0f32, 42.0f32) }
+    else if kind == AT_TWO { rect(157.0f32, 120.0f32, 56.0f32, 42.0f32) }
+    else if kind == AT_TAP { rect(332.0f32, 231.0f32, 56.0f32, 42.0f32) }
+    else if kind == AT_PRESET { rect(preset_x(id), 213.0f32, 26.0f32, 34.0f32) }
+    else { rect(1073.0f32, 287.0f32, 56.0f32, 30.0f32) }
+}
+
+/// What is under a point.
+pub fn spot_at(x: f32, y: f32) -> Spot {
+    let k = AT_OFF
+    while k <= AT_BYPASS {
+        if k != AT_SWITCH && k != AT_SLIDER && k != AT_PRESET && key_box(k, 0u32).inset(-1.5f32).contains(x, y) { return Spot { kind: k, id: 0u32 } }
+        k = k + 1u32
+    }
+    let i = 0u32
+    while i < blood_brigade.presets.COUNT {
+        // The keys and the numbers and lamps above them.
+        if rect(preset_x(i) - 1.3f32, 180.0f32, 28.6f32, 69.0f32).contains(x, y) { return Spot { kind: AT_PRESET, id: i } }
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < 5u32 {
+        if rect(slider_x(i) - 26.0f32, 90.0f32, 52.0f32, 202.0f32).contains(x, y) { return Spot { kind: AT_SLIDER, id: i } }
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < 4u32 {
+        let id = switch_id(i)
+        // The slot and both of its words.
+        if rect(switch_x(id) - 28.0f32, 208.0f32, 56.0f32, 76.0f32).contains(x, y) { return Spot { kind: AT_SWITCH, id } }
+        i = i + 1u32
+    }
+    nowhere()
+}
+
+// ============================================================================
+// Reading and writing
+// ============================================================================
+
+priv fn norm_of(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> f32 {
+    std.sync.Shared.with(store, { s => s.get_normalized(id.to_u64()) })
+}
+
+priv fn plain_of(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> f64 {
+    blood_brigade.params.denormalize(id, norm_of(store, id).to_f64())
+}
+
+priv fn is_on(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> bool { norm_of(store, id) >= 0.5f32 }
+
+priv fn write_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, n: f32) {
+    // A value that stands already is left alone, so the host records nothing for it.
+    if norm_of(store, id) != n { std.sync.Shared.with(store, { s => s.set_normalized_from(id.to_u64(), n, .PluginUi) }) }
+}
+
+priv fn write(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, plain: f64) {
+    write_norm(store, id, blood_brigade.params.normalize(id, plain).to_f32())
+}
+
+/// Starts an undo step. Everything written until `close` becomes one entry.
+priv fn BloodBrigadeUiState.begin(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>) {
+    if ui.open { return }
+    ui.open = true
+    let i = 0u32
+    while i < blood_brigade.params.COUNT { ui.before[i.to_u64()] = norm_of(store, i); i = i + 1u32 }
+}
+
+/// Ends the undo step. The entry holds normalised values, which the store gives back bit for bit.
+priv fn BloodBrigadeUiState.close(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>) {
+    ui.wheel = 0u32
+    if !ui.open { return }
+    ui.open = false
+    let d = Vec.new<blood_dsp_params.undo.ParamDelta>()
+    let i = 0u32
+    while i < blood_brigade.params.COUNT {
+        d.push(blood_dsp_params.undo.ParamDelta { param_id: i, old_plain: ui.before[i.to_u64()].to_f64(), new_plain: norm_of(store, i).to_f64() })
+        i = i + 1u32
+    }
+    ui.undo.push_batch("Edit", d)
+}
+
+priv fn BloodBrigadeUiState.step(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, back: bool) -> bool {
+    ui.close(store)
+    ui.held = nowhere()
+    ui.taps = 0u32
+    let e = match (if back { ui.undo.undo_entry() } else { ui.undo.redo_entry() }) { .Some(x) => move x, .None => return false }
+    let i = 0u64
+    while i < e.deltas.len() {
+        write_norm(store, e.deltas[i].param_id, (if back { e.deltas[i].old_plain } else { e.deltas[i].new_plain }).to_f32())
+        i = i + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// Input
+// ============================================================================
+
+pub fn BloodBrigadeUiState.key(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, kind: u32, code: u32, mods: u32) -> bool {
+    if kind != blood_dsp_ui.canvas.KEY_CHAR || (mods & (blood_dsp_ui.scene.MOD_CMD | blood_dsp_ui.scene.MOD_CTRL)) == 0u32 { return false }
+    let z = code == 122u32 || code == 90u32 || code == 26u32
+    let y = code == 121u32 || code == 89u32 || code == 25u32
+    if z && (mods & blood_dsp_ui.scene.MOD_SHIFT) == 0u32 { return ui.step(store, true) }
+    if z || y { return ui.step(store, false) }
+    false
+}
+
+priv fn BloodBrigadeUiState.slide(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, fine: bool) {
+    ui.at = blood_dsp_core.math.clamp_f64(ui.at, 0.0, 1.0)
+    let v = blood_brigade.params.denormalize(id, ui.at)
+    if id == blood_brigade.params.LEVEL && !fine && std.f64.abs(v) < DETENT_DB { v = 0.0 }
+    write(store, id, v)
+}
+
+/// A tap at `now` ms on a clock that wraps at `span` (0: never).
+priv fn BloodBrigadeUiState.tap(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, now: f64, span: f64) {
+    let gap = now - ui.tap_last
+    if gap < 0.0 { gap = gap + span }
+    let audio = span > 0.0
+    let apart = ui.taps == 0u32 || audio != ui.tap_audio || gap > TAP_LIMIT || gap < 30.0
+    // A beat that differs from the run's by a third is a new tempo, not a shaky hand.
+    if !apart && ui.taps > 1u32 {
+        let mean = ui.tap_sum / (ui.taps - 1u32).to_f64()
+        if gap > mean * 1.33 || gap < mean * 0.75 { ui.taps = 1u32; ui.tap_sum = 0.0 }
+    }
+    ui.tap_last = now
+    ui.tap_audio = audio
+    if apart { ui.taps = 1u32; ui.tap_sum = 0.0; return }
+    ui.taps = ui.taps + 1u32
+    ui.tap_sum = ui.tap_sum + gap
+    let ms = ui.tap_sum / (ui.taps - 1u32).to_f64()
+    // A beat longer than the line is halved until it fits, as a synced note is.
+    while ms > blood_brigade.params.TIME_MAX { ms = ms * 0.5 }
+    write(store, blood_brigade.params.SYNC, 0.0)
+    write(store, blood_brigade.params.TIME, ms)
+}
+
+pub fn BloodBrigadeUiState.pointer(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, kind: u32, x: f32, y: f32, delta: f32, mods: u32, now: f64, span: f64) {
+    let shift = (mods & blood_dsp_ui.scene.MOD_SHIFT) != 0u32
+    let synced = is_on(store, blood_brigade.params.SYNC)
+    if kind == blood_dsp_ui.canvas.PTR_LEAVE { ui.hover = nowhere(); return }
+    if kind == blood_dsp_ui.canvas.PTR_UP {
+        ui.held = nowhere()
+        ui.hover = spot_at(x, y)
+        ui.close(store)
+        return
+    }
+    if kind == blood_dsp_ui.canvas.PTR_DRAG {
+        if ui.held.kind == AT_SLIDER {
+            ui.at = ui.at + ((ui.last_y - y) / SLIDE_LEN).to_f64() * (if shift { 0.1 } else { 1.0 })
+            ui.last_y = y
+            ui.slide(store, slider_param(ui.held.id, synced), shift)
+        }
+        return
+    }
+    let at = spot_at(x, y)
+    ui.hover = at
+    if kind == blood_dsp_ui.canvas.PTR_SCROLL {
+        if at.kind != AT_SLIDER || delta == 0.0f32 || ui.held.kind != AT_NOTHING { return }
+        let id = slider_param(at.id, synced)
+        if ui.wheel > 0u32 && ui.wheel_id != id { ui.close(store) }
+        if ui.wheel == 0u32 { ui.begin(store); ui.at = norm_of(store, id).to_f64() }
+        ui.wheel = WHEEL_FRAMES
+        ui.wheel_id = id
+        // A mouse notch counts whole; a trackpad sends many small steps.
+        let turn = blood_dsp_core.math.clamp_f64(delta.to_f64(), -3.0, 3.0)
+        let notch = if id == blood_brigade.params.NOTE { 1.0 / (blood_brigade.params.NOTE_COUNT - 1u32).to_f64() } else if shift { 0.002 } else { 0.01 }
+        ui.at = ui.at + turn * notch
+        ui.slide(store, id, true)
+        return
+    }
+    if kind != blood_dsp_ui.canvas.PTR_DOWN && kind != blood_dsp_ui.canvas.PTR_DOUBLE_CLICK { return }
+    ui.close(store)
+    if at.kind == AT_NOTHING { return }
+    ui.held = at
+    ui.begin(store)
+    if at.kind == AT_SLIDER {
+        let id = slider_param(at.id, synced)
+        ui.last_y = y
+        if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {
+            write(store, id, blood_brigade.params.def_of(id).default)
+            ui.held = nowhere()
+            ui.close(store)
+            return
+        }
+        ui.at = norm_of(store, id).to_f64()
+        // A press beside the cap brings the cap to the pointer; a press on it only takes hold.
+        if std.f32.abs(y - cap_y(ui.at)) > 12.0f32 {
+            ui.at = pos_at(y)
+            ui.slide(store, id, shift)
+        }
+        return
+    }
+    if at.kind == AT_TAP {
+        ui.tap(store, now, span)
+    } else if at.kind == AT_OFF {
+        write(store, blood_brigade.params.MODE, 0.0)
+    } else if at.kind == AT_ONE || at.kind == AT_TWO {
+        write(store, blood_brigade.params.MODE, if shift { 3.0 } else if at.kind == AT_ONE { 1.0 } else { 2.0 })
+    } else if at.kind == AT_SWITCH {
+        write(store, at.id, if is_on(store, at.id) { 0.0 } else { 1.0 })
+    } else if at.kind == AT_BYPASS {
+        write(store, blood_brigade.params.BYPASS, if is_on(store, blood_brigade.params.BYPASS) { 0.0 } else { 1.0 })
+    } else {
+        let id = 0u32
+        while id < blood_brigade.params.COUNT {
+            if blood_brigade.presets.holds(id) { write(store, id, blood_brigade.presets.value_of(at.id, id)) }
+            id = id + 1u32
+        }
+    }
+    if at.kind != AT_TAP { ui.taps = 0u32 }
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+priv fn hex(v: u32) -> blood_dsp_ui.scene.Color { blood_dsp_ui.layout.hex(v) }
+priv fn shade(v: u32, a: f32) -> blood_dsp_ui.scene.Color { blood_dsp_ui.canvas.fade(hex(v), a) }
+
+const INK: u32    = 0xF1F0EAu32
+const RULE: u32   = 0xD9D8D2u32
+const RED: u32    = 0xA82F28u32
+const BLUE: u32   = 0x4F86BEu32
+const CREAM: u32  = 0xD9D5B4u32
+const ORANGE: u32 = 0xF59C22u32
+const TEAL: u32   = 0x76A4A4u32
+const BLACK: u32  = 0x0E0E0Fu32
+
+const LEFT: u32   = blood_dsp_ui.canvas.ALIGN_LEFT
+const CENTER: u32 = blood_dsp_ui.canvas.ALIGN_CENTER
+
+/// Text in a line box that starts at `top`, as the design places it.
+priv fn words(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, top: f32, s: str, size: f32, col: blood_dsp_ui.scene.Color, font: u32, align: u32, track: f32) {
+    c.text(x, top + size * 0.544f32, s, size, col, font, align, blood_dsp_ui.canvas.VALIGN_MIDDLE, track)
+}
+
+priv fn tag(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, top: f32, s: str, size: f32, col: blood_dsp_ui.scene.Color) {
+    words(mut c, x, top, s, size, col, blood_brigade.fonts.SEMI, CENTER, size * 0.02f32)
+}
+
+priv fn lamp(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, y: f32, r: f32, on: bool) {
+    if on { c.fill_circle_radial(x, y, r * 2.7f32, r * 0.8f32, r * 2.7f32, shade(0xFF3B2Eu32, 0.5f32), shade(0xFF3B2Eu32, 0.0f32)) }
+    c.fill_circle(x, y, r, hex(if on { 0xFF3B2Eu32 } else { 0x5A1512u32 }))
+}
+
+/// A key in its dark frame. Held down it sinks and its shadow closes.
+priv fn cap_key(mut c: blood_dsp_ui.canvas.Canvas2D, at: blood_dsp_ui.scene.Rect, col: u32, down: bool) {
+    c.set_shadow(0.0f32, if down { 1.5f32 } else { 4.0f32 }, 3.0f32, shade(0u32, 0.45f32))
+    c.fill_rrect(at.inset(-2.0f32), hex(0x1B1B1Cu32), 3.5f32)
+    c.clear_shadow()
+    let r = if down { rect(at.x, at.y + 1.0f32, at.w, at.h - 1.0f32) } else { at }
+    c.fill_rrect(r, hex(col), 2.0f32)
+    c.fill_rrect(rect(r.x, r.y, r.w, 2.0f32), shade(0xFFFFFFu32, if down { 0.16f32 } else { 0.38f32 }), 1.0f32)
+    let lip = if down { 2.0f32 } else { 4.0f32 }
+    c.fill_rrect_bottom(rect(r.x, r.y + r.h - lip, r.w, lip), shade(0u32, 0.16f32), 2.0f32)
+    if down { c.fill_rrect(r, shade(0u32, 0.1f32), 2.0f32) }
+}
+
+priv fn BloodBrigadeUiState.key_at(mut ui: BloodBrigadeUiState, kind: u32, id: u32, col: u32) {
+    let down = ui.held.kind == kind && ui.held.id == id
+    cap_key(mut ui.canvas, key_box(kind, id), col, down)
+}
+
+priv fn slide_switch(mut c: blood_dsp_ui.canvas.Canvas2D, id: u32, title: str, a: str, b: str, on: bool) {
+    let x = switch_x(id)
+    tag(mut c, x, 192.0f32, title, 12.0f32, hex(INK))
+    tag(mut c, x, 210.0f32, a, 10.5f32, hex(if on { 0xB4B3ADu32 } else { 0xFFFFFFu32 }))
+    c.fill_rrect(rect(x - 9.0f32, 227.0f32, 18.0f32, 40.0f32), hex(BLACK), 2.0f32)
+    let y = if on { 246.0f32 } else { 229.0f32 }
+    c.fill_rrect(rect(x - 7.0f32, y, 14.0f32, 19.0f32), hex(0x38383Au32), 1.0f32)
+    c.fill_rrect(rect(x - 7.0f32, y, 14.0f32, 3.0f32), hex(INK), 1.0f32)
+    tag(mut c, x, 271.0f32, b, 10.5f32, hex(if on { 0xFFFFFFu32 } else { 0xB4B3ADu32 }))
+}
+
+/// The segments of a seven-segment glyph, a in bit 0 to g in bit 6.
+pub fn segments(ch: u8) -> u32 {
+    if ch == 48u8 { 0x3Fu32 } else if ch == 49u8 { 0x06u32 } else if ch == 50u8 { 0x5Bu32 } else if ch == 51u8 { 0x4Fu32 }
+    else if ch == 52u8 { 0x66u32 } else if ch == 53u8 { 0x6Du32 } else if ch == 54u8 { 0x7Du32 } else if ch == 55u8 { 0x07u32 }
+    else if ch == 56u8 { 0x7Fu32 } else if ch == 57u8 { 0x6Fu32 } else if ch == 100u8 { 0x5Eu32 } else if ch == 116u8 { 0x78u32 }
+    else { 0u32 }
+}
+
+/// Segment `s` as a path, in a cell that starts at (x, y).
+priv fn segment(mut c: blood_dsp_ui.canvas.Canvas2D, s: u32, x: f32, y: f32) {
+    let p: [f32; 12] = if s == 0u32 { [5.0f32, 3.0, 27.0, 3.0, 23.0, 8.0, 9.0, 8.0, 9.0, 8.0, 9.0, 8.0] }
+        else if s == 1u32 { [28.0f32, 5.0, 28.0, 26.0, 24.0, 23.0, 24.0, 9.0, 24.0, 9.0, 24.0, 9.0] }
+        else if s == 2u32 { [28.0f32, 29.0, 28.0, 50.0, 24.0, 46.0, 24.0, 32.0, 24.0, 32.0, 24.0, 32.0] }
+        else if s == 3u32 { [9.0f32, 47.0, 23.0, 47.0, 27.0, 52.0, 5.0, 52.0, 5.0, 52.0, 5.0, 52.0] }
+        else if s == 4u32 { [4.0f32, 29.0, 8.0, 32.0, 8.0, 46.0, 4.0, 50.0, 4.0, 50.0, 4.0, 50.0] }
+        else if s == 5u32 { [4.0f32, 5.0, 8.0, 9.0, 8.0, 23.0, 4.0, 26.0, 4.0, 26.0, 4.0, 26.0] }
+        else { [6.0f32, 27.5, 9.0, 25.0, 23.0, 25.0, 26.0, 27.5, 23.0, 30.0, 9.0, 30.0] }
+    c.begin_path()
+    c.move_to(x + p[0] * 0.86f32, y + p[1])
+    let i = 1u64
+    while i < (if s == 6u32 { 6u64 } else { 4u64 }) { c.line_to(x + p[i * 2u64] * 0.86f32, y + p[i * 2u64 + 1u64]); i = i + 1u64 }
+    c.close_path()
+}
+
+priv fn display(mut c: blood_dsp_ui.canvas.Canvas2D, text: str) {
+    let box = rect(262.0f32, 76.0f32, 128.0f32, 62.0f32)
+    c.fill_rrect(box, hex(0x1B1B1Cu32), 3.0f32)
+    c.fill_rrect(box.inset(3.0f32), hex(0x0D0304u32), 0.0f32)
+    c.fill_rrect_vgrad(rect(268.0f32, 79.0f32, 116.0f32, 10.0f32), hex(0x0D0304u32), hex(0x150607u32), 0.0f32)
+    c.fill_rrect(rect(268.0f32, 88.0f32, 116.0f32, 38.0f32), hex(0x150607u32), 0.0f32)
+    c.fill_rrect_vgrad(rect(268.0f32, 125.0f32, 116.0f32, 10.0f32), hex(0x150607u32), hex(0x0D0304u32), 0.0f32)
+    let b: [u8] = text
+    let i = 0u64
+    while i < 4u64 {
+        // Right-aligned in four cells.
+        let lit = if i + b.len() >= 4u64 { segments(b[i + b.len() - 4u64]) } else { 0u32 }
+        let s = 0u32
+        while s < 7u32 {
+            segment(mut c, s, 266.0f32 + i.to_f32() * 30.0f32, 79.0f32)
+            c.fill_path_solid(hex(if (lit >> s) & 1u32 == 1u32 { 0xFF3A2Cu32 } else { 0x2C0C0Bu32 }))
+            s = s + 1u32
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn slider_name(i: u32) -> str {
+    if i == 0u32 { "TIME" } else if i == 1u32 { "FEEDBACK" } else if i == 2u32 { "TONE" } else if i == 3u32 { "MIX" } else { "LEVEL" }
+}
+
+priv fn slider(mut c: blood_dsp_ui.canvas.Canvas2D, i: u32, pos: f64) {
+    let x = slider_x(i)
+    tag(mut c, x, 66.0f32, slider_name(i), 12.0f32, hex(INK))
+    let m = 0u32
+    while m < 11u32 {
+        let wide = m % 5u32 == 0u32
+        c.fill_rrect(rect(x - 23.0f32, SLIDE_TOP + m.to_f32() * 17.0f32 - (if wide { 1.0f32 } else { 0.5f32 }), 46.0f32, if wide { 2.4f32 } else { 1.4f32 }), hex(RULE), 0.0f32)
+        m = m + 1u32
+    }
+    c.fill_rrect(rect(x - 6.0f32, 92.0f32, 12.0f32, 198.0f32), hex(BLACK), 3.0f32)
+    tag(mut c, x + 33.0f32, 99.0f32, "10", 10.5f32, hex(INK))
+    tag(mut c, x + 33.0f32, 184.0f32, "5", 10.5f32, hex(INK))
+    tag(mut c, x + 33.0f32, 269.0f32, "0", 10.5f32, hex(INK))
+    let y = cap_y(pos) - 12.0f32
+    c.set_shadow(0.0f32, 5.0f32, 4.0f32, shade(0u32, 0.5f32))
+    c.fill_rrect(rect(x - 22.0f32, y, 44.0f32, 24.0f32), hex(0x161617u32), 2.0f32)
+    c.clear_shadow()
+    c.fill_rrect_vgrad(rect(x - 22.0f32, y, 44.0f32, 13.2f32), hex(0x3A3A3Cu32), hex(0x161617u32), 2.0f32)
+    c.fill_rrect_vgrad(rect(x - 22.0f32, y + 13.2f32, 44.0f32, 10.8f32), hex(0x161617u32), hex(0x2A2A2Cu32), 2.0f32)
+    c.fill_rrect(rect(x - 22.0f32, y + 10.0f32, 13.0f32, 4.0f32), hex(0xF7F6F1u32), 0.0f32)
+    c.fill_rrect(rect(x + 9.0f32, y + 10.0f32, 13.0f32, 4.0f32), hex(0xF7F6F1u32), 0.0f32)
+}
+
+/// The value of the slider under the pointer, above its cap, or below it near the top.
+priv fn value_tag(mut c: blood_dsp_ui.canvas.Canvas2D, i: u32, pos: f64, s: str) {
+    let w = c.measure_text(s, 11.5f32, blood_brigade.fonts.BOLD, 0.0f32) + 14.0f32
+    let y = cap_y(pos)
+    let top = if y < 124.0f32 { y + 17.0f32 } else { y - 35.0f32 }
+    let r = rect(slider_x(i) - w * 0.5f32, top, w, 18.0f32)
+    c.fill_rrect(r, hex(0x19191Au32), 2.0f32)
+    c.stroke_rrect(r.inset(0.5f32), shade(RULE, 0.55f32), 1.5f32, 1.0f32)
+    c.text(slider_x(i), top + 9.0f32, s, 11.5f32, hex(0xFFFFFFu32), blood_brigade.fonts.BOLD, CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.0f32)
+}
+
+priv fn bar(mut c: blood_dsp_ui.canvas.Canvas2D, x: f32, w: f32, col: u32, title: str) {
+    c.fill_rrect(rect(x, 14.0f32, w, 34.0f32), hex(col), 0.0f32)
+    c.fill_rrect(rect(x, 330.0f32, w, 8.0f32), hex(col), 0.0f32)
+    c.text(x + w * 0.5f32, 31.0f32, title, 21.0f32, hex(0xFBF6ECu32), blood_brigade.fonts.HEAVY, CENTER, blood_dsp_ui.canvas.VALIGN_MIDDLE, 0.0f32)
+}
+
+/// Draws the panel. Returns true while a run of wheel steps is waiting to become an undo step.
+pub fn BloodBrigadeUiState.build(mut ui: BloodBrigadeUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, tempo: f64) -> bool {
+    if ui.wheel > 0u32 {
+        ui.wheel = ui.wheel - 1u32
+        if ui.wheel == 0u32 { ui.close(store) }
+    }
+    let norm: [f32; 12] = [0.0f32; 12]
+    let i = 0u32
+    while i < blood_brigade.params.COUNT { norm[i.to_u64()] = norm_of(store, i); i = i + 1u32 }
+    let mode = plain_of(store, blood_brigade.params.MODE).to_u32()
+    let synced = is_on(store, blood_brigade.params.SYNC)
+    let preset = blood_brigade.presets.standing(norm)
+
+    ui.canvas.clear(GUI_W, GUI_H)
+    blood_brigade.fonts.register(mut ui.canvas)
+    let over = if ui.held.kind != AT_NOTHING { ui.held } else { ui.hover }
+    ui.canvas.cursor = if over.kind == AT_SLIDER { blood_dsp_ui.canvas.CURSOR_UP_DOWN } else if over.kind != AT_NOTHING { blood_dsp_ui.canvas.CURSOR_HAND } else { blood_dsp_ui.canvas.CURSOR_ARROW }
+
+    // Case, bars and rules
+    ui.canvas.fill_rrect(rect(0.0f32, 0.0f32, 1160.0f32, 372.0f32), hex(0x48484Au32), 0.0f32)
+    ui.canvas.fill_rrect(rect(0.0f32, 0.0f32, 16.0f32, 372.0f32), hex(0x19191Au32), 0.0f32)
+    ui.canvas.fill_rrect(rect(1144.0f32, 0.0f32, 16.0f32, 372.0f32), hex(0x19191Au32), 0.0f32)
+    bar(mut ui.canvas, 16.0f32, 218.0f32, RED, "CHORUS")
+    bar(mut ui.canvas, 237.0f32, 478.0f32, RED, "DELAY")
+    bar(mut ui.canvas, 718.0f32, 167.0f32, RED, "OUTPUT")
+    bar(mut ui.canvas, 888.0f32, 256.0f32, BLUE, "")
+    ui.canvas.fill_rrect(rect(16.0f32, 330.0f32, 869.0f32, 8.0f32), hex(RED), 0.0f32)
+    ui.canvas.fill_rrect(rect(234.0f32, 52.0f32, 3.0f32, 274.0f32), hex(RULE), 0.0f32)
+    ui.canvas.fill_rrect(rect(715.0f32, 52.0f32, 3.0f32, 274.0f32), hex(RULE), 0.0f32)
+    ui.canvas.fill_rrect(rect(885.0f32, 52.0f32, 3.0f32, 274.0f32), hex(RULE), 0.0f32)
+
+    // Chorus
+    tag(mut ui.canvas, 67.0f32, 66.0f32, "OFF", 12.0f32, hex(INK))
+    tag(mut ui.canvas, 126.0f32, 66.0f32, "I", 13.0f32, hex(INK))
+    tag(mut ui.canvas, 185.0f32, 66.0f32, "II", 13.0f32, hex(INK))
+    ui.canvas.fill_rrect(rect(66.0f32, 84.0f32, 2.0f32, 34.0f32), hex(RULE), 0.0f32)
+    lamp(mut ui.canvas, 126.0f32, 101.5f32, 5.5f32, (mode & 1u32) != 0u32)
+    lamp(mut ui.canvas, 185.0f32, 101.5f32, 5.5f32, (mode & 2u32) != 0u32)
+    ui.key_at(AT_OFF, 0u32, CREAM)
+    ui.key_at(AT_ONE, 0u32, ORANGE)
+    ui.key_at(AT_TWO, 0u32, ORANGE)
+    slide_switch(mut ui.canvas, blood_brigade.params.HISS, "HISS", "OFF", "ON", is_on(store, blood_brigade.params.HISS))
+    slide_switch(mut ui.canvas, blood_brigade.params.WIDTH, "WIDTH", "STEREO", "MONO", is_on(store, blood_brigade.params.WIDTH))
+
+    // Delay
+    let note = plain_of(store, blood_brigade.params.NOTE).to_u32()
+    let shown = if synced { blood_brigade.params.beats_text(blood_brigade.params.played_beats(note, tempo)) }
+        else { std.text.show(std.f64.round(plain_of(store, blood_brigade.params.TIME)).to_u32()) }
+    display(mut ui.canvas, shown)
+    tag(mut ui.canvas, 326.0f32, 145.0f32, if synced { "NOTE" } else { "MILLISECONDS" }, 10.5f32, hex(INK))
+    slide_switch(mut ui.canvas, blood_brigade.params.SYNC, "SYNC", "FREE", "HOST", synced)
+    tag(mut ui.canvas, 360.0f32, 192.0f32, "TAP", 12.0f32, hex(INK))
+    ui.canvas.fill_rrect(rect(359.0f32, 209.0f32, 2.0f32, 20.0f32), hex(RULE), 0.0f32)
+    ui.key_at(AT_TAP, 0u32, CREAM)
+    i = 0u32
+    while i < 5u32 {
+        slider(mut ui.canvas, i, norm[slider_param(i, synced).to_u64()].to_f64())
+        i = i + 1u32
+    }
+
+    // Output
+    slide_switch(mut ui.canvas, blood_brigade.params.ORDER, "FIRST", "CHORUS", "DELAY", is_on(store, blood_brigade.params.ORDER))
+
+    // Name and presets
+    ui.canvas.text(902.0f32, 81.64f32, "Blood", 34.0f32, hex(0xDEDCD0u32), blood_brigade.fonts.BLACK, LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, -0.68f32)
+    ui.canvas.text(902.0f32, 112.92f32, "Brigade", 34.0f32, hex(0xDEDCD0u32), blood_brigade.fonts.BLACK, LEFT, blood_dsp_ui.canvas.VALIGN_MIDDLE, -0.68f32)
+    words(mut ui.canvas, 903.0f32, 137.5f32, "Stereo chorus and BBD delay", 11.5f32, hex(INK), blood_brigade.fonts.SEMI, LEFT, 0.0f32)
+    ui.canvas.fill_rrect(rect(903.0f32, 160.0f32, 226.0f32, 16.0f32), hex(BLUE), 0.0f32)
+    words(mut ui.canvas, 1016.0f32, 162.0f32, "PRESET", 11.0f32, hex(0xFFFFFFu32), blood_brigade.fonts.BOLD, CENTER, 0.0f32)
+    i = 0u32
+    while i < blood_brigade.presets.COUNT {
+        let cx = preset_x(i) + 13.0f32
+        tag(mut ui.canvas, cx, 181.0f32, std.text.show(i + 1u32), 11.0f32, hex(INK))
+        lamp(mut ui.canvas, cx, 202.0f32, 4.0f32, preset == i)
+        ui.key_at(AT_PRESET, i, TEAL)
+        i = i + 1u32
+    }
+    words(mut ui.canvas, 903.0f32, 262.0f32, if preset < blood_brigade.presets.COUNT { blood_brigade.presets.name_of(preset) } else { "Edited" }, 13.0f32, hex(INK), blood_brigade.fonts.SEMI, LEFT, 0.0f32)
+    words(mut ui.canvas, 903.0f32, 296.0f32, "BYPASS", 12.0f32, hex(INK), blood_brigade.fonts.SEMI, LEFT, 0.0f32)
+    lamp(mut ui.canvas, 1052.0f32, 302.5f32, 5.5f32, is_on(store, blood_brigade.params.BYPASS))
+    ui.key_at(AT_BYPASS, 0u32, CREAM)
+
+    if over.kind == AT_SLIDER {
+        let id = slider_param(over.id, synced)
+        value_tag(mut ui.canvas, over.id, norm[id.to_u64()].to_f64(), blood_brigade.params.text_of(id, plain_of(store, id)))
+    }
+    ui.wheel > 0u32
+}
