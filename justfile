@@ -368,9 +368,25 @@ validate-clap: build
 # Validate the VST3 bundles
 [group('validate')]
 validate-vst3: build
-    for p in $(build/bin/blood-dsp examples bundles); do \
-      "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "output/${p}.vst3"; \
-    done
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bundles=()
+    for p in $(build/bin/blood-dsp examples bundles); do bundles+=("output/${p}.vst3"); done
+    just _pluginval "${bundles[@]}"
+
+# pluginval mostly waits, so the bundles run side by side. Prints the log of each one that fails.
+_pluginval +bundles:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    logs="$(mktemp -d)"
+    export logs PLUGINVAL_BIN="{{pluginval_bin}}"
+    printf '%s\0' {{bundles}} | xargs -0 -n 1 -P "${PLUGINVAL_JOBS:-6}" bash -c '
+      log="$logs/$(basename "$1").log"
+      if "$PLUGINVAL_BIN" --strictness-level 10 --validate-in-process "$1" >"$log" 2>&1; then
+        echo "[PASS] $1"
+      else
+        echo "[FAIL] $1"; tail -80 "$log"; exit 1
+      fi' _
 
 # Validate the AUv2 bundles
 [group('validate')]
@@ -380,7 +396,8 @@ validate-au: build
     mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
     for p in $(build/bin/blood-dsp examples bundles); do
       plist="$(plutil -p "output/${p}.component/Contents/Info.plist")"
-      echo "$plist" | grep -q '"sandboxSafe" => 1' || { echo "ERROR: ${p} AUv2 sandboxSafe missing!" >&2; exit 1; }
+      # Newer plutil versions print booleans as true instead of 1.
+      echo "$plist" | grep -qE '"sandboxSafe" => (1|true)' || { echo "ERROR: ${p} AUv2 sandboxSafe missing!" >&2; exit 1; }
       if echo "$plist" | grep -q 'resourceUsage'; then echo "ERROR: ${p} AUv2 plist contains resourceUsage!" >&2; exit 1; fi
       rm -rf "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"
       cp -R "output/${p}.component" "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"
@@ -389,9 +406,9 @@ validate-au: build
     while IFS=$'\t' read -r ty sub manu <&3; do
       auval -v "$ty" "$sub" "$manu" -strict
     done 3< <(build/bin/blood-dsp examples au)
-    for p in $(build/bin/blood-dsp examples bundles); do
-      "{{pluginval_bin}}" --strictness-level 10 --validate-in-process "$HOME/Library/Audio/Plug-Ins/Components/${p}.component"
-    done
+    bundles=()
+    for p in $(build/bin/blood-dsp examples bundles); do bundles+=("$HOME/Library/Audio/Plug-Ins/Components/${p}.component"); done
+    just _pluginval "${bundles[@]}"
 
 # Validate the LV2 bundles
 [group('validate')]
