@@ -1,0 +1,1077 @@
+namespace blood_dsp_core.nonlinear_tests
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const SR: f64 = 48000.0
+
+priv fn finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn db(x: f64) -> f64 {
+    blood_dsp_core.math.lin_to_db_f64(x)
+}
+
+/// Computes single-bin complex magnitude `(2/N) * |X[bin]|` (or `|X[0]| / N` for DC)
+/// on a coherent `N`-sample frame via `RealFftF64`.
+priv fn fft_bin_mags(samples: Vec<f64>) -> Vec<f64> {
+    let n = samples.len()
+    let fft = blood_dsp_core.spectral.RealFftF64.new(n)
+    let re = Vec.filled<f64>(n, 0.0)
+    let im = Vec.filled<f64>(n, 0.0)
+    let rem = re.view_of_mut()
+    let imm = im.view_of_mut()
+    fft.forward(samples.view_of(), mut rem, mut imm)
+
+    let half = n / 2u64
+    let mags = Vec.filled<f64>(half + 1u64, 0.0)
+    let inv_n = 1.0 / n.to_f64()
+    mags[0] = std.f64.abs(re[0]) * inv_n
+    let k = 1u64
+    while k < half {
+        mags[k] = 2.0 * std.f64.sqrt(re[k] * re[k] + im[k] * im[k]) * inv_n
+        k = k + 1u64
+    }
+    mags[half] = std.f64.abs(re[half]) * inv_n
+    mags
+}
+
+/// Measures linear amplitude at exact bin `k0` via coherent DFT on `samples` (zero leakage when `k0` is integer).
+priv fn dft_mag_at_bin(samples: Vec<f64>, k0: u64) -> f64 {
+    let n = samples.len()
+    let re = 0.0
+    let im = 0.0
+    let w = TAU * k0.to_f64() / n.to_f64()
+    let i = 0u64
+    while i < n {
+        let ang = w * i.to_f64()
+        re = re + samples[i] * std.f64.cos(ang)
+        im = im - samples[i] * std.f64.sin(ang)
+        i = i + 1u64
+    }
+    2.0 * std.f64.sqrt(re * re + im * im) / n.to_f64()
+}
+
+/// Computes inharmonic aliasing energy ratio `sqrt(sum_alias |X[k]|^2) / |X[k0]|` on a coherent
+/// sine at bin `k0` (where only harmonics `m * k0 < N/2` are legitimate non-aliased partials).
+priv fn measure_aliasing_ratio(samples: Vec<f64>, k0: u64) -> f64 {
+    let n = samples.len()
+    let half = n / 2u64
+    let mags = fft_bin_mags(samples)
+    let fund = mags[k0]
+    let alias_e = 0.0
+    let k = 1u64
+    while k < half {
+        let is_harmonic = (k % k0) == 0u64
+        if !is_harmonic {
+            alias_e = alias_e + mags[k] * mags[k]
+        }
+        k = k + 1u64
+    }
+    if fund > 1.0e-12 { std.f64.sqrt(alias_e) / fund } else { 1.0e9 }
+}
+
+priv fn mean_dc(samples: Vec<f64>) -> f64 {
+    let sum = 0.0
+    let i = 0u64
+    let n = samples.len()
+    while i < n {
+        sum = sum + samples[i]
+        i = i + 1u64
+    }
+    sum / n.to_f64()
+}
+
+priv fn rms_of(samples: Vec<f64>) -> f64 {
+    let sum = 0.0
+    let i = 0u64
+    let n = samples.len()
+    while i < n {
+        sum = sum + samples[i] * samples[i]
+        i = i + 1u64
+    }
+    std.f64.sqrt(sum / n.to_f64())
+}
+
+priv fn peak_of(samples: Vec<f64>) -> f64 {
+    let p = 0.0
+    let i = 0u64
+    let n = samples.len()
+    while i < n {
+        let a = std.f64.abs(samples[i])
+        if a > p { p = a }
+        i = i + 1u64
+    }
+    p
+}
+
+// ============================================================================
+// 1. Finite-difference derivative verification for ALL 8 ShaperKind variants
+// ============================================================================
+
+test "nonlinear_shaper_antiderivatives_finite_difference_all_8_kinds" {
+    let kinds: [blood_dsp_core.nonlinear.ShaperKind; 8] = [
+        .Tanh, .HardClip, .SoftClipCubic, .Arctan,
+        .Algebraic, .AsymSoftClip, .SineFold, .TriFold,
+    ]
+    let h = 1.0e-6
+
+    let ki = 0u64
+    while ki < 8u64 {
+        let kind = kinds[ki]
+
+        // Exact zero anchor: f(0) == 0, F1(0) == 0, F2(0) == 0
+        assert near(blood_dsp_core.nonlinear.eval_f(kind, 0.0), 0.0, 1.0e-12)
+        assert near(blood_dsp_core.nonlinear.eval_f1(kind, 0.0), 0.0, 1.0e-12)
+        assert near(blood_dsp_core.nonlinear.eval_f2(kind, 0.0), 0.0, 1.0e-12)
+
+        // Sweep across [-6.0, +6.0] in 241 steps (0.05 increment, hits exact +/-1.0, +/-1.5, +/-3.0, +/-5.0!)
+        let i = 0i32
+        while i <= 240i32 {
+            let x = -6.0 + i.to_f64() * 0.05
+            let fx = blood_dsp_core.nonlinear.eval_f(kind, x)
+            let f1x = blood_dsp_core.nonlinear.eval_f1(kind, x)
+            let f2x = blood_dsp_core.nonlinear.eval_f2(kind, x)
+            assert finite(fx) && finite(f1x) && finite(f2x)
+
+            let df1 = (blood_dsp_core.nonlinear.eval_f1(kind, x + h) - blood_dsp_core.nonlinear.eval_f1(kind, x - h)) / (2.0 * h)
+            let df2 = (blood_dsp_core.nonlinear.eval_f2(kind, x + h) - blood_dsp_core.nonlinear.eval_f2(kind, x - h)) / (2.0 * h)
+
+            assert near(df1, fx, 1.0e-5)
+            assert near(df2, f1x, 1.0e-5)
+            i = i + 1i32
+        }
+
+        // Also check fine seam points (0.001, 0.02, 0.05, 0.7, 1.0, 1.5, 3.0, 20.0)
+        let seams: [f64; 16] = [
+            -20.0, -3.0, -1.5, -1.0, -0.7, -0.05, -0.02, -0.001,
+             0.001, 0.02,  0.05,  0.7,  1.0,  1.5,   3.0,  20.0,
+        ]
+        let si = 0u64
+        while si < 16u64 {
+            let x = seams[si]
+            let fx = blood_dsp_core.nonlinear.eval_f(kind, x)
+            let f1x = blood_dsp_core.nonlinear.eval_f1(kind, x)
+            let df1 = (blood_dsp_core.nonlinear.eval_f1(kind, x + h) - blood_dsp_core.nonlinear.eval_f1(kind, x - h)) / (2.0 * h)
+            let df2 = (blood_dsp_core.nonlinear.eval_f2(kind, x + h) - blood_dsp_core.nonlinear.eval_f2(kind, x - h)) / (2.0 * h)
+            assert near(df1, fx, 1.0e-4)
+            assert near(df2, f1x, 1.0e-4)
+            si = si + 1u64
+        }
+
+        ki = ki + 1u64
+    }
+}
+
+test "nonlinear_shaper_analytical_curve_identities" {
+    // Arctan: f(x) = (2/pi)*atan(x), f(1) = 0.5, f(-1) = -0.5
+    assert near(blood_dsp_core.nonlinear.eval_f(.Arctan, 1.0), 0.5, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.Arctan, -1.0), -0.5, 1.0e-12)
+
+    // Algebraic: f(x) = x / sqrt(1 + x^2), f(1) = 1/sqrt(2), f'(0) = 1
+    assert near(blood_dsp_core.nonlinear.eval_f(.Algebraic, 1.0), 0.7071067811865476, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f1(.Algebraic, 1.0), std.f64.sqrt(2.0) - 1.0, 1.0e-12)
+
+    // AsymSoftClip: unity small-signal slope f'(0) == 1 and clear positive/negative asymmetry
+    let eps = 1.0e-6
+    let slope0 = (blood_dsp_core.nonlinear.eval_f(.AsymSoftClip, eps) - blood_dsp_core.nonlinear.eval_f(.AsymSoftClip, -eps)) / (2.0 * eps)
+    assert near(slope0, 1.0, 1.0e-7)
+    let pos2 = blood_dsp_core.nonlinear.eval_f(.AsymSoftClip, 2.0)
+    let neg2 = blood_dsp_core.nonlinear.eval_f(.AsymSoftClip, -2.0)
+    assert pos2 > 0.0 && neg2 < 0.0
+    assert std.f64.abs(pos2 + neg2) > 0.3
+
+    // SineFold: f(pi/2) = 1, f(pi) = 0, F1(pi) = 2, F2(pi) = pi
+    assert near(blood_dsp_core.nonlinear.eval_f(.SineFold, 0.5 * PI), 1.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f1(.SineFold, PI), 2.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f2(.SineFold, PI), PI, 1.0e-12)
+
+    // TriFold: continuous triangle oscillating in [-1, 1], slope +/-1, folds at +/-1, +/-3, +/-5
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 0.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 0.5), 0.5, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 1.0), 1.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 1.5), 0.5, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 2.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 3.0), -1.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 4.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, 5.0), 1.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, -1.0), -1.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, -3.0), 1.0, 1.0e-12)
+    assert near(blood_dsp_core.nonlinear.eval_f(.TriFold, -5.0), -1.0, 1.0e-12)
+}
+
+// ============================================================================
+// 2. ADAA1 & ADAA2 Aliasing Suppression on 5.5 kHz Driven Sine @ 48 kHz
+// ============================================================================
+
+test "nonlinear_adaa1_and_adaa2_suppress_aliasing_vs_raw_all_8_kinds" {
+    let kinds: [blood_dsp_core.nonlinear.ShaperKind; 8] = [
+        .Tanh, .HardClip, .SoftClipCubic, .Arctan,
+        .Algebraic, .AsymSoftClip, .SineFold, .TriFold,
+    ]
+    let n = 4096u64
+    let warmup = 64u64
+    let k0 = 469u64 // 469 * 48000 / 4096 = 5496.09 Hz (~5.5 kHz), coprime to 4096 -> zero leakage
+    let w = TAU * k0.to_f64() / n.to_f64()
+    let drive = 6.0
+
+    let ki = 0u64
+    while ki < 8u64 {
+        let kind = kinds[ki]
+        let a1 = blood_dsp_core.nonlinear.Adaa1.new(kind)
+        let a2 = blood_dsp_core.nonlinear.Adaa2.new(kind)
+
+        let raw_buf = Vec.filled<f64>(n, 0.0)
+        let a1_buf = Vec.filled<f64>(n, 0.0)
+        let a2_buf = Vec.filled<f64>(n, 0.0)
+
+        let i = 0u64
+        while i < warmup + n {
+            let x = std.f64.sin(w * i.to_f64())
+            let yr = blood_dsp_core.nonlinear.eval_f(kind, drive * x)
+            let y1 = a1.process(x, drive)
+            let y2 = a2.process(x, drive)
+            if i >= warmup {
+                let idx = i - warmup
+                raw_buf[idx] = yr
+                a1_buf[idx] = y1
+                a2_buf[idx] = y2
+            }
+            i = i + 1u64
+        }
+
+        let alias_raw = measure_aliasing_ratio(raw_buf, k0)
+        let alias_a1 = measure_aliasing_ratio(a1_buf, k0)
+        let alias_a2 = measure_aliasing_ratio(a2_buf, k0)
+
+        // ADAA1 must significantly suppress aliasing vs raw memoryless waveshaping (> 6 dB reduction).
+        let gain_a1_db = db(alias_raw) - db(alias_a1)
+        let gain_a2_db = db(alias_raw) - db(alias_a2)
+        assert gain_a1_db > 6.0
+        // ADAA2 must suppress aliasing even further than ADAA1 on every curve.
+        assert gain_a2_db > gain_a1_db + 3.0
+
+        ki = ki + 1u64
+    }
+}
+
+// ============================================================================
+// 3. Even vs. Odd Harmonics & DcBlocker64 DC Removal
+// ============================================================================
+
+test "nonlinear_even_vs_odd_harmonics_and_dc_removal" {
+    let n = 4096u64
+    let settle = 24000u64 // 0.5 s @ 48 kHz -> 10 Hz DcBlocker64 fully settled
+    let k0 = 16u64        // 16 * 48000 / 4096 = 187.5 Hz (exact bin, 2nd=32, 3rd=48, 4th=64)
+    let w = TAU * k0.to_f64() / n.to_f64()
+
+    // 3a. Symmetric shapers via ADAA1 produce negligible 2nd harmonic & strong 3rd harmonic.
+    let sym_kinds: [blood_dsp_core.nonlinear.ShaperKind; 7] = [
+        .Tanh, .HardClip, .SoftClipCubic, .Arctan, .Algebraic, .SineFold, .TriFold,
+    ]
+    let si = 0u64
+    while si < 7u64 {
+        let a1 = blood_dsp_core.nonlinear.Adaa1.new(sym_kinds[si])
+        let buf = Vec.filled<f64>(n, 0.0)
+        let i = 0u64
+        while i < 64u64 + n {
+            let x = 0.8 * std.f64.sin(w * i.to_f64())
+            let y = a1.process(x, 2.0)
+            if i >= 64u64 { buf[i - 64u64] = y }
+            i = i + 1u64
+        }
+        let h1 = dft_mag_at_bin(buf, k0)
+        let h2 = dft_mag_at_bin(buf, 2u64 * k0)
+        let h3 = dft_mag_at_bin(buf, 3u64 * k0)
+        assert h1 > 0.1
+        assert db(h2 / h1) < -80.0
+        assert db(h3 / h1) > -45.0
+        si = si + 1u64
+    }
+
+    // 3b. AsymSoftClip produces clear 2nd harmonic via ADAA1 & ADAA2.
+    let asym1 = blood_dsp_core.nonlinear.Adaa1.new(.AsymSoftClip)
+    let asym2 = blood_dsp_core.nonlinear.Adaa2.new(.AsymSoftClip)
+    let buf_a1 = Vec.filled<f64>(n, 0.0)
+    let buf_a2 = Vec.filled<f64>(n, 0.0)
+    let j = 0u64
+    while j < 64u64 + n {
+        let x = 0.8 * std.f64.sin(w * j.to_f64())
+        let y1 = asym1.process(x, 2.5)
+        let y2 = asym2.process(x, 2.5)
+        if j >= 64u64 {
+            buf_a1[j - 64u64] = y1
+            buf_a2[j - 64u64] = y2
+        }
+        j = j + 1u64
+    }
+    let a1_h1 = dft_mag_at_bin(buf_a1, k0)
+    let a1_h2 = dft_mag_at_bin(buf_a1, 2u64 * k0)
+    let a2_h1 = dft_mag_at_bin(buf_a2, k0)
+    let a2_h2 = dft_mag_at_bin(buf_a2, 2u64 * k0)
+    assert db(a1_h2 / a1_h1) > -26.0
+    assert db(a2_h2 / a2_h1) > -26.0
+
+    // 3c. TubeTriode produces clear 2nd harmonic + near-zero DC offset after built-in DcBlocker64.
+    let tube = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    tube.set_params(3.5, 0.3, 0.4, 1.0)
+    let buf_tube = Vec.filled<f64>(n, 0.0)
+    let t = 0u64
+    while t < settle + n {
+        let x = 0.7 * std.f64.sin(w * t.to_f64())
+        let y = tube.process(x)
+        if t >= settle { buf_tube[t - settle] = y }
+        t = t + 1u64
+    }
+    let tube_h1 = dft_mag_at_bin(buf_tube, k0)
+    let tube_h2 = dft_mag_at_bin(buf_tube, 2u64 * k0)
+    let tube_dc = std.f64.abs(mean_dc(buf_tube))
+    assert tube_h1 > 0.2
+    assert db(tube_h2 / tube_h1) > -22.0
+    assert tube_dc < 1.0e-3
+
+    // 3d. DiodeClipper: symmetric (asymmetry=0) -> negligible 2nd harmonic;
+    //     asymmetric (asymmetry=1) -> clear 2nd harmonic + near-zero DC after DcBlocker64.
+    let dc_sym = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    dc_sym.set_drive(4.0)
+    dc_sym.set_asymmetry(0.0)
+    dc_sym.set_tone_hz(16000.0)
+
+    let dc_asym = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    dc_asym.set_drive(4.0)
+    dc_asym.set_asymmetry(1.0)
+    dc_asym.set_tone_hz(16000.0)
+
+    let buf_ds = Vec.filled<f64>(n, 0.0)
+    let buf_da = Vec.filled<f64>(n, 0.0)
+    let u = 0u64
+    while u < settle + n {
+        let x = 0.7 * std.f64.sin(w * u.to_f64())
+        let ys = dc_sym.process(x)
+        let ya = dc_asym.process(x)
+        if u >= settle {
+            buf_ds[u - settle] = ys
+            buf_da[u - settle] = ya
+        }
+        u = u + 1u64
+    }
+    let ds_h1 = dft_mag_at_bin(buf_ds, k0)
+    let ds_h2 = dft_mag_at_bin(buf_ds, 2u64 * k0)
+    let ds_h3 = dft_mag_at_bin(buf_ds, 3u64 * k0)
+    assert db(ds_h2 / ds_h1) < -80.0
+    assert db(ds_h3 / ds_h1) > -30.0
+
+    let da_h1 = dft_mag_at_bin(buf_da, k0)
+    let da_h2 = dft_mag_at_bin(buf_da, 2u64 * k0)
+    let da_dc = std.f64.abs(mean_dc(buf_da))
+    assert db(da_h2 / da_h1) > -24.0
+    assert da_dc < 1.0e-3
+}
+
+// ============================================================================
+// 4. TubeTriode Dynamic Grid-Conduction Sag & Mix Verification
+// ============================================================================
+
+test "nonlinear_tube_triode_sag_dynamics_and_mix" {
+    let n = 4096u64
+    let settle = 24000u64
+    let k0 = 16u64
+    let w = TAU * k0.to_f64() / n.to_f64()
+
+    // Compare sag = 0.0 vs sag = 1.0 under heavy drive: sag dynamically shifts bias deeper into
+    // asymmetric compression, lowering fundamental output and raising H2/H1 ratio.
+    let no_sag = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    no_sag.set_params(5.0, 0.15, 0.0, 1.0)
+    let with_sag = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    with_sag.set_params(5.0, 0.15, 1.0, 1.0)
+
+    let buf_ns = Vec.filled<f64>(n, 0.0)
+    let buf_ws = Vec.filled<f64>(n, 0.0)
+    let i = 0u64
+    while i < settle + n {
+        let x = 0.8 * std.f64.sin(w * i.to_f64())
+        let y0 = no_sag.process(x)
+        let y1 = with_sag.process(x)
+        if i >= settle {
+            buf_ns[i - settle] = y0
+            buf_ws[i - settle] = y1
+        }
+        i = i + 1u64
+    }
+
+    let h1_ns = dft_mag_at_bin(buf_ns, k0)
+    let h2_ns = dft_mag_at_bin(buf_ns, 2u64 * k0)
+    let h1_ws = dft_mag_at_bin(buf_ws, k0)
+    let h2_ws = dft_mag_at_bin(buf_ws, 2u64 * k0)
+    assert h1_ws < h1_ns * 0.95
+    assert (h2_ws / h1_ws) > (h2_ns / h1_ns) * 1.2
+
+    // Dry mix = 0.0 passes exact input.
+    let dry = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    dry.set_params(8.0, 0.5, 0.8, 0.0)
+    assert near(dry.process(0.42), 0.42, 1.0e-12)
+    assert near(dry.process(-0.73), -0.73, 1.0e-12)
+}
+
+// ============================================================================
+// 5. TapeSaturator: Head Bump LF Boost, HF Rolloff & Hysteresis Behavior
+// ============================================================================
+
+priv fn measure_tape_tone_gain_db(mut tape: blood_dsp_core.nonlinear.TapeSaturator, freq_hz: f64, sr: f64) -> f64 {
+    tape.reset()
+    let amp = 0.02 // Small signal to measure clean linear EQ + head-bump/HF contour
+    let settle = (0.4 * sr).to_u64()
+    let meas = (0.2 * sr).to_u64()
+    let w = TAU * freq_hz / sr
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < settle + meas {
+        let ang = w * i.to_f64()
+        let x = amp * std.f64.sin(ang)
+        let y = tape.process(x)
+        if i >= settle {
+            re = re + y * std.f64.cos(ang)
+            im = im + y * std.f64.sin(ang)
+        }
+        i = i + 1u64
+    }
+    let out_amp = 2.0 * std.f64.sqrt(re * re + im * im) / meas.to_f64()
+    db(out_amp / amp)
+}
+
+test "nonlinear_tape_head_bump_hf_rolloff_and_hysteresis" {
+    // 5a. Head-bump LF boost (80 Hz vs 1 kHz) and HF head-loss rolloff (12 kHz vs 1 kHz).
+    let tape = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    tape.set_drive(1.0)
+    tape.set_saturation(0.25)
+    tape.set_bias(0.5)
+    tape.set_head_bump_hz(80.0)
+    tape.set_head_bump_db(4.5)
+    tape.set_hf_rolloff_hz(6000.0)
+    tape.set_mix(1.0)
+
+    let g_80 = measure_tape_tone_gain_db(mut tape, 80.0, SR)
+    let g_1k = measure_tape_tone_gain_db(mut tape, 1000.0, SR)
+    let g_12k = measure_tape_tone_gain_db(mut tape, 12000.0, SR)
+
+    let bump_rel_db = g_80 - g_1k
+    let hf_rel_db = g_12k - g_1k
+    assert bump_rel_db > 3.5 && bump_rel_db < 5.5
+    assert hf_rel_db < -6.0
+
+    // Setting head_bump_db to 0 removes the LF bump cleanly.
+    tape.set_head_bump_db(0.0)
+    let g_80_flat = measure_tape_tone_gain_db(mut tape, 80.0, SR)
+    let g_1k_flat = measure_tape_tone_gain_db(mut tape, 1000.0, SR)
+    assert std.f64.abs(g_80_flat - g_1k_flat) < 0.35
+
+    // 5b. Hysteresis loop opening: thermodynamic B-H loop area W = -integral y dx (> 0 for lag)
+    //     is strongly positive at high saturation & low bias, much larger than at saturation = 0,
+    //     and narrows as AC bias increases (just like real analog tape!).
+    let t_low = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    t_low.set_drive(3.0)
+    t_low.set_saturation(0.0)
+    t_low.set_bias(0.9)
+    t_low.set_head_bump_db(0.0)
+    t_low.set_hf_rolloff_hz(20000.0)
+
+    let t_hi = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    t_hi.set_drive(3.0)
+    t_hi.set_saturation(0.95)
+    t_hi.set_bias(0.1)
+    t_hi.set_head_bump_db(0.0)
+    t_hi.set_hf_rolloff_hz(20000.0)
+
+    let t_hi_bias = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    t_hi_bias.set_drive(3.0)
+    t_hi_bias.set_saturation(0.95)
+    t_hi_bias.set_bias(0.95)
+    t_hi_bias.set_head_bump_db(0.0)
+    t_hi_bias.set_hf_rolloff_hz(20000.0)
+
+    // 200 Hz sine (well above 10 Hz DC blocker and well below 20 kHz LPF).
+    let period = 240u64 // 200 Hz @ 48 kHz
+    let cycles = 80u64
+    let w_low = 0.0
+    let w_hi = 0.0
+    let w_hi_bias = 0.0
+    let prev_x = 0.0
+    let i = 0u64
+    while i < cycles * period {
+        let x = std.f64.sin(TAU * i.to_f64() / period.to_f64())
+        let yl = t_low.process(x)
+        let yh = t_hi.process(x)
+        let yhb = t_hi_bias.process(x)
+        assert finite(yl) && finite(yh) && finite(yhb) && std.f64.abs(yh) < 2.0
+        if i >= (cycles - 1u64) * period {
+            let dx = x - prev_x
+            w_low = w_low - yl * dx
+            w_hi = w_hi - yh * dx
+            w_hi_bias = w_hi_bias - yhb * dx
+        }
+        prev_x = x
+        i = i + 1u64
+    }
+    // Magnetic hysteresis yields clear positive B-H loop dissipation area (~0.144 matching
+    // analytical height * k_coerc / drive), larger than sat=0 and larger at low bias than high AC bias.
+    assert w_hi > 0.10
+    assert w_hi > w_low + 0.15
+    assert w_hi > w_hi_bias * 1.5
+
+    // Verify flux-domain hysteresis loop area is sample-rate invariant (96 kHz matches 48 kHz closely).
+    let t_hi_96 = blood_dsp_core.nonlinear.TapeSaturator.new(96000.0)
+    t_hi_96.set_drive(3.0)
+    t_hi_96.set_saturation(0.95)
+    t_hi_96.set_bias(0.1)
+    t_hi_96.set_head_bump_db(0.0)
+    t_hi_96.set_hf_rolloff_hz(20000.0)
+    let period96 = 480u64 // 200 Hz @ 96 kHz
+    let w_hi_96 = 0.0
+    let prev_x96 = 0.0
+    let q = 0u64
+    while q < cycles * period96 {
+        let x = std.f64.sin(TAU * q.to_f64() / period96.to_f64())
+        let yh = t_hi_96.process(x)
+        if q >= (cycles - 1u64) * period96 {
+            w_hi_96 = w_hi_96 - yh * (x - prev_x96)
+        }
+        prev_x96 = x
+        q = q + 1u64
+    }
+    assert near(w_hi_96, w_hi, 0.025)
+
+    // 5c. Saturation & drive generate clear harmonic distortion and DC blocker removes residual DC.
+    let n = 4096u64
+    let k0 = 16u64
+    let w = TAU * k0.to_f64() / n.to_f64()
+    t_hi.reset()
+    let buf = Vec.filled<f64>(n, 0.0)
+    let j = 0u64
+    while j < 24000u64 + n {
+        let y = t_hi.process(0.8 * std.f64.sin(w * j.to_f64()))
+        if j >= 24000u64 { buf[j - 24000u64] = y }
+        j = j + 1u64
+    }
+    let h1 = dft_mag_at_bin(buf, k0)
+    let h3 = dft_mag_at_bin(buf, 3u64 * k0)
+    assert db(h3 / h1) > -28.0
+    assert std.f64.abs(mean_dc(buf)) < 1.0e-3
+}
+
+// ============================================================================
+// 6. DiodeClipper: Headroom Ordering, Tone LPF & 2x/4x Oversampling Aliasing
+// ============================================================================
+
+test "nonlinear_diode_clipper_headroom_ordering_tone_and_oversampling" {
+    // 6a. Exact forward-voltage ordering: RedLed (1.8V) > Silicon (0.7V) > Germanium (0.3V)
+    assert blood_dsp_core.nonlinear.diode_forward_voltage(.RedLed) > blood_dsp_core.nonlinear.diode_forward_voltage(.Silicon)
+    assert blood_dsp_core.nonlinear.diode_forward_voltage(.Silicon) > blood_dsp_core.nonlinear.diode_forward_voltage(.Germanium)
+
+    // Measure clipped peak/RMS & THD on an amplitude-1.2 sine with drive = 1.0.
+    let n = 4096u64
+    let settle = 16000u64
+    let k0 = 16u64
+    let w = TAU * k0.to_f64() / n.to_f64()
+
+    let d_ge = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Germanium)
+    let d_si = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    let d_led = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .RedLed)
+    d_ge.set_drive(1.0); d_ge.set_tone_hz(18000.0)
+    d_si.set_drive(1.0); d_si.set_tone_hz(18000.0)
+    d_led.set_drive(1.0); d_led.set_tone_hz(18000.0)
+
+    let b_ge = Vec.filled<f64>(n, 0.0)
+    let b_si = Vec.filled<f64>(n, 0.0)
+    let b_led = Vec.filled<f64>(n, 0.0)
+    let i = 0u64
+    while i < settle + n {
+        let x = 1.2 * std.f64.sin(w * i.to_f64())
+        let y_ge = d_ge.process(x)
+        let y_si = d_si.process(x)
+        let y_led = d_led.process(x)
+        if i >= settle {
+            let idx = i - settle
+            b_ge[idx] = y_ge
+            b_si[idx] = y_si
+            b_led[idx] = y_led
+        }
+        i = i + 1u64
+    }
+
+    // Output headroom ordering: RedLed > Silicon > Germanium (both peak and RMS).
+    assert peak_of(b_led) > peak_of(b_si) * 1.4
+    assert peak_of(b_si) > peak_of(b_ge) * 1.7
+    assert rms_of(b_led) > rms_of(b_si) * 1.3
+    assert rms_of(b_si) > rms_of(b_ge) * 1.7
+
+    // Compression / 3rd-harmonic distortion ordering: Germanium > Silicon > RedLed at same input.
+    let thd_ge = dft_mag_at_bin(b_ge, 3u64 * k0) / dft_mag_at_bin(b_ge, k0)
+    let thd_si = dft_mag_at_bin(b_si, 3u64 * k0) / dft_mag_at_bin(b_si, k0)
+    let thd_led = dft_mag_at_bin(b_led, 3u64 * k0) / dft_mag_at_bin(b_led, k0)
+    assert thd_ge > thd_si
+    assert thd_si > thd_led
+
+    // 6b. Tone LPF attenuates high frequencies cleanly.
+    let d_tone = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .RedLed)
+    d_tone.set_drive(0.5)
+    d_tone.set_tone_hz(1200.0)
+    let k_lo = 32u64  // 375 Hz
+    let k_hi = 512u64 // 6000 Hz
+    let blo = Vec.filled<f64>(n, 0.0)
+    let bhi = Vec.filled<f64>(n, 0.0)
+    let j = 0u64
+    while j < 4096u64 + n {
+        let y = d_tone.process(0.1 * std.f64.sin(TAU * k_lo.to_f64() * j.to_f64() / n.to_f64()))
+        if j >= 4096u64 { blo[j - 4096u64] = y }
+        j = j + 1u64
+    }
+    d_tone.reset()
+    let m = 0u64
+    while m < 4096u64 + n {
+        let y = d_tone.process(0.1 * std.f64.sin(TAU * k_hi.to_f64() * m.to_f64() / n.to_f64()))
+        if m >= 4096u64 { bhi[m - 4096u64] = y }
+        m = m + 1u64
+    }
+    assert db(rms_of(bhi) / rms_of(blo)) < -10.0
+
+    // 6c. 2x & 4x HiirOversampler4x integration further reduces aliasing vs 1x ADAA1!
+    let k_alias = 469u64 // ~5.5 kHz
+    let wa = TAU * k_alias.to_f64() / n.to_f64()
+    let d1 = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    let d2 = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    let d4 = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    d1.set_drive(10.0); d1.set_tone_hz(20000.0)
+    d2.set_drive(10.0); d2.set_tone_hz(20000.0)
+    d4.set_drive(10.0); d4.set_tone_hz(20000.0)
+
+    let b1 = Vec.filled<f64>(n, 0.0)
+    let b2 = Vec.filled<f64>(n, 0.0)
+    let b4 = Vec.filled<f64>(n, 0.0)
+    let r = 0u64
+    while r < 2048u64 + n {
+        let x = std.f64.sin(wa * r.to_f64())
+        let y1 = d1.process_oversampled(x, .X1)
+        let y2 = d2.process_oversampled(x, .X2)
+        let y4 = d4.process_oversampled(x, .X4)
+        if r >= 2048u64 {
+            let idx = r - 2048u64
+            b1[idx] = y1
+            b2[idx] = y2
+            b4[idx] = y4
+        }
+        r = r + 1u64
+    }
+    let a1_os = measure_aliasing_ratio(b1, k_alias)
+    let a2_os = measure_aliasing_ratio(b2, k_alias)
+    let a4_os = measure_aliasing_ratio(b4, k_alias)
+    assert db(a1_os) - db(a2_os) > 10.0
+    assert db(a2_os) - db(a4_os) > 6.0
+}
+
+// ============================================================================
+// 7. Wavefolder: Harmonic Generation, Multi-Stage Folding & Symmetry Shift
+// ============================================================================
+
+test "nonlinear_wavefolder_harmonics_stages_and_symmetry" {
+    let n = 4096u64
+    let settle = 24000u64
+    let k0 = 16u64 // 187.5 Hz
+    let w = TAU * k0.to_f64() / n.to_f64()
+
+    let modes: [blood_dsp_core.nonlinear.WavefolderMode; 2] = [.Sine, .Triangle]
+    let mi = 0u64
+    while mi < 2u64 {
+        let mode = modes[mi]
+
+        // 7a. Symmetric wavefolder (symmetry = 0): negligible 2nd harmonic, rich odd harmonics (3rd/5th/7th).
+        let wf1 = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+        wf1.set_mode(mode)
+        wf1.set_params(5.0, 1u32, 0.0, 1.0)
+
+        // 7b. Multi-stage wavefolder (stages = 3) produces richer high-order harmonics than 1 stage.
+        let wf3 = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+        wf3.set_mode(mode)
+        wf3.set_params(2.5, 3u32, 0.0, 1.0)
+
+        let wf1_lo = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+        wf1_lo.set_mode(mode)
+        wf1_lo.set_params(2.5, 1u32, 0.0, 1.0)
+
+        // 7c. Asymmetric wavefolder (symmetry = 0.6): strong 2nd harmonic + near-zero DC after DcBlocker64.
+        let wfa = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+        wfa.set_mode(mode)
+        wfa.set_params(4.0, 1u32, 0.6, 1.0)
+
+        let b1 = Vec.filled<f64>(n, 0.0)
+        let b1_lo = Vec.filled<f64>(n, 0.0)
+        let b3 = Vec.filled<f64>(n, 0.0)
+        let ba = Vec.filled<f64>(n, 0.0)
+        let i = 0u64
+        while i < settle + n {
+            let x = 0.8 * std.f64.sin(w * i.to_f64())
+            let y1 = wf1.process(x)
+            let y1_lo = wf1_lo.process(x)
+            let y3 = wf3.process(x)
+            let ya = wfa.process(x)
+            if i >= settle {
+                let idx = i - settle
+                b1[idx] = y1
+                b1_lo[idx] = y1_lo
+                b3[idx] = y3
+                ba[idx] = ya
+            }
+            i = i + 1u64
+        }
+
+        // Odd-harmonic richness & negligible even harmonics when symmetry = 0.
+        let mags1 = fft_bin_mags(b1)
+        let h1 = mags1[k0]
+        let h2 = mags1[2u64 * k0]
+        let odd_hi = mags1[3u64 * k0] + mags1[5u64 * k0] + mags1[7u64 * k0]
+        assert db(h2 / (h1 + 1.0e-12)) < -75.0
+        assert odd_hi > 0.35
+
+        // Multi-stage folding adds substantial upper harmonic energy (harmonics 5..15) vs single stage.
+        let m1_lo = fft_bin_mags(b1_lo)
+        let m3 = fft_bin_mags(b3)
+        let hi_1 = 0.0
+        let hi_3 = 0.0
+        let h = 5u64
+        while h <= 15u64 {
+            hi_1 = hi_1 + m1_lo[h * k0] * m1_lo[h * k0]
+            hi_3 = hi_3 + m3[h * k0] * m3[h * k0]
+            h = h + 2u64
+        }
+        assert hi_3 > hi_1 * 2.0
+
+        // Symmetry shift introduces clear 2nd harmonic while DcBlocker64 keeps DC near zero.
+        let ma = fft_bin_mags(ba)
+        let even_a = ma[2u64 * k0] + ma[4u64 * k0]
+        assert even_a > 0.25
+        assert std.f64.abs(mean_dc(ba)) < 1.0e-3
+
+        mi = mi + 1u64
+    }
+}
+
+// ============================================================================
+// 8. Reset Determinism, Stereo Independence, Multi-Rate & NaN/Inf/Subnormal Safety
+// ============================================================================
+
+test "nonlinear_reset_determinism_and_stereo_independence" {
+    let n = 512u64
+
+    // 8a. TubeTriode reset determinism + stereo independence
+    let t = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    t.set_params(4.0, 0.3, 0.6, 0.85)
+    let first_l = Vec.filled<f64>(n, 0.0)
+    let first_r = Vec.filled<f64>(n, 0.0)
+    let i = 0u64
+    while i < n {
+        let xl = 0.6 * std.f64.sin(0.07 * i.to_f64())
+        let xr = -0.4 * std.f64.cos(0.11 * i.to_f64())
+        let (yl, yr) = t.process_stereo(xl, xr)
+        first_l[i] = yl
+        first_r[i] = yr
+        i = i + 1u64
+    }
+    t.reset()
+    let t_mono = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    t_mono.set_params(4.0, 0.3, 0.6, 0.85)
+    let j = 0u64
+    while j < n {
+        let xl = 0.6 * std.f64.sin(0.07 * j.to_f64())
+        let xr = -0.4 * std.f64.cos(0.11 * j.to_f64())
+        let (yl, yr) = t.process_stereo(xl, xr)
+        let ym = t_mono.process(xl)
+        assert yl == first_l[j] && yr == first_r[j] && yl == ym
+        j = j + 1u64
+    }
+    // Right silence stays exact zero when left is driven.
+    t.reset()
+    let k = 0u64
+    while k < 128u64 {
+        let (_yl, yr) = t.process_stereo(0.8 * std.f64.sin(0.1 * k.to_f64()), 0.0)
+        assert yr == 0.0
+        k = k + 1u64
+    }
+
+    // 8b. TapeSaturator reset determinism + stereo independence
+    let tape = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    tape.set_drive(3.0); tape.set_saturation(0.7); tape.set_head_bump_db(3.0)
+    let tl1 = Vec.filled<f64>(n, 0.0)
+    let tr1 = Vec.filled<f64>(n, 0.0)
+    let a = 0u64
+    while a < n {
+        let (yl, yr) = tape.process_stereo(0.5 * std.f64.sin(0.05 * a.to_f64()), -0.3 * std.f64.sin(0.13 * a.to_f64()))
+        tl1[a] = yl; tr1[a] = yr
+        a = a + 1u64
+    }
+    tape.reset()
+    let b = 0u64
+    while b < n {
+        let (yl, yr) = tape.process_stereo(0.5 * std.f64.sin(0.05 * b.to_f64()), -0.3 * std.f64.sin(0.13 * b.to_f64()))
+        assert yl == tl1[b] && yr == tr1[b]
+        b = b + 1u64
+    }
+
+    // 8c. DiodeClipper (X4 oversampling) reset determinism + stereo independence
+    let dc = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Germanium)
+    dc.set_drive(5.0); dc.set_asymmetry(0.7); dc.set_oversampling(.X4)
+    let dl1 = Vec.filled<f64>(n, 0.0)
+    let dr1 = Vec.filled<f64>(n, 0.0)
+    let c = 0u64
+    while c < n {
+        let (yl, yr) = dc.process_stereo(0.7 * std.f64.sin(0.09 * c.to_f64()), 0.4 * std.f64.cos(0.06 * c.to_f64()))
+        dl1[c] = yl; dr1[c] = yr
+        c = c + 1u64
+    }
+    dc.reset()
+    let d = 0u64
+    while d < n {
+        let (yl, yr) = dc.process_stereo(0.7 * std.f64.sin(0.09 * d.to_f64()), 0.4 * std.f64.cos(0.06 * d.to_f64()))
+        assert yl == dl1[d] && yr == dr1[d]
+        d = d + 1u64
+    }
+
+    // 8d. Wavefolder reset determinism + stereo independence
+    let wf = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+    wf.set_mode(.Triangle); wf.set_params(4.0, 3u32, 0.4, 0.9)
+    let wl1 = Vec.filled<f64>(n, 0.0)
+    let wr1 = Vec.filled<f64>(n, 0.0)
+    let e = 0u64
+    while e < n {
+        let (yl, yr) = wf.process_stereo(0.6 * std.f64.sin(0.08 * e.to_f64()), -0.5 * std.f64.cos(0.04 * e.to_f64()))
+        wl1[e] = yl; wr1[e] = yr
+        e = e + 1u64
+    }
+    wf.reset()
+    let f = 0u64
+    while f < n {
+        let (yl, yr) = wf.process_stereo(0.6 * std.f64.sin(0.08 * f.to_f64()), -0.5 * std.f64.cos(0.04 * f.to_f64()))
+        assert yl == wl1[f] && yr == wr1[f]
+        f = f + 1u64
+    }
+}
+
+test "nonlinear_multirate_44k1_48k_96k_192k_stability" {
+    let rates: [f64; 4] = [44100.0, 48000.0, 96000.0, 192000.0]
+    let ri = 0u64
+    while ri < 4u64 {
+        let sr = rates[ri]
+        let tube = blood_dsp_core.nonlinear.TubeTriode.new(sr)
+        let tape = blood_dsp_core.nonlinear.TapeSaturator.new(sr)
+        let diode = blood_dsp_core.nonlinear.DiodeClipper.with_kind(sr, .Silicon)
+        let wf = blood_dsp_core.nonlinear.Wavefolder.new(sr)
+
+        // Also exercise `prepare(sr)` transitions.
+        tube.prepare(sr)
+        tape.prepare(sr)
+        diode.prepare(sr)
+        wf.prepare(sr)
+
+        diode.set_asymmetry(0.5)
+        diode.set_oversampling(.X2)
+        wf.set_stages(3u32)
+        wf.set_symmetry(0.35)
+
+        let e_tube = 0.0
+        let e_tape = 0.0
+        let e_diode = 0.0
+        let e_wf = 0.0
+        let n = 4096u64
+        let i = 0u64
+        while i < n {
+            let x = 0.7 * std.f64.sin(TAU * 440.0 * i.to_f64() / sr)
+            let yt = tube.process(x)
+            let yp = tape.process(x)
+            let yd = diode.process(x)
+            let yw = wf.process(x)
+            assert finite(yt) && std.f64.abs(yt) < 5.0
+            assert finite(yp) && std.f64.abs(yp) < 5.0
+            assert finite(yd) && std.f64.abs(yd) < 5.0
+            assert finite(yw) && std.f64.abs(yw) < 5.0
+            e_tube = e_tube + yt * yt
+            e_tape = e_tape + yp * yp
+            e_diode = e_diode + yd * yd
+            e_wf = e_wf + yw * yw
+            i = i + 1u64
+        }
+        assert e_tube > 10.0 && e_tape > 10.0 && e_diode > 10.0 && e_wf > 10.0
+        ri = ri + 1u64
+    }
+}
+
+test "nonlinear_nan_inf_extreme_and_subnormal_safety" {
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let subnorm = 1.0e-315
+    let bad: [f64; 8] = [nan, pos_inf, neg_inf, 1.0e6, -1.0e6, subnorm, -subnorm, 0.0]
+
+    // Every ShaperKind: eval_f, eval_f1, eval_f2, Adaa1, Adaa2 must stay finite on all inputs!
+    let kinds: [blood_dsp_core.nonlinear.ShaperKind; 8] = [
+        .Tanh, .HardClip, .SoftClipCubic, .Arctan,
+        .Algebraic, .AsymSoftClip, .SineFold, .TriFold,
+    ]
+    let ki = 0u64
+    while ki < 8u64 {
+        let kind = kinds[ki]
+        let a1 = blood_dsp_core.nonlinear.Adaa1.new(kind)
+        let a2 = blood_dsp_core.nonlinear.Adaa2.new(kind)
+        let bi = 0u64
+        while bi < 8u64 {
+            let x = bad[bi]
+            assert finite(blood_dsp_core.nonlinear.eval_f(kind, x))
+            assert finite(blood_dsp_core.nonlinear.eval_f1(kind, x))
+            assert finite(blood_dsp_core.nonlinear.eval_f2(kind, x))
+            assert finite(a1.process(x, 4.0))
+            assert finite(a2.process(x, 4.0))
+            assert finite(a1.process(0.5, x))
+            assert finite(a2.process(0.5, x))
+            bi = bi + 1u64
+        }
+        // Recovers cleanly on normal audio after bad inputs.
+        assert finite(a1.process(0.25, 2.0))
+        assert finite(a2.process(0.25, 2.0))
+        ki = ki + 1u64
+    }
+
+    // All 4 stateful analog saturators stay finite & recover cleanly after extreme/NaN/Inf inputs.
+    let tube = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    let tape = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    let diode = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .Silicon)
+    diode.set_oversampling(.X4)
+    let wf = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+    wf.set_stages(4u32)
+
+    let bi = 0u64
+    while bi < 8u64 {
+        let x = bad[bi]
+        let (tl, tr) = tube.process_stereo(x, -x)
+        let (pl, pr) = tape.process_stereo(x, -x)
+        let (dl, dr) = diode.process_stereo(x, -x)
+        let (wl, wr) = wf.process_stereo(x, -x)
+        assert finite(tl) && finite(tr)
+        assert finite(pl) && finite(pr)
+        assert finite(dl) && finite(dr)
+        assert finite(wl) && finite(wr)
+        bi = bi + 1u64
+    }
+
+    // Clean recovery on normal sine after bad impulse burst.
+    let r = 0u64
+    while r < 256u64 {
+        let x = 0.5 * std.f64.sin(0.05 * r.to_f64())
+        assert finite(tube.process(x))
+        assert finite(tape.process(x))
+        assert finite(diode.process(x))
+        assert finite(wf.process(x))
+        r = r + 1u64
+    }
+}
+
+// ============================================================================
+// 9. Zero-Allocation @budget RT Audio Callback Verification
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_all_saturators_rt_block(
+    mut a1: blood_dsp_core.nonlinear.Adaa1,
+    mut a2: blood_dsp_core.nonlinear.Adaa2,
+    mut tube: blood_dsp_core.nonlinear.TubeTriode,
+    mut tape: blood_dsp_core.nonlinear.TapeSaturator,
+    mut diode: blood_dsp_core.nonlinear.DiodeClipper,
+    mut wf: blood_dsp_core.nonlinear.Wavefolder,
+) -> f64 {
+    let acc = 0.0
+    let i = 0u32
+    while i < 128u32 {
+        let x = 0.4 * std.f64.sin(0.05 * i.to_f64())
+        let y0 = a1.process(x, 3.0) + a2.process(x, 3.0)
+        let (tl, tr) = tube.process_stereo(x, -x)
+        let (pl, pr) = tape.process_stereo(x, -x)
+        let (dl, dr) = diode.process_stereo_oversampled(x, -x, .X4)
+        let (wl, wr) = wf.process_stereo(x, -x)
+        acc = acc + y0 + tl + tr + pl + pr + dl + dr + wl + wr
+        i = i + 1u32
+    }
+    acc
+}
+
+test "nonlinear_zero_alloc_rt_budget" {
+    let a1 = blood_dsp_core.nonlinear.Adaa1.new(.TriFold)
+    let a2 = blood_dsp_core.nonlinear.Adaa2.new(.AsymSoftClip)
+    let tube = blood_dsp_core.nonlinear.TubeTriode.new(SR)
+    let tape = blood_dsp_core.nonlinear.TapeSaturator.new(SR)
+    let diode = blood_dsp_core.nonlinear.DiodeClipper.with_kind(SR, .RedLed)
+    let wf = blood_dsp_core.nonlinear.Wavefolder.new(SR)
+    wf.set_stages(4u32)
+
+    let sum = run_all_saturators_rt_block(mut a1, mut a2, mut tube, mut tape, mut diode, mut wf)
+    assert finite(sum)
+}
+
+test "nonlinear_setter_clamping_and_modulated_drive_smoothness" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    // Invalid sample rates fall back to 48 kHz; NaN/Inf/out-of-range setters clamp cleanly.
+    let tube = blood_dsp_core.nonlinear.TubeTriode.new(nan)
+    assert near(tube.sample_rate, 48000.0, 1.0e-9)
+    tube.set_params(inf, nan, -5.0, 2.0)
+    assert finite(tube.drive) && finite(tube.bias) && tube.sag == 0.0 && tube.mix == 1.0
+    assert finite(tube.process(0.5))
+
+    let tape = blood_dsp_core.nonlinear.TapeSaturator.new(-10.0)
+    assert near(tape.sample_rate, 48000.0, 1.0e-9)
+    tape.set_drive(nan); tape.set_bias(inf); tape.set_saturation(-1.0)
+    tape.set_hf_rolloff_hz(100000.0); tape.set_head_bump_db(50.0); tape.set_head_bump_hz(5.0); tape.set_mix(nan)
+    assert tape.saturation == 0.0 && tape.head_bump_db == 12.0 && tape.head_bump_hz == 40.0
+    assert tape.hf_rolloff_hz <= 0.48 * tape.sample_rate
+    assert finite(tape.process(0.5))
+
+    let diode = blood_dsp_core.nonlinear.DiodeClipper.new(0.0)
+    assert near(diode.sample_rate, 48000.0, 1.0e-9)
+    diode.set_drive(100.0); diode.set_asymmetry(5.0); diode.set_tone_hz(nan); diode.set_mix(-2.0)
+    assert diode.drive == 40.0 && diode.asymmetry == 1.0 && diode.mix == 0.0
+    assert finite(diode.process(0.5))
+
+    let wf = blood_dsp_core.nonlinear.Wavefolder.new(inf)
+    assert near(wf.sample_rate, 48000.0, 1.0e-9)
+    wf.set_params(99.0, 99u32, -9.0, 5.0)
+    assert wf.drive == 10.0 && wf.stages == 4u32 && wf.symmetry == -1.0 && wf.mix == 1.0
+    assert finite(wf.process(0.5))
+
+    // Modulated drive on Adaa1 & Adaa2 produces smooth, bounded output with no crackle spikes.
+    let a1 = blood_dsp_core.nonlinear.Adaa1.new(.AsymSoftClip)
+    let a2 = blood_dsp_core.nonlinear.Adaa2.new(.SineFold)
+    let prev1 = 0.0
+    let prev2 = 0.0
+    let max_step1 = 0.0
+    let max_step2 = 0.0
+    let i = 0u64
+    while i < 1024u64 {
+        let t = i.to_f64() / SR
+        let x = 0.5 * std.f64.sin(TAU * 220.0 * t)
+        let drv = 1.0 + 4.0 * (0.5 + 0.5 * std.f64.sin(TAU * 5.0 * t))
+        let y1 = a1.process(x, drv)
+        let y2 = a2.process(x, drv)
+        assert finite(y1) && finite(y2)
+        if i > 4u64 {
+            let s1 = std.f64.abs(y1 - prev1)
+            let s2 = std.f64.abs(y2 - prev2)
+            if s1 > max_step1 { max_step1 = s1 }
+            if s2 > max_step2 { max_step2 = s2 }
+        }
+        prev1 = y1
+        prev2 = y2
+        i = i + 1u64
+    }
+    assert max_step1 < 0.2 && max_step2 < 0.2
+}

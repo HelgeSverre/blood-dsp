@@ -1,14 +1,213 @@
 namespace blood_dsp_core.nonlinear
 
+// Real-time-safe nonlinear waveshapers, ADAA1/ADAA2 antialiasing, and stateful analog saturators
+// (`caps: []`, zero heap allocations in all per-sample `process*` paths):
+//   - `ShaperKind` (8 waveshapers with exact `eval_f` / `eval_f1` / `eval_f2`):
+//     `Tanh`, `HardClip`, `SoftClipCubic`, `Arctan`, `Algebraic`, `AsymSoftClip`, `SineFold`, `TriFold`
+//   - `Adaa1` & `Adaa2`: 1st- and 2nd-order Antiderivative Antialiasing with crackle-free drive modulation
+//   - `BitCrusher` & `ring_mod_stereo`: lo-fi quantization / sample-rate reduction and stereo ring modulation
+//   - `TubeTriode`: asymmetric triode stage with grid-conduction dynamic bias sag, ADAA1, and `DcBlocker64`
+//   - `TapeSaturator`: flux-domain magnetic hysteresis + ADAA1 tanh saturation, pre/de-emphasis head loss,
+//     low-frequency reproduce head bump, and `DcBlocker64`
+//   - `DiodeKind` (`Silicon`, `Germanium`, `RedLed`) & `DiodeClipper`: parameterized diode clipping with
+//     symmetric/asymmetric (2-vs-1) forward knees, ADAA1, optional 2x/4x `HiirOversampler4x`, tone LPF,
+//     and `DcBlocker64`
+//   - `WavefolderMode` & `Wavefolder`: multi-stage (`1..4`) sine/triangle wavefolder with pre-fold symmetry,
+//     per-stage ADAA1 antialiasing, and `DcBlocker64`
+
+priv const PI_F64: f64 = 3.14159265358979323846
+priv const TWO_OVER_PI: f64 = 0.63661977236758134308
+priv const LN2_F64: f64 = 0.69314718055994530942
+priv const PI2_OVER_24: f64 = 0.41123351671205660912
+
+// Constants for `AsymSoftClip`: f(x) = cosh^2(b) * (tanh(x + b) - tanh(b)) with b = 0.25.
+// Ensures f(0) = 0, f'(0) = 1, f''(0) = -2*tanh(0.25) != 0 (smooth warm even + odd harmonics).
+priv const ASYM_BIAS: f64 = 0.25
+priv const ASYM_TB: f64 = 0.24491866240370913
+priv const ASYM_LCB: f64 = 0.03092980362016137
+priv const ASYM_SCALE: f64 = 1.06381298260319035
+priv const ASYM_F2B: f64 = 0.00258808157462966
+
+// 8-point Gauss-Legendre symmetric nodes & weights on [-1, 1] for exact `F2(.Tanh)` on |x| < 0.7.
+priv const GL8_X0: f64 = 0.18343464249564981
+priv const GL8_W0: f64 = 0.36268378337836193
+priv const GL8_X1: f64 = 0.52553240991632910
+priv const GL8_W1: f64 = 0.31370664587788716
+priv const GL8_X2: f64 = 0.79666647741362717
+priv const GL8_W2: f64 = 0.22238103445337598
+priv const GL8_X3: f64 = 0.96028985649753640
+priv const GL8_W3: f64 = 0.10122853629037641
+
+priv const INPUT_GUARD_LIMIT: f64 = 1.0e6
+priv const DC_BLOCK_HZ: f64 = 10.0
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn sanitize_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
+    let v = blood_dsp_core.math.clamp_f64(x, -INPUT_GUARD_LIMIT, INPUT_GUARD_LIMIT)
+    blood_dsp_core.math.flush_denormal_f64(v)
+}
+
+priv fn one_pole_alpha(time_ms: f64, sample_rate: f64) -> f64 {
+    if !is_finite_f64(time_ms) || !(time_ms > 0.0) { return 1.0 }
+    let tau_samples = time_ms * 0.001 * sample_rate
+    if tau_samples <= 1.0e-9 { return 1.0 }
+    1.0 - std.f64.exp(-1.0 / tau_samples)
+}
+
+// ============================================================================
+// 1. ShaperKind & Exact Antiderivatives (`eval_f`, `eval_f1`, `eval_f2`)
+// ============================================================================
+
 @derive(Copy, Eq)
 pub enum ShaperKind {
     Tanh
     HardClip
     SoftClipCubic
+    Arctan
+    Algebraic
+    AsymSoftClip
+    SineFold
+    TriFold
 }
 
-/// Evaluates base nonlinear curve `f(x)`.
+priv fn tanh_f1(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 0.02 {
+        let t2 = ax * ax
+        return t2 * (0.5 + t2 * (-1.0 / 12.0 + t2 * (1.0 / 45.0 - t2 * (17.0 / 2520.0))))
+    }
+    if ax > 20.0 {
+        return ax - LN2_F64
+    }
+    // ln(cosh(x)) = ax + ln(0.5 * (1 + exp(-2*ax)))
+    ax + std.f64.ln(0.5 * (1.0 + std.f64.exp(-2.0 * ax)))
+}
+
+priv fn tanh_f2(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 0.02 {
+        let x2 = x * x
+        return x * x2 * (1.0 / 6.0 + x2 * (-1.0 / 60.0 + x2 * (1.0 / 315.0 - x2 * (17.0 / 22680.0))))
+    }
+    let val = if ax < 0.7 {
+        // 8-point Gauss-Legendre quadrature over [0, ax]: exact to < 1e-15 on [0, 0.7]
+        let h = 0.5 * ax
+        let s = GL8_W0 * (tanh_f1(h * (1.0 - GL8_X0)) + tanh_f1(h * (1.0 + GL8_X0)))
+            + GL8_W1 * (tanh_f1(h * (1.0 - GL8_X1)) + tanh_f1(h * (1.0 + GL8_X1)))
+            + GL8_W2 * (tanh_f1(h * (1.0 - GL8_X2)) + tanh_f1(h * (1.0 + GL8_X2)))
+            + GL8_W3 * (tanh_f1(h * (1.0 - GL8_X3)) + tanh_f1(h * (1.0 + GL8_X3)))
+        h * s
+    } else {
+        // Exact analytical antiderivative via dilogarithm:
+        // int_0^ax ln(cosh(t)) dt = 0.5*ax^2 - ln(2)*ax + pi^2/24 + 0.5*Li2(-exp(-2*ax))
+        let li2 = 0.0
+        if ax <= 20.0 {
+            let z = std.f64.exp(-2.0 * ax)
+            let term = 1.0
+            let k = 1u32
+            while k <= 24u32 {
+                term = term * (-z)
+                let kf = k.to_f64()
+                li2 = li2 + term / (kf * kf)
+                k = k + 1u32
+            }
+        }
+        0.5 * ax * ax - LN2_F64 * ax + PI2_OVER_24 + 0.5 * li2
+    }
+    if x < 0.0 { -val } else { val }
+}
+
+priv fn arctan_f1(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 0.05 {
+        let x2 = ax * ax
+        let inner = x2 * (0.5 - x2 * (1.0 / 12.0 - x2 * (1.0 / 30.0 - x2 * (1.0 / 56.0 - x2 / 90.0))))
+        return TWO_OVER_PI * inner
+    }
+    let half_ln = if ax > 1.0e7 {
+        std.f64.ln(ax)
+    } else if ax > 1.0e4 {
+        let inv = 1.0 / ax
+        std.f64.ln(ax) + 0.5 * std.f64.ln(1.0 + inv * inv)
+    } else {
+        0.5 * std.f64.ln(1.0 + ax * ax)
+    }
+    TWO_OVER_PI * (ax * std.f64.atan(ax) - half_ln)
+}
+
+priv fn arctan_f2(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 0.05 {
+        let x2 = x * x
+        let inner = x * x2 * (1.0 / 6.0 - x2 * (1.0 / 60.0 - x2 * (1.0 / 210.0 - x2 * (1.0 / 504.0 - x2 / 990.0))))
+        return TWO_OVER_PI * inner
+    }
+    let ln1p = if ax > 1.0e7 {
+        2.0 * std.f64.ln(ax)
+    } else if ax > 1.0e4 {
+        let inv = 1.0 / ax
+        2.0 * std.f64.ln(ax) + std.f64.ln(1.0 + inv * inv)
+    } else {
+        std.f64.ln(1.0 + ax * ax)
+    }
+    // Exact analytical F2: (2/pi) * (0.5*(x^2 - 1)*atan(x) + 0.5*x - 0.5*x*ln(1 + x^2))
+    let val = TWO_OVER_PI * (0.5 * (ax * ax - 1.0) * std.f64.atan(ax) + 0.5 * ax - 0.5 * ax * ln1p)
+    if x < 0.0 { -val } else { val }
+}
+
+priv fn algebraic_f1(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax > 1.0e8 {
+        return ax - 1.0
+    }
+    let s = std.f64.sqrt(1.0 + ax * ax)
+    (ax * ax) / (s + 1.0)
+}
+
+priv fn algebraic_f2(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 0.05 {
+        let x2 = x * x
+        return x * x2 * (1.0 / 6.0 - x2 * (1.0 / 40.0 - x2 * (1.0 / 112.0 - x2 * (5.0 / 1152.0 - x2 * (7.0 / 2816.0)))))
+    }
+    let val = if ax > 1.0e7 {
+        0.5 * (ax * ax + std.f64.ln(2.0 * ax)) - ax
+    } else {
+        let s = std.f64.sqrt(1.0 + ax * ax)
+        let asinh_ax = std.f64.ln(ax + s)
+        0.5 * (ax * s + asinh_ax) - ax
+    }
+    if x < 0.0 { -val } else { val }
+}
+
+priv fn asym_f1(x: f64) -> f64 {
+    if std.f64.abs(x) < 1.0e-3 {
+        let tb = ASYM_TB
+        let tb2 = tb * tb
+        let x2 = x * x
+        return x2 * (0.5 + x * (-tb / 3.0 + x * (-(1.0 - 3.0 * tb2) / 12.0 + x * (tb * (2.0 - 3.0 * tb2) / 15.0))))
+    }
+    ASYM_SCALE * (tanh_f1(x + ASYM_BIAS) - ASYM_LCB - x * ASYM_TB)
+}
+
+priv fn asym_f2(x: f64) -> f64 {
+    if std.f64.abs(x) < 1.0e-3 {
+        let tb = ASYM_TB
+        let tb2 = tb * tb
+        let x2 = x * x
+        return x * x2 * (1.0 / 6.0 + x * (-tb / 12.0 + x * (-(1.0 - 3.0 * tb2) / 60.0 + x * (tb * (2.0 - 3.0 * tb2) / 90.0))))
+    }
+    ASYM_SCALE * (tanh_f2(x + ASYM_BIAS) - ASYM_F2B - x * ASYM_LCB - 0.5 * x * x * ASYM_TB)
+}
+
+/// Evaluates base nonlinear curve `f(x)`. Returns `0.0` for NaN/Inf inputs.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn eval_f(kind: ShaperKind, x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
     match kind {
         .Tanh => std.f64.tanh(x)
         .HardClip => blood_dsp_core.math.clamp_f64(x, -1.0, 1.0)
@@ -16,21 +215,31 @@ pub fn eval_f(kind: ShaperKind, x: f64) -> f64 {
             let c = blood_dsp_core.math.clamp_f64(x, -1.5, 1.5)
             c - (c * c * c) * (4.0 / 27.0)
         }
+        .Arctan => TWO_OVER_PI * std.f64.atan(x)
+        .Algebraic => {
+            let ax = std.f64.abs(x)
+            if ax > 1.0e8 {
+                if x > 0.0 { 1.0 } else { -1.0 }
+            } else {
+                x / std.f64.sqrt(1.0 + x * x)
+            }
+        }
+        .AsymSoftClip => ASYM_SCALE * (std.f64.tanh(x + ASYM_BIAS) - ASYM_TB)
+        .SineFold => std.f64.sin(x)
+        .TriFold => {
+            let k = std.f64.floor((x + 1.0) * 0.25)
+            let u = x - 4.0 * k
+            if u <= 1.0 { u } else { 2.0 - u }
+        }
     }
 }
 
-/// First antiderivative `F1(x) = integral f(x) dx` with overflow guards.
+/// First antiderivative `F1(x) = integral_0^x f(t) dt` with overflow and cancellation guards.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn eval_f1(kind: ShaperKind, x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
     match kind {
-        .Tanh => {
-            let ax = std.f64.abs(x)
-            if ax > 10.0 {
-                ax - 0.6931471805599453
-            } else {
-                // ln(cosh(x)) = ax + ln(0.5 * (1 + exp(-2*ax)))
-                ax + std.f64.ln(0.5 * (1.0 + std.f64.exp(-2.0 * ax)))
-            }
-        }
+        .Tanh => tanh_f1(x)
         .HardClip => {
             if x < -1.0 { -x - 0.5 }
             else if x > 1.0 { x - 0.5 }
@@ -45,33 +254,79 @@ pub fn eval_f1(kind: ShaperKind, x: f64) -> f64 {
                 0.5 * x2 - (x2 * x2) / 27.0
             }
         }
+        .Arctan => arctan_f1(x)
+        .Algebraic => algebraic_f1(x)
+        .AsymSoftClip => asym_f1(x)
+        .SineFold => {
+            let s = std.f64.sin(0.5 * x)
+            2.0 * s * s
+        }
+        .TriFold => {
+            let k = std.f64.floor((x + 1.0) * 0.25)
+            let u = x - 4.0 * k
+            if u <= 1.0 {
+                0.5 * u * u
+            } else {
+                let v = u - 2.0
+                1.0 - 0.5 * v * v
+            }
+        }
     }
 }
 
-/// Second antiderivative `F2(x) = integral F1(x) dx` (analytical for HardClip & SoftClipCubic;
-/// midpoint/high-accuracy fallback for Tanh).
+/// Second antiderivative `F2(x) = integral_0^x F1(t) dt` (exact closed-form for all variants;
+/// 8-point Gauss-Legendre + analytical dilogarithm for `Tanh` and `AsymSoftClip`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn eval_f2(kind: ShaperKind, x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
     match kind {
+        .Tanh => tanh_f2(x)
         .HardClip => {
             if x < -1.0 { -0.5 * x * x - 0.5 * x - (1.0 / 6.0) }
             else if x > 1.0 { 0.5 * x * x - 0.5 * x + (1.0 / 6.0) }
             else { (x * x * x) / 6.0 }
         }
         .SoftClipCubic => {
-            if x < -1.5 { -0.5 * x * x - 0.5625 * x - 0.16875 }
-            else if x > 1.5 { 0.5 * x * x - 0.5625 * x + 0.16875 }
+            if x < -1.5 { -0.5 * x * x - 0.5625 * x - 0.225 }
+            else if x > 1.5 { 0.5 * x * x - 0.5625 * x + 0.225 }
             else { (x * x * x) / 6.0 - (x * x * x * x * x) / 135.0 }
         }
-        .Tanh => {
-            // Smooth second-order numerical Simpson approximation over [0, x] (exact at 0, odd-symmetric)
-            let h = x * 0.25
-            let s = eval_f1(.Tanh, 0.0)
-                + 4.0 * eval_f1(.Tanh, h)
-                + 2.0 * eval_f1(.Tanh, 2.0 * h)
-                + 4.0 * eval_f1(.Tanh, 3.0 * h)
-                + eval_f1(.Tanh, x)
-            s * (h / 3.0)
+        .Arctan => arctan_f2(x)
+        .Algebraic => algebraic_f2(x)
+        .AsymSoftClip => asym_f2(x)
+        .SineFold => {
+            if std.f64.abs(x) < 0.05 {
+                let x2 = x * x
+                x * x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0))
+            } else {
+                x - std.f64.sin(x)
+            }
         }
+        .TriFold => {
+            let k = std.f64.floor((x + 1.0) * 0.25)
+            let u = x - 4.0 * k
+            let local = if u <= 1.0 {
+                (u * u * u) / 6.0
+            } else {
+                let v = u - 2.0
+                1.0 + v - (v * v * v) / 6.0
+            }
+            2.0 * k + local
+        }
+    }
+}
+
+// ============================================================================
+// 2. ADAA1 & ADAA2 Antialiased Waveshapers
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn adaa1_eval(kind: ShaperKind, x1: f64, x0: f64) -> f64 {
+    let dx = x1 - x0
+    if std.f64.abs(dx) < 1.0e-5 {
+        eval_f(kind, 0.5 * (x1 + x0))
+    } else {
+        (eval_f1(kind, x1) - eval_f1(kind, x0)) / dx
     }
 }
 
@@ -90,17 +345,18 @@ pub fn Adaa1.reset(mut a: Adaa1) {
     a.x_prev = 0.0
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn Adaa1.process(mut a: Adaa1, x: f64, drive: f64) -> f64 {
-    let k = if drive > 1.0e-6 { drive } else { 1.0e-6 }
-    let x1 = k * x
-    let x0 = k * a.x_prev
-    a.x_prev = x
-    let dx = x1 - x0
-    if std.f64.abs(dx) < 1.0e-5 {
-        eval_f(a.kind, 0.5 * (x1 + x0))
+    let xs = sanitize_f64(x)
+    let k = if is_finite_f64(drive) && drive > 1.0e-6 {
+        blood_dsp_core.math.clamp_f64(drive, 1.0e-6, INPUT_GUARD_LIMIT)
     } else {
-        (eval_f1(a.kind, x1) - eval_f1(a.kind, x0)) / dx
+        1.0e-6
     }
+    let x1 = k * xs
+    let x0 = k * a.x_prev
+    a.x_prev = xs
+    adaa1_eval(a.kind, x1, x0)
 }
 
 /// 2nd-order ADAA (`ADAA2`, Chowdhury DAFx 2020) with all 3 repeated-value ill-conditioned guards.
@@ -119,6 +375,7 @@ pub fn Adaa2.reset(mut a: Adaa2) {
     a.x2 = 0.0
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn adaa2_d1(kind: ShaperKind, a: f64, b: f64) -> f64 {
     let d = a - b
     if std.f64.abs(d) < 1.0e-5 {
@@ -128,13 +385,19 @@ priv fn adaa2_d1(kind: ShaperKind, a: f64, b: f64) -> f64 {
     }
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn Adaa2.process(mut a: Adaa2, x: f64, drive: f64) -> f64 {
-    let k = if drive > 1.0e-6 { drive } else { 1.0e-6 }
-    let x0 = k * x
+    let xs = sanitize_f64(x)
+    let k = if is_finite_f64(drive) && drive > 1.0e-6 {
+        blood_dsp_core.math.clamp_f64(drive, 1.0e-6, INPUT_GUARD_LIMIT)
+    } else {
+        1.0e-6
+    }
+    let x0 = k * xs
     let xp1 = k * a.x1
     let xp2 = k * a.x2
     a.x2 = a.x1
-    a.x1 = x
+    a.x1 = xs
 
     let d02 = x0 - xp2
     if std.f64.abs(d02) < 1.0e-5 {
@@ -148,6 +411,10 @@ pub fn Adaa2.process(mut a: Adaa2, x: f64, drive: f64) -> f64 {
     }
     (2.0 / d02) * (adaa2_d1(a.kind, x0, xp1) - adaa2_d1(a.kind, xp1, xp2))
 }
+
+// ============================================================================
+// 3. BitCrusher & Ring Modulator
+// ============================================================================
 
 /// Bit-depth quantizer + zero-order-hold sample-rate reducer (`PathogenFx` BitReducer / RateReducer).
 pub struct BitCrusher {
@@ -166,12 +433,14 @@ pub fn BitCrusher.reset(mut b: BitCrusher) {
     b.counter = 0.0
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn BitCrusher.quantize(x: f64, bits: f64) -> f64 {
     let b = blood_dsp_core.math.clamp_f64(bits, 1.0, 24.0)
     let levels = std.f64.exp2(b - 1.0)
     std.f64.round(blood_dsp_core.math.clamp_f64(x, -1.0, 1.0) * levels) / levels
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn BitCrusher.process_stereo(mut b: BitCrusher, l: f64, r: f64, bits: f64, rate_div: f64) -> (f64, f64) {
     let step = if rate_div > 1.0 { rate_div } else { 1.0 }
     if b.counter <= 0.0 {
@@ -184,9 +453,755 @@ pub fn BitCrusher.process_stereo(mut b: BitCrusher, l: f64, r: f64, bits: f64, r
 }
 
 /// 4->2 Stereo Input/Sidechain Ring Modulator (`PathogenFx` Input Ring Mod).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn ring_mod_stereo(main_l: f64, main_r: f64, mod_l: f64, mod_r: f64, amount: f64) -> (f64, f64) {
     let a = blood_dsp_core.math.clamp_f64(amount, 0.0, 1.0)
     let yl = main_l * (1.0 - a) + (main_l * mod_l) * a
     let yr = main_r * (1.0 - a) + (main_r * mod_r) * a
+    (yl, yr)
+}
+
+// ============================================================================
+// 4. TubeTriode: Asymmetric Triode Stage with Grid-Conduction Sag
+// ============================================================================
+
+priv struct TubeTriodeChannel {
+    x_prev: f64
+    sag_env: f64
+    dc: blood_dsp_core.utility_filters.DcBlocker64
+}
+
+priv fn TubeTriodeChannel.new(sample_rate: f64) -> TubeTriodeChannel {
+    TubeTriodeChannel {
+        x_prev: 0.0
+        sag_env: 0.0
+        dc: blood_dsp_core.utility_filters.DcBlocker64.new(DC_BLOCK_HZ, sample_rate)
+    }
+}
+
+priv fn TubeTriodeChannel.reset(mut c: TubeTriodeChannel) {
+    c.x_prev = 0.0
+    c.sag_env = 0.0
+    c.dc.reset()
+}
+
+/// Asymmetric vacuum-tube triode saturator with grid-conduction dynamic bias shift (`sag`),
+/// ADAA1 antialiasing, and a built-in `DcBlocker64` to remove asymmetric DC offset.
+pub struct TubeTriode {
+    pub sample_rate: f64
+    pub drive: f64
+    pub bias: f64
+    pub sag: f64
+    pub mix: f64
+    priv sag_att: f64
+    priv sag_rel: f64
+    priv l: TubeTriodeChannel
+    priv r: TubeTriodeChannel
+}
+
+pub fn TubeTriode.new(sample_rate: f64) -> TubeTriode {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    TubeTriode {
+        sample_rate: sr
+        drive: 2.0
+        bias: 0.25
+        sag: 0.35
+        mix: 1.0
+        sag_att: one_pole_alpha(1.5, sr)
+        sag_rel: one_pole_alpha(80.0, sr)
+        l: TubeTriodeChannel.new(sr)
+        r: TubeTriodeChannel.new(sr)
+    }
+}
+
+pub fn TubeTriode.prepare(mut t: TubeTriode, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    t.sample_rate = sr
+    t.sag_att = one_pole_alpha(1.5, sr)
+    t.sag_rel = one_pole_alpha(80.0, sr)
+    t.l.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    t.r.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    t.reset()
+}
+
+pub fn TubeTriode.reset(mut t: TubeTriode) {
+    t.l.reset()
+    t.r.reset()
+}
+
+pub fn TubeTriode.set_drive(mut t: TubeTriode, drive: f64) {
+    t.drive = if is_finite_f64(drive) { blood_dsp_core.math.clamp_f64(drive, 0.1, 20.0) } else { 2.0 }
+}
+
+pub fn TubeTriode.set_bias(mut t: TubeTriode, bias: f64) {
+    t.bias = if is_finite_f64(bias) { blood_dsp_core.math.clamp_f64(bias, -1.0, 1.0) } else { 0.25 }
+}
+
+pub fn TubeTriode.set_sag(mut t: TubeTriode, sag: f64) {
+    t.sag = if is_finite_f64(sag) { blood_dsp_core.math.clamp_f64(sag, 0.0, 1.0) } else { 0.35 }
+}
+
+pub fn TubeTriode.set_mix(mut t: TubeTriode, mix: f64) {
+    t.mix = if is_finite_f64(mix) { blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0) } else { 1.0 }
+}
+
+pub fn TubeTriode.set_params(mut t: TubeTriode, drive: f64, bias: f64, sag: f64, mix: f64) {
+    t.set_drive(drive)
+    t.set_bias(bias)
+    t.set_sag(sag)
+    t.set_mix(mix)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tube_tick_ch(
+    mut ch: TubeTriodeChannel,
+    raw_x: f64,
+    drive: f64,
+    bias: f64,
+    sag: f64,
+    mix: f64,
+    sag_att: f64,
+    sag_rel: f64,
+) -> f64 {
+    let x = sanitize_f64(raw_x)
+    let u = drive * x
+
+    // Positive grid-current excursion drives fast-attack / medium-release bias shift.
+    let grid_pos = if u > 0.0 { std.f64.tanh(0.35 * u) } else { 0.0 }
+    let alpha = if grid_pos > ch.sag_env { sag_att } else { sag_rel }
+    ch.sag_env = blood_dsp_core.math.flush_denormal_f64(ch.sag_env + alpha * (grid_pos - ch.sag_env))
+
+    // Dynamic effective bias applied symmetrically to both ADAA1 endpoints (crackle-free).
+    let eff_bias = blood_dsp_core.math.clamp_f64(bias + sag * 0.55 * ch.sag_env, -1.25, 1.25)
+    let v1 = u + eff_bias
+    let v0 = drive * ch.x_prev + eff_bias
+    ch.x_prev = x
+
+    let shaped = adaa1_eval(.AsymSoftClip, v1, v0) - eval_f(.AsymSoftClip, eff_bias)
+    let sag_comp = 1.0 / (1.0 + 0.22 * sag * ch.sag_env)
+    let wet = ch.dc.tick(shaped * sag_comp)
+    x * (1.0 - mix) + wet * mix
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TubeTriode.process(mut t: TubeTriode, x: f64) -> f64 {
+    tube_tick_ch(mut t.l, x, t.drive, t.bias, t.sag, t.mix, t.sag_att, t.sag_rel)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TubeTriode.process_stereo(mut t: TubeTriode, l: f64, r: f64) -> (f64, f64) {
+    let yl = tube_tick_ch(mut t.l, l, t.drive, t.bias, t.sag, t.mix, t.sag_att, t.sag_rel)
+    let yr = tube_tick_ch(mut t.r, r, t.drive, t.bias, t.sag, t.mix, t.sag_att, t.sag_rel)
+    (yl, yr)
+}
+
+// ============================================================================
+// 5. TapeSaturator: Magnetic Tape Hysteresis, Head Loss & Head Bump
+// ============================================================================
+
+priv struct TapeChannel {
+    pre_emph: blood_dsp_core.biquad.FirstOrder
+    post_lpf: blood_dsp_core.biquad.Biquad
+    head_bump: blood_dsp_core.biquad.Biquad
+    dc: blood_dsp_core.utility_filters.DcBlocker64
+    h_prev: f64
+    m_irr: f64
+}
+
+priv fn TapeChannel.new(
+    sample_rate: f64,
+    pre_c: blood_dsp_core.biquad.FirstOrderCoeffs,
+    lpf_c: blood_dsp_core.biquad.BiquadCoeffs,
+    bump_c: blood_dsp_core.biquad.BiquadCoeffs,
+) -> TapeChannel {
+    TapeChannel {
+        pre_emph: blood_dsp_core.biquad.FirstOrder.new(pre_c)
+        post_lpf: blood_dsp_core.biquad.Biquad.new(lpf_c)
+        head_bump: blood_dsp_core.biquad.Biquad.new(bump_c)
+        dc: blood_dsp_core.utility_filters.DcBlocker64.new(DC_BLOCK_HZ, sample_rate)
+        h_prev: 0.0
+        m_irr: 0.0
+    }
+}
+
+priv fn TapeChannel.reset(mut c: TapeChannel) {
+    c.pre_emph.reset()
+    c.post_lpf.reset()
+    c.head_bump.reset()
+    c.dc.reset()
+    c.h_prev = 0.0
+    c.m_irr = 0.0
+}
+
+/// Magnetic tape saturator combining flux-domain differential hysteresis, ADAA1 `.Tanh`
+/// anhysteretic saturation, HF pre-emphasis / head-gap rolloff, LF reproduce head bump,
+/// and built-in `DcBlocker64`.
+pub struct TapeSaturator {
+    pub sample_rate: f64
+    pub drive: f64
+    pub bias: f64
+    pub saturation: f64
+    pub hf_rolloff_hz: f64
+    pub head_bump_db: f64
+    pub head_bump_hz: f64
+    pub mix: f64
+    priv relax_step: f64
+    priv l: TapeChannel
+    priv r: TapeChannel
+}
+
+priv fn tape_clamp_hf(hz: f64, sr: f64) -> f64 {
+    let hi = 0.48 * sr
+    let lo = if hi < 1000.0 { hi } else { 1000.0 }
+    if is_finite_f64(hz) { blood_dsp_core.math.clamp_f64(hz, lo, hi) } else { blood_dsp_core.math.clamp_f64(12000.0, lo, hi) }
+}
+
+priv fn tape_update_filters(mut t: TapeSaturator) {
+    let sr = t.sample_rate
+    let pre_c = blood_dsp_core.biquad.FirstOrderCoeffs.high_shelf(sr, t.hf_rolloff_hz, 2.0)
+    let lpf_c = blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(sr, t.hf_rolloff_hz, blood_dsp_core.biquad.BUTTERWORTH_Q)
+    let bump_c = blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sr, t.head_bump_hz, 1.0, t.head_bump_db)
+    t.l.pre_emph.set_coeffs(pre_c)
+    t.r.pre_emph.set_coeffs(pre_c)
+    t.l.post_lpf.set_coeffs(lpf_c)
+    t.r.post_lpf.set_coeffs(lpf_c)
+    t.l.head_bump.set_coeffs(bump_c)
+    t.r.head_bump.set_coeffs(bump_c)
+    t.l.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    t.r.dc.set_cutoff(DC_BLOCK_HZ, sr)
+}
+
+pub fn TapeSaturator.new(sample_rate: f64) -> TapeSaturator {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let hf = tape_clamp_hf(12000.0, sr)
+    let bump_hz = 80.0
+    let bump_db = 2.5
+    let pre_c = blood_dsp_core.biquad.FirstOrderCoeffs.high_shelf(sr, hf, 2.0)
+    let lpf_c = blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(sr, hf, blood_dsp_core.biquad.BUTTERWORTH_Q)
+    let bump_c = blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sr, bump_hz, 1.0, bump_db)
+    TapeSaturator {
+        sample_rate: sr
+        drive: 1.5
+        bias: 0.5
+        saturation: 0.5
+        hf_rolloff_hz: hf
+        head_bump_db: bump_db
+        head_bump_hz: bump_hz
+        mix: 1.0
+        relax_step: 1.0 / (0.20 * sr)
+        l: TapeChannel.new(sr, pre_c, lpf_c, bump_c)
+        r: TapeChannel.new(sr, pre_c, lpf_c, bump_c)
+    }
+}
+
+pub fn TapeSaturator.prepare(mut t: TapeSaturator, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    t.sample_rate = sr
+    t.hf_rolloff_hz = tape_clamp_hf(t.hf_rolloff_hz, sr)
+    t.relax_step = 1.0 / (0.20 * sr)
+    tape_update_filters(mut t)
+    t.reset()
+}
+
+pub fn TapeSaturator.reset(mut t: TapeSaturator) {
+    t.l.reset()
+    t.r.reset()
+}
+
+pub fn TapeSaturator.set_drive(mut t: TapeSaturator, drive: f64) {
+    t.drive = if is_finite_f64(drive) { blood_dsp_core.math.clamp_f64(drive, 0.1, 20.0) } else { 1.5 }
+}
+
+pub fn TapeSaturator.set_bias(mut t: TapeSaturator, bias: f64) {
+    t.bias = if is_finite_f64(bias) { blood_dsp_core.math.clamp_f64(bias, 0.0, 1.0) } else { 0.5 }
+}
+
+pub fn TapeSaturator.set_saturation(mut t: TapeSaturator, saturation: f64) {
+    t.saturation = if is_finite_f64(saturation) { blood_dsp_core.math.clamp_f64(saturation, 0.0, 1.0) } else { 0.5 }
+}
+
+pub fn TapeSaturator.set_hf_rolloff_hz(mut t: TapeSaturator, hz: f64) {
+    t.hf_rolloff_hz = tape_clamp_hf(hz, t.sample_rate)
+    tape_update_filters(mut t)
+}
+
+pub fn TapeSaturator.set_head_bump_db(mut t: TapeSaturator, db: f64) {
+    t.head_bump_db = if is_finite_f64(db) { blood_dsp_core.math.clamp_f64(db, 0.0, 12.0) } else { 2.5 }
+    tape_update_filters(mut t)
+}
+
+pub fn TapeSaturator.set_head_bump_hz(mut t: TapeSaturator, hz: f64) {
+    t.head_bump_hz = if is_finite_f64(hz) { blood_dsp_core.math.clamp_f64(hz, 40.0, 160.0) } else { 80.0 }
+    tape_update_filters(mut t)
+}
+
+pub fn TapeSaturator.set_mix(mut t: TapeSaturator, mix: f64) {
+    t.mix = if is_finite_f64(mix) { blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0) } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tape_tick_ch(
+    mut ch: TapeChannel,
+    raw_x: f64,
+    drive: f64,
+    bias: f64,
+    saturation: f64,
+    mix: f64,
+    relax_step: f64,
+) -> f64 {
+    let x = sanitize_f64(raw_x)
+    let x_pre = ch.pre_emph.process(x)
+
+    // Magnetic field H with saturation gain and subtle residual bias asymmetry.
+    let sat_gain = 1.0 + 2.5 * saturation
+    let h = drive * x_pre
+    let asym = 0.12 * saturation * (1.0 - 0.6 * bias)
+
+    let v1 = sat_gain * h + asym
+    let v0 = sat_gain * ch.h_prev + asym
+    let m_an = adaa1_eval(.Tanh, v1, v0) - std.f64.tanh(asym)
+
+    // Flux-domain Jiles-Atherton-inspired irreversible magnetization lag (sample-rate invariant,
+    // strictly convex in [-1, 1] -> unconditionally stable for all inputs).
+    let dh = std.f64.abs(h - ch.h_prev)
+    ch.h_prev = h
+
+    let rev = 1.0 - saturation * (0.20 + 0.35 * (1.0 - bias))
+    let k_coerc = 0.15 + 0.55 * saturation * (1.0 - 0.6 * bias)
+    let exponent = dh / k_coerc + relax_step
+    let alpha = if exponent > 40.0 { 1.0 } else { 1.0 - std.f64.exp(-exponent) }
+    ch.m_irr = blood_dsp_core.math.flush_denormal_f64(ch.m_irr + alpha * (m_an - ch.m_irr))
+
+    let m = rev * m_an + (1.0 - rev) * ch.m_irr
+    let out_trim = 1.0 / (1.0 + 0.4 * saturation)
+    let y_mag = m * out_trim
+
+    let y_hf = ch.post_lpf.process(y_mag)
+    let y_hb = ch.head_bump.process(y_hf)
+    let wet = ch.dc.tick(y_hb)
+    x * (1.0 - mix) + wet * mix
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TapeSaturator.process(mut t: TapeSaturator, x: f64) -> f64 {
+    tape_tick_ch(mut t.l, x, t.drive, t.bias, t.saturation, t.mix, t.relax_step)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TapeSaturator.process_stereo(mut t: TapeSaturator, l: f64, r: f64) -> (f64, f64) {
+    let yl = tape_tick_ch(mut t.l, l, t.drive, t.bias, t.saturation, t.mix, t.relax_step)
+    let yr = tape_tick_ch(mut t.r, r, t.drive, t.bias, t.saturation, t.mix, t.relax_step)
+    (yl, yr)
+}
+
+// ============================================================================
+// 6. DiodeKind & DiodeClipper (with ADAA1 + Optional 2x/4x HiirOversampler4x)
+// ============================================================================
+
+/// Diode clipping junction character (`Vf` threshold & knee shape).
+@derive(Copy, Eq)
+pub enum DiodeKind {
+    /// Sharp ~0.7 V knee (1N4148 / 1N914).
+    Silicon
+    /// Soft, warm ~0.3 V knee (1N34A).
+    Germanium
+    /// Open, high-headroom ~1.8 V knee.
+    RedLed
+}
+
+/// Nominal forward voltage threshold `Vf` in volts for `kind`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn diode_forward_voltage(kind: DiodeKind) -> f64 {
+    match kind {
+        .Silicon => 0.70
+        .Germanium => 0.30
+        .RedLed => 1.80
+    }
+}
+
+priv fn diode_shaper(kind: DiodeKind) -> ShaperKind {
+    match kind {
+        .Silicon => ShaperKind.SoftClipCubic
+        .Germanium => ShaperKind.Algebraic
+        .RedLed => ShaperKind.Tanh
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn diode_eval_f(shaper: ShaperKind, vf_pos: f64, vf_neg: f64, v: f64) -> f64 {
+    if v >= 0.0 {
+        vf_pos * eval_f(shaper, v / vf_pos)
+    } else {
+        vf_neg * eval_f(shaper, v / vf_neg)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn diode_eval_f1(shaper: ShaperKind, vf_pos: f64, vf_neg: f64, v: f64) -> f64 {
+    if v >= 0.0 {
+        vf_pos * vf_pos * eval_f1(shaper, v / vf_pos)
+    } else {
+        vf_neg * vf_neg * eval_f1(shaper, v / vf_neg)
+    }
+}
+
+priv struct DiodeChannel {
+    x_prev: f64
+    tone: blood_dsp_core.biquad.FirstOrder
+    dc: blood_dsp_core.utility_filters.DcBlocker64
+    os: blood_dsp_core.rates.HiirOversampler4x
+}
+
+priv fn DiodeChannel.new(sample_rate: f64, tone_c: blood_dsp_core.biquad.FirstOrderCoeffs) -> DiodeChannel {
+    DiodeChannel {
+        x_prev: 0.0
+        tone: blood_dsp_core.biquad.FirstOrder.new(tone_c)
+        dc: blood_dsp_core.utility_filters.DcBlocker64.new(DC_BLOCK_HZ, sample_rate)
+        os: blood_dsp_core.rates.HiirOversampler4x.new()
+    }
+}
+
+priv fn DiodeChannel.reset(mut c: DiodeChannel) {
+    c.x_prev = 0.0
+    c.tone.reset()
+    c.dc.reset()
+    c.os.reset()
+}
+
+/// Parameterized diode clipper supporting `Silicon`, `Germanium`, and `RedLed` forward knees,
+/// continuous symmetric-to-asymmetric (2-vs-1 diode) clipping, ADAA1 antialiasing, optional
+/// 2x/4x `HiirOversampler4x` oversampling, post-clip tone low-pass, and `DcBlocker64`.
+pub struct DiodeClipper {
+    pub sample_rate: f64
+    pub kind: DiodeKind
+    pub drive: f64
+    pub asymmetry: f64
+    pub tone_hz: f64
+    pub mix: f64
+    pub oversampling: blood_dsp_core.rates.OsFactor
+    priv l: DiodeChannel
+    priv r: DiodeChannel
+}
+
+priv fn diode_clamp_tone(hz: f64, sr: f64) -> f64 {
+    let hi = 0.48 * sr
+    let lo = if hi < 200.0 { hi } else { 200.0 }
+    if is_finite_f64(hz) { blood_dsp_core.math.clamp_f64(hz, lo, hi) } else { blood_dsp_core.math.clamp_f64(8000.0, lo, hi) }
+}
+
+pub fn DiodeClipper.new(sample_rate: f64) -> DiodeClipper {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let tone = diode_clamp_tone(8000.0, sr)
+    let tone_c = blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(sr, tone)
+    DiodeClipper {
+        sample_rate: sr
+        kind: DiodeKind.Silicon
+        drive: 3.0
+        asymmetry: 0.0
+        tone_hz: tone
+        mix: 1.0
+        oversampling: blood_dsp_core.rates.OsFactor.X1
+        l: DiodeChannel.new(sr, tone_c)
+        r: DiodeChannel.new(sr, tone_c)
+    }
+}
+
+pub fn DiodeClipper.with_kind(sample_rate: f64, kind: DiodeKind) -> DiodeClipper {
+    let d = DiodeClipper.new(sample_rate)
+    d.kind = kind
+    d
+}
+
+pub fn DiodeClipper.prepare(mut d: DiodeClipper, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    d.sample_rate = sr
+    d.tone_hz = diode_clamp_tone(d.tone_hz, sr)
+    let tone_c = blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(sr, d.tone_hz)
+    d.l.tone.set_coeffs(tone_c)
+    d.r.tone.set_coeffs(tone_c)
+    d.l.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    d.r.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    d.reset()
+}
+
+pub fn DiodeClipper.reset(mut d: DiodeClipper) {
+    d.l.reset()
+    d.r.reset()
+}
+
+pub fn DiodeClipper.set_kind(mut d: DiodeClipper, kind: DiodeKind) {
+    d.kind = kind
+}
+
+pub fn DiodeClipper.set_drive(mut d: DiodeClipper, drive: f64) {
+    d.drive = if is_finite_f64(drive) { blood_dsp_core.math.clamp_f64(drive, 0.1, 40.0) } else { 3.0 }
+}
+
+pub fn DiodeClipper.set_asymmetry(mut d: DiodeClipper, asymmetry: f64) {
+    d.asymmetry = if is_finite_f64(asymmetry) { blood_dsp_core.math.clamp_f64(asymmetry, 0.0, 1.0) } else { 0.0 }
+}
+
+pub fn DiodeClipper.set_tone_hz(mut d: DiodeClipper, tone_hz: f64) {
+    d.tone_hz = diode_clamp_tone(tone_hz, d.sample_rate)
+    let tone_c = blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(d.sample_rate, d.tone_hz)
+    d.l.tone.set_coeffs(tone_c)
+    d.r.tone.set_coeffs(tone_c)
+}
+
+pub fn DiodeClipper.set_mix(mut d: DiodeClipper, mix: f64) {
+    d.mix = if is_finite_f64(mix) { blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0) } else { 1.0 }
+}
+
+pub fn DiodeClipper.set_oversampling(mut d: DiodeClipper, factor: blood_dsp_core.rates.OsFactor) {
+    d.oversampling = factor
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn diode_clip_core(
+    mut ch: DiodeChannel,
+    raw_x: f64,
+    shaper: ShaperKind,
+    vf_pos: f64,
+    vf_neg: f64,
+    drive: f64,
+) -> f64 {
+    let x = sanitize_f64(raw_x)
+    let v1 = drive * x
+    let v0 = drive * ch.x_prev
+    ch.x_prev = x
+    let dv = v1 - v0
+    if std.f64.abs(dv) < 1.0e-5 {
+        diode_eval_f(shaper, vf_pos, vf_neg, 0.5 * (v1 + v0))
+    } else {
+        (diode_eval_f1(shaper, vf_pos, vf_neg, v1) - diode_eval_f1(shaper, vf_pos, vf_neg, v0)) / dv
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn diode_tick_ch(
+    mut ch: DiodeChannel,
+    raw_x: f64,
+    kind: DiodeKind,
+    drive: f64,
+    asymmetry: f64,
+    mix: f64,
+    factor: blood_dsp_core.rates.OsFactor,
+) -> f64 {
+    let x = sanitize_f64(raw_x)
+    let shaper = diode_shaper(kind)
+    let vf_pos = diode_forward_voltage(kind)
+    let vf_neg = vf_pos * (1.0 + asymmetry)
+
+    let clipped = match factor {
+        .X1 => diode_clip_core(mut ch, x, shaper, vf_pos, vf_neg, drive)
+        .X2 => {
+            let (s0, s1) = ch.os.up1.upsample(x.to_f32())
+            let y0 = diode_clip_core(mut ch, s0.to_f64(), shaper, vf_pos, vf_neg, drive).to_f32()
+            let y1 = diode_clip_core(mut ch, s1.to_f64(), shaper, vf_pos, vf_neg, drive).to_f32()
+            ch.os.down1.downsample(y0, y1).to_f64()
+        }
+        .X4 => {
+            let (a, b) = ch.os.up1.upsample(x.to_f32())
+            let (c0, d0) = ch.os.up2.upsample(a)
+            let y0 = diode_clip_core(mut ch, c0.to_f64(), shaper, vf_pos, vf_neg, drive).to_f32()
+            let y1 = diode_clip_core(mut ch, d0.to_f64(), shaper, vf_pos, vf_neg, drive).to_f32()
+            let (c1, d1) = ch.os.up2.upsample(b)
+            let y2 = diode_clip_core(mut ch, c1.to_f64(), shaper, vf_pos, vf_neg, drive).to_f32()
+            let y3 = diode_clip_core(mut ch, d1.to_f64(), shaper, vf_pos, vf_neg, drive).to_f32()
+            let low = ch.os.down2.downsample(y0, y1)
+            let high = ch.os.down2.downsample(y2, y3)
+            ch.os.down1.downsample(low, high).to_f64()
+        }
+    }
+
+    let toned = ch.tone.process(clipped)
+    let wet = ch.dc.tick(toned)
+    x * (1.0 - mix) + wet * mix
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DiodeClipper.process(mut d: DiodeClipper, x: f64) -> f64 {
+    diode_tick_ch(mut d.l, x, d.kind, d.drive, d.asymmetry, d.mix, d.oversampling)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DiodeClipper.process_stereo(mut d: DiodeClipper, l: f64, r: f64) -> (f64, f64) {
+    let yl = diode_tick_ch(mut d.l, l, d.kind, d.drive, d.asymmetry, d.mix, d.oversampling)
+    let yr = diode_tick_ch(mut d.r, r, d.kind, d.drive, d.asymmetry, d.mix, d.oversampling)
+    (yl, yr)
+}
+
+/// Processes one mono sample using an explicit `OsFactor` (`X1`, `X2`, or `X4` via `HiirOversampler4x`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DiodeClipper.process_oversampled(
+    mut d: DiodeClipper,
+    x: f64,
+    factor: blood_dsp_core.rates.OsFactor,
+) -> f64 {
+    diode_tick_ch(mut d.l, x, d.kind, d.drive, d.asymmetry, d.mix, factor)
+}
+
+/// Processes one stereo frame using an explicit `OsFactor` (`X1`, `X2`, or `X4` via `HiirOversampler4x`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DiodeClipper.process_stereo_oversampled(
+    mut d: DiodeClipper,
+    l: f64,
+    r: f64,
+    factor: blood_dsp_core.rates.OsFactor,
+) -> (f64, f64) {
+    let yl = diode_tick_ch(mut d.l, l, d.kind, d.drive, d.asymmetry, d.mix, factor)
+    let yr = diode_tick_ch(mut d.r, r, d.kind, d.drive, d.asymmetry, d.mix, factor)
+    (yl, yr)
+}
+
+// ============================================================================
+// 7. WavefolderMode & Wavefolder: Multi-Stage ADAA1 Sine / Triangle Wavefolder
+// ============================================================================
+
+/// Folding kernel for `Wavefolder`.
+@derive(Copy, Eq)
+pub enum WavefolderMode {
+    /// Smooth Buchla-style `sin(x)` wavefolding (`ShaperKind.SineFold`).
+    Sine
+    /// Crisp Serge-style triangle wavefolding (`ShaperKind.TriFold`).
+    Triangle
+}
+
+priv struct WavefolderChannel {
+    prev: [f64; 4]
+    dc: blood_dsp_core.utility_filters.DcBlocker64
+}
+
+priv fn WavefolderChannel.new(sample_rate: f64) -> WavefolderChannel {
+    WavefolderChannel {
+        prev: [0.0; 4]
+        dc: blood_dsp_core.utility_filters.DcBlocker64.new(DC_BLOCK_HZ, sample_rate)
+    }
+}
+
+priv fn WavefolderChannel.reset(mut c: WavefolderChannel) {
+    c.prev = [0.0; 4]
+    c.dc.reset()
+}
+
+/// Multi-stage (`1..4`) sine / triangle wavefolder with pre-fold symmetry offset for even
+/// harmonic richness, per-stage ADAA1 antialiasing, post-fold `DcBlocker64`, and parallel mix.
+pub struct Wavefolder {
+    pub sample_rate: f64
+    pub mode: WavefolderMode
+    pub drive: f64
+    pub stages: u32
+    pub symmetry: f64
+    pub mix: f64
+    priv l: WavefolderChannel
+    priv r: WavefolderChannel
+}
+
+pub fn Wavefolder.new(sample_rate: f64) -> Wavefolder {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    Wavefolder {
+        sample_rate: sr
+        mode: WavefolderMode.Sine
+        drive: 2.5
+        stages: 1u32
+        symmetry: 0.0
+        mix: 1.0
+        l: WavefolderChannel.new(sr)
+        r: WavefolderChannel.new(sr)
+    }
+}
+
+pub fn Wavefolder.prepare(mut w: Wavefolder, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    w.sample_rate = sr
+    w.l.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    w.r.dc.set_cutoff(DC_BLOCK_HZ, sr)
+    w.reset()
+}
+
+pub fn Wavefolder.reset(mut w: Wavefolder) {
+    w.l.reset()
+    w.r.reset()
+}
+
+pub fn Wavefolder.set_mode(mut w: Wavefolder, mode: WavefolderMode) {
+    w.mode = mode
+}
+
+pub fn Wavefolder.set_drive(mut w: Wavefolder, drive: f64) {
+    w.drive = if is_finite_f64(drive) { blood_dsp_core.math.clamp_f64(drive, 1.0, 10.0) } else { 2.5 }
+}
+
+pub fn Wavefolder.set_stages(mut w: Wavefolder, stages: u32) {
+    w.stages = if stages < 1u32 { 1u32 } else if stages > 4u32 { 4u32 } else { stages }
+}
+
+pub fn Wavefolder.set_symmetry(mut w: Wavefolder, symmetry: f64) {
+    w.symmetry = if is_finite_f64(symmetry) { blood_dsp_core.math.clamp_f64(symmetry, -1.0, 1.0) } else { 0.0 }
+}
+
+pub fn Wavefolder.set_mix(mut w: Wavefolder, mix: f64) {
+    w.mix = if is_finite_f64(mix) { blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0) } else { 1.0 }
+}
+
+pub fn Wavefolder.set_params(mut w: Wavefolder, drive: f64, stages: u32, symmetry: f64, mix: f64) {
+    w.set_drive(drive)
+    w.set_stages(stages)
+    w.set_symmetry(symmetry)
+    w.set_mix(mix)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wavefolder_tick_ch(
+    mut ch: WavefolderChannel,
+    raw_x: f64,
+    mode: WavefolderMode,
+    drive: f64,
+    stages: u32,
+    symmetry: f64,
+    mix: f64,
+) -> f64 {
+    let x = sanitize_f64(raw_x)
+    let kind = match mode {
+        .Sine => ShaperKind.SineFold
+        .Triangle => ShaperKind.TriFold
+    }
+    let sym_scale = match mode {
+        .Sine => 0.7853981633974483
+        .Triangle => 0.5
+    }
+    let sym_off = symmetry * sym_scale
+
+    // Stage 0: driven fold with pre-fold symmetry bias (crackle-free ADAA1 on both endpoints).
+    let u1 = drive * x + sym_off
+    let u0 = drive * ch.prev[0] + sym_off
+    ch.prev[0] = x
+    let y = adaa1_eval(kind, u1, u0) - eval_f(kind, sym_off)
+
+    // Subsequent cascaded fold stages (1..stages-1), each individually ADAA1 antialiased.
+    let stage_gain = 1.6 + 0.2 * (drive - 1.0)
+    let n_stages = if stages < 1u32 { 1u64 } else if stages > 4u32 { 4u64 } else { stages.to_u64() }
+    let s = 1u64
+    while s < n_stages {
+        let v1 = stage_gain * y
+        let v0 = stage_gain * ch.prev[s]
+        ch.prev[s] = y
+        y = adaa1_eval(kind, v1, v0)
+        s = s + 1u64
+    }
+
+    let wet = ch.dc.tick(y)
+    x * (1.0 - mix) + wet * mix
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Wavefolder.process(mut w: Wavefolder, x: f64) -> f64 {
+    wavefolder_tick_ch(mut w.l, x, w.mode, w.drive, w.stages, w.symmetry, w.mix)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Wavefolder.process_stereo(mut w: Wavefolder, l: f64, r: f64) -> (f64, f64) {
+    let yl = wavefolder_tick_ch(mut w.l, l, w.mode, w.drive, w.stages, w.symmetry, w.mix)
+    let yr = wavefolder_tick_ch(mut w.r, r, w.mode, w.drive, w.stages, w.symmetry, w.mix)
     (yl, yr)
 }
