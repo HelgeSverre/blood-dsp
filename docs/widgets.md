@@ -98,7 +98,7 @@ The tables below list what each widget adds to these, in the order of the call.
 
 <img src="widgets/looks.png" alt="The same panel in Graphite, Paper, Dark Studio and Light Lab" width="960">
 
-`Look.graphite()` and `Look.paper()` are neutral; `Look.dark_studio()` and `Look.light_lab()` carry the colours of the older palettes. Most plugins take one of them and set their own colour:
+`Look.graphite()` and `Look.paper()` are neutral; `Look.dark_studio()` and `Look.light_lab()` have a red of their own. Most plugins take one of them and set their own colour:
 
 ```blood
 let look = blood_dsp_ui.standard_widgets.Look.graphite().with_mark(blood_dsp_ui.layout.hex(0x52D6C8u32))
@@ -650,8 +650,6 @@ c.fill_circle(50.0f32, 74.0f32 - 48.0f32 * st.norm, 4.0f32, look.mark)
 | `xy_handle_control` | A point that moves one or two parameters and never jumps |
 | `piano_key_control` | One key |
 | `custom_control`, `custom_drag_control` | Anything else: clicks, or drags with the position in the rect |
-
-`canvas_widgets` also has an older styled set (`knob`, `slider_h`, `preset_bar` and others with a `WidgetPalette`). Use the widgets on this page in new plugins.
 
 ## Retake the pictures
 

@@ -21,11 +21,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - `blood-dsp new --gui` starts with the standard widgets and puts their font, Instrument Sans, in the project.
-- Previous and next arrows are small solid triangles instead of the characters `<` and `>` in the shared preset bar, JT4000, Nineohnine, Biopsy and Vitriol. `blood_dsp_ui.canvas_widgets.arrow_icon` draws them.
+- Previous and next arrows are small solid triangles instead of the characters `<` and `>` in JT4000, Nineohnine, Biopsy and Vitriol. `blood_dsp_ui.canvas_widgets.arrow_icon` draws them.
 - Blood EQ opens in the web playground with a six-band preset. A playground card in `examples/examples.json` can name clicks to make when it opens (`open_clicks`); plugins in a host are unaffected.
 
 ### Removed
-- `WidgetPalette.warm_analog` and `WidgetPalette.oled_hardware`. `dark_studio` and `light_lab` stay.
+- The styled widgets of `blood_dsp_ui.canvas_widgets` (`knob`, `slider_h`, `preset_bar` and others) and `WidgetPalette`. `blood_dsp_ui.standard_widgets` replaces them; the colours of `dark_studio` and `light_lab` live on as looks. The `*_control` functions stay.
 
 ## [0.3.0] - 2027-01-02
 
