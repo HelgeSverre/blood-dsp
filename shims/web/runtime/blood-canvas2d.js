@@ -94,6 +94,8 @@ export const SEG_BYTES = 28;
 
 const CURSOR_CSS = ["default", "pointer", "ns-resize", "ew-resize", "crosshair"];
 
+// 'BloodInter' is only an alias: the pages load ui-regular and ui-bold under it, which are Chakra
+// Petch Regular and SemiBold. Inter itself is not shipped.
 const FONT_SLOTS = [
   { weight: "400", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" },
   { weight: "700", style: "",       family: "'BloodInter', 'Inter', system-ui, sans-serif" },
@@ -338,14 +340,14 @@ let imageAssetBaseUrl = "";
 let imagesVersion = 0;
 
 /**
- * Sets the URL that image asset names (the `"assets"` paths from `plugin.json`) are resolved
+ * Sets the URL that image and font asset names (the `"assets"` paths from `plugin.json`) are resolved
  * against. Absolute and `data:` / `blob:` names are used as they are.
  */
 export function setBloodAssetBaseUrl(url) {
   imageAssetBaseUrl = url ? String(url) : "";
 }
 
-/** Increments each time an image finishes loading, so hosts know to repaint. */
+/** Increments each time an image or a font finishes loading, so hosts know to repaint. */
 export function bloodImagesVersion() {
   return imagesVersion;
 }
@@ -371,6 +373,28 @@ function registerImage(slot, name) {
     }
   };
   img.src = url;
+}
+
+const FONT_FILES = new Map();
+
+/**
+ * The CSS family of a registered font name. A font file (an asset of the plugin) is loaded once
+ * under a family of its own; until it arrives, and if it fails, the fallback families are used.
+ */
+function registeredFontFamily(name) {
+  if (!/\.(?:ttf|otf|woff2?)$/i.test(name) || typeof FontFace === "undefined" || typeof document === "undefined") return name;
+  const url = resolveAssetUrl(name);
+  let family = FONT_FILES.get(url);
+  if (family === undefined) {
+    family = `BloodAsset${FONT_FILES.size}`;
+    FONT_FILES.set(url, family);
+    const face = new FontFace(family, `url(${JSON.stringify(url)})`);
+    face.load().then(() => {
+      document.fonts.add(face);
+      imagesVersion++;
+    }, () => console.warn(`[blood-dsp] font not loaded: ${url}`));
+  }
+  return family;
 }
 
 /** Returns the image multiplied by `rgb` (0xBBGGRR), baked into a cached offscreen canvas. */
@@ -567,7 +591,7 @@ export function renderBloodCanvas2D(ctx, memoryBuffer, cmdsPtr, cmdsLen, segsPtr
       case BLOOD_DRAW_REGISTER_FONT:
         if (textBytes && u1 > 0 && u0 + u1 <= textLen) {
           const slot = flags & 0x0f;
-          const fam = UTF8_DECODER.decode(textBytes.subarray(u0, u0 + u1)).trim();
+          const fam = registeredFontFamily(UTF8_DECODER.decode(textBytes.subarray(u0, u0 + u1)).trim());
           if (slot < FONT_SLOTS.length && fam) {
             const family = `'${fam.replace(/'/g, "")}', 'BloodInter', system-ui, sans-serif`;
             // Plugins register their fonts every frame: keep the slot (and its cache) when nothing changed.
@@ -1195,15 +1219,17 @@ export class BloodCanvas2DHost {
     if (this.canvas) {
       this.canvas.style.cursor = CURSOR_CSS[cur < CURSOR_CSS.length ? cur : 0];
     }
-    // Images load asynchronously: repaint once more when one has arrived
+    // Images and fonts load asynchronously: repaint once more when one has arrived
     if (this._imagesVersion !== bloodImagesVersion()) {
       this._imagesVersion = bloodImagesVersion();
       force = true;
     }
     if (changed > 0 || force) {
-      const cmdsLen = dv.getUint32(this._cmdsLenPtr, true);
-      const segsLen = dv.getUint32(this._segsLenPtr, true);
-      const textLen = dv.getUint32(this._textLenPtr, true);
+      // An unchanged frame reports no commands, but the buffers still hold the last one: paint that.
+      if (changed > 0 || !this._frameLens) {
+        this._frameLens = [this._cmdsLenPtr, this._segsLenPtr, this._textLenPtr].map((p) => dv.getUint32(p, true));
+      }
+      const [cmdsLen, segsLen, textLen] = this._frameLens;
       this.lastCmdCount = cmdsLen;
       if (cmdsLen > 0 && this.ctx) {
         this.ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);

@@ -1,10 +1,18 @@
 #if defined(__linux__)
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1 /* memfd_create */
+#endif
+
 #include "blood_ui_linux.h"
 #define BLOOD_PLUGIN_ASSETS_IMPLEMENTATION 1
 #include "blood_ui_assets.h"
 
+#include <fontconfig/fontconfig.h>
 #include <pango/pangocairo.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -19,6 +27,9 @@
 
 struct BloodLinuxCanvasCtx {
     char user_fonts[BLOOD_FONT_MAX_SLOTS][256];
+    uint64_t         user_font_hash[BLOOD_FONT_MAX_SLOTS];
+    PangoFontDescription *user_font_desc[BLOOD_FONT_MAX_SLOTS]; /* set for font file bytes: look it up in `font_map` */
+    PangoFontMap    *font_map; /* made after the last font file was added, so it can see it */
     cairo_surface_t *images[BLOOD_IMAGE_MAX_SLOTS];
     uint64_t         image_hash[BLOOD_IMAGE_MAX_SLOTS];
 };
@@ -39,7 +50,107 @@ void blood_linux_canvas_destroy(BloodLinuxCanvasCtx *ctx) {
     for (uint32_t i = 0u; i < BLOOD_IMAGE_MAX_SLOTS; ++i) {
         if (ctx->images[i]) cairo_surface_destroy(ctx->images[i]);
     }
+    for (uint32_t i = 0u; i < BLOOD_FONT_MAX_SLOTS; ++i) {
+        if (ctx->user_font_desc[i]) pango_font_description_free(ctx->user_font_desc[i]);
+    }
+    if (ctx->font_map) g_object_unref(ctx->font_map);
     free(ctx);
+}
+
+/* ---- Registered font files (BLOOD_DRAW_REGISTER_FONT) ---- */
+
+/* Fontconfig reads fonts by path and only when they are used, so the bytes live in an anonymous
+ * file that stays open. Each font is added to the process once, however many editors use it. */
+#define BLOOD_LINUX_FONT_FILES 32
+typedef struct BloodFontFile {
+    uint64_t hash;
+    char     family[200];
+    int      weight, slant, width; /* Fontconfig's scales */
+} BloodFontFile;
+static BloodFontFile   g_font_files[BLOOD_LINUX_FONT_FILES];
+static uint32_t        g_font_file_count = 0u;
+static pthread_mutex_t g_font_files_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A family can hold several faces, so the description names the face's weight, slant and width too. */
+static PangoFontDescription *linux_font_desc(const BloodFontFile *f) {
+    static const struct { int fc; PangoStretch pango; } widths[] = {
+        { 50, PANGO_STRETCH_ULTRA_CONDENSED }, { 63, PANGO_STRETCH_EXTRA_CONDENSED }, { 75, PANGO_STRETCH_CONDENSED },
+        { 87, PANGO_STRETCH_SEMI_CONDENSED }, { 100, PANGO_STRETCH_NORMAL }, { 113, PANGO_STRETCH_SEMI_EXPANDED },
+        { 125, PANGO_STRETCH_EXPANDED }, { 150, PANGO_STRETCH_EXTRA_EXPANDED },
+    };
+    PangoStretch stretch = PANGO_STRETCH_ULTRA_EXPANDED;
+    for (size_t i = sizeof(widths) / sizeof(widths[0]); i-- > 0u;) {
+        if (f->width <= widths[i].fc) stretch = widths[i].pango;
+    }
+    PangoFontDescription *d = pango_font_description_new();
+    pango_font_description_set_family(d, f->family);
+    pango_font_description_set_weight(d, (PangoWeight)FcWeightToOpenType(f->weight));
+    pango_font_description_set_style(d, f->slant >= FC_SLANT_OBLIQUE ? PANGO_STYLE_OBLIQUE
+        : f->slant >= FC_SLANT_ITALIC ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+    pango_font_description_set_stretch(d, stretch);
+    return d;
+}
+
+static PangoFontDescription *linux_add_font_bytes(const uint8_t *data, uint32_t len) {
+    PangoFontDescription *desc = NULL;
+    uint64_t h = blood_ui_asset_name_hash(data, len);
+    pthread_mutex_lock(&g_font_files_lock);
+    for (uint32_t i = 0u; i < g_font_file_count && !desc; ++i) {
+        if (g_font_files[i].hash == h) desc = linux_font_desc(&g_font_files[i]);
+    }
+    if (!desc && g_font_file_count < BLOOD_LINUX_FONT_FILES) {
+        int fd = memfd_create("blood-font", MFD_CLOEXEC);
+        size_t done = 0u;
+        while (fd >= 0 && done < len) {
+            ssize_t n = write(fd, data + done, len - done);
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+        if (fd >= 0 && done == len) {
+            char file[64];
+            snprintf(file, sizeof(file), "/proc/%ld/fd/%d", (long)getpid(), fd);
+            int faces = 0;
+            FcPattern *pat = FcFreeTypeQuery((const FcChar8 *)file, 0, NULL, &faces);
+            FcChar8 *name = NULL;
+            if (pat && FcPatternGetString(pat, FC_FAMILY, 0, &name) == FcResultMatch && name
+                && FcConfigAppFontAddFile(NULL, (const FcChar8 *)file)) {
+                BloodFontFile *f = &g_font_files[g_font_file_count++];
+                f->hash = h;
+                snprintf(f->family, sizeof(f->family), "%s", (const char *)name);
+                if (FcPatternGetInteger(pat, FC_WEIGHT, 0, &f->weight) != FcResultMatch) f->weight = FC_WEIGHT_REGULAR;
+                if (FcPatternGetInteger(pat, FC_SLANT, 0, &f->slant) != FcResultMatch) f->slant = FC_SLANT_ROMAN;
+                if (FcPatternGetInteger(pat, FC_WIDTH, 0, &f->width) != FcResultMatch) f->width = FC_WIDTH_NORMAL;
+                desc = linux_font_desc(f);
+            }
+            if (pat) FcPatternDestroy(pat);
+        }
+        if (fd >= 0 && !desc) close(fd);
+    }
+    pthread_mutex_unlock(&g_font_files_lock);
+    return desc;
+}
+
+/* Resolves the name as an asset or font file first, then as an installed family name. */
+static void linux_register_font(BloodLinuxCanvasCtx *ctx, uint32_t slot, const uint8_t *name, uint32_t name_len) {
+    if (slot < BLOOD_FONT_USER_0 || slot >= BLOOD_FONT_MAX_SLOTS) return;
+    uint64_t h = blood_ui_asset_name_hash(name, name_len);
+    if (ctx->user_font_hash[slot] == h) return;
+    ctx->user_font_hash[slot] = h;
+    if (ctx->user_font_desc[slot]) pango_font_description_free(ctx->user_font_desc[slot]);
+    ctx->user_font_desc[slot] = NULL;
+
+    BloodUiAssetBytes a;
+    if (blood_ui_asset_load(name, name_len, &a)) {
+        ctx->user_font_desc[slot] = linux_add_font_bytes(a.data, a.len);
+        blood_ui_asset_free(&a);
+    }
+    if (ctx->user_font_desc[slot]) {
+        if (ctx->font_map) g_object_unref(ctx->font_map);
+        ctx->font_map = pango_cairo_font_map_new_for_font_type(CAIRO_FONT_TYPE_FT);
+    }
+    uint32_t n = name_len < 255u ? name_len : 255u;
+    memcpy(ctx->user_fonts[slot], name, n);
+    ctx->user_fonts[slot][n] = '\0';
 }
 
 /* ---- Registered bitmap images (BLOOD_DRAW_REGISTER_IMAGE / BLOOD_DRAW_IMAGE) ---- */
@@ -309,12 +420,7 @@ void blood_linux_canvas_draw(
             }
             case BLOOD_DRAW_REGISTER_FONT:
                 if (ctx && text && c->u1 > 0u && c->u0 <= text_len && c->u1 <= text_len - c->u0) {
-                    uint32_t slot = c->flags & 0x0Fu;
-                    if (slot >= BLOOD_FONT_USER_0 && slot < BLOOD_FONT_MAX_SLOTS) {
-                        uint32_t n = c->u1 < 255u ? c->u1 : 255u;
-                        memcpy(ctx->user_fonts[slot], text + c->u0, n);
-                        ctx->user_fonts[slot][n] = '\0';
-                    }
+                    linux_register_font(ctx, c->flags & 0x0Fu, text + c->u0, c->u1);
                 }
                 break;
             case BLOOD_DRAW_REGISTER_IMAGE:
@@ -471,11 +577,32 @@ void blood_linux_canvas_draw(
                     PangoStyle st = PANGO_STYLE_NORMAL;
                     const char *fam = pango_family_for_slot(ctx, slot, &wt, &st);
 
-                    PangoLayout *layout = pango_cairo_create_layout(cr);
-                    PangoFontDescription *desc = pango_font_description_new();
-                    pango_font_description_set_family(desc, fam);
-                    pango_font_description_set_weight(desc, wt);
-                    pango_font_description_set_style(desc, st);
+                    PangoLayout *layout = NULL;
+                    bool from_file = ctx && ctx->font_map && ctx->user_font_desc[slot];
+                    if (from_file) {
+                        PangoContext *pc = pango_font_map_create_context(ctx->font_map);
+                        pango_cairo_update_context(cr, pc);
+                        /* Unrounded advances: texts are as wide as `measure_text` says, also when rotated. */
+                        cairo_font_options_t *fo = cairo_font_options_create();
+                        cairo_font_options_set_hint_metrics(fo, CAIRO_HINT_METRICS_OFF);
+                        cairo_font_options_set_hint_style(fo, CAIRO_HINT_STYLE_NONE);
+                        pango_cairo_context_set_font_options(pc, fo);
+                        cairo_font_options_destroy(fo);
+#if PANGO_VERSION_CHECK(1, 44, 0)
+                        pango_context_set_round_glyph_positions(pc, FALSE);
+#endif
+                        layout = pango_layout_new(pc);
+                        g_object_unref(pc);
+                    } else {
+                        layout = pango_cairo_create_layout(cr);
+                    }
+                    PangoFontDescription *desc = from_file
+                        ? pango_font_description_copy(ctx->user_font_desc[slot]) : pango_font_description_new();
+                    if (!from_file) {
+                        pango_font_description_set_family(desc, fam);
+                        pango_font_description_set_weight(desc, wt);
+                        pango_font_description_set_style(desc, st);
+                    }
                     pango_font_description_set_absolute_size(desc, (double)(c->w > 1.0f ? c->w : 12.0f) * PANGO_SCALE);
                     pango_layout_set_font_description(layout, desc);
                     pango_layout_set_text(layout, (const char *)(text + c->u0), (int)c->u1);

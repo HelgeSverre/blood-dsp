@@ -52,7 +52,9 @@ pub const STROKE_JOIN_ROUND: u32 = 1u32 << 1u32
 pub const STROKE_DASHED: u32     = 1u32 << 2u32
 pub const RRECT_BOTTOM_ONLY: u32 = 1u32 << 4u32
 
+/// `ui-regular.ttf`: Chakra Petch Regular.
 pub const FONT_REGULAR: u32         = 0u32
+/// `ui-bold.ttf`: Chakra Petch SemiBold.
 pub const FONT_BOLD: u32            = 1u32
 pub const FONT_WORDMARK: u32        = 2u32
 pub const FONT_MONO: u32            = 3u32
@@ -149,6 +151,17 @@ pub struct PathSeg {
     pub y2: f32
 }
 
+/// The code points 32 to 126.
+priv const ASCII_GLYPHS: u64 = 95u64
+
+/// The advance width of one glyph outside ASCII in a user font slot, in 1/1000 em.
+@derive(Copy)
+pub struct FontAdvance {
+    pub slot: u32
+    pub code: u32
+    pub width: u16
+}
+
 pub struct Canvas2D {
     pub logical_w: u32
     pub logical_h: u32
@@ -161,6 +174,9 @@ pub struct Canvas2D {
     pub cur_y: f32
     pub path_start_x: f32
     pub path_start_y: f32
+    /// `set_font_advances` widths: 95 per user slot, 0 where unknown. Empty until first set.
+    pub ascii_advances: Vec<u16>
+    pub other_advances: Vec<FontAdvance>
 }
 
 pub fn Canvas2D.new(w: u32, h: u32) -> Canvas2D {
@@ -176,6 +192,8 @@ pub fn Canvas2D.new(w: u32, h: u32) -> Canvas2D {
         cur_y: 0.0f32
         path_start_x: 0.0f32
         path_start_y: 0.0f32
+        ascii_advances: Vec.new<u16>()
+        other_advances: Vec.new<FontAdvance>()
     }
 }
 
@@ -341,6 +359,32 @@ pub fn Canvas2D.register_font(mut c: Canvas2D, slot: u32, path_or_name: str) {
     cmd.u0 = off
     cmd.u1 = bs.len().to_u32()
     c.cmds.push(cmd)
+}
+
+/// Gives a user font slot its real glyph advances, so `Canvas2D.measure_text` is exact for it
+/// instead of an estimate. Widths are in 1/1000 em: `ascii` holds code points 32 to 126 in order,
+/// `others` more glyphs as `(code point, width)`. Glyphs without a width keep the estimate.
+/// `clear` keeps the widths, so setting them again every frame is optional (and cheap).
+pub fn Canvas2D.set_font_advances(mut c: Canvas2D, slot: u32, ascii: [u16], others: [(u32, u16)]) {
+    if slot < FONT_USER_0 || slot > FONT_USER_3 { return }
+    while c.ascii_advances.len() < 4u64 * ASCII_GLYPHS { c.ascii_advances.push(0u16) }
+    let base = (slot - FONT_USER_0).to_u64() * ASCII_GLYPHS
+    let i = 0u64
+    while i < ascii.len() && i < ASCII_GLYPHS {
+        c.ascii_advances[base + i] = ascii[i]
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < others.len() {
+        let (code, w) = others[j]
+        let k = 0u64
+        while k < c.other_advances.len() && (c.other_advances[k].slot != slot || c.other_advances[k].code != code) {
+            k = k + 1u64
+        }
+        if k < c.other_advances.len() { c.other_advances[k].width = w }
+        else { c.other_advances.push(FontAdvance { slot: slot, code: code, width: w }) }
+        j = j + 1u64
+    }
 }
 
 /// Binds a PNG/JPEG bitmap to image slot `0..IMAGE_MAX_SLOTS`. Call it every frame before the
@@ -957,7 +1001,7 @@ priv fn proportional_advance_em(b: u8) -> f32 {
         || b == 45u8 || b == 34u8 {
         return 0.359f32
     }
-    // Digit '1' is narrower in Inter / Chakra Petch
+    // Digit '1' is narrower in Chakra Petch
     if b == 49u8 { return 0.380f32 }
     // Digits 0, 2..9
     if b >= 48u8 && b <= 57u8 { return 0.576f32 }
@@ -1033,9 +1077,47 @@ pub fn measure_text(txt: str, size: f32, font_slot: u32, tracking: f32) -> f32 {
     if w > 0.0f32 { w } else { 0.0f32 }
 }
 
-/// Method convenience wrapper for `blood_dsp_ui.canvas.measure_text`.
-pub fn Canvas2D.measure_text(_c: Canvas2D, txt: str, size: f32, font_slot: u32, tracking: f32) -> f32 {
-    measure_text(txt, size, font_slot, tracking)
+/// Width of a text. Exact for a user font slot with `set_font_advances` widths, otherwise the
+/// same estimate as the free function `blood_dsp_ui.canvas.measure_text`.
+pub fn Canvas2D.measure_text(c: Canvas2D, txt: str, size: f32, font_slot: u32, tracking: f32) -> f32 {
+    let slot = font_slot & 0x0Fu32
+    if slot < FONT_USER_0 || slot > FONT_USER_3 || c.ascii_advances.len() == 0u64 || size <= 0.0f32 {
+        return measure_text(txt, size, font_slot, tracking)
+    }
+    let bs: [u8] = txt
+    let base = (slot - FONT_USER_0).to_u64() * ASCII_GLYPHS
+    let em = 0.0f32
+    let glyphs = 0u64
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        let code = b.to_u32()
+        let n = 1u64
+        if b >= 0xF0u8 { code = code & 0x07u32; n = 4u64 }
+        else if b >= 0xE0u8 { code = code & 0x0Fu32; n = 3u64 }
+        else if b >= 0xC0u8 { code = code & 0x1Fu32; n = 2u64 }
+        let k = 1u64
+        while k < n && i + k < bs.len() {
+            code = (code << 6u32) | (bs[i + k].to_u32() & 0x3Fu32)
+            k = k + 1u64
+        }
+        let w = 0u16
+        if code >= 32u32 && code < 127u32 {
+            w = c.ascii_advances[base + code.to_u64() - 32u64]
+        } else {
+            let o = 0u64
+            while o < c.other_advances.len() {
+                if c.other_advances[o].slot == slot && c.other_advances[o].code == code { w = c.other_advances[o].width; break }
+                o = o + 1u64
+            }
+        }
+        em = em + if w > 0u16 { w.to_f32() * 0.001f32 } else { proportional_advance_em(b) }
+        glyphs = glyphs + 1u64
+        i = i + n
+    }
+    if glyphs == 0u64 { return 0.0f32 }
+    let total = em * size + (glyphs - 1u64).to_f32() * tracking
+    if total > 0.0f32 { total } else { 0.0f32 }
 }
 
 @overflow(wrap)

@@ -325,7 +325,8 @@ c.restore()
 - **Sizes:** the canvas does not report image dimensions, so pass the destination size you want.
 - **Web:** the runtime fetches the same names relative to `assetBaseUrl` (a `BloodCanvas2DHost` option), so serve the asset files next to the page.
 - **Lookup order:** embedded asset, then file path, then `$BLOOD_DSP_ASSET_DIR/<name>`.
-- **Fonts:** embedded font assets load on macOS, iOS and Windows (Windows 10 1703 or later). On Linux and web a `register_font` name is still a font family name.
+- **Fonts:** embedded font files load on every platform (Windows 10 1703 or later). The web runtime shows a fallback font until the file has arrived. A name that is not a file is taken as an installed font family.
+- **Text widths:** `c.measure_text` estimates proportional fonts. For a font of your own, pass its glyph advances in 1/1000 em to `c.set_font_advances(slot, ascii, others)` after registering it, and the widths are exact. Leave kerning and ligatures out of the file, because backends apply them differently. `scripts/fonts/instrument_sans.py` makes such files and prints the numbers; `examples/blood_eq/fonts.blood` uses them.
 
 `examples/reverberb` is a full editor built this way.
 

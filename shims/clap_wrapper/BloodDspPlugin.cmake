@@ -143,7 +143,7 @@ function(blood_add_plugin TARGET_NAME OUTPUT_NAME BUNDLE_ID MANIFEST_HEADER RT_P
         target_link_libraries(${IMPL_TARGET} PUBLIC pthread m dl)
         if (HAS_CANVAS)
             find_package(PkgConfig REQUIRED)
-            pkg_check_modules(BLOOD_LINUX_GUI REQUIRED x11 cairo pangocairo)
+            pkg_check_modules(BLOOD_LINUX_GUI REQUIRED x11 cairo pangocairo fontconfig)
             target_compile_definitions(${IMPL_TARGET} PRIVATE BLOOD_CLAP_HAS_CANVAS_GUI=1)
             target_include_directories(${IMPL_TARGET} PRIVATE
                 "${BLOOD_GEN_DIR}"
