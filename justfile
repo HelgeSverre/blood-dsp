@@ -263,6 +263,19 @@ screenshot key: (_standalone key)
     cwebp -quiet -q 82 -resize 400 0 "assets/examples/{{key}}.png" -o "assets/examples/thumbs/{{key}}.webp"
     echo "[OK] assets/examples/{{key}}.png and thumbs/{{key}}.webp"
 
+_widget-gallery: _ensure-cli _preflight
+    BLOOD_CC="{{blood_cc}}" build/bin/blood-dsp bundle docs/widget-gallery --formats standalone --rt-prefix bloodwgal --out-dir build/widget-gallery
+
+# Open a window with every standard widget; keys 1 to 4 change the look
+[group('run')]
+widget-gallery: _widget-gallery
+    "{{justfile_directory()}}/build/widget-gallery/Widget Gallery_standalone"
+
+# Retake the pictures in docs/widgets/ from the widget gallery
+[group('run')]
+widget-shots: _widget-gallery
+    uv run --quiet scripts/docs/widget_shots.py "{{justfile_directory()}}/build/widget-gallery/Widget Gallery_standalone" docs/widgets
+
 # Regenerate the web demo's thumbnails and WOFF2 fonts
 [group('run')]
 web-assets:
