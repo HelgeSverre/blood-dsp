@@ -1,0 +1,814 @@
+namespace blood_dsp_core.utility_filters
+
+// Small time-domain filters and detectors: exponential one-pole, DC blocker, combs, fractional
+// delay reads, resonator, envelope follower, K-weighting, pinking filters, slew and median.
+//
+// Time constants everywhere in this file mean the time a step response needs to reach
+// 1 - 1/e = 63.2 % of its target: `a = exp(-1 / (tau * fs))`. This is the convention of
+// `blood_dsp_core.cv.one_pole_alpha`, which computes them.
+//
+// Delay lines, linear and Hermite reads, and exponential smoothing live in `blood_dsp_core.cv`
+// and `blood_dsp_core.delay`; the types here build on those.
+
+priv const PI_F64: f64 = 3.14159265358979323846
+priv const TAU_F64: f64 = 6.28318530717958647692
+priv const MAX_RATE: f64 = 3072000.0
+
+/// Largest loop gain magnitude the combs and the Schroeder all-pass accept.
+pub const MAX_LOOP_GAIN: f64 = 0.9999
+
+/// Shortest delay, in samples, that `read_lagrange3` can produce.
+pub const LAGRANGE3_MIN_DELAY: f64 = 2.0
+
+/// Shortest delay, in samples, that `ThiranRead` can produce.
+pub const THIRAN_MIN_DELAY: f64 = 1.618
+
+// Falls back to 48 kHz for invalid rates, like the other filters in this package.
+priv fn valid_rate(sample_rate: f64) -> f64 {
+    if !(sample_rate > 1000.0) { return 48000.0 }
+    if sample_rate > MAX_RATE { MAX_RATE } else { sample_rate }
+}
+
+priv fn omega(freq_hz: f64, sample_rate: f64) -> f64 {
+    let fs = valid_rate(sample_rate)
+    TAU_F64 * blood_dsp_core.math.clamp_f64(freq_hz, 0.0, 0.5 * fs) / fs
+}
+
+priv fn clamp_delay(delay: u64, max_delay: u64) -> u64 {
+    if delay < 1u64 { 1u64 } else if delay > max_delay { max_delay } else { delay }
+}
+
+// ============================================================================
+// 1. Exponential one-pole
+// ============================================================================
+
+/// Exponential one-pole set by time constant, with low-pass and high-pass outputs.
+/// `lp += (1 - a)(x - lp)`, `hp = x - lp`, `a = exp(-1 / (tau * fs))`.
+/// A unit step brings `lp` to 1 - 1/e after `tau`. The outputs always sum to the input, so `hp`
+/// has gain `2a / (1 + a)` at Nyquist, slightly below 1; use `DcBlocker64` for a high-pass with an
+/// exact cutoff and unity gain at Nyquist.
+@derive(Copy, Eq)
+pub struct ExpOnePole {
+    pub smoother: blood_dsp_core.cv.OnePoleSmoother
+}
+
+// Keeps `1 - a` above zero, where the DC gain would be undefined.
+priv const MAX_TAU_MS: f64 = 1.0e7
+
+priv fn clamp_tau(tau_ms: f64) -> f64 {
+    blood_dsp_core.math.clamp_f64(tau_ms, 0.0, MAX_TAU_MS)
+}
+
+/// `tau_ms` is the time constant in milliseconds, clamped to 0..1e7; 0 gives `lp = x`.
+pub fn ExpOnePole.new(tau_ms: f64, sample_rate: f64) -> ExpOnePole {
+    ExpOnePole { smoother: blood_dsp_core.cv.OnePoleSmoother.new(clamp_tau(tau_ms), valid_rate(sample_rate)) }
+}
+
+/// Changes the time constant and keeps the state.
+pub fn ExpOnePole.set_tau_ms(mut f: ExpOnePole, tau_ms: f64, sample_rate: f64) {
+    f.smoother.set_tau_ms(clamp_tau(tau_ms), valid_rate(sample_rate))
+}
+
+/// Clears the state.
+pub fn ExpOnePole.reset(mut f: ExpOnePole) {
+    f.smoother.reset(0.0)
+}
+
+/// Processes one sample and returns `(low_pass, high_pass)`.
+pub fn ExpOnePole.tick(mut f: ExpOnePole, x: f64) -> (f64, f64) {
+    let lp = f.smoother.process(x)
+    (lp, x - lp)
+}
+
+/// Exact magnitudes `(low_pass, high_pass)` at `freq_hz`:
+/// `|LP| = (1 - a) / d`, `|HP| = 2 a sin(w/2) / d`, `d = sqrt((1 - a)^2 + 4 a sin^2(w/2))`.
+pub fn ExpOnePole.magnitude(f: ExpOnePole, freq_hz: f64, sample_rate: f64) -> (f64, f64) {
+    let b = f.smoother.alpha
+    let a = 1.0 - b
+    let s = std.f64.sin(0.5 * omega(freq_hz, sample_rate))
+    let d = std.f64.sqrt(b * b + 4.0 * a * s * s)
+    (b / d, 2.0 * a * s / d)
+}
+
+// ============================================================================
+// 2. DC blocker
+// ============================================================================
+
+/// DC blocker set by cutoff, with f64 state: `y = (1 + R)/2 (x - x1) + R y1`,
+/// `R = (1 - tan(pi fc / fs)) / (1 + tan(pi fc / fs))`.
+/// Gain is 0 at DC, -3.01 dB at `fc` and 1 at Nyquist.
+/// `blood_dsp_core.filters.DcBlocker` is the f32 version with a fixed 10 Hz corner.
+@derive(Copy, Eq)
+pub struct DcBlocker64 {
+    pub r: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+priv fn dc_blocker_r(cutoff_hz: f64, sample_rate: f64) -> f64 {
+    let fs = valid_rate(sample_rate)
+    let t = std.f64.tan(PI_F64 * blood_dsp_core.math.clamp_f64(cutoff_hz, 0.01, 0.49 * fs) / fs)
+    (1.0 - t) / (1.0 + t)
+}
+
+/// `cutoff_hz` is clamped to 0.01 Hz..0.49 fs; 5 to 10 Hz suits a full-range signal.
+pub fn DcBlocker64.new(cutoff_hz: f64, sample_rate: f64) -> DcBlocker64 {
+    DcBlocker64 { r: dc_blocker_r(cutoff_hz, sample_rate), x1: 0.0, y1: 0.0 }
+}
+
+/// Changes the cutoff and keeps the state.
+pub fn DcBlocker64.set_cutoff(mut d: DcBlocker64, cutoff_hz: f64, sample_rate: f64) {
+    d.r = dc_blocker_r(cutoff_hz, sample_rate)
+}
+
+/// Clears the state.
+pub fn DcBlocker64.reset(mut d: DcBlocker64) {
+    d.x1 = 0.0
+    d.y1 = 0.0
+}
+
+/// Processes one sample.
+pub fn DcBlocker64.tick(mut d: DcBlocker64, x: f64) -> f64 {
+    let y = 0.5 * (1.0 + d.r) * (x - d.x1) + d.r * d.y1
+    d.x1 = x
+    d.y1 = blood_dsp_core.math.flush_denormal_f64(y)
+    d.y1
+}
+
+/// Exact magnitude at `freq_hz`.
+pub fn DcBlocker64.magnitude(d: DcBlocker64, freq_hz: f64, sample_rate: f64) -> f64 {
+    let s = std.f64.sin(0.5 * omega(freq_hz, sample_rate))
+    let q = 1.0 - d.r
+    (1.0 + d.r) * s / std.f64.sqrt(q * q + 4.0 * d.r * s * s)
+}
+
+// ============================================================================
+// 3. Combs and Schroeder all-pass
+// ============================================================================
+
+/// Loop gain for a comb of `delay_samples` to decay by 60 dB in `t60_seconds`:
+/// `g = 10^(-3 D / (fs T60))`, at most `MAX_LOOP_GAIN`. Returns 0 for a time of 0 or less.
+pub fn comb_gain_for_t60(delay_samples: u64, t60_seconds: f64, sample_rate: f64) -> f64 {
+    if !(t60_seconds > 0.0) { return 0.0 }
+    let g = blood_dsp_core.math.pow10_f64(-3.0 * delay_samples.to_f64() / (valid_rate(sample_rate) * t60_seconds))
+    blood_dsp_core.math.clamp_f64(g, 0.0, MAX_LOOP_GAIN)
+}
+
+/// Feedforward comb `y = x + g x[n-D]`. Always stable.
+/// For `g > 0` the peaks are `1 + g` at `k fs/D` and the dips `1 - g` halfway between.
+pub struct FeedforwardComb {
+    pub line: blood_dsp_core.cv.HermiteDelayLine
+    pub delay: u64
+    pub gain: f64
+}
+
+/// Allocates for delays up to `max_delay` samples. Starts with that delay and gain 0.
+pub fn FeedforwardComb.new(max_delay: u64) -> FeedforwardComb {
+    let c = FeedforwardComb {
+        line: blood_dsp_core.cv.HermiteDelayLine.new(max_delay)
+        delay: 1u64
+        gain: 0.0
+    }
+    c.set_params(max_delay, 0.0)
+    c
+}
+
+/// `delay` is clamped to 1..capacity samples and `gain` to -1..1.
+pub fn FeedforwardComb.set_params(mut c: FeedforwardComb, delay: u64, gain: f64) {
+    c.delay = clamp_delay(delay, c.line.max_delay())
+    c.gain = blood_dsp_core.math.clamp_f64(gain, -1.0, 1.0)
+}
+
+/// Clears the delay line.
+pub fn FeedforwardComb.reset(mut c: FeedforwardComb) {
+    c.line.reset()
+}
+
+/// Processes one sample.
+pub fn FeedforwardComb.tick(mut c: FeedforwardComb, x: f64) -> f64 {
+    let y = x + c.gain * c.line.tap(c.delay)
+    c.line.write(x)
+    y
+}
+
+/// Exact magnitude at `freq_hz`: `sqrt(1 + g^2 + 2 g cos(w D))`.
+pub fn FeedforwardComb.magnitude(c: FeedforwardComb, freq_hz: f64, sample_rate: f64) -> f64 {
+    let ph = omega(freq_hz, sample_rate) * c.delay.to_f64()
+    let re = 1.0 + c.gain * std.f64.cos(ph)
+    let im = c.gain * std.f64.sin(ph)
+    std.f64.sqrt(re * re + im * im)
+}
+
+/// Feedback comb with optional damping: `y = x + g L(y[n-D])`, where `L` is the one-pole low-pass
+/// `L = (1 - damp) d + damp L1` with DC gain 1. `damp = 0` is the plain feedback comb.
+/// For `g > 0` the undamped peaks are `1 / (1 - g)` at `k fs/D` and the dips `1 / (1 + g)`.
+/// Since `|L| <= 1`, the loop is stable for `|g| < 1` at any damping.
+pub struct FeedbackComb {
+    pub line: blood_dsp_core.cv.HermiteDelayLine
+    pub delay: u64
+    pub gain: f64
+    pub damper: blood_dsp_core.cv.OnePoleSmoother
+}
+
+/// Allocates for delays up to `max_delay` samples. Starts with that delay, gain 0 and no damping.
+pub fn FeedbackComb.new(max_delay: u64) -> FeedbackComb {
+    let c = FeedbackComb {
+        line: blood_dsp_core.cv.HermiteDelayLine.new(max_delay)
+        delay: 1u64
+        gain: 0.0
+        damper: blood_dsp_core.cv.OnePoleSmoother { value: 0.0, alpha: 1.0 }
+    }
+    c.set_params(max_delay, 0.0, 0.0)
+    c
+}
+
+/// `delay` is clamped to 1..capacity samples, `gain` to +/-`MAX_LOOP_GAIN` and `damp` to 0..0.9999.
+pub fn FeedbackComb.set_params(mut c: FeedbackComb, delay: u64, gain: f64, damp: f64) {
+    c.delay = clamp_delay(delay, c.line.max_delay())
+    c.gain = blood_dsp_core.math.clamp_f64(gain, -MAX_LOOP_GAIN, MAX_LOOP_GAIN)
+    c.damper.alpha = 1.0 - blood_dsp_core.math.clamp_f64(damp, 0.0, 0.9999)
+}
+
+/// Clears the delay line and the damping filter.
+pub fn FeedbackComb.reset(mut c: FeedbackComb) {
+    c.line.reset()
+    c.damper.reset(0.0)
+}
+
+/// Processes one sample.
+pub fn FeedbackComb.tick(mut c: FeedbackComb, x: f64) -> f64 {
+    let y = x + c.gain * c.damper.process(c.line.tap(c.delay))
+    c.line.write(y)
+    y
+}
+
+/// Exact magnitude at `freq_hz`: `1 / |1 - g L(w) e^(-jwD)|`.
+pub fn FeedbackComb.magnitude(c: FeedbackComb, freq_hz: f64, sample_rate: f64) -> f64 {
+    let w = omega(freq_hz, sample_rate)
+    let ph = w * c.delay.to_f64()
+    // H = P / (P - g alpha e^(-jwD)) with P = 1 - damp e^(-jw), the low-pass denominator.
+    let damp = 1.0 - c.damper.alpha
+    let pr = 1.0 - damp * std.f64.cos(w)
+    let pi = damp * std.f64.sin(w)
+    let k = c.gain * c.damper.alpha
+    let dr = pr - k * std.f64.cos(ph)
+    let di = pi + k * std.f64.sin(ph)
+    std.f64.sqrt((pr * pr + pi * pi) / (dr * dr + di * di))
+}
+
+/// Schroeder all-pass `y = -g x + x[n-D] + g y[n-D]` on one f32 delay line.
+/// Unit magnitude at every frequency while `D` and `g` are constant. This holds the delay and a
+/// clamped gain for `blood_dsp_core.delay.DelayLine.allpass`, which does the arithmetic.
+pub struct SchroederAllpass {
+    pub line: blood_dsp_core.delay.DelayLine
+    pub delay: u64
+    pub gain: f32
+}
+
+/// Allocates for delays up to `max_delay` samples. Starts with that delay and gain 0.
+pub fn SchroederAllpass.new(max_delay: u64) -> SchroederAllpass {
+    let a = SchroederAllpass {
+        line: blood_dsp_core.delay.DelayLine.new(max_delay.to_f32())
+        delay: 1u64
+        gain: 0.0f32
+    }
+    a.set_params(max_delay, 0.0)
+    a
+}
+
+/// `delay` is clamped to 1..capacity samples and `gain` to +/-`MAX_LOOP_GAIN`.
+pub fn SchroederAllpass.set_params(mut a: SchroederAllpass, delay: u64, gain: f64) {
+    a.delay = clamp_delay(delay, a.line.buf.len() - 1u64)
+    a.gain = blood_dsp_core.math.clamp_f64(gain, -MAX_LOOP_GAIN, MAX_LOOP_GAIN).to_f32()
+}
+
+/// Clears the delay line.
+pub fn SchroederAllpass.reset(mut a: SchroederAllpass) {
+    a.line.reset()
+}
+
+/// Processes one sample.
+pub fn SchroederAllpass.tick(mut a: SchroederAllpass, x: f32) -> f32 {
+    a.line.allpass(x, a.delay.to_f32(), a.gain)
+}
+
+// ============================================================================
+// 4. Fractional-delay reads
+// ============================================================================
+
+/// Third-order Lagrange interpolation over four consecutive taps, `x0` the most recent.
+/// `d` is the delay from `x0` in samples. The error is lowest for `d` in 1..2, and the result is
+/// exact at whole values. FIR, so `d` may change every sample.
+pub fn lagrange3_f64(x0: f64, x1: f64, x2: f64, x3: f64, d: f64) -> f64 {
+    let d1 = d - 1.0
+    let d2 = d - 2.0
+    let d3 = d - 3.0
+    let h0 = -d1 * d2 * d3 / 6.0
+    let h1 = d * d2 * d3 * 0.5
+    let h2 = -d * d1 * d3 * 0.5
+    let h3 = d * d1 * d2 / 6.0
+    h0 * x0 + h1 * x1 + h2 * x2 + h3 * x3
+}
+
+/// Third-order Lagrange read from a delay line, centred so the interpolation point stays in 1..2.
+/// `delay_samples` counts like `HermiteDelayLine.tap` (1 is the newest sample) and is clamped to
+/// `LAGRANGE3_MIN_DELAY`..`line.max_delay()`. For shorter delays use `HermiteDelayLine.read_linear`.
+pub fn read_lagrange3(line: blood_dsp_core.cv.HermiteDelayLine, delay_samples: f64) -> f64 {
+    let dd = blood_dsp_core.math.clamp_f64(delay_samples, LAGRANGE3_MIN_DELAY, line.max_delay().to_f64())
+    let whole = std.f64.floor(dd)
+    let i = whole.to_u64()
+    lagrange3_f64(line.tap(i - 1u64), line.tap(i), line.tap(i + 1u64), line.tap(i + 2u64), 1.0 + dd - whole)
+}
+
+/// First-order Thiran all-pass read from a delay line: `y = x1 + a (x - y1)`,
+/// `a = (1 - D) / (1 + D)`, with `D` kept in 0.618..1.618 and the rest taken as whole samples.
+/// Unit magnitude at every frequency and exact delay at low frequencies, which suits tuned
+/// feedback loops. It is recursive, so use it for fixed or slowly changing delays.
+@derive(Copy, Eq)
+pub struct ThiranRead {
+    pub whole: u64
+    pub a: f64
+    pub y1: f64
+}
+
+/// `delay_samples` as in `set_delay`.
+pub fn ThiranRead.new(delay_samples: f64) -> ThiranRead {
+    let t = ThiranRead { whole: 1u64, a: 0.0, y1: 0.0 }
+    t.set_delay(delay_samples)
+    t
+}
+
+/// `delay_samples` counts like `HermiteDelayLine.tap` and is clamped to at least
+/// `THIRAN_MIN_DELAY`. The caller keeps it at or below `max_delay()` of the line that is read.
+pub fn ThiranRead.set_delay(mut t: ThiranRead, delay_samples: f64) {
+    let dd = blood_dsp_core.math.clamp_f64(delay_samples, THIRAN_MIN_DELAY, 1.0e9)
+    let whole = std.f64.floor(dd - 0.618)
+    // Rounding can put the shortest delay just below one whole sample.
+    if whole < 1.0 { whole = 1.0 }
+    let d = dd - whole
+    t.whole = whole.to_u64()
+    t.a = (1.0 - d) / (1.0 + d)
+}
+
+/// Clears the recursive state.
+pub fn ThiranRead.reset(mut t: ThiranRead) {
+    t.y1 = 0.0
+}
+
+/// Reads the delayed sample. Call exactly once per sample written to `line`.
+pub fn ThiranRead.read(mut t: ThiranRead, line: blood_dsp_core.cv.HermiteDelayLine) -> f64 {
+    let y = line.tap(t.whole + 1u64) + t.a * (line.tap(t.whole) - t.y1)
+    t.y1 = blood_dsp_core.math.flush_denormal_f64(y)
+    t.y1
+}
+
+// ============================================================================
+// 5. Two-pole resonator
+// ============================================================================
+
+/// Two-pole resonator with zeros at z = +1 and -1 and a peak gain of exactly 1 at `fc`:
+/// `y = g (x - x2) + 2 R cos_p y1 - R^2 y2`, `R = exp(-pi B / fs)`, `g = (1 - R^2) / 2`.
+/// The pole angle is corrected, `cos_p = cos(2 pi fc / fs) (1 + R^2) / (2 R)`, so that the peak
+/// falls on `fc`. Use the SVF band-pass for audio-rate modulation of `fc`.
+@derive(Copy, Eq)
+pub struct PeakResonator {
+    priv q: blood_dsp_core.biquad.Biquad
+}
+
+priv fn resonator_coeffs(freq_hz: f64, bandwidth_hz: f64, sample_rate: f64) -> blood_dsp_core.biquad.BiquadCoeffs {
+    let fs = valid_rate(sample_rate)
+    let fc = blood_dsp_core.math.clamp_f64(freq_hz, 1.0, 0.49 * fs)
+    let bw = blood_dsp_core.math.clamp_f64(bandwidth_hz, 0.01, 0.49 * fs)
+    let r2 = std.f64.exp(-TAU_F64 * bw / fs)
+    let g = 0.5 * (1.0 - r2)
+    // 2 R cos_p with the correction written out. Near DC and Nyquist a wide bandwidth makes
+    // |cos_p| > 1; the poles are then real, and still stable because |a1| < 1 + a2.
+    blood_dsp_core.biquad.BiquadCoeffs { b0: g, b1: 0.0, b2: -g, a1: -(1.0 + r2) * std.f64.cos(TAU_F64 * fc / fs), a2: r2 }
+}
+
+/// `freq_hz` is clamped to 1 Hz..0.49 fs. `bandwidth_hz` is the -3 dB bandwidth, clamped to
+/// 0.01 Hz..0.49 fs; it is accurate while it is small compared with the sample rate.
+pub fn PeakResonator.new(freq_hz: f64, bandwidth_hz: f64, sample_rate: f64) -> PeakResonator {
+    PeakResonator { q: blood_dsp_core.biquad.Biquad.new(resonator_coeffs(freq_hz, bandwidth_hz, sample_rate)) }
+}
+
+/// Changes frequency and bandwidth and keeps the state. Ranges as in `new`.
+pub fn PeakResonator.set_params(mut r: PeakResonator, freq_hz: f64, bandwidth_hz: f64, sample_rate: f64) {
+    r.q.c = resonator_coeffs(freq_hz, bandwidth_hz, sample_rate)
+}
+
+/// Clears the state.
+pub fn PeakResonator.reset(mut r: PeakResonator) {
+    r.q.reset()
+}
+
+/// Processes one sample.
+pub fn PeakResonator.tick(mut r: PeakResonator, x: f64) -> f64 {
+    r.q.process(x)
+}
+
+/// Exact magnitude at `freq_hz`.
+pub fn PeakResonator.magnitude(r: PeakResonator, freq_hz: f64, sample_rate: f64) -> f64 {
+    r.q.c.magnitude(freq_hz, sample_rate)
+}
+
+// ============================================================================
+// 6. Envelope follower
+// ============================================================================
+
+/// What an `EnvelopeFollower` measures.
+@derive(Copy, Eq)
+pub enum EnvelopeSense {
+    /// The rectified input `|x|`.
+    Peak
+    /// The square root of an exponentially weighted mean of `x^2`.
+    Rms
+}
+
+/// Attack and release structure, after Giannoulis, Massberg and Reiss (2012). `l` is the level,
+/// `aA` and `aR` the attack and release coefficients `exp(-1 / (tau fs))`.
+@derive(Copy, Eq)
+pub enum EnvelopeTopology {
+    /// Attack while `l > y`, otherwise `y = aR y`. Releases in exactly the release time.
+    Branching
+    /// Attack while `l > y`, otherwise `y = aR y + (1 - aR) l`. Releases toward the level.
+    SmoothBranching
+    /// `y1 = max(l, aR y1)`, then smoothed with the attack time. Releases in about attack + release.
+    Decoupled
+    /// `y1 = max(l, aR y1 + (1 - aR) l)`, then smoothed with the attack time.
+    SmoothDecoupled
+}
+
+/// Peak or RMS envelope follower.
+/// Attack is the time to reach 1 - 1/e of a step up, release the time to fall to 1/e after a step
+/// down (see `EnvelopeTopology` for how the decoupled types add the two).
+/// The decoupled types read closest to the true peak of a sine; the branching types settle
+/// between its average and its peak. In RMS mode the averaging window comes first and adds its own
+/// delay; set attack and release to 0 with `SmoothBranching` to read the plain RMS value.
+@derive(Copy, Eq)
+pub struct EnvelopeFollower {
+    pub sense: EnvelopeSense
+    pub topology: EnvelopeTopology
+    pub mean_square: blood_dsp_core.cv.OnePoleSmoother
+    pub ballistics: blood_dsp_core.cv.SlewLimiter
+    pub held: f64
+}
+
+/// `attack_ms` and `release_ms` are time constants; 0 or less means instant. The RMS window starts
+/// at a 10 ms time constant, see `set_rms_window_ms`.
+pub fn EnvelopeFollower.new(
+    sense: EnvelopeSense,
+    topology: EnvelopeTopology,
+    attack_ms: f64,
+    release_ms: f64,
+    sample_rate: f64,
+) -> EnvelopeFollower {
+    let fs = valid_rate(sample_rate)
+    EnvelopeFollower {
+        sense: sense
+        topology: topology
+        mean_square: blood_dsp_core.cv.OnePoleSmoother.new(10.0, fs)
+        ballistics: blood_dsp_core.cv.SlewLimiter.new(attack_ms, release_ms, fs)
+        held: 0.0
+    }
+}
+
+/// Changes attack and release and keeps the state.
+pub fn EnvelopeFollower.set_times_ms(mut e: EnvelopeFollower, attack_ms: f64, release_ms: f64, sample_rate: f64) {
+    e.ballistics.set_times_ms(attack_ms, release_ms, valid_rate(sample_rate))
+}
+
+/// Sets the time constant of the exponential mean-square window used by `EnvelopeSense.Rms`.
+pub fn EnvelopeFollower.set_rms_window_ms(mut e: EnvelopeFollower, window_ms: f64, sample_rate: f64) {
+    e.mean_square.set_tau_ms(window_ms, valid_rate(sample_rate))
+}
+
+/// Clears the state.
+pub fn EnvelopeFollower.reset(mut e: EnvelopeFollower) {
+    e.mean_square.reset(0.0)
+    e.ballistics.reset(0.0)
+    e.held = 0.0
+}
+
+/// Applies only the attack and release stage to a level of 0 or more, such as the larger of two
+/// channels or a gain reduction in positive dB.
+pub fn EnvelopeFollower.tick_level(mut e: EnvelopeFollower, level: f64) -> f64 {
+    let keep = 1.0 - e.ballistics.alpha_fall
+    match e.topology {
+        .SmoothBranching => e.ballistics.process(level)
+        .Branching => {
+            if level > e.ballistics.value { return e.ballistics.process(level) }
+            e.ballistics.value = blood_dsp_core.math.flush_denormal_f64(keep * e.ballistics.value)
+            e.ballistics.value
+        }
+        .Decoupled => e.smooth_held(level, keep * e.held)
+        .SmoothDecoupled => e.smooth_held(level, level + keep * (e.held - level))
+    }
+}
+
+priv fn EnvelopeFollower.smooth_held(mut e: EnvelopeFollower, level: f64, released: f64) -> f64 {
+    e.held = blood_dsp_core.math.flush_denormal_f64(if level > released { level } else { released })
+    let y = e.ballistics.value
+    e.ballistics.value = blood_dsp_core.math.flush_denormal_f64(y + e.ballistics.alpha_rise * (e.held - y))
+    e.ballistics.value
+}
+
+/// Processes one audio sample and returns the envelope as a linear level.
+pub fn EnvelopeFollower.tick(mut e: EnvelopeFollower, x: f64) -> f64 {
+    let level = match e.sense {
+        .Peak => std.f64.abs(x)
+        .Rms => std.f64.sqrt(e.mean_square.process(x * x))
+    }
+    e.tick_level(level)
+}
+
+// ============================================================================
+// 7. ITU-R BS.1770 K-weighting
+// ============================================================================
+
+/// K-weighting stage 1, the high-shelf pre-filter, for any sample rate. The formulas and
+/// constants are those of libebur128 and give the BS.1770 table at 48 kHz. Rates below 8 kHz are
+/// treated as 8 kHz. Do not use these constants with a cookbook shelf: the shelf formula differs.
+pub fn k_weighting_shelf(sample_rate: f64) -> blood_dsp_core.biquad.BiquadCoeffs {
+    let q = 0.7071752369554196
+    let k = std.f64.tan(PI_F64 * 1681.974450955533 / k_rate(sample_rate))
+    let vh = blood_dsp_core.math.pow10_f64(3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let inv_a0 = 1.0 / (1.0 + k / q + k * k)
+    blood_dsp_core.biquad.BiquadCoeffs {
+        b0: (vh + vb * k / q + k * k) * inv_a0
+        b1: 2.0 * (k * k - vh) * inv_a0
+        b2: (vh - vb * k / q + k * k) * inv_a0
+        a1: 2.0 * (k * k - 1.0) * inv_a0
+        a2: (1.0 - k / q + k * k) * inv_a0
+    }
+}
+
+/// K-weighting stage 2, the RLB high-pass, for any sample rate. The numerator stays `1, -2, 1` as
+/// in the standard, so the passband gain is +0.043 dB at 48 kHz rather than 0.
+pub fn k_weighting_highpass(sample_rate: f64) -> blood_dsp_core.biquad.BiquadCoeffs {
+    let q = 0.5003270373238773
+    let k = std.f64.tan(PI_F64 * 38.13547087602444 / k_rate(sample_rate))
+    let inv_a0 = 1.0 / (1.0 + k / q + k * k)
+    blood_dsp_core.biquad.BiquadCoeffs {
+        b0: 1.0
+        b1: -2.0
+        b2: 1.0
+        a1: 2.0 * (k * k - 1.0) * inv_a0
+        a2: (1.0 - k / q + k * k) * inv_a0
+    }
+}
+
+priv fn k_rate(sample_rate: f64) -> f64 {
+    let fs = valid_rate(sample_rate)
+    if fs < 8000.0 { 8000.0 } else { fs }
+}
+
+/// ITU-R BS.1770 K-weighting for one channel: the shelf followed by the RLB high-pass, in f64.
+/// Gain at 997 Hz is +0.691 dB at 48 kHz, which the -0.691 in the loudness formula cancels. Other
+/// rates follow the 48 kHz curve to within 0.005 dB at 44.1 kHz and 0.04 dB up to 192 kHz.
+pub struct KWeighting {
+    priv shelf: blood_dsp_core.biquad.Biquad
+    priv highpass: blood_dsp_core.biquad.Biquad
+}
+
+/// Derives both stages for `sample_rate`, 8 kHz or higher.
+pub fn KWeighting.new(sample_rate: f64) -> KWeighting {
+    KWeighting {
+        shelf: blood_dsp_core.biquad.Biquad.new(k_weighting_shelf(sample_rate))
+        highpass: blood_dsp_core.biquad.Biquad.new(k_weighting_highpass(sample_rate))
+    }
+}
+
+/// Clears the state.
+pub fn KWeighting.reset(mut k: KWeighting) {
+    k.shelf.reset()
+    k.highpass.reset()
+}
+
+/// Returns the coefficients in use, `(shelf, highpass)`.
+pub fn KWeighting.stages(k: KWeighting) -> (blood_dsp_core.biquad.BiquadCoeffs, blood_dsp_core.biquad.BiquadCoeffs) {
+    (k.shelf.c, k.highpass.c)
+}
+
+/// Processes one sample.
+pub fn KWeighting.tick(mut k: KWeighting, x: f64) -> f64 {
+    k.highpass.process(k.shelf.process(x))
+}
+
+/// Exact magnitude of both stages at `freq_hz`. Pass the rate the filter was made for.
+pub fn KWeighting.magnitude(k: KWeighting, freq_hz: f64, sample_rate: f64) -> f64 {
+    k.shelf.c.magnitude(freq_hz, sample_rate) * k.highpass.c.magnitude(freq_hz, sample_rate)
+}
+
+// ============================================================================
+// 8. Pinking filters
+// ============================================================================
+
+/// Which of Paul Kellett's pinking filters to run.
+@derive(Copy, Eq)
+pub enum PinkKind {
+    /// Six poles, within 0.05 dB of -3 dB/octave from 9.2 Hz to Nyquist at 44.1 kHz.
+    Refined
+    /// Three poles, within 0.5 dB from 10 Hz to Nyquist at 44.1 kHz.
+    Economy
+}
+
+/// Paul Kellett's pinking filter: white noise in, pink noise out, -3 dB/octave. It is a parallel
+/// bank of one-poles `b = p b + c x` summed with a direct term (and one delayed term when refined).
+///
+/// The coefficients are fixed, so the response scales with the sample rate. The slope stays pink,
+/// but the accurate range of the refined filter starts at `9.2 fs / 44100` Hz: 10 Hz at 48 kHz,
+/// 20 Hz at 96 kHz and 40 Hz at 192 kHz. Below that the response flattens out.
+///
+/// Gain is about 1 at Nyquist and rises to +33 dB at 10 Hz, so scale the output to suit.
+/// `blood_dsp_core.osc.NoiseGen.next_pink` is a ready-made pink noise source.
+@derive(Copy, Eq)
+pub struct PinkFilter {
+    pub kind: PinkKind
+    pub b: [f64; 6]
+    pub x1: f64
+}
+
+priv const PINK_POLES: [f64; 6] = [0.99886, 0.99332, 0.96900, 0.86650, 0.55000, -0.7616]
+priv const PINK_GAINS: [f64; 6] = [0.0555179, 0.0750759, 0.1538520, 0.3104856, 0.5329522, -0.0168980]
+priv const PINK_ECONOMY_POLES: [f64; 6] = [0.99765, 0.96300, 0.57000, 0.0, 0.0, 0.0]
+priv const PINK_ECONOMY_GAINS: [f64; 6] = [0.0990460, 0.2965164, 1.0526913, 0.0, 0.0, 0.0]
+
+// Pole count, direct gain and one-sample-delayed gain.
+priv fn pink_shape(kind: PinkKind) -> (u64, f64, f64) {
+    match kind {
+        .Refined => (6u64, 0.5362, 0.115926)
+        .Economy => (3u64, 0.1848, 0.0)
+    }
+}
+
+priv fn pink_section(kind: PinkKind, i: u64) -> (f64, f64) {
+    match kind {
+        .Refined => (PINK_POLES[i], PINK_GAINS[i])
+        .Economy => (PINK_ECONOMY_POLES[i], PINK_ECONOMY_GAINS[i])
+    }
+}
+
+/// Creates a cleared filter.
+pub fn PinkFilter.new(kind: PinkKind) -> PinkFilter {
+    PinkFilter { kind: kind, b: [0.0; 6], x1: 0.0 }
+}
+
+/// Clears the state.
+pub fn PinkFilter.reset(mut p: PinkFilter) {
+    p.b = [0.0; 6]
+    p.x1 = 0.0
+}
+
+/// Processes one sample.
+pub fn PinkFilter.tick(mut p: PinkFilter, x: f64) -> f64 {
+    let (n, direct, delayed) = pink_shape(p.kind)
+    let y = direct * x + delayed * p.x1
+    let i = 0u64
+    while i < n {
+        let (pole, gain) = pink_section(p.kind, i)
+        p.b[i] = blood_dsp_core.math.flush_denormal_f64(pole * p.b[i] + gain * x)
+        y = y + p.b[i]
+        i = i + 1u64
+    }
+    p.x1 = x
+    y
+}
+
+/// Exact magnitude at `freq_hz`: `|sum c / (1 - p z^-1) + direct + delayed z^-1|`.
+pub fn PinkFilter.magnitude(p: PinkFilter, freq_hz: f64, sample_rate: f64) -> f64 {
+    let (n, direct, delayed) = pink_shape(p.kind)
+    let w = omega(freq_hz, sample_rate)
+    let cw = std.f64.cos(w)
+    let sw = std.f64.sin(w)
+    let re = direct + delayed * cw
+    let im = -delayed * sw
+    let i = 0u64
+    while i < n {
+        let (pole, gain) = pink_section(p.kind, i)
+        let dr = 1.0 - pole * cw
+        let di = pole * sw
+        let k = gain / (dr * dr + di * di)
+        re = re + k * dr
+        im = im - k * di
+        i = i + 1u64
+    }
+    std.f64.sqrt(re * re + im * im)
+}
+
+// ============================================================================
+// 9. Linear slew limiter
+// ============================================================================
+
+/// Linear slew limiter with separate rise and fall rates in units per second:
+/// `y += clamp(x - y, -fall / fs, rise / fs)`. A sine of amplitude A passes unchanged while
+/// `2 pi f A` is at or below both rates.
+/// `blood_dsp_core.cv.SlewLimiter` is the exponential counterpart, set by time constants.
+@derive(Copy, Eq)
+pub struct LinearSlewLimiter {
+    pub value: f64
+    pub rise_step: f64
+    pub fall_step: f64
+}
+
+/// Rates as in `set_rates`. Starts at 0.
+pub fn LinearSlewLimiter.new(rise_per_second: f64, fall_per_second: f64, sample_rate: f64) -> LinearSlewLimiter {
+    let s = LinearSlewLimiter { value: 0.0, rise_step: 0.0, fall_step: 0.0 }
+    s.set_rates(rise_per_second, fall_per_second, sample_rate)
+    s
+}
+
+/// Sets both rates, each 0 or more (negative values count as 0). A rate of 0 blocks movement in
+/// that direction.
+pub fn LinearSlewLimiter.set_rates(mut s: LinearSlewLimiter, rise_per_second: f64, fall_per_second: f64, sample_rate: f64) {
+    let fs = valid_rate(sample_rate)
+    s.rise_step = blood_dsp_core.math.clamp_f64(rise_per_second, 0.0, 1.0e12) / fs
+    s.fall_step = blood_dsp_core.math.clamp_f64(fall_per_second, 0.0, 1.0e12) / fs
+}
+
+/// Jumps to `value`.
+pub fn LinearSlewLimiter.reset(mut s: LinearSlewLimiter, value: f64) {
+    s.value = value
+}
+
+/// Processes one sample.
+pub fn LinearSlewLimiter.tick(mut s: LinearSlewLimiter, x: f64) -> f64 {
+    let d = x - s.value
+    s.value = if d > s.rise_step { s.value + s.rise_step } else if d < -s.fall_step { s.value - s.fall_step } else { x }
+    s.value
+}
+
+// ============================================================================
+// 10. Median filters
+// ============================================================================
+
+priv fn min2(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn max2(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// Median of three values, with four comparisons.
+pub fn median3_f64(a: f64, b: f64, c: f64) -> f64 {
+    max2(min2(a, b), min2(max2(a, b), c))
+}
+
+/// Median of five values, with ten comparisons: drops the smallest and the largest of the first
+/// four, then takes the median of the rest.
+pub fn median5_f64(a: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    let f = max2(min2(a, b), min2(c, d))
+    let g = min2(max2(a, b), max2(c, d))
+    median3_f64(e, f, g)
+}
+
+/// Running median of the last 3 samples. Removes single-sample spikes, keeps edges and delays
+/// ramps by 1 sample. Nonlinear: meant for control signals and de-clicking, not as a tone filter.
+@derive(Copy, Eq)
+pub struct MedianFilter3 {
+    pub x1: f64
+    pub x2: f64
+}
+
+/// Creates a filter whose history is 0.
+pub fn MedianFilter3.new() -> MedianFilter3 {
+    MedianFilter3 { x1: 0.0, x2: 0.0 }
+}
+
+/// Fills the history with `value`.
+pub fn MedianFilter3.reset(mut m: MedianFilter3, value: f64) {
+    m.x1 = value
+    m.x2 = value
+}
+
+/// Processes one sample.
+pub fn MedianFilter3.tick(mut m: MedianFilter3, x: f64) -> f64 {
+    let y = median3_f64(x, m.x1, m.x2)
+    m.x2 = m.x1
+    m.x1 = x
+    y
+}
+
+/// Running median of the last 5 samples. Like `MedianFilter3`, but removes spikes up to 2 samples
+/// wide and delays ramps by 2 samples.
+@derive(Copy, Eq)
+pub struct MedianFilter5 {
+    pub x: [f64; 4]
+}
+
+/// Creates a filter whose history is 0.
+pub fn MedianFilter5.new() -> MedianFilter5 {
+    MedianFilter5 { x: [0.0; 4] }
+}
+
+/// Fills the history with `value`.
+pub fn MedianFilter5.reset(mut m: MedianFilter5, value: f64) {
+    m.x = [value; 4]
+}
+
+/// Processes one sample.
+pub fn MedianFilter5.tick(mut m: MedianFilter5, x: f64) -> f64 {
+    let y = median5_f64(x, m.x[0], m.x[1], m.x[2], m.x[3])
+    m.x[3] = m.x[2]
+    m.x[2] = m.x[1]
+    m.x[1] = m.x[0]
+    m.x[0] = x
+    y
+}

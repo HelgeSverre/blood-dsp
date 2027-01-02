@@ -280,6 +280,8 @@ pub fn DiodeLadder4.tick(mut f: DiodeLadder4, input: f64) -> f64 {
 
 /// Transposed Direct Form II f64 Biquad with Cookbook design + analytical `magnitude_response`
 /// for shared DSP <-> UI response plots.
+/// Despite the name these are RBJ cookbook designs, which cramp towards Nyquist. The matched
+/// designs are `blood_dsp_core.biquad.BiquadCoeffs.matched_*`.
 pub struct VicanekBiquad {
     pub sample_rate: f64
     pub b0: f64, pub b1: f64, pub b2: f64
@@ -408,4 +410,491 @@ pub fn DcBlocker.tick(mut d: DcBlocker, x: f32) -> f32 {
     d.x1 = x
     d.y1 = y
     y
+}
+
+// ============================================================================
+// SVF parameters in f64: design, closed-form response, biquad mapping
+// ============================================================================
+
+/// The five numbers that define a trapezoidal SVF, independent of its state and number format:
+/// integrator gain `g = tan(pi*fc/fs)` (scaled by the gain for shelves), damping `k = 1/Q`, and the
+/// output mix `y = m0*input + m1*band + m2*low`. With `s` normalised to `g` this is
+/// `H(s) = m0 + (m1*s + m2) / (s^2 + k*s + 1)`. Valid for `g > 0`, `k >= 0` (`k = 0` is undamped).
+@derive(Copy, Eq)
+pub struct SvfCoeffs {
+    pub g: f64
+    pub k: f64
+    pub m0: f64
+    pub m1: f64
+    pub m2: f64
+}
+
+priv fn finite_clamp_f64(x: f64, limit: f64) -> f64 {
+    if x != x { return 0.0 }
+    blood_dsp_core.math.clamp_f64(x, -limit, limit)
+}
+
+/// Designs any `SvfMode` with the same formulas, polarity and clamps as `CytomicSvf.set_params`, in
+/// f64: cutoff 10 Hz to `0.49 * sample_rate`, `q` 0.1 to 40. `gain_db` (bell and shelves only) is
+/// additionally clamped to +-120 dB. The band-pass peaks at `Q`; the shelves reach half their dB gain
+/// at the cutoff.
+pub fn SvfCoeffs.design(mode: SvfMode, cutoff_hz: f64, q: f64, gain_db: f64, sample_rate: f64) -> SvfCoeffs {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, 10.0, 0.49 * sr)
+    let qq = blood_dsp_core.math.clamp_f64(q, 0.1, 40.0)
+    let a = std.f64.pow(10.0, finite_clamp_f64(gain_db, 120.0) / 40.0)
+    let g0 = std.f64.tan(PI_F64 * fc / sr)
+    let k0 = 1.0 / qq
+    match mode {
+        .LowPass => SvfCoeffs { g: g0, k: k0, m0: 0.0, m1: 0.0, m2: 1.0 }
+        .BandPass => SvfCoeffs { g: g0, k: k0, m0: 0.0, m1: 1.0, m2: 0.0 }
+        .HighPass => SvfCoeffs { g: g0, k: k0, m0: 1.0, m1: -k0, m2: -1.0 }
+        .Notch => SvfCoeffs { g: g0, k: k0, m0: 1.0, m1: -k0, m2: 0.0 }
+        .Peak => SvfCoeffs { g: g0, k: k0, m0: 1.0, m1: -k0, m2: -2.0 }
+        .Allpass => SvfCoeffs { g: g0, k: k0, m0: 1.0, m1: -2.0 * k0, m2: 0.0 }
+        .Bell => {
+            let k = 1.0 / (qq * a)
+            SvfCoeffs { g: g0, k, m0: 1.0, m1: k * (a * a - 1.0), m2: 0.0 }
+        }
+        .LowShelf => SvfCoeffs {
+            g: g0 / std.f64.sqrt(a), k: k0
+            m0: 1.0, m1: k0 * (a - 1.0), m2: a * a - 1.0
+        }
+        .HighShelf => SvfCoeffs {
+            g: g0 * std.f64.sqrt(a), k: k0
+            m0: a * a, m1: k0 * (1.0 - a) * a, m2: 1.0 - a * a
+        }
+    }
+}
+
+/// Copy with every value finite and in the range the filters accept: `g` in `[1e-9, 1e9]`, `k` in
+/// `[0, 1e9]`, mix within +-1e9 (NaN becomes 0, or the lower limit for `g`). Every `set_coeffs`
+/// applies it.
+pub fn SvfCoeffs.sanitized(c: SvfCoeffs) -> SvfCoeffs {
+    SvfCoeffs {
+        g: blood_dsp_core.math.clamp_f64(c.g, 1.0e-9, 1.0e9)
+        k: blood_dsp_core.math.clamp_f64(c.k, 0.0, 1.0e9)
+        m0: finite_clamp_f64(c.m0, 1.0e9)
+        m1: finite_clamp_f64(c.m1, 1.0e9)
+        m2: finite_clamp_f64(c.m2, 1.0e9)
+    }
+}
+
+/// Exact complex response `(re, im)` at `freq_hz`, clamped to 0 Hz to Nyquist. The trapezoidal SVF is
+/// the bilinear transform of its analog prototype, so this evaluates `H(s)` at `s = jW` with
+/// `W = tan(pi*f/fs) / g`; at Nyquist `W` is infinite and the response is `m0`.
+pub fn SvfCoeffs.response(c: SvfCoeffs, freq_hz: f64, sample_rate: f64) -> (f64, f64) {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let f = blood_dsp_core.math.clamp_f64(freq_hz, 0.0, 0.5 * sr)
+    if f >= 0.5 * sr { return (c.m0, 0.0) }
+    let w = std.f64.tan(PI_F64 * f / sr) / c.g
+    let re_d = 1.0 - w * w
+    let im_d = c.k * w
+    let re_n = c.m0 * re_d + c.m2
+    let im_n = w * (c.m0 * c.k + c.m1)
+    let den = re_d * re_d + im_d * im_d
+    // Only an undamped filter (k = 0) evaluated exactly on its pole gets here.
+    let inv = 1.0 / (if den > 1.0e-30 { den } else { 1.0e-30 })
+    ((re_n * re_d + im_n * im_d) * inv, (im_n * re_d - re_n * im_d) * inv)
+}
+
+/// Linear magnitude `|H|` at `freq_hz`; see `SvfCoeffs.response`.
+pub fn SvfCoeffs.magnitude(c: SvfCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let (re, im) = c.response(freq_hz, sample_rate)
+    std.f64.sqrt(re * re + im * im)
+}
+
+/// Phase in radians, wrapped to `[-pi, pi]`, at `freq_hz`; see `SvfCoeffs.response`.
+pub fn SvfCoeffs.phase(c: SvfCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+    let (re, im) = c.response(freq_hz, sample_rate)
+    std.f64.atan2(im, re)
+}
+
+/// The biquad with the same transfer function (exact for constant coefficients; under modulation the
+/// two structures differ). With `a0 = 1 + g*k + g^2`: `a1 = 2(g^2-1)/a0`, `a2 = (1-g*k+g^2)/a0`,
+/// `b0 = m0 + (m1*g + m2*g^2)/a0`, `b1 = m0*a1 + 2*m2*g^2/a0`, `b2 = m0*a2 + (m2*g^2 - m1*g)/a0`.
+pub fn SvfCoeffs.to_biquad(c: SvfCoeffs) -> blood_dsp_core.biquad.BiquadCoeffs {
+    let g2 = c.g * c.g
+    let inv = 1.0 / (1.0 + c.g * c.k + g2)
+    let a1 = 2.0 * (g2 - 1.0) * inv
+    let a2 = (1.0 - c.g * c.k + g2) * inv
+    blood_dsp_core.biquad.BiquadCoeffs {
+        b0: c.m0 + (c.m1 * c.g + c.m2 * g2) * inv
+        b1: c.m0 * a1 + 2.0 * c.m2 * g2 * inv
+        b2: c.m0 * a2 + (c.m2 * g2 - c.m1 * c.g) * inv
+        a1, a2
+    }
+}
+
+/// The SVF with the same transfer function, so that coefficients designed for a biquad (for example
+/// matched EQ designs) can run in the modulation-safe structure. With `p = 1 + a1 + a2`,
+/// `m = 1 - a1 + a2`, `r = sqrt(p*m)`: `g = sqrt(p/m)`, `k = 2(1-a2)/r`, and the mix comes from the
+/// high, band and low gains `(b0-b1+b2)/m`, `2(b0-b2)/r`, `(b0+b1+b2)/p`.
+///
+/// Every strictly stable biquad has an equivalent: complex poles give `k < 2`, and real poles inside
+/// the unit circle (including first-order sections) give `k >= 2`. Returns `.None` when a pole is on
+/// or outside the unit circle, where no `g > 0`, `k > 0` exists, and for non-finite coefficients.
+/// `p` loses digits as the poles approach `z = 1`: the relative error of `g` is about `1e-16 / p`,
+/// roughly 1e-10 at 20 Hz and 192 kHz.
+pub fn svf_from_biquad(q: blood_dsp_core.biquad.BiquadCoeffs) -> Option<SvfCoeffs> {
+    let sum = q.b0 + q.b1 + q.b2 + q.a1 + q.a2
+    if !std.f64.is_finite(sum) { return .None }
+    let p = 1.0 + q.a1 + q.a2
+    let m = 1.0 - q.a1 + q.a2
+    if !(p > 0.0) || !(m > 0.0) || !(q.a2 < 1.0) { return .None }
+    let r = std.f64.sqrt(p * m)
+    let k = 2.0 * (1.0 - q.a2) / r
+    let high = (q.b0 - q.b1 + q.b2) / m
+    let band = 2.0 * (q.b0 - q.b2) / r
+    let low = (q.b0 + q.b1 + q.b2) / p
+    .Some(SvfCoeffs { g: std.f64.sqrt(p / m), k, m0: high, m1: band - k * high, m2: low - high })
+}
+
+/// The parameters this filter is running, widened from its f32 fields.
+pub fn CytomicSvf.coeffs(f: CytomicSvf) -> SvfCoeffs {
+    SvfCoeffs {
+        g: f.g.to_f64(), k: f.k.to_f64()
+        m0: f.m0.to_f64(), m1: f.m1.to_f64(), m2: f.m2.to_f64()
+    }
+}
+
+/// Loads `g`, `k` and the mix directly and recomputes `a1..a3` in f64. Keeps the filter state, so it
+/// may be called every sample.
+pub fn CytomicSvf.set_coeffs(mut f: CytomicSvf, coeffs: SvfCoeffs) {
+    let c = coeffs.sanitized()
+    let a1 = 1.0 / (1.0 + c.g * (c.g + c.k))
+    let a2 = c.g * a1
+    f.g = c.g.to_f32()
+    f.k = c.k.to_f32()
+    f.a1 = a1.to_f32()
+    f.a2 = a2.to_f32()
+    f.a3 = (c.g * a2).to_f32()
+    f.m0 = c.m0.to_f32()
+    f.m1 = c.m1.to_f32()
+    f.m2 = c.m2.to_f32()
+}
+
+/// Runs the response of `q` in this filter. Returns false and changes nothing when `q` is not
+/// strictly stable (see `svf_from_biquad`).
+pub fn CytomicSvf.set_biquad(mut f: CytomicSvf, q: blood_dsp_core.biquad.BiquadCoeffs) -> bool {
+    if svf_from_biquad(q) is .Some(c) {
+        f.set_coeffs(c)
+        return true
+    }
+    false
+}
+
+/// Exact linear magnitude at `freq_hz` of the current settings, for response plots.
+pub fn CytomicSvf.magnitude_response(f: CytomicSvf, freq_hz: f64) -> f64 {
+    f.coeffs().magnitude(freq_hz, f.sample_rate)
+}
+
+/// Exact phase in radians (`[-pi, pi]`) at `freq_hz` of the current settings.
+pub fn CytomicSvf.phase_response(f: CytomicSvf, freq_hz: f64) -> f64 {
+    f.coeffs().phase(freq_hz, f.sample_rate)
+}
+
+/// Per-sample linear ramp of `g`, `k` and the mix. Any point between two valid settings is itself a
+/// valid stable SVF, so this is the safe way to smooth an SVF: compute a target once per block, then
+/// either call `tick_ramped` on the filter, or `next` once per sample and `set_coeffs` on every
+/// channel that shares the ramp. Costs one division per sample and filter while it moves.
+pub struct SvfRamp {
+    pub current: SvfCoeffs
+    pub step: SvfCoeffs
+    pub target: SvfCoeffs
+    pub remaining: u32
+}
+
+/// Ramp resting at `c`. The first `next` or `tick_ramped` delivers `c`.
+pub fn SvfRamp.new(c: SvfCoeffs) -> SvfRamp {
+    let s = c.sanitized()
+    SvfRamp {
+        current: s
+        step: SvfCoeffs { g: 0.0, k: 0.0, m0: 0.0, m1: 0.0, m2: 0.0 }
+        target: s
+        remaining: 1u32
+    }
+}
+
+/// Starts moving from the current value to `c`, reaching it exactly on the `samples`-th `next`. 0 and
+/// 1 both jump on the next sample. May be called while a ramp is running.
+pub fn SvfRamp.set_target(mut r: SvfRamp, c: SvfCoeffs, samples: u32) {
+    let n = if samples > 1u32 { samples } else { 1u32 }
+    let inv = 1.0 / n.to_f64()
+    let t = c.sanitized()
+    r.target = t
+    r.step = SvfCoeffs {
+        g: (t.g - r.current.g) * inv
+        k: (t.k - r.current.k) * inv
+        m0: (t.m0 - r.current.m0) * inv
+        m1: (t.m1 - r.current.m1) * inv
+        m2: (t.m2 - r.current.m2) * inv
+    }
+    r.remaining = n
+}
+
+/// True until the target has been delivered by `next`.
+pub fn SvfRamp.active(r: SvfRamp) -> bool {
+    r.remaining > 0u32
+}
+
+/// Advances one sample and returns the parameters to use for it (the target once finished).
+pub fn SvfRamp.next(mut r: SvfRamp) -> SvfCoeffs {
+    if r.remaining > 1u32 {
+        r.current.g = r.current.g + r.step.g
+        r.current.k = r.current.k + r.step.k
+        r.current.m0 = r.current.m0 + r.step.m0
+        r.current.m1 = r.current.m1 + r.step.m1
+        r.current.m2 = r.current.m2 + r.step.m2
+        r.remaining = r.remaining - 1u32
+    } else {
+        r.current = r.target
+        r.remaining = 0u32
+    }
+    r.current
+}
+
+/// One sample with coefficients taken from `ramp` while it is active.
+pub fn CytomicSvf.tick_ramped(mut f: CytomicSvf, mut ramp: SvfRamp, x: f32) -> f32 {
+    if ramp.active() { f.set_coeffs(ramp.next()) }
+    f.tick(x)
+}
+
+/// f64 SVF with all nine `SvfMode`s and the biquad mapping. The recurrence is the existing
+/// `cv.TptSvfState64` (band-pass solved first, as in `CytomicSvf`); this adds the output mix, modes,
+/// response and ramping on top of it.
+pub struct Svf64 {
+    pub sample_rate: f64
+    pub c: SvfCoeffs
+    pub core: blood_dsp_core.cv.TptSvfCoeffs64
+    pub state: blood_dsp_core.cv.TptSvfState64
+}
+
+/// Low-pass at 1 kHz, Q 0.7071. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn Svf64.new(sample_rate: f64) -> Svf64 {
+    let f = Svf64 {
+        sample_rate: if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+        c: SvfCoeffs { g: 1.0, k: 1.0, m0: 0.0, m1: 0.0, m2: 1.0 }
+        core: blood_dsp_core.cv.TptSvfCoeffs64 { g: 1.0, k: 1.0, a1: 0.0, a2: 0.0, a3: 0.0 }
+        state: blood_dsp_core.cv.TptSvfState64.new()
+    }
+    f.set_params(.LowPass, 1000.0, 0.7071, 0.0)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_params` afterwards.
+pub fn Svf64.prepare(mut f: Svf64, sample_rate: f64) {
+    f.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    f.reset()
+}
+
+pub fn Svf64.reset(mut f: Svf64) {
+    f.state.reset()
+}
+
+/// Parameters and ranges as in `SvfCoeffs.design`.
+pub fn Svf64.set_params(mut f: Svf64, mode: SvfMode, cutoff_hz: f64, q: f64, gain_db: f64) {
+    f.set_coeffs(SvfCoeffs.design(mode, cutoff_hz, q, gain_db, f.sample_rate))
+}
+
+/// Loads `g`, `k` and the mix directly. Keeps the filter state.
+pub fn Svf64.set_coeffs(mut f: Svf64, coeffs: SvfCoeffs) {
+    let c = coeffs.sanitized()
+    let a1 = 1.0 / (1.0 + c.g * (c.g + c.k))
+    let a2 = c.g * a1
+    f.c = c
+    f.core = blood_dsp_core.cv.TptSvfCoeffs64 { g: c.g, k: c.k, a1, a2, a3: c.g * a2 }
+}
+
+/// Runs the response of `q`. Returns false and changes nothing when `q` is not strictly stable.
+pub fn Svf64.set_biquad(mut f: Svf64, q: blood_dsp_core.biquad.BiquadCoeffs) -> bool {
+    if svf_from_biquad(q) is .Some(c) {
+        f.set_coeffs(c)
+        return true
+    }
+    false
+}
+
+/// Exact linear magnitude at `freq_hz` of the current settings.
+pub fn Svf64.magnitude_response(f: Svf64, freq_hz: f64) -> f64 {
+    f.c.magnitude(freq_hz, f.sample_rate)
+}
+
+/// Exact phase in radians (`[-pi, pi]`) at `freq_hz` of the current settings.
+pub fn Svf64.phase_response(f: Svf64, freq_hz: f64) -> f64 {
+    f.c.phase(freq_hz, f.sample_rate)
+}
+
+pub fn Svf64.tick(mut f: Svf64, x: f64) -> f64 {
+    let (lp, bp, _hp) = f.state.process(f.core, x)
+    f.c.m0 * x + f.c.m1 * bp + f.c.m2 * lp
+}
+
+/// One sample with coefficients taken from `ramp` while it is active.
+pub fn Svf64.tick_ramped(mut f: Svf64, mut ramp: SvfRamp, x: f64) -> f64 {
+    if ramp.active() { f.set_coeffs(ramp.next()) }
+    f.tick(x)
+}
+
+/// f32 SVF that solves for the high-pass first (Zavalishin, The Art of VA Filter Design, 4.1):
+/// `hp = (x - (k+g)*s1 - s2) * d`, `bp = g*hp + s1`, `lp = g*bp + s2`, `d = 1/(1 + k*g + g^2)`, each
+/// state advancing by twice its increment. Same filter as `CytomicSvf`, but no state is multiplied by
+/// a rounded coefficient close to 1, so it is more accurate in f32 when cutoff / sample rate is small
+/// (measured 21 dB at 20 Hz, 192 kHz, Q 0.7071). Prefer `CytomicSvf` close to Nyquist.
+pub struct SvfHpFirst {
+    pub sample_rate: f64
+    pub g: f32
+    pub k: f32
+    pub g1: f32
+    pub d: f32
+    pub m0: f32
+    pub m1: f32
+    pub m2: f32
+    pub s1: f32
+    pub s2: f32
+}
+
+/// Low-pass at 1 kHz, Q 0.7071. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn SvfHpFirst.new(sample_rate: f64) -> SvfHpFirst {
+    let f = SvfHpFirst {
+        sample_rate: if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+        g: 0.0f32, k: 1.0f32, g1: 1.0f32, d: 1.0f32
+        m0: 0.0f32, m1: 0.0f32, m2: 1.0f32
+        s1: 0.0f32, s2: 0.0f32
+    }
+    f.set_params(.LowPass, 1000.0, 0.7071, 0.0)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_params` afterwards.
+pub fn SvfHpFirst.prepare(mut f: SvfHpFirst, sample_rate: f64) {
+    f.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    f.reset()
+}
+
+pub fn SvfHpFirst.reset(mut f: SvfHpFirst) {
+    f.s1 = 0.0f32
+    f.s2 = 0.0f32
+}
+
+/// Parameters and ranges as in `SvfCoeffs.design`.
+pub fn SvfHpFirst.set_params(mut f: SvfHpFirst, mode: SvfMode, cutoff_hz: f64, q: f64, gain_db: f64) {
+    f.set_coeffs(SvfCoeffs.design(mode, cutoff_hz, q, gain_db, f.sample_rate))
+}
+
+/// Loads `g`, `k` and the mix directly. Keeps the filter state.
+pub fn SvfHpFirst.set_coeffs(mut f: SvfHpFirst, coeffs: SvfCoeffs) {
+    let c = coeffs.sanitized()
+    f.g = c.g.to_f32()
+    f.k = c.k.to_f32()
+    f.g1 = (c.k + c.g).to_f32()
+    f.d = (1.0 / (1.0 + c.g * (c.k + c.g))).to_f32()
+    f.m0 = c.m0.to_f32()
+    f.m1 = c.m1.to_f32()
+    f.m2 = c.m2.to_f32()
+}
+
+/// Runs the response of `q`. Returns false and changes nothing when `q` is not strictly stable.
+pub fn SvfHpFirst.set_biquad(mut f: SvfHpFirst, q: blood_dsp_core.biquad.BiquadCoeffs) -> bool {
+    if svf_from_biquad(q) is .Some(c) {
+        f.set_coeffs(c)
+        return true
+    }
+    false
+}
+
+/// The parameters this filter is running, widened from its f32 fields.
+pub fn SvfHpFirst.coeffs(f: SvfHpFirst) -> SvfCoeffs {
+    SvfCoeffs {
+        g: f.g.to_f64(), k: f.k.to_f64()
+        m0: f.m0.to_f64(), m1: f.m1.to_f64(), m2: f.m2.to_f64()
+    }
+}
+
+pub fn SvfHpFirst.tick(mut f: SvfHpFirst, x: f32) -> f32 {
+    let hp = (x - f.g1 * f.s1 - f.s2) * f.d
+    let v1 = f.g * hp
+    let bp = v1 + f.s1
+    let v2 = f.g * bp
+    let lp = v2 + f.s2
+    f.s1 = blood_dsp_core.math.flush_denormal_f32(bp + v1)
+    f.s2 = blood_dsp_core.math.flush_denormal_f32(lp + v2)
+    f.m0 * x + f.m1 * bp + f.m2 * lp
+}
+
+/// One sample with coefficients taken from `ramp` while it is active.
+pub fn SvfHpFirst.tick_ramped(mut f: SvfHpFirst, mut ramp: SvfRamp, x: f32) -> f32 {
+    if ramp.active() { f.set_coeffs(ramp.next()) }
+    f.tick(x)
+}
+
+/// f64 trapezoidal one-pole (Zavalishin 3.10): `v = (x - s) * G`, `lp = v + s`, `s = lp + v`, with
+/// `G = g/(1+g)` and `g = tan(pi*fc/fs)`. All outputs share one state; call one tick per sample. The
+/// low-pass is exactly -3.01 dB and -45 degrees at the cutoff. Safe to modulate every sample.
+@derive(Copy, Eq)
+pub struct TptOnePole {
+    pub sample_rate: f64
+    pub gain: f64
+    pub s: f64
+}
+
+/// Cutoff 1 kHz. Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn TptOnePole.new(sample_rate: f64) -> TptOnePole {
+    let f = TptOnePole {
+        sample_rate: if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+        gain: 0.0
+        s: 0.0
+    }
+    f.set_cutoff(1000.0)
+    f
+}
+
+/// Sets the sample rate and clears the state; call `set_cutoff` afterwards.
+pub fn TptOnePole.prepare(mut f: TptOnePole, sample_rate: f64) {
+    f.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    f.reset()
+}
+
+pub fn TptOnePole.reset(mut f: TptOnePole) {
+    f.s = 0.0
+}
+
+/// Cutoff in Hz, clamped to 0.1 Hz to `0.49 * sample_rate`.
+pub fn TptOnePole.set_cutoff(mut f: TptOnePole, cutoff_hz: f64) {
+    f.gain = tpt_gain(cutoff_hz, 0.1, f.sample_rate)
+}
+
+/// Instantaneous gain `G = g/(1+g)` of a trapezoidal one-pole, for a cutoff clamped to `min_hz` to
+/// `0.49 * sample_rate`. Always in (0, 1). Sample rates of 1000 Hz or less are replaced by 48 kHz.
+pub fn tpt_gain(cutoff_hz: f64, min_hz: f64, sample_rate: f64) -> f64 {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    let fc = blood_dsp_core.math.clamp_f64(cutoff_hz, min_hz, 0.49 * sr)
+    let g = std.f64.tan(PI_F64 * fc / sr)
+    g / (1.0 + g)
+}
+
+/// Low-pass output.
+pub fn TptOnePole.tick_lp(mut f: TptOnePole, x: f64) -> f64 {
+    let v = (x - f.s) * f.gain
+    let lp = v + f.s
+    f.s = blood_dsp_core.math.flush_denormal_f64(lp + v)
+    lp
+}
+
+/// High-pass output `x - lp`.
+pub fn TptOnePole.tick_hp(mut f: TptOnePole, x: f64) -> f64 {
+    x - f.tick_lp(x)
+}
+
+/// First-order all-pass output `lp - hp`: gain 1, phase 0 at DC, -90 degrees at the cutoff, -180
+/// degrees at Nyquist.
+pub fn TptOnePole.tick_ap(mut f: TptOnePole, x: f64) -> f64 {
+    2.0 * f.tick_lp(x) - x
+}
+
+/// All outputs of one sample as `(lp, hp, ap)`.
+pub fn TptOnePole.tick(mut f: TptOnePole, x: f64) -> (f64, f64, f64) {
+    let lp = f.tick_lp(x)
+    let hp = x - lp
+    (lp, hp, lp - hp)
 }

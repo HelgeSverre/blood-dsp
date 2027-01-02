@@ -1,0 +1,701 @@
+namespace blood_dsp_core.biquad_tests
+
+// Expected numbers: closed forms of the analog prototypes, plus reference coefficients and error
+// tables computed independently (stdlib Python) while the designs were researched.
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const Q_BW: f64 = 0.70710678118654752440
+priv const SR: f64 = 44100.0
+
+priv fn db(x: f64) -> f64 { 20.0 * std.f64.log10(x) }
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+priv fn log_hz(i: u32, n: u32, lo: f64, hi: f64) -> f64 {
+    lo * std.f64.pow(hi / lo, i.to_f64() / (n - 1u32).to_f64())
+}
+
+// Analog prototype (n0 + n1 s + n2 s^2)/(d0 + d1 s + d2 s^2), s normalised to the design frequency.
+@derive(Copy)
+priv struct Proto { n0: f64, n1: f64, n2: f64, d0: f64, d1: f64, d2: f64 }
+
+// Magnitude at s = jx.
+priv fn proto_mag(p: Proto, x: f64) -> f64 {
+    let nr = p.n0 - p.n2 * x * x
+    let ni = p.n1 * x
+    let dr = p.d0 - p.d2 * x * x
+    let di = p.d1 * x
+    std.f64.sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
+}
+
+priv fn proto_phase(p: Proto, x: f64) -> f64 {
+    std.f64.atan2(p.n1 * x, p.n0 - p.n2 * x * x) - std.f64.atan2(p.d1 * x, p.d0 - p.d2 * x * x)
+}
+
+priv fn bell_proto(q: f64, gain_db: f64) -> Proto {
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    Proto { n0: 1.0, n1: a / q, n2: 1.0, d0: 1.0, d1: 1.0 / (a * q), d2: 1.0 }
+}
+
+priv fn low_shelf_proto(q: f64, gain_db: f64) -> Proto {
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    let m = std.f64.sqrt(a) / q
+    Proto { n0: a * a, n1: a * m, n2: a, d0: 1.0, d1: m, d2: a }
+}
+
+priv fn high_shelf_proto(q: f64, gain_db: f64) -> Proto {
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    let m = std.f64.sqrt(a) / q
+    Proto { n0: a, n1: a * m, n2: a * a, d0: a, d1: m, d2: 1.0 }
+}
+
+// Direct complex evaluation of H(e^jw): (re, im).
+priv fn eval_h(c: blood_dsp_core.biquad.BiquadCoeffs, w: f64) -> (f64, f64) {
+    let c1 = std.f64.cos(w)
+    let s1 = std.f64.sin(w)
+    let c2 = std.f64.cos(2.0 * w)
+    let s2 = std.f64.sin(2.0 * w)
+    let nr = c.b0 + c.b1 * c1 + c.b2 * c2
+    let ni = -(c.b1 * s1 + c.b2 * s2)
+    let dr = 1.0 + c.a1 * c1 + c.a2 * c2
+    let di = -(c.a1 * s1 + c.a2 * s2)
+    let m = dr * dr + di * di
+    ((nr * dr + ni * di) / m, (ni * dr - nr * di) / m)
+}
+
+priv fn as_second_order(c: blood_dsp_core.biquad.FirstOrderCoeffs) -> blood_dsp_core.biquad.BiquadCoeffs {
+    blood_dsp_core.biquad.BiquadCoeffs { b0: c.b0, b1: c.b1, b2: 0.0, a1: c.a1, a2: 0.0 }
+}
+
+// Worst difference between a bilinear design and its prototype at the warped frequency.
+priv fn warp_error(c: blood_dsp_core.biquad.BiquadCoeffs, p: Proto, fc: f64) -> f64 {
+    let worst = 0.0
+    let i = 0u32
+    while i < 120u32 {
+        let f = log_hz(i, 120u32, 20.0, 21900.0)
+        let x = std.f64.tan(PI * f / SR) / std.f64.tan(PI * fc / SR)
+        let e = std.f64.abs(c.magnitude(f, SR) - proto_mag(p, x))
+        let ph = std.f64.abs(blood_dsp_core.biquad.wrap_phase(c.phase(f, SR) - proto_phase(p, x)))
+        // Phase is undefined at a null.
+        let pe = if proto_mag(p, x) > 1.0e-3 { ph } else { 0.0 }
+        worst = std.f64.max(worst, std.f64.max(e, pe))
+        i = i + 1u32
+    }
+    worst
+}
+
+// Largest |dB error| against the unwarped analog prototype, 20 Hz to 20 kHz, 401 log points,
+// where the prototype is above `floor_db`.
+priv fn analog_error(c: blood_dsp_core.biquad.BiquadCoeffs, p: Proto, fc: f64, floor_db: f64) -> f64 {
+    let worst = 0.0
+    let i = 0u32
+    while i < 401u32 {
+        let f = log_hz(i, 401u32, 20.0, 20000.0)
+        let want = db(proto_mag(p, f / fc))
+        if want > floor_db {
+            worst = std.f64.max(worst, std.f64.abs(c.magnitude_db(f, SR) - want))
+        }
+        i = i + 1u32
+    }
+    worst
+}
+
+// ============================================================================
+// Response formulas
+// ============================================================================
+
+test "biquad_response_formulas_match_complex_evaluation" {
+    let set: [blood_dsp_core.biquad.BiquadCoeffs; 8] = [
+        blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, 1000.0, Q_BW)
+        blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_peak(SR, 300.0, 12.0)
+        blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(SR, 7000.0, 2.0)
+        blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(SR, 4000.0, 1.3, -9.0)
+        blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, 12000.0, 3.0, 15.0)
+        blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(SR, 50.0, 0.3)
+        as_second_order(blood_dsp_core.biquad.FirstOrderCoeffs.high_shelf(SR, 2500.0, 8.0))
+        blood_dsp_core.biquad.BiquadCoeffs { b0: 0.3, b1: -0.9, b2: 1.7, a1: 0.4, a2: 0.35 }
+    ]
+    let k = 0u64
+    while k < 8u64 {
+        let c = set[k]
+        let i = 0u32
+        while i < 200u32 {
+            let f = log_hz(i, 200u32, 20.0, 22000.0)
+            let w = TAU * f / SR
+            let (re, im) = eval_h(c, w)
+            let mag = std.f64.sqrt(re * re + im * im)
+            assert near(c.magnitude(f, SR), mag, 1.0e-9 * (1.0 + mag))
+            assert near(c.magnitude_db(f, SR), db(mag), 1.0e-8)
+            let dp = blood_dsp_core.biquad.wrap_phase(c.phase(f, SR) - std.f64.atan2(im, re))
+            assert std.f64.abs(dp) < 1.0e-9
+            // Group delay against a central difference of the phase.
+            let h = 1.0e-3
+            let d = blood_dsp_core.biquad.wrap_phase(c.phase(f + h, SR) - c.phase(f - h, SR))
+            let gd = -d * SR / (TAU * 2.0 * h)
+            assert near(c.group_delay(f, SR), gd, 1.0e-4 + 1.0e-6 * std.f64.abs(gd))
+            i = i + 1u32
+        }
+        k = k + 1u64
+    }
+    let lp = blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, 1000.0, Q_BW)
+    assert near(lp.group_delay(0.0, SR), 9.9092, 1.0e-4)
+    assert near(lp.group_delay(1000.0, SR), 9.9596, 1.0e-4)
+}
+
+test "first_order_response_formulas_match_complex_evaluation" {
+    let set: [blood_dsp_core.biquad.FirstOrderCoeffs; 5] = [
+        blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(SR, 1000.0)
+        blood_dsp_core.biquad.FirstOrderCoeffs.highpass(SR, 90.0)
+        blood_dsp_core.biquad.FirstOrderCoeffs.allpass(SR, 3000.0)
+        blood_dsp_core.biquad.FirstOrderCoeffs.low_shelf(SR, 500.0, 11.0)
+        blood_dsp_core.biquad.FirstOrderCoeffs.matched_high_shelf(SR, 9000.0, -7.0)
+    ]
+    let k = 0u64
+    while k < 5u64 {
+        let c = set[k]
+        let c2 = as_second_order(c)
+        let i = 0u32
+        while i < 200u32 {
+            let f = log_hz(i, 200u32, 20.0, 22000.0)
+            let (re, im) = eval_h(c2, TAU * f / SR)
+            assert near(c.magnitude(f, SR), std.f64.sqrt(re * re + im * im), 1.0e-11)
+            let dp = blood_dsp_core.biquad.wrap_phase(c.phase(f, SR) - std.f64.atan2(im, re))
+            assert std.f64.abs(dp) < 1.0e-10
+            assert near(c.group_delay(f, SR), c2.group_delay(f, SR), 1.0e-7)
+            i = i + 1u32
+        }
+        k = k + 1u64
+    }
+    // Closed form of the first-order all-pass delay, fc = 1 kHz at 48 kHz.
+    let ap = blood_dsp_core.biquad.FirstOrderCoeffs.allpass(48000.0, 1000.0)
+    assert near(ap.group_delay(0.0, 48000.0), 15.2571, 1.0e-4)
+    assert near(ap.group_delay(1000.0, 48000.0), 7.6613, 1.0e-4)
+    assert near(ap.group_delay(10000.0, 48000.0), 0.1756, 1.0e-4)
+    let ap2 = blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(48000.0, 1000.0, 2.0)
+    assert near(ap2.group_delay(1000.0, 48000.0), 61.2904, 1.0e-4)
+}
+
+// Steady-state sine through the processor, correlated over whole periods: (gain, phase).
+priv fn measure_sine(mut f: blood_dsp_core.biquad.Biquad, hz: f64, sr: f64) -> (f64, f64) {
+    let w = TAU * hz / sr
+    let n = 0u32
+    let re = 0.0
+    let im = 0.0
+    while n < 96000u32 {
+        let y = f.process(std.f64.sin(w * n.to_f64()))
+        if n >= 48000u32 {
+            re = re + y * std.f64.sin(w * n.to_f64())
+            im = im + y * std.f64.cos(w * n.to_f64())
+        }
+        n = n + 1u32
+    }
+    (std.f64.sqrt(re * re + im * im) / 24000.0, std.f64.atan2(im, re))
+}
+
+test "processed_audio_matches_response_formulas" {
+    let sr = 48000.0
+    let set: [blood_dsp_core.biquad.BiquadCoeffs; 7] = [
+        blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 1000.0, 2.0)
+        blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(sr, 3000.0, 0.9, 9.0)
+        blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(sr, 600.0, 1.0)
+        blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(sr, 9000.0, 1.5)
+        blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 15000.0, 1.0, -12.0)
+        blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(sr, 800.0, 6.0)
+        as_second_order(blood_dsp_core.biquad.FirstOrderCoeffs.matched_lowpass(sr, 5000.0))
+    ]
+    // Whole number of periods in the 48000-sample window.
+    let hz: [f64; 5] = [50.0, 600.0, 1000.0, 9000.0, 17000.0]
+    let k = 0u64
+    while k < 7u64 {
+        let j = 0u64
+        while j < 5u64 {
+            let f = blood_dsp_core.biquad.Biquad.new(set[k])
+            let (g, ph) = measure_sine(mut f, hz[j], sr)
+            assert near(g, set[k].magnitude(hz[j], sr), 1.0e-9)
+            let dp = blood_dsp_core.biquad.wrap_phase(ph - set[k].phase(hz[j], sr))
+            assert std.f64.abs(dp) < 1.0e-7
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+
+    // The first-order processor equals the second-order one with b2 = a2 = 0; reset clears both.
+    let c1 = blood_dsp_core.biquad.FirstOrderCoeffs.low_shelf(sr, 700.0, -5.0)
+    let a = blood_dsp_core.biquad.FirstOrder.new(c1)
+    let b = blood_dsp_core.biquad.Biquad.new(as_second_order(c1))
+    let n = 0u32
+    while n < 500u32 {
+        let x = std.f64.sin(0.37 * (n * n % 91u32).to_f64())
+        assert near(a.process(x), b.process(x), 1.0e-13)
+        n = n + 1u32
+    }
+    a.reset()
+    b.reset()
+    assert a.process(0.0) == 0.0 && b.process(0.0) == 0.0
+    a.set_coeffs(blood_dsp_core.biquad.FirstOrderCoeffs.identity())
+    b.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.identity())
+    assert a.process(0.75) == 0.75 && b.process(0.75) == 0.75
+}
+
+// ============================================================================
+// RBJ cookbook
+// ============================================================================
+
+test "rbj_designs_equal_prototype_at_warped_frequency" {
+    let fcs: [f64; 4] = [30.0, 1000.0, 9000.0, 20000.0]
+    let qs: [f64; 3] = [0.5, 0.70710678118654752440, 6.0]
+    let i = 0u64
+    while i < 4u64 {
+        let fc = fcs[i]
+        let j = 0u64
+        while j < 3u64 {
+            let q = qs[j]
+            let d1 = 1.0 / q
+            let tol = 1.0e-7
+            let lp = Proto { n0: 1.0, n1: 0.0, n2: 0.0, d0: 1.0, d1: d1, d2: 1.0 }
+            assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, fc, q), lp, fc) < tol
+            let hp = Proto { n0: 0.0, n1: 0.0, n2: 1.0, d0: 1.0, d1: d1, d2: 1.0 }
+            assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(SR, fc, q), hp, fc) < tol
+            let bs = Proto { n0: 0.0, n1: 1.0, n2: 0.0, d0: 1.0, d1: d1, d2: 1.0 }
+            assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_skirt(SR, fc, q), bs, fc) < tol
+            let bp = Proto { n0: 0.0, n1: d1, n2: 0.0, d0: 1.0, d1: d1, d2: 1.0 }
+            assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_peak(SR, fc, q), bp, fc) < tol
+            let no = Proto { n0: 1.0, n1: 0.0, n2: 1.0, d0: 1.0, d1: d1, d2: 1.0 }
+            assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_notch(SR, fc, q), no, fc) < tol
+            let ap = Proto { n0: 1.0, n1: -d1, n2: 1.0, d0: 1.0, d1: d1, d2: 1.0 }
+            assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(SR, fc, q), ap, fc) < tol
+            let g: f64 = -18.0
+            while g <= 18.0 {
+                assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(SR, fc, q, g), bell_proto(q, g), fc) < tol
+                assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(SR, fc, q, g), low_shelf_proto(q, g), fc) < tol
+                assert warp_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(SR, fc, q, g), high_shelf_proto(q, g), fc) < tol
+                g = g + 9.0
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+test "rbj_landmark_gains_and_reference_coefficients" {
+    let ny = 0.5 * SR
+    let lp = blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, 1000.0, Q_BW)
+    assert near(lp.magnitude_db(1000.0, SR), -3.0103, 1.0e-5)
+    assert near(lp.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+    assert near(lp.phase(1000.0, SR), -0.5 * PI, 1.0e-10)
+    assert lp.magnitude(ny, SR) < 1.0e-15
+    assert near(lp.b0, 0.004603998475, 1.0e-12) && near(lp.b1, 0.009207996950, 1.0e-12)
+    assert near(lp.a1, -1.799096409485, 1.0e-12) && near(lp.a2, 0.817512403385, 1.0e-12)
+    assert near(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, 1000.0, 4.0).magnitude_db(1000.0, SR), 12.0412, 1.0e-5)
+
+    let hp = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(SR, 1000.0, Q_BW)
+    assert near(hp.magnitude_db(1000.0, SR), -3.0103, 1.0e-5)
+    assert near(hp.magnitude_db(ny, SR), 0.0, 1.0e-9)
+    assert hp.magnitude(0.0, SR) < 1.0e-12
+
+    assert near(blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_peak(SR, 1000.0, 2.0).magnitude_db(1000.0, SR), 0.0, 1.0e-9)
+    assert near(blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_skirt(SR, 1000.0, 2.0).magnitude_db(1000.0, SR), 6.0206, 1.0e-5)
+
+    let no = blood_dsp_core.biquad.BiquadCoeffs.rbj_notch(SR, 1000.0, 2.0)
+    assert no.magnitude(1000.0, SR) < 1.0e-12
+    assert near(no.magnitude_db(0.0, SR), 0.0, 1.0e-9) && near(no.magnitude_db(ny, SR), 0.0, 1.0e-9)
+
+    let ap = blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(SR, 1000.0, 3.0)
+    assert near(std.f64.abs(ap.phase(1000.0, SR)), PI, 1.0e-9)
+    let i = 0u32
+    while i < 200u32 {
+        assert near(ap.magnitude(log_hz(i, 200u32, 10.0, ny), SR), 1.0, 1.0e-12)
+        i = i + 1u32
+    }
+
+    let pk = blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(SR, 1000.0, 1.0, 12.0)
+    assert near(pk.magnitude_db(1000.0, SR), 12.0, 1.0e-9)
+    assert near(pk.magnitude_db(0.0, SR), 0.0, 1.0e-9) && near(pk.magnitude_db(ny, SR), 0.0, 1.0e-9)
+    // The report's reference uses G = 10^(12/20) too.
+    assert near(pk.b0, 1.102430321300, 1.0e-12) && near(pk.b2, 0.828849210749, 1.0e-12)
+    assert near(pk.a1, -1.911710789621, 1.0e-12) && near(pk.a2, 0.931279532049, 1.0e-12)
+
+    // Shelves: half the dB gain at fc for any slope.
+    let slopes: [f64; 3] = [1.0, 0.5, 0.25]
+    let k = 0u64
+    while k < 3u64 {
+        let q = blood_dsp_core.biquad.q_from_shelf_slope(slopes[k], 12.0)
+        let ls = blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(SR, 1000.0, q, 12.0)
+        let hs = blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(SR, 1000.0, q, 12.0)
+        assert near(ls.magnitude_db(0.0, SR), 12.0, 1.0e-8)
+        assert near(ls.magnitude_db(1000.0, SR), 6.0, 1.0e-9)
+        assert near(ls.magnitude_db(ny, SR), 0.0, 1.0e-9)
+        assert near(hs.magnitude_db(0.0, SR), 0.0, 1.0e-8)
+        assert near(hs.magnitude_db(1000.0, SR), 6.0, 1.0e-9)
+        assert near(hs.magnitude_db(ny, SR), 12.0, 1.0e-9)
+        k = k + 1u64
+    }
+}
+
+test "q_helpers" {
+    // S = 1 is Butterworth for any gain.
+    assert near(blood_dsp_core.biquad.q_from_shelf_slope(1.0, 3.0), Q_BW, 1.0e-12)
+    assert near(blood_dsp_core.biquad.q_from_shelf_slope(1.0, -24.0), Q_BW, 1.0e-12)
+    // A slope beyond the real range clamps instead of returning NaN.
+    assert blood_dsp_core.biquad.q_from_shelf_slope(10.0, 24.0) == 100.0
+    // Two octaves: 1/Q = 2*sinh(ln 2) = 1.5.
+    assert near(blood_dsp_core.biquad.q_from_bandwidth(2.0), 2.0 / 3.0, 1.0e-12)
+    // One octave RBJ bell: half-gain points at 706.9 Hz and 1413.5 Hz.
+    let q = blood_dsp_core.biquad.q_from_bandwidth_rbj(1.0, 1000.0, SR)
+    let pk = blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(SR, 1000.0, q, 12.0)
+    assert near(pk.magnitude_db(706.9, SR), 6.0, 2.0e-3)
+    assert near(pk.magnitude_db(1413.5, SR), 6.0, 2.0e-3)
+    // One octave matched bell follows the analog bandwidth.
+    let qa = blood_dsp_core.biquad.q_from_bandwidth(1.0)
+    let mb = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, 1000.0, qa, 12.0)
+    assert near(mb.magnitude_db(1000.0 * Q_BW, SR), 6.0, 5.0e-3)
+    assert near(mb.magnitude_db(1000.0 / Q_BW, SR), 6.0, 5.0e-3)
+}
+
+// ============================================================================
+// Matched designs
+// ============================================================================
+
+test "matched_bell_landmarks_and_error_bounds" {
+    let fcs: [f64; 5] = [1000.0, 5000.0, 10000.0, 15000.0, 18000.0]
+    // Measured worst errors 0.016 / 0.338 / 0.840 / 0.753 / 0.738 dB.
+    let bound: [f64; 5] = [0.02, 0.345, 0.845, 0.76, 0.745]
+    let p = bell_proto(1.0, 12.0)
+    let n = bell_proto(1.0, -12.0)
+    let k = 0u64
+    while k < 5u64 {
+        let fc = fcs[k]
+        let c = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, fc, 1.0, 12.0)
+        assert near(c.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+        assert near(c.magnitude_db(fc, SR), 12.0, 1.0e-9)
+        assert c.magnitude_db(fc * 0.999, SR) < 12.0 && c.magnitude_db(fc * 1.001, SR) < 12.0
+        let e = analog_error(c, p, fc, -200.0)
+        assert e < bound[k]
+        // The mirrored cut inherits the boost's error.
+        let cut = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, fc, 1.0, -12.0)
+        assert near(analog_error(cut, n, fc, -200.0), e, 1.0e-9)
+        if fc >= 10000.0 {
+            assert e < analog_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(SR, fc, 1.0, 12.0), p, fc, -200.0)
+        }
+        k = k + 1u64
+    }
+    let r = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, 10000.0, 1.0, 12.0)
+    assert near(r.b0, 2.031481500626, 1.0e-11) && near(r.b1, -0.883103360211, 1.0e-11)
+    assert near(r.b2, 0.074902573782, 1.0e-11) && near(r.a1, -0.266366162335, 1.0e-11)
+    assert near(r.a2, 0.489646876532, 1.0e-11)
+    assert near(r.magnitude_db(22050.0, SR), 4.6214, 1.0e-4)
+}
+
+test "matched_lowpass_highpass_bandpass_landmarks" {
+    let fcs: [f64; 7] = [100.0, 1000.0, 5000.0, 10000.0, 15000.0, 18000.0, 21000.0]
+    let qs: [f64; 5] = [0.5, 0.70710678118654752440, 1.0, 3.0, 10.0]
+    let i = 0u64
+    while i < 7u64 {
+        let j = 0u64
+        while j < 5u64 {
+            let fc = fcs[i]
+            let q = qs[j]
+            let lp = blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(SR, fc, q)
+            assert lp.b2 == 0.0
+            assert near(lp.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+            assert near(lp.magnitude_db(fc, SR), db(q), 1.0e-6)
+            let hp = blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(SR, fc, q)
+            assert near(hp.b0 + hp.b1 + hp.b2, 0.0, 1.0e-12)
+            assert near(hp.magnitude_db(fc, SR), db(q), 1.0e-6)
+            let bp = blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(SR, fc, q)
+            assert near(bp.b0 + bp.b1 + bp.b2, 0.0, 1.0e-12)
+            assert near(bp.magnitude_db(fc, SR), 0.0, 1.0e-6)
+            assert bp.magnitude(fc * 0.999, SR) < bp.magnitude(fc, SR)
+            assert bp.magnitude(fc * 1.001, SR) < bp.magnitude(fc, SR)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let a = blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(SR, 1000.0, Q_BW)
+    assert near(a.b0, 0.014474404493, 1.0e-11) && near(a.b1, 0.003879539597, 1.0e-11)
+    assert near(a.a1, -1.799156754192, 1.0e-11) && near(a.a2, 0.817510698282, 1.0e-11)
+    let b = blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(SR, 10000.0, Q_BW)
+    assert near(b.b0, 0.583172077219, 1.0e-11) && near(b.b1, 0.160173940303, 1.0e-11)
+}
+
+test "matched_lowpass_highpass_bandpass_error_bounds" {
+    let fcs: [f64; 5] = [1000.0, 5000.0, 10000.0, 15000.0, 18000.0]
+    // Research table, Q = 0.7071 (low-pass: whole range; the others: analog above -30 dB).
+    let lp_b: [f64; 5] = [1.75, 1.71, 1.525, 1.02, 0.48]
+    let hp_b: [f64; 5] = [0.001, 0.01, 0.1, 0.315, 0.68]
+    let bp_b: [f64; 5] = [1.455, 1.35, 0.98, 0.505, 1.10]
+    let d1 = 1.0 / Q_BW
+    let lp = Proto { n0: 1.0, n1: 0.0, n2: 0.0, d0: 1.0, d1: d1, d2: 1.0 }
+    let hp = Proto { n0: 0.0, n1: 0.0, n2: 1.0, d0: 1.0, d1: d1, d2: 1.0 }
+    let bp = Proto { n0: 0.0, n1: d1, n2: 0.0, d0: 1.0, d1: d1, d2: 1.0 }
+    let k = 0u64
+    while k < 5u64 {
+        let fc = fcs[k]
+        assert analog_error(blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(SR, fc, Q_BW), lp, fc, -200.0) < lp_b[k]
+        assert analog_error(blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(SR, fc, Q_BW), hp, fc, -30.0) < hp_b[k]
+        assert analog_error(blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(SR, fc, Q_BW), bp, fc, -30.0) < bp_b[k]
+        k = k + 1u64
+    }
+}
+
+test "matched_notch_null_and_error" {
+    let fcs: [f64; 4] = [50.0, 1000.0, 10000.0, 18000.0]
+    let k = 0u64
+    while k < 4u64 {
+        let c = blood_dsp_core.biquad.BiquadCoeffs.matched_notch(SR, fcs[k], 5.0)
+        assert c.magnitude(fcs[k], SR) < 1.0e-10
+        assert near(c.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+        assert c.is_stable()
+        k = k + 1u64
+    }
+    let p5 = Proto { n0: 1.0, n1: 0.0, n2: 1.0, d0: 1.0, d1: 0.2, d2: 1.0 }
+    assert analog_error(blood_dsp_core.biquad.BiquadCoeffs.matched_notch(SR, 10000.0, 5.0), p5, 10000.0, -60.0) < 0.04
+    assert analog_error(blood_dsp_core.biquad.BiquadCoeffs.matched_notch(SR, 18000.0, 5.0), p5, 18000.0, -60.0) < 0.42
+}
+
+test "matched_two_pole_shelves" {
+    let fcs: [f64; 5] = [1000.0, 5000.0, 10000.0, 15000.0, 18000.0]
+    // Measured 0.000 / 0.019 / 0.158 / 0.345 / 0.399 dB.
+    let bound: [f64; 5] = [0.001, 0.02, 0.16, 0.35, 0.40]
+    let k = 0u64
+    while k < 5u64 {
+        let fc = fcs[k]
+        let g: f64 = -12.0
+        while g <= 12.0 {
+            let hs = blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(SR, fc, g)
+            let ls = blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(SR, fc, g)
+            assert hs.is_stable() && ls.is_stable()
+            assert near(hs.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+            assert near(ls.magnitude_db(0.0, SR), g, 1.0e-9)
+            let hp = high_shelf_proto(Q_BW, g)
+            let eh = analog_error(hs, hp, fc, -200.0)
+            assert eh < bound[k]
+            assert analog_error(ls, low_shelf_proto(Q_BW, g), fc, -200.0) < bound[k]
+            assert eh < analog_error(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(SR, fc, Q_BW, g), hp, fc, -200.0)
+            g = g + 24.0
+        }
+        k = k + 1u64
+    }
+    // Reference coefficients from a direct transcription of the paper's pseudo-code.
+    let h = blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(SR, 10000.0, 12.0)
+    assert near(h.b0, 2.012691889935, 1.0e-10) && near(h.b1, -1.529485794502, 1.0e-10)
+    assert near(h.b2, 0.475657017542, 1.0e-10)
+    assert near(h.a1, -0.063149127507, 1.0e-10) && near(h.a2, 0.022012240482, 1.0e-10)
+    let l = blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(SR, 10000.0, 12.0)
+    assert near(l.b0, 1.977983677205, 1.0e-10) && near(l.b1, -0.124907943439, 1.0e-10)
+    assert near(l.b2, 0.043539852372, 1.0e-10)
+    assert near(l.a1, -0.759920483682, 1.0e-10) && near(l.a2, 0.236328779343, 1.0e-10)
+    // 0 dB is a clean pass-through and the design is well conditioned around it.
+    let z = blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(SR, 3000.0, 0.0)
+    let s = blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(SR, 20.0, 1.0e-7)
+    let i = 0u32
+    while i < 50u32 {
+        let f = log_hz(i, 50u32, 20.0, 20000.0)
+        assert near(z.magnitude(f, SR), 1.0, 1.0e-12)
+        assert std.f64.abs(s.magnitude_db(f, SR)) < 2.0e-7
+        i = i + 1u32
+    }
+}
+
+// ============================================================================
+// Mirrored cuts and stability
+// ============================================================================
+
+test "boost_then_cut_nulls_in_processed_audio" {
+    let fcs: [f64; 4] = [60.0, 1000.0, 10000.0, 18000.0]
+    let k = 0u64
+    while k < 4u64 {
+        let fc = fcs[k]
+        let kind = 0u32
+        while kind < 6u32 {
+            let pair: (blood_dsp_core.biquad.BiquadCoeffs, blood_dsp_core.biquad.BiquadCoeffs) = match kind {
+                0u32 => (blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, fc, 1.0, 12.0), blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, fc, 1.0, -12.0))
+                1u32 => (blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(SR, fc, 12.0), blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(SR, fc, -12.0))
+                2u32 => (blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(SR, fc, 12.0), blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(SR, fc, -12.0))
+                3u32 => (blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(SR, fc, 1.0, 12.0), blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(SR, fc, 1.0, -12.0))
+                4u32 => (
+                    as_second_order(blood_dsp_core.biquad.FirstOrderCoeffs.matched_high_shelf(SR, fc, 12.0)),
+                    as_second_order(blood_dsp_core.biquad.FirstOrderCoeffs.matched_high_shelf(SR, fc, -12.0)),
+                )
+                _ => (
+                    as_second_order(blood_dsp_core.biquad.FirstOrderCoeffs.matched_low_shelf(SR, fc, 12.0)),
+                    as_second_order(blood_dsp_core.biquad.FirstOrderCoeffs.matched_low_shelf(SR, fc, -12.0)),
+                )
+            }
+            let up = blood_dsp_core.biquad.Biquad.new(pair.0)
+            let down = blood_dsp_core.biquad.Biquad.new(pair.1)
+            let rng = 1u64
+            let worst = 0.0
+            let n = 0u32
+            while n < 8000u32 {
+                rng = (rng * 48271u64) % 2147483647u64
+                let x = rng.to_f64() / 1073741823.5 - 1.0
+                worst = std.f64.max(worst, std.f64.abs(down.process(up.process(x)) - x))
+                n = n + 1u32
+            }
+            assert worst < 1.0e-6 // -120 dB
+            kind = kind + 1u32
+        }
+        k = k + 1u64
+    }
+}
+
+priv fn finite_and_stable(c: blood_dsp_core.biquad.BiquadCoeffs) -> bool {
+    let s = c.b0 + c.b1 + c.b2
+    (s - s) == 0.0 && c.is_stable()
+}
+
+test "poles_inside_unit_circle_over_sweep" {
+    let srs: [f64; 4] = [44100.0, 48000.0, 96000.0, 192000.0]
+    let qs: [f64; 7] = [0.1, 0.5, 0.70710678118654752440, 2.0, 10.0, 40.0, 100.0]
+    let s = 0u64
+    while s < 4u64 {
+        let sr = srs[s]
+        let i = 0u32
+        while i < 24u32 {
+            let fc = log_hz(i, 24u32, 20.0, if sr < 48000.0 { 20000.0 } else { 0.46 * sr })
+            let j = 0u64
+            while j < 7u64 {
+                let q = qs[j]
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_skirt(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_bandpass_peak(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_notch(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_allpass(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(sr, fc, q))
+                assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_notch(sr, fc, q))
+                let g: f64 = -48.0
+                while g <= 48.0 {
+                    assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sr, fc, q, g))
+                    assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(sr, fc, q, g))
+                    assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(sr, fc, q, g))
+                    let b = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, fc, q, g)
+                    assert finite_and_stable(b) && b.is_minimum_phase()
+                    assert near(b.magnitude_db(fc, sr), g, 1.0e-3)
+                    let h = blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(sr, fc, g)
+                    let l = blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(sr, fc, g)
+                    assert finite_and_stable(h) && h.is_minimum_phase()
+                    assert finite_and_stable(l) && l.is_minimum_phase()
+                    assert near(l.magnitude_db(0.0, sr), g, 1.0e-3)
+                    assert blood_dsp_core.biquad.FirstOrderCoeffs.matched_high_shelf(sr, fc, g).is_stable()
+                    assert blood_dsp_core.biquad.FirstOrderCoeffs.matched_low_shelf(sr, fc, g).is_stable()
+                    g = g + 24.0
+                }
+                j = j + 1u64
+            }
+            assert blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(sr, fc).is_stable() && blood_dsp_core.biquad.FirstOrderCoeffs.highpass(sr, fc).is_stable()
+            assert blood_dsp_core.biquad.FirstOrderCoeffs.matched_lowpass(sr, fc).is_stable() && blood_dsp_core.biquad.FirstOrderCoeffs.matched_highpass(sr, fc).is_stable()
+            i = i + 1u32
+        }
+        s = s + 1u64
+    }
+}
+
+test "low_frequency_precision_and_hostile_inputs" {
+    let hi = 192000.0
+    let a = blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(hi, 20.0, Q_BW)
+    assert near(a.magnitude_db(0.0, hi), 0.0, 1.0e-3)
+    assert near(a.magnitude_db(20.0, hi), -3.0103, 1.0e-3)
+    assert near(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(hi, 20.0, Q_BW).magnitude_db(0.0, hi), 0.0, 1.0e-3)
+    assert near(blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(hi, 20.0, 12.0).magnitude_db(20.0, hi), 6.0, 1.0e-2)
+    // The square root the fit takes here goes negative through rounding.
+    assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(SR, 20.0, 100.0))
+
+    let nan = 0.0 / 0.0
+    let bad: [f64; 5] = [nan, -1.0, 0.0, 1.0e30, 24000.0]
+    let i = 0u64
+    while i < 5u64 {
+        let v = bad[i]
+        assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(v, v, v))
+        assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(48000.0, v, v))
+        assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(48000.0, v, v, v))
+        assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(48000.0, v, v))
+        assert finite_and_stable(blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(48000.0, v, -v))
+        assert blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(v, v).is_stable()
+        assert blood_dsp_core.biquad.FirstOrderCoeffs.matched_low_shelf(48000.0, v, v).is_stable()
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// First order
+// ============================================================================
+
+test "first_order_landmarks_and_warped_prototypes" {
+    let ny = 0.5 * SR
+    let fcs: [f64; 3] = [100.0, 3000.0, 15000.0]
+    let k = 0u64
+    while k < 3u64 {
+        let fc = fcs[k]
+        let lp = blood_dsp_core.biquad.FirstOrderCoeffs.lowpass(SR, fc)
+        let hp = blood_dsp_core.biquad.FirstOrderCoeffs.highpass(SR, fc)
+        assert near(lp.magnitude_db(fc, SR), -3.0103, 1.0e-5) && near(lp.magnitude(0.0, SR), 1.0, 1.0e-12)
+        assert near(hp.magnitude_db(fc, SR), -3.0103, 1.0e-5) && near(hp.magnitude(ny, SR), 1.0, 1.0e-12)
+        assert lp.magnitude(ny, SR) < 1.0e-15 && hp.magnitude(0.0, SR) < 1.0e-15
+        let ap = blood_dsp_core.biquad.FirstOrderCoeffs.allpass(SR, fc)
+        assert near(ap.phase(fc, SR), -0.5 * PI, 1.0e-10)
+        assert near(ap.phase(0.0, SR), 0.0, 1.0e-12)
+        let g: f64 = -12.0
+        while g <= 12.0 {
+            let ls = blood_dsp_core.biquad.FirstOrderCoeffs.low_shelf(SR, fc, g)
+            let hs = blood_dsp_core.biquad.FirstOrderCoeffs.high_shelf(SR, fc, g)
+            assert near(ls.magnitude_db(0.0, SR), g, 1.0e-9) && near(ls.magnitude_db(ny, SR), 0.0, 1.0e-9)
+            assert near(hs.magnitude_db(0.0, SR), 0.0, 1.0e-9) && near(hs.magnitude_db(ny, SR), g, 1.0e-9)
+            assert near(ls.magnitude_db(fc, SR), 0.5 * g, 1.0e-9)
+            assert near(hs.magnitude_db(fc, SR), 0.5 * g, 1.0e-9)
+            let a = std.f64.pow(10.0, g / 40.0)
+            let pl = Proto { n0: a, n1: 1.0, n2: 0.0, d0: 1.0 / a, d1: 1.0, d2: 0.0 }
+            let ph = Proto { n0: 1.0, n1: a, n2: 0.0, d0: 1.0, d1: 1.0 / a, d2: 0.0 }
+            assert warp_error(as_second_order(ls), pl, fc) < 1.0e-10
+            assert warp_error(as_second_order(hs), ph, fc) < 1.0e-10
+            g = g + 6.0
+        }
+        let i = 0u32
+        while i < 100u32 {
+            assert near(ap.magnitude(log_hz(i, 100u32, 20.0, ny), SR), 1.0, 1.0e-12)
+            i = i + 1u32
+        }
+        k = k + 1u64
+    }
+}
+
+test "matched_first_order_error_bounds" {
+    let fcs: [f64; 5] = [1000.0, 5000.0, 10000.0, 15000.0, 18000.0]
+    // Vicanek eq. 12, +12 dB: 0.013 / 0.162 / 0.284 / 0.312 / 0.307 dB.
+    let shelf_b: [f64; 5] = [0.014, 0.165, 0.285, 0.315, 0.31]
+    // Own one-pole fits: low-pass 1.448 / 1.347 / 1.052 / 0.607 / 0.268, high-pass
+    // 0.004 / 0.100 / 0.308 / 0.383 / 0.761 dB.
+    let lp_b: [f64; 5] = [1.45, 1.35, 1.055, 0.61, 0.27]
+    let hp_b: [f64; 5] = [0.005, 0.105, 0.31, 0.385, 0.765]
+    let lp = Proto { n0: 1.0, n1: 0.0, n2: 0.0, d0: 1.0, d1: 1.0, d2: 0.0 }
+    let hp = Proto { n0: 0.0, n1: 1.0, n2: 0.0, d0: 1.0, d1: 1.0, d2: 0.0 }
+    let k = 0u64
+    while k < 5u64 {
+        let fc = fcs[k]
+        let g: f64 = -12.0
+        while g <= 12.0 {
+            let a = std.f64.pow(10.0, g / 40.0)
+            let hs = blood_dsp_core.biquad.FirstOrderCoeffs.matched_high_shelf(SR, fc, g)
+            let ls = blood_dsp_core.biquad.FirstOrderCoeffs.matched_low_shelf(SR, fc, g)
+            let ph = Proto { n0: 1.0, n1: a, n2: 0.0, d0: 1.0, d1: 1.0 / a, d2: 0.0 }
+            let pl = Proto { n0: a, n1: 1.0, n2: 0.0, d0: 1.0 / a, d1: 1.0, d2: 0.0 }
+            assert near(hs.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+            assert near(ls.magnitude_db(0.0, SR), g, 1.0e-9)
+            assert analog_error(as_second_order(hs), ph, fc, -200.0) < shelf_b[k]
+            assert analog_error(as_second_order(ls), pl, fc, -200.0) < shelf_b[k]
+            g = g + 24.0
+        }
+        let l = blood_dsp_core.biquad.FirstOrderCoeffs.matched_lowpass(SR, fc)
+        let h = blood_dsp_core.biquad.FirstOrderCoeffs.matched_highpass(SR, fc)
+        assert near(l.magnitude_db(0.0, SR), 0.0, 1.0e-9)
+        assert near(l.magnitude_db(fc, SR), -3.0103, 1.0e-5)
+        assert near(h.magnitude_db(fc, SR), -3.0103, 1.0e-5)
+        assert analog_error(as_second_order(l), lp, fc, -200.0) < lp_b[k]
+        assert analog_error(as_second_order(h), hp, fc, -200.0) < hp_b[k]
+        k = k + 1u64
+    }
+}

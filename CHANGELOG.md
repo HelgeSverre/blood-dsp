@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Matched filter designs (`blood_dsp_core.biquad`):** f64 second- and first-order sections with cookbook and analog-matched designs, and exact magnitude, phase and group delay. A +12 dB bell stays within 0.84 dB of the analog curve up to 18 kHz at 44.1 kHz, where the cookbook design is up to 7.5 dB off.
+- **Filter cascades (`blood_dsp_core.cascade`):** Butterworth cuts from 6 to 96 dB/octave, high-order shelves, Linkwitz-Riley crossovers with a three-band split that sums flat, tilt, and pink or any other constant slope.
+- **State-variable filter:** exact response for drawing curves, per-sample coefficient ramps, an f64 version, a version that stays accurate at low cutoffs in f32, and conversion from any stable biquad. `VicanekBiquad` is unchanged and is a cookbook design; its documentation now says so.
+- **Analog-style filters (`blood_dsp_core.va_filters`):** zero-delay transistor ladder, diode ladder, Sallen-Key and SEM-style filters.
+- **Utility filters (`blood_dsp_core.utility_filters`):** DC blocker by cutoff, combs, fractional-delay reads, resonator, envelope follower, K-weighting, pink filters, slew limiter and medians.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
