@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Blood EQ opens in the web playground with a six-band preset. A playground card in `examples/examples.json` can name clicks to make when it opens (`open_clicks`); plugins in a host are unaffected.
+
 ## [0.3.0] - 2027-01-02
 
 ### Added
