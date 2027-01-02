@@ -1,0 +1,2643 @@
+namespace blood_dsp_core.sampler
+
+// Real-time-safe sampling, granular synthesis, pitch-shifting, and time-stretching primitives
+// (`caps: []`, zero heap allocations in per-sample / per-block RT paths):
+//   1. `linear struct SampleAsset` + `ReaperCap`-sealed reclamation & zero-alloc swap
+//   2. `SamplePlayMode`, `SampleInterp` (`Linear`, `Hermite4`, `Lagrange3`, `Sinc8`),
+//      `SamplePlayer` (`f64` playhead, pitch/MIDI, reverse, slice, click-free loop crossfade,
+//      attack/release micro-fade), and `SamplePlayerHolder` (`AssetPipeAudio<SampleAsset>`)
+//   3. `GrainWindow` (`Hann`, `Tukey`, `Gaussian`, `Triangle`) & `GrainEngine`
+//      (fixed 32-voice pool, both `SampleAsset` and live circular-buffer + freeze modes,
+//      seeded deterministic `XorShiftRng`, overlap energy normalization)
+//   4. `DelayPitchShifter` (dual-tap Hann-crossfaded stereo delay-line pitch shifter),
+//      `StftPitchShifter` (phase-vocoder with horizontal phase tracking & peak/identity phase
+//      locking built on `blood_dsp_core.spectral.StftProcessor`), and
+//      `TimeStretchBuffer` (WSOLA waveform-similarity overlap-add streaming & offline stretcher)
+
+pub const SAMPLE_DEFAULT_RATE: f64 = 48000.0
+pub const SAMPLE_DEFAULT_ROOT_MIDI: f64 = 60.0
+pub const GRAIN_MAX_VOICES: u64 = 32u64
+pub const DELAY_PITCH_MIN_WINDOW_MS: f64 = 15.0
+pub const DELAY_PITCH_MAX_WINDOW_MS: f64 = 80.0
+pub const STFT_PITCH_DEFAULT_FFT: u64 = 2048u64
+pub const STFT_PITCH_DEFAULT_HOP_DIV: u64 = 4u64
+pub const WSOLA_DEFAULT_WINDOW_MS: f64 = 30.0
+
+priv const PI_F64: f64 = 3.1415926535897932384626433832795
+priv const TAU_F64: f64 = 6.283185307179586476925286766559
+priv const SQRT2_F64: f64 = 1.4142135623730950488016887242097
+priv const MIN_SAMPLE_RATE: f64 = 1000.0
+priv const MAX_SAMPLE_RATE: f64 = 3072000.0
+priv const SINC8_KAISER_BETA: f64 = 4.5
+priv const SINC8_INV_I0_BETA: f64 = 0.05720172536028496 // 1 / I0(4.5), I0(4.5) = 17.4811718569...
+priv const GAUSS_SIGMA: f64 = 0.18
+priv const GAUSS_EDGE: f64 = 0.02110796285615014 // exp(-0.5 * (0.5 / 0.18)^2)
+priv const GAUSS_INV_RANGE: f64 = 1.0215631204610996 // 1 / (1 - GAUSS_EDGE)
+priv const RECORD_FREEZE_FADE_SEC: f64 = 0.005
+
+// ============================================================================
+// Internal Numeric & Safety Helpers
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn valid_rate(sr: f64) -> f64 {
+    if !is_finite_f64(sr) || !(sr > MIN_SAMPLE_RATE) {
+        return SAMPLE_DEFAULT_RATE
+    }
+    if sr > MAX_SAMPLE_RATE { MAX_SAMPLE_RATE } else { sr }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sanitize_f32(x: f32) -> f32 {
+    if !is_finite_f32(x) {
+        return 0.0f32
+    }
+    blood_dsp_core.math.flush_denormal_f32(x)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sanitize_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) {
+        return 0.0
+    }
+    blood_dsp_core.math.flush_denormal_f64(x)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn semitones_to_ratio(st: f64) -> f64 {
+    if !is_finite_f64(st) { return 1.0 }
+    let c = blood_dsp_core.math.clamp_f64(st, -96.0, 96.0)
+    std.f64.exp2(c / 12.0)
+}
+
+/// Wraps phase angle (radians) into `[-pi, pi]` in O(1), returning `0.0` for non-finite inputs.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wrap_phase_pi(p: f64) -> f64 {
+    if !is_finite_f64(p) { return 0.0 }
+    p - TAU_F64 * std.f64.round(p / TAU_F64)
+}
+
+/// Modified Bessel function of the first kind `I0(x)` accurate to `< 1e-11` for `|x| <= 5.5`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn bessel_i0_f64(x: f64) -> f64 {
+    let z = 0.25 * x * x
+    let sum = 1.0
+    let term = 1.0
+    let k = 1u32
+    while k <= 14u32 {
+        let kf = k.to_f64()
+        term = term * z / (kf * kf)
+        sum = sum + term
+        k = k + 1u32
+    }
+    sum
+}
+
+/// Clamps `idx` to `[0, len - 1]` and reads `buf[idx]` as `f64` (zero allocs).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_clamped_i64(buf: [f32], idx: i64, len_i: i64) -> f64 {
+    let c = if idx < 0i64 { 0i64 } else if idx >= len_i { len_i - 1i64 } else { idx }
+    buf[c.to_u64()].to_f64()
+}
+
+/// Wraps `idx` modulo `len_i` (`len_i > 0`) into `[0, len_i - 1]` and reads `buf[idx]` as `f64`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_wrapped_i64(buf: [f32], idx: i64, len_i: i64) -> f64 {
+    let r = idx % len_i
+    let w = if r < 0i64 { r + len_i } else { r }
+    buf[w.to_u64()].to_f64()
+}
+
+/// Wraps `pos` into `[0, len_f)`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wrap_pos_f64(pos: f64, len_f: f64) -> f64 {
+    if !is_finite_f64(pos) || !(len_f > 0.0) { return 0.0 }
+    let w = pos - len_f * std.f64.floor(pos / len_f)
+    if w >= len_f || w < 0.0 { 0.0 } else { w }
+}
+
+// ============================================================================
+// 1. SampleAsset (linear heap-owned stereo audio + ReaperCap reclamation)
+// ============================================================================
+
+/// Linear heap-owned stereo sample buffer with native sample rate, root MIDI pitch, and loop points.
+/// Statically un-droppable on the RT audio thread (`linear struct`); reclaim strictly off-thread
+/// via `reclaim_sample_asset(move a, cap)`.
+pub linear struct SampleAsset {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+    pub sample_rate: f64
+    pub root_midi: f64
+    pub loop_start: u64
+    pub loop_end: u64
+}
+
+/// Constructs an empty placeholder `SampleAsset` (zero frames; used to seed `AssetPipe` slots).
+pub fn SampleAsset.empty() -> SampleAsset {
+    SampleAsset {
+        left: Vec.new<f32>()
+        right: Vec.new<f32>()
+        sample_rate: SAMPLE_DEFAULT_RATE
+        root_midi: SAMPLE_DEFAULT_ROOT_MIDI
+        loop_start: 0u64
+        loop_end: 0u64
+    }
+}
+
+/// Constructs a stereo `SampleAsset` off-thread by duplicating a mono slice into left and right.
+pub fn SampleAsset.from_mono(samples: [f32], sr: f64, root_midi: f64) -> SampleAsset {
+    let n = samples.len()
+    let left = Vec.filled<f32>(n, 0.0f32)
+    let right = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        let v = sanitize_f32(samples[i])
+        left[i] = v
+        right[i] = v
+        i = i + 1u64
+    }
+    let root = if is_finite_f64(root_midi) {
+        blood_dsp_core.math.clamp_f64(root_midi, 0.0, 127.0)
+    } else {
+        SAMPLE_DEFAULT_ROOT_MIDI
+    }
+    SampleAsset {
+        left: move left
+        right: move right
+        sample_rate: valid_rate(sr)
+        root_midi: root
+        loop_start: 0u64
+        loop_end: n
+    }
+}
+
+/// Constructs a stereo `SampleAsset` off-thread from left/right slices (trimmed to shorter length).
+pub fn SampleAsset.from_stereo(left: [f32], right: [f32], sr: f64, root_midi: f64) -> SampleAsset {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let l_out = Vec.filled<f32>(n, 0.0f32)
+    let r_out = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < n {
+        l_out[i] = sanitize_f32(left[i])
+        r_out[i] = sanitize_f32(right[i])
+        i = i + 1u64
+    }
+    let root = if is_finite_f64(root_midi) {
+        blood_dsp_core.math.clamp_f64(root_midi, 0.0, 127.0)
+    } else {
+        SAMPLE_DEFAULT_ROOT_MIDI
+    }
+    SampleAsset {
+        left: move l_out
+        right: move r_out
+        sample_rate: valid_rate(sr)
+        root_midi: root
+        loop_start: 0u64
+        loop_end: n
+    }
+}
+
+/// Zero-copy off-thread constructor taking ownership of pre-filled left and right `Vec<f32>` buffers.
+pub fn SampleAsset.from_stereo_vecs(
+    move left: Vec<f32>,
+    move right: Vec<f32>,
+    sr: f64,
+    root_midi: f64,
+) -> SampleAsset {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let root = if is_finite_f64(root_midi) {
+        blood_dsp_core.math.clamp_f64(root_midi, 0.0, 127.0)
+    } else {
+        SAMPLE_DEFAULT_ROOT_MIDI
+    }
+    SampleAsset {
+        left: move left
+        right: move right
+        sample_rate: valid_rate(sr)
+        root_midi: root
+        loop_start: 0u64
+        loop_end: n
+    }
+}
+
+/// Decodes a WAV byte buffer off-thread via `blood_dsp_core.audiofile.decode_wav`, preserving the
+/// WAV's native sample rate (`SamplePlayer` handles `asset.sample_rate / host_sr` ratio cleanly).
+pub fn SampleAsset.from_wav_bytes(
+    bytes: [u8],
+    max_frames: u64,
+    root_midi: f64,
+) -> Option<SampleAsset> {
+    match blood_dsp_core.audiofile.decode_wav(bytes, max_frames) {
+        .None => .None
+        .Some(dec) => {
+            let blood_dsp_core.audiofile.StereoAudio { sample_rate, source_channels: _, left, right } = move dec
+            let n = if left.len() < right.len() { left.len() } else { right.len() }
+            let root = if is_finite_f64(root_midi) {
+                blood_dsp_core.math.clamp_f64(root_midi, 0.0, 127.0)
+            } else {
+                SAMPLE_DEFAULT_ROOT_MIDI
+            }
+            .Some(SampleAsset {
+                left: move left
+                right: move right
+                sample_rate: valid_rate(sample_rate)
+                root_midi: root
+                loop_start: 0u64
+                loop_end: n
+            })
+        }
+    }
+}
+
+/// Returns the number of stereo frames held in `a`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SampleAsset.frames(a: SampleAsset) -> u64 {
+    if a.left.len() < a.right.len() { a.left.len() } else { a.right.len() }
+}
+
+/// Sets the asset's default loop region `[start, end)`, safely clamped to `[0, frames]`.
+pub fn SampleAsset.set_loop(mut a: SampleAsset, start: u64, end: u64) {
+    let n = a.frames()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    a.loop_start = lo
+    a.loop_end = if hi >= lo { hi } else { lo }
+}
+
+/// Non-RT destructor sealed behind `blood_dsp_core.rt_sync.ReaperCap`.
+pub fn reclaim_sample_asset(move a: SampleAsset, cap: blood_dsp_core.rt_sync.ReaperCap) {
+    let _ = cap
+    let SampleAsset { left, right, sample_rate: _, root_midi: _, loop_start: _, loop_end: _ } = move a
+    let _ = move left
+    let _ = move right
+}
+
+/// RT-safe zero-allocation swap: replaces `cur` with `next` and returns the displaced `SampleAsset`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn swap_sample_assets(mut cur: SampleAsset, move next: SampleAsset) -> SampleAsset {
+    std.mem.replace(mut cur, move next)
+}
+
+/// Typed `std.hot.BoxKey` for `AssetPipe<SampleAsset>`.
+pub fn sample_asset_key() -> std.hot.BoxKey<SampleAsset> {
+    std.hot.box_key<SampleAsset>()
+}
+
+// ============================================================================
+// 2. Interpolation Kernels (`Linear`, `Hermite4`, `Lagrange3`, `Sinc8`)
+// ============================================================================
+
+/// Playback loop / termination behavior for `SamplePlayer`.
+@derive(Copy, Eq)
+pub enum SamplePlayMode {
+    OneShot
+    LoopForward
+    LoopPingPong
+}
+
+/// Fractional-index resampling kernel for `SamplePlayer` and `GrainEngine`.
+@derive(Copy, Eq)
+pub enum SampleInterp {
+    Linear
+    Hermite4
+    Lagrange3
+    Sinc8
+}
+
+/// 4-point cubic Lagrange interpolation through nodes `{-1, 0, 1, 2}` at `t in [0, 1]`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn lagrange3_f64(ym: f64, y0: f64, y1: f64, y2: f64, t: f64) -> f64 {
+    let tm1 = t - 1.0
+    let tm2 = t - 2.0
+    let tp1 = t + 1.0
+    let w_m1 = -t * tm1 * tm2 * (1.0 / 6.0)
+    let w_0  =  tp1 * tm1 * tm2 * 0.5
+    let w_1  = -tp1 * t * tm2 * 0.5
+    let w_2  =  tp1 * t * tm1 * (1.0 / 6.0)
+    w_m1 * ym + w_0 * y0 + w_1 * y1 + w_2 * y2
+}
+
+/// Evaluates an 8-tap Kaiser-windowed sinc (`beta = 4.5`, half-width 4 samples, DC-normalized)
+/// over samples `s[0..8]` representing indices `[i0-3, i0-2, i0-1, i0, i0+1, i0+2, i0+3, i0+4]`
+/// at fractional offset `t in [0, 1)`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sinc8_eval_8(
+    s_m3: f64, s_m2: f64, s_m1: f64, s_0: f64,
+    s_p1: f64, s_p2: f64, s_p3: f64, s_p4: f64,
+    t: f64,
+) -> f64 {
+    if t < 1.0e-12 { return s_0 }
+    if t > 1.0 - 1.0e-12 { return s_p1 }
+    let sin_pt = std.f64.sin(PI_F64 * t)
+    let inv_pi = 1.0 / PI_F64
+    let vals: [f64; 8] = [s_m3, s_m2, s_m1, s_0, s_p1, s_p2, s_p3, s_p4]
+    let acc = 0.0
+    let norm = 0.0
+    let idx = 0u64
+    while idx < 8u64 {
+        let k = idx.to_i64() - 3i64
+        let x = t - k.to_f64()
+        let u = x * 0.25
+        let arg = 1.0 - u * u
+        let win = if arg > 0.0 {
+            bessel_i0_f64(SINC8_KAISER_BETA * std.f64.sqrt(arg)) * SINC8_INV_I0_BETA
+        } else {
+            0.0
+        }
+        // sin(pi * (t - k)) = (-1)^k * sin(pi * t)
+        let sign = if (k & 1i64) == 0i64 { 1.0 } else { -1.0 }
+        let sinc_val = (sign * sin_pt * inv_pi) / x
+        let w = sinc_val * win
+        acc = acc + w * vals[idx]
+        norm = norm + w
+        idx = idx + 1u64
+    }
+    if std.f64.abs(norm) > 1.0e-12 { acc / norm } else { s_0 }
+}
+
+/// Interpolates a non-circular sample slice at fractional `f64` index `pos` (clamped at edges).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn interpolate_slice_f64(buf: [f32], pos: f64, mode: SampleInterp) -> f64 {
+    let n = buf.len()
+    if n == 0u64 || !is_finite_f64(pos) { return 0.0 }
+    if n == 1u64 { return buf[0].to_f64() }
+    let len_i = n.to_i64()
+    let max_pos = (n - 1u64).to_f64()
+    let p = blood_dsp_core.math.clamp_f64(pos, 0.0, max_pos)
+    let fl = std.f64.floor(p)
+    let i0 = fl.to_i64()
+    let t = p - fl
+    match mode {
+        .Linear => {
+            let y0 = read_clamped_i64(buf, i0, len_i)
+            let y1 = read_clamped_i64(buf, i0 + 1i64, len_i)
+            y0 + t * (y1 - y0)
+        }
+        .Hermite4 => {
+            let ym = read_clamped_i64(buf, i0 - 1i64, len_i)
+            let y0 = read_clamped_i64(buf, i0, len_i)
+            let y1 = read_clamped_i64(buf, i0 + 1i64, len_i)
+            let y2 = read_clamped_i64(buf, i0 + 2i64, len_i)
+            blood_dsp_core.cv.hermite4_f64(ym, y0, y1, y2, t)
+        }
+        .Lagrange3 => {
+            let ym = read_clamped_i64(buf, i0 - 1i64, len_i)
+            let y0 = read_clamped_i64(buf, i0, len_i)
+            let y1 = read_clamped_i64(buf, i0 + 1i64, len_i)
+            let y2 = read_clamped_i64(buf, i0 + 2i64, len_i)
+            lagrange3_f64(ym, y0, y1, y2, t)
+        }
+        .Sinc8 => {
+            let sm3 = read_clamped_i64(buf, i0 - 3i64, len_i)
+            let sm2 = read_clamped_i64(buf, i0 - 2i64, len_i)
+            let sm1 = read_clamped_i64(buf, i0 - 1i64, len_i)
+            let s0  = read_clamped_i64(buf, i0, len_i)
+            let sp1 = read_clamped_i64(buf, i0 + 1i64, len_i)
+            let sp2 = read_clamped_i64(buf, i0 + 2i64, len_i)
+            let sp3 = read_clamped_i64(buf, i0 + 3i64, len_i)
+            let sp4 = read_clamped_i64(buf, i0 + 4i64, len_i)
+            sinc8_eval_8(sm3, sm2, sm1, s0, sp1, sp2, sp3, sp4, t)
+        }
+    }
+}
+
+/// Convenience `f32` wrapper around `interpolate_slice_f64`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn interpolate_slice(buf: [f32], pos: f64, mode: SampleInterp) -> f32 {
+    sanitize_f32(interpolate_slice_f64(buf, pos, mode).to_f32())
+}
+
+/// Interpolates a circular buffer slice at fractional `f64` index `pos` (wrapped modulo `buf.len()`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn interpolate_circular_f64(buf: [f32], pos: f64, mode: SampleInterp) -> f64 {
+    let n = buf.len()
+    if n == 0u64 || !is_finite_f64(pos) { return 0.0 }
+    if n == 1u64 { return buf[0].to_f64() }
+    let len_f = n.to_f64()
+    let len_i = n.to_i64()
+    let p = wrap_pos_f64(pos, len_f)
+    let fl = std.f64.floor(p)
+    let i0 = fl.to_i64()
+    let t = p - fl
+    match mode {
+        .Linear => {
+            let y0 = read_wrapped_i64(buf, i0, len_i)
+            let y1 = read_wrapped_i64(buf, i0 + 1i64, len_i)
+            y0 + t * (y1 - y0)
+        }
+        .Hermite4 => {
+            let ym = read_wrapped_i64(buf, i0 - 1i64, len_i)
+            let y0 = read_wrapped_i64(buf, i0, len_i)
+            let y1 = read_wrapped_i64(buf, i0 + 1i64, len_i)
+            let y2 = read_wrapped_i64(buf, i0 + 2i64, len_i)
+            blood_dsp_core.cv.hermite4_f64(ym, y0, y1, y2, t)
+        }
+        .Lagrange3 => {
+            let ym = read_wrapped_i64(buf, i0 - 1i64, len_i)
+            let y0 = read_wrapped_i64(buf, i0, len_i)
+            let y1 = read_wrapped_i64(buf, i0 + 1i64, len_i)
+            let y2 = read_wrapped_i64(buf, i0 + 2i64, len_i)
+            lagrange3_f64(ym, y0, y1, y2, t)
+        }
+        .Sinc8 => {
+            let sm3 = read_wrapped_i64(buf, i0 - 3i64, len_i)
+            let sm2 = read_wrapped_i64(buf, i0 - 2i64, len_i)
+            let sm1 = read_wrapped_i64(buf, i0 - 1i64, len_i)
+            let s0  = read_wrapped_i64(buf, i0, len_i)
+            let sp1 = read_wrapped_i64(buf, i0 + 1i64, len_i)
+            let sp2 = read_wrapped_i64(buf, i0 + 2i64, len_i)
+            let sp3 = read_wrapped_i64(buf, i0 + 3i64, len_i)
+            let sp4 = read_wrapped_i64(buf, i0 + 4i64, len_i)
+            sinc8_eval_8(sm3, sm2, sm1, s0, sp1, sp2, sp3, sp4, t)
+        }
+    }
+}
+
+// ============================================================================
+// 2b. SamplePlayer & SamplePlayerHolder (AssetPipe lock-free off-thread swaps)
+// ============================================================================
+
+/// RT-safe stereo sample playback engine operating on borrowed `SampleAsset` buffers.
+/// Uses `f64` fractional frame position (never loses precision on long files), supports
+/// `OneShot` / `LoopForward` / `LoopPingPong`, 4 interpolation modes, slice bounds, reverse
+/// playback, click-free loop crossfade, and micro-fade attack/release envelope.
+@derive(Copy)
+pub struct SamplePlayer {
+    pub host_sample_rate: f64
+    pub mode: SamplePlayMode
+    pub interp: SampleInterp
+    pub playing: bool
+    pub releasing: bool
+    pub reverse: bool
+    pub position: f64
+    pub direction: f64
+    pub pitch_ratio: f64
+    pub velocity: f32
+    pub start_frame: u64
+    pub end_frame: u64
+    pub loop_start: u64
+    pub loop_end: u64
+    pub use_custom_loop: bool
+    pub loop_xfade_frames: u64
+    pub fade_ms: f64
+    pub env: f64
+    priv needs_seek: bool
+    priv override_asset_sr: f64
+}
+
+pub fn SamplePlayer.new(host_sr: f64) -> SamplePlayer {
+    SamplePlayer {
+        host_sample_rate: valid_rate(host_sr)
+        mode: .OneShot
+        interp: .Hermite4
+        playing: false
+        releasing: false
+        reverse: false
+        position: 0.0
+        direction: 1.0
+        pitch_ratio: 1.0
+        velocity: 1.0f32
+        start_frame: 0u64
+        end_frame: 0u64
+        loop_start: 0u64
+        loop_end: 0u64
+        use_custom_loop: false
+        loop_xfade_frames: 64u64
+        fade_ms: 2.0
+        env: 0.0
+        needs_seek: false
+        override_asset_sr: 0.0
+    }
+}
+
+pub fn SamplePlayer.set_sample_rate(mut p: SamplePlayer, host_sr: f64) {
+    p.host_sample_rate = valid_rate(host_sr)
+}
+
+pub fn SamplePlayer.set_mode(mut p: SamplePlayer, mode: SamplePlayMode) {
+    p.mode = mode
+}
+
+pub fn SamplePlayer.set_interp(mut p: SamplePlayer, interp: SampleInterp) {
+    p.interp = interp
+}
+
+pub fn SamplePlayer.set_pitch_ratio(mut p: SamplePlayer, ratio: f64) {
+    if is_finite_f64(ratio) && ratio > 0.0 {
+        p.pitch_ratio = blood_dsp_core.math.clamp_f64(ratio, 0.03125, 32.0)
+    } else {
+        p.pitch_ratio = 1.0
+    }
+    p.override_asset_sr = 0.0
+}
+
+pub fn SamplePlayer.set_pitch_semitones(mut p: SamplePlayer, semitones: f64) {
+    p.pitch_ratio = blood_dsp_core.math.clamp_f64(semitones_to_ratio(semitones), 0.03125, 32.0)
+    p.override_asset_sr = 0.0
+}
+
+pub fn SamplePlayer.set_reverse(mut p: SamplePlayer, reverse: bool) {
+    p.reverse = reverse
+    p.direction = if reverse { -1.0 } else { 1.0 }
+}
+
+/// Sets playback slice `[start_frame, end_frame)`. Pass `end_frame == 0` to play to end of asset.
+pub fn SamplePlayer.set_slice(mut p: SamplePlayer, start_frame: u64, end_frame: u64) {
+    p.start_frame = start_frame
+    p.end_frame = end_frame
+}
+
+/// Overrides the asset's loop region with `[loop_start, loop_end)` (clamped to active slice).
+pub fn SamplePlayer.set_loop_region(mut p: SamplePlayer, loop_start: u64, loop_end: u64) {
+    p.loop_start = loop_start
+    p.loop_end = loop_end
+    p.use_custom_loop = true
+}
+
+/// Reverts loop region selection back to the borrowed `SampleAsset`'s `loop_start..loop_end`.
+pub fn SamplePlayer.clear_custom_loop(mut p: SamplePlayer) {
+    p.use_custom_loop = false
+}
+
+pub fn SamplePlayer.set_loop_xfade_frames(mut p: SamplePlayer, frames: u64) {
+    p.loop_xfade_frames = frames
+}
+
+pub fn SamplePlayer.set_fade_ms(mut p: SamplePlayer, fade_ms: f64) {
+    p.fade_ms = if is_finite_f64(fade_ms) && fade_ms > 0.0 {
+        blood_dsp_core.math.clamp_f64(fade_ms, 0.0, 500.0)
+    } else {
+        0.0
+    }
+}
+
+/// Triggers playback from the slice start (or slice end when `reverse == true`).
+pub fn SamplePlayer.trigger(mut p: SamplePlayer, velocity: f32) {
+    let v = if is_finite_f32(velocity) {
+        blood_dsp_core.math.clamp_f32(velocity, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    p.velocity = v
+    p.playing = true
+    p.releasing = false
+    p.needs_seek = true
+    p.direction = if p.reverse { -1.0 } else { 1.0 }
+    p.env = if p.fade_ms > 0.0 { 0.0 } else { 1.0 }
+}
+
+/// Triggers playback tuned from a MIDI note relative to `asset_root`, adjusting for `asset_sr / host_sr`.
+pub fn SamplePlayer.trigger_midi(
+    mut p: SamplePlayer,
+    note: f64,
+    velocity: f32,
+    asset_root: f64,
+    asset_sr: f64,
+    host_sr: f64,
+) {
+    p.host_sample_rate = valid_rate(host_sr)
+    let n = if is_finite_f64(note) { note } else { SAMPLE_DEFAULT_ROOT_MIDI }
+    let r = if is_finite_f64(asset_root) { asset_root } else { SAMPLE_DEFAULT_ROOT_MIDI }
+    p.pitch_ratio = blood_dsp_core.math.clamp_f64(semitones_to_ratio(n - r), 0.03125, 32.0)
+    p.override_asset_sr = valid_rate(asset_sr)
+    p.trigger(velocity)
+}
+
+/// Starts click-free fade-out release over `fade_ms` (or stops immediately when `fade_ms == 0`).
+pub fn SamplePlayer.note_off(mut p: SamplePlayer) {
+    if !p.playing { return }
+    if !(p.fade_ms > 0.0) {
+        p.playing = false
+        p.releasing = false
+        p.env = 0.0
+    } else {
+        p.releasing = true
+    }
+}
+
+/// Alias for `note_off`.
+pub fn SamplePlayer.release(mut p: SamplePlayer) {
+    p.note_off()
+}
+
+/// Hard stop: immediately halts playback and resets envelope to 0.
+pub fn SamplePlayer.stop(mut p: SamplePlayer) {
+    p.playing = false
+    p.releasing = false
+    p.needs_seek = false
+    p.env = 0.0
+}
+
+/// Resets playback state to stopped at position 0 while preserving configuration parameters.
+pub fn SamplePlayer.reset(mut p: SamplePlayer) {
+    p.playing = false
+    p.releasing = false
+    p.needs_seek = false
+    p.position = 0.0
+    p.direction = if p.reverse { -1.0 } else { 1.0 }
+    p.env = 0.0
+    p.override_asset_sr = 0.0
+}
+
+/// Explicitly seeks playback position to a fractional frame index.
+pub fn SamplePlayer.seek_frame(mut p: SamplePlayer, frame: f64) {
+    if is_finite_f64(frame) && frame >= 0.0 {
+        p.position = frame
+        p.needs_seek = false
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayer.is_playing(p: SamplePlayer) -> bool {
+    p.playing
+}
+
+/// Computes the exact source-frame step per host sample (`pitch_ratio * asset_sr / host_sr`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayer.effective_step(p: SamplePlayer, asset: SampleAsset) -> f64 {
+    let asr = if p.override_asset_sr > 0.0 { p.override_asset_sr } else { valid_rate(asset.sample_rate) }
+    let hsr = valid_rate(p.host_sample_rate)
+    p.pitch_ratio * (asr / hsr)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn resolve_slice_bounds(p: SamplePlayer, total_frames: u64) -> (u64, u64) {
+    let lo = if p.start_frame < total_frames { p.start_frame } else { total_frames }
+    let raw_hi = if p.end_frame == 0u64 || p.end_frame > total_frames { total_frames } else { p.end_frame }
+    let hi = if raw_hi >= lo { raw_hi } else { lo }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn resolve_loop_bounds(p: SamplePlayer, asset: SampleAsset, sl_lo: u64, sl_hi: u64) -> (u64, u64) {
+    let raw_lo = if p.use_custom_loop { p.loop_start } else { asset.loop_start }
+    let raw_hi = if p.use_custom_loop { p.loop_end } else { asset.loop_end }
+    let lo = if raw_lo < sl_lo { sl_lo } else if raw_lo > sl_hi { sl_hi } else { raw_lo }
+    let hi_clamped = if raw_hi == 0u64 || raw_hi > sl_hi { sl_hi } else { raw_hi }
+    let hi = if hi_clamped > lo + 1u64 { hi_clamped } else { sl_hi }
+    if hi <= lo + 1u64 { (sl_lo, sl_hi) } else { (lo, hi) }
+}
+
+/// Processes one stereo sample by borrowing `asset` (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayer.process_with_asset(mut p: SamplePlayer, asset: SampleAsset) -> (f32, f32) {
+    if !p.playing { return (0.0f32, 0.0f32) }
+    let total = asset.frames()
+    if total == 0u64 {
+        p.playing = false
+        return (0.0f32, 0.0f32)
+    }
+
+    let (sl_lo, sl_hi) = resolve_slice_bounds(p, total)
+    if sl_hi <= sl_lo {
+        p.playing = false
+        return (0.0f32, 0.0f32)
+    }
+
+    let sl_lo_f = sl_lo.to_f64()
+    let sl_hi_f = sl_hi.to_f64()
+    let sl_last_f = (sl_hi - 1u64).to_f64()
+
+    if p.needs_seek {
+        p.position = if p.reverse { sl_last_f } else { sl_lo_f }
+        p.direction = if p.reverse { -1.0 } else { 1.0 }
+        p.needs_seek = false
+    }
+
+    let step = p.effective_step(asset)
+    if !(step > 0.0) || !is_finite_f64(step) {
+        return (0.0f32, 0.0f32)
+    }
+
+    let left_v = asset.left.view_of()
+    let right_v = asset.right.view_of()
+    let pos = p.position
+
+    // Evaluate stereo sample (with click-free raised-cosine loop crossfade when active)
+    let out_l = 0.0
+    let out_r = 0.0
+    let end_fade = 1.0
+
+    match p.mode {
+        .OneShot => {
+            if pos < sl_lo_f || pos >= sl_hi_f {
+                p.playing = false
+                return (0.0f32, 0.0f32)
+            }
+            out_l = interpolate_slice_f64(left_v, pos, p.interp)
+            out_r = interpolate_slice_f64(right_v, pos, p.interp)
+            if p.fade_ms > 0.0 {
+                let fade_samples = p.fade_ms * 0.001 * p.host_sample_rate
+                let slice_samples = (sl_hi_f - sl_lo_f) / step
+                let eff_fade = if fade_samples < 0.5 * slice_samples { fade_samples } else { 0.5 * slice_samples }
+                if eff_fade > 1.0 {
+                    let dist_frames = if p.direction >= 0.0 { sl_last_f - pos } else { pos - sl_lo_f }
+                    let rem_samples = dist_frames / step
+                    if rem_samples < eff_fade {
+                        end_fade = blood_dsp_core.math.clamp_f64(rem_samples / eff_fade, 0.0, 1.0)
+                    }
+                }
+            }
+        }
+        .LoopForward => {
+            let (lp_lo, lp_hi) = resolve_loop_bounds(p, asset, sl_lo, sl_hi)
+            let lp_len = lp_hi - lp_lo
+            let lp_lo_f = lp_lo.to_f64()
+            let lp_hi_f = lp_hi.to_f64()
+            let lp_len_f = lp_len.to_f64()
+            let max_xf = lp_len / 2u64
+            let xf = if p.loop_xfade_frames < max_xf { p.loop_xfade_frames } else { max_xf }
+            let xf_f = xf.to_f64()
+
+            let al = interpolate_slice_f64(left_v, pos, p.interp)
+            let ar = interpolate_slice_f64(right_v, pos, p.interp)
+
+            if xf > 0u64 && lp_len >= 4u64 {
+                if p.direction >= 0.0 && pos >= lp_hi_f - xf_f && pos < lp_hi_f {
+                    let alpha = blood_dsp_core.math.clamp_f64((pos - (lp_hi_f - xf_f)) / xf_f, 0.0, 1.0)
+                    let w = 0.5 * (1.0 - std.f64.cos(PI_F64 * alpha))
+                    let b_pos = if lp_lo >= xf {
+                        pos - lp_len_f
+                    } else {
+                        lp_lo_f + (pos - (lp_hi_f - xf_f))
+                    }
+                    let bl = interpolate_slice_f64(left_v, b_pos, p.interp)
+                    let br = interpolate_slice_f64(right_v, b_pos, p.interp)
+                    out_l = al * (1.0 - w) + bl * w
+                    out_r = ar * (1.0 - w) + br * w
+                } else if p.direction < 0.0 && pos >= lp_lo_f && pos < lp_lo_f + xf_f {
+                    let alpha = blood_dsp_core.math.clamp_f64(((lp_lo_f + xf_f) - pos) / xf_f, 0.0, 1.0)
+                    let w = 0.5 * (1.0 - std.f64.cos(PI_F64 * alpha))
+                    let b_pos = if lp_hi + xf <= total {
+                        pos + lp_len_f
+                    } else {
+                        lp_hi_f - ((lp_lo_f + xf_f) - pos)
+                    }
+                    let bl = interpolate_slice_f64(left_v, b_pos, p.interp)
+                    let br = interpolate_slice_f64(right_v, b_pos, p.interp)
+                    out_l = al * (1.0 - w) + bl * w
+                    out_r = ar * (1.0 - w) + br * w
+                } else {
+                    out_l = al
+                    out_r = ar
+                }
+            } else {
+                out_l = al
+                out_r = ar
+            }
+        }
+        .LoopPingPong => {
+            let (lp_lo, lp_hi) = resolve_loop_bounds(p, asset, sl_lo, sl_hi)
+            let lp_len = lp_hi - lp_lo
+            let lp_lo_f = lp_lo.to_f64()
+            let lp_last_f = (lp_hi - 1u64).to_f64()
+            let max_xf = lp_len / 4u64
+            let xf = if p.loop_xfade_frames < max_xf { p.loop_xfade_frames } else { max_xf }
+            let xf_f = xf.to_f64()
+
+            let al = interpolate_slice_f64(left_v, pos, p.interp)
+            let ar = interpolate_slice_f64(right_v, pos, p.interp)
+            if xf > 0u64 && lp_len >= 8u64 {
+                if p.direction >= 0.0 && pos > lp_last_f - xf_f && pos <= lp_last_f {
+                    let alpha = blood_dsp_core.math.clamp_f64((pos - (lp_last_f - xf_f)) / xf_f, 0.0, 1.0)
+                    let w = 0.5 * (1.0 - std.f64.cos(PI_F64 * alpha))
+                    let mirror_pos = lp_last_f - (lp_last_f - pos) * 0.5
+                    let bl = interpolate_slice_f64(left_v, mirror_pos, p.interp)
+                    let br = interpolate_slice_f64(right_v, mirror_pos, p.interp)
+                    out_l = al * (1.0 - w) + bl * w
+                    out_r = ar * (1.0 - w) + br * w
+                } else if p.direction < 0.0 && pos >= lp_lo_f && pos < lp_lo_f + xf_f {
+                    let alpha = blood_dsp_core.math.clamp_f64(((lp_lo_f + xf_f) - pos) / xf_f, 0.0, 1.0)
+                    let w = 0.5 * (1.0 - std.f64.cos(PI_F64 * alpha))
+                    let mirror_pos = lp_lo_f + (pos - lp_lo_f) * 0.5
+                    let bl = interpolate_slice_f64(left_v, mirror_pos, p.interp)
+                    let br = interpolate_slice_f64(right_v, mirror_pos, p.interp)
+                    out_l = al * (1.0 - w) + bl * w
+                    out_r = ar * (1.0 - w) + br * w
+                } else {
+                    out_l = al
+                    out_r = ar
+                }
+            } else {
+                out_l = al
+                out_r = ar
+            }
+        }
+    }
+
+    // Apply micro-fade attack/release envelope + velocity
+    let gain = p.env * end_fade * p.velocity.to_f64()
+    let final_l = sanitize_f32((out_l * gain).to_f32())
+    let final_r = sanitize_f32((out_r * gain).to_f32())
+
+    // Advance micro-fade envelope
+    if p.fade_ms > 0.0 {
+        let fade_samples = p.fade_ms * 0.001 * p.host_sample_rate
+        let env_step = if fade_samples > 1.0 { 1.0 / fade_samples } else { 1.0 }
+        if p.releasing {
+            p.env = p.env - env_step
+            if p.env <= 0.0 {
+                p.env = 0.0
+                p.playing = false
+                p.releasing = false
+                return (final_l, final_r)
+            }
+        } else if p.env < 1.0 {
+            p.env = p.env + env_step
+            if p.env > 1.0 { p.env = 1.0 }
+        }
+    } else if p.releasing {
+        p.env = 0.0
+        p.playing = false
+        p.releasing = false
+        return (final_l, final_r)
+    }
+
+    // Advance fractional f64 playhead according to play mode
+    let next_pos = pos + p.direction * step
+    match p.mode {
+        .OneShot => {
+            if p.direction >= 0.0 {
+                if next_pos >= sl_hi_f {
+                    p.position = sl_last_f
+                    p.playing = false
+                } else {
+                    p.position = next_pos
+                }
+            } else {
+                if next_pos < sl_lo_f {
+                    p.position = sl_lo_f
+                    p.playing = false
+                } else {
+                    p.position = next_pos
+                }
+            }
+        }
+        .LoopForward => {
+            let (lp_lo, lp_hi) = resolve_loop_bounds(p, asset, sl_lo, sl_hi)
+            let lp_len = lp_hi - lp_lo
+            let lp_lo_f = lp_lo.to_f64()
+            let lp_hi_f = lp_hi.to_f64()
+            let lp_len_f = lp_len.to_f64()
+            let max_xf = lp_len / 2u64
+            let xf = if p.loop_xfade_frames < max_xf { p.loop_xfade_frames } else { max_xf }
+            let xf_f = xf.to_f64()
+
+            if lp_len <= 1u64 {
+                p.position = lp_lo_f
+            } else if p.direction >= 0.0 {
+                if next_pos >= lp_hi_f {
+                    let period = if xf > 0u64 && lp_lo < xf { lp_len_f - xf_f } else { lp_len_f }
+                    let safe_period = if period > 1.0 { period } else { lp_len_f }
+                    let over = next_pos - lp_hi_f
+                    let wrap_base = if xf > 0u64 && lp_lo < xf { lp_lo_f + xf_f } else { lp_lo_f }
+                    let wrapped = wrap_base + (over - safe_period * std.f64.floor(over / safe_period))
+                    p.position = blood_dsp_core.math.clamp_f64(wrapped, lp_lo_f, lp_hi_f - 1.0e-9)
+                } else {
+                    p.position = next_pos
+                }
+            } else {
+                if next_pos < lp_lo_f {
+                    let period = if xf > 0u64 && lp_hi + xf > total { lp_len_f - xf_f } else { lp_len_f }
+                    let safe_period = if period > 1.0 { period } else { lp_len_f }
+                    let under = lp_lo_f - next_pos
+                    let wrap_top = if xf > 0u64 && lp_hi + xf > total { lp_hi_f - xf_f } else { lp_hi_f }
+                    let wrapped = wrap_top - (under - safe_period * std.f64.floor(under / safe_period))
+                    p.position = blood_dsp_core.math.clamp_f64(wrapped, lp_lo_f, lp_hi_f - 1.0e-9)
+                } else {
+                    p.position = next_pos
+                }
+            }
+        }
+        .LoopPingPong => {
+            let (lp_lo, lp_hi) = resolve_loop_bounds(p, asset, sl_lo, sl_hi)
+            let lp_lo_f = lp_lo.to_f64()
+            let lp_last_f = (lp_hi - 1u64).to_f64()
+            let span = lp_last_f - lp_lo_f
+            if !(span > 0.0) {
+                p.position = lp_lo_f
+            } else {
+                let cur = next_pos
+                let dir = p.direction
+                // Bounded reflection loop (handles even extreme playback ratios safely)
+                let iter = 0u32
+                while iter < 8u32 && (cur > lp_last_f || cur < lp_lo_f) {
+                    if cur > lp_last_f {
+                        cur = lp_last_f - (cur - lp_last_f)
+                        dir = -1.0
+                    } else if cur < lp_lo_f {
+                        cur = lp_lo_f + (lp_lo_f - cur)
+                        dir = 1.0
+                    }
+                    iter = iter + 1u32
+                }
+                p.position = blood_dsp_core.math.clamp_f64(cur, lp_lo_f, lp_last_f)
+                p.direction = dir
+            }
+        }
+    }
+
+    (final_l, final_r)
+}
+
+/// Processes a stereo block into `out_l` / `out_r` (overwriting outputs, zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayer.process_block_with_asset(
+    mut p: SamplePlayer,
+    asset: SampleAsset,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) {
+    let n = if out_l.len() < out_r.len() { out_l.len() } else { out_r.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = p.process_with_asset(asset)
+        out_l[i] = l
+        out_r[i] = r
+        i = i + 1u64
+    }
+}
+
+/// Linear RT wrapper owning two `SampleAsset` slots plus an optional `AssetPipeAudio<SampleAsset>`.
+/// Swaps incoming samples lock-free on the audio thread with zero heap allocations, applies an
+/// automatic raised-cosine crossfade from the outgoing asset to the incoming asset, and returns
+/// displaced assets strictly to the off-thread reaper (`ReaperCap`).
+pub linear struct SamplePlayerHolder {
+    pub player: SamplePlayer
+    pub fading_player: SamplePlayer
+    pub slot0: SampleAsset
+    pub slot1: SampleAsset
+    pub active_slot: u8
+    pub pipe: Option<blood_dsp_core.rt_sync.AssetPipeAudio<SampleAsset>>
+    pub key: std.hot.BoxKey<SampleAsset>
+    pub swap_fade_samples: u64
+    pub swap_fade_remaining: u64
+    pub swap_count: u64
+}
+
+pub fn SamplePlayerHolder.new_static(host_sr: f64, move initial_asset: SampleAsset) -> SamplePlayerHolder {
+    let pl = SamplePlayer.new(host_sr)
+    SamplePlayerHolder {
+        player: pl
+        fading_player: pl
+        slot0: move initial_asset
+        slot1: SampleAsset.empty()
+        active_slot: 0u8
+        pipe: .None
+        key: sample_asset_key()
+        swap_fade_samples: 64u64
+        swap_fade_remaining: 0u64
+        swap_count: 0u64
+    }
+}
+
+pub fn SamplePlayerHolder.new_with_pipe(
+    host_sr: f64,
+    move initial_asset: SampleAsset,
+    move pipe: blood_dsp_core.rt_sync.AssetPipeAudio<SampleAsset>,
+    key: std.hot.BoxKey<SampleAsset>,
+) -> SamplePlayerHolder {
+    let pl = SamplePlayer.new(host_sr)
+    SamplePlayerHolder {
+        player: pl
+        fading_player: pl
+        slot0: move initial_asset
+        slot1: SampleAsset.empty()
+        active_slot: 0u8
+        pipe: .Some(move pipe)
+        key
+        swap_fade_samples: 64u64
+        swap_fade_remaining: 0u64
+        swap_count: 0u64
+    }
+}
+
+/// Convenience factory creating a `(AssetPipeWorker<SampleAsset>, SamplePlayerHolder, BoxKey)` triple.
+pub fn sample_player_holder_pair(
+    host_sr: f64,
+    move initial_asset: SampleAsset,
+) -> (
+    blood_dsp_core.rt_sync.AssetPipeWorker<SampleAsset>,
+    SamplePlayerHolder,
+    std.hot.BoxKey<SampleAsset>,
+) {
+    let key = sample_asset_key()
+    let (worker, audio) = blood_dsp_core.rt_sync.asset_pipe_pair<SampleAsset>(
+        key,
+        { => SampleAsset.empty() },
+        { cap, move a => reclaim_sample_asset(move a, cap) },
+    )
+    let holder = SamplePlayerHolder.new_with_pipe(host_sr, move initial_asset, move audio, key)
+    (move worker, move holder, key)
+}
+
+pub fn SamplePlayerHolder.set_swap_fade_samples(mut h: SamplePlayerHolder, samples: u64) {
+    h.swap_fade_samples = if samples > 4096u64 { 4096u64 } else { samples }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayerHolder.active_frames(h: SamplePlayerHolder) -> u64 {
+    if h.active_slot == 0u8 { h.slot0.frames() } else { h.slot1.frames() }
+}
+
+pub fn SamplePlayerHolder.reset(mut h: SamplePlayerHolder) {
+    h.player.reset()
+    h.fading_player.reset()
+    h.swap_fade_remaining = 0u64
+}
+
+/// Polls the optional `AssetPipeAudio<SampleAsset>` on the RT thread without allocating or freeing.
+/// Adopts into the inactive slot (retiring the previous inactive slot to the reaper), flips
+/// `active_slot`, and arms a raised-cosine crossfade when playback was active.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn poll_holder_swap_rt(mut h: SamplePlayerHolder) -> bool {
+    if h.swap_fade_remaining > 0u64 {
+        return false
+    }
+    match h.pipe {
+        .None => false
+        .Some(pipe) => {
+            let swapped = if h.active_slot == 0u8 {
+                pipe.try_swap_rt(h.key, mut h.slot1)
+            } else {
+                pipe.try_swap_rt(h.key, mut h.slot0)
+            }
+            if swapped {
+                let was_playing = h.player.playing
+                h.fading_player = h.player
+                h.active_slot = if h.active_slot == 0u8 { 1u8 } else { 0u8 }
+                let new_frames = if h.active_slot == 0u8 { h.slot0.frames() } else { h.slot1.frames() }
+                if was_playing && new_frames > 0u64 {
+                    // Clamp playhead smoothly inside the incoming asset so playback continues seamlessly
+                    let max_p = (new_frames - 1u64).to_f64()
+                    if h.player.position > max_p {
+                        h.player.position = if h.player.reverse { max_p } else { 0.0 }
+                    }
+                    h.swap_fade_remaining = h.swap_fade_samples
+                } else {
+                    h.swap_fade_remaining = 0u64
+                }
+                h.swap_count = h.swap_count + 1u64
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Processes one stereo sample on the RT audio thread with automatic lock-free asset swap & fade.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayerHolder.process_sample_rt(mut h: SamplePlayerHolder) -> (f32, f32) {
+    let _ = poll_holder_swap_rt(mut h)
+    let (nl, nr) = if h.active_slot == 0u8 {
+        h.player.process_with_asset(h.slot0)
+    } else {
+        h.player.process_with_asset(h.slot1)
+    }
+    if h.swap_fade_remaining > 0u64 && h.swap_fade_samples > 0u64 {
+        let (ol, or_) = if h.active_slot == 0u8 {
+            h.fading_player.process_with_asset(h.slot1)
+        } else {
+            h.fading_player.process_with_asset(h.slot0)
+        }
+        let step_idx = h.swap_fade_samples - h.swap_fade_remaining
+        let t = (step_idx.to_f64() + 0.5) / h.swap_fade_samples.to_f64()
+        let w = (0.5 * (1.0 - std.f64.cos(PI_F64 * t))).to_f32()
+        let inv_w = 1.0f32 - w
+        h.swap_fade_remaining = h.swap_fade_remaining - 1u64
+        return (sanitize_f32(ol * inv_w + nl * w), sanitize_f32(or_ * inv_w + nr * w))
+    }
+    (nl, nr)
+}
+
+/// Processes a stereo block on the RT audio thread (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SamplePlayerHolder.process_block_rt(
+    mut h: SamplePlayerHolder,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) {
+    let n = if out_l.len() < out_r.len() { out_l.len() } else { out_r.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = h.process_sample_rt()
+        out_l[i] = l
+        out_r[i] = r
+        i = i + 1u64
+    }
+}
+
+/// Non-RT asset replacement; reclaims the displaced active asset via `ReaperCap`.
+pub fn SamplePlayerHolder.set_asset_off_rt(
+    mut h: SamplePlayerHolder,
+    move next_asset: SampleAsset,
+    cap: blood_dsp_core.rt_sync.ReaperCap,
+) {
+    let old = if h.active_slot == 0u8 {
+        swap_sample_assets(mut h.slot0, move next_asset)
+    } else {
+        swap_sample_assets(mut h.slot1, move next_asset)
+    }
+    reclaim_sample_asset(move old, cap)
+    h.swap_fade_remaining = 0u64
+}
+
+/// Non-RT teardown: closes the optional pipe and reclaims both owned `SampleAsset` slots.
+pub fn SamplePlayerHolder.destroy_off_rt(
+    move h: SamplePlayerHolder,
+    cap: blood_dsp_core.rt_sync.ReaperCap,
+) {
+    let SamplePlayerHolder {
+        player: _,
+        fading_player: _,
+        slot0,
+        slot1,
+        active_slot: _,
+        pipe,
+        key: _,
+        swap_fade_samples: _,
+        swap_fade_remaining: _,
+        swap_count: _,
+    } = move h
+    match move pipe {
+        .Some(ap) => ap.close_off_rt()
+        .None => {}
+    }
+    reclaim_sample_asset(move slot0, cap)
+    reclaim_sample_asset(move slot1, cap)
+}
+
+// ============================================================================
+// 3. GrainWindow & GrainEngine (32-Voice RT Granular Synthesizer / Processor)
+// ============================================================================
+
+/// Envelope window shape for granular synthesis.
+@derive(Copy, Eq)
+pub enum GrainWindow {
+    Hann
+    Tukey
+    Gaussian
+    Triangle
+}
+
+/// Evaluates `kind` at normalized grain phase `phase in [0.0, 1.0]` (0 at endpoints, 1 at center).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn grain_window_eval(kind: GrainWindow, phase: f64, tukey_alpha: f64) -> f64 {
+    if !is_finite_f64(phase) || phase <= 0.0 || phase >= 1.0 { return 0.0 }
+    match kind {
+        .Hann => 0.5 * (1.0 - std.f64.cos(TAU_F64 * phase))
+        .Tukey => {
+            let a = blood_dsp_core.math.clamp_f64(tukey_alpha, 0.05, 1.0)
+            let half = 0.5 * a
+            if phase < half {
+                0.5 * (1.0 - std.f64.cos(PI_F64 * phase / half))
+            } else if phase > 1.0 - half {
+                0.5 * (1.0 - std.f64.cos(PI_F64 * (1.0 - phase) / half))
+            } else {
+                1.0
+            }
+        }
+        .Gaussian => {
+            let d = (phase - 0.5) / GAUSS_SIGMA
+            let g = std.f64.exp(-0.5 * d * d)
+            blood_dsp_core.math.clamp_f64((g - GAUSS_EDGE) * GAUSS_INV_RANGE, 0.0, 1.0)
+        }
+        .Triangle => {
+            if phase < 0.5 { 2.0 * phase } else { 2.0 * (1.0 - phase) }
+        }
+    }
+}
+
+/// RT-safe 32-voice granular engine supporting BOTH static `SampleAsset` playback and live
+/// stereo circular-buffer capture with click-free freeze. Zero heap allocations in `process*`.
+pub struct GrainEngine {
+    pub sample_rate: f64
+    pub position: f64
+    pub grain_size_ms: f64
+    pub density_hz: f64
+    pub position_spray: f64
+    pub pitch_ratio: f64
+    pub pitch_semitones: f64
+    pub pitch_spray_st: f64
+    pub reverse_prob: f64
+    pub pan_spread: f64
+    pub window: GrainWindow
+    pub tukey_alpha: f64
+    pub mix: f64
+    pub freeze: bool
+    pub interp: SampleInterp
+    pub rng: blood_dsp_core.cv.XorShiftRng
+    priv seed: u64
+
+    // Live stereo circular capture buffer (pre-allocated in `prepare`)
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv write_pos: u64
+    priv record_gain: f64
+    priv record_step: f64
+
+    // Grain scheduler & overlap-energy smoother
+    priv spawn_countdown: f64
+    priv smooth_norm: f64
+    priv norm_alpha: f64
+
+    // Fixed-capacity 32-voice grain pool (zero RT allocations)
+    priv v_active: [bool; 32]
+    priv v_pos: [f64; 32]
+    priv v_inc: [f64; 32]
+    priv v_age: [u32; 32]
+    priv v_dur: [u32; 32]
+    priv v_inv_dur: [f64; 32]
+    priv v_gl: [f64; 32]
+    priv v_gr: [f64; 32]
+    priv v_win: [GrainWindow; 32]
+    priv v_tukey: [f64; 32]
+}
+
+pub fn GrainEngine.new(sr: f64, max_buf_seconds: f64) -> GrainEngine {
+    let g = GrainEngine {
+        sample_rate: valid_rate(sr)
+        position: 0.25
+        grain_size_ms: 80.0
+        density_hz: 16.0
+        position_spray: 0.0
+        pitch_ratio: 1.0
+        pitch_semitones: 0.0
+        pitch_spray_st: 0.0
+        reverse_prob: 0.0
+        pan_spread: 0.5
+        window: .Hann
+        tukey_alpha: 0.5
+        mix: 1.0
+        freeze: false
+        interp: .Hermite4
+        rng: blood_dsp_core.cv.XorShiftRng.new(1u64)
+        seed: 1u64
+        buf_l: Vec.new<f32>()
+        buf_r: Vec.new<f32>()
+        write_pos: 0u64
+        record_gain: 1.0
+        record_step: 1.0 / 240.0
+        spawn_countdown: 0.0
+        smooth_norm: 1.0
+        norm_alpha: 0.01
+        v_active: [false; 32]
+        v_pos: [0.0; 32]
+        v_inc: [1.0; 32]
+        v_age: [0u32; 32]
+        v_dur: [64u32; 32]
+        v_inv_dur: [1.0 / 64.0; 32]
+        v_gl: [1.0; 32]
+        v_gr: [1.0; 32]
+        v_win: [.Hann; 32]
+        v_tukey: [0.5; 32]
+    }
+    g.prepare(sr, max_buf_seconds)
+    g
+}
+
+/// Allocates the live stereo circular capture buffer off-RT for `max_buf_seconds` at `sr`.
+pub fn GrainEngine.prepare(mut g: GrainEngine, sr: f64, max_buf_seconds: f64) {
+    let fs = valid_rate(sr)
+    let secs = if is_finite_f64(max_buf_seconds) && max_buf_seconds > 0.05 {
+        blood_dsp_core.math.clamp_f64(max_buf_seconds, 0.05, 30.0)
+    } else {
+        2.0
+    }
+    let cap = std.f64.ceil(fs * secs).to_u64() + 16u64
+    g.sample_rate = fs
+    g.buf_l = Vec.filled<f32>(cap, 0.0f32)
+    g.buf_r = Vec.filled<f32>(cap, 0.0f32)
+    let fade_samples = RECORD_FREEZE_FADE_SEC * fs
+    g.record_step = if fade_samples > 1.0 { 1.0 / fade_samples } else { 1.0 }
+    g.norm_alpha = blood_dsp_core.cv.one_pole_alpha(5.0, fs)
+    g.reset()
+}
+
+/// Clears live buffer, silences all 32 grain voices, and restores deterministic RNG seed.
+pub fn GrainEngine.reset(mut g: GrainEngine) {
+    let i = 0u64
+    let n = g.buf_l.len()
+    while i < n {
+        g.buf_l[i] = 0.0f32
+        g.buf_r[i] = 0.0f32
+        i = i + 1u64
+    }
+    let v = 0u64
+    while v < GRAIN_MAX_VOICES {
+        g.v_active[v] = false
+        g.v_age[v] = 0u32
+        v = v + 1u64
+    }
+    g.write_pos = 0u64
+    g.record_gain = if g.freeze { 0.0 } else { 1.0 }
+    g.spawn_countdown = 0.0
+    g.smooth_norm = 1.0
+    g.rng = blood_dsp_core.cv.XorShiftRng.new(g.seed)
+}
+
+pub fn GrainEngine.set_seed(mut g: GrainEngine, seed: u64) {
+    g.seed = seed
+    g.rng = blood_dsp_core.cv.XorShiftRng.new(seed)
+}
+
+pub fn GrainEngine.set_position(mut g: GrainEngine, pos: f64) {
+    g.position = blood_dsp_core.math.clamp_f64(pos, 0.0, 1.0)
+}
+
+pub fn GrainEngine.set_grain_size_ms(mut g: GrainEngine, ms: f64) {
+    g.grain_size_ms = blood_dsp_core.math.clamp_f64(ms, 10.0, 500.0)
+}
+
+pub fn GrainEngine.set_density_hz(mut g: GrainEngine, hz: f64) {
+    g.density_hz = blood_dsp_core.math.clamp_f64(hz, 1.0, 100.0)
+}
+
+pub fn GrainEngine.set_position_spray(mut g: GrainEngine, spray: f64) {
+    g.position_spray = blood_dsp_core.math.clamp_f64(spray, 0.0, 1.0)
+}
+
+pub fn GrainEngine.set_pitch_ratio(mut g: GrainEngine, ratio: f64) {
+    let r = if is_finite_f64(ratio) && ratio > 0.0 {
+        blood_dsp_core.math.clamp_f64(ratio, 0.25, 4.0)
+    } else {
+        1.0
+    }
+    g.pitch_ratio = r
+    g.pitch_semitones = 12.0 * std.f64.log2(r)
+}
+
+pub fn GrainEngine.set_pitch_semitones(mut g: GrainEngine, semitones: f64) {
+    let st = if is_finite_f64(semitones) {
+        blood_dsp_core.math.clamp_f64(semitones, -24.0, 24.0)
+    } else {
+        0.0
+    }
+    g.pitch_semitones = st
+    g.pitch_ratio = semitones_to_ratio(st)
+}
+
+pub fn GrainEngine.set_pitch_spray_st(mut g: GrainEngine, spray_st: f64) {
+    g.pitch_spray_st = blood_dsp_core.math.clamp_f64(spray_st, 0.0, 12.0)
+}
+
+pub fn GrainEngine.set_reverse_prob(mut g: GrainEngine, prob: f64) {
+    g.reverse_prob = blood_dsp_core.math.clamp_f64(prob, 0.0, 1.0)
+}
+
+pub fn GrainEngine.set_pan_spread(mut g: GrainEngine, spread: f64) {
+    g.pan_spread = blood_dsp_core.math.clamp_f64(spread, 0.0, 1.0)
+}
+
+pub fn GrainEngine.set_window(mut g: GrainEngine, window: GrainWindow) {
+    g.window = window
+}
+
+pub fn GrainEngine.set_tukey_alpha(mut g: GrainEngine, alpha: f64) {
+    g.tukey_alpha = blood_dsp_core.math.clamp_f64(alpha, 0.05, 1.0)
+}
+
+pub fn GrainEngine.set_mix(mut g: GrainEngine, mix: f64) {
+    g.mix = blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0)
+}
+
+pub fn GrainEngine.set_freeze(mut g: GrainEngine, freeze: bool) {
+    g.freeze = freeze
+}
+
+pub fn GrainEngine.set_interp(mut g: GrainEngine, interp: SampleInterp) {
+    g.interp = interp
+}
+
+/// Returns the number of currently active grain voices (`0..=32`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GrainEngine.active_grains(g: GrainEngine) -> u32 {
+    let count = 0u32
+    let v = 0u64
+    while v < GRAIN_MAX_VOICES {
+        if g.v_active[v] { count = count + 1u32 }
+        v = v + 1u64
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn find_free_grain_slot(g: GrainEngine) -> u64 {
+    let v = 0u64
+    while v < GRAIN_MAX_VOICES {
+        if !g.v_active[v] { return v }
+        v = v + 1u64
+    }
+    GRAIN_MAX_VOICES
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn compute_grain_overlap_norm(mut g: GrainEngine, sum_w: f64) -> f64 {
+    let exp_ov = g.density_hz * (g.grain_size_ms * 0.001)
+    let cap_ov = GRAIN_MAX_VOICES.to_f64()
+    let eff_ov = if exp_ov < 1.0 { 1.0 } else if exp_ov > cap_ov { cap_ov } else { exp_ov }
+    let rms_norm = 1.0 / std.f64.sqrt(eff_ov)
+    // Smoothly cap coherent pile-up when many windows sum in phase
+    let peak_cap = if sum_w > 1.0 { 1.25 / sum_w } else { 1.0 }
+    let target = if rms_norm < peak_cap { rms_norm } else { peak_cap }
+    // Fast attack on downward gain reduction so sudden density spikes stay bounded
+    let alpha = if target < g.smooth_norm { 0.25 } else { g.norm_alpha }
+    g.smooth_norm = sanitize_f64(g.smooth_norm + alpha * (target - g.smooth_norm))
+    g.smooth_norm
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn spawn_grain_common(
+    mut g: GrainEngine,
+    slot: u64,
+    start_pos: f64,
+    inc: f64,
+    dur_samples: u32,
+) {
+    let pan_off = if g.pan_spread > 0.0 {
+        g.pan_spread * g.rng.next_f64_bipolar()
+    } else {
+        0.0
+    }
+    let pan = blood_dsp_core.math.clamp_f64(0.5 + 0.5 * pan_off, 0.0, 1.0)
+    let ang = 0.5 * PI_F64 * pan
+    g.v_active[slot] = true
+    g.v_pos[slot] = start_pos
+    g.v_inc[slot] = inc
+    g.v_age[slot] = 0u32
+    g.v_dur[slot] = dur_samples
+    g.v_inv_dur[slot] = if dur_samples > 1u32 { 1.0 / (dur_samples - 1u32).to_f64() } else { 1.0 }
+    // Constant-power stereo pan normalized so center (pan = 0.5) has gl = gr = 1.0
+    g.v_gl[slot] = std.f64.cos(ang) * SQRT2_F64
+    g.v_gr[slot] = std.f64.sin(ang) * SQRT2_F64
+    g.v_win[slot] = g.window
+    g.v_tukey[slot] = g.tukey_alpha
+}
+
+/// Processes one stereo sample in static `SampleAsset` granular mode (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GrainEngine.process_asset(mut g: GrainEngine, asset: SampleAsset) -> (f32, f32) {
+    let frames = asset.frames()
+    if frames == 0u64 { return (0.0f32, 0.0f32) }
+    let frames_f = frames.to_f64()
+    let sr = g.sample_rate
+    let sr_ratio = valid_rate(asset.sample_rate) / sr
+
+    // 1. Scheduler
+    g.spawn_countdown = g.spawn_countdown - 1.0
+    if g.spawn_countdown <= 0.0 {
+        let interval = sr / g.density_hz
+        g.spawn_countdown = g.spawn_countdown + (if interval > 1.0 { interval } else { 1.0 })
+        let slot = find_free_grain_slot(g)
+        if slot < GRAIN_MAX_VOICES {
+            let dur_f = std.f64.round(g.grain_size_ms * 0.001 * sr)
+            let dur = if dur_f < 16.0 { 16u32 } else { dur_f.to_u32() }
+            let rate = if g.pitch_spray_st > 0.0 {
+                let st = g.pitch_semitones + g.rng.next_f64_bipolar() * g.pitch_spray_st
+                semitones_to_ratio(blood_dsp_core.math.clamp_f64(st, -36.0, 36.0))
+            } else {
+                g.pitch_ratio
+            }
+            let eff_rate = rate * sr_ratio
+            let is_rev = g.reverse_prob > 0.0 && (g.reverse_prob >= 1.0 || g.rng.next_f64_unit() < g.reverse_prob)
+            let jitter = if g.position_spray > 0.0 {
+                0.5 * g.position_spray * g.rng.next_f64_bipolar()
+            } else {
+                0.0
+            }
+            let norm_p = blood_dsp_core.math.clamp_f64(g.position + jitter, 0.0, 1.0)
+            let travel = dur.to_f64() * eff_rate
+            let start = if frames_f > travel + 1.0 {
+                if is_rev {
+                    travel + norm_p * (frames_f - 1.0 - travel)
+                } else {
+                    norm_p * (frames_f - 1.0 - travel)
+                }
+            } else {
+                norm_p * (frames_f - 1.0)
+            }
+            let inc = if is_rev { -eff_rate } else { eff_rate }
+            spawn_grain_common(mut g, slot, start, inc, dur)
+        }
+    }
+
+    // 2. Render active grains
+    let left_v = asset.left.view_of()
+    let right_v = asset.right.view_of()
+    let acc_l = 0.0
+    let acc_r = 0.0
+    let sum_w = 0.0
+    let v = 0u64
+    while v < GRAIN_MAX_VOICES {
+        if g.v_active[v] {
+            let age = g.v_age[v]
+            let dur = g.v_dur[v]
+            let phase = age.to_f64() * g.v_inv_dur[v]
+            let w = grain_window_eval(g.v_win[v], phase, g.v_tukey[v])
+            let p = wrap_pos_f64(g.v_pos[v], frames_f)
+            let sl = interpolate_circular_f64(left_v, p, g.interp)
+            let sr_s = interpolate_circular_f64(right_v, p, g.interp)
+            acc_l = acc_l + sl * w * g.v_gl[v]
+            acc_r = acc_r + sr_s * w * g.v_gr[v]
+            sum_w = sum_w + w
+            g.v_pos[v] = g.v_pos[v] + g.v_inc[v]
+            if age + 1u32 >= dur {
+                g.v_active[v] = false
+            } else {
+                g.v_age[v] = age + 1u32
+            }
+        }
+        v = v + 1u64
+    }
+
+    let norm = compute_grain_overlap_norm(mut g, sum_w) * g.mix
+    (sanitize_f32((acc_l * norm).to_f32()), sanitize_f32((acc_r * norm).to_f32()))
+}
+
+/// Processes one stereo sample in live circular-buffer granular mode with click-free `freeze`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GrainEngine.process_live(mut g: GrainEngine, in_l: f32, in_r: f32) -> (f32, f32) {
+    let cl = sanitize_f32(in_l)
+    let cr = sanitize_f32(in_r)
+    let buf_len = g.buf_l.len()
+    if buf_len < 16u64 { return (cl, cr) }
+    let len_f = buf_len.to_f64()
+    let sr = g.sample_rate
+
+    // 1. Live capture with smooth 5 ms fade around freeze transitions (click-free splice)
+    if g.freeze {
+        g.record_gain = g.record_gain - g.record_step
+        if g.record_gain <= 0.0 { g.record_gain = 0.0 }
+    } else {
+        g.record_gain = g.record_gain + g.record_step
+        if g.record_gain >= 1.0 { g.record_gain = 1.0 }
+    }
+    if g.record_gain > 0.0 {
+        let rg = g.record_gain.to_f32()
+        g.buf_l[g.write_pos] = if g.record_gain >= 1.0 { cl } else { cl * rg }
+        g.buf_r[g.write_pos] = if g.record_gain >= 1.0 { cr } else { cr * rg }
+        g.write_pos = g.write_pos + 1u64
+        if g.write_pos >= buf_len { g.write_pos = 0u64 }
+    }
+
+    // 2. Scheduler
+    g.spawn_countdown = g.spawn_countdown - 1.0
+    if g.spawn_countdown <= 0.0 {
+        let interval = sr / g.density_hz
+        g.spawn_countdown = g.spawn_countdown + (if interval > 1.0 { interval } else { 1.0 })
+        let slot = find_free_grain_slot(g)
+        if slot < GRAIN_MAX_VOICES {
+            let dur_f = std.f64.round(g.grain_size_ms * 0.001 * sr)
+            let dur = if dur_f < 16.0 { 16u32 } else { dur_f.to_u32() }
+            let rate = if g.pitch_spray_st > 0.0 {
+                let st = g.pitch_semitones + g.rng.next_f64_bipolar() * g.pitch_spray_st
+                semitones_to_ratio(blood_dsp_core.math.clamp_f64(st, -36.0, 36.0))
+            } else {
+                g.pitch_ratio
+            }
+            let is_rev = g.reverse_prob > 0.0 && (g.reverse_prob >= 1.0 || g.rng.next_f64_unit() < g.reverse_prob)
+            let jitter = if g.position_spray > 0.0 {
+                0.5 * g.position_spray * g.rng.next_f64_bipolar()
+            } else {
+                0.0
+            }
+            let p = blood_dsp_core.math.clamp_f64(g.position + jitter, 0.0, 1.0)
+            let dur_d = dur.to_f64()
+            // Keep read head strictly behind write head over the grain's full lifetime
+            let catchup = if !is_rev && rate > 1.0 { (rate - 1.0) * dur_d } else { 0.0 }
+            let d_min = catchup + 8.0
+            let rev_margin = if is_rev { rate * dur_d + 8.0 } else { 8.0 }
+            let d_max_raw = len_f - rev_margin
+            let d_max = if d_max_raw > d_min { d_max_raw } else { d_min }
+            let delay = d_min + p * (d_max - d_min)
+            let start = wrap_pos_f64(g.write_pos.to_f64() - delay, len_f)
+            let inc = if is_rev { -rate } else { rate }
+            spawn_grain_common(mut g, slot, start, inc, dur)
+        }
+    }
+
+    // 3. Render active grains from stereo circular buffer
+    let bl = g.buf_l.view_of()
+    let br = g.buf_r.view_of()
+    let acc_l = 0.0
+    let acc_r = 0.0
+    let sum_w = 0.0
+    let v = 0u64
+    while v < GRAIN_MAX_VOICES {
+        if g.v_active[v] {
+            let age = g.v_age[v]
+            let dur = g.v_dur[v]
+            let phase = age.to_f64() * g.v_inv_dur[v]
+            let w = grain_window_eval(g.v_win[v], phase, g.v_tukey[v])
+            let pos = wrap_pos_f64(g.v_pos[v], len_f)
+            let sl = interpolate_circular_f64(bl, pos, g.interp)
+            let sr_s = interpolate_circular_f64(br, pos, g.interp)
+            acc_l = acc_l + sl * w * g.v_gl[v]
+            acc_r = acc_r + sr_s * w * g.v_gr[v]
+            sum_w = sum_w + w
+            g.v_pos[v] = wrap_pos_f64(g.v_pos[v] + g.v_inc[v], len_f)
+            if age + 1u32 >= dur {
+                g.v_active[v] = false
+            } else {
+                g.v_age[v] = age + 1u32
+            }
+        }
+        v = v + 1u64
+    }
+
+    let norm = compute_grain_overlap_norm(mut g, sum_w)
+    let wet_l = acc_l * norm
+    let wet_r = acc_r * norm
+    let m = g.mix
+    let dry = 1.0 - m
+    let ol = dry * cl.to_f64() + m * wet_l
+    let or_ = dry * cr.to_f64() + m * wet_r
+    (sanitize_f32(ol.to_f32()), sanitize_f32(or_.to_f32()))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GrainEngine.process_asset_block(
+    mut g: GrainEngine,
+    asset: SampleAsset,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) {
+    let n = if out_l.len() < out_r.len() { out_l.len() } else { out_r.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = g.process_asset(asset)
+        out_l[i] = l
+        out_r[i] = r
+        i = i + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GrainEngine.process_live_block(
+    mut g: GrainEngine,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = g.process_live(left[i], right[i])
+        left[i] = l
+        right[i] = r
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 4a. DelayPitchShifter (Low-Latency Stereo Dual-Tap Hann-Windowed Pitch Shifter)
+// ============================================================================
+
+/// Classic low-latency stereo dual-tap crossfaded Hann-windowed delay-line pitch shifter.
+/// Configurable window (`15..80 ms`), pitch shift (`-24..+24` semitones), zero RT allocs,
+/// exact latency = half window (`latency_samples()`).
+pub struct DelayPitchShifter {
+    pub sample_rate: f64
+    pub window_ms: f64
+    pub pitch_semitones: f64
+    pub pitch_ratio: f64
+    pub mix: f64
+    priv window_samples: u64
+    priv phase: f64
+    priv delay_l: blood_dsp_core.cv.HermiteDelayLine
+    priv delay_r: blood_dsp_core.cv.HermiteDelayLine
+}
+
+priv fn compute_even_window_samples(window_ms: f64, sr: f64) -> u64 {
+    let ms = blood_dsp_core.math.clamp_f64(window_ms, DELAY_PITCH_MIN_WINDOW_MS, DELAY_PITCH_MAX_WINDOW_MS)
+    let raw = std.f64.round(ms * 0.001 * sr).to_u64()
+    let clamped = if raw < 16u64 { 16u64 } else { raw }
+    // Ensure even so half-window latency is exact
+    clamped & 0xFFFF_FFFF_FFFF_FFFEu64
+}
+
+pub fn DelayPitchShifter.new(sr: f64) -> DelayPitchShifter {
+    let fs = valid_rate(sr)
+    let max_samples = std.f64.ceil(DELAY_PITCH_MAX_WINDOW_MS * 0.001 * fs).to_u64() + 16u64
+    let win_s = compute_even_window_samples(40.0, fs)
+    DelayPitchShifter {
+        sample_rate: fs
+        window_ms: 40.0
+        pitch_semitones: 0.0
+        pitch_ratio: 1.0
+        mix: 1.0
+        window_samples: win_s
+        phase: 0.5
+        delay_l: blood_dsp_core.cv.HermiteDelayLine.new(max_samples)
+        delay_r: blood_dsp_core.cv.HermiteDelayLine.new(max_samples)
+    }
+}
+
+pub fn DelayPitchShifter.prepare(mut p: DelayPitchShifter, sr: f64) {
+    let fs = valid_rate(sr)
+    let max_samples = std.f64.ceil(DELAY_PITCH_MAX_WINDOW_MS * 0.001 * fs).to_u64() + 16u64
+    p.sample_rate = fs
+    p.window_samples = compute_even_window_samples(p.window_ms, fs)
+    p.delay_l = blood_dsp_core.cv.HermiteDelayLine.new(max_samples)
+    p.delay_r = blood_dsp_core.cv.HermiteDelayLine.new(max_samples)
+    p.reset()
+}
+
+pub fn DelayPitchShifter.reset(mut p: DelayPitchShifter) {
+    p.delay_l.clear()
+    p.delay_r.clear()
+    p.phase = 0.5
+}
+
+pub fn DelayPitchShifter.set_window_ms(mut p: DelayPitchShifter, window_ms: f64) {
+    let ms = blood_dsp_core.math.clamp_f64(window_ms, DELAY_PITCH_MIN_WINDOW_MS, DELAY_PITCH_MAX_WINDOW_MS)
+    p.window_ms = ms
+    let win_s = compute_even_window_samples(ms, p.sample_rate)
+    let max_d = p.delay_l.max_delay()
+    p.window_samples = if win_s + 4u64 < max_d { win_s } else { (max_d - 4u64) & 0xFFFF_FFFF_FFFF_FFFEu64 }
+}
+
+pub fn DelayPitchShifter.set_pitch_semitones(mut p: DelayPitchShifter, semitones: f64) {
+    let st = if is_finite_f64(semitones) {
+        blood_dsp_core.math.clamp_f64(semitones, -24.0, 24.0)
+    } else {
+        0.0
+    }
+    p.pitch_semitones = st
+    p.pitch_ratio = semitones_to_ratio(st)
+}
+
+pub fn DelayPitchShifter.set_pitch_ratio(mut p: DelayPitchShifter, ratio: f64) {
+    let r = if is_finite_f64(ratio) && ratio > 0.0 {
+        blood_dsp_core.math.clamp_f64(ratio, 0.25, 4.0)
+    } else {
+        1.0
+    }
+    p.pitch_ratio = r
+    p.pitch_semitones = 12.0 * std.f64.log2(r)
+}
+
+pub fn DelayPitchShifter.set_mix(mut p: DelayPitchShifter, mix: f64) {
+    p.mix = blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0)
+}
+
+/// Exact nominal latency in samples = half of the crossfade window (`window_samples / 2`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DelayPitchShifter.latency_samples(p: DelayPitchShifter) -> u32 {
+    (p.window_samples / 2u64).to_u32()
+}
+
+/// Processes one stereo sample pair (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DelayPitchShifter.process_stereo(mut p: DelayPitchShifter, in_l: f32, in_r: f32) -> (f32, f32) {
+    let xl = sanitize_f32(in_l).to_f64()
+    let xr = sanitize_f32(in_r).to_f64()
+    p.delay_l.write(xl)
+    p.delay_r.write(xr)
+
+    let w_f = p.window_samples.to_f64()
+    let p0 = p.phase
+    let p1 = if p0 >= 0.5 { p0 - 0.5 } else { p0 + 0.5 }
+
+    // Writing before reading means delay `1.0 + d` reads the sample from `d` samples ago.
+    // At p0 = 0.5 (peak of Hann window), delay = 1.0 + W/2 -> exact W/2 samples latency!
+    let d0 = 1.0 + p0 * w_f
+    let d1 = 1.0 + p1 * w_f
+
+    let c0 = std.f64.cos(TAU_F64 * p0)
+    let g0 = 0.5 * (1.0 - c0)
+    let g1 = 0.5 * (1.0 + c0) // Hann(p0 + 0.5) = 1 - Hann(p0), exact COLA sum == 1.0
+
+    let wet_l = g0 * p.delay_l.read_hermite(d0) + g1 * p.delay_l.read_hermite(d1)
+    let wet_r = g0 * p.delay_r.read_hermite(d0) + g1 * p.delay_r.read_hermite(d1)
+
+    // Advance read-delay phasor: d'(n) = 1 - ratio -> pitch frequency scales by `ratio`
+    let ph_inc = (1.0 - p.pitch_ratio) / w_f
+    let next_ph = p.phase + ph_inc
+    p.phase = next_ph - std.f64.floor(next_ph)
+
+    let m = p.mix
+    let dry = 1.0 - m
+    let ol = dry * xl + m * wet_l
+    let or_ = dry * xr + m * wet_r
+    (sanitize_f32(ol.to_f32()), sanitize_f32(or_.to_f32()))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DelayPitchShifter.process_block(
+    mut p: DelayPitchShifter,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = p.process_stereo(left[i], right[i])
+        left[i] = l
+        right[i] = r
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 4b. StftPitchShifter (Phase-Vocoder with Identity Phase Locking on StftProcessor)
+// ============================================================================
+
+/// Stereo phase-vocoder pitch shifter built on `blood_dsp_core.spectral.StftProcessor`.
+/// Tracks horizontal phase increments across hops and applies Laroche-Dolson peak / identity
+/// phase locking with 0-centered DFT phase convention so sidebands stay phase-coherent.
+/// Zero RT heap allocations after `prepare`; exact `latency_samples()` = `fft_size`.
+pub struct StftPitchShifter {
+    pub sample_rate: f64
+    pub fft_size: u64
+    pub hop_div: u64
+    pub pitch_semitones: f64
+    pub pitch_ratio: f64
+    pub mix: f64
+    priv stft_l: blood_dsp_core.spectral.StftProcessor
+    priv stft_r: blood_dsp_core.spectral.StftProcessor
+    priv bins: u64
+
+    // Pre-allocated phase-vocoder per-channel history & scratch arrays (0 RT allocs)
+    priv prev_ana_l: Vec<f64>
+    priv prev_ana_r: Vec<f64>
+    priv prev_syn_l: Vec<f64>
+    priv prev_syn_r: Vec<f64>
+    priv primed_l: bool
+    priv primed_r: bool
+
+    priv ana_mag: Vec<f64>
+    priv ana_phase0: Vec<f64>
+    priv inst_omega: Vec<f64>
+    priv true_bin: Vec<f64>
+    priv syn_re: Vec<f64>
+    priv syn_im: Vec<f64>
+    priv peak_bins: Vec<u64>
+
+    // Latency-aligned dry rings so `mix < 1.0` aligns cleanly with wet STFT latency
+    priv dry_l: Vec<f32>
+    priv dry_r: Vec<f32>
+    priv dry_pos: u64
+}
+
+pub fn StftPitchShifter.new(sr: f64) -> StftPitchShifter {
+    let p = StftPitchShifter {
+        sample_rate: valid_rate(sr)
+        fft_size: STFT_PITCH_DEFAULT_FFT
+        hop_div: STFT_PITCH_DEFAULT_HOP_DIV
+        pitch_semitones: 0.0
+        pitch_ratio: 1.0
+        mix: 1.0
+        stft_l: blood_dsp_core.spectral.StftProcessor.new(STFT_PITCH_DEFAULT_FFT, STFT_PITCH_DEFAULT_HOP_DIV)
+        stft_r: blood_dsp_core.spectral.StftProcessor.new(STFT_PITCH_DEFAULT_FFT, STFT_PITCH_DEFAULT_HOP_DIV)
+        bins: STFT_PITCH_DEFAULT_FFT / 2u64 + 1u64
+        prev_ana_l: Vec.new<f64>()
+        prev_ana_r: Vec.new<f64>()
+        prev_syn_l: Vec.new<f64>()
+        prev_syn_r: Vec.new<f64>()
+        primed_l: false
+        primed_r: false
+        ana_mag: Vec.new<f64>()
+        ana_phase0: Vec.new<f64>()
+        inst_omega: Vec.new<f64>()
+        true_bin: Vec.new<f64>()
+        syn_re: Vec.new<f64>()
+        syn_im: Vec.new<f64>()
+        peak_bins: Vec.new<u64>()
+        dry_l: Vec.new<f32>()
+        dry_r: Vec.new<f32>()
+        dry_pos: 0u64
+    }
+    p.prepare(sr, STFT_PITCH_DEFAULT_FFT, STFT_PITCH_DEFAULT_HOP_DIV)
+    p
+}
+
+pub fn StftPitchShifter.prepare(mut p: StftPitchShifter, sr: f64, fft_size: u64, hop_div: u64) {
+    p.sample_rate = valid_rate(sr)
+    p.stft_l.prepare(fft_size, hop_div)
+    p.stft_r.prepare(fft_size, hop_div)
+    let n = p.stft_l.fft_size
+    let h = p.stft_l.hop_size
+    let bins = n / 2u64 + 1u64
+    p.fft_size = n
+    p.hop_div = if h > 0u64 { n / h } else { 4u64 }
+    p.bins = bins
+    p.prev_ana_l = Vec.filled<f64>(bins, 0.0)
+    p.prev_ana_r = Vec.filled<f64>(bins, 0.0)
+    p.prev_syn_l = Vec.filled<f64>(bins, 0.0)
+    p.prev_syn_r = Vec.filled<f64>(bins, 0.0)
+    p.ana_mag = Vec.filled<f64>(bins, 0.0)
+    p.ana_phase0 = Vec.filled<f64>(bins, 0.0)
+    p.inst_omega = Vec.filled<f64>(bins, 0.0)
+    p.true_bin = Vec.filled<f64>(bins, 0.0)
+    p.syn_re = Vec.filled<f64>(bins, 0.0)
+    p.syn_im = Vec.filled<f64>(bins, 0.0)
+    p.peak_bins = Vec.filled<u64>(bins, 0u64)
+    p.dry_l = Vec.filled<f32>(n, 0.0f32)
+    p.dry_r = Vec.filled<f32>(n, 0.0f32)
+    p.reset()
+}
+
+pub fn StftPitchShifter.reset(mut p: StftPitchShifter) {
+    p.stft_l.reset()
+    p.stft_r.reset()
+    let k = 0u64
+    while k < p.bins {
+        p.prev_ana_l[k] = 0.0
+        p.prev_ana_r[k] = 0.0
+        p.prev_syn_l[k] = 0.0
+        p.prev_syn_r[k] = 0.0
+        p.ana_mag[k] = 0.0
+        p.ana_phase0[k] = 0.0
+        p.inst_omega[k] = 0.0
+        p.true_bin[k] = 0.0
+        p.syn_re[k] = 0.0
+        p.syn_im[k] = 0.0
+        k = k + 1u64
+    }
+    let i = 0u64
+    while i < p.dry_l.len() {
+        p.dry_l[i] = 0.0f32
+        p.dry_r[i] = 0.0f32
+        i = i + 1u64
+    }
+    p.dry_pos = 0u64
+    p.primed_l = false
+    p.primed_r = false
+}
+
+pub fn StftPitchShifter.set_pitch_semitones(mut p: StftPitchShifter, semitones: f64) {
+    let st = if is_finite_f64(semitones) {
+        blood_dsp_core.math.clamp_f64(semitones, -12.0, 12.0)
+    } else {
+        0.0
+    }
+    p.pitch_semitones = st
+    p.pitch_ratio = semitones_to_ratio(st)
+}
+
+pub fn StftPitchShifter.set_pitch_ratio(mut p: StftPitchShifter, ratio: f64) {
+    let r = if is_finite_f64(ratio) && ratio > 0.0 {
+        blood_dsp_core.math.clamp_f64(ratio, 0.5, 2.0)
+    } else {
+        1.0
+    }
+    p.pitch_ratio = r
+    p.pitch_semitones = 12.0 * std.f64.log2(r)
+}
+
+pub fn StftPitchShifter.set_mix(mut p: StftPitchShifter, mix: f64) {
+    p.mix = blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StftPitchShifter.latency_samples(p: StftPitchShifter) -> u32 {
+    p.stft_l.latency_samples()
+}
+
+/// Phase-vocoder spectral frame processor (horizontal phase tracking + rigid peak/identity locking).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pv_shift_spectrum(
+    mut spec_re: [f32],
+    mut spec_im: [f32],
+    mut prev_ana: [f64],
+    mut prev_syn: [f64],
+    primed: bool,
+    mut ana_mag: [f64],
+    mut ana_phase0: [f64],
+    mut inst_omega: [f64],
+    mut true_bin: [f64],
+    mut syn_re: [f64],
+    mut syn_im: [f64],
+    mut peak_bins: [u64],
+    fft_size: u64,
+    hop_size: u64,
+    bins: u64,
+    ratio: f64,
+) {
+    let n_f = fft_size.to_f64()
+    let h_f = hop_size.to_f64()
+    let expected_step = TAU_F64 * h_f / n_f
+    let inv_expected = n_f / (TAU_F64 * h_f)
+
+    // 1. Analysis: magnitude, 0-centered phase, horizontal phase increment & true bin frequency
+    let k = 0u64
+    while k < bins {
+        let re = spec_re[k].to_f64()
+        let im = spec_im[k].to_f64()
+        let mag = std.f64.hypot(re, im)
+        // Convert causal DFT phase to window-center (0-centered) phase via (-1)^k
+        let re0 = if (k & 1u64) == 1u64 { -re } else { re }
+        let im0 = if (k & 1u64) == 1u64 { -im } else { im }
+        let ph0 = std.f64.atan2(im0, re0)
+        ana_mag[k] = mag
+        ana_phase0[k] = ph0
+
+        let omega_k = expected_step * k.to_f64()
+        if primed {
+            let dp = ph0 - prev_ana[k]
+            let dev = wrap_phase_pi(dp - omega_k)
+            inst_omega[k] = omega_k + dev
+            true_bin[k] = k.to_f64() + dev * inv_expected
+        } else {
+            inst_omega[k] = omega_k
+            true_bin[k] = k.to_f64()
+            prev_syn[k] = ph0
+        }
+        prev_ana[k] = ph0
+        syn_re[k] = 0.0
+        syn_im[k] = 0.0
+        k = k + 1u64
+    }
+
+    // Unity bypass: preserve COLA reconstruction identically while keeping phase history warm
+    if std.f64.abs(ratio - 1.0) < 1.0e-6 {
+        let j = 0u64
+        while j < bins {
+            prev_syn[j] = ana_phase0[j]
+            j = j + 1u64
+        }
+        return
+    }
+
+    // 2. Detect local spectral magnitude peaks across interior bins `1..bins-1`
+    let peak_count = 0u64
+    let b = 1u64
+    while b + 1u64 < bins {
+        let m = ana_mag[b]
+        if m > 1.0e-9 && m >= ana_mag[b - 1u64] && m >= ana_mag[b + 1u64] {
+            peak_bins[peak_count] = b
+            peak_count = peak_count + 1u64
+        }
+        b = b + 1u64
+    }
+
+    // 3. Rigidly shift each peak's region of influence with identity phase locking
+    if peak_count > 0u64 {
+        let pi = 0u64
+        while pi < peak_count {
+            let p = peak_bins[pi]
+            let lo = if pi == 0u64 { 1u64 } else { (peak_bins[pi - 1u64] + p) / 2u64 + 1u64 }
+            let hi = if pi + 1u64 == peak_count { bins - 2u64 } else { (p + peak_bins[pi + 1u64]) / 2u64 }
+
+            let dst_f = std.f64.round(true_bin[p] * ratio)
+            if dst_f >= 1.0 && dst_f < (bins - 1u64).to_f64() {
+                let p_dst = dst_f.to_u64()
+                let omega_dst = inst_omega[p] * ratio
+                let new_peak_phase = wrap_phase_pi(prev_syn[p_dst] + omega_dst)
+                let rot = new_peak_phase - ana_phase0[p]
+                let shift = p_dst.to_i64() - p.to_i64()
+
+                let m_bin = lo
+                while m_bin <= hi {
+                    let dst_i = m_bin.to_i64() + shift
+                    if dst_i >= 1i64 && dst_i < (bins - 1u64).to_i64() {
+                        let dst = dst_i.to_u64()
+                        let ph_out = wrap_phase_pi(ana_phase0[m_bin] + rot)
+                        let mag = ana_mag[m_bin]
+                        syn_re[dst] = syn_re[dst] + mag * std.f64.cos(ph_out)
+                        syn_im[dst] = syn_im[dst] + mag * std.f64.sin(ph_out)
+                    }
+                    m_bin = m_bin + 1u64
+                }
+            }
+            pi = pi + 1u64
+        }
+    }
+
+    // 4. Write synthesized spectrum back (converting 0-centered phase back via (-1)^k)
+    spec_re[0] = 0.0f32
+    spec_im[0] = 0.0f32
+    let last_bin = bins - 1u64
+    spec_re[last_bin] = 0.0f32
+    spec_im[last_bin] = 0.0f32
+    let out_k = 1u64
+    while out_k < last_bin {
+        let sr_v = syn_re[out_k]
+        let si_v = syn_im[out_k]
+        let e2 = sr_v * sr_v + si_v * si_v
+        if e2 > 1.0e-24 {
+            prev_syn[out_k] = std.f64.atan2(si_v, sr_v)
+        } else {
+            prev_syn[out_k] = wrap_phase_pi(prev_syn[out_k] + expected_step * out_k.to_f64())
+        }
+        let sign = if (out_k & 1u64) == 1u64 { -1.0 } else { 1.0 }
+        spec_re[out_k] = sanitize_f32((sr_v * sign).to_f32())
+        spec_im[out_k] = sanitize_f32((si_v * sign).to_f32())
+        out_k = out_k + 1u64
+    }
+}
+
+/// Processes one stereo sample pair on the RT thread (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StftPitchShifter.process_stereo(mut p: StftPitchShifter, in_l: f32, in_r: f32) -> (f32, f32) {
+    let cl = sanitize_f32(in_l)
+    let cr = sanitize_f32(in_r)
+    if p.fft_size == 0u64 || p.dry_l.len() < p.fft_size { return (cl, cr) }
+
+    // Latency-aligned dry delay line (exact `fft_size` samples delay)
+    let dry_out_l = p.dry_l[p.dry_pos]
+    let dry_out_r = p.dry_r[p.dry_pos]
+    p.dry_l[p.dry_pos] = cl
+    p.dry_r[p.dry_pos] = cr
+    p.dry_pos = p.dry_pos + 1u64
+    if p.dry_pos >= p.fft_size { p.dry_pos = 0u64 }
+
+    let wet_l = p.stft_l.tick_io(cl)
+    if p.stft_l.can_process_hop() {
+        p.stft_l.begin_hop()
+        let sre_l = p.stft_l.spec_re.view_of_mut()
+        let sim_l = p.stft_l.spec_im.view_of_mut()
+        let pal = p.prev_ana_l.view_of_mut()
+        let psl = p.prev_syn_l.view_of_mut()
+        let am = p.ana_mag.view_of_mut()
+        let ap = p.ana_phase0.view_of_mut()
+        let io = p.inst_omega.view_of_mut()
+        let tb = p.true_bin.view_of_mut()
+        let yr = p.syn_re.view_of_mut()
+        let yi = p.syn_im.view_of_mut()
+        let pk = p.peak_bins.view_of_mut()
+        pv_shift_spectrum(
+            mut sre_l, mut sim_l, mut pal, mut psl, p.primed_l,
+            mut am, mut ap, mut io, mut tb, mut yr, mut yi, mut pk,
+            p.fft_size, p.stft_l.hop_size, p.bins, p.pitch_ratio,
+        )
+        p.primed_l = true
+        p.stft_l.commit_hop()
+    }
+
+    let wet_r = p.stft_r.tick_io(cr)
+    if p.stft_r.can_process_hop() {
+        p.stft_r.begin_hop()
+        let sre_r = p.stft_r.spec_re.view_of_mut()
+        let sim_r = p.stft_r.spec_im.view_of_mut()
+        let par = p.prev_ana_r.view_of_mut()
+        let psr = p.prev_syn_r.view_of_mut()
+        let am = p.ana_mag.view_of_mut()
+        let ap = p.ana_phase0.view_of_mut()
+        let io = p.inst_omega.view_of_mut()
+        let tb = p.true_bin.view_of_mut()
+        let yr = p.syn_re.view_of_mut()
+        let yi = p.syn_im.view_of_mut()
+        let pk = p.peak_bins.view_of_mut()
+        pv_shift_spectrum(
+            mut sre_r, mut sim_r, mut par, mut psr, p.primed_r,
+            mut am, mut ap, mut io, mut tb, mut yr, mut yi, mut pk,
+            p.fft_size, p.stft_r.hop_size, p.bins, p.pitch_ratio,
+        )
+        p.primed_r = true
+        p.stft_r.commit_hop()
+    }
+
+    let m = p.mix.to_f32()
+    let dry = 1.0f32 - m
+    (sanitize_f32(dry * dry_out_l + m * wet_l), sanitize_f32(dry * dry_out_r + m * wet_r))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StftPitchShifter.process_block(
+    mut p: StftPitchShifter,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = p.process_stereo(left[i], right[i])
+        left[i] = l
+        right[i] = r
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 4c. TimeStretchBuffer (WSOLA Waveform-Similarity Overlap-Add Stretcher)
+// ============================================================================
+
+/// WSOLA (Waveform Similarity Overlap-Add) time-stretcher over a `SampleAsset` slice.
+/// Preserves fundamental pitch while scaling duration by `stretch_ratio` in `[0.25, 4.0]`
+/// (`2.0` = twice as long, `0.5` = twice as fast) using 2-stage coarse-to-fine normalized
+/// cross-correlation best-overlap search. Usable both in RT streaming (`process_asset`) with
+/// zero heap allocations and offline (`TimeStretchBuffer.stretch_asset`).
+pub struct TimeStretchBuffer {
+    pub sample_rate: f64
+    pub stretch_ratio: f64
+    pub window_ms: f64
+    pub window_len: u64
+    pub hop_syn: u64
+    pub search_radius: u64
+    pub start_frame: u64
+    pub end_frame: u64
+    pub looping: bool
+    pub playing: bool
+    pub frames_emitted: u64
+
+    priv analysis_pos: f64
+    priv prev_src_pos: u64
+    priv hop_idx: u64
+    priv hop_valid: u64
+    priv started: bool
+    priv finishing: bool
+    priv win: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv tail_l: Vec<f32>
+    priv tail_r: Vec<f32>
+}
+
+pub fn TimeStretchBuffer.new(sr: f64, window_ms: f64) -> TimeStretchBuffer {
+    let ts = TimeStretchBuffer {
+        sample_rate: valid_rate(sr)
+        stretch_ratio: 1.0
+        window_ms: WSOLA_DEFAULT_WINDOW_MS
+        window_len: 1440u64
+        hop_syn: 720u64
+        search_radius: 360u64
+        start_frame: 0u64
+        end_frame: 0u64
+        looping: false
+        playing: false
+        frames_emitted: 0u64
+        analysis_pos: 0.0
+        prev_src_pos: 0u64
+        hop_idx: 0u64
+        hop_valid: 0u64
+        started: false
+        finishing: false
+        win: Vec.new<f32>()
+        out_l: Vec.new<f32>()
+        out_r: Vec.new<f32>()
+        tail_l: Vec.new<f32>()
+        tail_r: Vec.new<f32>()
+    }
+    ts.prepare(sr, window_ms)
+    ts
+}
+
+pub fn TimeStretchBuffer.prepare(mut ts: TimeStretchBuffer, sr: f64, window_ms: f64) {
+    let fs = valid_rate(sr)
+    let ms = if is_finite_f64(window_ms) && window_ms > 0.0 {
+        blood_dsp_core.math.clamp_f64(window_ms, 15.0, 80.0)
+    } else {
+        WSOLA_DEFAULT_WINDOW_MS
+    }
+    let raw_w = std.f64.round(ms * 0.001 * fs).to_u64()
+    let w = if raw_w < 64u64 { 64u64 } else { raw_w & 0xFFFF_FFFF_FFFF_FFFEu64 }
+    let hs = w / 2u64
+    let rad = hs / 2u64
+
+    ts.sample_rate = fs
+    ts.window_ms = ms
+    ts.window_len = w
+    ts.hop_syn = hs
+    ts.search_radius = if rad >= 8u64 { rad } else { 8u64 }
+
+    // Periodic Hann window: win[i] + win[i + hs] == 1.0 identically (exact 50% COLA!)
+    let win = Vec.filled<f32>(w, 0.0f32)
+    let i = 0u64
+    while i < w {
+        win[i] = (0.5 * (1.0 - std.f64.cos(TAU_F64 * i.to_f64() / w.to_f64()))).to_f32()
+        i = i + 1u64
+    }
+    ts.win = move win
+    ts.out_l = Vec.filled<f32>(hs, 0.0f32)
+    ts.out_r = Vec.filled<f32>(hs, 0.0f32)
+    ts.tail_l = Vec.filled<f32>(hs, 0.0f32)
+    ts.tail_r = Vec.filled<f32>(hs, 0.0f32)
+    ts.reset()
+}
+
+pub fn TimeStretchBuffer.reset(mut ts: TimeStretchBuffer) {
+    let i = 0u64
+    while i < ts.hop_syn && i < ts.out_l.len() {
+        ts.out_l[i] = 0.0f32
+        ts.out_r[i] = 0.0f32
+        ts.tail_l[i] = 0.0f32
+        ts.tail_r[i] = 0.0f32
+        i = i + 1u64
+    }
+    ts.playing = false
+    ts.started = false
+    ts.finishing = false
+    ts.analysis_pos = 0.0
+    ts.prev_src_pos = 0u64
+    ts.hop_idx = 0u64
+    ts.hop_valid = 0u64
+    ts.frames_emitted = 0u64
+}
+
+pub fn TimeStretchBuffer.set_stretch_ratio(mut ts: TimeStretchBuffer, ratio: f64) {
+    if is_finite_f64(ratio) && ratio > 0.0 {
+        ts.stretch_ratio = blood_dsp_core.math.clamp_f64(ratio, 0.25, 4.0)
+    } else {
+        ts.stretch_ratio = 1.0
+    }
+}
+
+pub fn TimeStretchBuffer.set_slice(mut ts: TimeStretchBuffer, start_frame: u64, end_frame: u64) {
+    ts.start_frame = start_frame
+    ts.end_frame = end_frame
+}
+
+pub fn TimeStretchBuffer.set_looping(mut ts: TimeStretchBuffer, looping: bool) {
+    ts.looping = looping
+}
+
+pub fn TimeStretchBuffer.trigger(mut ts: TimeStretchBuffer) {
+    ts.playing = true
+    ts.started = false
+    ts.finishing = false
+    ts.hop_idx = 0u64
+    ts.hop_valid = 0u64
+    ts.frames_emitted = 0u64
+}
+
+pub fn TimeStretchBuffer.stop(mut ts: TimeStretchBuffer) {
+    ts.playing = false
+    ts.started = false
+    ts.finishing = false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TimeStretchBuffer.is_playing(ts: TimeStretchBuffer) -> bool {
+    ts.playing
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_slice_clamped(buf: [f32], pos: u64, lo: u64, hi: u64) -> f32 {
+    if hi <= lo { return 0.0f32 }
+    let idx = if pos < lo { lo } else if pos >= hi { hi - 1u64 } else { pos }
+    buf[idx]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wsola_ncc_score(
+    left: [f32],
+    right: [f32],
+    tmpl_start: u64,
+    cand_start: u64,
+    hop_syn: u64,
+    stride: u64,
+    lo: u64,
+    hi: u64,
+) -> f64 {
+    let dot = 0.0
+    let energy_c = 1.0e-12
+    let i = 0u64
+    while i < hop_syn {
+        let tl = read_slice_clamped(left, tmpl_start + i, lo, hi).to_f64()
+        let tr = read_slice_clamped(right, tmpl_start + i, lo, hi).to_f64()
+        let cl = read_slice_clamped(left, cand_start + i, lo, hi).to_f64()
+        let cr = read_slice_clamped(right, cand_start + i, lo, hi).to_f64()
+        let tm = 0.5 * (tl + tr)
+        let cm = 0.5 * (cl + cr)
+        dot = dot + tm * cm
+        energy_c = energy_c + cm * cm
+        i = i + stride
+    }
+    dot / std.f64.sqrt(energy_c)
+}
+
+/// 2-stage coarse-to-fine WSOLA best-overlap search around `nom_pos` against natural continuation.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wsola_find_best_cand(
+    left: [f32],
+    right: [f32],
+    tmpl_start: u64,
+    nom_pos: u64,
+    hop_syn: u64,
+    radius: u64,
+    lo: u64,
+    hi: u64,
+) -> u64 {
+    let max_start = if hi > lo + hop_syn * 2u64 { hi - hop_syn * 2u64 } else { lo }
+    let min_cand = if nom_pos > lo + radius { nom_pos - radius } else { lo }
+    let max_cand_raw = nom_pos + radius
+    let max_cand = if max_cand_raw < max_start { max_cand_raw } else { max_start }
+    if max_cand <= min_cand { return min_cand }
+
+    // Stage 1: coarse search (stride 4 in offset & correlation inner loop)
+    let best_cand = min_cand
+    let best_score = -1.0e30
+    let c = min_cand
+    while c <= max_cand {
+        let sc = wsola_ncc_score(left, right, tmpl_start, c, hop_syn, 4u64, lo, hi)
+        if sc > best_score {
+            best_score = sc
+            best_cand = c
+        }
+        c = c + 4u64
+    }
+
+    // Stage 2: fine single-sample refinement around coarse winner
+    let fine_lo = if best_cand > min_cand + 4u64 { best_cand - 4u64 } else { min_cand }
+    let fine_hi = if best_cand + 4u64 < max_cand { best_cand + 4u64 } else { max_cand }
+    let best_fine = best_cand
+    let best_fine_score = -1.0e30
+    let f = fine_lo
+    while f <= fine_hi {
+        let sc = wsola_ncc_score(left, right, tmpl_start, f, hop_syn, 2u64, lo, hi)
+        if sc > best_fine_score {
+            best_fine_score = sc
+            best_fine = f
+        }
+        f = f + 1u64
+    }
+    best_fine
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wsola_synthesize_hop(mut ts: TimeStretchBuffer, asset: SampleAsset, lo: u64, hi: u64) {
+    let hs = ts.hop_syn
+    let left_v = asset.left.view_of()
+    let right_v = asset.right.view_of()
+    let ha = hs.to_f64() / ts.stretch_ratio
+
+    if !ts.started {
+        // First hop: emit clean unwindowed head and prepare fading tail
+        let slice_len = hi - lo
+        let expected_total = std.f64.round(slice_len.to_f64() * ts.stretch_ratio).to_u64()
+        let valid = if !ts.looping && expected_total < hs { expected_total } else { hs }
+        let i = 0u64
+        while i < hs {
+            ts.out_l[i] = read_slice_clamped(left_v, lo + i, lo, hi)
+            ts.out_r[i] = read_slice_clamped(right_v, lo + i, lo, hi)
+            let w_out = ts.win[hs + i]
+            ts.tail_l[i] = read_slice_clamped(left_v, lo + hs + i, lo, hi) * w_out
+            ts.tail_r[i] = read_slice_clamped(right_v, lo + hs + i, lo, hi) * w_out
+            i = i + 1u64
+        }
+        ts.prev_src_pos = lo
+        ts.analysis_pos = lo.to_f64() + ha
+        ts.hop_idx = 0u64
+        ts.hop_valid = valid
+        ts.started = true
+        if !ts.looping && (valid < hs || ts.analysis_pos >= hi.to_f64()) {
+            ts.finishing = true
+        }
+        return
+    }
+
+    if ts.finishing {
+        ts.playing = false
+        ts.hop_valid = 0u64
+        return
+    }
+
+    let hi_f = hi.to_f64()
+    let lo_f = lo.to_f64()
+
+    // Check if this hop reaches the end of the slice
+    if !ts.looping && ts.analysis_pos >= hi_f {
+        ts.playing = false
+        ts.hop_valid = 0u64
+        return
+    }
+
+    let wrap_pos = ts.analysis_pos
+    if ts.looping && wrap_pos >= hi_f {
+        let span = hi_f - lo_f
+        wrap_pos = if span > 1.0 {
+            lo_f + (wrap_pos - lo_f) - span * std.f64.floor((wrap_pos - lo_f) / span)
+        } else {
+            lo_f
+        }
+        ts.analysis_pos = wrap_pos
+    }
+
+    let nom_u = if wrap_pos < lo_f { lo } else { std.f64.round(wrap_pos).to_u64() }
+    let tmpl_start = ts.prev_src_pos + hs
+    let cand = if std.f64.abs(ts.stretch_ratio - 1.0) < 1.0e-6 && tmpl_start < hi {
+        tmpl_start
+    } else {
+        wsola_find_best_cand(left_v, right_v, tmpl_start, nom_u, hs, ts.search_radius, lo, hi)
+    }
+
+    // Overlap-add incoming grain's rising half with previous grain's falling tail
+    let valid = hs
+    if !ts.looping && ts.analysis_pos + ha >= hi_f {
+        let rem_in = hi_f - ts.analysis_pos
+        let rem_out = std.f64.round(rem_in * ts.stretch_ratio).to_u64()
+        valid = if rem_out == 0u64 { 1u64 } else if rem_out > hs { hs } else { rem_out }
+        ts.finishing = true
+    }
+
+    let i = 0u64
+    while i < hs {
+        let w_in = ts.win[i]
+        let ol = ts.tail_l[i] + read_slice_clamped(left_v, cand + i, lo, hi) * w_in
+        let or_ = ts.tail_r[i] + read_slice_clamped(right_v, cand + i, lo, hi) * w_in
+        if ts.finishing && i < valid && valid > 1u64 {
+            // Smooth end-of-stretch fade-out over the final partial hop (zero click)
+            let fade_len = if valid < 64u64 { valid } else { 64u64 }
+            let rem = valid - i
+            let fg = if rem < fade_len { rem.to_f32() / fade_len.to_f32() } else { 1.0f32 }
+            ts.out_l[i] = ol * fg
+            ts.out_r[i] = or_ * fg
+        } else {
+            ts.out_l[i] = ol
+            ts.out_r[i] = or_
+        }
+        let w_out = ts.win[hs + i]
+        ts.tail_l[i] = read_slice_clamped(left_v, cand + hs + i, lo, hi) * w_out
+        ts.tail_r[i] = read_slice_clamped(right_v, cand + hs + i, lo, hi) * w_out
+        i = i + 1u64
+    }
+
+    ts.prev_src_pos = cand
+    ts.analysis_pos = ts.analysis_pos + ha
+    ts.hop_idx = 0u64
+    ts.hop_valid = valid
+}
+
+/// RT-safe streaming WSOLA sample synthesis over a borrowed `SampleAsset` (zero heap allocs).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TimeStretchBuffer.process_asset(mut ts: TimeStretchBuffer, asset: SampleAsset) -> (f32, f32) {
+    if !ts.playing { return (0.0f32, 0.0f32) }
+    let total = asset.frames()
+    if total == 0u64 || ts.hop_syn == 0u64 || ts.out_l.len() < ts.hop_syn {
+        ts.playing = false
+        return (0.0f32, 0.0f32)
+    }
+    let lo = if ts.start_frame < total { ts.start_frame } else { total }
+    let raw_hi = if ts.end_frame == 0u64 || ts.end_frame > total { total } else { ts.end_frame }
+    let hi = if raw_hi >= lo { raw_hi } else { lo }
+    if hi <= lo {
+        ts.playing = false
+        return (0.0f32, 0.0f32)
+    }
+
+    if !ts.started || ts.hop_idx >= ts.hop_valid {
+        wsola_synthesize_hop(mut ts, asset, lo, hi)
+        if !ts.playing || ts.hop_valid == 0u64 {
+            return (0.0f32, 0.0f32)
+        }
+    }
+
+    let l = sanitize_f32(ts.out_l[ts.hop_idx])
+    let r = sanitize_f32(ts.out_r[ts.hop_idx])
+    ts.hop_idx = ts.hop_idx + 1u64
+    ts.frames_emitted = ts.frames_emitted + 1u64
+    if ts.finishing && ts.hop_idx >= ts.hop_valid {
+        ts.playing = false
+    }
+    (l, r)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TimeStretchBuffer.process_block_asset(
+    mut ts: TimeStretchBuffer,
+    asset: SampleAsset,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) {
+    let n = if out_l.len() < out_r.len() { out_l.len() } else { out_r.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r) = ts.process_asset(asset)
+        out_l[i] = l
+        out_r[i] = r
+        i = i + 1u64
+    }
+}
+
+/// Offline convenience helper: time-stretches a borrowed `SampleAsset` by `stretch_ratio`
+/// (`0.25..4.0`) and returns a newly allocated `SampleAsset` at the original sample rate.
+pub fn TimeStretchBuffer.stretch_asset(
+    asset: SampleAsset,
+    stretch_ratio: f64,
+    window_ms: f64,
+) -> SampleAsset {
+    let n = asset.frames()
+    if n == 0u64 { return SampleAsset.empty() }
+    let ratio = if is_finite_f64(stretch_ratio) && stretch_ratio > 0.0 {
+        blood_dsp_core.math.clamp_f64(stretch_ratio, 0.25, 4.0)
+    } else {
+        1.0
+    }
+    let out_len_f = std.f64.round(n.to_f64() * ratio)
+    let out_len = if out_len_f < 1.0 { 1u64 } else { out_len_f.to_u64() }
+    let ts = TimeStretchBuffer.new(asset.sample_rate, window_ms)
+    ts.set_stretch_ratio(ratio)
+    ts.trigger()
+    let left = Vec.filled<f32>(out_len, 0.0f32)
+    let right = Vec.filled<f32>(out_len, 0.0f32)
+    let i = 0u64
+    while i < out_len && ts.is_playing() {
+        let (l, r) = ts.process_asset(asset)
+        left[i] = l
+        right[i] = r
+        i = i + 1u64
+    }
+    SampleAsset.from_stereo_vecs(move left, move right, asset.sample_rate, asset.root_midi)
+}
