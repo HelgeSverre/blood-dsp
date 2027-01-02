@@ -238,6 +238,10 @@ blood test --release
 >
 > **Using `blood_dsp_hw_librarian`:** Unlike the 10 strictly `caps: []` runtime packages, `blood_dsp_hw_librarian` declares `caps: [.Clock, .Env, .Fs, .Stdio]` for desktop `pkg/bsqlite` WAL patch storage.
 
+### Wrapping External Blood DSP Libraries
+
+If you already have DSP code in a standalone pure-Blood (`caps: []`) crate — such as a third-party synth/FX library or an internal audio engine — you can wire it straight into a zero-FFI Blood DSP plugin without modifying the external crate's API. See **[Wrapping External Blood DSP Libraries](external-dsp-libraries.md)** for `.Path` / `.Git` manifest setup, `blood pkg lock` + `blood-dsp lint-rt` auditing across both crates, adapting mono `f64`, stereo, and slice-based `process_block` kernels, off-thread `AssetPipe` + `ReaperCap` handoff, and `SoftBypass` latency alignment.
+
 ---
 
 ## 4. Configuring `plugin.json`
