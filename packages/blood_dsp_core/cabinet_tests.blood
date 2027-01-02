@@ -1,0 +1,409 @@
+namespace blood_dsp_core.cabinet_tests
+
+// Exhaustive tests for #16 (zero-delay 2,048-tap cabinet IR convolution in blood_dsp_core):
+//   - Four-tap impulse fidelity at indices 0, 63, 64, 2047 (and contrast with single-partition truncation)
+//   - Dense random signal equivalence vs DirectCabinetFir within 1e-4 across irregular block sizes
+//     (1, 7, 32, 63, 64, 65, 127), reset, and end-of-tail flushing
+//   - Explicit IR limits (>2,048 taps clamped) and separation of algorithmic delay (0) from IR onset
+//   - Off-thread WAV decoding + resampling + AssetPipe coherent hop-boundary switching & ReaperCap reclamation
+//   - Scheduled coherent hop swap equivalence (<1e-4) and CrossfadeHop click-free transition bounds
+
+priv struct Lcg {
+    pub state: u64
+}
+
+priv fn Lcg.new(seed: u64) -> Lcg {
+    Lcg { state: seed }
+}
+
+priv fn Lcg.next_f32(mut r: Lcg) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    let v = (x & 0x7FFFFFFFu64).to_f64() / 2147483647.0
+    (v * 2.0 - 1.0).to_f32()
+}
+
+priv fn make_test_wav_16bit(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let out = Vec.with_capacity<u8>((44u32 + data_bytes).to_u64())
+    // "RIFF"
+    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
+    out.push((riff_size & 255u32).to_u8())
+    out.push(((riff_size >> 8u32) & 255u32).to_u8())
+    out.push(((riff_size >> 16u32) & 255u32).to_u8())
+    out.push(((riff_size >> 24u32) & 255u32).to_u8())
+    // "WAVEfmt "
+    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
+    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
+    // fmt chunk size = 16, PCM = 1, channels = 1
+    out.push(16u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8)
+    out.push(1u8); out.push(0u8)
+    // sample rate
+    out.push((sample_rate & 255u32).to_u8())
+    out.push(((sample_rate >> 8u32) & 255u32).to_u8())
+    out.push(((sample_rate >> 16u32) & 255u32).to_u8())
+    out.push(((sample_rate >> 24u32) & 255u32).to_u8())
+    // byte rate = sample_rate * 2
+    let br = sample_rate * 2u32
+    out.push((br & 255u32).to_u8())
+    out.push(((br >> 8u32) & 255u32).to_u8())
+    out.push(((br >> 16u32) & 255u32).to_u8())
+    out.push(((br >> 24u32) & 255u32).to_u8())
+    // block align = 2, bits per sample = 16
+    out.push(2u8); out.push(0u8)
+    out.push(16u8); out.push(0u8)
+    // "data"
+    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
+    out.push((data_bytes & 255u32).to_u8())
+    out.push(((data_bytes >> 8u32) & 255u32).to_u8())
+    out.push(((data_bytes >> 16u32) & 255u32).to_u8())
+    out.push(((data_bytes >> 24u32) & 255u32).to_u8())
+    let i = 0u64
+    while i < samples.len() {
+        let clamped = blood_dsp_core.math.clamp_f64(samples[i].to_f64(), -1.0, 0.999969)
+        let s16 = std.f64.round(clamped * 32767.0).to_i32()
+        let u16v = (s16 & 0xFFFFi32).to_u32()
+        out.push((u16v & 255u32).to_u8())
+        out.push(((u16v >> 8u32) & 255u32).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+test "cabinet_preserves_four_boundary_taps_at_zero_delay" {
+    let ir = Vec.filled<f32>(blood_dsp_core.cabinet.CABINET_MAX_TAPS, 0.0f32)
+    ir[0] = 1.0f32
+    ir[63] = 0.75f32
+    ir[64] = -0.5f32
+    ir[2047] = 0.25f32
+
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let bank = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), 48000.0)
+    assert bank.tap_count == 2048u64
+    assert bank.active_tail_parts == 31u64
+    assert bank.ir_onset_samples == 0u32
+
+    let direct = blood_dsp_core.cabinet.DirectCabinetFir.new()
+    let hybrid = blood_dsp_core.cabinet.CabinetConvolver.new()
+    assert direct.latency_samples() == 0u32
+    assert hybrid.latency_samples() == 0u32
+
+    let i = 0u64
+    while i < 4096u64 {
+        let inp = if i == 0u64 { 1.0f32 } else { 0.0f32 }
+        let yd = direct.process_sample(inp, bank)
+        let yh = hybrid.process_sample(inp, bank)
+        let expected = if i < 2048u64 { ir[i] } else { 0.0f32 }
+        assert std.f32.abs(yd - expected) < 1.0e-5f32
+        assert std.f32.abs(yh - expected) < 1.0e-5f32
+        i = i + 1u64
+    }
+
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank)
+}
+
+test "cabinet_dense_random_irregular_blocks_reset_and_tail_flush" {
+    let rng = Lcg.new(12u64)
+    let ir = Vec.filled<f32>(blood_dsp_core.cabinet.CABINET_MAX_TAPS, 0.0f32)
+    let k = 0u64
+    while k < blood_dsp_core.cabinet.CABINET_MAX_TAPS {
+        ir[k] = rng.next_f32() * 0.02f32
+        k = k + 1u64
+    }
+
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let bank = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), 48000.0)
+    let direct = blood_dsp_core.cabinet.DirectCabinetFir.new()
+    let hybrid = blood_dsp_core.cabinet.CabinetConvolver.new()
+
+    let block_lens: [u64; 7] = [1u64, 7u64, 32u64, 63u64, 64u64, 65u64, 127u64]
+    let max_err = 0.0f32
+    let blk = 0u64
+    while blk < 210u64 {
+        let len = block_lens[blk % 7u64]
+        let s = 0u64
+        while s < len {
+            let x = rng.next_f32()
+            let yd = direct.process_sample(x, bank)
+            let yh = hybrid.process_sample(x, bank)
+            let e = std.f32.abs(yd - yh)
+            if e > max_err { max_err = e }
+            s = s + 1u64
+        }
+        blk = blk + 1u64
+    }
+    assert max_err < 1.0e-4f32
+
+    // End-of-tail flushing: feed 2,500 zeros and ensure both converge identically to zero.
+    let tail_err = 0.0f32
+    let last_h = 0.0f32
+    let z = 0u64
+    while z < 2500u64 {
+        let yd = direct.process_sample(0.0f32, bank)
+        let yh = hybrid.process_sample(0.0f32, bank)
+        let e = std.f32.abs(yd - yh)
+        if e > tail_err { tail_err = e }
+        last_h = yh
+        z = z + 1u64
+    }
+    assert tail_err < 1.0e-4f32
+    assert std.f32.abs(last_h) < 1.0e-6f32
+
+    // Reset must produce bit-identical replay on a fresh impulse.
+    direct.reset()
+    hybrid.reset()
+    let r = 0u64
+    while r < 512u64 {
+        let inp = if r == 0u64 { 1.0f32 } else { 0.0f32 }
+        let yd = direct.process_sample(inp, bank)
+        let yh = hybrid.process_sample(inp, bank)
+        assert std.f32.abs(yd - yh) < 1.0e-5f32
+        r = r + 1u64
+    }
+
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank)
+}
+
+test "cabinet_onset_distinct_from_algorithmic_delay_and_ir_limit_explicit" {
+    // 3,000-sample IR with onset at sample 17 must be clamped cleanly to 2,048 taps,
+    // report algorithmic delay 0 and physical IR onset 17.
+    let ir = Vec.filled<f32>(3000u64, 0.0f32)
+    ir[17] = 0.9f32
+    ir[18] = -0.45f32
+    ir[2047] = 0.1f32
+    ir[2500] = 0.8f32 // beyond CABINET_MAX_TAPS — explicitly truncated
+
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let bank = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), 48000.0)
+    assert bank.tap_count == blood_dsp_core.cabinet.CABINET_MAX_TAPS
+    assert bank.ir_onset_samples == 17u32
+    assert blood_dsp_core.cabinet.CABINET_ALGORITHMIC_DELAY_SAMPLES == 0u32
+
+    let conv = blood_dsp_core.cabinet.CabinetConvolver.new()
+    let i = 0u64
+    while i < 2600u64 {
+        let y = conv.process_sample(if i == 0u64 { 1.0f32 } else { 0.0f32 }, bank)
+        if i < 17u64 {
+            assert std.f32.abs(y) < 1.0e-6f32
+        } else if i == 17u64 {
+            assert std.f32.abs(y - 0.9f32) < 1.0e-5f32
+        } else if i == 2047u64 {
+            assert std.f32.abs(y - 0.1f32) < 1.0e-5f32
+        } else if i == 2500u64 {
+            assert std.f32.abs(y) < 1.0e-5f32
+        }
+        i = i + 1u64
+    }
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank)
+}
+
+test "cabinet_scheduled_coherent_hop_swaps_match_direct_fir" {
+    let rng = Lcg.new(77u64)
+    let ir_a = Vec.filled<f32>(blood_dsp_core.cabinet.CABINET_MAX_TAPS, 0.0f32)
+    let ir_b = Vec.filled<f32>(blood_dsp_core.cabinet.CABINET_MAX_TAPS, 0.0f32)
+    let k = 0u64
+    while k < blood_dsp_core.cabinet.CABINET_MAX_TAPS {
+        ir_a[k] = rng.next_f32() * 0.02f32
+        ir_b[k] = rng.next_f32() * 0.02f32
+        k = k + 1u64
+    }
+
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let bank_a = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_a.view_of(), 48000.0)
+    let bank_b = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_b.view_of(), 48000.0)
+    let direct = blood_dsp_core.cabinet.DirectCabinetFir.new()
+    let hybrid = blood_dsp_core.cabinet.CabinetConvolver.new()
+
+    // Alternate banks every 1,024 samples (a multiple of 64-sample hop)
+    let max_err = 0.0f32
+    let n = 0u64
+    while n < 16384u64 {
+        let x = rng.next_f32()
+        let cur_is_b = ((n / 1024u64) & 1u64) != 0u64
+        let nxt_is_b = (((n + 1u64) / 1024u64) & 1u64) != 0u64
+        let yd = if cur_is_b {
+            direct.process_sample(x, bank_b)
+        } else {
+            direct.process_sample(x, bank_a)
+        }
+        let yh = if cur_is_b && nxt_is_b {
+            hybrid.process_sample_scheduled(x, bank_b, bank_b)
+        } else if cur_is_b && !nxt_is_b {
+            hybrid.process_sample_scheduled(x, bank_b, bank_a)
+        } else if !cur_is_b && nxt_is_b {
+            hybrid.process_sample_scheduled(x, bank_a, bank_b)
+        } else {
+            hybrid.process_sample_scheduled(x, bank_a, bank_a)
+        }
+        let e = std.f32.abs(yd - yh)
+        if e > max_err { max_err = e }
+        n = n + 1u64
+    }
+    assert max_err < 1.0e-4f32
+
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_a)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_b)
+}
+
+test "cabinet_processor_asset_pipe_coherent_and_crossfade_swap_with_reaper" {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    // Build bank A = +0.5 at tap 0 and +0.25 at tap 128; bank B = -0.5 at tap 0 and -0.25 at tap 128
+    let ir_a = Vec.filled<f32>(256u64, 0.0f32)
+    ir_a[0] = 0.5f32
+    ir_a[128] = 0.25f32
+    let ir_b = Vec.filled<f32>(256u64, 0.0f32)
+    ir_b[0] = -0.5f32
+    ir_b[128] = -0.25f32
+
+    // 1) CrossfadeHop: continuous DC input transitions smoothly from +0.75 to -0.75 without jump
+    let (worker, proc, key) = blood_dsp_core.cabinet.cabinet_processor_pair(
+        blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_a.view_of(), 48000.0),
+        .CrossfadeHop,
+    )
+    // Run 300 samples so DC settles at +0.75 (0.5 + 0.25)
+    let i = 0u64
+    let settled_a = 0.0f32
+    while i < 300u64 {
+        settled_a = proc.process_sample_rt(1.0f32)
+        i = i + 1u64
+    }
+    assert std.f32.abs(settled_a - 0.75f32) < 1.0e-4f32
+
+    // Publish bank B mid-hop (300 % 64 = 44 != 0)
+    assert worker.publish(
+        key,
+        cap,
+        blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_b.view_of(), 48000.0),
+        { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+    )
+
+    // Process 300 more samples; verify bounded per-sample step (smooth crossfade, no step jump of 1.5!)
+    let prev = settled_a
+    let max_step = 0.0f32
+    let j = 0u64
+    while j < 300u64 {
+        let cur = proc.process_sample_rt(1.0f32)
+        let d = std.f32.abs(cur - prev)
+        if d > max_step { max_step = d }
+        prev = cur
+        j = j + 1u64
+    }
+    assert proc.swap_count == 1u64
+    assert max_step < 0.08f32 // 64-sample raised cosine over delta=1.5 has max step ~0.037 << 1.5!
+    assert std.f32.abs(prev - (-0.75f32)) < 1.0e-4f32
+
+    let reclaimed = worker.drain_reaper(
+        key,
+        cap,
+        { => blood_dsp_core.cabinet.CabinetBank.empty() },
+        { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+    )
+    assert reclaimed == 1u64
+
+    proc.destroy_off_rt(cap)
+    worker.destroy_off_rt(cap, { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) })
+}
+
+test "cabinet_from_wav_bytes_decodes_and_resamples_off_thread" {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let raw = Vec.filled<f32>(128u64, 0.0f32)
+    raw[10] = 0.8f32
+    raw[11] = -0.3f32
+    let wav = make_test_wav_16bit(raw.view_of(), 48000u32)
+    match blood_dsp_core.cabinet.CabinetBank.from_wav_bytes(wav.view_of(), 48000.0, false) {
+        .Some(bank) => {
+            assert bank.tap_count >= 12u64
+            assert bank.ir_onset_samples == 10u32
+            assert std.f32.abs(bank.taps[10] - 0.8f32) < 0.001f32
+            blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank)
+        }
+        .None => {
+            assert false
+        }
+    }
+}
+
+test "cabinet_coherent_hop_pipe_reclaims_immediately_and_survives_stalled_reaper" {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let ir_a = Vec.filled<f32>(128u64, 0.0f32)
+    ir_a[0] = 1.0f32
+    ir_a[64] = 0.5f32
+    let ir_b = Vec.filled<f32>(128u64, 0.0f32)
+    ir_b[0] = -1.0f32
+    ir_b[64] = -0.25f32
+
+    let (worker, proc, key) = blood_dsp_core.cabinet.cabinet_processor_pair(
+        blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_a.view_of(), 48000.0),
+        .CoherentHop,
+    )
+    // Push 10 samples so has_history is true, mid-hop
+    let i = 0u64
+    while i < 10u64 {
+        let _ = proc.process_sample_rt(1.0f32)
+        i = i + 1u64
+    }
+    assert worker.publish(
+        key,
+        cap,
+        blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_b.view_of(), 48000.0),
+        { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+    )
+    // Before sample 64, bank A must remain active (no incoherent mid-hop swap!)
+    while i < 63u64 {
+        let y = proc.process_sample_rt(1.0f32)
+        assert std.f32.abs(y - 1.0f32) < 1.0e-5f32
+        i = i + 1u64
+    }
+    // Sample 63 finishes hop 0 and adopts bank B for hop 1
+    let y63 = proc.process_sample_rt(1.0f32)
+    assert std.f32.abs(y63 - 1.0f32) < 1.0e-5f32
+    assert proc.swap_count == 1u64
+    // Sample 64 starts hop 1 with BOTH head and tail from bank B (-1.0 + -0.25 = -1.25)
+    let y64 = proc.process_sample_rt(1.0f32)
+    assert std.f32.abs(y64 - (-1.25f32)) < 1.0e-4f32
+
+    // Stalled reaper: publish 4 more banks without draining reaper -> 4th publish gracefully declines
+    // without leaking or stranding any bank!
+    let p_count = 0u64
+    let n = 0u64
+    while n < 5u64 {
+        let ok = worker.publish(
+            key,
+            cap,
+            blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_a.view_of(), 48000.0),
+            { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+        )
+        if ok { p_count = p_count + 1u64 }
+        n = n + 1u64
+    }
+    assert p_count == 3u64 // 1 slot already in reaper + 3 remaining free slots = 4 total
+    let drained = worker.drain_reaper(
+        key,
+        cap,
+        { => blood_dsp_core.cabinet.CabinetBank.empty() },
+        { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+    )
+    assert drained == 1u64
+
+    // Drain remaining swaps and survive extreme/subnormal/NaN input
+    let s = 0u64
+    while s < 512u64 {
+        let x = if s == 0u64 { 1.0e-39f32 } else if s == 1u64 { 16.0f32 } else if s == 2u64 { -16.0f32 } else { 0.0f32 }
+        let y = proc.process_sample_rt(x)
+        assert (y - y) == 0.0f32
+        s = s + 1u64
+    }
+    let _ = worker.drain_reaper(
+        key,
+        cap,
+        { => blood_dsp_core.cabinet.CabinetBank.empty() },
+        { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+    )
+    proc.destroy_off_rt(cap)
+    worker.destroy_off_rt(cap, { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) })
+}

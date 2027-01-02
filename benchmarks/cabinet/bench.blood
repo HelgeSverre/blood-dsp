@@ -1,0 +1,201 @@
+namespace cabinet_bench
+
+priv struct BenchState {
+    pub direct: blood_dsp_core.cabinet.DirectCabinetFir
+    pub hybrid: blood_dsp_core.cabinet.CabinetConvolver
+    pub bank_a: blood_dsp_core.cabinet.CabinetBank
+    pub bank_b: blood_dsp_core.cabinet.CabinetBank
+    pub proc: blood_dsp_core.cabinet.CabinetProcessor
+    pub worker: blood_dsp_core.rt_sync.AssetPipeWorker<blood_dsp_core.cabinet.CabinetBank>
+    pub key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>
+    pub os: blood_dsp_core.rates.HiirOversampler4x
+    pub low: [f32; 3]
+    pub env: f32
+    pub tone: f32
+}
+
+priv linear struct BenchBox {
+    pub st: BenchState
+}
+
+priv fn make_noise_ir(seed: u64) -> Vec<f32> {
+    let x = seed
+    let ir = Vec.filled<f32>(blood_dsp_core.cabinet.CABINET_MAX_TAPS, 0.0f32)
+    let i = 0u64
+    while i < blood_dsp_core.cabinet.CABINET_MAX_TAPS {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        let v = (x & 0x7FFFFFFFu64).to_f64() / 2147483647.0
+        ir[i] = ((v * 2.0 - 1.0) * 0.02).to_f32()
+        i = i + 1u64
+    }
+    ir
+}
+
+priv fn amp_stage_tick(mut st: BenchState, x_in: f32, dt: f32) -> f32 {
+    let x = x_in
+    let k = 0u64
+    while k < 3u64 {
+        let rate = 500.0f32 + 350.0f32 * k.to_f32()
+        st.low[k] = st.low[k] + (x - st.low[k]) * (dt * rate)
+        let hp = x - st.low[k]
+        x = std.f32.tanh(3.0f32 * hp + 0.1f32) - 0.09966799f32
+        k = k + 1u64
+    }
+    let a = 1.0f32 - std.f32.exp(-40000.0f32 * dt)
+    st.tone = st.tone + (x - st.tone) * a
+    let ax = std.f32.abs(st.tone)
+    let tc = if ax > st.env { 0.015f32 } else { 0.15f32 }
+    st.env = st.env + (ax - st.env) * (dt / tc)
+    st.tone / (1.0f32 + 0.25f32 * st.env)
+}
+
+priv fn amp_os_tick(mut st: BenchState, x: f32, os_factor: u32) -> f32 {
+    if os_factor == 0u32 {
+        return x
+    }
+    if os_factor == 2u32 {
+        let dt = 1.0f32 / 96000.0f32
+        let (a, b) = st.os.up1.upsample(x)
+        let u = amp_stage_tick(mut st, a, dt)
+        let v = amp_stage_tick(mut st, b, dt)
+        return st.os.down1.downsample(u, v)
+    }
+    let dt = 1.0f32 / 192000.0f32
+    let (a, b) = st.os.up1.upsample(x)
+    let (c0, d0) = st.os.up2.upsample(a)
+    let y0 = amp_stage_tick(mut st, c0, dt)
+    let y1 = amp_stage_tick(mut st, d0, dt)
+    let (c1, d1) = st.os.up2.upsample(b)
+    let y2 = amp_stage_tick(mut st, c1, dt)
+    let y3 = amp_stage_tick(mut st, d1, dt)
+    let lo = st.os.down2.downsample(y0, y1)
+    let hi = st.os.down2.downsample(y2, y3)
+    st.os.down1.downsample(lo, hi)
+}
+
+@export("cab_bench_create")
+pub fn cab_bench_create() -> u64 {
+    let ir_a = make_noise_ir(12u64)
+    let ir_b = make_noise_ir(99u64)
+    let bank_a = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_a.view_of(), 48000.0)
+    let bank_b = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_b.view_of(), 48000.0)
+    let init_p = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir_a.view_of(), 48000.0)
+    let (worker, proc, key) = blood_dsp_core.cabinet.cabinet_processor_pair(move init_p, .CrossfadeHop)
+    let b = BenchBox {
+        st: BenchState {
+            direct: blood_dsp_core.cabinet.DirectCabinetFir.new()
+            hybrid: blood_dsp_core.cabinet.CabinetConvolver.new()
+            bank_a: move bank_a
+            bank_b: move bank_b
+            proc: move proc
+            worker: move worker
+            key
+            os: blood_dsp_core.rates.HiirOversampler4x.new()
+            low: [0.0f32; 3]
+            env: 0.0f32
+            tone: 0.0f32
+        }
+    }
+    let hk = std.hot.box_key<BenchBox>()
+    match std.hot.try_box_new_shared_with_key(move b, hk) {
+        .Ok(h) => h
+        .Err(v) => {
+            let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+            let BenchBox { st } = move v
+            let BenchState { direct: _, hybrid: _, bank_a: ba, bank_b: bb, proc: pr, worker: wk, key: _, os: _, low: _, env: _, tone: _ } = move st
+            pr.destroy_off_rt(cap)
+            wk.destroy_off_rt(cap, { c, move bk => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move bk) })
+            blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move ba)
+            blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bb)
+            0u64
+        }
+    }
+}
+
+@export("cab_bench_run_block")
+pub fn cab_bench_run_block(
+    handle: u64,
+    in_ptr: std.ffi.Ptr<f32>,
+    out_ptr: std.ffi.MutPtr<f32>,
+    frames: u32,
+    mode: u32,
+    os_factor: u32,
+) -> f32 {
+    let hk = std.hot.box_key<BenchBox>()
+    match std.hot.try_box_ticket(handle, hk) {
+        .Claimed(ticket) => {
+            let (lease, b) = std.hot.box_open(move ticket)
+            let sum = 0.0f32
+            let i = 0u32
+            while i < frames {
+                let x = provide { std.Unsafe } {
+                    std.ffi.Ptr.read_at(in_ptr, i.to_u64())
+                }
+                let s = amp_os_tick(mut b.st, x, os_factor)
+                let y = if mode == 0u32 {
+                    b.st.direct.process_sample(s, b.st.bank_a)
+                } else if mode == 1u32 {
+                    b.st.hybrid.process_sample(s, b.st.bank_a)
+                } else {
+                    b.st.proc.process_sample_rt(s)
+                }
+                provide { std.Unsafe } {
+                    std.ffi.MutPtr.write_at(out_ptr, i.to_u64(), y)
+                }
+                sum = sum + y
+                i = i + 1u32
+            }
+            std.hot.box_restore(move lease, move b)
+            sum
+        }
+        .Invalid => 0.0f32
+        .Busy => 0.0f32
+    }
+}
+
+@export("cab_bench_publish_swap")
+pub fn cab_bench_publish_swap(handle: u64, which: u32) -> u32 {
+    let hk = std.hot.box_key<BenchBox>()
+    match std.hot.try_box_ticket(handle, hk) {
+        .Claimed(ticket) => {
+            let (lease, b) = std.hot.box_open(move ticket)
+            let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+            let _ = b.st.worker.drain_reaper(
+                b.st.key,
+                cap,
+                { => blood_dsp_core.cabinet.CabinetBank.empty() },
+                { c, move bk => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move bk) },
+            )
+            let ir = make_noise_ir(if which == 0u32 { 12u64 } else { 99u64 })
+            let next_b = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), 48000.0)
+            let ok = b.st.worker.publish(
+                b.st.key,
+                cap,
+                move next_b,
+                { c, move bk => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move bk) },
+            )
+            std.hot.box_restore(move lease, move b)
+            if ok { 1u32 } else { 0u32 }
+        }
+        .Invalid => 0u32
+        .Busy => 0u32
+    }
+}
+
+@export("cab_bench_destroy")
+pub fn cab_bench_destroy(handle: u64) {
+    match std.hot.try_box_into_inner<BenchBox>(handle) {
+        .Some(v) => {
+            let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+            let BenchBox { st } = move v
+            let BenchState { direct: _, hybrid: _, bank_a: ba, bank_b: bb, proc: pr, worker: wk, key: _, os: _, low: _, env: _, tone: _ } = move st
+            pr.destroy_off_rt(cap)
+            wk.destroy_off_rt(cap, { c, move bk => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move bk) })
+            blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move ba)
+            blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bb)
+        }
+        .None => {}
+    }
+}
