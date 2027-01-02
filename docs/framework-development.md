@@ -1,6 +1,6 @@
 # Framework Development Guide
 
-This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the reference portfolio (18 reference plugins across 17 bundles).
+This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the reference plugins in `examples/`.
 
 *(If you are building your own audio plugin using Blood DSP, you do **not** need to clone this repository — follow the **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** instead.)*
 
@@ -37,7 +37,7 @@ Optional host conformance validators: `clap-validator`, `pluginval`, `lv2lint` (
 Run `just` (with no arguments) to print all categorized recipes:
 
 ```sh
-# Static RT-safety lint (26 pure packages), workspace typecheck, and all workspace release tests
+# Static RT-safety lint, workspace typecheck, and all workspace release tests
 just lint && just check && just test
 
 # Sanitizers (ASan, TSan, UBSan) and Blood VM fuzzer
@@ -80,7 +80,7 @@ To add an example:
 ### Launch the WebAssembly Browser Playground
 
 ```sh
-just web-demo      # serves http://127.0.0.1:8787 (AudioWorklet SAB + WebMIDI + ARIA)
+just web-demo      # builds the web cores and serves http://127.0.0.1:8787 (AudioWorklet SAB + WebMIDI + ARIA)
 just web-assets    # regenerate WebP rail thumbnails & WOFF2 font subset
 ```
 

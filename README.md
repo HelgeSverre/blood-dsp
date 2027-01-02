@@ -55,17 +55,17 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#bloody"><img src="assets/examples/bloody.png" alt="Bloody Circulation Synthesizer" width="300"></a><br>
       <strong><a href="https://helgesverre.github.io/blood-dsp/#bloody">Bloody</a></strong><br>
-      <sub>0→2 · 8-voice circulation wavetable synth, 51 params, 24 presets, BLD2 recall &amp; Cmd+Z undo</sub>
+      <sub>0→2 · 8-voice circulation wavetable synth with presets, BLD2 recall &amp; Cmd+Z undo</sub>
     </td>
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#rack"><img src="assets/examples/rack.png" alt="Rack Modular Synthesizer Sandbox" width="300"></a><br>
       <strong><a href="https://helgesverre.github.io/blood-dsp/#rack">Rack</a></strong><br>
-      <sub>0→2 · 38-module Eurorack sandbox, 204 params, patch cables &amp; 8 KB live <code>rt-blob</code> telemetry</sub>
+      <sub>0→2 · Eurorack sandbox with patch cables &amp; 8 KB live <code>rt-blob</code> telemetry</sub>
     </td>
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#awakth"><img src="assets/examples/awakth.png" alt="Awakth Dual-Layer Supersaw Synth" width="300"></a><br>
       <strong><a href="https://helgesverre.github.io/blood-dsp/#awakth">Awakth</a></strong><br>
-      <sub>0→2 · 16-voice dual-layer supersaw poly-synth, 189 params, 47 presets, 16-route mod matrix</sub>
+      <sub>0→2 · 16-voice dual-layer supersaw poly-synth with presets and a mod matrix</sub>
     </td>
   </tr>
   <tr>
@@ -77,7 +77,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#nineohnine"><img src="assets/examples/nineohnine.png" alt="NineOhNine TR-909 Rhythm Composer" width="300"></a><br>
       <strong><a href="https://helgesverre.github.io/blood-dsp/#nineohnine">NineOhNine</a></strong><br>
-      <sub>0→12 multi-out · TR-909 drum machine, 70 params, 48 patterns, SMF <code>.mid</code> export</sub>
+      <sub>0→12 multi-out · TR-909 drum machine with patterns and SMF <code>.mid</code> export</sub>
     </td>
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#reverberb"><img src="assets/examples/reverberb.png" alt="Reverberb Morphing Plate Reverb" width="300"></a><br>
@@ -116,7 +116,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#vitriol"><img src="assets/examples/vitriol.png" alt="Vitriol Acid Bass Line" width="300"></a><br>
       <strong><a href="https://helgesverre.github.io/blood-dsp/#vitriol">Vitriol</a></strong><br>
-      <sub>0→2 · Acid bass line: coupled 4-pole diode ladder, overdrive, filter FM, accent-sweep capacitor, variable slide &amp; a 16-step sequencer with 24 patterns</sub>
+      <sub>0→2 · Acid bass line: coupled 4-pole diode ladder, overdrive, filter FM, accent-sweep capacitor, variable slide &amp; a 16-step pattern sequencer</sub>
     </td>
   </tr>
   <tr>
@@ -166,7 +166,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
 
 ## Highlights
 
-- **One pure-Blood codebase, 9 targets:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
+- **One pure-Blood codebase, every target:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
 - **4-layer real-time safety:** Empty `needs {}` effects ban I/O, clocks, tasks, and `Unsafe` at compile time; `linear` assets + `ReaperCap` prevent audio-thread frees; `@budget(max_heap_allocs: 0)` catches accidental allocations; `blood-dsp lint-rt` and outer C-shim FTZ/DAZ (`blood_rt_guard.h`) close remaining holes.
 - **Hardware-accelerated native & browser UIs:** Pure-Blood `Canvas2D` vector streams render identically via **macOS Metal GPU** (default `CAMetalLayer` w/ automatic CoreGraphics fallback — `1` draw call, `16×–37×` faster than CG), **iOS UIKit/CoreGraphics**, **Windows Direct2D + DirectWrite OFL fonts**, **Linux X11/Cairo/Pango**, and **HTML5 Canvas2D**, with native **macOS `NSAccessibility`**, **Windows UIA**, **Linux AT-SPI2**, and **Web ARIA** built in.
 - **Ready-made plugin controls:** Knobs, faders, menus, envelopes, step editors, a keyboard, spectrum displays and meters share one look, with light and dark versions. See them all in the **[Widget Library](docs/widgets.md)**.
@@ -217,7 +217,7 @@ On macOS `--formats` defaults to `clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone`
 
 ### 3. Or Add Packages Directly to Any Blood Project
 
-All 12 packages under `packages/` can be consumed directly via Blood's Git subfolder dependencies (`blood pkg lock` resolves transitive workspace deps and pins BLAKE3 hashes in `package.lock`):
+The packages under `packages/` can be consumed directly via Blood's Git subfolder dependencies (`blood pkg lock` resolves transitive workspace deps and pins BLAKE3 hashes in `package.lock`):
 
 ```blood
 // package.blood
@@ -324,7 +324,7 @@ flowchart LR
 | **`blood_dsp_plugin`** | `caps: []` | `PluginMeta`, `HardwareTopology`, latency-compensated `SoftBypass`, `Editor` trait & `linear` `EditorHandle` |
 | **`blood_dsp_hw`** | `caps: []` | Pure off-RT hardware synth editor engine over mockable `service MidiHardware`: `SysExParamBinding`, 6-byte DIN TX pacer, drag coalescer, echo suppressor, `BulkTransferFsm`, local-authorized `TotalRecallChunk` |
 | **`blood_dsp_hw_librarian`** | `[.Clock, .Env, .Fs, .Stdio]` | Desktop persistent patch librarian on first-party `pkg/bsqlite` WAL + `pkg/fuzzy` |
-| **`blood_dsp_ui`** | `caps: []` | 22-opcode `Canvas2D` vector API (`BloodDrawCmdV1`), headless `WidgetContext.*_control` interaction layer + [standard widgets](docs/widgets.md) (knobs, menus, envelopes, spectrum, meters, keyboard), `layout` helpers, `UiModel`, `A11yTree` + 6 WCAG 2.1 AA / color-blind palettes |
+| **`blood_dsp_ui`** | `caps: []` | `Canvas2D` vector API (`BloodDrawCmdV1`), headless `WidgetContext.*_control` interaction layer + [standard widgets](docs/widgets.md) (knobs, menus, envelopes, spectrum, meters, keyboard), `layout` helpers, `UiModel`, `A11yTree` + WCAG 2.1 AA / color-blind palettes |
 | **`blood_dsp_ui_cpu`** | `caps: []` | Pure-Blood 32×32 dirty-tile software rasterizer + BGRA PNG encoder |
 | **`blood_dsp_ui_gpu`** | `caps: []` | Pure-Blood GPU display-list batcher (128-byte `@repr(C)` `GpuInstance`, Z-ordered `DrawRun`s) paired with the analytical SDF macOS Metal renderer (`shims/ui_native/blood_ui_metal.m`) |
 | **`blood_dsp_cabi`** | `caps: []` + `ffi` | Canonical `@repr(C)` `blood_dsp_v1` ABI mirrors, `"BDSP"` stream bridge, event decoder |
@@ -338,7 +338,7 @@ flowchart LR
 - **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** — Installing the CLI, consuming `.Git` packages, scaffolding zero-FFI plugins, `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 builds.
 - **[Widget Library](docs/widgets.md)** — Every standard widget with a picture, its parameters and a code example.
 - **[External Blood DSP Libraries Guide](docs/external-dsp-libraries.md)** — Wrapping third-party `caps: []` Blood DSP crates (`blood-sound`, `bruit`, or internal libraries) inside Blood DSP plugins with verified lifecycle, `AssetPipe`, `SoftBypass`, and `lint-rt` patterns.
-- **[API Reference](docs/api-reference.md)** — Source-verified reference for all 12 Blood packages, 4 C-ABI headers, Web JS runtime modules, and `blood-dsp` CLI commands.
+- **[API Reference](docs/api-reference.md)** — Source-verified reference for the Blood packages, C-ABI headers, Web JS runtime modules, and `blood-dsp` CLI commands.
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
 ### For Framework Contributors & Reference Portfolio

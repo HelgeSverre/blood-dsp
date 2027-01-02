@@ -7,12 +7,12 @@ Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and m
 - **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** — Installing the `blood-dsp` CLI (no repo clone), adding Blood DSP `.Git` packages to `package.blood`, scaffolding zero-FFI plugins (`blood-dsp new`), `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 cross-compilation.
 - **[Wrapping External Blood DSP Libraries](external-dsp-libraries.md)** — Integrating third-party or internal pure-Blood (`caps: []`) DSP crates via `.Path` / `.Git`, enforcing capability & RT safety (`blood pkg lock`, `blood-dsp lint-rt`), adapting mono/stereo/block APIs, `AssetPipe` + `ReaperCap` asset swaps, `SoftBypass`, and end-to-end CLAP + WASM bundling.
 - **[Widget Library](widgets.md)** — Every standard widget with a picture, its parameters and a code example.
-- **[API Reference](api-reference.md)** — Source-verified reference for all 12 Blood packages (`blood_dsp_core` through `blood_dsp_test`), the 4 C-ABI headers (`shims/include/`), the WebAudio/Canvas2D/ARIA JS runtime (`shims/web/`), and the `blood-dsp` CLI.
+- **[API Reference](api-reference.md)** — Source-verified reference for the Blood packages (`blood_dsp_core` through `blood_dsp_test`), the C-ABI headers (`shims/include/`), the WebAudio/Canvas2D/ARIA JS runtime (`shims/web/`), and the `blood-dsp` CLI.
 - **[Architecture Overview](architecture.md)** — Capability boundaries (`caps: []` vs quarantined entry), 4-layer real-time safety, `blood_dsp_v1` C-ABI, native/mobile/Web targets, Metal GPU / CoreGraphics / Direct2D / Cairo / HTML5 Canvas2D rendering, and Accessibility.
 
 ## For Framework Contributors
 
-- **[Framework Development Guide](framework-development.md)** — Cloning the repository, `just` recipes, running the workspace tests & sanitizers, building and launching the 18 reference plugins across 17 bundles + WebAssembly playground, multi-format validation, and release installer packaging.
+- **[Framework Development Guide](framework-development.md)** — Cloning the repository, `just` recipes, running the workspace tests & sanitizers, building and launching the reference plugins + WebAssembly playground, multi-format validation, and release installer packaging.
 - **[Portfolio Audio Quality & CPU Benchmark](reports/audio-benchmark.md)** — Reproducible 48 kHz / 128-sample ITU-R BS.1770-4 LUFS, 4× Kaiser-Sinc True Peak, DC offset, T60, unity null, MIDI timing, 16-voice CPU %, and FTZ/DAZ safety report across the benchmarked reference plugins.
 
 ## Historical Plans & Primary-Source Research

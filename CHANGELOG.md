@@ -7,8 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Standard widgets (`blood_dsp_ui.standard_widgets`):** 26 controls and displays with one look for plugins that do not draw their own: knob, slider, fader, number field, toggle, button, options, menu, preset bar, text field, list, XY pad, envelope, steps, keyboard, waveform, spectrum with draggable points, oscilloscope, level, gain reduction, loudness and correlation meters, panel, heading, lamp and tooltip. Four looks (Graphite, Paper, Dark Studio, Light Lab), one colour to set, and a disabled state. `docs/widgets.md` shows each with a picture, its parameters and an example. `just widget-gallery` opens them all in one window and `just widget-shots` retakes the pictures.
+- **Standard widgets (`blood_dsp_ui.standard_widgets`):** controls and displays with one look for plugins that do not draw their own: knob, slider, fader, number field, toggle, button, options, menu, preset bar, text field, list, XY pad with an optional trail, ADSR and AHDSR envelopes, an envelope with any number of points, steps, keyboard, waveform, spectrum with draggable points, oscilloscope, level, gain reduction, loudness and correlation meters, panel, heading, lamp and tooltip. Four looks (Graphite, Paper, Dark Studio, Light Lab), one colour to set, and a disabled state. `docs/widgets.md` shows each with a picture, its parameters and an example. `just widget-gallery` opens them all in one window and `just widget-shots` retakes the pictures.
 - **Two parameters at once in the headless controls:** `WidgetContext.xy_pad_control` for a surface and `xy_handle_control` for a point on a curve, with Shift for fine, double-click to reset, and Tab and arrow keys.
+- **Keyboard for the whole set of standard widgets:** Tab reaches buttons, menus, the preset bar, text fields, lists, steps and envelope points, not only parameters. Enter and Space press, the arrow keys move in lists, steps, points and open menus. A plugin that draws its own controls gets the same from `WidgetContext.key_stop`, `key_list`, `key_grid` and `menu_keys`, and keeps its Tab order if it does not call them.
+- **Dynamics and modulation effects in `blood_dsp_core`:** `dynamics.blood`, and chorus, flanger, phaser, tremolo, vibrato and ensemble in `modulation.blood`.
+- **Modulation sources:** `ModLfo`, `AhdsrEnv` and `MultiStageEnv` in `blood_dsp_core.envelopes`; `StepModulator`, `RandomMod` and `ModSourceBank` in `blood_dsp_synth.mod_sources`.
+- **More filters and equalizers in `blood_dsp_core`:** Chebyshev I and II, elliptic, linear-phase FIR, equalizer and crossover, `SlidingSvfChain` and `DynamicEqBand`.
+- **Metering and analysis in `blood_dsp_core`:** LUFS, true peak, correlation, `SpectrumAnalyzer` and `OnsetDetector`.
+- **Saturation in `blood_dsp_core`:** tube, tape, diode and wavefolder stages with antiderivative antialiasing.
+- **Sampler, `GrainEngine`, pitch shift and time stretch in `blood_dsp_core`.**
+- **Guides:** using a DSP library from another repository (`docs/external-dsp-libraries.md`), and a benchmark against JUCE, DPF and iPlug2 (`benchmarks/compare`).
 - **Blood Sustain (`examples/blood_sustain`):** a guitar amp suite with drive pedals, oversampled valve amps, cabinets, wah and sustain.
   - The panel is a rendered amplifier with its pedals in front (1280 x 800). Knobs, grille, microphone, treadle and lamps follow the parameters. The cabinet's response shows over the grille while the cuts or the microphone move. Undo, tap tempo, arrow keys on the control touched last. The Blender scene and the packing script are in `examples/blood_sustain/art`.
   - Guitar: volume (with the treble loss of a passive control), tone, and a pickup switch: as played, out of phase, neck. The old Out-of-Phase parameter still works and counts as that position.
@@ -28,11 +36,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - `blood-dsp new --gui` starts with the standard widgets and puts their font, Instrument Sans, in the project.
+- A CLI built from a checkout points new projects at the `main` branch of the SDK instead of the last release, which may lack packages that the template uses. An installed CLI still uses the version it came with.
+- `just web-demo` builds the web cores before it serves them, and the page names a core that is missing. Before, it could show an old build or fail with a WebAssembly error.
+- The scalar, rate and smoothing helpers that several DSP modules had copies of are public in `blood_dsp_core.math`.
+- CI on macOS runs clap-validator, pluginval and auval on every bundle.
 - Previous and next arrows are small solid triangles instead of the characters `<` and `>` in JT4000, Nineohnine, Biopsy and Vitriol. `blood_dsp_ui.canvas_widgets.arrow_icon` draws them.
 - Blood EQ opens in the web playground with a six-band preset. A playground card in `examples/examples.json` can name clicks to make when it opens (`open_clicks`); plugins in a host are unaffected.
 
 ### Removed
 - The styled widgets of `blood_dsp_ui.canvas_widgets` (`knob`, `slider_h`, `preset_bar` and others) and `WidgetPalette`. `blood_dsp_ui.standard_widgets` replaces them; the colours of `dark_studio` and `light_lab` live on as looks. The `*_control` functions stay.
+
+### Fixed
+- Cabinets are equally loud at every sample rate. Impulse responses, both the built-in ones of Blood Sustain and a WAV loaded with normalization, were 3 dB louder at 96 kHz than at 48 kHz.
+- The Guitar Loop button of the web playground starts the audio when it is off.
 
 ## [0.3.0] - 2027-01-02
 
