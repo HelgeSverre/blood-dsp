@@ -1,28 +1,460 @@
 namespace blood_brigade.engine
 
-// The audio side. Placeholder signal path: level only.
+// The audio side: chorus and delay in series, in either order, then the level and the bypass.
+//
+// Chorus. Two 256-stage bucket-brigade lines fed with the mono sum, one per output, under the dry
+// signal. Wet and dry stand in the ratio measured on the instruments (see WET_OVER_DRY). Modes I
+// and II have the rates calculated from the Juno-106's parts (0.55 and 0.90 Hz; its service notes
+// print none) over the delay range measured on a Juno-60, which has the same chip, filters and
+// mixing resistors. The two lines swing in opposite directions. I + II does not exist on the 106:
+// it is the Juno-60's third mode, a fast shallow vibrato with both lines in step.
+//
+// Delay. Two lines of 16384 stages (four 4096-stage chips in a row) on one clock, between the
+// halves of a compander. The filters follow the clock at a third of it, and the feedback passes a
+// soft limiter, which is what holds a delay that feeds itself in check.
+
+const CHORUS_STAGES: u64 = 256u64
+const DELAY_STAGES: u64  = 16384u64
+
+/// LFO rates in Hz, and the range of the delay in milliseconds.
+pub const RATE_I: f64    = 0.55
+pub const RATE_II: f64   = 0.90
+pub const RATE_BOTH: f64 = 9.75
+pub const SWEEP_MIN: f64 = 1.66
+pub const SWEEP_MAX: f64 = 5.35
+pub const BOTH_MIN: f64  = 3.3
+pub const BOTH_MAX: f64  = 3.7
+
+/// Wet over dry: 1.257 / 0.863 = +3.27 dB, measured (Ultramaster KR-106 notes). The mixing
+/// resistors alone give +1.62 dB, the rest is gain in the chip.
+pub const WET_OVER_DRY: f64 = 1.4565
+
+/// Our choice: the hardware leaves the dry gain alone and gets louder by some 4 dB with the chorus
+/// in. Here the mix is turned down so that a chord stays as loud as with the chorus off.
+pub const CHORUS_TRIM: f64 = 0.58
+
+/// Hiss of the chorus: RMS of each output in dBFS. Measured hardware hisses 48.5 dB below the
+/// signal; we take -12 dBFS RMS for the signal.
+pub const HISS_DBFS: f64 = -60.5
+/// Line noise that gives it. Found by measurement; a test holds the two together.
+const HISS_LINE: f64 = 0.00172
+/// Noise of the delay's chips against a full line, -60 dB. It sits inside the compander, so it is
+/// heard under the repeats and gone without them.
+const DELAY_HISS: f64 = 0.001
+
+/// Distortion of the chips (`Bbd.drive`). The chorus chip makes 0.3 % at nominal level and has
+/// 20 dB in hand; the four of the delay make about 2 % and overload 8 dB above full scale.
+const CHORUS_DRIVE: f64 = 0.1
+const DELAY_DRIVE: f64  = 0.5
+
+/// Averaging time of the delay's compander, in the 2.2 to 10 ms of delay pedals.
+const COMPANDER_MS: f64 = 5.0
+
+/// Loop gain at 100 % feedback. Above 1 / FEEDBACK_MAX (91 %) the delay feeds itself.
+pub const FEEDBACK_MAX: f64 = 1.1
+/// Upper end of the filters that follow the clock.
+const BAND_MAX: f64 = 10000.0
+/// -3 dB point of the unscaled filter before the chip.
+const PRE_HZ: f64 = 6526.0
+
+/// Longest tail reported, when the delay feeds itself.
+pub const TAIL_CAP_S: f64 = 60.0
+
+const TAU: f64 = 6.283185307179586
+/// Samples between two updates of filters that are moving.
+const CONTROL: u32 = 16u32
+
+/// A value on its way to another, exponentially, and exactly there in the end.
+@derive(Copy)
+priv struct Glide { now: f64, goal: f64, k: f64 }
+
+priv fn glide(x: f64) -> Glide { Glide { now: x, goal: x, k: 1.0 } }
+
+priv fn Glide.time(mut g: Glide, ms: f64, sr: f64) { g.k = 1.0 - std.f64.exp(-1000.0 / (ms * sr)) }
+
+/// Steps on; false when it has arrived.
+priv fn Glide.step(mut g: Glide) -> bool {
+    if g.now == g.goal { return false }
+    let d = g.goal - g.now
+    g.now = if d < 1.0e-6 && d > -1.0e-6 { g.goal } else { g.now + g.k * d }
+    true
+}
+
+/// First-order high-pass: what the coupling capacitors do.
+@derive(Copy)
+priv struct Cap { low: f64, k: f64 }
+
+priv fn cap(hz: f64, sr: f64) -> Cap { Cap { low: 0.0, k: 1.0 - std.f64.exp(-TAU * hz / sr) } }
+
+priv fn Cap.tick(mut c: Cap, x: f64) -> f64 {
+    c.low = blood_dsp_core.math.flush_denormal_f64(c.low + c.k * (x - c.low))
+    x - c.low
+}
+
+/// Second-order Butterworth low-pass that may be swept (trapezoidal state-variable form).
+@derive(Copy)
+priv struct Soft { a: f64, b: f64 }
+
+priv fn Soft.tick(mut s: Soft, x: f64, g: f64, d: f64) -> f64 {
+    let v1 = d * (s.a + g * (x - s.b))
+    let v2 = s.b + g * v1
+    s.a = blood_dsp_core.math.flush_denormal_f64(2.0 * v1 - s.a)
+    s.b = blood_dsp_core.math.flush_denormal_f64(2.0 * v2 - s.b)
+    v2
+}
+
+/// Soft limiter of the feedback: straight for small signals, never past 1.
+pub fn limit(x: f64) -> f64 {
+    let v = blood_dsp_core.math.clamp_f64(x, -3.0, 3.0)
+    v * (27.0 + v * v) / (27.0 + 9.0 * v * v)
+}
 
 pub struct Engine {
     pub sr: f64
     pub v: [f64; 12]
     pub tempo: f64
+    /// Nothing has sounded yet: the first sample takes every setting at once.
+    fresh: bool
+
+    // Chorus
+    cl: blood_dsp_core.bbd.Bbd
+    cr: blood_dsp_core.bbd.Bbd
+    c_in: Cap
+    c_outl: Cap
+    c_outr: Cap
+    resting: bool
+    warm: u32
+    phase: f64
+    rate: f64
+    centre: Glide
+    depth: Glide
+    /// The second line's LFO against the first's: -1 opposite, 1 in step.
+    against: Glide
+    sine: Glide
+    wet: Glide
+    dry: Glide
+    hiss: Glide
+    mono: Glide
+
+    // Delay
+    line: blood_dsp_core.bbd.Bbd
+    compl: blood_dsp_core.bbd.Compander
+    compr: blood_dsp_core.bbd.Compander
+    d_l: Cap
+    d_r: Cap
+    t_l: Soft
+    t_r: Soft
+    /// Natural logarithms of the time in seconds and the tone in Hz.
+    time: Glide
+    tone: Glide
+    fb: Glide
+    mix: Glide
+    edges: f64
+    tone_g: f64
+    tone_d: f64
+    open: f64
+    last_l: f64
+    last_r: f64
+    beat: u32
+    /// Gain of what goes into the lines. It follows the fade of `through`, as a switch of order or
+    /// an end of bypass would otherwise cut a step into the sound they store.
+    feed: f64
+
+    // Output
+    level: Glide
+    /// 1: processed, 0: the input as it came. Also dips while the order changes.
+    through: f64
+    swapped: bool
 }
 
 pub fn Engine.new() -> Engine {
-    let e = Engine { sr: 48000.0, v: [0.0; 12], tempo: 120.0 }
+    let e = Engine {
+        sr: 48000.0, v: [0.0; 12], tempo: 120.0, fresh: true
+        cl: blood_dsp_core.bbd.Bbd.new(CHORUS_STAGES), cr: blood_dsp_core.bbd.Bbd.new(CHORUS_STAGES)
+        c_in: cap(15.9, 48000.0), c_outl: cap(11.3, 48000.0), c_outr: cap(11.3, 48000.0)
+        resting: true, warm: 0u32, phase: 0.0, rate: RATE_I
+        centre: glide(0.0), depth: glide(0.0), against: glide(-1.0), sine: glide(0.0)
+        wet: glide(0.0), dry: glide(1.0), hiss: glide(0.0), mono: glide(0.0)
+        line: blood_dsp_core.bbd.Bbd.new(DELAY_STAGES)
+        compl: blood_dsp_core.bbd.Compander.new(COMPANDER_MS, 48000.0), compr: blood_dsp_core.bbd.Compander.new(COMPANDER_MS, 48000.0)
+        d_l: cap(15.9, 48000.0), d_r: cap(15.9, 48000.0), t_l: Soft { a: 0.0, b: 0.0 }, t_r: Soft { a: 0.0, b: 0.0 }
+        time: glide(0.0), tone: glide(0.0), fb: glide(0.0), mix: glide(0.0)
+        edges: 1.0, tone_g: 1.0, tone_d: 0.5, open: 1.0, last_l: 0.0, last_r: 0.0, beat: 0u32, feed: 1.0
+        level: glide(1.0), through: 1.0, swapped: false
+    }
     let i = 0u32
     while i < blood_brigade.params.COUNT { e.v[i.to_u64()] = blood_brigade.params.def_of(i).default; i = i + 1u32 }
+    e.cl.drive = CHORUS_DRIVE
+    e.cr.drive = CHORUS_DRIVE
+    e.line.drive = DELAY_DRIVE
+    e.cr.set_seed(0xD1B54A32D192ED03u64)
+    e.line.set_seed(0x94D049BB133111EBu64)
+    e.prepare(48000.0)
     e
 }
 
-pub fn Engine.prepare(mut e: Engine, sample_rate: f64) { e.sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 } }
-pub fn Engine.reset(mut e: Engine) { let _ = e }
-pub fn Engine.set_param(mut e: Engine, id: u32, plain: f64) { if id < blood_brigade.params.COUNT { e.v[id.to_u64()] = plain } }
-pub fn Engine.set_tempo(mut e: Engine, bpm: f64) { e.tempo = bpm }
-pub fn Engine.tail_seconds(e: Engine) -> f64 { let _ = e; 0.0 }
+/// Sets the sample rate and empties everything. Times are in seconds and filters in hertz, so the
+/// sound does not change with it.
+pub fn Engine.prepare(mut e: Engine, sample_rate: f64) {
+    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
+    e.sr = sr
+    e.cl.prepare(sr)
+    e.cr.prepare(sr)
+    e.line.prepare(sr)
+    e.centre.time(15.0, sr)
+    e.depth.time(15.0, sr)
+    e.against.time(15.0, sr)
+    e.sine.time(15.0, sr)
+    e.wet.time(8.0, sr)
+    e.dry.time(8.0, sr)
+    e.hiss.time(8.0, sr)
+    e.mono.time(8.0, sr)
+    e.time.time(40.0, sr)
+    e.tone.time(20.0, sr)
+    e.fb.time(10.0, sr)
+    e.mix.time(10.0, sr)
+    e.level.time(10.0, sr)
+    e.reset()
+}
+
+/// Empties the lines and filters; the settings stay.
+pub fn Engine.reset(mut e: Engine) {
+    e.rest_chorus()
+    e.phase = 0.0
+    e.clear_delay()
+    e.fresh = true
+}
+
+priv fn Engine.rest_chorus(mut e: Engine) {
+    e.cl.reset()
+    e.cr.reset()
+    e.c_in = cap(15.9, e.sr)
+    e.c_outl = cap(11.3, e.sr)
+    e.c_outr = cap(11.3, e.sr)
+    e.resting = true
+}
+
+priv fn Engine.clear_delay(mut e: Engine) {
+    e.line.reset()
+    e.compl.reset()
+    e.compr.reset()
+    e.d_l = cap(15.9, e.sr)
+    e.d_r = cap(15.9, e.sr)
+    e.t_l = Soft { a: 0.0, b: 0.0 }
+    e.t_r = Soft { a: 0.0, b: 0.0 }
+    e.last_l = 0.0
+    e.last_r = 0.0
+}
+
+/// Takes a parameter in its own unit.
+pub fn Engine.set_param(mut e: Engine, id: u32, plain: f64) {
+    if id >= blood_brigade.params.COUNT || plain != plain { return }
+    let d = blood_brigade.params.def_of(id)
+    e.v[id.to_u64()] = blood_dsp_core.math.clamp_f64(plain, d.min, d.max)
+    e.aim()
+}
+
+pub fn Engine.set_tempo(mut e: Engine, bpm: f64) {
+    e.tempo = bpm
+    e.aim()
+}
+
+priv fn Engine.get(e: Engine, id: u32) -> f64 { e.v[id.to_u64()] }
+priv fn Engine.on(e: Engine, id: u32) -> bool { e.v[id.to_u64()] >= 0.5 }
+
+/// The delay time the settings ask for, in seconds.
+pub fn Engine.delay_seconds(e: Engine) -> f64 {
+    (if e.on(blood_brigade.params.SYNC) { blood_brigade.params.synced_ms(std.f64.round(e.get(blood_brigade.params.NOTE)).to_u32(), e.tempo) } else { e.get(blood_brigade.params.TIME) }) * 0.001
+}
+
+/// Sets every goal from the parameters.
+priv fn Engine.aim(mut e: Engine) {
+    let mode = std.f64.round(e.get(blood_brigade.params.MODE)).to_u32()
+    if mode > 0u32 {
+        // With the chorus off the lines keep the last mode's course while they fade.
+        let both = mode == 3u32
+        let (lo, hi) = if both { (BOTH_MIN, BOTH_MAX) } else { (SWEEP_MIN, SWEEP_MAX) }
+        e.rate = if both { RATE_BOTH } else if mode == 2u32 { RATE_II } else { RATE_I }
+        e.centre.goal = (lo + hi) * 0.5
+        e.depth.goal = (hi - lo) * 0.5
+        e.against.goal = if both { 1.0 } else { -1.0 }
+        e.sine.goal = if both { 1.0 } else { 0.0 }
+    }
+    e.hiss.goal = if e.on(blood_brigade.params.HISS) { 1.0 } else { 0.0 }
+    e.mono.goal = if e.on(blood_brigade.params.WIDTH) { 1.0 } else { 0.0 }
+    e.time.goal = std.f64.ln(e.delay_seconds())
+    e.tone.goal = std.f64.ln(e.get(blood_brigade.params.TONE))
+    e.fb.goal = e.get(blood_brigade.params.FEEDBACK) * 0.01 * FEEDBACK_MAX
+    e.mix.goal = e.get(blood_brigade.params.MIX) * 0.01
+    e.level.goal = blood_dsp_core.math.db_to_lin_f64(e.get(blood_brigade.params.LEVEL))
+}
+
+/// How long the output may sound after the input stops: to 60 dB down, or `TAIL_CAP_S`.
+pub fn Engine.tail_seconds(e: Engine) -> f64 {
+    if e.on(blood_brigade.params.BYPASS) { return 0.0 }
+    let own = if e.on(blood_brigade.params.MODE) { SWEEP_MAX * 0.001 + 0.001 } else { 0.0 }
+    if e.get(blood_brigade.params.MIX) <= 0.0 { return own }
+    let t = e.delay_seconds()
+    let g = e.get(blood_brigade.params.FEEDBACK) * 0.01 * FEEDBACK_MAX
+    if g <= 0.0 { return own + t }
+    if g >= 0.999 { return TAIL_CAP_S }
+    let s = own + t * (1.0 + 6.907755278982137 / -std.f64.ln(g))
+    if s > TAIL_CAP_S { TAIL_CAP_S } else { s }
+}
+
+/// The clock and the filters that follow it.
+priv fn Engine.set_clock(mut e: Engine) {
+    e.edges = e.line.edges_for(std.f64.exp(e.time.now))
+}
+
+priv fn Engine.follow_clock(mut e: Engine) {
+    let third = e.line.clock_hz(e.edges) / 3.0
+    e.line.set_scale((if third < BAND_MAX { third } else { BAND_MAX }) / PRE_HZ)
+}
+
+priv fn Engine.set_tone(mut e: Engine) {
+    let hz = std.f64.exp(e.tone.now)
+    e.tone_g = std.f64.tan(3.141592653589793 * hz / e.sr)
+    e.tone_d = 1.0 / (1.0 + e.tone_g * (e.tone_g + 1.4142135623730951))
+    // Over the last stretch of the slider the filter fades out, so that at the top it is gone.
+    let top = blood_brigade.params.TONE_MAX
+    e.open = blood_dsp_core.math.clamp_f64((hz - top + 1000.0) / 999.0, 0.0, 1.0)
+}
+
+/// Every setting where it is going, at once.
+priv fn Engine.arrive(mut e: Engine) {
+    e.fresh = false
+    e.aim()
+    e.centre.now = e.centre.goal
+    e.depth.now = e.depth.goal
+    e.against.now = e.against.goal
+    e.sine.now = e.sine.goal
+    e.hiss.now = e.hiss.goal
+    e.mono.now = e.mono.goal
+    e.time.now = e.time.goal
+    e.tone.now = e.tone.goal
+    e.fb.now = e.fb.goal
+    e.mix.now = e.mix.goal
+    e.level.now = e.level.goal
+    let on = e.on(blood_brigade.params.MODE)
+    e.resting = !on
+    e.warm = 0u32
+    e.wet.now = if on { CHORUS_TRIM * WET_OVER_DRY } else { 0.0 }
+    e.dry.now = if on { CHORUS_TRIM } else { 1.0 }
+    e.swapped = e.on(blood_brigade.params.ORDER)
+    e.through = if e.on(blood_brigade.params.BYPASS) { 0.0 } else { 1.0 }
+    e.set_noise()
+    e.set_clock()
+    e.follow_clock()
+    e.set_tone()
+}
+
+priv fn Engine.set_noise(mut e: Engine) {
+    e.cl.noise = HISS_LINE * e.hiss.now
+    e.cr.noise = HISS_LINE * e.hiss.now
+    e.line.noise = DELAY_HISS * e.hiss.now
+}
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-pub fn Engine.tick(mut e: Engine, l: f64, r: f64) -> (f64, f64) {
-    let _ = e
-    (l, r)
+priv fn Engine.chorus(mut e: Engine, l: f64, r: f64) -> (f64, f64) {
+    let on = e.v[blood_brigade.params.MODE.to_u64()] >= 0.5
+    if e.resting {
+        if !on { return (l, r) }
+        // The lines fill before they are heard.
+        e.resting = false
+        e.warm = (e.sr * 0.007).to_u32()
+        e.centre.now = e.centre.goal
+        e.depth.now = e.depth.goal
+        e.against.now = e.against.goal
+        e.sine.now = e.sine.goal
+    }
+    if e.warm > 0u32 { e.warm = e.warm - 1u32 }
+    let up = on && e.warm == 0u32
+    e.wet.goal = if up { CHORUS_TRIM * WET_OVER_DRY } else { 0.0 }
+    e.dry.goal = if up { CHORUS_TRIM } else { 1.0 }
+    let _ = e.wet.step()
+    let _ = e.dry.step()
+    let _ = e.centre.step()
+    let _ = e.depth.step()
+    let _ = e.against.step()
+    let _ = e.sine.step()
+    let _ = e.mono.step()
+    if !on && e.wet.now == 0.0 && e.dry.now == 1.0 {
+        e.rest_chorus()
+        return (l, r)
+    }
+    e.phase = e.phase + e.rate / e.sr
+    if e.phase >= 1.0 { e.phase = e.phase - 1.0 }
+    let w = 4.0 * std.f64.abs(e.phase - 0.5) - 1.0
+    if e.sine.now > 0.0 { w = w + e.sine.now * (std.f64.cos(TAU * e.phase) - w) }
+    let m = e.c_in.tick((l + r) * 0.5 * e.feed)
+    // Edges per sample for a delay in milliseconds.
+    let n = CHORUS_STAGES.to_f64() * 1000.0 / e.sr
+    let a = e.c_outl.tick(e.cl.tick(m, n / (e.centre.now + e.depth.now * w)))
+    let b = e.c_outr.tick(e.cr.tick(m, n / (e.centre.now + e.depth.now * w * e.against.now)))
+    // Mono halves the difference of the two and leaves their sum: what folding the output would.
+    let side = (a - b) * 0.5 * e.mono.now
+    (e.dry.now * l + e.wet.now * (a - side), e.dry.now * r + e.wet.now * (b + side))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn Engine.delay(mut e: Engine, l: f64, r: f64) -> (f64, f64) {
+    let _ = e.fb.step()
+    let _ = e.mix.step()
+    if e.time.step() {
+        e.set_clock()
+        if e.beat == 0u32 || e.time.now == e.time.goal { e.follow_clock() }
+    }
+    if e.tone.step() { if e.beat == 0u32 || e.tone.now == e.tone.goal { e.set_tone() } }
+    e.beat = if e.beat + 1u32 >= CONTROL { 0u32 } else { e.beat + 1u32 }
+    let (a, b) = e.line.tick2(
+        e.compl.compress(l * e.feed + e.fb.now * limit(e.last_l))
+        e.compr.compress(r * e.feed + e.fb.now * limit(e.last_r))
+        e.edges
+    )
+    let x = e.d_l.tick(e.compl.expand(a))
+    let y = e.d_r.tick(e.compr.expand(b))
+    let p = e.t_l.tick(x, e.tone_g, e.tone_d)
+    let q = e.t_r.tick(y, e.tone_g, e.tone_d)
+    e.last_l = if e.open >= 1.0 { x } else { p + (x - p) * e.open }
+    e.last_r = if e.open >= 1.0 { y } else { q + (y - q) * e.open }
+    (l + (e.last_l - l) * e.mix.now, r + (e.last_r - r) * e.mix.now)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Engine.tick(mut e: Engine, in_l: f64, in_r: f64) -> (f64, f64) {
+    // A host's stray NaN or infinity must not stay in the loop.
+    let l = if (in_l - in_l) == 0.0 { in_l } else { 0.0 }
+    let r = if (in_r - in_r) == 0.0 { in_r } else { 0.0 }
+    if e.fresh { e.arrive() }
+    let off = e.v[blood_brigade.params.BYPASS.to_u64()] >= 0.5
+    let want = e.v[blood_brigade.params.ORDER.to_u64()] >= 0.5
+    let step = 83.0 / e.sr   // 12 ms from one end to the other
+    if off || want != e.swapped {
+        e.through = e.through - step
+        if e.through <= 0.0 {
+            e.through = 0.0
+            e.swapped = want
+            if off {
+                // Nothing runs under the bypass, and nothing old is heard after it.
+                if !e.resting { e.rest_chorus() }
+                if e.edges > 0.0 { e.clear_delay(); e.edges = 0.0 }
+                return (l, r)
+            }
+        }
+    } else if e.through < 1.0 {
+        if e.edges == 0.0 { e.arrive(); e.through = 0.0 }
+        e.through = e.through + step
+        if e.through > 1.0 { e.through = 1.0 }
+    }
+    // Flat at both ends, so that the fade has no corners.
+    let t = e.through * e.through * (3.0 - 2.0 * e.through)
+    e.feed = t
+    if e.hiss.step() { e.set_noise() }
+    let _ = e.level.step()
+    let (x, y) = if e.swapped { e.delay(l, r) } else { e.chorus(l, r) }
+    let (p, q) = if e.swapped { e.chorus(x, y) } else { e.delay(x, y) }
+    let (u, w) = (p * e.level.now, q * e.level.now)
+    if e.through >= 1.0 { return (u, w) }
+    (l + (u - l) * t, r + (w - r) * t)
 }

@@ -1,0 +1,555 @@
+namespace blood_brigade.engine_tests
+
+// The sound, measured from processed audio against the figures it was built from.
+
+const TAU: f64 = 6.283185307179586
+const MODE: u32 = blood_brigade.params.MODE
+const HISS: u32 = blood_brigade.params.HISS
+const WIDTH: u32 = blood_brigade.params.WIDTH
+const TIME: u32 = blood_brigade.params.TIME
+const SYNC: u32 = blood_brigade.params.SYNC
+const NOTE: u32 = blood_brigade.params.NOTE
+const FEEDBACK: u32 = blood_brigade.params.FEEDBACK
+const TONE: u32 = blood_brigade.params.TONE
+const MIX: u32 = blood_brigade.params.MIX
+const LEVEL: u32 = blood_brigade.params.LEVEL
+const ORDER: u32 = blood_brigade.params.ORDER
+const BYPASS: u32 = blood_brigade.params.BYPASS
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+priv fn db(x: f64) -> f64 { blood_dsp_core.math.lin_to_db_f64(x) }
+priv fn abs(x: f64) -> f64 { std.f64.abs(x) }
+
+/// Everything out of the way but what a test sets: chorus off, no hiss, no delay, tone open.
+priv fn plain(sr: f64) -> blood_brigade.engine.Engine {
+    let e = blood_brigade.engine.Engine.new()
+    e.prepare(sr)
+    e.set_param(MODE, 0.0)
+    e.set_param(HISS, 0.0)
+    e.set_param(MIX, 0.0)
+    e.set_param(FEEDBACK, 0.0)
+    e.set_param(TONE, 12000.0)
+    e
+}
+
+// ============================================================================
+// Chorus
+// ============================================================================
+
+/// What the filters add to the delay of a line, in ms: the centre of an impulse's response less
+/// the delay of the chip at a steady clock.
+priv fn filter_ms(sr: f64) -> f64 {
+    let b = blood_dsp_core.bbd.Bbd.new(256u64)
+    b.prepare(sr)
+    let edges = b.edges_for(0.0035)
+    let sum: f64 = 0.0
+    let at: f64 = 0.0
+    let i = 0u64
+    while i < (sr * 0.02).to_u64() {
+        let y = b.tick(if i == 0u64 { 1.0 } else { 0.0 }, edges)
+        sum = sum + y
+        at = at + y * i.to_f64()
+        i = i + 1u64
+    }
+    at / sum * 1000.0 / sr - 3.5
+}
+
+/// Delay of both channels in ms, every 10 ms, from the centre of each impulse's response.
+priv fn swing(mode: f64, sr: f64, seconds: f64) -> (Vec<f64>, Vec<f64>) {
+    let e = plain(sr)
+    e.set_param(MODE, mode)
+    let own = filter_ms(sr)
+    let (a, b) = (Vec.new<f64>(), Vec.new<f64>())
+    let period = (sr * 0.01).to_u64()
+    let n = (seconds * 100.0).to_u64()
+    let k = 0u64
+    while k < n {
+        let (sl, tl, sr_, tr): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+        let i = 0u64
+        while i < period {
+            let x = if i == 0u64 { 0.1 } else { 0.0 }
+            let (l, r) = e.tick(x, x)
+            // Less the dry signal; the window leaves out the slow tail of the coupling capacitors.
+            let (u, v) = (l - x * blood_brigade.engine.CHORUS_TRIM, r - x * blood_brigade.engine.CHORUS_TRIM)
+            if abs(u) > 6.0e-4 { sl = sl + u; tl = tl + u * i.to_f64() }
+            if abs(v) > 6.0e-4 { sr_ = sr_ + v; tr = tr + v * i.to_f64() }
+            i = i + 1u64
+        }
+        a.push(tl / sl * 1000.0 / sr - own)
+        b.push(tr / sr_ * 1000.0 / sr - own)
+        k = k + 1u64
+    }
+    (move a, move b)
+}
+
+priv fn range(v: [f64]) -> (f64, f64) {
+    let (lo, hi) = (v[0], v[0])
+    let i = 1u64
+    while i < v.len() {
+        if v[i] < lo { lo = v[i] }
+        if v[i] > hi { hi = v[i] }
+        i = i + 1u64
+    }
+    (lo, hi)
+}
+
+/// Frequency of a curve sampled 100 times a second, from its crossings of `mid`.
+priv fn rate(v: [f64], mid: f64) -> f64 {
+    let first: f64 = -1.0
+    let last: f64 = 0.0
+    let n: f64 = 0.0
+    let i = 1u64
+    while i < v.len() {
+        if v[i - 1u64] < mid && v[i] >= mid {
+            let t = i.to_f64() - (v[i] - mid) / (v[i] - v[i - 1u64])
+            if first < 0.0 { first = t } else { n = n + 1.0 }
+            last = t
+        }
+        i = i + 1u64
+    }
+    n * 100.0 / (last - first)
+}
+
+test "chorus_modes_have_the_rates_and_ranges_of_the_report" {
+    let want = [(0.55f64, 1.66f64, 5.35f64), (0.90, 1.66, 5.35), (9.75, 3.3, 3.7)]
+    let m = 0u64
+    while m < 3u64 {
+        let (hz, lo, hi) = want[m]
+        let (a, b) = swing(m.to_f64() + 1.0, 96000.0, 8.0)
+        let (al, ah) = range(a)
+        let (bl, bh) = range(b)
+        assert near(rate(a, (lo + hi) * 0.5), hz, hz * 0.005)
+        assert near(rate(b, (lo + hi) * 0.5), hz, hz * 0.005)
+        assert near(al, lo, 0.06) && near(ah, hi, 0.06)
+        assert near(bl, lo, 0.06) && near(bh, hi, 0.06)
+        // In I and II one line is as much above the middle as the other is below; in I + II they agree.
+        let i = 0u64
+        while i < a.len() {
+            if m < 2u64 { assert near(a[i] + b[i], lo + hi, 0.08) } else { assert near(a[i], b[i], 0.01) }
+            i = i + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+/// Five saws through a soft low-pass.
+priv struct Chord { p: [f64; 5], lp: f64 }
+priv fn Chord.next(mut c: Chord, sr: f64) -> f64 {
+    let hz = [110.0f64, 220.0, 261.63, 329.63, 392.0]
+    let x: f64 = 0.0
+    let i = 0u64
+    while i < 5u64 {
+        c.p[i] = c.p[i] + hz[i] / sr
+        if c.p[i] >= 1.0 { c.p[i] = c.p[i] - 1.0 }
+        x = x + 2.0 * c.p[i] - 1.0
+        i = i + 1u64
+    }
+    c.lp = c.lp + 0.3 * (x * 0.1 - c.lp)
+    c.lp
+}
+priv fn chord() -> Chord { Chord { p: [0.0, 0.3, 0.1, 0.7, 0.5], lp: 0.0 } }
+
+/// RMS of left, right and their mean for a chord, or for silence.
+priv fn levels(mut e: blood_brigade.engine.Engine, loud: bool) -> (f64, f64, f64) {
+    let c = chord()
+    let (a, b, m): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let n = (e.sr * 4.0).to_u64()
+    let i = 0u64
+    while i < n + 4800u64 {
+        let x = if loud { c.next(e.sr) } else { 0.0 }
+        let (l, r) = e.tick(x, x)
+        if i >= 4800u64 { a = a + l * l; b = b + r * r; m = m + (l + r) * (l + r) * 0.25 }
+        i = i + 1u64
+    }
+    let d = n.to_f64()
+    (std.f64.sqrt(a / d), std.f64.sqrt(b / d), std.f64.sqrt(m / d))
+}
+
+test "a_chord_stays_as_loud_in_every_mode" {
+    let e = plain(48000.0)
+    let (dry, _, _) = levels(mut e, true)
+    let m: f64 = 1.0
+    while m <= 3.0 {
+        let f = plain(48000.0)
+        f.set_param(MODE, m)
+        let (l, r, sum) = levels(mut f, true)
+        assert near(db(l / dry), 0.0, 1.0) && near(db(r / dry), 0.0, 1.0)
+        // Folded to mono it loses at most the 3 dB that two unlike lines lose.
+        assert db(sum / dry) > -3.0
+        m = m + 1.0
+    }
+}
+
+test "hiss_sits_where_it_was_measured_and_switches_off" {
+    let m: f64 = 1.0
+    while m <= 3.0 {
+        let e = plain(48000.0)
+        e.set_param(MODE, m)
+        e.set_param(HISS, 1.0)
+        let (l, r, sum) = levels(mut e, false)
+        assert near(db(l), blood_brigade.engine.HISS_DBFS, 0.7) && near(db(r), blood_brigade.engine.HISS_DBFS, 0.7)
+        // Two lines, two noises.
+        assert near(db(sum), blood_brigade.engine.HISS_DBFS - 3.0, 0.9)
+        m = m + 1.0
+    }
+}
+
+test "mono_width_is_what_folding_the_stereo_output_gives" {
+    let a = plain(48000.0)
+    let b = plain(48000.0)
+    a.set_param(MODE, 1.0)
+    b.set_param(MODE, 1.0)
+    b.set_param(WIDTH, 1.0)
+    let c = chord()
+    let apart: f64 = 0.0
+    let i = 0u64
+    while i < 48000u64 {
+        let x = c.next(48000.0)
+        let (l, r) = a.tick(x, x)
+        let (p, q) = b.tick(x, x)
+        assert near(p, q, 1.0e-12) && near(p + q, l + r, 1.0e-12)
+        apart = apart + abs(l - r)
+        i = i + 1u64
+    }
+    assert apart > 100.0
+}
+
+test "with_everything_off_the_signal_passes_bit_for_bit" {
+    let e = plain(44100.0)
+    let c = chord()
+    let i = 0u64
+    while i < 20000u64 {
+        let x = c.next(44100.0)
+        let (l, r) = e.tick(x, -x)
+        assert l == x && r == -x
+        i = i + 1u64
+    }
+}
+
+test "silence_without_hiss_is_exactly_silent_even_after_sound" {
+    let m: f64 = 0.0
+    while m <= 3.0 {
+        let e = plain(48000.0)
+        e.set_param(MODE, m)
+        e.set_param(MIX, 50.0)
+        e.set_param(FEEDBACK, 30.0)
+        e.set_param(TIME, 60.0)
+        let i = 0u64
+        while i < 9600u64 { let (l, r) = e.tick(0.0, 0.0); assert l == 0.0 && r == 0.0; i = i + 1u64 }
+        while i < 19200u64 { let _ = e.tick(0.5, -0.3); i = i + 1u64 }
+        let (l, r): (f64, f64) = (1.0, 1.0)
+        while i < 19200u64 + 48000u64 * 12u64 { let (a, b) = e.tick(0.0, 0.0); l = a; r = b; i = i + 1u64 }
+        assert l == 0.0 && r == 0.0
+        m = m + 1.0
+    }
+}
+
+// ============================================================================
+// Delay
+// ============================================================================
+
+/// When the echo of a single sample peaks, in ms.
+priv fn echo_ms(mut e: blood_brigade.engine.Engine) -> f64 {
+    let top: f64 = 0.0
+    let at = 0u64
+    let i = 0u64
+    while i < (e.sr * 1.1).to_u64() {
+        let x = if i == 0u64 { 0.1 } else { 0.0 }
+        let (l, _) = e.tick(x, x)
+        if abs(l) > top { top = abs(l); at = i }
+        i = i + 1u64
+    }
+    at.to_f64() * 1000.0 / e.sr
+}
+
+test "delay_time_is_the_one_shown_at_every_rate" {
+    let times = [40.0f64, 91.0, 300.0, 1000.0]
+    let rates = [44100.0f64, 48000.0, 96000.0, 192000.0]
+    let k = 0u64
+    while k < 4u64 {
+        let i = 0u64
+        while i < 4u64 {
+            let e = plain(rates[k])
+            e.set_param(MIX, 100.0)
+            e.set_param(TIME, times[i])
+            // The filters add 0.1 ms, and 0.3 ms at the longest time, where they are lowest.
+            let d = echo_ms(mut e) - times[i]
+            assert d > -0.05 && d < 0.1 + times[i] * 0.0003
+            i = i + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+test "synced_time_is_the_note_at_the_tempo_and_halves_when_too_long" {
+    let notes = [(5.0f64, 120.0f64, 375.0f64), (6.0, 90.0, 666.6667), (10.0, 120.0, 1000.0), (10.0, 100.0, 600.0), (0.0, 140.0, 107.1429)]
+    let i = 0u64
+    while i < 5u64 {
+        let (note, bpm, ms) = notes[i]
+        let e = plain(48000.0)
+        e.set_param(MIX, 100.0)
+        e.set_param(SYNC, 1.0)
+        e.set_param(NOTE, note)
+        e.set_tempo(bpm)
+        assert near(echo_ms(mut e), ms + 0.15, 0.25)
+        i = i + 1u64
+    }
+}
+
+/// Level of the first and second echo of a burst, in dB.
+priv fn echoes(sr: f64, hz: f64, ms: f64, feedback: f64, tone: f64) -> (f64, f64) {
+    let e = plain(sr)
+    e.set_param(MIX, 100.0)
+    e.set_param(TIME, ms)
+    e.set_param(FEEDBACK, feedback)
+    e.set_param(TONE, tone)
+    let t = ms * 0.001 * sr
+    let sums: [f64; 2] = [0.0; 2]
+    let i = 0u64
+    while i < (t * 3.0).to_u64() {
+        let at = i.to_f64() / t
+        let x = if at < 0.9 { 0.1 * std.f64.sin(TAU * hz * i.to_f64() / sr) } else { 0.0 }
+        let (l, _) = e.tick(x, x)
+        let n = at.to_u64()
+        let in_it = at - n.to_f64()
+        if n >= 1u64 && n <= 2u64 && in_it > 0.4 && in_it < 0.8 { sums[n - 1u64] = sums[n - 1u64] + l * l }
+        i = i + 1u64
+    }
+    (db(std.f64.sqrt(sums[0] / (t * 0.4)) / 0.0707107), db(std.f64.sqrt(sums[1] / (t * 0.4)) / 0.0707107))
+}
+
+test "repeats_lose_what_feedback_filters_and_expander_say" {
+    // The expander doubles every loss in dB, so a pass costs twice the line's own, and the
+    // feedback's share on top. At 300 ms the clock is 27.3 kHz and the filters stand at a third.
+    let hz = [400.0f64, 2000.0, 4000.0]
+    let clock = 16384.0 / 0.3 / 2.0
+    let rates = [44100.0f64, 48000.0, 96000.0, 192000.0]
+    let k = 0u64
+    while k < 4u64 {
+        let i = 0u64
+        while i < 3u64 {
+            let pass = 2.0 * db(blood_dsp_core.bbd.line_magnitude(hz[i], clock, clock / 3.0 / 6526.0))
+            let (one, two) = echoes(rates[k], hz[i], 300.0, 50.0, 12000.0)
+            assert near(one, pass, 0.25)
+            assert near(two - one, pass + db(0.55), 0.35)
+            i = i + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+test "tone_darkens_every_repeat_and_is_gone_at_the_top" {
+    let (open1, open2) = echoes(48000.0, 3000.0, 200.0, 50.0, 12000.0)
+    let (dark1, dark2) = echoes(48000.0, 3000.0, 200.0, 50.0, 2000.0)
+    // Second-order Butterworth at 2 kHz: -7.8 dB at 3 kHz, once more with every pass.
+    assert near(dark1 - open1, -7.8, 0.5)
+    assert near((dark2 - dark1) - (open2 - open1), -7.8, 0.5)
+}
+
+test "stereo_stays_stereo_in_the_delay" {
+    let e = plain(48000.0)
+    e.set_param(MIX, 100.0)
+    e.set_param(FEEDBACK, 60.0)
+    let c = chord()
+    let left: f64 = 0.0
+    let i = 0u64
+    while i < 48000u64 { let (l, r) = e.tick(c.next(48000.0), 0.0); assert r == 0.0; left = left + abs(l); i = i + 1u64 }
+    assert left > 1000.0
+}
+
+test "a_delay_that_feeds_itself_sings_on_but_stays_bounded" {
+    let times = [40.0f64, 140.0, 1000.0]
+    let tones = [800.0f64, 12000.0]
+    let t = 0u64
+    while t < 3u64 {
+        let k = 0u64
+        while k < 2u64 {
+            let e = plain(48000.0)
+            e.set_param(HISS, 1.0)
+            e.set_param(MIX, 100.0)
+            e.set_param(TIME, times[t])
+            e.set_param(TONE, tones[k])
+            e.set_param(FEEDBACK, 100.0)
+            let c = chord()
+            let top: f64 = 0.0
+            let sum: f64 = 0.0
+            let i = 0u64
+            while i < 48000u64 * 30u64 {
+                let x = if i < 48000u64 { c.next(48000.0) * 3.0 } else { 0.0 }
+                let (l, r) = e.tick(x, x)
+                if abs(l) > top { top = abs(l) }
+                if i > 48000u64 * 25u64 { sum = sum + l * l }
+                i = i + 1u64
+            }
+            let end = std.f64.sqrt(sum / 240000.0)
+            assert top < 3.0
+            assert end > 0.05 && end < 1.0
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+}
+
+test "the_delay_sings_out_of_its_own_noise" {
+    let e = plain(48000.0)
+    e.set_param(HISS, 1.0)
+    e.set_param(MIX, 100.0)
+    e.set_param(TIME, 60.0)
+    e.set_param(FEEDBACK, 100.0)
+    let sum: f64 = 0.0
+    let i = 0u64
+    while i < 48000u64 * 20u64 { let (l, _) = e.tick(0.0, 0.0); if i >= 48000u64 * 19u64 { sum = sum + l * l }; i = i + 1u64 }
+    assert std.f64.sqrt(sum / 48000.0) > 0.03
+}
+
+// ============================================================================
+// Moving things
+// ============================================================================
+
+/// The largest second difference of the output while a 110 Hz tone plays and `id` jumps between
+/// two values four times a second.
+priv fn jolt(id: u32, a: f64, b: f64) -> f64 {
+    let e = plain(48000.0)
+    e.set_param(MODE, 1.0)
+    e.set_param(MIX, 40.0)
+    e.set_param(TIME, 120.0)
+    e.set_param(FEEDBACK, 40.0)
+    e.set_param(TONE, 5000.0)
+    e.set_param(id, a)
+    let (p, q): (f64, f64) = (0.0, 0.0)
+    let worst: f64 = 0.0
+    let i = 0u64
+    while i < 96000u64 {
+        if i % 12007u64 == 12006u64 { e.set_param(id, if (i / 12007u64) % 2u64 == 0u64 { b } else { a }) }
+        let (l, _) = e.tick(0.25 * std.f64.sin(TAU * 110.0 * i.to_f64() / 48000.0), 0.0)
+        let d = abs(l - 2.0 * p + q)
+        if i > 10000u64 && d > worst { worst = d }
+        q = p
+        p = l
+        i = i + 1u64
+    }
+    worst
+}
+
+test "no_switch_or_slider_clicks" {
+    // The tone itself bends by 5e-5 a sample; a bare switch of these settings would by up to 0.25.
+    let moves = [
+        (MODE, 1.0f64, 0.0f64), (MODE, 1.0, 2.0), (MODE, 1.0, 3.0), (MODE, 3.0, 0.0), (WIDTH, 0.0, 1.0), (HISS, 0.0, 0.0)
+        (FEEDBACK, 0.0, 90.0), (TONE, 800.0, 12000.0), (MIX, 0.0, 100.0), (LEVEL, -12.0, 12.0), (ORDER, 0.0, 1.0), (BYPASS, 0.0, 1.0)
+        (TIME, 110.0, 130.0), (SYNC, 0.0, 1.0)
+    ]
+    let i = 0u64
+    while i < moves.len() {
+        let (id, a, b) = moves[i]
+        let j = jolt(id, a, b)
+        assert j < 0.001
+        i = i + 1u64
+    }
+}
+
+test "time_moves_bend_the_pitch_of_what_is_in_the_line" {
+    // 300 to 150 ms: what was stored plays an octave up until it has left.
+    let e = plain(48000.0)
+    e.set_param(MIX, 100.0)
+    e.set_param(TIME, 300.0)
+    let i = 0u64
+    while i < 24000u64 { let _ = e.tick(0.2 * std.f64.sin(TAU * 300.0 * i.to_f64() / 48000.0), 0.0); i = i + 1u64 }
+    e.set_param(TIME, 150.0)
+    let last: f64 = 0.0
+    let n: f64 = 0.0
+    // The clock has settled after some 90 ms, and the old sound lasts until about 180.
+    while i < 24000u64 + 7600u64 {
+        let (l, _) = e.tick(0.2 * std.f64.sin(TAU * 300.0 * i.to_f64() / 48000.0), 0.0)
+        if i >= 24000u64 + 5200u64 && last < 0.0 && l >= 0.0 { n = n + 1.0 }
+        last = l
+        i = i + 1u64
+    }
+    assert near(n, 600.0 * 0.05, 1.5)
+}
+
+test "bypass_passes_the_input_exactly_and_forgets_the_echoes" {
+    let e = plain(48000.0)
+    e.set_param(MODE, 3.0)
+    e.set_param(HISS, 1.0)
+    e.set_param(MIX, 50.0)
+    e.set_param(FEEDBACK, 95.0)
+    let c = chord()
+    let i = 0u64
+    while i < 48000u64 { let _ = e.tick(c.next(48000.0), 0.0); i = i + 1u64 }
+    e.set_param(BYPASS, 1.0)
+    assert e.tail_seconds() == 0.0
+    i = 0u64
+    while i < 48000u64 {
+        let x = c.next(48000.0)
+        let (l, r) = e.tick(x, -x)
+        if i > 600u64 { assert l == x && r == -x }
+        i = i + 1u64
+    }
+    e.set_param(HISS, 0.0)
+    e.set_param(MODE, 0.0)
+    i = 0u64
+    while i < 2000u64 { let _ = e.tick(0.0, 0.0); i = i + 1u64 }
+    e.set_param(BYPASS, 0.0)
+    i = 0u64
+    while i < 48000u64 { let (l, r) = e.tick(0.0, 0.0); assert l == 0.0 && r == 0.0; i = i + 1u64 }
+}
+
+test "the_order_changes_what_is_heard" {
+    // Chorus first: the echo is the same on both sides only if the chorus is. Delay first with
+    // all wet: nothing comes before the delay time, not even the chorus.
+    let o: f64 = 0.0
+    while o <= 1.0 {
+        let e = plain(48000.0)
+        e.set_param(MODE, 1.0)
+        e.set_param(MIX, 100.0)
+        e.set_param(TIME, 100.0)
+        e.set_param(ORDER, o)
+        let (early, width): (f64, f64) = (0.0, 0.0)
+        let i = 0u64
+        while i < 9600u64 {
+            let x = if i < 480u64 { std.f64.sin(i.to_f64() * 0.1) * 0.2 } else { 0.0 }
+            let (l, r) = e.tick(x, x)
+            if i < 4700u64 { early = early + abs(l) } else { width = width + abs(l - r) }
+            i = i + 1u64
+        }
+        assert early < 1.0e-9 && width > 1.0
+        o = o + 1.0
+    }
+}
+
+test "tail_follows_time_and_feedback" {
+    let e = plain(48000.0)
+    assert e.tail_seconds() == 0.0
+    e.set_param(MODE, 1.0)
+    assert e.tail_seconds() > 0.005 && e.tail_seconds() < 0.01
+    e.set_param(MODE, 0.0)
+    e.set_param(MIX, 50.0)
+    e.set_param(TIME, 400.0)
+    assert near(e.tail_seconds(), 0.4, 1.0e-9)
+    e.set_param(FEEDBACK, 50.0)
+    let t = e.tail_seconds()
+    assert near(t, 0.4 * (1.0 + 6.9078 / 0.5978), 0.01)
+    // It is true: a tenth of a second of sound is 60 dB down by then.
+    let (top, late): (f64, f64) = (0.0, 0.0)
+    let i = 0u64
+    while i < ((t + 1.5) * 48000.0).to_u64() {
+        let (l, _) = e.tick(if i < 4800u64 { 0.2 * std.f64.sin(TAU * 400.0 * i.to_f64() / 48000.0) } else { 0.0 }, 0.0)
+        if abs(l) > top { top = abs(l) }
+        if i.to_f64() / 48000.0 > t + 0.1 && abs(l) > late { late = abs(l) }
+        i = i + 1u64
+    }
+    assert db(late / top) < -58.0
+    e.set_param(FEEDBACK, 100.0)
+    assert e.tail_seconds() == blood_brigade.engine.TAIL_CAP_S
+}
+
+test "bad_input_does_not_stay_in_the_loop" {
+    let e = plain(48000.0)
+    e.set_param(MODE, 1.0)
+    e.set_param(MIX, 50.0)
+    e.set_param(FEEDBACK, 100.0)
+    let zero: f64 = 0.0
+    let _ = e.tick(zero / zero, 1.0 / zero)
+    let i = 0u64
+    while i < 20000u64 { let (l, r) = e.tick(0.1, 0.1); assert (l - l) == 0.0 && (r - r) == 0.0; i = i + 1u64 }
+}
