@@ -333,6 +333,7 @@ flowchart LR
 
 ### For Plugin Authors
 - **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** — Installing the CLI, consuming `.Git` packages, scaffolding zero-FFI plugins, `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 builds.
+- **[External Blood DSP Libraries Guide](docs/external-dsp-libraries.md)** — Wrapping third-party `caps: []` Blood DSP crates (`blood-sound`, `bruit`, or internal libraries) inside Blood DSP plugins with verified lifecycle, `AssetPipe`, `SoftBypass`, and `lint-rt` patterns.
 - **[API Reference](docs/api-reference.md)** — Source-verified reference for all 12 Blood packages, 4 C-ABI headers, Web JS runtime modules, and `blood-dsp` CLI commands.
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
 
@@ -344,7 +345,7 @@ flowchart LR
 
 ## Framework Comparison
 
-The [four-way CLAP benchmark](benchmarks/clap/README.md) compares Blood DSP, Vessel, DPF and CPLUG using one compiled filter. The [portfolio benchmark](docs/reports/audio-benchmark.md) covers the sound and CPU use of individual Blood DSP plugins.
+The [cross-framework DSP benchmark](benchmarks/compare/README.md) compares pure-Blood DSP CLAP plugins against pinned **JUCE 8.0.18**, **DPF**, and **iPlug2** builds across 4-band parametric EQ, stereo bus compression, and 2,048-tap zero-delay cabinet convolution (CPU µs, stripped binary size, `alloc_spy` zero-alloc RT verification, and audio parity). The [four-way CLAP adapter benchmark](benchmarks/clap/README.md) isolates CLAP callback overhead vs. Vessel, DPF, and CPLUG, and the [portfolio benchmark](docs/reports/audio-benchmark.md) covers the sound and CPU use of individual Blood DSP plugins.
 
 ### Audio Plugin Frameworks
 
