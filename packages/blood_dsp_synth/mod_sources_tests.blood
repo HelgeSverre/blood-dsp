@@ -1,0 +1,361 @@
+namespace blood_dsp_synth.mod_sources_tests
+
+priv fn near_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn near_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "step_modulator_progression_glide_and_transport_seek" {
+    // 1. Free-running step progression + bipolar/unipolar bounds
+    let sm = blood_dsp_synth.mod_sources.StepModulator.new(48000.0)
+    sm.set_length(4u64)
+    sm.set_step(0u64, -0.5f32)
+    sm.set_step(1u64, 0.25f32)
+    sm.set_step(2u64, 1.0f32)
+    sm.set_step(3u64, -1.0f32)
+    sm.set_rate_hz(100.0) // 480 samples/step
+
+    assert near_f32(sm.next(), -0.5f32, 1.0e-6f32)
+    let i = 1u64
+    while i < 480u64 { let _ = sm.next(); i = i + 1u64 }
+    assert sm.current_step == 0u64
+    // Sample 480 crosses into step 1
+    assert near_f32(sm.next(), 0.25f32, 1.0e-6f32)
+    assert sm.current_step == 1u64
+
+    // Manual advance_step wrapping modulo length
+    assert sm.advance_step() == 2u64
+    assert near_f32(sm.next(), 1.0f32, 1.0e-6f32)
+    assert sm.advance_step() == 3u64
+    assert near_f32(sm.next(), -1.0f32, 1.0e-6f32)
+    // Unipolar clamps negative step to 0.0
+    sm.set_unipolar(true)
+    assert near_f32(sm.next(), 0.0f32, 1.0e-6f32)
+    assert sm.advance_step() == 0u64
+
+    // 2. Glide smoothing (tau = 10 ms = 480 samples @ 48 kHz -> 1 - 1/e = 0.6321 after 480 samples)
+    let gl = blood_dsp_synth.mod_sources.StepModulator.new(48000.0)
+    gl.set_length(2u64)
+    gl.set_step(0u64, 0.0f32)
+    gl.set_step(1u64, 1.0f32)
+    gl.set_rate_hz(0.0) // manual stepping
+    gl.set_glide_ms(10.0)
+
+    assert near_f32(gl.next(), 0.0f32, 1.0e-6f32)
+    let _ = gl.advance_step()
+    let s1 = gl.next()
+    assert s1 > 0.0f32 && s1 < 0.02f32
+    i = 1u64
+    let at_tau = 0.0f32
+    while i < 480u64 {
+        at_tau = gl.next()
+        i = i + 1u64
+    }
+    assert near_f32(at_tau, 0.63212f32, 0.005f32)
+    i = 0u64
+    let settled = 0.0f32
+    while i < 2400u64 {
+        settled = gl.next()
+        i = i + 1u64
+    }
+    assert settled > 0.99f32
+
+    // 3. Transport sync + drift hysteresis + DAW seek
+    let ts = blood_dsp_synth.mod_sources.StepModulator.new(48000.0)
+    ts.set_length(8u64)
+    let k = 0u64
+    while k < 8u64 {
+        ts.set_step(k, (k.to_f32()) * 0.1f32)
+        k = k + 1u64
+    }
+    // 120 BPM Sixteenth = 8 steps/sec = 6000 samples/step
+    ts.begin_block_transport(120.0, true, true, 0.0, .Sixteenth)
+    assert near_f32(ts.next(), 0.0f32, 1.0e-6f32)
+    assert ts.current_step == 0u64
+    i = 1u64
+    while i < 6002u64 { let _ = ts.next(); i = i + 1u64 }
+    assert ts.current_step == 1u64
+    assert near_f32(ts.next(), 0.1f32, 1.0e-6f32)
+
+    // Tiny DAW jitter (< 0.05 steps) must NOT rewind to step 0
+    ts.begin_block_transport(120.0, true, true, 0.249, .Sixteenth)
+    let _ = ts.next()
+    assert ts.current_step == 1u64
+
+    // Large DAW seek to 1.25 quarters (= step 5) jumps immediately
+    ts.begin_block_transport(120.0, true, true, 1.25, .Sixteenth)
+    let v_seek = ts.next()
+    assert ts.current_step == 5u64
+    assert near_f32(v_seek, 0.5f32, 1.0e-6f32)
+
+    // Seek to 2.5 quarters (= step 10 -> 10 % 8 = step 2)
+    ts.begin_block_transport(120.0, true, true, 2.5, .Sixteenth)
+    let v_wrap = ts.next()
+    assert ts.current_step == 2u64
+    assert near_f32(v_wrap, 0.2f32, 1.0e-6f32)
+
+    // Stopped transport holds current step without advancing
+    ts.begin_block_transport(120.0, false, true, 3.0, .Sixteenth)
+    i = 0u64
+    while i < 100u64 { let _ = ts.next(); i = i + 1u64 }
+    assert ts.current_step == 2u64
+
+    // Full 32-step capacity & clamping
+    let full = blood_dsp_synth.mod_sources.StepModulator.new(48000.0)
+    full.set_length(64u64)
+    assert full.length == 32u64
+    full.set_step(31u64, 0.9f32)
+    k = 0u64
+    while k < 31u64 { let _ = full.advance_step(); k = k + 1u64 }
+    assert full.current_step == 31u64
+    assert near_f32(full.next(), 0.9f32, 1.0e-6f32)
+    assert full.advance_step() == 0u64
+}
+
+test "random_mod_modes_bounds_and_fixed_seed_determinism" {
+    let modes: [blood_dsp_synth.mod_sources.RandomModMode; 3] = [
+        .SampleAndHold,
+        .SmoothWalk,
+        .SlewedRandom,
+    ]
+    let mi = 0u64
+    while mi < 3u64 {
+        let a = blood_dsp_synth.mod_sources.RandomMod.with_seed(48000.0, 9001u64)
+        let b = blood_dsp_synth.mod_sources.RandomMod.with_seed(48000.0, 9001u64)
+        let c = blood_dsp_synth.mod_sources.RandomMod.with_seed(48000.0, 9002u64)
+        let u = blood_dsp_synth.mod_sources.RandomMod.with_seed(48000.0, 9001u64)
+
+        a.set_mode(modes[mi]); b.set_mode(modes[mi]); c.set_mode(modes[mi]); u.set_mode(modes[mi])
+        a.set_rate_hz(20.0); b.set_rate_hz(20.0); c.set_rate_hz(20.0); u.set_rate_hz(20.0)
+        a.set_slew_ms(10.0); b.set_slew_ms(10.0); c.set_slew_ms(10.0); u.set_slew_ms(10.0)
+        u.set_unipolar(true)
+
+        let diff_count = 0u64
+        let first_a = 0.0
+        let prev = 0.0
+        let max_delta = 0.0
+        let i = 0u64
+        while i < 24000u64 {
+            let va = a.next_f64()
+            let vb = b.next_f64()
+            let vc = c.next_f64()
+            let vu = u.next_f64()
+            if i == 0u64 { first_a = va }
+            assert va == vb
+            assert va >= -1.0 && va <= 1.0
+            assert vu >= 0.0 && vu <= 1.0
+            assert near_f64(vu, (va + 1.0) * 0.5, 1.0e-12)
+            if std.f64.abs(va - vc) > 1.0e-6 { diff_count = diff_count + 1u64 }
+            if i > 0u64 {
+                let d = std.f64.abs(va - prev)
+                if d > max_delta { max_delta = d }
+            }
+            prev = va
+            i = i + 1u64
+        }
+        assert diff_count > 10000u64
+        if modes[mi] == blood_dsp_synth.mod_sources.RandomModMode.SmoothWalk {
+            assert max_delta < 0.005
+        }
+        if modes[mi] == blood_dsp_synth.mod_sources.RandomModMode.SlewedRandom {
+            assert max_delta < 0.005
+        }
+        // Reset reproduces initial sample bit-for-bit
+        a.reset()
+        assert a.next_f64() == first_a
+        mi = mi + 1u64
+    }
+
+    // Tempo-synced beat lock
+    let rt = blood_dsp_synth.mod_sources.RandomMod.with_seed(48000.0, 555u64)
+    rt.set_mode(.SampleAndHold)
+    rt.set_tempo_sync(120.0, .Eighth)
+    rt.sync_to_beats(4.25, .Eighth)
+    let v1 = rt.next_f64()
+    rt.sync_to_beats(9.25, .Eighth)
+    let v2 = rt.next_f64()
+    rt.sync_to_beats(4.25, .Eighth)
+    assert rt.next_f64() == v1
+    assert v1 != v2
+}
+
+test "mod_source_bank_end_to_end_with_mod_matrix" {
+    assert blood_dsp_synth.mod_sources.SRC_LFO1 == 0u8
+    assert blood_dsp_synth.mod_sources.SRC_LFO2 == 1u8
+    assert blood_dsp_synth.mod_sources.SRC_ENV1 == 2u8
+    assert blood_dsp_synth.mod_sources.SRC_ENV2 == 3u8
+    assert blood_dsp_synth.mod_sources.SRC_STEP == 4u8
+    assert blood_dsp_synth.mod_sources.SRC_RAND == 5u8
+    assert blood_dsp_synth.mod_sources.SRC_VELOCITY == 6u8
+    assert blood_dsp_synth.mod_sources.SRC_MODWHEEL == 7u8
+    assert blood_dsp_synth.mod_sources.SRC_AFTERTOUCH == 8u8
+    assert blood_dsp_synth.mod_sources.SRC_PITCHBEND == 9u8
+    assert blood_dsp_synth.mod_sources.SRC_KEYTRACK == 10u8
+    assert blood_dsp_synth.mod_sources.SRC_MPE_SLIDE == 11u8
+    assert blood_dsp_synth.mod_sources.SRC_MPE_PRESSURE == 12u8
+    assert blood_dsp_synth.mod_sources.SRC_MACRO1 == 13u8
+    assert blood_dsp_synth.mod_sources.SRC_MACRO2 == 14u8
+    assert blood_dsp_synth.mod_sources.SRC_CONST_ONE == 15u8
+
+    let bank = blood_dsp_synth.mod_sources.ModSourceBank.new(48000.0)
+    bank.lfo1.set_shape(.Sine)
+    bank.lfo1.set_tempo_sync(120.0, .Quarter)
+    bank.lfo1.set_phase_offset(0.25) // phase 0 -> sin(pi/2) = +1.0
+
+    bank.lfo2.set_shape(.Square)
+    bank.lfo2.set_unipolar(true)
+    bank.lfo2.set_rate_hz(5.0)
+
+    bank.env1.set_ahdsr_ms(0.0, 5.0, 0.0, 10.0, 0.5, 5.0) // 240 samp atk
+    bank.env1.set_curves(.Linear, .Linear, .Linear)
+    bank.env2.set_ahdsr_ms(5.0, 5.0, 0.0, 10.0, 0.8, 5.0) // 240 samp delay
+    bank.env2.set_curves(.Linear, .Linear, .Linear)
+
+    bank.step.set_length(4u64)
+    bank.step.set_step(0u64, 0.2f32)
+    bank.step.set_step(1u64, 0.8f32)
+    bank.step.tempo_sync = true
+    bank.step.division = .Sixteenth
+
+    bank.rand.set_mode(.SmoothWalk)
+    bank.rand.set_tempo_sync(120.0, .Eighth)
+    bank.rand.set_seed(1337u64)
+
+    bank.modwheel = 0.5f32
+    bank.aftertouch = 0.3f32
+    bank.pitchbend = -0.5f32
+    bank.mpe_slide = 0.6f32
+    bank.mpe_pressure = 0.4f32
+    bank.macro1 = 0.75f32
+    bank.macro2 = -0.25f32
+
+    bank.begin_block_transport(120.0, true, true, 0.25)
+    bank.note_on(0.8f32, 0.25f32)
+
+    let mm = blood_dsp_synth.mod_matrix.ModMatrix.new()
+    // Route 0: LFO1 -> dst 0 via MODWHEEL (amount 0.8)
+    mm.set_route(0u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_LFO1
+        via_src: blood_dsp_synth.mod_sources.SRC_MODWHEEL
+        dst: 0u8
+        amount: 0.8f32
+    })
+    // Route 1: ENV1 -> dst 1 direct (amount 1.0)
+    mm.set_route(1u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_ENV1
+        via_src: 255u8
+        dst: 1u8
+        amount: 1.0f32
+    })
+    // Route 2+3+4: VELOCITY + MACRO1 + CONST_ONE -> dst 2
+    mm.set_route(2u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_VELOCITY
+        via_src: 255u8
+        dst: 2u8
+        amount: 0.5f32
+    })
+    mm.set_route(3u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_MACRO1
+        via_src: 255u8
+        dst: 2u8
+        amount: 0.4f32
+    })
+    mm.set_route(4u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_CONST_ONE
+        via_src: 255u8
+        dst: 2u8
+        amount: 0.1f32
+    })
+    // Route 5: MPE_SLIDE -> dst 3 via MPE_PRESSURE (amount 1.0)
+    mm.set_route(5u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_MPE_SLIDE
+        via_src: blood_dsp_synth.mod_sources.SRC_MPE_PRESSURE
+        dst: 3u8
+        amount: 1.0f32
+    })
+    // Route 6: STEP -> dst 4 direct (amount 1.0)
+    mm.set_route(6u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_STEP
+        via_src: 255u8
+        dst: 4u8
+        amount: 1.0f32
+    })
+    // Route 7: RAND -> dst 5 direct (amount 0.5)
+    mm.set_route(7u64, blood_dsp_synth.mod_matrix.ModRoute {
+        active: true
+        src: blood_dsp_synth.mod_sources.SRC_RAND
+        via_src: 255u8
+        dst: 5u8
+        amount: 0.5f32
+    })
+
+    // First sample at host_quarters = 0.25:
+    // - LFO1 Quarter at beat 0.25 + phase_offset 0.25 = phase 0.5 -> sin(pi) = 0.0
+    // - STEP Sixteenth at beat 0.25 = step 1 -> 0.8
+    // - dst 2 = 0.8*0.5 + 0.75*0.4 + 1.0*0.1 = 0.8
+    // - dst 3 = 0.6 * 0.4 * 1.0 = 0.24
+    let d0 = bank.evaluate(mm)
+    let d0_cached = bank.evaluate_cached(mm)
+    assert near_f32(d0[0], 0.0f32, 1.0e-5f32)
+    assert near_f32(d0[2], 0.8f32, 1.0e-5f32)
+    assert near_f32(d0[3], 0.24f32, 1.0e-5f32)
+    assert near_f32(d0[4], 0.8f32, 1.0e-5f32)
+    assert d0[5] >= -0.5f32 && d0[5] <= 0.5f32
+    assert near_f32(d0[0], d0_cached[0], 1.0e-6f32)
+    assert near_f32(d0[2], d0_cached[2], 1.0e-6f32)
+
+    // Re-sync to beat 0.0 so LFO1 (phase 0 + offset 0.25) = +1.0 -> dst[0] = 1.0 * 0.5 * 0.8 = 0.4!
+    bank.begin_block_transport(120.0, true, true, 0.0)
+    let d_sync = bank.evaluate(mm)
+    assert near_f32(d_sync[0], 0.4f32, 1.0e-4f32)
+
+    // Advance 238 more samples so env1 finishes 240-sample attack (-> 1.0) while env2 finishes 240-sample delay (still 0.0)
+    let i = 0u64
+    let d_atk = d_sync
+    while i < 238u64 {
+        d_atk = bank.evaluate(mm)
+        i = i + 1u64
+    }
+    assert near_f32(d_atk[1], 1.0f32, 1.0e-4f32)
+    assert near_f32(bank.values[3], 0.0f32, 1.0e-6f32)
+
+    // Note off releases both envelopes cleanly to idle
+    bank.note_off()
+    i = 0u64
+    while i < 300u64 {
+        let _ = bank.tick()
+        i = i + 1u64
+    }
+    assert bank.env1.is_idle() && bank.env2.is_idle()
+    assert bank.values[2] == 0.0f32
+
+    // Reset zeroes modulation scalars while preserving SRC_CONST_ONE = 1.0
+    bank.reset()
+    assert bank.values[15] == 1.0f32
+    assert bank.velocity == 0.0f32
+    assert bank.modwheel == 0.0f32
+
+    // LFO retrigger flag on note_on + prepare(96000.0)
+    bank.prepare(96000.0)
+    bank.lfo1.tempo_sync = false
+    bank.lfo1.set_rate_hz(100.0)
+    bank.lfo1.set_phase_offset(0.0)
+    bank.lfo1.set_delay_ms(0.0)
+    bank.lfo1.set_fade_in_ms(0.0)
+    bank.lfo1_retrigger = true
+    let _ = bank.tick()
+    let _ = bank.tick()
+    assert bank.lfo1.phase > 0.0
+    bank.note_on(1.0f32, 0.0f32)
+    assert bank.lfo1.phase == 0.0
+}

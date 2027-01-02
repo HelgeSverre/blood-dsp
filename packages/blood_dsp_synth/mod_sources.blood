@@ -1,0 +1,542 @@
+namespace blood_dsp_synth.mod_sources
+
+// ============================================================================
+// Expanded Modulation Sources (Issue #20):
+// StepModulator, RandomModMode / RandomMod, ModSourceBank
+// Zero heap allocations, `caps: []`.
+// ============================================================================
+
+pub const STEP_MOD_MAX_STEPS: u64 = 32u64
+
+priv const DEFAULT_RAND_SEED: u64 = 0xD1B5_4A32_D192_ED03u64
+priv const RAND_KNOT_STREAM_ID: u64 = 0x5241_4E44_4D4F_4400u64
+
+@overflow(wrap)
+priv fn i64_to_stream_u64(cyc: i64) -> u64 {
+    if cyc >= 0i64 {
+        cyc.to_u64() * 2u64
+    } else {
+        (-1i64 - cyc).to_u64() * 2u64 + 1u64
+    }
+}
+
+priv fn rand_knot_bipolar(seed: u64, cyc: i64) -> f64 {
+    let r = blood_dsp_core.cv.XorShiftRng.seeded(RAND_KNOT_STREAM_ID, seed, i64_to_stream_u64(cyc))
+    r.next_f64_bipolar()
+}
+
+// ============================================================================
+// 1. StepModulator: Fixed-capacity 32-step modulation lane with glide & sync
+// ============================================================================
+
+/// Fixed-capacity 32-step modulation lane (zero heap allocations).
+/// Supports free-running Hz stepping, DAW transport sync via `TransportTracker` + `BeatDivision`,
+/// manual `advance_step()`, bipolar (`[-1, +1]`) / unipolar (`[0, +1]`) clamping, and RC `glide_ms`.
+pub struct StepModulator {
+    pub sample_rate: f64
+    pub steps: [f32; 32]
+    pub length: u64
+    pub unipolar: bool
+    pub glide_ms: f64
+    pub rate_hz: f64
+    pub tempo_sync: bool
+    pub division: blood_dsp_core.envelopes.BeatDivision
+    pub current_step: u64
+    pub phase: f64
+    pub tracker: blood_dsp_synth.transport.TransportTracker
+    pub smoother: blood_dsp_core.cv.OnePoleSmoother
+    priv cached_glide_ms: f64
+    priv initialized: bool
+}
+
+pub fn StepModulator.new(sr: f64) -> StepModulator {
+    let safe_sr = if sr > 1000.0 { sr } else { 48000.0 }
+    StepModulator {
+        sample_rate: safe_sr
+        steps: [0.0f32; 32]
+        length: 16u64
+        unipolar: false
+        glide_ms: 0.0
+        rate_hz: 2.0
+        tempo_sync: false
+        division: .Sixteenth
+        current_step: 0u64
+        phase: 0.0
+        tracker: blood_dsp_synth.transport.TransportTracker.new(safe_sr)
+        smoother: blood_dsp_core.cv.OnePoleSmoother.new(0.0, safe_sr)
+        cached_glide_ms: 0.0
+        initialized: false
+    }
+}
+
+pub fn StepModulator.prepare(mut s: StepModulator, sr: f64) {
+    let safe_sr = if sr > 1000.0 { sr } else { 48000.0 }
+    s.sample_rate = safe_sr
+    s.tracker.prepare(safe_sr)
+    let g = if s.glide_ms > 0.0 { s.glide_ms } else { 0.0 }
+    s.smoother.set_tau_ms(g, safe_sr)
+    s.cached_glide_ms = g
+}
+
+pub fn StepModulator.reset(mut s: StepModulator) {
+    s.current_step = 0u64
+    s.phase = 0.0
+    s.tracker.reset()
+    s.smoother.reset(0.0)
+    s.initialized = false
+}
+
+pub fn StepModulator.set_length(mut s: StepModulator, length: u64) {
+    let clamped = if length < 1u64 { 1u64 } else if length > STEP_MOD_MAX_STEPS { STEP_MOD_MAX_STEPS } else { length }
+    s.length = clamped
+    if s.current_step >= clamped {
+        s.current_step = s.current_step % clamped
+    }
+}
+
+pub fn StepModulator.set_step(mut s: StepModulator, idx: u64, value: f32) {
+    if idx < STEP_MOD_MAX_STEPS {
+        s.steps[idx] = blood_dsp_core.math.clamp_f32(value, -1.0f32, 1.0f32)
+    }
+}
+
+pub fn StepModulator.set_unipolar(mut s: StepModulator, unipolar: bool) {
+    s.unipolar = unipolar
+}
+
+pub fn StepModulator.set_glide_ms(mut s: StepModulator, ms: f64) {
+    let g = if ms > 0.0 { ms } else { 0.0 }
+    s.glide_ms = g
+    s.cached_glide_ms = g
+    s.smoother.set_tau_ms(g, s.sample_rate)
+}
+
+pub fn StepModulator.set_rate_hz(mut s: StepModulator, hz: f64) {
+    s.tempo_sync = false
+    s.rate_hz = blood_dsp_core.math.clamp_f64(hz, 0.0, 0.45 * s.sample_rate)
+}
+
+/// Synchronizes step advancement to host DAW transport at block start using `TransportTracker`.
+pub fn StepModulator.begin_block_transport(
+    mut s: StepModulator,
+    tempo_bpm: f64,
+    playing: bool,
+    has_pos: bool,
+    host_quarters: f64,
+    div: blood_dsp_core.envelopes.BeatDivision,
+) {
+    s.tempo_sync = true
+    s.division = div
+    let spq = div.cycles_per_beat()
+    s.tracker.begin_block(tempo_bpm, playing, has_pos, host_quarters, spq)
+}
+
+priv fn StepModulator.effective_length(s: StepModulator) -> u64 {
+    if s.length < 1u64 { 1u64 } else if s.length > STEP_MOD_MAX_STEPS { STEP_MOD_MAX_STEPS } else { s.length }
+}
+
+priv fn StepModulator.target_value(s: StepModulator) -> f64 {
+    let len = s.effective_length()
+    let idx = if s.current_step < len { s.current_step } else { s.current_step % len }
+    let raw = s.steps[idx].to_f64()
+    if s.unipolar {
+        blood_dsp_core.math.clamp_f64(raw, 0.0, 1.0)
+    } else {
+        blood_dsp_core.math.clamp_f64(raw, -1.0, 1.0)
+    }
+}
+
+/// Manually advances to the next step modulo `length` and returns the new active step index.
+pub fn StepModulator.advance_step(mut s: StepModulator) -> u64 {
+    let len = s.effective_length()
+    s.current_step = (s.current_step + 1u64) % len
+    s.current_step
+}
+
+pub fn StepModulator.next(mut s: StepModulator) -> f32 {
+    let len = s.effective_length()
+    if s.tempo_sync {
+        match s.tracker.advance_sample() {
+            .Some(step_num) => {
+                let len_i = len.to_i64()
+                let idx = (((step_num % len_i) + len_i) % len_i).to_u64()
+                s.current_step = idx
+            }
+            .None => {}
+        }
+    } else {
+        let inc = blood_dsp_core.math.clamp_f64(s.rate_hz / s.sample_rate, 0.0, 0.45)
+        if s.initialized {
+            s.phase = s.phase + inc
+            if s.phase >= 1.0 - 1.0e-12 {
+                s.phase = if s.phase >= 1.0 { s.phase - 1.0 } else { 0.0 }
+                s.current_step = (s.current_step + 1u64) % len
+            }
+        }
+    }
+
+    let target = s.target_value()
+    let g = if s.glide_ms > 0.0 { s.glide_ms } else { 0.0 }
+    if g != s.cached_glide_ms {
+        s.smoother.set_tau_ms(g, s.sample_rate)
+        s.cached_glide_ms = g
+    }
+
+    if !s.initialized {
+        s.smoother.reset(target)
+        s.initialized = true
+        return target.to_f32()
+    }
+    if !(g > 0.0) {
+        s.smoother.reset(target)
+        return target.to_f32()
+    }
+    s.smoother.process(target).to_f32()
+}
+
+// ============================================================================
+// 2. RandomModMode & RandomMod: Seeded deterministic RT-safe random modulator
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum RandomModMode {
+    SampleAndHold
+    SmoothWalk
+    SlewedRandom
+}
+
+/// Deterministic zero-alloc random modulation source (`XorShiftRng` + C1 Hermite / `OnePoleSmoother`).
+/// Supports free-running Hz or tempo-synced `BeatDivision` rates and bipolar/unipolar output.
+pub struct RandomMod {
+    pub sample_rate: f64
+    pub mode: RandomModMode
+    pub rate_hz: f64
+    pub tempo_sync: bool
+    pub bpm: f64
+    pub division: blood_dsp_core.envelopes.BeatDivision
+    pub unipolar: bool
+    pub slew_ms: f64
+    pub seed: u64
+    pub phase: f64
+    pub cycle_index: i64
+    pub smoother: blood_dsp_core.cv.OnePoleSmoother
+    priv cached_slew_ms: f64
+    priv k0: f64
+    priv k1: f64
+    priv k2: f64
+    priv k3: f64
+}
+
+priv fn RandomMod.refresh_knots(mut r: RandomMod) {
+    let c = r.cycle_index
+    r.k0 = rand_knot_bipolar(r.seed, c - 1i64)
+    r.k1 = rand_knot_bipolar(r.seed, c)
+    r.k2 = rand_knot_bipolar(r.seed, c + 1i64)
+    r.k3 = rand_knot_bipolar(r.seed, c + 2i64)
+}
+
+pub fn RandomMod.with_seed(sr: f64, seed: u64) -> RandomMod {
+    let safe_sr = if sr > 1000.0 { sr } else { 48000.0 }
+    let r = RandomMod {
+        sample_rate: safe_sr
+        mode: .SampleAndHold
+        rate_hz: 2.0
+        tempo_sync: false
+        bpm: 120.0
+        division: .Eighth
+        unipolar: false
+        slew_ms: 25.0
+        seed
+        phase: 0.0
+        cycle_index: 0i64
+        smoother: blood_dsp_core.cv.OnePoleSmoother.new(25.0, safe_sr)
+        cached_slew_ms: 25.0
+        k0: 0.0
+        k1: 0.0
+        k2: 0.0
+        k3: 0.0
+    }
+    r.refresh_knots()
+    r.smoother.reset(r.k1)
+    r
+}
+
+pub fn RandomMod.new(sr: f64) -> RandomMod {
+    RandomMod.with_seed(sr, DEFAULT_RAND_SEED)
+}
+
+pub fn RandomMod.prepare(mut r: RandomMod, sr: f64) {
+    let safe_sr = if sr > 1000.0 { sr } else { 48000.0 }
+    r.sample_rate = safe_sr
+    let sm = if r.slew_ms > 0.0 { r.slew_ms } else { 0.0 }
+    r.smoother.set_tau_ms(sm, safe_sr)
+    r.cached_slew_ms = sm
+}
+
+pub fn RandomMod.set_seed(mut r: RandomMod, seed: u64) {
+    r.seed = seed
+    r.refresh_knots()
+    r.smoother.reset(r.k1)
+}
+
+pub fn RandomMod.reset(mut r: RandomMod) {
+    r.phase = 0.0
+    r.cycle_index = 0i64
+    r.refresh_knots()
+    r.smoother.reset(r.k1)
+}
+
+pub fn RandomMod.set_mode(mut r: RandomMod, mode: RandomModMode) {
+    r.mode = mode
+}
+
+pub fn RandomMod.set_rate_hz(mut r: RandomMod, hz: f64) {
+    r.tempo_sync = false
+    r.rate_hz = blood_dsp_core.math.clamp_f64(hz, 0.0, 0.45 * r.sample_rate)
+}
+
+pub fn RandomMod.set_tempo_sync(mut r: RandomMod, bpm: f64, div: blood_dsp_core.envelopes.BeatDivision) {
+    r.tempo_sync = true
+    r.bpm = if bpm > 0.0 { bpm } else { 120.0 }
+    r.division = div
+    r.rate_hz = blood_dsp_core.math.clamp_f64(div.hz(r.bpm), 0.0, 0.45 * r.sample_rate)
+}
+
+pub fn RandomMod.sync_to_beats(mut r: RandomMod, song_pos_beats: f64, div: blood_dsp_core.envelopes.BeatDivision) {
+    r.division = div
+    if !(song_pos_beats == song_pos_beats) { return }
+    let cycles = song_pos_beats / div.beats()
+    let cyc_floor = std.f64.floor(cycles)
+    let p = cycles - cyc_floor
+    r.phase = if !(p >= 0.0) || p >= 1.0 { 0.0 } else { p }
+    let new_idx = cyc_floor.to_i64()
+    if new_idx != r.cycle_index {
+        r.cycle_index = new_idx
+        r.refresh_knots()
+    }
+}
+
+pub fn RandomMod.set_unipolar(mut r: RandomMod, unipolar: bool) {
+    r.unipolar = unipolar
+}
+
+pub fn RandomMod.set_slew_ms(mut r: RandomMod, ms: f64) {
+    let sm = if ms > 0.0 { ms } else { 0.0 }
+    r.slew_ms = sm
+    r.cached_slew_ms = sm
+    r.smoother.set_tau_ms(sm, r.sample_rate)
+}
+
+pub fn RandomMod.next_f64(mut r: RandomMod) -> f64 {
+    let sm = if r.slew_ms > 0.0 { r.slew_ms } else { 0.0 }
+    if sm != r.cached_slew_ms {
+        r.smoother.set_tau_ms(sm, r.sample_rate)
+        r.cached_slew_ms = sm
+    }
+    let raw = match r.mode {
+        .SampleAndHold => r.k1
+        .SmoothWalk => blood_dsp_core.envelopes.monotone_hermite_f64(r.k0, r.k1, r.k2, r.k3, r.phase)
+        .SlewedRandom => r.smoother.process(r.k1)
+    }
+
+    let eff_hz = if r.tempo_sync { r.division.hz(r.bpm) } else { r.rate_hz }
+    let inc = blood_dsp_core.math.clamp_f64(eff_hz / r.sample_rate, 0.0, 0.45)
+    r.phase = r.phase + inc
+    if r.phase >= 1.0 - 1.0e-12 {
+        r.phase = if r.phase >= 1.0 { r.phase - 1.0 } else { 0.0 }
+        r.cycle_index = r.cycle_index + 1i64
+        r.k0 = r.k1
+        r.k1 = r.k2
+        r.k2 = r.k3
+        r.k3 = rand_knot_bipolar(r.seed, r.cycle_index + 2i64)
+    }
+
+    if r.unipolar { (raw + 1.0) * 0.5 } else { raw }
+}
+
+pub fn RandomMod.next(mut r: RandomMod) -> f32 {
+    r.next_f64().to_f32()
+}
+
+// ============================================================================
+// 3. ModSourceBank: Standard 16-slot modulation source bundle for ModMatrix
+// ============================================================================
+
+pub const SRC_LFO1: u8 = 0u8
+pub const SRC_LFO2: u8 = 1u8
+pub const SRC_ENV1: u8 = 2u8
+pub const SRC_ENV2: u8 = 3u8
+pub const SRC_STEP: u8 = 4u8
+pub const SRC_RAND: u8 = 5u8
+pub const SRC_VELOCITY: u8 = 6u8
+pub const SRC_MODWHEEL: u8 = 7u8
+pub const SRC_AFTERTOUCH: u8 = 8u8
+pub const SRC_PITCHBEND: u8 = 9u8
+pub const SRC_KEYTRACK: u8 = 10u8
+pub const SRC_MPE_SLIDE: u8 = 11u8
+pub const SRC_MPE_PRESSURE: u8 = 12u8
+pub const SRC_MACRO1: u8 = 13u8
+pub const SRC_MACRO2: u8 = 14u8
+pub const SRC_CONST_ONE: u8 = 15u8
+
+/// Ergonomic 16-slot modulation source bundle plugging directly into `ModMatrix.evaluate`.
+/// Owns 2x `ModLfo`, 2x `AhdsrEnv`, 1x `StepModulator`, 1x `RandomMod`, and MIDI/MPE/macro scalars.
+/// Zero heap allocations, `caps: []`.
+pub struct ModSourceBank {
+    pub lfo1: blood_dsp_core.envelopes.ModLfo
+    pub lfo2: blood_dsp_core.envelopes.ModLfo
+    pub env1: blood_dsp_core.envelopes.AhdsrEnv
+    pub env2: blood_dsp_core.envelopes.AhdsrEnv
+    pub step: StepModulator
+    pub rand: RandomMod
+    pub lfo1_retrigger: bool
+    pub lfo2_retrigger: bool
+    pub velocity: f32
+    pub modwheel: f32
+    pub aftertouch: f32
+    pub pitchbend: f32
+    pub keytrack: f32
+    pub mpe_slide: f32
+    pub mpe_pressure: f32
+    pub macro1: f32
+    pub macro2: f32
+    pub values: [f32; 16]
+}
+
+pub fn ModSourceBank.new(sr: f64) -> ModSourceBank {
+    let l1 = blood_dsp_core.envelopes.ModLfo.new(sr)
+    let l2 = blood_dsp_core.envelopes.ModLfo.new(sr)
+    l2.set_seed(0x9E37_79B9_7F4A_7C15u64)
+    let vals: [f32; 16] = [0.0f32; 16]
+    vals[15] = 1.0f32
+    ModSourceBank {
+        lfo1: l1
+        lfo2: l2
+        env1: blood_dsp_core.envelopes.AhdsrEnv.new(sr)
+        env2: blood_dsp_core.envelopes.AhdsrEnv.new(sr)
+        step: StepModulator.new(sr)
+        rand: RandomMod.new(sr)
+        lfo1_retrigger: false
+        lfo2_retrigger: false
+        velocity: 0.0f32
+        modwheel: 0.0f32
+        aftertouch: 0.0f32
+        pitchbend: 0.0f32
+        keytrack: 0.0f32
+        mpe_slide: 0.0f32
+        mpe_pressure: 0.0f32
+        macro1: 0.0f32
+        macro2: 0.0f32
+        values: vals
+    }
+}
+
+pub fn ModSourceBank.prepare(mut b: ModSourceBank, sr: f64) {
+    b.lfo1.prepare(sr)
+    b.lfo2.prepare(sr)
+    b.env1.prepare(sr)
+    b.env2.prepare(sr)
+    b.step.prepare(sr)
+    b.rand.prepare(sr)
+}
+
+pub fn ModSourceBank.reset(mut b: ModSourceBank) {
+    b.lfo1.reset()
+    b.lfo2.reset()
+    b.env1.reset()
+    b.env2.reset()
+    b.step.reset()
+    b.rand.reset()
+    b.velocity = 0.0f32
+    b.modwheel = 0.0f32
+    b.aftertouch = 0.0f32
+    b.pitchbend = 0.0f32
+    b.keytrack = 0.0f32
+    b.mpe_slide = 0.0f32
+    b.mpe_pressure = 0.0f32
+    b.macro1 = 0.0f32
+    b.macro2 = 0.0f32
+    b.values = [0.0f32; 16]
+    b.values[15] = 1.0f32
+}
+
+pub fn ModSourceBank.note_on(mut b: ModSourceBank, vel: f32, key_norm: f32) {
+    b.velocity = blood_dsp_core.math.clamp_f32(vel, 0.0f32, 1.0f32)
+    b.keytrack = blood_dsp_core.math.clamp_f32(key_norm, -1.0f32, 1.0f32)
+    b.env1.trigger()
+    b.env2.trigger()
+    if b.lfo1_retrigger { b.lfo1.retrigger() }
+    if b.lfo2_retrigger { b.lfo2.retrigger() }
+}
+
+pub fn ModSourceBank.note_off(mut b: ModSourceBank) {
+    b.env1.release()
+    b.env2.release()
+}
+
+/// Synchronizes all tempo-synced sources in the bank at audio block start.
+pub fn ModSourceBank.begin_block_transport(
+    mut b: ModSourceBank,
+    tempo_bpm: f64,
+    playing: bool,
+    has_pos: bool,
+    host_quarters: f64,
+) {
+    if b.lfo1.tempo_sync {
+        let d1 = b.lfo1.division
+        b.lfo1.set_tempo_sync(tempo_bpm, d1)
+        if playing && has_pos {
+            b.lfo1.sync_to_beats(host_quarters, d1)
+        }
+    }
+    if b.lfo2.tempo_sync {
+        let d2 = b.lfo2.division
+        b.lfo2.set_tempo_sync(tempo_bpm, d2)
+        if playing && has_pos {
+            b.lfo2.sync_to_beats(host_quarters, d2)
+        }
+    }
+    if b.rand.tempo_sync {
+        let dr = b.rand.division
+        b.rand.set_tempo_sync(tempo_bpm, dr)
+        if playing && has_pos {
+            b.rand.sync_to_beats(host_quarters, dr)
+        }
+    }
+    if b.step.tempo_sync {
+        let ds = b.step.division
+        b.step.begin_block_transport(tempo_bpm, playing, has_pos, host_quarters, ds)
+    }
+}
+
+/// Advances all modulation sources by 1 sample and returns the 16-slot modulation source array.
+pub fn ModSourceBank.tick(mut b: ModSourceBank) -> [f32; 16] {
+    b.values[0] = b.lfo1.next()
+    b.values[1] = b.lfo2.next()
+    b.values[2] = b.env1.next_f32()
+    b.values[3] = b.env2.next_f32()
+    b.values[4] = b.step.next()
+    b.values[5] = b.rand.next()
+    b.values[6] = b.velocity
+    b.values[7] = b.modwheel
+    b.values[8] = b.aftertouch
+    b.values[9] = b.pitchbend
+    b.values[10] = b.keytrack
+    b.values[11] = b.mpe_slide
+    b.values[12] = b.mpe_pressure
+    b.values[13] = b.macro1
+    b.values[14] = b.macro2
+    b.values[15] = 1.0f32
+    b.values
+}
+
+/// Advances all modulation sources by 1 sample (`tick()`) and evaluates `matrix`.
+pub fn ModSourceBank.evaluate(mut b: ModSourceBank, matrix: blood_dsp_synth.mod_matrix.ModMatrix) -> [f32; 16] {
+    let srcs = b.tick()
+    matrix.evaluate(srcs)
+}
+
+/// Evaluates `matrix` against the most recent `tick()` snapshot without advancing time.
+pub fn ModSourceBank.evaluate_cached(b: ModSourceBank, matrix: blood_dsp_synth.mod_matrix.ModMatrix) -> [f32; 16] {
+    matrix.evaluate(b.values)
+}

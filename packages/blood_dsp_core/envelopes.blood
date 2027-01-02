@@ -398,3 +398,1086 @@ pub fn TempoLfo.next(mut l: TempoLfo, rate_hz: f64, shape: LfoShape) -> f32 {
         .Square => if p < 0.5 { 1.0f32 } else { -1.0f32 }
     }
 }
+
+// ============================================================================
+// Expanded Modulation Primitives (Issue #20):
+// BeatDivision, ModLfoShape, ModLfo, AhdsrEnv, MultiStageEnv (MSEG)
+// ============================================================================
+
+priv const TAU_F64: f64 = 6.28318530717958647692
+priv const CURVE_STEEPNESS: f64 = 4.0
+priv const EXP_DECAY_K: f64 = 5.0
+priv const DEFAULT_LFO_SEED: u64 = 0x517C_C1B7_2722_0A95u64
+priv const LFO_KNOT_STREAM_ID: u64 = 0x4C46_4F5F_4B4E_4F54u64
+priv const LFO_NOISE_STREAM_L: u64 = 0x4C46_4F5F_4E53_4C00u64
+priv const LFO_NOISE_STREAM_R: u64 = 0x4C46_4F5F_4E53_5201u64
+
+priv fn wrap01_f64(x: f64) -> f64 {
+    if !(x == x) { return 0.0 }
+    let r = x - std.f64.floor(x)
+    if !(r >= 0.0) || r >= 1.0 { 0.0 } else { r }
+}
+
+@overflow(wrap)
+priv fn i64_to_stream_u64(cyc: i64) -> u64 {
+    if cyc >= 0i64 {
+        cyc.to_u64() * 2u64
+    } else {
+        (-1i64 - cyc).to_u64() * 2u64 + 1u64
+    }
+}
+
+priv fn lfo_knot_bipolar(seed: u64, cyc: i64) -> f64 {
+    let r = blood_dsp_core.cv.XorShiftRng.seeded(LFO_KNOT_STREAM_ID, seed, i64_to_stream_u64(cyc))
+    r.next_f64_bipolar()
+}
+
+/// Fritsch-Carlson / PCHIP harmonic-mean slope at `cur` between `prev` and `next`.
+/// Zeroes slope at local extrema and bounds slope to `< 2 * min(|d0|, |d1|)`, guaranteeing
+/// C1 continuity across knot boundaries with zero overshoot beyond `[min(y0, y1), max(y0, y1)]`.
+priv fn pchip_tangent(prev: f64, cur: f64, next: f64) -> f64 {
+    let d0 = cur - prev
+    let d1 = next - cur
+    if d0 * d1 <= 0.0 {
+        return 0.0
+    }
+    let denom = d0 + d1
+    if std.f64.abs(denom) < 1.0e-15 {
+        return 0.0
+    }
+    (2.0 * d0 * d1) / denom
+}
+
+/// Monotone-preserving C1 cubic Hermite interpolation through `(y0, y1)` using neighbors `(ym, y2)`
+/// at `t in [0, 1]`. Strictly bounded by `[min(y0, y1), max(y0, y1)]` (never overshoots `[-1, 1]`).
+pub fn monotone_hermite_f64(ym: f64, y0: f64, y1: f64, y2: f64, t_in: f64) -> f64 {
+    let t = blood_dsp_core.math.clamp_f64(t_in, 0.0, 1.0)
+    let m0 = pchip_tangent(ym, y0, y1)
+    let m1 = pchip_tangent(y0, y1, y2)
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1
+}
+
+/// Warps normalized progress `u in [0, 1]` by exponential parameter `k`.
+/// `k == 0` is linear; `k > 0` is slow-start/fast-end; `k < 0` is fast-start/slow-end.
+priv fn exp_warp_f64(u: f64, k: f64) -> f64 {
+    let uc = blood_dsp_core.math.clamp_f64(u, 0.0, 1.0)
+    if uc <= 0.0 { return 0.0 }
+    if uc >= 1.0 { return 1.0 }
+    if std.f64.abs(k) < 1.0e-4 {
+        return uc + 0.5 * k * uc * (uc - 1.0)
+    }
+    (std.f64.exp(k * uc) - 1.0) / (std.f64.exp(k) - 1.0)
+}
+
+/// Evaluates a curved envelope segment from `start` to `end` at progress `u in [0, 1]`.
+/// `curve in [-1.0, +1.0]`: `0` = linear, `< 0` = concave/exponential (bows downward below linear),
+/// `> 0` = convex/logarithmic (bows upward above linear), for both rising and falling segments.
+pub fn eval_curve_f64(start: f64, end: f64, u: f64, curve: f64) -> f64 {
+    let c = blood_dsp_core.math.clamp_f64(curve, -1.0, 1.0)
+    let k = (if end >= start { -c } else { c }) * CURVE_STEEPNESS
+    let t = exp_warp_f64(u, k)
+    start + (end - start) * t
+}
+
+// ============================================================================
+// 1. BeatDivision: Musical tempo-sync divisions (4/4 quarter-note basis)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum BeatDivision {
+    Bars8
+    Bars4
+    Bars2
+    Bar1
+    Half
+    HalfDot
+    HalfTrip
+    Quarter
+    QuarterDot
+    QuarterTrip
+    Eighth
+    EighthDot
+    EighthTrip
+    Sixteenth
+    SixteenthDot
+    SixteenthTrip
+    ThirtySecond
+    SixtyFourth
+}
+
+/// Quarter-note (beat) duration of 1 full cycle of `d` in 4/4 time.
+pub fn BeatDivision.beats(d: BeatDivision) -> f64 {
+    match d {
+        .Bars8 => 32.0
+        .Bars4 => 16.0
+        .Bars2 => 8.0
+        .Bar1 => 4.0
+        .Half => 2.0
+        .HalfDot => 3.0
+        .HalfTrip => 4.0 / 3.0
+        .Quarter => 1.0
+        .QuarterDot => 1.5
+        .QuarterTrip => 2.0 / 3.0
+        .Eighth => 0.5
+        .EighthDot => 0.75
+        .EighthTrip => 1.0 / 3.0
+        .Sixteenth => 0.25
+        .SixteenthDot => 0.375
+        .SixteenthTrip => 1.0 / 6.0
+        .ThirtySecond => 0.125
+        .SixtyFourth => 0.0625
+    }
+}
+
+/// Cycle rate in Hz at tempo `bpm` (`(bpm / 60) / beats`). Returns `0.0` for non-positive/NaN BPM.
+pub fn BeatDivision.hz(d: BeatDivision, bpm: f64) -> f64 {
+    if !(bpm > 0.0) { return 0.0 }
+    (bpm / 60.0) / d.beats()
+}
+
+/// Number of cycles (or steps) per quarter-note beat (`1.0 / beats`).
+pub fn BeatDivision.cycles_per_beat(d: BeatDivision) -> f64 {
+    1.0 / d.beats()
+}
+
+// ============================================================================
+// 2. ModLfoShape & ModLfo: Full-featured free/tempo-synced stereo LFO
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ModLfoShape {
+    Sine
+    Tri
+    SawUp
+    SawDown
+    Square
+    SampleAndHold
+    SmoothRandom
+    Noise
+    ExpDecay
+}
+
+/// Converts legacy `LfoShape` into `ModLfoShape` without altering `LfoShape`.
+pub fn LfoShape.to_mod(s: LfoShape) -> ModLfoShape {
+    match s {
+        .Sine => .Sine
+        .Tri => .Tri
+        .SawUp => .SawUp
+        .SawDown => .SawDown
+        .Square => .Square
+    }
+}
+
+priv fn eval_periodic_shape(shape: ModLfoShape, p: f64) -> f64 {
+    match shape {
+        .Sine => std.f64.sin(TAU_F64 * p)
+        .Tri => if p < 0.25 { p * 4.0 } else if p < 0.75 { 2.0 - p * 4.0 } else { p * 4.0 - 4.0 }
+        .SawUp => 2.0 * p - 1.0
+        .SawDown => 1.0 - 2.0 * p
+        .Square => if p < 0.5 { 1.0 } else { -1.0 }
+        .ExpDecay => {
+            let e_end = std.f64.exp(-EXP_DECAY_K)
+            let norm = (std.f64.exp(-EXP_DECAY_K * p) - e_end) / (1.0 - e_end)
+            2.0 * norm - 1.0
+        }
+        _ => 0.0
+    }
+}
+
+/// Expanded modulation LFO supporting free-running Hz and DAW transport tempo-sync,
+/// 9 waveforms (including deterministic S&H, C1 SmoothRandom, Noise, ExpDecay),
+/// bipolar/unipolar output, phase offset, stereo phase spread, and retrigger delay + fade-in.
+/// Zero heap allocations, `caps: []`.
+pub struct ModLfo {
+    pub sample_rate: f64
+    pub shape: ModLfoShape
+    pub rate_hz: f64
+    pub tempo_sync: bool
+    pub bpm: f64
+    pub division: BeatDivision
+    pub unipolar: bool
+    pub phase: f64
+    /// Normalized phase offset in `[0.0, 1.0)` applied to both L and R channels.
+    pub phase_offset: f64
+    /// Right-channel phase offset in cycles `[0.0, 1.0]` for `next_stereo()` (e.g. `0.25` = 90 deg, `0.5` = 180 deg).
+    pub stereo_spread: f64
+    pub delay_ms: f64
+    pub fade_in_ms: f64
+    pub seed: u64
+    pub cycle_index: i64
+    priv delay_remaining: u64
+    priv fade_pos: u64
+    priv fade_total: u64
+    priv rng_l: blood_dsp_core.cv.XorShiftRng
+    priv rng_r: blood_dsp_core.cv.XorShiftRng
+    priv k0: f64
+    priv k1: f64
+    priv k2: f64
+    priv k3: f64
+    priv k4: f64
+    priv k5: f64
+}
+
+priv fn ModLfo.refresh_knots(mut l: ModLfo) {
+    let c = l.cycle_index
+    l.k0 = lfo_knot_bipolar(l.seed, c - 1i64)
+    l.k1 = lfo_knot_bipolar(l.seed, c)
+    l.k2 = lfo_knot_bipolar(l.seed, c + 1i64)
+    l.k3 = lfo_knot_bipolar(l.seed, c + 2i64)
+    l.k4 = lfo_knot_bipolar(l.seed, c + 3i64)
+    l.k5 = lfo_knot_bipolar(l.seed, c + 4i64)
+}
+
+pub fn ModLfo.new(sr: f64) -> ModLfo {
+    let safe_sr = if sr > 1000.0 { sr } else { 48000.0 }
+    let l = ModLfo {
+        sample_rate: safe_sr
+        shape: .Sine
+        rate_hz: 1.0
+        tempo_sync: false
+        bpm: 120.0
+        division: .Quarter
+        unipolar: false
+        phase: 0.0
+        phase_offset: 0.0
+        stereo_spread: 0.0
+        delay_ms: 0.0
+        fade_in_ms: 0.0
+        seed: DEFAULT_LFO_SEED
+        cycle_index: 0i64
+        delay_remaining: 0u64
+        fade_pos: 0u64
+        fade_total: 0u64
+        rng_l: blood_dsp_core.cv.XorShiftRng.seeded(LFO_NOISE_STREAM_L, DEFAULT_LFO_SEED, 0u64)
+        rng_r: blood_dsp_core.cv.XorShiftRng.seeded(LFO_NOISE_STREAM_R, DEFAULT_LFO_SEED, 1u64)
+        k0: 0.0
+        k1: 0.0
+        k2: 0.0
+        k3: 0.0
+        k4: 0.0
+        k5: 0.0
+    }
+    l.refresh_knots()
+    l
+}
+
+pub fn ModLfo.prepare(mut l: ModLfo, sr: f64) {
+    l.sample_rate = if sr > 1000.0 { sr } else { 48000.0 }
+}
+
+pub fn ModLfo.set_shape(mut l: ModLfo, shape: ModLfoShape) {
+    l.shape = shape
+}
+
+pub fn ModLfo.set_rate_hz(mut l: ModLfo, hz: f64) {
+    l.tempo_sync = false
+    l.rate_hz = blood_dsp_core.math.clamp_f64(hz, 0.0, 0.45 * l.sample_rate)
+}
+
+pub fn ModLfo.set_tempo_sync(mut l: ModLfo, bpm: f64, div: BeatDivision) {
+    l.tempo_sync = true
+    l.bpm = if bpm > 0.0 { bpm } else { 120.0 }
+    l.division = div
+    l.rate_hz = blood_dsp_core.math.clamp_f64(div.hz(l.bpm), 0.0, 0.45 * l.sample_rate)
+}
+
+/// Phase-locks the LFO directly to a DAW song position in quarter-note beats.
+pub fn ModLfo.sync_to_beats(mut l: ModLfo, song_pos_beats: f64, div: BeatDivision) {
+    l.division = div
+    if !(song_pos_beats == song_pos_beats) { return }
+    let cycles = song_pos_beats / div.beats()
+    let cyc_floor = std.f64.floor(cycles)
+    let p = cycles - cyc_floor
+    l.phase = if !(p >= 0.0) || p >= 1.0 { 0.0 } else { p }
+    let new_idx = cyc_floor.to_i64()
+    if new_idx != l.cycle_index {
+        l.cycle_index = new_idx
+        l.refresh_knots()
+    }
+}
+
+pub fn ModLfo.set_unipolar(mut l: ModLfo, unipolar: bool) {
+    l.unipolar = unipolar
+}
+
+pub fn ModLfo.set_phase_offset(mut l: ModLfo, offset: f64) {
+    l.phase_offset = wrap01_f64(offset)
+}
+
+pub fn ModLfo.set_stereo_spread(mut l: ModLfo, spread: f64) {
+    l.stereo_spread = blood_dsp_core.math.clamp_f64(spread, 0.0, 1.0)
+}
+
+pub fn ModLfo.set_delay_ms(mut l: ModLfo, ms: f64) {
+    l.delay_ms = if ms > 0.0 { ms } else { 0.0 }
+}
+
+pub fn ModLfo.set_fade_in_ms(mut l: ModLfo, ms: f64) {
+    l.fade_in_ms = if ms > 0.0 { ms } else { 0.0 }
+}
+
+pub fn ModLfo.set_seed(mut l: ModLfo, seed: u64) {
+    l.seed = seed
+    l.rng_l = blood_dsp_core.cv.XorShiftRng.seeded(LFO_NOISE_STREAM_L, seed, 0u64)
+    l.rng_r = blood_dsp_core.cv.XorShiftRng.seeded(LFO_NOISE_STREAM_R, seed, 1u64)
+    l.refresh_knots()
+}
+
+pub fn ModLfo.reset(mut l: ModLfo) {
+    l.phase = 0.0
+    l.cycle_index = 0i64
+    l.delay_remaining = 0u64
+    l.fade_pos = 0u64
+    l.fade_total = 0u64
+    l.rng_l = blood_dsp_core.cv.XorShiftRng.seeded(LFO_NOISE_STREAM_L, l.seed, 0u64)
+    l.rng_r = blood_dsp_core.cv.XorShiftRng.seeded(LFO_NOISE_STREAM_R, l.seed, 1u64)
+    l.refresh_knots()
+}
+
+/// Resets phase to 0 and engages `delay_ms` hold followed by linear `fade_in_ms` ramp.
+pub fn ModLfo.retrigger(mut l: ModLfo) {
+    l.phase = 0.0
+    let d_ms = if l.delay_ms > 0.0 { l.delay_ms } else { 0.0 }
+    let f_ms = if l.fade_in_ms > 0.0 { l.fade_in_ms } else { 0.0 }
+    l.delay_remaining = if d_ms > 0.0 { std.f64.round(d_ms * 0.001 * l.sample_rate).to_u64() } else { 0u64 }
+    l.fade_total = if f_ms > 0.0 { std.f64.round(f_ms * 0.001 * l.sample_rate).to_u64() } else { 0u64 }
+    l.fade_pos = 0u64
+}
+
+priv fn ModLfo.eval_random_at(l: ModLfo, shifted: f64) -> f64 {
+    let off = if shifted < 1.0 { 0i32 } else if shifted < 2.0 { 1i32 } else { 2i32 }
+    let t = shifted - off.to_f64()
+    match l.shape {
+        .SampleAndHold => {
+            if off == 0i32 { l.k1 } else if off == 1i32 { l.k2 } else { l.k3 }
+        }
+        .SmoothRandom => {
+            if off == 0i32 {
+                monotone_hermite_f64(l.k0, l.k1, l.k2, l.k3, t)
+            } else if off == 1i32 {
+                monotone_hermite_f64(l.k1, l.k2, l.k3, l.k4, t)
+            } else {
+                monotone_hermite_f64(l.k2, l.k3, l.k4, l.k5, t)
+            }
+        }
+        _ => 0.0
+    }
+}
+
+priv fn ModLfo.advance_phase(mut l: ModLfo) {
+    let eff_hz = if l.tempo_sync { l.division.hz(l.bpm) } else { l.rate_hz }
+    let inc = blood_dsp_core.math.clamp_f64(eff_hz / l.sample_rate, 0.0, 0.45)
+    l.phase = l.phase + inc
+    if l.phase >= 1.0 - 1.0e-12 {
+        l.phase = if l.phase >= 1.0 { l.phase - 1.0 } else { 0.0 }
+        l.cycle_index = l.cycle_index + 1i64
+        l.k0 = l.k1
+        l.k1 = l.k2
+        l.k2 = l.k3
+        l.k3 = l.k4
+        l.k4 = l.k5
+        l.k5 = lfo_knot_bipolar(l.seed, l.cycle_index + 4i64)
+    }
+}
+
+priv fn ModLfo.step_envelope_gain(mut l: ModLfo) -> (bool, f64) {
+    if l.delay_remaining > 0u64 {
+        l.delay_remaining = l.delay_remaining - 1u64
+        return (true, 0.0)
+    }
+    if l.fade_total > 0u64 && l.fade_pos < l.fade_total {
+        let g = l.fade_pos.to_f64() / l.fade_total.to_f64()
+        l.fade_pos = l.fade_pos + 1u64
+        return (false, g)
+    }
+    (false, 1.0)
+}
+
+priv fn ModLfo.shape_output(l: ModLfo, bipolar_raw: f64, gain: f64) -> f64 {
+    let v = if l.unipolar { (bipolar_raw + 1.0) * 0.5 } else { bipolar_raw }
+    v * gain
+}
+
+pub fn ModLfo.next_f64(mut l: ModLfo) -> f64 {
+    let (in_delay, gain) = l.step_envelope_gain()
+    if in_delay {
+        return 0.0
+    }
+    let shifted_l = l.phase + wrap01_f64(l.phase_offset)
+    let raw = match l.shape {
+        .SampleAndHold => l.eval_random_at(shifted_l)
+        .SmoothRandom => l.eval_random_at(shifted_l)
+        .Noise => l.rng_l.next_f64_bipolar()
+        _ => eval_periodic_shape(l.shape, wrap01_f64(shifted_l))
+    }
+    l.advance_phase()
+    l.shape_output(raw, gain)
+}
+
+pub fn ModLfo.next(mut l: ModLfo) -> f32 {
+    l.next_f64().to_f32()
+}
+
+pub fn ModLfo.next_stereo_f64(mut l: ModLfo) -> (f64, f64) {
+    let (in_delay, gain) = l.step_envelope_gain()
+    if in_delay {
+        return (0.0, 0.0)
+    }
+    let spread = blood_dsp_core.math.clamp_f64(l.stereo_spread, 0.0, 1.0)
+    let shifted_l = l.phase + wrap01_f64(l.phase_offset)
+    let shifted_r = shifted_l + spread
+    let (raw_l, raw_r) = match l.shape {
+        .SampleAndHold => (
+            l.eval_random_at(shifted_l),
+            if spread <= 0.0 { l.eval_random_at(shifted_l) } else { l.eval_random_at(shifted_r) },
+        )
+        .SmoothRandom => (
+            l.eval_random_at(shifted_l),
+            if spread <= 0.0 { l.eval_random_at(shifted_l) } else { l.eval_random_at(shifted_r) },
+        )
+        .Noise => {
+            let nl = l.rng_l.next_f64_bipolar()
+            let nr = if spread <= 0.0 { nl } else { l.rng_r.next_f64_bipolar() }
+            (nl, nr)
+        }
+        _ => {
+            let pl = wrap01_f64(shifted_l)
+            let pr = wrap01_f64(shifted_r)
+            (eval_periodic_shape(l.shape, pl), eval_periodic_shape(l.shape, pr))
+        }
+    }
+    l.advance_phase()
+    (l.shape_output(raw_l, gain), l.shape_output(raw_r, gain))
+}
+
+pub fn ModLfo.next_stereo(mut l: ModLfo) -> (f32, f32) {
+    let (vl, vr) = l.next_stereo_f64()
+    (vl.to_f32(), vr.to_f32())
+}
+
+// ============================================================================
+// 3. EnvCurve, AhdsrStage, AhdsrEnv: Full f64 AHDSR with per-stage curves
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum EnvCurve {
+    Linear
+    Exponential
+    Logarithmic
+}
+
+priv fn env_curve_factor(c: EnvCurve) -> f64 {
+    match c {
+        .Linear => 0.0
+        .Exponential => -1.0
+        .Logarithmic => 1.0
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AhdsrStage {
+    Idle
+    Delay
+    Attack
+    Hold
+    Decay
+    Sustain
+    Release
+}
+
+/// High-precision `f64` AHDSR envelope (exact sample timing up to 192 kHz+, zero ULP stalling).
+/// Supports per-stage `Linear` / `Exponential` / `Logarithmic` curves and click-free retriggering.
+pub struct AhdsrEnv {
+    pub sample_rate: f64
+    pub stage: AhdsrStage
+    pub level: f64
+    pub delay_ms: f64
+    pub attack_ms: f64
+    pub hold_ms: f64
+    pub decay_ms: f64
+    pub sustain: f64
+    pub release_ms: f64
+    pub attack_curve: EnvCurve
+    pub decay_curve: EnvCurve
+    pub release_curve: EnvCurve
+    priv stage_start_level: f64
+    priv stage_pos: f64
+}
+
+pub fn AhdsrEnv.new(sr: f64) -> AhdsrEnv {
+    AhdsrEnv {
+        sample_rate: if sr > 1000.0 { sr } else { 48000.0 }
+        stage: .Idle
+        level: 0.0
+        delay_ms: 0.0
+        attack_ms: 5.0
+        hold_ms: 0.0
+        decay_ms: 200.0
+        sustain: 0.7
+        release_ms: 150.0
+        attack_curve: .Linear
+        decay_curve: .Exponential
+        release_curve: .Exponential
+        stage_start_level: 0.0
+        stage_pos: 0.0
+    }
+}
+
+pub fn AhdsrEnv.prepare(mut e: AhdsrEnv, sr: f64) {
+    e.sample_rate = if sr > 1000.0 { sr } else { 48000.0 }
+}
+
+pub fn AhdsrEnv.set_ahdsr_ms(
+    mut e: AhdsrEnv,
+    delay_ms: f64,
+    attack_ms: f64,
+    hold_ms: f64,
+    decay_ms: f64,
+    sustain: f64,
+    release_ms: f64,
+) {
+    e.delay_ms = if delay_ms > 0.0 { delay_ms } else { 0.0 }
+    e.attack_ms = if attack_ms > 0.0 { attack_ms } else { 0.0 }
+    e.hold_ms = if hold_ms > 0.0 { hold_ms } else { 0.0 }
+    e.decay_ms = if decay_ms > 0.0 { decay_ms } else { 0.0 }
+    e.sustain = blood_dsp_core.math.clamp_f64(sustain, 0.0, 1.0)
+    e.release_ms = if release_ms > 0.0 { release_ms } else { 0.0 }
+}
+
+pub fn AhdsrEnv.set_adsr_ms(mut e: AhdsrEnv, attack_ms: f64, decay_ms: f64, sustain: f64, release_ms: f64) {
+    e.set_ahdsr_ms(0.0, attack_ms, 0.0, decay_ms, sustain, release_ms)
+}
+
+pub fn AhdsrEnv.set_curves(mut e: AhdsrEnv, attack: EnvCurve, decay: EnvCurve, release: EnvCurve) {
+    e.attack_curve = attack
+    e.decay_curve = decay
+    e.release_curve = release
+}
+
+pub fn AhdsrEnv.reset(mut e: AhdsrEnv) {
+    e.stage = .Idle
+    e.level = 0.0
+    e.stage_start_level = 0.0
+    e.stage_pos = 0.0
+}
+
+priv fn AhdsrEnv.enter_post_attack(mut e: AhdsrEnv) {
+    e.level = 1.0
+    e.stage_start_level = 1.0
+    e.stage_pos = 0.0
+    if e.hold_ms > 0.0 {
+        e.stage = .Hold
+    } else if e.decay_ms > 0.0 {
+        e.stage = .Decay
+    } else {
+        e.level = blood_dsp_core.math.clamp_f64(e.sustain, 0.0, 1.0)
+        e.stage = .Sustain
+    }
+}
+
+/// Click-free trigger / retrigger from the current envelope level.
+pub fn AhdsrEnv.trigger(mut e: AhdsrEnv) {
+    e.stage_start_level = e.level
+    e.stage_pos = 0.0
+    if e.delay_ms > 0.0 {
+        e.stage = .Delay
+    } else if e.attack_ms > 0.0 {
+        e.stage = .Attack
+    } else {
+        e.enter_post_attack()
+    }
+}
+
+/// Transitions smoothly into `Release` from the current level (no-op if already `Idle`).
+pub fn AhdsrEnv.release(mut e: AhdsrEnv) {
+    if e.stage == .Idle { return }
+    e.stage_start_level = e.level
+    e.stage_pos = 0.0
+    if e.release_ms > 0.0 && e.level > 0.0 {
+        e.stage = .Release
+    } else {
+        e.level = 0.0
+        e.stage = .Idle
+    }
+}
+
+pub fn AhdsrEnv.is_idle(e: AhdsrEnv) -> bool {
+    e.stage == .Idle
+}
+
+pub fn AhdsrEnv.next(mut e: AhdsrEnv) -> f64 {
+    let sus = blood_dsp_core.math.clamp_f64(e.sustain, 0.0, 1.0)
+    match e.stage {
+        .Idle => 0.0
+        .Delay => {
+            let dur = e.delay_ms * 0.001 * e.sample_rate
+            let out = e.level
+            if !(dur > 0.0) {
+                e.stage_start_level = e.level
+                e.stage_pos = 0.0
+                if e.attack_ms > 0.0 {
+                    e.stage = .Attack
+                } else {
+                    e.enter_post_attack()
+                }
+                return e.level
+            }
+            e.stage_pos = e.stage_pos + 1.0 / dur
+            if e.stage_pos >= 1.0 - 0.25 / dur {
+                e.stage_pos = 0.0
+                e.stage_start_level = e.level
+                e.stage = .Attack
+            }
+            out
+        }
+        .Attack => {
+            let dur = e.attack_ms * 0.001 * e.sample_rate
+            if !(dur > 0.0) {
+                e.enter_post_attack()
+                return e.level
+            }
+            e.stage_pos = e.stage_pos + 1.0 / dur
+            if e.stage_pos >= 1.0 - 0.25 / dur {
+                e.enter_post_attack()
+                return 1.0
+            }
+            e.level = eval_curve_f64(e.stage_start_level, 1.0, e.stage_pos, env_curve_factor(e.attack_curve))
+            e.level
+        }
+        .Hold => {
+            let dur = e.hold_ms * 0.001 * e.sample_rate
+            e.level = 1.0
+            if !(dur > 0.0) {
+                e.stage_pos = 0.0
+                e.stage_start_level = 1.0
+                if e.decay_ms > 0.0 {
+                    e.stage = .Decay
+                } else {
+                    e.level = sus
+                    e.stage = .Sustain
+                }
+                return e.level
+            }
+            e.stage_pos = e.stage_pos + 1.0 / dur
+            if e.stage_pos >= 1.0 - 0.25 / dur {
+                e.stage_pos = 0.0
+                e.stage_start_level = 1.0
+                if e.decay_ms > 0.0 {
+                    e.stage = .Decay
+                } else {
+                    e.stage = .Sustain
+                }
+            }
+            1.0
+        }
+        .Decay => {
+            let dur = e.decay_ms * 0.001 * e.sample_rate
+            if !(dur > 0.0) {
+                e.level = sus
+                e.stage_pos = 0.0
+                e.stage = .Sustain
+                return e.level
+            }
+            e.stage_pos = e.stage_pos + 1.0 / dur
+            if e.stage_pos >= 1.0 - 0.25 / dur {
+                e.level = sus
+                e.stage_pos = 0.0
+                e.stage = .Sustain
+                return e.level
+            }
+            e.level = eval_curve_f64(e.stage_start_level, sus, e.stage_pos, env_curve_factor(e.decay_curve))
+            e.level
+        }
+        .Sustain => {
+            e.level = sus
+            e.level
+        }
+        .Release => {
+            let dur = e.release_ms * 0.001 * e.sample_rate
+            if !(dur > 0.0) {
+                e.level = 0.0
+                e.stage_pos = 0.0
+                e.stage = .Idle
+                return 0.0
+            }
+            e.stage_pos = e.stage_pos + 1.0 / dur
+            if e.stage_pos >= 1.0 - 0.25 / dur {
+                e.level = 0.0
+                e.stage_pos = 0.0
+                e.stage = .Idle
+                return 0.0
+            }
+            e.level = eval_curve_f64(e.stage_start_level, 0.0, e.stage_pos, env_curve_factor(e.release_curve))
+            e.level
+        }
+    }
+}
+
+pub fn AhdsrEnv.next_f32(mut e: AhdsrEnv) -> f32 {
+    e.next().to_f32()
+}
+
+// ============================================================================
+// 4. MsegNode, MsegLoopMode, MultiStageEnv: 16-node zero-alloc MSEG
+// ============================================================================
+
+pub const MSEG_MAX_NODES: u64 = 16u64
+
+@derive(Copy, Eq)
+pub struct MsegNode {
+    /// Duration in milliseconds to reach this breakpoint from the previous node (`0.0` = instant).
+    pub time_ms: f64
+    /// Breakpoint target level.
+    pub level: f64
+    /// Segment curvature in `[-1.0, +1.0]` (`0` = linear, `< 0` = concave/exponential, `> 0` = convex/logarithmic).
+    pub curve: f64
+}
+
+pub fn MsegNode.new(time_ms: f64, level: f64, curve: f64) -> MsegNode {
+    MsegNode {
+        time_ms: if time_ms > 0.0 { time_ms } else { 0.0 }
+        level
+        curve: blood_dsp_core.math.clamp_f64(curve, -1.0, 1.0)
+    }
+}
+
+pub fn MsegNode.zero() -> MsegNode {
+    MsegNode { time_ms: 0.0, level: 0.0, curve: 0.0 }
+}
+
+@derive(Copy, Eq)
+pub enum MsegLoopMode {
+    Off
+    Forward
+    PingPong
+}
+
+@derive(Copy, Eq)
+pub enum MsegState {
+    Idle
+    Running
+    Sustaining
+    ReleasingToZero
+}
+
+/// Fixed-capacity 16-node Multi-Stage Envelope Generator (MSEG) with zero heap allocations.
+/// Supports per-segment curvature, optional sustain hold node, Forward / PingPong looping,
+/// post-sustain release nodes, and fallback `release_ms` decay to 0.
+pub struct MultiStageEnv {
+    pub sample_rate: f64
+    pub nodes: [MsegNode; 16]
+    pub node_count: u64
+    pub sustain_index: Option<u64>
+    pub loop_mode: MsegLoopMode
+    pub loop_start: u64
+    pub loop_end: u64
+    pub release_ms: f64
+    pub release_curve: f64
+    pub state: MsegState
+    pub level: f64
+    pub current_node: u64
+    pub gate: bool
+    priv seg_start_level: f64
+    priv seg_end_level: f64
+    priv seg_dur_ms: f64
+    priv seg_curve: f64
+    priv seg_pos: f64
+    priv loop_backward: bool
+}
+
+pub fn MultiStageEnv.new(sr: f64) -> MultiStageEnv {
+    MultiStageEnv {
+        sample_rate: if sr > 1000.0 { sr } else { 48000.0 }
+        nodes: [MsegNode.zero(); 16]
+        node_count: 0u64
+        sustain_index: .None
+        loop_mode: .Off
+        loop_start: 0u64
+        loop_end: 0u64
+        release_ms: 50.0
+        release_curve: -0.5
+        state: .Idle
+        level: 0.0
+        current_node: 0u64
+        gate: false
+        seg_start_level: 0.0
+        seg_end_level: 0.0
+        seg_dur_ms: 0.0
+        seg_curve: 0.0
+        seg_pos: 0.0
+        loop_backward: false
+    }
+}
+
+pub fn MultiStageEnv.prepare(mut e: MultiStageEnv, sr: f64) {
+    e.sample_rate = if sr > 1000.0 { sr } else { 48000.0 }
+}
+
+/// Sets breakpoint `idx` (`0..15`) and expands `node_count` if needed.
+pub fn MultiStageEnv.set_node(mut e: MultiStageEnv, idx: u64, node: MsegNode) {
+    if idx < MSEG_MAX_NODES {
+        e.nodes[idx] = MsegNode.new(node.time_ms, node.level, node.curve)
+        if idx + 1u64 > e.node_count {
+            e.node_count = idx + 1u64
+        }
+    }
+}
+
+pub fn MultiStageEnv.set_node_count(mut e: MultiStageEnv, count: u64) {
+    e.node_count = if count > MSEG_MAX_NODES { MSEG_MAX_NODES } else { count }
+}
+
+pub fn MultiStageEnv.set_loop(mut e: MultiStageEnv, mode: MsegLoopMode, start: u64, end: u64) {
+    let s = if start < MSEG_MAX_NODES { start } else { MSEG_MAX_NODES - 1u64 }
+    let en = if end < MSEG_MAX_NODES { end } else { MSEG_MAX_NODES - 1u64 }
+    e.loop_mode = mode
+    if s <= en {
+        e.loop_start = s
+        e.loop_end = en
+    } else {
+        e.loop_start = en
+        e.loop_end = s
+    }
+}
+
+pub fn MultiStageEnv.set_sustain(mut e: MultiStageEnv, idx: Option<u64>) {
+    match idx {
+        .Some(i) => {
+            if i < MSEG_MAX_NODES {
+                e.sustain_index = .Some(i)
+            } else {
+                e.sustain_index = .None
+            }
+        }
+        .None => {
+            e.sustain_index = .None
+        }
+    }
+}
+
+pub fn MultiStageEnv.set_release_ms(mut e: MultiStageEnv, ms: f64) {
+    e.release_ms = if ms > 0.0 { ms } else { 0.0 }
+}
+
+pub fn MultiStageEnv.reset(mut e: MultiStageEnv) {
+    e.state = .Idle
+    e.level = 0.0
+    e.current_node = 0u64
+    e.gate = false
+    e.seg_start_level = 0.0
+    e.seg_end_level = 0.0
+    e.seg_dur_ms = 0.0
+    e.seg_curve = 0.0
+    e.seg_pos = 0.0
+    e.loop_backward = false
+}
+
+pub fn MultiStageEnv.is_idle(e: MultiStageEnv) -> bool {
+    e.state == .Idle
+}
+
+priv fn MultiStageEnv.begin_segment(
+    mut e: MultiStageEnv,
+    start_lvl: f64,
+    end_lvl: f64,
+    dur_ms: f64,
+    curve: f64,
+    target_node: u64,
+) {
+    e.seg_start_level = start_lvl
+    e.seg_end_level = end_lvl
+    e.seg_dur_ms = if dur_ms > 0.0 { dur_ms } else { 0.0 }
+    e.seg_curve = blood_dsp_core.math.clamp_f64(curve, -1.0, 1.0)
+    e.seg_pos = 0.0
+    e.current_node = target_node
+}
+
+priv fn MultiStageEnv.on_node_reached(mut e: MultiStageEnv) {
+    let idx = e.current_node
+    let count = if e.node_count > MSEG_MAX_NODES { MSEG_MAX_NODES } else { e.node_count }
+    let has_loop = e.gate
+        && e.loop_mode != .Off
+        && e.loop_start < count
+        && e.loop_end < count
+        && e.loop_start <= e.loop_end
+
+    if has_loop {
+        if e.loop_start == e.loop_end && idx == e.loop_start {
+            e.state = .Sustaining
+            return
+        }
+        if e.loop_mode == .Forward && idx == e.loop_end {
+            let ls = e.loop_start
+            if e.nodes[ls].time_ms > 0.0 {
+                e.begin_segment(e.level, e.nodes[ls].level, e.nodes[ls].time_ms, e.nodes[ls].curve, ls)
+                return
+            }
+            // Instant restart at loop_start -> ramp to loop_start + 1
+            e.level = e.nodes[ls].level
+            let next = ls + 1u64
+            e.begin_segment(e.level, e.nodes[next].level, e.nodes[next].time_ms, e.nodes[next].curve, next)
+            return
+        }
+        if e.loop_mode == .PingPong {
+            if !e.loop_backward && idx == e.loop_end {
+                e.loop_backward = true
+                let prev = idx - 1u64
+                e.begin_segment(e.level, e.nodes[prev].level, e.nodes[idx].time_ms, e.nodes[idx].curve, prev)
+                return
+            }
+            if e.loop_backward {
+                if idx <= e.loop_start {
+                    e.loop_backward = false
+                    let next = idx + 1u64
+                    e.begin_segment(e.level, e.nodes[next].level, e.nodes[next].time_ms, e.nodes[next].curve, next)
+                    return
+                }
+                let prev = idx - 1u64
+                e.begin_segment(e.level, e.nodes[prev].level, e.nodes[idx].time_ms, e.nodes[idx].curve, prev)
+                return
+            }
+        }
+    }
+
+    // Sustain hold while gate is high
+    if e.gate {
+        match e.sustain_index {
+            .Some(s_idx) => {
+                if idx == s_idx {
+                    e.state = .Sustaining
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Advance to next node forward
+    if idx + 1u64 < count {
+        let next = idx + 1u64
+        e.begin_segment(e.level, e.nodes[next].level, e.nodes[next].time_ms, e.nodes[next].curve, next)
+        return
+    }
+
+    // End of breakpoint table
+    if !e.gate && std.f64.abs(e.level) > 1.0e-9 && e.release_ms > 0.0 {
+        e.state = .ReleasingToZero
+        e.begin_segment(e.level, 0.0, e.release_ms, e.release_curve, idx)
+        return
+    }
+    e.level = 0.0
+    e.state = .Idle
+}
+
+/// Triggers (or retriggers) the MSEG from breakpoint 0.
+pub fn MultiStageEnv.trigger(mut e: MultiStageEnv) {
+    let count = if e.node_count > MSEG_MAX_NODES { MSEG_MAX_NODES } else { e.node_count }
+    if count == 0u64 {
+        e.reset()
+        return
+    }
+    e.gate = true
+    e.loop_backward = false
+    e.state = .Running
+    if e.nodes[0].time_ms <= 0.0 {
+        e.level = e.nodes[0].level
+        e.current_node = 0u64
+        e.on_node_reached()
+    } else {
+        e.begin_segment(e.level, e.nodes[0].level, e.nodes[0].time_ms, e.nodes[0].curve, 0u64)
+    }
+}
+
+/// Releases gate: proceeds through post-sustain / post-loop release nodes if present,
+/// or ramps smoothly to `0.0` over `release_ms`.
+pub fn MultiStageEnv.release(mut e: MultiStageEnv) {
+    e.gate = false
+    e.loop_backward = false
+    if e.state == .Idle || e.state == .ReleasingToZero {
+        return
+    }
+    let count = if e.node_count > MSEG_MAX_NODES { MSEG_MAX_NODES } else { e.node_count }
+    match e.sustain_index {
+        .Some(s_idx) => {
+            if s_idx + 1u64 < count {
+                let next = s_idx + 1u64
+                e.state = .Running
+                e.begin_segment(e.level, e.nodes[next].level, e.nodes[next].time_ms, e.nodes[next].curve, next)
+                return
+            }
+        }
+        .None => {
+            if e.loop_mode != .Off && e.loop_end + 1u64 < count {
+                let next = e.loop_end + 1u64
+                e.state = .Running
+                e.begin_segment(e.level, e.nodes[next].level, e.nodes[next].time_ms, e.nodes[next].curve, next)
+                return
+            }
+        }
+    }
+    if e.release_ms > 0.0 && std.f64.abs(e.level) > 1.0e-9 {
+        e.state = .ReleasingToZero
+        e.begin_segment(e.level, 0.0, e.release_ms, e.release_curve, e.current_node)
+    } else {
+        e.level = 0.0
+        e.state = .Idle
+    }
+}
+
+pub fn MultiStageEnv.next(mut e: MultiStageEnv) -> f64 {
+    match e.state {
+        .Idle => 0.0
+        .Sustaining => e.level
+        .Running => {
+            // Skip any instantaneous (0 ms) segments up to MSEG_MAX_NODES steps to prevent infinite loops.
+            let hops = 0u64
+            while e.state == .Running && !(e.seg_dur_ms > 0.0) && hops < MSEG_MAX_NODES {
+                e.level = e.seg_end_level
+                e.on_node_reached()
+                hops = hops + 1u64
+            }
+            if e.state != .Running {
+                return e.level
+            }
+            let dur = e.seg_dur_ms * 0.001 * e.sample_rate
+            if !(dur > 0.0) {
+                return e.level
+            }
+            e.seg_pos = e.seg_pos + 1.0 / dur
+            if e.seg_pos >= 1.0 - 0.25 / dur {
+                e.level = e.seg_end_level
+                let out = e.level
+                e.on_node_reached()
+                return out
+            }
+            e.level = eval_curve_f64(e.seg_start_level, e.seg_end_level, e.seg_pos, e.seg_curve)
+            e.level
+        }
+        .ReleasingToZero => {
+            let dur = e.seg_dur_ms * 0.001 * e.sample_rate
+            if !(dur > 0.0) {
+                e.level = 0.0
+                e.state = .Idle
+                return 0.0
+            }
+            e.seg_pos = e.seg_pos + 1.0 / dur
+            if e.seg_pos >= 1.0 - 0.25 / dur {
+                e.level = 0.0
+                e.state = .Idle
+                return 0.0
+            }
+            e.level = eval_curve_f64(e.seg_start_level, 0.0, e.seg_pos, e.seg_curve)
+            e.level
+        }
+    }
+}
+
+pub fn MultiStageEnv.next_f32(mut e: MultiStageEnv) -> f32 {
+    e.next().to_f32()
+}
