@@ -31,18 +31,18 @@
 
 ---
 
-## [Download Blood DSP v0.2.0](https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.2.0)
+## [Download Blood DSP v0.3.0](https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.3.0)
 
 For a DAW, choose a **plugins** download. It includes every example plugin as CLAP, VST3 and LV2, plus standalone apps for the ones that have an editor. No compiler is required.
 
 | System | Installer | Manual install |
 | --- | --- | --- |
-| Windows x64 | [Setup EXE](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-windows-x86_64-setup.exe) | [ZIP](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-windows-x86_64.zip) |
-| Linux x86-64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins_0.2.0_amd64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-linux-x86_64.tar.gz) |
-| Linux ARM64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins_0.2.0_arm64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-linux-arm64.tar.gz) |
-| macOS Apple silicon | [PKG](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-macos-arm64.pkg) | [DMG with AUv2 and other formats](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/blood-dsp-plugins-0.2.0-macos-arm64.dmg) |
+| Windows x64 | [Setup EXE](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins-0.3.0-windows-x86_64-setup.exe) | [ZIP](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins-0.3.0-windows-x86_64.zip) |
+| Linux x86-64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins_0.3.0_amd64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins-0.3.0-linux-x86_64.tar.gz) |
+| Linux ARM64 | [DEB](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins_0.3.0_arm64.deb) | [tar.gz](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins-0.3.0-linux-arm64.tar.gz) |
+| macOS Apple silicon | [PKG](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins-0.3.0-macos-arm64.pkg) | [DMG with AUv2 and other formats](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/blood-dsp-plugins-0.3.0-macos-arm64.dmg) |
 
-Linux builds target Ubuntu 24.04. Windows setup is unsigned. The macOS v0.2.0 downloads above include AUv2 and use ad hoc bundle signatures without notarization. The [next release requires Apple signing and notarization](docs/framework-development.md#macos-release-signing). Check downloads against [SHA256SUMS.txt](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.2.0/SHA256SUMS.txt).
+Linux builds target Ubuntu 24.04. The macOS downloads are signed and notarized by Apple. The Windows setup is unsigned, so Windows may show a SmartScreen warning. To get a single plugin, pick its file from the [release page](https://github.com/HelgeSverre/blood-dsp/releases/tag/v0.3.0). Check downloads against [SHA256SUMS.txt](https://github.com/HelgeSverre/blood-dsp/releases/download/v0.3.0/SHA256SUMS.txt).
 
 For plugin development, [install the native CLI and SDK](#quick-start). Each release must pass a [clean installation test and audio comparisons](docs/framework-development.md#release-gates) across native DSP, WASM and the packaged host formats. Run `just audio-equivalence` locally.
 
@@ -217,7 +217,7 @@ Package {
             name: "blood_dsp_core"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.2.0"
+                tag: "v0.3.0"
                 path: "packages/blood_dsp_core"
             }
         }
@@ -225,7 +225,7 @@ Package {
             name: "blood_dsp_params"
             source: .Git {
                 url: "https://github.com/HelgeSverre/blood-dsp.git"
-                tag: "v0.2.0"
+                tag: "v0.3.0"
                 path: "packages/blood_dsp_params"
             }
         }
