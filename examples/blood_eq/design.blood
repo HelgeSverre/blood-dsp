@@ -3,11 +3,11 @@ namespace blood_eq.design
 // Filter design: one band in, up to 8 second-order sections out.
 //
 // The audio side runs these sections and the editor draws their magnitude, so the curve on
-// screen is the filter being heard. Nothing outside this file computes a coefficient: a better
-// design method replaces the inside of `design` and everything else follows.
+// screen is the filter being heard. Nothing outside this file computes a coefficient.
 //
-// Today: RBJ cookbook sections for shelves, bells, notches and band passes, and Butterworth
-// cascades for the cuts.
+// Every shape but the tilt uses the matched designs of `blood_dsp_core.biquad`, which follow the
+// analog response up to half the sample rate where the cookbook ones are squeezed. See `design`
+// for what each shape is made of.
 
 pub const MAX_SECTIONS: u64 = 8u64
 
@@ -25,28 +25,16 @@ const BUTTER: f64     = 0.7071067811865476
 /// The highest Q a single section may reach.
 const SECTION_Q_MAX: f64 = 60.0
 
-/// One second-order section, normalised so that a0 is 1.
-@derive(Copy)
-pub struct Section {
-    pub b0: f64
-    pub b1: f64
-    pub b2: f64
-    pub a1: f64
-    pub a2: f64
-}
-
 /// A cascade: the first `n` of `s`. With `n` at 0 it passes the signal through.
 @derive(Copy)
 pub struct Design {
     pub n: u64
-    pub s: [Section; 8]
+    pub s: [blood_dsp_core.biquad.BiquadCoeffs; 8]
 }
 
-pub fn Section.unit() -> Section { Section { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 } }
+pub fn Design.empty() -> Design { Design { n: 0u64, s: [blood_dsp_core.biquad.BiquadCoeffs.identity(); 8] } }
 
-pub fn Design.empty() -> Design { Design { n: 0u64, s: [Section.unit(); 8] } }
-
-priv fn Design.push(mut d: Design, s: Section) {
+priv fn Design.push(mut d: Design, s: blood_dsp_core.biquad.BiquadCoeffs) {
     if d.n < MAX_SECTIONS {
         d.s[d.n] = s
         d.n = d.n + 1u64
@@ -73,142 +61,130 @@ pub fn order_of(slope: u32) -> u32 {
     else if slope == 4u32 { 6u32 } else if slope == 5u32 { 8u32 } else if slope == 6u32 { 12u32 } else { 16u32 }
 }
 
-// The angle of a frequency, kept inside the band the filters can reach. `1 - cos w` is taken as
-// `2 sin^2(w / 2)`, which keeps its precision at 10 Hz and 192 kHz.
-@derive(Copy)
-priv struct Angle {
-    sn: f64
-    cs: f64
-    one_minus: f64
-    one_plus: f64
-    half_tan: f64
-}
+/// The corner the designs can reach: up to just below half the sample rate.
+priv fn within(hz: f64, sr: f64) -> f64 { blood_dsp_core.math.clamp_f64(hz, 1.0, sr * 0.497) }
 
-priv fn angle(hz: f64, sample_rate: f64) -> Angle {
-    let sr = if sample_rate > 1000.0 { sample_rate } else { 48000.0 }
-    let w = 2.0 * PI * blood_dsp_core.math.clamp_f64(hz, 1.0, sr * 0.497) / sr
+/// The cookbook shelf, for any Q and gain. It differs from `rbj_low_shelf` and `rbj_high_shelf` only
+/// in having no limits: the control's Q goes below 0.1 here, and a tilt needs twice the gain.
+priv fn shelf(hz: f64, gain_db: f64, q: f64, sr: f64, high: bool) -> blood_dsp_core.biquad.BiquadCoeffs {
+    let w = 2.0 * PI * hz / sr
     let sh = std.f64.sin(w * 0.5)
     let ch = std.f64.cos(w * 0.5)
-    Angle { sn: std.f64.sin(w), cs: std.f64.cos(w), one_minus: 2.0 * sh * sh, one_plus: 2.0 * ch * ch, half_tan: sh / ch }
-}
-
-priv fn section(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Section {
-    let k = 1.0 / a0
-    Section { b0: b0 * k, b1: b1 * k, b2: b2 * k, a1: a1 * k, a2: a2 * k }
-}
-
-priv fn bell(a: Angle, gain_db: f64, q: f64) -> Section {
+    let cs = std.f64.cos(w)
     let g = std.f64.exp(gain_db * 0.05756462732485115)
-    let al = a.sn / (2.0 * q)
-    section(1.0 + al * g, -2.0 * a.cs, 1.0 - al * g, 1.0 + al / g, -2.0 * a.cs, 1.0 - al / g)
-}
-
-priv fn shelf(a: Angle, gain_db: f64, q: f64, high: bool) -> Section {
-    let g = std.f64.exp(gain_db * 0.05756462732485115)
-    let r = 2.0 * std.f64.sqrt(g) * a.sn / (2.0 * q)
+    let r = 2.0 * std.f64.sqrt(g) * std.f64.sin(w) / (2.0 * q)
     // (g+1) -/+ (g-1)cos, written with 1-cos and 1+cos so that low frequencies keep their digits.
-    let down = g * a.one_minus + a.one_plus
-    let up = g * a.one_plus + a.one_minus
+    let down = 2.0 * (g * sh * sh + ch * ch)
+    let up = 2.0 * (g * ch * ch + sh * sh)
     if high {
-        let md = (g - 1.0) + (g + 1.0) * a.cs
-        let mu = (g - 1.0) - (g + 1.0) * a.cs
-        return section(g * (up + r), -2.0 * g * md, g * (up - r), down + r, 2.0 * mu, down - r)
+        let k = 1.0 / (down + r)
+        return blood_dsp_core.biquad.BiquadCoeffs {
+            b0: g * (up + r) * k, b1: -2.0 * g * ((g - 1.0) + (g + 1.0) * cs) * k, b2: g * (up - r) * k
+            a1: 2.0 * ((g - 1.0) - (g + 1.0) * cs) * k, a2: (down - r) * k
+        }
     }
-    let md = (g - 1.0) - (g + 1.0) * a.cs
-    let mu = (g - 1.0) + (g + 1.0) * a.cs
-    section(g * (down + r), 2.0 * g * md, g * (down - r), up + r, -2.0 * mu, up - r)
+    let k = 1.0 / (up + r)
+    blood_dsp_core.biquad.BiquadCoeffs {
+        b0: g * (down + r) * k, b1: 2.0 * g * ((g - 1.0) - (g + 1.0) * cs) * k, b2: g * (down - r) * k
+        a1: -2.0 * ((g - 1.0) + (g + 1.0) * cs) * k, a2: (up - r) * k
+    }
 }
 
-priv fn notch(a: Angle, q: f64) -> Section {
-    let al = a.sn / (2.0 * q)
-    section(1.0, -2.0 * a.cs, 1.0, 1.0 + al, -2.0 * a.cs, 1.0 - al)
+/// A shelf with Q `q * 0.7071`. The matched shelf exists at Q 0.7071 only, so for any other Q it is
+/// followed by the ratio of two cookbook shelves, the one at the wanted Q over the one at 0.7071.
+/// The ratio is 1 when they are the same: turning Q through 1 changes nothing but the shape, and
+/// there is no switch between two designs to hear.
+priv fn matched_shelf(hz: f64, gain_db: f64, q: f64, sr: f64, high: bool) -> Design {
+    let d = Design.empty()
+    let g = blood_dsp_core.biquad.clamp_gain_db(gain_db)
+    d.push(if high { blood_dsp_core.biquad.BiquadCoeffs.matched_high_shelf(sr, hz, g) } else { blood_dsp_core.biquad.BiquadCoeffs.matched_low_shelf(sr, hz, g) })
+    if q == 1.0 { return d }
+    let w = shelf(hz, g, q * BUTTER, sr, high)
+    let f = shelf(hz, g, BUTTER, sr, high)
+    // Both are minimum phase, so either may stand in the denominator. Paired poles with poles and
+    // zeros with zeros, each section stays close to 1 when Q does.
+    let k = 1.0 / f.b0
+    d.push(blood_dsp_core.biquad.BiquadCoeffs { b0: w.b0 * k, b1: w.b1 * k, b2: w.b2 * k, a1: f.b1 * k, a2: f.b2 * k })
+    d.push(blood_dsp_core.biquad.BiquadCoeffs { b0: 1.0, b1: f.a1, b2: f.a2, a1: w.a1, a2: w.a2 })
+    d
 }
 
-priv fn band_pass(a: Angle, q: f64) -> Section {
-    let al = a.sn / (2.0 * q)
-    section(al, 0.0, -al, 1.0 + al, -2.0 * a.cs, 1.0 - al)
-}
-
-priv fn cut2(a: Angle, q: f64, high: bool) -> Section {
-    let al = a.sn / (2.0 * q)
-    if high { return section(0.5 * a.one_minus, a.one_minus, 0.5 * a.one_minus, 1.0 + al, -2.0 * a.cs, 1.0 - al) }
-    section(0.5 * a.one_plus, -a.one_plus, 0.5 * a.one_plus, 1.0 + al, -2.0 * a.cs, 1.0 - al)
-}
-
-priv fn cut1(a: Angle, high: bool) -> Section {
-    let t = a.half_tan
-    let k = 1.0 / (1.0 + t)
-    if high { return Section { b0: t * k, b1: t * k, b2: 0.0, a1: (t - 1.0) * k, a2: 0.0 } }
-    Section { b0: k, b1: -k, b2: 0.0, a1: (t - 1.0) * k, a2: 0.0 }
-}
-
-/// A Butterworth cut of the order the slope step asks for. `q` scales the sharpest section: 1 is
-/// the flat Butterworth response, more adds a resonance at the corner.
-priv fn cut(a: Angle, slope: u32, q: f64, high: bool) -> Design {
+/// A Butterworth cut of the order the slope step asks for, as `SectionCascade` makes it from matched
+/// sections. `q` scales the sharpest section: 1 is the flat Butterworth response, more adds a
+/// resonance at the corner.
+///
+/// Matched is used for the high cut too, at every corner. Its error is that it cuts too little next to
+/// half the sample rate: at 44.1 kHz up to 1.7 dB at 12 dB/oct and 8.3 dB at 72 dB/oct, at 20 kHz and
+/// 50 to 60 dB down. The cookbook cut errs the other way by 27 and 132 dB in the same places.
+priv fn cut(hz: f64, slope: u32, q: f64, sr: f64, high: bool) -> Design {
     let d = Design.empty()
     let order = order_of(slope)
-    let odd = (order & 1u32) == 1u32
-    if odd { d.push(cut1(a, high)) }
-    let pairs = order / 2u32
-    let k = 0u32
-    while k < pairs {
-        let theta = if odd { (k + 1u32).to_f64() * PI / order.to_f64() } else { (2u32 * k + 1u32).to_f64() * PI / (2u32 * order).to_f64() }
-        let qk = 1.0 / (2.0 * std.f64.cos(theta))
-        if k + 1u32 == pairs { qk = qk * q }
-        d.push(cut2(a, blood_dsp_core.math.clamp_f64(qk, 0.05, SECTION_Q_MAX), high))
-        k = k + 1u32
+    if order % 2u32 == 1u32 {
+        let f = if high { blood_dsp_core.biquad.FirstOrderCoeffs.matched_lowpass(sr, hz) } else { blood_dsp_core.biquad.FirstOrderCoeffs.matched_highpass(sr, hz) }
+        d.push(blood_dsp_core.biquad.BiquadCoeffs { b0: f.b0, b1: f.b1, b2: 0.0, a1: f.a1, a2: 0.0 })
+    }
+    let n = blood_dsp_core.cascade.section_count(order)
+    let k = 0u64
+    while k < n {
+        let qk = blood_dsp_core.cascade.butterworth_q(order, k)
+        if k + 1u64 == n { qk = qk * q }
+        qk = blood_dsp_core.math.clamp_f64(qk, 0.05, SECTION_Q_MAX)
+        d.push(cut2(hz, qk, sr, high))
+        k = k + 1u64
     }
     d
+}
+
+priv fn cut2(hz: f64, q: f64, sr: f64, high: bool) -> blood_dsp_core.biquad.BiquadCoeffs {
+    if high { blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(sr, hz, q) } else { blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(sr, hz, q) }
 }
 
 /// The sections for one band.
 ///
 /// `q` is the value on the control. For bells, notches and band passes it is the filter's Q. For
 /// shelves and cuts 1 is the flat, overshoot-free response and higher values add a resonance.
-/// A tilt turns around `hz`: `gain_db` up on the high side and down on the low side.
+/// A tilt turns around `hz`: `gain_db` up on the high side and down on the low side. Gains of bells
+/// and shelves stop at 48 dB either way, which only a raised gain scale can ask for.
 pub fn design(shape: u32, hz: f64, gain_db: f64, q: f64, slope: u32, sample_rate: f64) -> Design {
-    let a = angle(if hz == hz { hz } else { 1000.0 }, sample_rate)
-    let g = if gain_db == gain_db { blood_dsp_core.math.clamp_f64(gain_db, -120.0, 120.0) } else { 0.0 }
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let f = within(if hz == hz { hz } else { 1000.0 }, sr)
+    let g = if gain_db == gain_db { blood_dsp_core.math.clamp_f64(gain_db, -60.0, 60.0) } else { 0.0 }
     let qq = if q == q { blood_dsp_core.math.clamp_f64(q, 0.05, SECTION_Q_MAX) } else { 1.0 }
-    if shape == LOW_CUT { return cut(a, slope, qq, false) }
-    if shape == HIGH_CUT { return cut(a, slope, qq, true) }
+    if shape == LOW_CUT { return cut(f, slope, qq, sr, false) }
+    if shape == HIGH_CUT { return cut(f, slope, qq, sr, true) }
+    if shape == LOW_SHELF { return matched_shelf(f, g, qq, sr, false) }
+    if shape == HIGH_SHELF { return matched_shelf(f, g, qq, sr, true) }
     let d = Design.empty()
-    if shape == LOW_SHELF {
-        d.push(shelf(a, g, qq * BUTTER, false))
-    } else if shape == HIGH_SHELF {
-        d.push(shelf(a, g, qq * BUTTER, true))
-    } else if shape == NOTCH {
-        d.push(notch(a, qq))
+    if shape == NOTCH {
+        d.push(blood_dsp_core.biquad.BiquadCoeffs.matched_notch(sr, f, qq))
     } else if shape == BAND_PASS {
-        d.push(band_pass(a, qq))
+        d.push(blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(sr, f, qq))
     } else if shape == TILT {
-        // A wide high shelf of twice the gain, lowered by the gain.
-        let s = shelf(a, 2.0 * g, qq * 0.5, true)
-        let k = std.f64.exp(-g * 0.11512925464970229)
-        s.b0 = s.b0 * k
-        s.b1 = s.b1 * k
-        s.b2 = s.b2 * k
-        d.push(s)
+        // A wide high shelf of twice the gain, lowered by the gain. It is so wide that there is no
+        // edge near half the sample rate for a matched design to correct.
+        d.push(shelf(f, 2.0 * g, qq * 0.5, sr, true).scaled(std.f64.exp(-g * 0.11512925464970229)))
     } else {
-        d.push(bell(a, g, qq))
+        d.push(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, f, qq, g))
     }
     d
 }
 
 /// The part of the spectrum a band works on: what Solo plays and what a band's own detector
-/// hears. A tilt touches everything, so its region is the whole signal (`n` is 0).
+/// hears. A tilt touches everything, so its region is the whole signal (`n` is 0). Bells and shelves
+/// give one section.
 pub fn region_of(shape: u32, hz: f64, q: f64, slope: u32, sample_rate: f64) -> Design {
-    let a = angle(hz, sample_rate)
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let f = within(if hz == hz { hz } else { 1000.0 }, sr)
+    if shape == LOW_CUT { return cut(f, slope, 1.0, sr, true) }
+    if shape == HIGH_CUT { return cut(f, slope, 1.0, sr, false) }
     let d = Design.empty()
-    if shape == LOW_CUT { return cut(a, slope, 1.0, true) }
-    if shape == HIGH_CUT { return cut(a, slope, 1.0, false) }
     if shape == TILT { return d }
     if shape == LOW_SHELF {
-        d.push(cut2(a, BUTTER, true))
+        d.push(cut2(f, BUTTER, sr, true))
     } else if shape == HIGH_SHELF {
-        d.push(cut2(a, BUTTER, false))
+        d.push(cut2(f, BUTTER, sr, false))
     } else {
-        d.push(band_pass(a, blood_dsp_core.math.clamp_f64(q, 0.05, SECTION_Q_MAX)))
+        d.push(blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(sr, f, blood_dsp_core.math.clamp_f64(q, 0.05, SECTION_Q_MAX)))
     }
     d
 }
@@ -225,7 +201,7 @@ pub fn phi_of(hz: f64, sample_rate: f64) -> f64 {
 }
 
 /// Squared magnitude of one section.
-pub fn Section.power_at(s: Section, phi: f64) -> f64 {
+pub fn section_power(s: blood_dsp_core.biquad.BiquadCoeffs, phi: f64) -> f64 {
     let bs = s.b0 + s.b1 + s.b2
     let num = bs * bs - 4.0 * (s.b0 * s.b1 + 4.0 * s.b0 * s.b2 + s.b1 * s.b2) * phi + 16.0 * s.b0 * s.b2 * phi * phi
     let as_ = 1.0 + s.a1 + s.a2
@@ -239,7 +215,7 @@ pub fn Design.power_at(d: Design, phi: f64) -> f64 {
     let p = 1.0
     let i = 0u64
     while i < d.n {
-        p = p * d.s[i].power_at(phi)
+        p = p * section_power(d.s[i], phi)
         i = i + 1u64
     }
     p

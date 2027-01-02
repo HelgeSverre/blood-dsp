@@ -12,15 +12,101 @@ pub const CURVE_POINTS: u64 = 32u64
 pub const NO_BAND: u32 = 24u32
 const BAND_N: u64 = 24u64
 
-/// A band's filter memory for one channel: two past samples at the input of each section and at
-/// the output of the last.
+/// The integrators of up to eight sections, for one channel.
 @derive(Copy)
-pub struct Memory {
-    pub z1: [f64; 9]
-    pub z2: [f64; 9]
+pub struct Memory { pub z: [blood_dsp_core.cv.TptSvfState64; 8] }
+
+pub fn Memory.new() -> Memory { Memory { z: [blood_dsp_core.cv.TptSvfState64.new(); 8] } }
+
+/// A cascade being played. Each designed section runs as a trapezoidal state-variable filter with the
+/// same response: between two of those every mix is stable, so they can move on every sample. This is
+/// what `blood_dsp_core.filters.Svf64` with a `SvfRamp` does, with one set of coefficients for both
+/// channels.
+@derive(Copy)
+pub struct Chain {
+    pub n: u64
+    pub c: [blood_dsp_core.filters.SvfCoeffs; 8]
+    pub step: [blood_dsp_core.filters.SvfCoeffs; 8]
+    pub goal: [blood_dsp_core.filters.SvfCoeffs; 8]
+    pub core: [blood_dsp_core.cv.TptSvfCoeffs64; 8]
+    pub sliding: bool
 }
 
-pub fn Memory.new() -> Memory { Memory { z1: [0.0; 9], z2: [0.0; 9] } }
+/// A section that passes the signal through, tuned like `t`.
+priv fn open_at(t: blood_dsp_core.filters.SvfCoeffs) -> blood_dsp_core.filters.SvfCoeffs {
+    blood_dsp_core.filters.SvfCoeffs { g: t.g, k: t.k, m0: 1.0, m1: 0.0, m2: 0.0 }
+}
+
+priv fn core_of(c: blood_dsp_core.filters.SvfCoeffs) -> blood_dsp_core.cv.TptSvfCoeffs64 {
+    let a1 = 1.0 / (1.0 + c.g * (c.g + c.k))
+    let a2 = c.g * a1
+    blood_dsp_core.cv.TptSvfCoeffs64 { g: c.g, k: c.k, a1, a2, a3: c.g * a2 }
+}
+
+pub fn Chain.new() -> Chain {
+    let c = blood_dsp_core.filters.SvfCoeffs { g: 1.0, k: 1.0, m0: 1.0, m1: 0.0, m2: 0.0 }
+    Chain { n: 0u64, c: [c; 8], step: [c; 8], goal: [c; 8], core: [core_of(c); 8], sliding: false }
+}
+
+/// Jumps to a design.
+priv fn Chain.set(mut h: Chain, d: blood_eq.design.Design) {
+    h.n = d.n
+    h.sliding = false
+    let i = 0u64
+    while i < d.n {
+        if blood_dsp_core.filters.svf_from_biquad(d.s[i]) is .Some(c) { h.c[i] = c; h.core[i] = core_of(c) }
+        i = i + 1u64
+    }
+}
+
+/// Starts towards a design, to be there after 16 calls of `slide`. Sections it has more than now start
+/// as passing the signal through; sections it has less are at that point already.
+priv fn Chain.aim(mut h: Chain, d: blood_eq.design.Design, mut l: Memory, mut r: Memory) {
+    let i = 0u64
+    while i < d.n {
+        if blood_dsp_core.filters.svf_from_biquad(d.s[i]) is .Some(t) {
+            if i >= h.n {
+                h.c[i] = open_at(t)
+                l.z[i].reset()
+                r.z[i].reset()
+            }
+            let c = h.c[i]
+            h.goal[i] = t
+            h.step[i] = blood_dsp_core.filters.SvfCoeffs {
+                g: (t.g - c.g) * 0.0625, k: (t.k - c.k) * 0.0625
+                m0: (t.m0 - c.m0) * 0.0625, m1: (t.m1 - c.m1) * 0.0625, m2: (t.m2 - c.m2) * 0.0625
+            }
+        }
+        i = i + 1u64
+    }
+    h.n = d.n
+    h.sliding = true
+}
+
+priv fn Chain.slide(mut h: Chain) {
+    let i = 0u64
+    while i < h.n {
+        h.c[i].g = h.c[i].g + h.step[i].g
+        h.c[i].k = h.c[i].k + h.step[i].k
+        h.c[i].m0 = h.c[i].m0 + h.step[i].m0
+        h.c[i].m1 = h.c[i].m1 + h.step[i].m1
+        h.c[i].m2 = h.c[i].m2 + h.step[i].m2
+        h.core[i] = core_of(h.c[i])
+        i = i + 1u64
+    }
+}
+
+/// Ends a slide exactly on its target.
+priv fn Chain.land(mut h: Chain) {
+    if !h.sliding { return }
+    h.sliding = false
+    let i = 0u64
+    while i < h.n {
+        h.c[i] = h.goal[i]
+        h.core[i] = core_of(h.c[i])
+        i = i + 1u64
+    }
+}
 
 @derive(Copy)
 pub struct Band {
@@ -47,18 +133,14 @@ pub struct Band {
     pub s_freq: f64
     pub s_gain: f64
     pub s_q: f64
-    pub n: u64
-    pub c: [blood_eq.design.Section; 8]
-    pub step: [blood_eq.design.Section; 8]
-    pub goal: [blood_eq.design.Section; 8]
-    pub sliding: bool
-    pub made_gain: f64  // the gain `goal` was designed for
+    pub f: Chain
+    pub made_gain: f64  // the gain `f` was designed for
     pub wet: f64
     pub wet_to: f64
     pub ml: Memory
     pub mr: Memory
     // Dynamics.
-    pub det: blood_eq.design.Design
+    pub det: Chain
     pub dl: Memory
     pub dr: Memory
     pub env: f64
@@ -69,14 +151,13 @@ pub struct Band {
 }
 
 pub fn Band.new() -> Band {
-    let u = blood_eq.design.Section.unit()
     Band {
         on: false, shape: 2u32, slope: 1u32, place: 0u32, freq: 0.5, gain: 0.0, q: 0.5
         dyn_on: false, range: 0.0, auto_thr: true, threshold: -24.0, k_att: 0.1, k_rel: 0.01, detector: 0u32
         live: false, r_shape: 2u32, r_slope: 1u32, r_place: 0u32, s_freq: 0.5, s_gain: 0.0, s_q: 0.5
-        n: 0u64, c: [u; 8], step: [u; 8], goal: [u; 8], sliding: false, made_gain: 0.0
+        f: Chain.new(), made_gain: 0.0
         wet: 0.0, wet_to: 0.0, ml: Memory.new(), mr: Memory.new()
-        det: blood_eq.design.Design.empty(), dl: Memory.new(), dr: Memory.new()
+        det: Chain.new(), dl: Memory.new(), dr: Memory.new()
         env: 0.0, amount: 0.0, average: -24.0, average_n: 0.0, thr_now: -24.0
     }
 }
@@ -131,7 +212,7 @@ pub struct Engine {
     pub solo: u32
     pub solo_wet: f64
     pub solo_place: u32
-    pub solo_d: blood_eq.design.Design
+    pub solo_f: Chain
     pub sl: Memory
     pub srr: Memory
 }
@@ -144,7 +225,7 @@ pub fn Engine.new() -> Engine {
         out_db: 0.0, scale: 1.0, auto_on: false, g_db: 0.0, g: 1.0, g_step: 0.0, g_goal: 1.0
         bypass: false, dry: 0.0, dry_step: 0.01
         power: Vec.filled<[f64; 32]>(BAND_N, [1.0; 32]), power_old: [true; 24], auto_db: 0.0, auto_old: true, phis: [0.0; 32]
-        solo_ask: NO_BAND, solo: NO_BAND, solo_wet: 0.0, solo_place: 0u32, solo_d: blood_eq.design.Design.empty()
+        solo_ask: NO_BAND, solo: NO_BAND, solo_wet: 0.0, solo_place: 0u32, solo_f: Chain.new()
         sl: Memory.new(), srr: Memory.new()
     }
 }
@@ -259,22 +340,6 @@ pub fn amount_of(over: f64) -> f64 {
     if soft >= 12.0 { 1.0 } else { soft / 12.0 }
 }
 
-priv fn blend(a: blood_eq.design.Section, b: blood_eq.design.Section, k: f64) -> blood_eq.design.Section {
-    blood_eq.design.Section {
-        b0: (b.b0 - a.b0) * k, b1: (b.b1 - a.b1) * k, b2: (b.b2 - a.b2) * k
-        a1: (b.a1 - a.a1) * k, a2: (b.a2 - a.a2) * k
-    }
-}
-
-priv fn Memory.flush(mut m: Memory, n: u64) {
-    let i = 0u64
-    while i <= n {
-        if near(m.z1[i], 0.0, 1.0e-30) { m.z1[i] = 0.0 }
-        if near(m.z2[i], 0.0, 1.0e-30) { m.z2[i] = 0.0 }
-        i = i + 1u64
-    }
-}
-
 /// Takes over the settings that cannot slide (shape, slope, placement) and starts from the
 /// targets, with empty memories. Only called while the band is silent.
 priv fn Band.adopt(mut b: Band) {
@@ -288,10 +353,7 @@ priv fn Band.adopt(mut b: Band) {
 }
 
 priv fn Band.control(mut b: Band, sr: f64, scale: f64, k_move: f64, k_slow: f64, snap: bool) {
-    if b.sliding {
-        b.c = b.goal
-        b.sliding = false
-    }
+    b.f.land()
     let same = b.shape == b.r_shape && b.slope == b.r_slope && b.place == b.r_place
     let remake = false
     if !b.live || (b.wet == 0.0 && !same) || snap {
@@ -321,7 +383,7 @@ priv fn Band.control(mut b: Band, sr: f64, scale: f64, k_move: f64, k_slow: f64,
 
     // Dynamics: level, threshold, amount.
     if b.dyn_on && blood_eq.design.can_move(b.r_shape) {
-        if moved || b.det.n == 0u64 { b.det = blood_eq.design.region_of(b.r_shape, hz, q, 1u32, sr) }
+        if moved || b.det.n == 0u64 { b.det.set(blood_eq.design.region_of(b.r_shape, hz, q, 1u32, sr)) }
         let level = if b.env > 0.000001 { 20.0 * std.f64.log10(b.env) } else { -120.0 }
         if b.auto_thr {
             // The average of what is heard: fast at first, then slow, and frozen in silence.
@@ -346,22 +408,9 @@ priv fn Band.control(mut b: Band, sr: f64, scale: f64, k_move: f64, k_slow: f64,
     let g = (b.s_gain + b.amount * b.range) * scale
     if moved || !near(g, b.made_gain, 1.0e-7) {
         let d = blood_eq.design.design(b.r_shape, hz, g, q, b.r_slope, sr)
-        b.goal = d.s
         b.made_gain = g
-        if remake || b.n != d.n {
-            b.c = d.s
-            b.n = d.n
-        } else {
-            let i = 0u64
-            while i < d.n {
-                b.step[i] = blend(b.c[i], b.goal[i], 0.0625)
-                i = i + 1u64
-            }
-            b.sliding = true
-        }
+        if remake { b.f.set(d) } else { b.f.aim(d, mut b.ml, mut b.mr) }
     }
-    b.ml.flush(b.n)
-    b.mr.flush(b.n)
 }
 
 /// One control step for everything that is live.
@@ -415,7 +464,7 @@ priv fn Engine.control_solo(mut e: Engine, snap: bool) {
     if e.solo < NO_BAND {
         let b = e.solo.to_u64()
         e.solo_place = e.bands[b].r_place
-        e.solo_d = blood_eq.design.region_of(e.bands[b].r_shape, blood_eq.params.freq_at(e.bands[b].s_freq), blood_eq.params.q_at(e.bands[b].s_q), e.bands[b].r_slope, e.sr)
+        e.solo_f.set(blood_eq.design.region_of(e.bands[b].r_shape, blood_eq.params.freq_at(e.bands[b].s_freq), blood_eq.params.q_at(e.bands[b].s_q), e.bands[b].r_slope, e.sr))
     }
 }
 
@@ -484,20 +533,15 @@ pub fn Engine.live_view(e: Engine) -> Live {
 // Audio: every sample
 // ============================================================================
 
-/// One sample through `n` sections in direct form I: the memories hold past signal, not filter
-/// state, so they stay meaningful while the coefficients move.
-priv fn run(c: [blood_eq.design.Section; 8], n: u64, mut m: Memory, x: f64) -> f64 {
+/// One sample through a cascade.
+priv fn run(h: Chain, mut m: Memory, x: f64) -> f64 {
     let v = x
     let i = 0u64
-    while i < n {
-        let y = c[i].b0 * v + c[i].b1 * m.z1[i] + c[i].b2 * m.z2[i] - c[i].a1 * m.z1[i + 1u64] - c[i].a2 * m.z2[i + 1u64]
-        m.z2[i] = m.z1[i]
-        m.z1[i] = v
-        v = y
+    while i < h.n {
+        let (lp, bp, _) = m.z[i].process(h.core[i], v)
+        v = h.c[i].m0 * v + h.c[i].m1 * bp + h.c[i].m2 * lp
         i = i + 1u64
     }
-    m.z2[n] = m.z1[n]
-    m.z1[n] = v
     v
 }
 
@@ -505,17 +549,7 @@ priv fn run(c: [blood_eq.design.Section; 8], n: u64, mut m: Memory, x: f64) -> f
 priv fn ease(w: f64) -> f64 { w * w * (3.0 - 2.0 * w) }
 
 priv fn Band.slide(mut b: Band, wet_step: f64) {
-    if b.sliding {
-        let i = 0u64
-        while i < b.n {
-            b.c[i].b0 = b.c[i].b0 + b.step[i].b0
-            b.c[i].b1 = b.c[i].b1 + b.step[i].b1
-            b.c[i].b2 = b.c[i].b2 + b.step[i].b2
-            b.c[i].a1 = b.c[i].a1 + b.step[i].a1
-            b.c[i].a2 = b.c[i].a2 + b.step[i].a2
-            i = i + 1u64
-        }
-    }
+    if b.f.sliding { b.f.slide() }
     if b.wet < b.wet_to {
         b.wet = b.wet + wet_step
         if b.wet > 1.0 { b.wet = 1.0 }
@@ -526,12 +560,12 @@ priv fn Band.slide(mut b: Band, wet_step: f64) {
 }
 
 priv fn Band.left(mut b: Band, x: f64) -> f64 {
-    let y = run(b.c, b.n, mut b.ml, x)
+    let y = run(b.f, mut b.ml, x)
     if b.wet == 1.0 { y } else { x + ease(b.wet) * (y - x) }
 }
 
 priv fn Band.right(mut b: Band, x: f64) -> f64 {
-    let y = run(b.c, b.n, mut b.mr, x)
+    let y = run(b.f, mut b.mr, x)
     if b.wet == 1.0 { y } else { x + ease(b.wet) * (y - x) }
 }
 
@@ -541,8 +575,8 @@ priv fn Band.detect(mut b: Band, l: f64, r: f64, k_env: f64) {
     let two = b.r_place == 0u32
     if b.r_place == 2u32 { x = r } else if b.r_place == 3u32 { x = 0.5 * (l + r) } else if b.r_place == 4u32 { x = 0.5 * (l - r) }
     if b.detector != 1u32 {
-        x = run(b.det.s, b.det.n, mut b.dl, x)
-        if two { y = run(b.det.s, b.det.n, mut b.dr, y) }
+        x = run(b.det, mut b.dl, x)
+        if two { y = run(b.det, mut b.dr, y) }
     }
     let p = std.f64.abs(x)
     if two && std.f64.abs(y) > p { p = std.f64.abs(y) }
@@ -632,9 +666,9 @@ priv fn Engine.listen(mut e: Engine, l: f64, r: f64) -> (f64, f64) {
     if e.solo >= NO_BAND { return (l, r) }
     let pl = e.solo_place
     let x = if pl == 1u32 { l } else if pl == 2u32 { r } else if pl == 3u32 { 0.5 * (l + r) } else if pl == 4u32 { 0.5 * (l - r) } else { l }
-    x = run(e.solo_d.s, e.solo_d.n, mut e.sl, x)
+    x = run(e.solo_f, mut e.sl, x)
     let y = x
-    if pl == 0u32 { y = run(e.solo_d.s, e.solo_d.n, mut e.srr, r) }
+    if pl == 0u32 { y = run(e.solo_f, mut e.srr, r) }
     if pl == 1u32 { y = 0.0 }
     if pl == 2u32 { y = x; x = 0.0 }
     let k = ease(e.solo_wet)
