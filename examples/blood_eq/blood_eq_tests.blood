@@ -488,3 +488,342 @@ test "output_is_the_same_for_any_block_size" {
     sb.destroy()
     b.destroy()
 }
+
+// ============================================================================
+// Dynamics, solo, auto gain, bypass
+// ============================================================================
+
+priv fn dynamic(mut a: blood_eq.BloodEqAudio, b: u32, range: f64, threshold: f64, attack: f64, release: f64) {
+    a.set_param(pid(b, blood_eq.params.DYN), 1.0)
+    a.set_param(pid(b, blood_eq.params.RANGE), range)
+    a.set_param(pid(b, blood_eq.params.AUTO_THR), 0.0)
+    a.set_param(pid(b, blood_eq.params.THRESHOLD), threshold)
+    let t = pid(b, blood_eq.params.ATTACK)
+    a.set_param(t, blood_eq.params.from_shown(t, attack))
+    let r = pid(b, blood_eq.params.RELEASE)
+    a.set_param(r, blood_eq.params.from_shown(r, release))
+}
+
+test "dynamic_band_rests_below_the_threshold_and_reaches_its_range_above" {
+    let shapes = [2u32, 1u32, 4u32]
+    let hz = [1000.0f64, 60.0, 12000.0]
+    let i = 0u64
+    while i < 3u64 {
+        let (sh, au) = blood_eq.create_pair()
+        // The shelves are measured out on their plateau, with the corner at 1 kHz.
+        band(mut au, 0u32, shapes[i], 1000.0, 3.0, 1.0)
+        dynamic(mut au, 0u32, -9.0, -30.0, 5.0, 50.0)
+        // -46 dB in: untouched gain of +3.
+        let quiet = 0.005
+        let (q, _) = measure(mut au, 48000.0, hz[i], quiet, quiet, 24000u64)
+        assert close(q - 20.0 * std.f64.log10(quiet), 3.0, 0.08)
+        // -6 dB in, more than 12 dB over: +3 - 9.
+        let (l, _) = measure(mut au, 48000.0, hz[i], 0.5, 0.5, 24000u64)
+        assert close(l - 20.0 * std.f64.log10(0.5), -6.0, 0.08)
+        assert close(au.e.live_view().move_db[0].to_f64(), -9.0, 0.02)
+        // And it lets go again.
+        let (q2, _) = measure(mut au, 48000.0, hz[i], quiet, quiet, 48000u64)
+        assert close(q2 - 20.0 * std.f64.log10(quiet), 3.0, 0.08)
+        sh.destroy()
+        au.destroy()
+        i = i + 1u64
+    }
+}
+
+/// Seconds until the dynamics have covered 63% of the way after a level step.
+priv fn time_to_move(mut a: blood_eq.BloodEqAudio, from: f64, to: f64) -> f64 {
+    let w = 6.283185307179586 * 1000.0 / 48000.0
+    let i = 0u64
+    while i < 96000u64 { let x = (from * std.f64.sin(w * i.to_f64())).to_f32(); let _ = a.process_stereo(x, x); i = i + 1u64 }
+    let start = a.e.bands[0].amount
+    let goal = if to > from { 1.0 } else { 0.0 }
+    let n = 0u64
+    while n < 96000u64 {
+        let x = (to * std.f64.sin(w * (i + n).to_f64())).to_f32()
+        let _ = a.process_stereo(x, x)
+        if std.f64.abs(a.e.bands[0].amount - start) > 0.632 * std.f64.abs(goal - start) { return n.to_f64() / 48000.0 }
+        n = n + 1u64
+    }
+    9.0
+}
+
+test "attack_and_release_take_the_time_they_say" {
+    let (sh, au) = blood_eq.create_pair()
+    band(mut au, 0u32, 2u32, 1000.0, 0.0, 1.0)
+    dynamic(mut au, 0u32, -12.0, -40.0, 50.0, 400.0)
+    let up = time_to_move(mut au, 0.0005, 0.9)
+    assert up > 0.045 && up < 0.060
+    // The level meter itself needs time to fall the 65 dB, 20 ms for each 8.7 dB.
+    let down = time_to_move(mut au, 0.9, 0.0005)
+    assert down > 0.40 && down < 0.56
+    sh.destroy()
+    au.destroy()
+}
+
+test "automatic_threshold_settles_at_the_level_of_the_music" {
+    let (sh, au) = blood_eq.create_pair()
+    band(mut au, 0u32, 2u32, 1000.0, 0.0, 1.0)
+    dynamic(mut au, 0u32, -12.0, -20.0, 10.0, 100.0)
+    au.set_param(pid(0u32, blood_eq.params.AUTO_THR), 1.0)
+    let _ = measure(mut au, 48000.0, 1000.0, 0.1, 0.1, 96000u64)
+    assert close(au.e.live_view().thr_db[0].to_f64(), -20.0, 1.0)
+    // At its own average the band is only in its knee; silence does not pull the threshold down.
+    assert au.e.bands[0].amount < 0.1
+    let i = 0u64
+    while i < 96000u64 { let _ = au.process_stereo(0.0f32, 0.0f32); i = i + 1u64 }
+    assert close(au.e.live_view().thr_db[0].to_f64(), -20.0, 4.0)
+    sh.destroy()
+    au.destroy()
+}
+
+test "side_chain_moves_the_band_and_the_band_alone" {
+    let (sh, au) = blood_eq.create_pair()
+    band(mut au, 0u32, 2u32, 1000.0, 0.0, 1.0)
+    dynamic(mut au, 0u32, -9.0, -40.0, 5.0, 50.0)
+    au.set_param(pid(0u32, blood_eq.params.DETECTOR), 2.0)
+    // Loud programme, silent side-chain: nothing happens.
+    let _ = measure(mut au, 48000.0, 1000.0, 0.5, 0.5, 9600u64)
+    assert au.e.bands[0].amount == 0.0
+    // A loud side-chain in the band's region takes it all the way; one far away does not.
+    let i = 0u64
+    while i < 24000u64 { let _ = au.process_stereo_sc(0.01f32, 0.01f32, (0.5 * std.f64.sin(0.1308996938995747 * i.to_f64())).to_f32(), 0.0f32); i = i + 1u64 }
+    assert au.e.bands[0].amount > 0.99
+    au.reset()
+    i = 0u64
+    while i < 24000u64 { let _ = au.process_stereo_sc(0.01f32, 0.01f32, (0.02 * std.f64.sin(0.006544984694978735 * i.to_f64())).to_f32(), 0.0f32); i = i + 1u64 }
+    assert au.e.bands[0].amount < 0.05
+    // A bad side-chain sample passes by.
+    let _ = au.process_stereo_sc(0.1f32, 0.1f32, std.f32.from_bits(0x7FC00000u32), 0.0f32)
+    i = 0u64
+    while i < 24000u64 { let _ = au.process_stereo_sc(0.01f32, 0.01f32, (0.5 * std.f64.sin(0.1308996938995747 * i.to_f64())).to_f32(), 0.0f32); i = i + 1u64 }
+    assert au.e.bands[0].amount > 0.99
+    sh.destroy()
+    au.destroy()
+}
+
+test "solo_plays_the_region_of_the_band_only" {
+    let (sh, au) = blood_eq.create_pair()
+    band(mut au, 0u32, 2u32, 1000.0, 0.0, 2.0)
+    std.sync.Shared.with(sh.solo, { x => x.store(0u32, std.sync.Ordering.Relaxed) })
+    au.begin_block(64u32)
+    let (mid, _) = measure(mut au, 48000.0, 1000.0, 0.5, 0.5, 9600u64)
+    let (low, _) = measure(mut au, 48000.0, 60.0, 0.5, 0.5, 9600u64)
+    let (high, _) = measure(mut au, 48000.0, 12000.0, 0.5, 0.5, 9600u64)
+    assert close(mid, -6.0206, 0.1) && low < -26.0 && high < -26.0
+    // On one side only, the other is silent.
+    au.set_param(pid(0u32, blood_eq.params.PLACE), 1.0)
+    let (l, r) = measure(mut au, 48000.0, 1000.0, 0.5, 0.5, 9600u64)
+    assert close(l, -6.0206, 0.1) && r < -100.0
+    // Off again: the whole signal comes back.
+    std.sync.Shared.with(sh.solo, { x => x.store(24u32, std.sync.Ordering.Relaxed) })
+    au.begin_block(64u32)
+    let (b, _) = measure(mut au, 48000.0, 60.0, 0.5, 0.5, 9600u64)
+    assert close(b, -6.0206, 0.01)
+    sh.destroy()
+    au.destroy()
+}
+
+test "auto_gain_keeps_pink_noise_at_its_level" {
+    let (sh, au) = blood_eq.create_pair()
+    band(mut au, 0u32, 2u32, 1000.0, 12.0, 0.7)
+    band(mut au, 1u32, 1u32, 120.0, 6.0, 1.0)
+    au.set_param(blood_eq.params.AUTO_GAIN, 1.0)
+    let s = 77u32
+    // Pink from white through Kellet's three poles.
+    let p0: f64 = 0.0
+    let p1: f64 = 0.0
+    let p2: f64 = 0.0
+    let in_sum: f64 = 0.0
+    let out_sum: f64 = 0.0
+    let i = 0u64
+    while i < 480000u64 {
+        let w = noise(mut s).to_f64()
+        p0 = 0.99765 * p0 + w * 0.0990460
+        p1 = 0.96300 * p1 + w * 0.2965164
+        p2 = 0.57000 * p2 + w * 1.0526913
+        let x = (0.05 * (p0 + p1 + p2 + w * 0.1848)).to_f32()
+        let (l, _) = au.process_stereo(x, x)
+        if i > 9600u64 { in_sum = in_sum + x.to_f64() * x.to_f64(); out_sum = out_sum + l.to_f64() * l.to_f64() }
+        i = i + 1u64
+    }
+    assert au.e.auto_db < -3.0
+    assert std.f64.abs(10.0 * std.f64.log10(out_sum / in_sum)) < 1.0
+    sh.destroy()
+    au.destroy()
+}
+
+test "bypass_is_bit_exact_and_gain_scale_scales_every_gain" {
+    let (sh, au) = blood_eq.create_pair()
+    band(mut au, 0u32, 2u32, 1000.0, 10.0, 1.0)
+    au.set_param(blood_eq.params.GAIN_SCALE, 50.0)
+    let (h, _) = measure(mut au, 48000.0, 1000.0, 0.25, 0.25, 9600u64)
+    assert close(h + 12.0412, 5.0, 0.02)
+    au.set_param(blood_eq.params.BYPASS, 1.0)
+    let _ = measure(mut au, 48000.0, 1000.0, 0.25, 0.25, 9600u64)
+    let s = 3u32
+    let i = 0u64
+    while i < 2000u64 {
+        let x = noise(mut s)
+        let (l, r) = au.process_stereo(x, x)
+        assert l.to_bits() == x.to_bits() && r.to_bits() == x.to_bits()
+        i = i + 1u64
+    }
+    sh.destroy()
+    au.destroy()
+}
+
+// ============================================================================
+// Spectrum
+// ============================================================================
+
+priv fn peak_point(db: Vec<f32>) -> u64 {
+    let best = 0u64
+    let i = 1u64
+    while i < 300u64 { if db[i] > db[best] { best = i }; i = i + 1u64 }
+    best
+}
+
+test "spectrum_puts_a_sine_where_it_is_and_sinks_afterwards" {
+    let rate = [44100.0f64, 48000.0, 96000.0]
+    let k = 0u64
+    while k < 3u64 {
+        let a = blood_eq.analyzer.Analyzer.new()
+        a.set_rate(rate[k])
+        let i = 0u64
+        while i < 48000u64 {
+            let x = (0.5 * std.f64.sin(6.283185307179586 * 1000.0 * i.to_f64() / rate[k])).to_f32()
+            a.feed(x, x * 0.1f32, 0.0f32)
+            let _ = a.update([true, true, true])
+            i = i + 1u64
+        }
+        let p = peak_point(a.db[0])
+        assert std.f64.abs(std.f64.log2(blood_eq.analyzer.point_hz(p.to_f64()) / 1000.0)) < 0.12
+        // Within the width of the averaging, half of full scale reads a few dB under -6.
+        assert a.db[0][p] > -13.0f32 && a.db[0][p] < -4.0f32
+        // The output is 20 dB down, the side-chain is empty.
+        assert std.f32.abs(a.db[0][p] - a.db[1][p] - 20.0f32) < 0.2f32
+        assert a.db[2][p] < -100.0f32
+        while a.fade(0.1) {}
+        assert a.db[0][p] == blood_eq.analyzer.FLOOR_DB
+        k = k + 1u64
+    }
+}
+
+test "spectrum_survives_a_bad_sample" {
+    let a = blood_eq.analyzer.Analyzer.new()
+    let i = 0u64
+    while i < 30000u64 {
+        let x = if i == 100u64 { std.f32.from_bits(0x7FC00000u32) } else if i == 101u64 { std.f32.from_bits(0x7F800000u32) } else { (0.5 * std.f64.sin(0.13 * i.to_f64())).to_f32() }
+        a.feed(x, x, x)
+        let _ = a.update([true, false, false])
+        i = i + 1u64
+    }
+    let v = a.db[0][peak_point(a.db[0])]
+    assert v == v && v > -20.0f32 && v < 0.0f32
+    // A spectrum nobody looks at is not computed.
+    assert a.db[1][150] == blood_eq.analyzer.FLOOR_DB
+}
+
+// ============================================================================
+// State and blob
+// ============================================================================
+
+priv fn put(mut s: blood_eq.BloodEqShared, id: u32, v: f64) { assert s.set_param_plain(id, v, .DawAutomation) }
+priv fn got(s: blood_eq.BloodEqShared, id: u32) -> f64 { s.get_param_plain(id) ?? -999.0 }
+
+test "state_brings_back_every_parameter_and_the_session" {
+    let (sa, a) = blood_eq.create_pair()
+    let (sb, b) = blood_eq.create_pair()
+    let s = 31u32
+    let i = 0u32
+    while i < blood_eq.PARAM_COUNT {
+        put(mut sa, i, blood_eq.params.denormalize(i, noise(mut s).to_f64() * 0.5 + 0.5))
+        i = i + 1u32
+    }
+    sa.session.show = [false, true, true]
+    sa.session.range = 3u32
+    sa.session.solo = 5u32
+    sa.session.preset = "Snare, body and crack"
+    sa.session.edited = true
+    sa.session.kept = 0x800021u32
+    sa.session.bank = 1u32
+    sa.session.other = blood_eq.presets.values_of(1u32)
+    sa.session.other_preset = "Default"
+    let bytes = blood_eq.encode_state_payload(sa)
+    assert blood_eq.decode_state_payload(mut sb, bytes.view_of())
+    i = 0u32
+    while i < blood_eq.PARAM_COUNT { assert got(sa, i) == got(sb, i); i = i + 1u32 }
+    assert !sb.session.show[0] && sb.session.show[1] && sb.session.show[2]
+    assert sb.session.range == 3u32 && sb.session.solo == 5u32 && sb.session.bank == 1u32 && sb.session.edited
+    assert sb.session.kept == 0x800021u32 && sb.session.preset == "Snare, body and crack" && sb.session.other_preset == "Default"
+    assert sb.session.other == sa.session.other
+    assert std.sync.Shared.with(sb.solo, { x => x.load(std.sync.Ordering.Relaxed) }) == 5u32
+    assert blood_eq.encode_state_payload(sb) == bytes
+    sa.destroy()
+    a.destroy()
+    sb.destroy()
+    b.destroy()
+}
+
+test "damaged_state_is_refused_or_read_as_valid_values" {
+    let (sa, a) = blood_eq.create_pair()
+    sa.session.other = blood_eq.presets.defaults()
+    put(mut sa, blood_eq.params.OUTPUT, -3.0)
+    let good = blood_eq.encode_state_payload(sa)
+    // Cut short anywhere: refused, and nothing has changed.
+    put(mut sa, blood_eq.params.OUTPUT, 5.0)
+    let was = blood_eq.encode_state_payload(sa)
+    let n = 0u64
+    while n < good.len() {
+        let cut = Vec.new<u8>()
+        let i = 0u64
+        while i < n { cut.push(good[i]); i = i + 1u64 }
+        if !blood_eq.decode_state_payload(mut sa, cut.view_of()) { assert blood_eq.encode_state_payload(sa) == was }
+        else { let _ = blood_eq.decode_state_payload(mut sa, was.view_of()) }
+        n = n + 37u64
+    }
+    // Single bytes changed: whatever is accepted holds values in range.
+    let k = 0u64
+    while k < good.len() {
+        let bad = good.clone()
+        bad[k] = bad[k] ^ 0xA5u8
+        let _ = blood_eq.decode_state_payload(mut sa, bad.view_of())
+        assert sa.session.range <= 3u32 && sa.session.solo <= 24u32 && sa.session.bank <= 1u32
+        let i = 0u32
+        while i < blood_eq.PARAM_COUNT {
+            let d = blood_eq.params.def_of(i)
+            let v = got(sa, i)
+            assert v >= d.min && v <= d.max
+            i = i + 1u32
+        }
+        k = k + 61u64
+    }
+    sa.destroy()
+    a.destroy()
+}
+
+test "blob_carries_the_spectra_and_the_dynamics" {
+    let (sa, a) = blood_eq.create_pair()
+    let (sb, b) = blood_eq.create_pair()
+    band(mut a, 2u32, 2u32, 1000.0, 0.0, 1.0)
+    dynamic(mut a, 2u32, -9.0, -40.0, 5.0, 50.0)
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < 24000u64 {
+        let x = (0.5 * std.f64.sin(0.1308996938995747 * i.to_f64())).to_f32()
+        let _ = a.process_stereo(x, x)
+        if i % 800u64 == 799u64 { sa.pack_rt_blob(mut out) }
+        i = i + 1u64
+    }
+    assert out.len() == blood_eq.RT_BLOB_BYTES
+    assert sb.apply_rt_blob(out.view_of()) && !sb.apply_rt_blob(out.view_of())
+    assert close(sb.live.move_db[2].to_f64(), -9.0, 0.05) && close(sb.live.thr_db[2].to_f64(), -40.0, 0.01)
+    let p = peak_point(sa.analyzer.db[0])
+    assert std.f32.abs(sa.analyzer.db[0][p] - sb.analyzer.db[0][p]) < 0.005f32
+    out[0] = 1u8
+    assert !sb.apply_rt_blob(out.view_of())
+    sa.destroy()
+    a.destroy()
+    sb.destroy()
+    b.destroy()
+}

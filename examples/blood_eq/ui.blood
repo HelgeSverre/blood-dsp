@@ -1,43 +1,1573 @@
 namespace blood_eq.ui
 
+// The editor: a full-width graph, a rail with one tab per band under its node, and a two-row strip
+// for the selected band.
+//
+// Everything that changes with the audio is drawn with rectangles and line segments. The macOS
+// backend rasterises each new path on the CPU at the size of its bounds, and a path as wide as
+// the graph costs about 8 ms a frame that way, against about 1 ms for the same picture in
+// segments. Paths are kept for the small icons, which never change and stay cached.
+
 pub const GUI_W: u32 = 1280u32
 pub const GUI_H: u32 = 780u32
+pub const NONE: u32 = 24u32
+/// The curve has a point every two pixels.
+const COLS: u64 = 641u64
+/// How near a node the pointer has to be, and how near the curve.
+pub const NODE_REACH: f32 = 14.0f32
+const CURVE_REACH: f32 = 7.0f32
+/// A press becomes a drag after this many pixels.
+const SLOP: f32 = 3.0f32
+/// Undo entries with an id from here up are the `kept` flags of the bands, not parameters.
+const KEPT_ID: u32 = 1000u32
+
+// What a point on the editor belongs to.
+pub const AT_NOTHING: u32  = 0u32
+pub const AT_GRAPH: u32    = 1u32
+pub const AT_NODE: u32     = 2u32
+pub const AT_TIP: u32      = 3u32   // the end of the dynamic range arrow
+pub const AT_CURVE: u32    = 4u32
+pub const AT_TAB: u32      = 5u32
+pub const AT_VALUE: u32    = 6u32   // id: parameter
+pub const AT_SHAPE: u32    = 7u32
+pub const AT_PLACE: u32    = 8u32
+pub const AT_SWITCH: u32   = 9u32   // id: parameter
+pub const AT_DETECTOR: u32 = 10u32
+pub const AT_SOLO: u32     = 11u32
+pub const AT_OFF: u32      = 12u32
+pub const AT_DELETE: u32   = 13u32
+pub const AT_PRESET: u32   = 14u32
+pub const AT_MENU: u32     = 15u32
+pub const AT_BANK: u32     = 16u32
+pub const AT_COPY: u32     = 17u32
+pub const AT_UNDO: u32     = 18u32
+pub const AT_REDO: u32     = 19u32
+pub const AT_RANGE: u32    = 20u32
+pub const AT_SHOW: u32     = 21u32
+
+@derive(Copy)
+pub struct Hit {
+    pub r: blood_dsp_ui.scene.Rect
+    pub kind: u32
+    pub id: u32
+}
+
+@derive(Copy, Eq)
+pub struct Spot {
+    pub kind: u32
+    pub id: u32
+}
+
+/// One band as the editor sees it, read from the parameters once per frame or event.
+@derive(Copy)
+pub struct View {
+    pub shown: bool
+    pub on: bool
+    pub shape: u32
+    pub pos: f64
+    pub gain: f64
+    pub qpos: f64
+    pub slope: u32
+    pub place: u32
+    pub dyn_on: bool
+    pub range: f64
+}
+
+@derive(Copy)
+pub struct Drag {
+    pub kind: u32
+    pub id: u32
+    pub sx: f32
+    pub sy: f32
+    pub x: f32
+    pub y: f32
+    pub moved: bool
+    /// Pixels travelled, with fine movement counted as a tenth.
+    pub ax: f64
+    pub ay: f64
+    pub base: f64
+    pub f0: [f64; 24]
+    pub g0: [f64; 24]
+}
+
+priv fn Drag.none() -> Drag {
+    Drag { kind: AT_NOTHING, id: 0u32, sx: 0.0f32, sy: 0.0f32, x: 0.0f32, y: 0.0f32, moved: false, ax: 0.0, ay: 0.0, base: 0.0, f0: [0.0; 24], g0: [0.0; 24] }
+}
 
 pub struct BloodEqUiState {
     pub canvas: blood_dsp_ui.canvas.Canvas2D
+    pub hits: Vec<Hit>
+    pub mx: f32
+    pub my: f32
+    pub inside: bool
+    pub hover: Spot
+    /// The band the strip shows, and every band a drag moves.
+    pub sel: u32
+    pub picked: [bool; 24]
+    pub drag: Drag
+    pub menu: bool
+    pub field: blood_dsp_ui.widgets.TextFieldState
+    /// The parameter being typed, or `COUNT`.
+    pub field_id: u32
+    pub field_bad: bool
+    pub undo: blood_dsp_params.undo.UndoStack
+    pub undo_other: blood_dsp_params.undo.UndoStack
+    // The gesture that is open: the values it started from, and which parameters it has written.
+    pub open: bool
+    pub before: Vec<f32>
+    pub before_kept: u32
+    pub touched: Vec<bool>
+    /// Frames until a run of wheel steps is closed as one undo step.
+    pub wheel: u32
+    pub wheel_id: u32
+    // Curves, kept until what they depend on changes.
+    pub sr: f64
+    pub phi: Vec<f64>
+    pub key: Vec<[f64; 6]>
+    pub curve: Vec<Vec<f32>>
+    pub total: Vec<f32>
+    pub meter: [f32; 2]
+    pub blink: u32
 }
 
 pub fn BloodEqUiState.new() -> BloodEqUiState {
-    BloodEqUiState { canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H) }
+    let curves = Vec.with_capacity<Vec<f32>>(24u64)
+    let i = 0u64
+    while i < 24u64 { curves.push(Vec.filled<f32>(COLS, 0.0f32)); i = i + 1u64 }
+    BloodEqUiState {
+        canvas: blood_dsp_ui.canvas.Canvas2D.new(GUI_W, GUI_H)
+        hits: Vec.with_capacity<Hit>(160u64)
+        mx: -1.0f32, my: -1.0f32, inside: false, hover: Spot { kind: AT_NOTHING, id: 0u32 }
+        sel: NONE, picked: [false; 24], drag: Drag.none(), menu: false
+        field: blood_dsp_ui.widgets.TextFieldState.new("", 24u64), field_id: blood_eq.params.COUNT, field_bad: false
+        undo: blood_dsp_params.undo.UndoStack.new(200u64), undo_other: blood_dsp_params.undo.UndoStack.new(200u64)
+        open: false, before: Vec.new<f32>(), before_kept: 0u32, touched: Vec.filled<bool>(blood_eq.params.COUNT.to_u64(), false)
+        wheel: 0u32, wheel_id: 0u32
+        sr: 0.0, phi: Vec.filled<f64>(COLS, 0.0), key: Vec.filled<[f64; 6]>(24u64, [-999.0; 6]), curve: move curves
+        total: Vec.filled<f32>(COLS, 0.0f32), meter: [-60.0f32; 2], blink: 0u32
+    }
 }
 
-pub fn BloodEqUiState.after_load(mut _ui: BloodEqUiState) {}
+/// A project was loaded: nothing from before it applies any more.
+pub fn BloodEqUiState.after_load(mut ui: BloodEqUiState) {
+    ui.undo.clear()
+    ui.undo_other.clear()
+    ui.open = false
+    ui.drag = Drag.none()
+    ui.close_field()
+    ui.menu = false
+}
 
-pub fn BloodEqUiState.build(
+// ============================================================================
+// Reading and writing
+// ============================================================================
+
+priv fn norm_of(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> f32 {
+    std.sync.Shared.with(store, { s => s.get_normalized(id.to_u64()) })
+}
+
+priv fn plain_of(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) -> f64 {
+    blood_eq.params.denormalize(id, norm_of(store, id).to_f64())
+}
+
+priv fn write_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, n: f32) {
+    std.sync.Shared.with(store, { s => s.set_normalized_from(id.to_u64(), n, .PluginUi) })
+}
+
+pub fn view_of(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, kept: u32, b: u32) -> View {
+    let at = blood_eq.params.id_of(b, 0u32)
+    let on = norm_of(store, at) >= 0.5f32
+    let shown = on || (kept >> b) & 1u32 == 1u32
+    let v = View { shown, on, shape: 2u32, pos: 0.5, gain: 0.0, qpos: 0.5, slope: 0u32, place: 0u32, dyn_on: false, range: 0.0 }
+    if !shown { return v }
+    v.shape = plain_of(store, at + blood_eq.params.SHAPE).to_u32()
+    v.pos = plain_of(store, at + blood_eq.params.FREQ)
+    v.gain = plain_of(store, at + blood_eq.params.GAIN)
+    v.qpos = plain_of(store, at + blood_eq.params.Q)
+    v.slope = plain_of(store, at + blood_eq.params.SLOPE).to_u32()
+    v.place = plain_of(store, at + blood_eq.params.PLACE).to_u32()
+    v.dyn_on = norm_of(store, at + blood_eq.params.DYN) >= 0.5f32 && blood_eq.design.can_move(v.shape)
+    v.range = plain_of(store, at + blood_eq.params.RANGE)
+    v
+}
+
+/// Starts an undo step. Everything written until `close` becomes one entry.
+priv fn BloodEqUiState.begin(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session) {
+    if ui.open { return }
+    ui.open = true
+    ui.before.clear()
+    let i = 0u32
+    while i < blood_eq.params.COUNT {
+        ui.before.push(norm_of(store, i))
+        ui.touched[i.to_u64()] = false
+        i = i + 1u32
+    }
+    ui.before_kept = session.kept
+}
+
+priv fn BloodEqUiState.put(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, plain: f64) {
+    write_norm(store, id, blood_eq.params.normalize(id, plain).to_f32())
+    ui.touched[id.to_u64()] = true
+}
+
+/// Ends the undo step. Returns true when something in it changed.
+priv fn BloodEqUiState.close(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session, label: str) -> bool {
+    ui.wheel = 0u32
+    if !ui.open { return false }
+    ui.open = false
+    // The entries hold normalised values, which the store gives back bit for bit.
+    let d = Vec.new<blood_dsp_params.undo.ParamDelta>()
+    let i = 0u32
+    while i < blood_eq.params.COUNT {
+        if ui.touched[i.to_u64()] {
+            d.push(blood_dsp_params.undo.ParamDelta { param_id: i, old_plain: ui.before[i.to_u64()].to_f64(), new_plain: norm_of(store, i).to_f64() })
+        }
+        i = i + 1u32
+    }
+    let b = 0u32
+    while b < 24u32 {
+        let was = (ui.before_kept >> b) & 1u32
+        let now = (session.kept >> b) & 1u32
+        if was != now { d.push(blood_dsp_params.undo.ParamDelta { param_id: KEPT_ID + b, old_plain: was.to_f64(), new_plain: now.to_f64() }) }
+        b = b + 1u32
+    }
+    let changed = false
+    let k = 0u64
+    while k < d.len() { if d[k].old_plain != d[k].new_plain { changed = true }; k = k + 1u64 }
+    if !changed { return false }
+    ui.undo.push_batch(label, d)
+    session.edited = true
+    true
+}
+
+priv fn keep(mut session: blood_eq.session.Session, b: u32, on: bool) {
+    let bit = 1u32 << b
+    session.kept = if on { session.kept | bit } else { session.kept & (0xFFFFFFu32 ^ bit) }
+}
+
+/// Undo or redo one step. Returns true when there was one.
+pub fn BloodEqUiState.step_back(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session, back: bool) -> bool {
+    let _ = ui.close(store, mut session, "Edit")
+    let e = match (if back { ui.undo.undo_entry() } else { ui.undo.redo_entry() }) { .Some(x) => move x, .None => return false }
+    let i = 0u64
+    while i < e.deltas.len() {
+        let d = e.deltas[i]
+        let v = if back { d.old_plain } else { d.new_plain }
+        if d.param_id >= KEPT_ID { keep(mut session, d.param_id - KEPT_ID, v > 0.5) } else { write_norm(store, d.param_id, v.to_f32()) }
+        i = i + 1u64
+    }
+    session.edited = true
+    ui.drop_hidden(store, session)
+    true
+}
+
+/// Lets go of a selection that points at a band which is no longer there.
+priv fn BloodEqUiState.drop_hidden(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session) {
+    let b = 0u32
+    while b < 24u32 {
+        if ui.picked[b.to_u64()] && !view_of(store, session.kept, b).shown { ui.picked[b.to_u64()] = false }
+        b = b + 1u32
+    }
+    if ui.sel < NONE && !view_of(store, session.kept, ui.sel).shown {
+        ui.sel = NONE
+        b = 0u32
+        while b < 24u32 { if ui.picked[b.to_u64()] && ui.sel == NONE { ui.sel = b }; b = b + 1u32 }
+    }
+}
+
+pub fn BloodEqUiState.select(mut ui: BloodEqUiState, b: u32) {
+    ui.picked = [false; 24]
+    ui.sel = b
+    if b < NONE { ui.picked[b.to_u64()] = true }
+}
+
+priv fn BloodEqUiState.toggle_pick(mut ui: BloodEqUiState, b: u32) {
+    ui.picked[b.to_u64()] = !ui.picked[b.to_u64()]
+    if ui.picked[b.to_u64()] { ui.sel = b; return }
+    if ui.sel == b {
+        ui.sel = NONE
+        let i = 0u32
+        while i < 24u32 { if ui.picked[i.to_u64()] { ui.sel = i }; i = i + 1u32 }
+    }
+}
+
+// ============================================================================
+// Editing
+// ============================================================================
+
+/// The shape a double-click adds: cuts at the ends, shelves beside them, bells between.
+pub fn shape_at(pos: f64) -> u32 {
+    if pos < 0.1 { blood_eq.design.LOW_CUT } else if pos < 0.24 { blood_eq.design.LOW_SHELF } else if pos > 0.92 { blood_eq.design.HIGH_CUT }
+    else if pos > 0.78 { blood_eq.design.HIGH_SHELF } else { blood_eq.design.BELL }
+}
+
+/// Puts a new band in the first free slot and selects it. Returns its slot, or `NONE` when all 24
+/// are in use. The caller has an undo step open.
+priv fn BloodEqUiState.add(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session,
+    shape: u32, pos: f64, gain: f64,
+) -> u32 {
+    let b = 0u32
+    while b < 24u32 && view_of(store, session.kept, b).shown { b = b + 1u32 }
+    if b == NONE { return NONE }
+    let f = 0u32
+    while f < blood_eq.params.PER_BAND {
+        let id = blood_eq.params.id_of(b, f)
+        ui.put(store, id, blood_eq.params.def_of(id).default)
+        f = f + 1u32
+    }
+    ui.put(store, blood_eq.params.id_of(b, blood_eq.params.SHAPE), shape.to_f64())
+    ui.put(store, blood_eq.params.id_of(b, blood_eq.params.FREQ), pos)
+    if blood_eq.design.has_gain(shape) { ui.put(store, blood_eq.params.id_of(b, blood_eq.params.GAIN), gain) }
+    if blood_eq.design.has_slope(shape) { ui.put(store, blood_eq.params.id_of(b, blood_eq.params.SLOPE), 3.0) }
+    ui.put(store, blood_eq.params.id_of(b, blood_eq.params.ON), 1.0)
+    ui.select(b)
+    b
+}
+
+priv fn BloodEqUiState.remove_picked(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session) -> bool {
+    if ui.sel >= NONE { return false }
+    let _ = ui.close(store, mut session, "Edit")
+    ui.begin(store, session)
+    let b = 0u32
+    while b < 24u32 {
+        if ui.picked[b.to_u64()] {
+            ui.put(store, blood_eq.params.id_of(b, blood_eq.params.ON), 0.0)
+            keep(mut session, b, false)
+            if session.solo == b { session.solo = blood_eq.session.NO_SOLO }
+        }
+        b = b + 1u32
+    }
+    let _ = ui.close(store, mut session, "Delete band")
+    ui.select(NONE)
+    true
+}
+
+/// Replaces every parameter but the output section's as one undo step.
+priv fn BloodEqUiState.load_values(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session, v: Vec<f32>, label: str) {
+    let _ = ui.close(store, mut session, "Edit")
+    ui.begin(store, session)
+    let id = blood_eq.params.BAND_BASE
+    while id < blood_eq.params.COUNT {
+        if norm_of(store, id) != v[id.to_u64()] {
+            write_norm(store, id, v[id.to_u64()])
+            ui.touched[id.to_u64()] = true
+        }
+        id = id + 1u32
+    }
+    session.kept = 0u32
+    session.solo = blood_eq.session.NO_SOLO
+    let _ = ui.close(store, mut session, label)
+    ui.select(NONE)
+}
+
+/// Swaps the two banks: parameters, preset name and undo history.
+priv fn BloodEqUiState.switch_bank(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session) {
+    let _ = ui.close(store, mut session, "Edit")
+    let first = session.other.len() != blood_eq.params.COUNT.to_u64()
+    let now = Vec.with_capacity<f32>(blood_eq.params.COUNT.to_u64())
+    let id = 0u32
+    while id < blood_eq.params.COUNT {
+        now.push(norm_of(store, id))
+        // Bypass stays as it is, so that the two banks are compared under the same conditions.
+        if !first && id != blood_eq.params.BYPASS && session.other[id.to_u64()] != now[id.to_u64()] { write_norm(store, id, session.other[id.to_u64()]) }
+        id = id + 1u32
+    }
+    session.other = move now
+    let name = session.preset.clone()
+    let edited = session.edited
+    let kept = session.kept
+    if !first {
+        session.preset = session.other_preset.clone()
+        session.edited = session.other_edited
+        session.kept = session.other_kept
+    }
+    session.other_preset = name
+    session.other_edited = edited
+    session.other_kept = kept
+    session.bank = 1u32 - session.bank
+    std.mem.swap(mut ui.undo, mut ui.undo_other)
+    ui.drop_hidden(store, session)
+}
+
+priv fn BloodEqUiState.copy_bank(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session) {
+    let _ = ui.close(store, mut session, "Edit")
+    session.other.clear()
+    let id = 0u32
+    while id < blood_eq.params.COUNT { session.other.push(norm_of(store, id)); id = id + 1u32 }
+    session.other_preset = session.preset.clone()
+    session.other_edited = session.edited
+    session.other_kept = session.kept
+    ui.undo_other.clear()
+}
+
+priv fn BloodEqUiState.open_field(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32) {
+    ui.field.set_text(blood_eq.params.text_of(id, plain_of(store, id)))
+    ui.field.focus(true)
+    ui.field.submitted = false
+    ui.field.cancelled = false
+    ui.field_id = id
+    ui.field_bad = false
+    ui.blink = 0u32
+}
+
+priv fn BloodEqUiState.close_field(mut ui: BloodEqUiState) {
+    ui.field.blur()
+    ui.field_id = blood_eq.params.COUNT
+    ui.field_bad = false
+}
+
+/// Takes the typed text. False (and the field stays open) when it is not a value.
+priv fn BloodEqUiState.accept_field(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session) -> bool {
+    let id = ui.field_id
+    if id >= blood_eq.params.COUNT { return true }
+    let raw = std.bytes.of_str(ui.field.text())
+    let v = match blood_eq.params.parse(id, raw.view_of()) { .Some(x) => x, .None => return false }
+    ui.begin(store, session)
+    ui.set_value(store, id, v)
+    let _ = ui.close(store, mut session, "Type value")
+    ui.close_field()
+    true
+}
+
+/// Writes a value the user set by hand. A threshold set by hand is no longer automatic.
+priv fn BloodEqUiState.set_value(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, plain: f64) {
+    ui.put(store, id, plain)
+    let b = blood_eq.params.band_of(id)
+    if b < 24u32 && blood_eq.params.field_of(id) == blood_eq.params.THRESHOLD {
+        ui.put(store, blood_eq.params.id_of(b, blood_eq.params.AUTO_THR), 0.0)
+    }
+}
+
+// ============================================================================
+// Hit testing
+// ============================================================================
+
+/// A band's node. A shape without gain sits on the 0 dB line; a node outside the range rests on
+/// the graph's edge so that it can still be taken.
+pub fn node_at(v: View, scale: f64, range: u32) -> (f32, f32) {
+    let y = if blood_eq.design.has_gain(v.shape) { blood_eq.geometry.y_of(v.gain * scale, range) } else { blood_eq.geometry.ZERO_Y }
+    (blood_dsp_core.math.clamp_f32(blood_eq.geometry.x_of(v.pos), 10.0f32, 1270.0f32), blood_dsp_core.math.clamp_f32(y, 74.0f32, blood_eq.geometry.GRAPH_END - 12.0f32))
+}
+
+priv fn scale_of(store: std.sync.Shared<blood_dsp_params.store.ParamStore>) -> f64 { plain_of(store, blood_eq.params.GAIN_SCALE) * 0.01 }
+
+/// The nearest node within reach, or the end of the selected band's range arrow when that is
+/// nearer.
+pub fn BloodEqUiState.node_under(ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, x: f32, y: f32) -> Spot {
+    let best = NODE_REACH * NODE_REACH
+    let at = Spot { kind: AT_NOTHING, id: 0u32 }
+    let scale = scale_of(store)
+    let b = 0u32
+    while b < 24u32 {
+        let v = view_of(store, session.kept, b)
+        if v.shown {
+            let (nx, ny) = node_at(v, scale, session.range)
+            let d = (x - nx) * (x - nx) + (y - ny) * (y - ny)
+            // Of two nodes in the same place the selected one wins.
+            if d < best || (d == best && b == ui.sel) { best = d; at = Spot { kind: AT_NODE, id: b } }
+            if b == ui.sel && v.dyn_on {
+                let ty = tip_y(v, scale, session.range)
+                let e = (x - nx) * (x - nx) + (y - ty) * (y - ty)
+                if e < best && std.f32.abs(ty - ny) > 14.0f32 { best = e; at = Spot { kind: AT_TIP, id: b } }
+            }
+        }
+        b = b + 1u32
+    }
+    at
+}
+
+priv fn tip_y(v: View, scale: f64, range: u32) -> f32 {
+    blood_dsp_core.math.clamp_f32(blood_eq.geometry.y_of((v.gain + v.range) * scale, range), 62.0f32, blood_eq.geometry.GRAPH_END - 6.0f32)
+}
+
+priv fn inside(r: blood_dsp_ui.scene.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// What is under a point. Later hits lie on top of earlier ones.
+pub fn BloodEqUiState.spot(ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, x: f32, y: f32) -> Spot {
+    let i = ui.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if inside(ui.hits[i].r, x, y) { return Spot { kind: ui.hits[i].kind, id: ui.hits[i].id } }
+    }
+    if ui.menu { return Spot { kind: AT_NOTHING, id: 0u32 } }
+    if y < blood_eq.geometry.GRAPH_TOP || y >= blood_eq.geometry.GRAPH_END || x < 0.0f32 || x >= blood_eq.geometry.W { return Spot { kind: AT_NOTHING, id: 0u32 } }
+    let n = ui.node_under(store, session, x, y)
+    if n.kind != AT_NOTHING { return n }
+    // The distance to the curve, over the segments near the pointer.
+    let c = (x * 0.5f32).to_u64()
+    let lo = if c > 4u64 { c - 4u64 } else { 0u64 }
+    let k = lo
+    while k < c + 5u64 && k + 1u64 < COLS {
+        let y0 = blood_eq.geometry.y_of(ui.total[k].to_f64(), session.range)
+        let y1 = blood_eq.geometry.y_of(ui.total[k + 1u64].to_f64(), session.range)
+        let dx = 2.0f32
+        let dy = y1 - y0
+        let px = x - (k * 2u64).to_f32()
+        let py = y - y0
+        let t = blood_dsp_core.math.clamp_f32((px * dx + py * dy) / (dx * dx + dy * dy), 0.0f32, 1.0f32)
+        let ex = px - t * dx
+        let ey = py - t * dy
+        if ex * ex + ey * ey < CURVE_REACH * CURVE_REACH { return Spot { kind: AT_CURVE, id: 0u32 } }
+        k = k + 1u64
+    }
+    Spot { kind: AT_GRAPH, id: 0u32 }
+}
+
+// ============================================================================
+// Pointer
+// ============================================================================
+
+priv fn has(mods: u32, m: u32) -> bool { (mods & m) != 0u32 }
+
+/// One pointer event. Returns true when the session (not just a parameter) may have changed.
+pub fn BloodEqUiState.pointer(
     mut ui: BloodEqUiState,
-    _store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
-    _session: blood_eq.session.Session,
-    _an: blood_eq.analyzer.Analyzer,
-    _live: blood_eq.engine.Live,
-    _st: u64,
-    _running: bool,
-    _sr: f64,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut session: blood_eq.session.Session,
+    kind: u32, x: f32, y: f32, delta: f32, mods: u32,
 ) -> bool {
-    ui.canvas.clear(GUI_W, GUI_H)
-    ui.canvas.fill_rrect(blood_dsp_ui.layout.rect(0.0f32, 0.0f32, 1280.0f32, 780.0f32), blood_dsp_ui.layout.hex(0x17191Du32), 0.0f32)
+    if kind == blood_dsp_ui.canvas.PTR_LEAVE {
+        ui.inside = false
+        ui.hover = Spot { kind: AT_NOTHING, id: 0u32 }
+        return false
+    }
+    ui.mx = x
+    ui.my = y
+    ui.inside = true
+    if kind == blood_dsp_ui.canvas.PTR_DRAG { return ui.drag_to(store, mut session, x, y, mods) }
+    if kind == blood_dsp_ui.canvas.PTR_UP {
+        let d = ui.drag
+        ui.drag = Drag.none()
+        let changed = ui.close(store, mut session, if d.kind == AT_NODE { "Move band" } else if d.kind == AT_CURVE { "Add band" } else { "Change value" })
+        // A click on empty graph, or on the curve without a drag, lets the selection go.
+        if !d.moved && (d.kind == AT_GRAPH || d.kind == AT_CURVE) && d.id == 0u32 { ui.select(NONE) }
+        ui.hover = ui.spot(store, session, x, y)
+        return changed
+    }
+    let at = ui.spot(store, session, x, y)
+    ui.hover = at
+    if kind == blood_dsp_ui.canvas.PTR_SCROLL { return ui.turn(store, mut session, at, delta, mods) }
+    if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK { return ui.press(store, mut session, at, x, y, mods, true) }
+    if kind == blood_dsp_ui.canvas.PTR_DOWN { return ui.press(store, mut session, at, x, y, mods, false) }
     false
 }
 
-pub fn BloodEqUiState.pointer(
-    mut _ui: BloodEqUiState,
-    _store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
-    mut _session: blood_eq.session.Session,
-    _kind: u32, _x: f32, _y: f32, _delta: f32, _mods: u32,
-) -> bool { false }
+priv fn BloodEqUiState.hold(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, at: Spot, x: f32, y: f32) {
+    ui.drag = Drag.none()
+    ui.drag.kind = at.kind
+    ui.drag.id = at.id
+    ui.drag.sx = x
+    ui.drag.sy = y
+    ui.drag.x = x
+    ui.drag.y = y
+    let b = 0u32
+    while b < 24u32 {
+        let v = view_of(store, session.kept, b)
+        ui.drag.f0[b.to_u64()] = v.pos
+        ui.drag.g0[b.to_u64()] = v.gain
+        b = b + 1u32
+    }
+    if at.kind == AT_TIP { ui.drag.base = view_of(store, session.kept, at.id).range }
+    if at.kind == AT_VALUE { ui.drag.base = norm_of(store, at.id).to_f64() }
+}
 
+/// A press. `twice` is the second press of a double-click; a drag may follow either.
+priv fn BloodEqUiState.press(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session,
+    at: Spot, x: f32, y: f32, mods: u32, twice: bool,
+) -> bool {
+    ui.drag = Drag.none()
+    let _ = ui.close(store, mut session, "Edit")
+    // A press anywhere else takes what was typed, or drops it when it is not a value.
+    if ui.field_id < blood_eq.params.COUNT && !(at.kind == AT_VALUE && at.id == ui.field_id) {
+        if !ui.accept_field(store, mut session) { ui.close_field() }
+    }
+    if ui.menu && at.kind != AT_MENU {
+        ui.menu = false
+        return false
+    }
+    let k = at.kind
+    let multi = has(mods, blood_dsp_ui.scene.MOD_CMD) || has(mods, blood_dsp_ui.scene.MOD_CTRL)
+    if k == AT_NODE || k == AT_TAB {
+        if multi { ui.toggle_pick(at.id); return false }
+        if !ui.picked[at.id.to_u64()] { ui.select(at.id) } else { ui.sel = at.id }
+        if twice && k == AT_NODE {
+            // A node's home is 0 dB.
+            ui.begin(store, session)
+            ui.put(store, blood_eq.params.id_of(at.id, blood_eq.params.GAIN), 0.0)
+            let changed = ui.close(store, mut session, "Reset gain")
+            ui.hold(store, session, at, x, y)
+            return changed
+        }
+        if k == AT_NODE { ui.hold(store, session, at, x, y) }
+        return false
+    }
+    if k == AT_TIP || (k == AT_CURVE && !twice) { ui.hold(store, session, at, x, y); return false }
+    if k == AT_GRAPH || k == AT_CURVE {
+        if twice {
+            let pos = blood_eq.geometry.pos_at(x)
+            let scale = scale_of(store)
+            let gain = blood_eq.geometry.db_of(y, session.range) / (if scale > 0.05 { scale } else { 0.05 })
+            ui.begin(store, session)
+            let b = ui.add(store, session, shape_at(pos), pos, gain)
+            let changed = ui.close(store, mut session, "Add band")
+            if b < NONE { ui.hold(store, session, Spot { kind: AT_NODE, id: b }, x, y) }
+            return changed
+        }
+        ui.hold(store, session, at, x, y)
+        return false
+    }
+    if k == AT_VALUE {
+        let b = blood_eq.params.band_of(at.id)
+        if b < NONE && !ui.picked[b.to_u64()] { ui.select(b) }
+        if ui.field_id == at.id { return false }
+        if twice { ui.open_field(store, at.id) } else { ui.hold(store, session, at, x, y) }
+        return false
+    }
+    if k == AT_SHAPE || k == AT_PLACE || k == AT_DETECTOR || k == AT_SWITCH {
+        ui.begin(store, session)
+        if k == AT_SWITCH {
+            let on = plain_of(store, at.id) >= 0.5
+            ui.put(store, at.id, if on { 0.0 } else { 1.0 })
+            let b = blood_eq.params.band_of(at.id)
+            let f = blood_eq.params.field_of(at.id)
+            if b < NONE && f == blood_eq.params.DYN && !on {
+                // A range of 0 would do nothing: start with a useful one.
+                let r = blood_eq.params.id_of(b, blood_eq.params.RANGE)
+                if std.f64.abs(plain_of(store, r)) < 0.05 { ui.put(store, r, -6.0) }
+            }
+        } else if k == AT_DETECTOR {
+            let id = blood_eq.params.id_of(ui.sel, blood_eq.params.DETECTOR)
+            let n = plain_of(store, id) + 1.0
+            ui.put(store, id, if n > 2.0 { 0.0 } else { n })
+        } else {
+            let f = if k == AT_SHAPE { blood_eq.params.SHAPE } else { blood_eq.params.PLACE }
+            let b = 0u32
+            while b < 24u32 {
+                if ui.picked[b.to_u64()] { ui.put(store, blood_eq.params.id_of(b, f), at.id.to_f64()) }
+                b = b + 1u32
+            }
+        }
+        return ui.close(store, mut session, if k == AT_SHAPE { "Shape" } else if k == AT_PLACE { "Placement" } else { "Switch" })
+    }
+    if k == AT_SOLO { session.solo = if session.solo == ui.sel { blood_eq.session.NO_SOLO } else { ui.sel }; return true }
+    if k == AT_OFF {
+        ui.begin(store, session)
+        let on = plain_of(store, blood_eq.params.id_of(ui.sel, blood_eq.params.ON)) >= 0.5
+        let b = 0u32
+        while b < 24u32 {
+            if ui.picked[b.to_u64()] {
+                ui.put(store, blood_eq.params.id_of(b, blood_eq.params.ON), if on { 0.0 } else { 1.0 })
+                keep(mut session, b, true)
+            }
+            b = b + 1u32
+        }
+        let _ = ui.close(store, mut session, if on { "Turn off" } else { "Turn on" })
+        return true
+    }
+    if k == AT_DELETE { return ui.remove_picked(store, mut session) }
+    if k == AT_PRESET { ui.menu = !ui.menu; return false }
+    if k == AT_MENU {
+        ui.menu = false
+        ui.load_values(store, mut session, blood_eq.presets.values_of(at.id), "Load preset")
+        session.preset = blood_eq.presets.name_of(at.id)
+        session.edited = false
+        return true
+    }
+    if k == AT_BANK { if at.id != session.bank { ui.switch_bank(store, mut session); return true }; return false }
+    if k == AT_COPY { ui.copy_bank(store, mut session); return true }
+    if k == AT_UNDO || k == AT_REDO { return ui.step_back(store, mut session, k == AT_UNDO) }
+    if k == AT_RANGE { session.range = at.id; return true }
+    if k == AT_SHOW { session.show[at.id.to_u64()] = !session.show[at.id.to_u64()]; return true }
+    false
+}
+
+priv fn BloodEqUiState.drag_to(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session, x: f32, y: f32, mods: u32,
+) -> bool {
+    let k = ui.drag.kind
+    if k != AT_NODE && k != AT_TIP && k != AT_CURVE && k != AT_VALUE && k != AT_GRAPH { return false }
+    if !ui.drag.moved {
+        if std.f32.abs(x - ui.drag.sx) < SLOP && std.f32.abs(y - ui.drag.sy) < SLOP { return false }
+        ui.drag.moved = true
+        // Start from here, so that the slop does not become a jump.
+        ui.drag.x = x
+        ui.drag.y = y
+        if k == AT_GRAPH { return false }
+        ui.begin(store, session)
+        if k == AT_CURVE {
+            let b = ui.add(store, session, blood_eq.design.BELL, blood_eq.geometry.pos_at(ui.drag.sx), 0.0)
+            if b >= NONE { ui.drag = Drag.none(); return false }
+            let sx = ui.drag.sx
+            let sy = ui.drag.sy
+            ui.hold(store, session, Spot { kind: AT_NODE, id: b }, sx, sy)
+            ui.drag.moved = true
+            ui.drag.x = sx
+            ui.drag.y = sy
+            k = AT_NODE
+        }
+    }
+    let fine = if has(mods, blood_dsp_ui.scene.MOD_SHIFT) { 0.1 } else { 1.0 }
+    ui.drag.ax = ui.drag.ax + (x - ui.drag.x).to_f64() * fine
+    ui.drag.ay = ui.drag.ay + (y - ui.drag.y).to_f64() * fine
+    ui.drag.x = x
+    ui.drag.y = y
+    let scale = scale_of(store)
+    let per_db = blood_eq.geometry.px_per_db(session.range) * (if scale > 0.05 { scale } else { 0.05 })
+    if k == AT_NODE {
+        let ax = ui.drag.ax
+        let ay = ui.drag.ay
+        if has(mods, blood_dsp_ui.scene.MOD_ALT) { if std.f64.abs(ax) >= std.f64.abs(ay) { ay = 0.0 } else { ax = 0.0 } }
+        let b = 0u32
+        while b < 24u32 {
+            let i = b.to_u64()
+            if ui.picked[i] {
+                ui.put(store, blood_eq.params.id_of(b, blood_eq.params.FREQ), ui.drag.f0[i] + ax / 1280.0)
+                if blood_eq.design.has_gain(view_of(store, session.kept, b).shape) {
+                    let g = ui.drag.g0[i] - ay / per_db
+                    // A tenth of a dB is what the readout shows; fine dragging goes below it.
+                    ui.put(store, blood_eq.params.id_of(b, blood_eq.params.GAIN), if fine == 1.0 { std.f64.round(g * 10.0) * 0.1 } else { g })
+                }
+            }
+            b = b + 1u32
+        }
+    } else if k == AT_TIP {
+        ui.put(store, blood_eq.params.id_of(ui.drag.id, blood_eq.params.RANGE), std.f64.round((ui.drag.base - ui.drag.ay / per_db) * 10.0) * 0.1)
+    } else if k == AT_VALUE {
+        let id = ui.drag.id
+        let d = blood_eq.params.def_of(id)
+        let travel = ui.drag.ax - ui.drag.ay
+        let n = ui.drag.base + travel * (if d.stepped() { 0.012 } else if d.kind == blood_eq.params.Kind.Decibels { 0.1 / (d.max - d.min) } else { 0.003 })
+        ui.set_value(store, id, blood_eq.params.denormalize(id, n))
+    }
+    false
+}
+
+/// A wheel step as a size that means the same everywhere: hosts send 1 per notch, or pixels.
+pub fn wheel_steps(delta: f32) -> f64 {
+    let a = std.f64.abs(delta.to_f64())
+    let m = if a <= 1.0 { a } else if a >= 40.0 { 2.5 } else { 1.0 + (a - 1.0) * 1.5 / 39.0 }
+    if delta < 0.0f32 { -m } else { m }
+}
+
+priv fn BloodEqUiState.turn(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, mut session: blood_eq.session.Session, at: Spot, delta: f32, mods: u32,
+) -> bool {
+    if delta == 0.0f32 || ui.drag.kind != AT_NOTHING { return false }
+    let id = if at.kind == AT_NODE { blood_eq.params.id_of(at.id, blood_eq.params.Q) } else if at.kind == AT_TIP { blood_eq.params.id_of(at.id, blood_eq.params.RANGE) }
+        else if at.kind == AT_VALUE { at.id } else { return false }
+    let changed = false
+    if ui.wheel_id != id && ui.open { changed = ui.close(store, mut session, "Wheel") }
+    ui.begin(store, session)
+    ui.wheel_id = id
+    ui.wheel = 30u32
+    let d = blood_eq.params.def_of(id)
+    let s = wheel_steps(delta) * (if has(mods, blood_dsp_ui.scene.MOD_SHIFT) { 0.1 } else { 1.0 })
+    if d.stepped() {
+        ui.set_value(store, id, plain_of(store, id) + (if s > 0.0 { 1.0 } else { -1.0 }))
+    } else if d.kind == blood_eq.params.Kind.Decibels {
+        ui.set_value(store, id, plain_of(store, id) + 0.5 * s)
+    } else {
+        ui.set_value(store, id, blood_eq.params.denormalize(id, norm_of(store, id).to_f64() + 0.02 * s))
+    }
+    changed
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+/// One key event: (used, session changed). Keys the editor has no use for go back to the host.
 pub fn BloodEqUiState.key(
-    mut _ui: BloodEqUiState,
-    _store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
-    mut _session: blood_eq.session.Session,
-    _kind: u32, _code: u32, _mods: u32,
-) -> (bool, bool) { (false, false) }
+    mut ui: BloodEqUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut session: blood_eq.session.Session,
+    kind: u32, code: u32, mods: u32,
+) -> (bool, bool) {
+    if ui.field_id < blood_eq.params.COUNT {
+        ui.field_bad = false
+        ui.blink = 0u32
+        let used = ui.field.handle_key(kind, code, mods)
+        if ui.field.cancelled { ui.close_field(); return (true, false) }
+        if ui.field.submitted {
+            ui.field.submitted = false
+            if ui.accept_field(store, mut session) { return (true, true) }
+            // Not a value: say so, and keep the text for another try.
+            ui.field.focus(true)
+            ui.field_bad = true
+            return (true, false)
+        }
+        return (used, false)
+    }
+    let cmd = has(mods, blood_dsp_ui.scene.MOD_CMD) || has(mods, blood_dsp_ui.scene.MOD_CTRL)
+    let shift = has(mods, blood_dsp_ui.scene.MOD_SHIFT)
+    if kind == blood_dsp_ui.canvas.KEY_ESCAPE {
+        if ui.menu { ui.menu = false; return (true, false) }
+        if ui.sel < NONE { ui.select(NONE); return (true, false) }
+        return (false, false)
+    }
+    if kind == blood_dsp_ui.canvas.KEY_CHAR && cmd {
+        if code == 122u32 || code == 90u32 { return (true, ui.step_back(store, mut session, !shift)) }
+        if code == 121u32 || code == 89u32 { return (true, ui.step_back(store, mut session, false)) }
+        if code == 97u32 || code == 65u32 {
+            let b = 0u32
+            while b < 24u32 {
+                ui.picked[b.to_u64()] = view_of(store, session.kept, b).shown
+                if ui.picked[b.to_u64()] && ui.sel == NONE { ui.sel = b }
+                b = b + 1u32
+            }
+            return (true, false)
+        }
+        return (false, false)
+    }
+    if kind == blood_dsp_ui.canvas.KEY_DELETE || kind == blood_dsp_ui.canvas.KEY_BACKSPACE {
+        let did = ui.remove_picked(store, mut session)
+        return (did, did)
+    }
+    if kind == blood_dsp_ui.canvas.KEY_TAB {
+        let order = ordered(store, session.kept)
+        if order.n == 0u64 { return (false, false) }
+        let i = 0u64
+        while i < order.n && order.b[i] != ui.sel { i = i + 1u64 }
+        let next = if i >= order.n { 0u64 } else if shift { (i + order.n - 1u64) % order.n } else { (i + 1u64) % order.n }
+        ui.select(order.b[next])
+        return (true, false)
+    }
+    let arrow = kind >= blood_dsp_ui.canvas.KEY_UP && kind <= blood_dsp_ui.canvas.KEY_RIGHT
+    if arrow && ui.sel < NONE {
+        if ui.open && ui.wheel_id != blood_eq.params.COUNT { let _ = ui.close(store, mut session, "Wheel") }
+        ui.begin(store, session)
+        ui.wheel = 30u32
+        ui.wheel_id = blood_eq.params.COUNT
+        let k = if shift { 0.1 } else { 1.0 }
+        let b = 0u32
+        while b < 24u32 {
+            if ui.picked[b.to_u64()] {
+                let v = view_of(store, session.kept, b)
+                if kind == blood_dsp_ui.canvas.KEY_LEFT { ui.put(store, blood_eq.params.id_of(b, blood_eq.params.FREQ), v.pos - 0.0036 * k) }
+                if kind == blood_dsp_ui.canvas.KEY_RIGHT { ui.put(store, blood_eq.params.id_of(b, blood_eq.params.FREQ), v.pos + 0.0036 * k) }
+                if kind == blood_dsp_ui.canvas.KEY_UP && blood_eq.design.has_gain(v.shape) { ui.put(store, blood_eq.params.id_of(b, blood_eq.params.GAIN), v.gain + 0.5 * k) }
+                if kind == blood_dsp_ui.canvas.KEY_DOWN && blood_eq.design.has_gain(v.shape) { ui.put(store, blood_eq.params.id_of(b, blood_eq.params.GAIN), v.gain - 0.5 * k) }
+            }
+            b = b + 1u32
+        }
+        return (true, false)
+    }
+    (false, false)
+}
+
+/// The bands on the graph in order of frequency.
+@derive(Copy)
+pub struct Order { pub n: u64, pub b: [u32; 24] }
+
+pub fn ordered(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, kept: u32) -> Order {
+    let o = Order { n: 0u64, b: [0u32; 24] }
+    let pos: [f64; 24] = [0.0; 24]
+    let b = 0u32
+    while b < 24u32 {
+        let v = view_of(store, kept, b)
+        if v.shown {
+            let i = o.n
+            while i > 0u64 && pos[i - 1u64] > v.pos {
+                pos[i] = pos[i - 1u64]
+                o.b[i] = o.b[i - 1u64]
+                i = i - 1u64
+            }
+            pos[i] = v.pos
+            o.b[i] = b
+            o.n = o.n + 1u64
+        }
+        b = b + 1u32
+    }
+    o
+}
+
+// ============================================================================
+// Frame
+// ============================================================================
+
+priv fn BloodEqUiState.hit(mut ui: BloodEqUiState, r: blood_dsp_ui.scene.Rect, kind: u32, id: u32) -> bool {
+    ui.hits.push(Hit { r, kind, id })
+    ui.hover.kind == kind && ui.hover.id == id
+}
+
+/// Draws one frame. Returns true while something moves by itself.
+pub fn BloodEqUiState.build(
+    mut ui: BloodEqUiState,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    mut session: blood_eq.session.Session,
+    an: blood_eq.analyzer.Analyzer,
+    live: blood_eq.engine.Live,
+    st: u64,
+    running: bool,
+    sr: f64,
+) -> bool {
+    if ui.wheel > 0u32 {
+        ui.wheel = ui.wheel - 1u32
+        if ui.wheel == 0u32 { let _ = ui.close(store, mut session, "Wheel") }
+    }
+    ui.drop_hidden(store, session)
+    ui.set_rate(sr)
+    ui.blink = (ui.blink + 1u32) % 60u32
+    let views: [View; 24] = [view_of(store, 0u32, 0u32); 24]
+    let b = 0u32
+    while b < 24u32 { views[b.to_u64()] = view_of(store, session.kept, b); b = b + 1u32 }
+    let scale = scale_of(store)
+
+    ui.canvas.clear(GUI_W, GUI_H)
+    ui.hits.clear()
+    ui.canvas.fill_rrect(blood_eq.draw.rect(0.0f32, 0.0f32, 1280.0f32, 780.0f32), blood_eq.draw.graph_bg(), 0.0f32)
+    ui.draw_graph(store, session, an, live, views, scale, running)
+    ui.draw_rail(store, session, views)
+    ui.draw_strip(store, session, live, views, st, running)
+    ui.draw_header(store, session)
+    let over = if ui.drag.kind != AT_NOTHING { ui.drag.kind } else { ui.hover.kind }
+    ui.canvas.cursor = if over == AT_VALUE { blood_dsp_ui.canvas.CURSOR_UP_DOWN } else if over == AT_TIP { blood_dsp_ui.canvas.CURSOR_UP_DOWN }
+        else if over == AT_NOTHING || over == AT_GRAPH { blood_dsp_ui.canvas.CURSOR_ARROW } else { blood_dsp_ui.canvas.CURSOR_HAND }
+    ui.wheel > 0u32 || ui.field_id < blood_eq.params.COUNT || ui.meter[0] > -60.0f32 || ui.meter[1] > -60.0f32
+}
+
+priv fn BloodEqUiState.set_rate(mut ui: BloodEqUiState, sr: f64) {
+    if ui.sr == sr { return }
+    ui.sr = sr
+    let i = 0u64
+    while i < COLS {
+        let hz = blood_eq.params.freq_at(i.to_f64() / 640.0)
+        ui.phi[i] = blood_eq.design.phi_of(if hz > sr * 0.5 { sr * 0.5 } else { hz }, sr)
+        i = i + 1u64
+    }
+    ui.key = Vec.filled<[f64; 6]>(24u64, [-999.0; 6])
+}
+
+/// Refreshes band `b`'s curve in dB when what it depends on has changed.
+priv fn BloodEqUiState.measure(mut ui: BloodEqUiState, b: u64, v: View, gain: f64) {
+    let k = [v.shape.to_f64(), v.pos, gain, v.qpos, v.slope.to_f64(), 1.0]
+    let old = ui.key[b]
+    if old[0] == k[0] && old[1] == k[1] && old[2] == k[2] && old[3] == k[3] && old[4] == k[4] && old[5] == k[5] { return }
+    ui.key[b] = k
+    let d = blood_eq.design.design(v.shape, blood_eq.params.freq_at(v.pos), gain, blood_eq.params.q_at(v.qpos), v.slope, ui.sr)
+    let i = 0u64
+    while i < COLS {
+        ui.curve[b][i] = blood_eq.design.power_db(d.power_at(ui.phi[i])).to_f32()
+        i = i + 1u64
+    }
+}
+
+priv fn spectrum_y(db: f32) -> f32 { 70.0f32 - db * 5.6f32 }
+
+priv fn BloodEqUiState.draw_graph(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session,
+    an: blood_eq.analyzer.Analyzer, live: blood_eq.engine.Live, views: [View; 24], scale: f64, running: bool,
+) {
+    let top = blood_eq.geometry.GRAPH_TOP
+    let end = blood_eq.geometry.GRAPH_END
+    let zero = blood_eq.geometry.ZERO_Y
+    ui.canvas.save()
+    ui.canvas.clip_rrect(blood_eq.draw.rect(0.0f32, top, 1280.0f32, end - top), 0.0f32)
+
+    // Spectra: input as a fill, output and side-chain as lines.
+    if session.show[0] {
+        let col = blood_eq.draw.hex(0x24272Cu32)
+        let i = 0u64
+        while i < 640u64 {
+            let y = spectrum_y(spectrum_at(an.db[0], i))
+            if y < end { ui.canvas.fill_rrect(blood_eq.draw.rect((i * 2u64).to_f32(), y, 2.0f32, end - y), col, 0.0f32) }
+            i = i + 1u64
+        }
+    }
+
+    // Grid.
+    let minor = blood_eq.draw.hex_alpha(0xFFFFFFu32, 7u8)
+    let major = blood_eq.draw.hex_alpha(0xFFFFFFu32, 17u8)
+    let decade: f64 = 10.0
+    while decade <= 10000.0 {
+        let m = 1u32
+        while m < 10u32 {
+            let hz = decade * m.to_f64()
+            if hz > 10.0 && hz < 30000.0 {
+                let big = m == 1u32 || m == 2u32 || m == 5u32
+                let x = std.f32.round(blood_eq.geometry.x_of(blood_eq.params.freq_pos(hz))) + 0.5f32
+                ui.canvas.line(x, top, x, end, if big { major } else { minor }, 1.0f32)
+            }
+            m = m + 1u32
+        }
+        decade = decade * 10.0
+    }
+    let step = blood_eq.geometry.range_db(session.range) * 0.5
+    let g = -2i32
+    while g <= 2i32 {
+        let y = std.f32.round(blood_eq.geometry.y_of(g.to_f64() * step, session.range)) + 0.5f32
+        ui.canvas.line(0.0f32, y, 1280.0f32, y, if g == 0i32 { blood_eq.draw.hex(0x454A53u32) } else { minor }, 1.0f32)
+        g = g + 1i32
+    }
+
+    if session.show[1] { ui.draw_spectrum(an.db[1], blood_eq.draw.hex(0x7C828Cu32), end) }
+    if session.show[2] { ui.draw_spectrum(an.db[2], blood_eq.draw.hex(0x8A7440u32), end) }
+
+    // Band curves, with the dynamics as they are now.
+    let n = 0u64
+    let cols = 0u64
+    let b = 0u64
+    while b < 24u64 {
+        if views[b].shown {
+            n = n + 1u64
+            let gain = views[b].gain
+            if running && views[b].dyn_on { gain = gain + std.f64.round(live.move_db[b].to_f64() * 50.0) * 0.02 }
+            ui.measure(b, views[b], if blood_eq.design.has_gain(views[b].shape) { gain * scale } else { 0.0 })
+            if views[b].on {
+                let i = 0u64
+                while i < COLS { if std.f32.abs(ui.curve[b][i]) > 0.06f32 { cols = cols + 1u64 }; i = i + 1u64 }
+            }
+        }
+        b = b + 1u64
+    }
+    // Fills. With many wide bands the columns double in width to stay inside the command budget.
+    let wide = if cols > 8000u64 { 2u64 } else { 1u64 }
+    let a_base = if n > 12u64 { 0.10f32 } else { 0.17f32 }
+    b = 0u64
+    while b < 24u64 {
+        if views[b].on {
+            let col = blood_eq.draw.fade(blood_eq.draw.band_color(b.to_u32()), if b == ui.sel.to_u64() { 0.36f32 } else { a_base })
+            let i = 0u64
+            while i + wide < COLS + 1u64 && i + 1u64 < COLS {
+                let db = 0.5f32 * (ui.curve[b][i] + ui.curve[b][if i + wide < COLS { i + wide } else { COLS - 1u64 }])
+                if std.f32.abs(db) > 0.06f32 {
+                    let y = blood_dsp_core.math.clamp_f32(blood_eq.geometry.y_of(db.to_f64(), session.range), top, end)
+                    let y0 = if y < zero { y } else { zero }
+                    let h = std.f32.abs(y - zero)
+                    let ya = blood_dsp_core.math.clamp_f32(blood_eq.geometry.y_of(ui.curve[b][i].to_f64(), session.range), top, end)
+                    let yb = blood_dsp_core.math.clamp_f32(blood_eq.geometry.y_of(ui.curve[b][if i + 1u64 < COLS { i + 1u64 } else { i }].to_f64(), session.range), top, end)
+                    if wide == 1u64 && std.f32.abs(yb - ya) > 3.0f32 {
+                        // Steep: half-pixel columns, so that the edge is not a staircase.
+                        let q = 0u64
+                        while q < 4u64 {
+                            let yq = ya + (yb - ya) * (q.to_f32() + 0.5f32) * 0.25f32
+                            ui.canvas.fill_rrect(blood_eq.draw.rect((i * 2u64).to_f32() + q.to_f32() * 0.5f32, if yq < zero { yq } else { zero }, 0.5f32, std.f32.abs(yq - zero)), col, 0.0f32)
+                            q = q + 1u64
+                        }
+                    } else { ui.canvas.fill_rrect(blood_eq.draw.rect((i * 2u64).to_f32(), y0, (wide * 2u64).to_f32(), h), col, 0.0f32) }
+                }
+                i = i + wide
+            }
+        }
+        b = b + 1u64
+    }
+
+    // The dashed curve: where the selected band takes the total when it moves all the way.
+    let sel = ui.sel.to_u64()
+    if ui.sel < NONE && views[sel].on && views[sel].dyn_on && std.f64.abs(views[sel].range) > 0.05 {
+        ui.sum(views, views[sel].place, 24u64)
+        let v = views[sel]
+        let d = blood_eq.design.design(v.shape, blood_eq.params.freq_at(v.pos), (v.gain + v.range) * scale, blood_eq.params.q_at(v.qpos), v.slope, ui.sr)
+        let i = 0u64
+        while i < COLS {
+            ui.total[i] = ui.total[i] - ui.curve[sel][i] + blood_eq.design.power_db(d.power_at(ui.phi[i])).to_f32()
+            i = i + 1u64
+        }
+        ui.draw_dashed(session.range, blood_eq.draw.band_color(ui.sel))
+    }
+
+    // The response. Bands on one channel only give that channel a curve of its own.
+    let sides = false
+    let mids = false
+    b = 0u64
+    while b < 24u64 {
+        if views[b].on && (views[b].place == 1u32 || views[b].place == 2u32) { sides = true }
+        if views[b].on && views[b].place >= 3u32 { mids = true }
+        b = b + 1u64
+    }
+    let focus = if ui.sel < NONE && views[sel].on { views[sel].place } else { 0u32 }
+    if focus == 0u32 { focus = if sides { 1u32 } else if mids { 3u32 } else { 0u32 } }
+    let pl = 1u32
+    while pl < 5u32 {
+        if (if pl < 3u32 { sides } else { mids }) && pl != focus {
+            ui.sum(views, pl, 24u64)
+            ui.draw_curve(session.range, blood_eq.draw.hex(0x8A909Au32), 1.5f32)
+            ui.curve_tag(session.range, pl, blood_eq.draw.hex(0xA6ACB6u32))
+        }
+        pl = pl + 1u32
+    }
+    ui.sum(views, focus, 24u64)
+    ui.draw_curve(session.range, blood_eq.draw.white(), 2.0f32)
+    if focus != 0u32 { ui.curve_tag(session.range, focus, blood_eq.draw.white()) }
+
+    // Leader lines and nodes, the selected one last.
+    b = 0u64
+    while b < 24u64 {
+        if views[b].shown && b != sel { ui.draw_node(session, views[b], b.to_u32(), scale, live, running) }
+        b = b + 1u64
+    }
+    if ui.sel < NONE { ui.draw_node(session, views[sel], ui.sel, scale, live, running) }
+    if ui.hover.kind == AT_CURVE && ui.drag.kind == AT_NOTHING {
+        let c = (ui.mx * 0.5f32).to_u64()
+        let y = blood_eq.geometry.y_of(ui.total[if c < COLS { c } else { 0u64 }].to_f64(), session.range)
+        ui.canvas.fill_circle(ui.mx, y, 5.0f32, blood_eq.draw.graph_bg())
+        ui.canvas.stroke_circle(ui.mx, y, 5.0f32, blood_eq.draw.white(), 1.5f32)
+    }
+    ui.canvas.restore()
+
+    // Scales.
+    ui.freq_label("20", 20.0); ui.freq_label("50", 50.0); ui.freq_label("100", 100.0); ui.freq_label("200", 200.0)
+    ui.freq_label("500", 500.0); ui.freq_label("1k", 1000.0); ui.freq_label("2k", 2000.0); ui.freq_label("5k", 5000.0)
+    ui.freq_label("10k", 10000.0); ui.freq_label("20k", 20000.0)
+    g = -2i32
+    while g <= 2i32 {
+        let db = g.to_f64() * step
+        let y = blood_eq.geometry.y_of(db, session.range) - 9.0f32
+        let s = blood_dsp_params.format.fmt_fixed(db, if step == 1.5 && g % 2i32 != 0i32 { 1u8 } else { 0u8 }, db > 0.0)
+        blood_eq.draw.t(mut ui.canvas, 1270.0f32, y, blood_eq.draw.nice("${s} dB"), 11.5f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.RIGHT)
+        g = g + 1i32
+    }
+    let msg = if n == 0u64 { "Double-click the graph or drag the line to add a band" }
+        else if n == 24u64 { "All 24 bands are in use" } else { "${std.text.show(n)} of 24 bands" }
+    if n == 0u64 {
+        blood_eq.draw.t(mut ui.canvas, 640.0f32, 352.0f32, msg, 14.0f32, blood_eq.draw.soft(), blood_eq.draw.SANS, blood_eq.draw.CENTER)
+    } else {
+        blood_eq.draw.t(mut ui.canvas, 12.0f32, end - 13.0f32, msg, 11.5f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    }
+    let over = if ui.drag.kind == AT_NODE || ui.drag.kind == AT_TIP { Spot { kind: ui.drag.kind, id: ui.drag.id } } else if ui.drag.kind == AT_NOTHING { ui.hover } else { Spot { kind: AT_NOTHING, id: 0u32 } }
+    if over.kind == AT_NODE || over.kind == AT_TIP { ui.draw_readout(store, session, views[over.id.to_u64()], over.id, scale) }
+}
+
+priv fn BloodEqUiState.freq_label(mut ui: BloodEqUiState, s: str, hz: f64) {
+    blood_eq.draw.t(mut ui.canvas, blood_eq.geometry.x_of(blood_eq.params.freq_pos(hz)) + 6.0f32, 56.0f32, s, 11.5f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+}
+
+/// A spectrum's level in the middle of 2-pixel column `i`.
+priv fn spectrum_at(db: Vec<f32>, i: u64) -> f32 {
+    let p = (i.to_f32() + 0.5f32) * 299.0f32 / 640.0f32
+    let k = p.to_u64()
+    let t = p - k.to_f32()
+    db[k] + t * (db[if k + 1u64 < 300u64 { k + 1u64 } else { k }] - db[k])
+}
+
+priv fn BloodEqUiState.draw_spectrum(mut ui: BloodEqUiState, db: Vec<f32>, col: blood_dsp_ui.scene.Color, end: f32) {
+    let w = 1280.0f32 / 299.0f32
+    let i = 0u64
+    while i + 1u64 < 300u64 {
+        let y0 = spectrum_y(db[i])
+        let y1 = spectrum_y(db[i + 1u64])
+        if y0 < end || y1 < end { ui.canvas.line_round(i.to_f32() * w, y0, (i + 1u64).to_f32() * w, y1, col, 1.1f32) }
+        i = i + 1u64
+    }
+}
+
+/// The response in dB for one channel: the stereo bands plus the ones placed on `place`.
+priv fn BloodEqUiState.sum(mut ui: BloodEqUiState, views: [View; 24], place: u32, skip: u64) {
+    let i = 0u64
+    while i < COLS { ui.total[i] = 0.0f32; i = i + 1u64 }
+    let b = 0u64
+    while b < 24u64 {
+        if views[b].on && b != skip && (views[b].place == 0u32 || views[b].place == place) {
+            i = 0u64
+            while i < COLS { ui.total[i] = ui.total[i] + ui.curve[b][i]; i = i + 1u64 }
+        }
+        b = b + 1u64
+    }
+}
+
+priv fn BloodEqUiState.draw_curve(mut ui: BloodEqUiState, range: u32, col: blood_dsp_ui.scene.Color, w: f32) {
+    let end = blood_eq.geometry.GRAPH_END + 4.0f32
+    let top = blood_eq.geometry.GRAPH_TOP - 4.0f32
+    let y0 = blood_eq.geometry.y_of(ui.total[0].to_f64(), range)
+    let i = 1u64
+    while i < COLS {
+        let y1 = blood_eq.geometry.y_of(ui.total[i].to_f64(), range)
+        if !((y0 > end && y1 > end) || (y0 < top && y1 < top)) {
+            ui.canvas.line_round(((i - 1u64) * 2u64).to_f32(), blood_dsp_core.math.clamp_f32(y0, -2000.0f32, 2000.0f32), (i * 2u64).to_f32(), blood_dsp_core.math.clamp_f32(y1, -2000.0f32, 2000.0f32), col, w)
+        }
+        y0 = y1
+        i = i + 1u64
+    }
+}
+
+priv fn BloodEqUiState.curve_tag(mut ui: BloodEqUiState, range: u32, place: u32, col: blood_dsp_ui.scene.Color) {
+    let y = blood_dsp_core.math.clamp_f32(blood_eq.geometry.y_of(ui.total[595].to_f64(), range) - 11.0f32, 84.0f32, 580.0f32)
+    blood_eq.draw.t(mut ui.canvas, 1190.0f32, y, blood_eq.params.place_name(place), 11.5f32, col, blood_eq.draw.MEDIUM, blood_eq.draw.CENTER)
+}
+
+/// The total as dashes of even length along the line.
+priv fn BloodEqUiState.draw_dashed(mut ui: BloodEqUiState, range: u32, col: blood_dsp_ui.scene.Color) {
+    let run: f32 = 0.0f32
+    let y0 = blood_eq.geometry.y_of(ui.total[0].to_f64(), range)
+    let i = 1u64
+    while i < COLS {
+        let y1 = blood_eq.geometry.y_of(ui.total[i].to_f64(), range)
+        let x0 = ((i - 1u64) * 2u64).to_f32()
+        if (y0 > 40.0f32 || y1 > 40.0f32) && (y0 < 600.0f32 || y1 < 600.0f32) {
+            let len = std.f32.sqrt(4.0f32 + (y1 - y0) * (y1 - y0))
+            let at = 0.0f32
+            while at < len {
+                let phase = run - std.f32.floor(run / 9.0f32) * 9.0f32
+                let on = phase < 5.0f32
+                let left = (if on { 5.0f32 } else { 9.0f32 }) - phase + 0.001f32
+                let next = if at + left < len { at + left } else { len }
+                if on {
+                    let p = at / len
+                    let q = next / len
+                    ui.canvas.line(x0 + 2.0f32 * p, y0 + (y1 - y0) * p, x0 + 2.0f32 * q, y0 + (y1 - y0) * q, col, 1.5f32)
+                }
+                run = run + (next - at)
+                at = next
+            }
+        }
+        y0 = y1
+        i = i + 1u64
+    }
+}
+
+priv fn BloodEqUiState.draw_node(
+    mut ui: BloodEqUiState, session: blood_eq.session.Session, v: View, b: u32, scale: f64, live: blood_eq.engine.Live, running: bool,
+) {
+    let (x, y) = node_at(v, scale, session.range)
+    let col = if v.on { blood_eq.draw.band_color(b) } else { blood_eq.draw.hex(0x6B717Bu32) }
+    let hover = ui.hover.kind == AT_NODE && ui.hover.id == b
+    ui.canvas.line_dashed(x, y + 11.0f32, x, blood_eq.geometry.GRAPH_END, blood_eq.draw.fade(col, 0.5f32), 1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    if b == ui.sel && v.on && v.dyn_on && std.f64.abs(v.range) > 0.05 {
+        // The range arrow, and a mark at the gain in use.
+        let ty = tip_y(v, scale, session.range)
+        let s = if ty > y { 1.0f32 } else { -1.0f32 }
+        let wide = if ui.hover.kind == AT_TIP || ui.drag.kind == AT_TIP { 2.5f32 } else { 1.5f32 }
+        ui.canvas.line(x, y, x, ty, col, 1.5f32)
+        ui.canvas.line_round(x - 4.0f32, ty - 4.0f32 * s, x, ty, col, wide)
+        ui.canvas.line_round(x + 4.0f32, ty - 4.0f32 * s, x, ty, col, wide)
+        if running {
+            let my = blood_dsp_core.math.clamp_f32(blood_eq.geometry.y_of((v.gain + live.move_db[b.to_u64()].to_f64()) * scale, session.range), 46.0f32, 594.0f32)
+            ui.canvas.line(x - 6.0f32, my, x + 6.0f32, my, blood_eq.draw.white(), 2.0f32)
+        }
+    }
+    let r = if hover { 10.0f32 } else { 9.0f32 }
+    if ui.picked[b.to_u64()] { ui.canvas.stroke_circle(x, y, 13.5f32, blood_eq.draw.fade(col, if b == ui.sel { 0.7f32 } else { 0.45f32 }), 2.0f32) }
+    ui.canvas.fill_circle(x, y, r + 1.5f32, blood_eq.draw.graph_bg())
+    ui.canvas.fill_circle(x, y, r, col)
+    blood_eq.draw.t(mut ui.canvas, x, y + 0.5f32, std.text.show(b + 1u32), if b < 9u32 { 11.5f32 } else { 10.5f32 }, blood_eq.draw.on_color(), blood_eq.draw.SEMI, blood_eq.draw.CENTER)
+}
+
+priv fn BloodEqUiState.draw_readout(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, v: View, b: u32, scale: f64) {
+    let (x, y) = node_at(v, scale, session.range)
+    let id = blood_eq.params.id_of(b, 0u32)
+    let title = "${blood_eq.params.shape_name(v.shape)}${if v.on { "" } else { ", off" }}"
+    let a = blood_eq.params.text_of(id + blood_eq.params.FREQ, v.pos)
+    let c = if blood_eq.design.has_gain(v.shape) { blood_eq.params.text_of(id + blood_eq.params.GAIN, v.gain) } else if blood_eq.design.has_slope(v.shape) { blood_eq.params.step_name(.Slope, v.slope) } else { "" }
+    let q = "Q ${blood_eq.params.text_of(id + blood_eq.params.Q, v.qpos)}"
+    let line = if c.len() > 0u64 { "${a}   ${c}   ${q}" } else { "${a}   ${q}" }
+    if v.dyn_on { line = "${line}   Range ${blood_eq.params.text_of(id + blood_eq.params.RANGE, v.range)}" }
+    line = blood_eq.draw.nice(line)
+    let w = blood_eq.draw.width(line, 12.5f32, blood_eq.draw.MEDIUM) + 22.0f32
+    let bx = blood_dsp_core.math.clamp_f32(x - w * 0.5f32, 8.0f32, 1272.0f32 - w)
+    let by = if y > 130.0f32 { y - 64.0f32 } else { y + 20.0f32 }
+    let r = blood_eq.draw.rect(std.f32.round(bx), std.f32.round(by), w, 44.0f32)
+    ui.canvas.fill_rrect(r, blood_eq.draw.hex_alpha(0x23262Bu32, 245u8), 6.0f32)
+    ui.canvas.stroke_rrect(r.inset(0.5f32), blood_eq.draw.outline(), 5.5f32, 1.0f32)
+    blood_eq.draw.t(mut ui.canvas, r.x + 11.0f32, r.y + 14.0f32, title, 11.5f32, blood_eq.draw.soft(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    blood_eq.draw.t(mut ui.canvas, r.x + 11.0f32, r.y + 30.0f32, line, 12.5f32, blood_eq.draw.white(), blood_eq.draw.MEDIUM, blood_eq.draw.LEFT)
+}
+
+// ============================================================================
+// Rail
+// ============================================================================
+
+/// "2.40k" or "320": a frequency short enough for a chip.
+pub fn short_hz(hz: f64) -> str {
+    if hz >= 999.5 {
+        let k = hz / 1000.0
+        return "${blood_dsp_params.format.fmt_fixed(k, if k >= 9.95 { 1u8 } else { 2u8 }, false)}k"
+    }
+    blood_dsp_params.format.fmt_fixed(hz, if hz >= 99.95 { 0u8 } else { 1u8 }, false)
+}
+
+priv fn BloodEqUiState.draw_rail(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, views: [View; 24]) {
+    let o = ordered(store, session.kept)
+    let at: [f32; 24] = [0.0f32; 24]
+    let i = 0u64
+    while i < o.n { at[i] = blood_eq.geometry.x_of(views[o.b[i].to_u64()].pos); i = i + 1u64 }
+    let rail = blood_eq.geometry.rail(at, o.n)
+    i = 0u64
+    while i < o.n {
+        let b = o.b[i]
+        let v = views[b.to_u64()]
+        let id = blood_eq.params.id_of(b, 0u32)
+        let col = if v.on { blood_eq.draw.band_color(b) } else { blood_eq.draw.hex(0x6B717Bu32) }
+        let r = blood_eq.draw.rect(rail.x[i], blood_eq.geometry.RAIL_Y, rail.w, blood_eq.geometry.RAIL_H)
+        let hover = ui.hit(r, AT_TAB, b)
+        let on_node = ui.hover.kind == AT_NODE && ui.hover.id == b
+        let sel = ui.picked[b.to_u64()]
+        ui.canvas.fill_rrect(r, if sel { blood_eq.draw.hex(0x2A2D33u32) } else if hover || on_node { blood_eq.draw.hex(0x262A2Fu32) } else { blood_eq.draw.panel() }, 6.0f32)
+        ui.canvas.stroke_rrect(r.inset(0.5f32), if sel { blood_eq.draw.fade(col, if b == ui.sel { 1.0f32 } else { 0.6f32 }) } else { blood_eq.draw.edge() }, 5.5f32, 1.0f32)
+        // The leader comes down to the top edge of the tab, from the node above it.
+        let (nx, _) = (blood_dsp_core.math.clamp_f32(at[i], 10.0f32, 1270.0f32), 0.0f32)
+        ui.canvas.line(nx, blood_eq.geometry.GRAPH_END, blood_dsp_core.math.clamp_f32(nx, r.x + 6.0f32, r.x + r.w - 6.0f32), blood_eq.geometry.RAIL_Y, blood_eq.draw.fade(col, 0.6f32), 1.0f32)
+        let freq = blood_eq.params.text_of(id + blood_eq.params.FREQ, v.pos)
+        let low = if blood_eq.design.has_gain(v.shape) { blood_eq.params.text_of(id + blood_eq.params.GAIN, v.gain) }
+            else if blood_eq.design.has_slope(v.shape) { blood_eq.params.step_name(.Slope, v.slope) } else { "Q ${blood_eq.params.text_of(id + blood_eq.params.Q, v.qpos)}" }
+        let ink = if v.on { blood_eq.draw.white() } else { blood_eq.draw.label() }
+        if rail.compact {
+            let cx = r.x + r.w * 0.5f32
+            ui.canvas.fill_circle(cx, r.y + 17.0f32, 9.0f32, col)
+            blood_eq.draw.t(mut ui.canvas, cx, r.y + 17.5f32, std.text.show(b + 1u32), 11.0f32, blood_eq.draw.on_color(), blood_eq.draw.SEMI, blood_eq.draw.CENTER)
+            blood_eq.draw.t(mut ui.canvas, cx, r.y + 39.0f32, short_hz(blood_eq.params.freq_at(v.pos)), 13.0f32, ink, blood_eq.draw.SEMI, blood_eq.draw.CENTER)
+            let short = if blood_eq.design.has_gain(v.shape) { blood_dsp_params.format.fmt_fixed(std.f64.round(v.gain * 10.0) * 0.1 + 0.0, 1u8, v.gain >= 0.05) }
+                else if blood_eq.design.has_slope(v.shape) { "${std.text.show(blood_eq.params.slope_db(v.slope))}/oct" } else { "Q ${blood_eq.params.text_of(id + blood_eq.params.Q, v.qpos)}" }
+            blood_eq.draw.t(mut ui.canvas, cx, r.y + 57.0f32, blood_eq.draw.nice(short), 11.5f32, blood_eq.draw.soft(), blood_eq.draw.SANS, blood_eq.draw.CENTER)
+        } else {
+            ui.canvas.fill_circle(r.x + 16.0f32, r.y + 17.0f32, 4.5f32, col)
+            blood_eq.draw.t(mut ui.canvas, r.x + 27.0f32, r.y + 17.0f32, blood_eq.params.shape_name(v.shape), 12.0f32, blood_eq.draw.soft(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+            blood_eq.draw.shape_icon(mut ui.canvas, r.x + 97.0f32, r.y + 17.0f32, v.shape, blood_eq.draw.soft())
+            ui.tab_value(store, id + blood_eq.params.FREQ, r.x + 11.0f32, r.y + 38.0f32, freq, 15.5f32, ink, blood_eq.draw.SEMI)
+            let row = if blood_eq.design.has_gain(v.shape) { blood_eq.params.GAIN } else if blood_eq.design.has_slope(v.shape) { blood_eq.params.SLOPE } else { blood_eq.params.Q }
+            ui.tab_value(store, id + row, r.x + 11.0f32, r.y + 57.0f32, low, 12.5f32, if v.on { blood_eq.draw.text() } else { blood_eq.draw.label() }, blood_eq.draw.SANS)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn BloodEqUiState.tab_value(
+    mut ui: BloodEqUiState, _store: std.sync.Shared<blood_dsp_params.store.ParamStore>, id: u32, x: f32, cy: f32, s: str, size: f32, col: blood_dsp_ui.scene.Color, font: u32,
+) {
+    let w = blood_eq.draw.width(s, size, font)
+    let r = blood_eq.draw.rect(x - 4.0f32, cy - 9.5f32, w + 8.0f32, 19.0f32)
+    let hover = ui.hit(r, AT_VALUE, id)
+    // The strip shows the same value with a field of its own; one field is enough.
+    if hover { ui.canvas.fill_rrect(r, blood_eq.draw.hex(0x353A42u32), 4.0f32) }
+    if ui.field_id == id && ui.field_home(id) == 1u32 { ui.draw_field(blood_eq.draw.rect(x - 5.0f32, cy - 11.0f32, 96.0f32, 22.0f32)) }
+    else { blood_eq.draw.t(mut ui.canvas, x, cy, blood_eq.draw.nice(s), size, col, font, blood_eq.draw.LEFT) }
+}
+
+/// Where a typed value is edited: 0 in the strip, 1 in the rail. The strip has room for every
+/// value of the selected band, and pressing a tab's value selects its band.
+priv fn BloodEqUiState.field_home(ui: BloodEqUiState, id: u32) -> u32 {
+    if blood_eq.params.band_of(id) == ui.sel { 0u32 } else { 1u32 }
+}
+
+priv fn BloodEqUiState.draw_field(mut ui: BloodEqUiState, r: blood_dsp_ui.scene.Rect) {
+    let line = if ui.field_bad { blood_eq.draw.hot() } else { blood_eq.draw.white() }
+    let th = blood_dsp_ui.scene.ThemePalette.for_kind(.DefaultDark)
+    th.surface = blood_eq.draw.hex(0x121417u32)
+    th.focus_ring = line
+    th.text = blood_eq.draw.white()
+    th.accent_secondary = blood_eq.draw.hex(0x5B9DFFu32)
+    blood_dsp_ui.widgets.draw_text_field(mut ui.canvas, r, ui.field, "", 14.0f32, blood_eq.draw.MEDIUM, th, ui.blink < 36u32)
+}
+
+// ============================================================================
+// Strip
+// ============================================================================
+
+/// A label and its value, which can be dragged, turned and typed. Returns the x after it.
+priv fn BloodEqUiState.value(mut ui: BloodEqUiState, name: str, id: u32, x: f32, cy: f32, s: str, col: blood_dsp_ui.scene.Color, room: f32) -> f32 {
+    let lw = if name.len() > 0u64 { blood_eq.draw.width(name, 12.0f32, blood_eq.draw.SANS) + 8.0f32 } else { 0.0f32 }
+    if lw > 0.0f32 { blood_eq.draw.t(mut ui.canvas, x, cy, name, 12.0f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT) }
+    let vx = x + lw
+    let shown = blood_eq.draw.nice(s)
+    let r = blood_eq.draw.rect(vx - 5.0f32, cy - 12.0f32, room + 8.0f32, 24.0f32)
+    let hover = ui.hit(r, AT_VALUE, id)
+    if ui.field_id == id {
+        ui.draw_field(r)
+    } else {
+        if hover || (ui.drag.kind == AT_VALUE && ui.drag.id == id) { ui.canvas.fill_rrect(r, blood_eq.draw.hex(0x2F333Au32), 5.0f32) }
+        blood_eq.draw.t(mut ui.canvas, vx, cy, shown, 14.0f32, col, blood_eq.draw.SEMI, blood_eq.draw.LEFT)
+    }
+    vx + room + 14.0f32
+}
+
+priv fn BloodEqUiState.button(mut ui: BloodEqUiState, x: f32, cy: f32, w: f32, h: f32, s: str, kind: u32, id: u32, on: bool, col: blood_dsp_ui.scene.Color) -> f32 {
+    let r = blood_eq.draw.rect(x, cy - h * 0.5f32, w, h)
+    let hover = ui.hit(r, kind, id)
+    blood_eq.draw.pill(mut ui.canvas, r, on, hover, col)
+    blood_eq.draw.t(mut ui.canvas, x + w * 0.5f32, cy, s, if h > 24.0f32 { 13.0f32 } else { 12.0f32 }, if on { blood_eq.draw.on_color() } else { blood_eq.draw.text() }, if on { blood_eq.draw.SEMI } else { blood_eq.draw.SANS }, blood_eq.draw.CENTER)
+    x + w
+}
+
+priv fn BloodEqUiState.draw_strip(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, live: blood_eq.engine.Live, views: [View; 24], st: u64, running: bool,
+) {
+    let top = blood_eq.geometry.STRIP_Y
+    ui.canvas.fill_rrect(blood_eq.draw.rect(0.0f32, top, 1280.0f32, 96.0f32), blood_eq.draw.panel(), 0.0f32)
+    ui.canvas.fill_rrect(blood_eq.draw.rect(0.0f32, top, 1280.0f32, 1.0f32), blood_eq.draw.edge(), 0.0f32)
+    let y1 = 710.0f32
+    let y2 = 749.0f32
+    if ui.sel < NONE {
+        ui.draw_band_rows(store, session, live, views[ui.sel.to_u64()], running, y1, y2)
+    } else {
+        let any = false
+        let b = 0u64
+        while b < 24u64 { if views[b].shown { any = true }; b = b + 1u64 }
+        blood_eq.draw.t(mut ui.canvas, 16.0f32, y1, if any { "No band selected" } else { "No bands yet" }, 14.0f32, blood_eq.draw.white(), blood_eq.draw.SEMI, blood_eq.draw.LEFT)
+        blood_eq.draw.t(mut ui.canvas, 140.0f32, y1, "Double-click the graph to add a band, or drag the curve to pull out a bell.", 13.0f32, blood_eq.draw.text(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+        blood_eq.draw.t(mut ui.canvas, 16.0f32, y2, "Drag a node for frequency and gain. Wheel: Q.  Shift: fine.  Alt: one direction.  Double-click a value to type it.", 12.5f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    }
+
+    // The output section is always there.
+    let out = blood_eq.params.OUTPUT
+    let gs = blood_eq.params.GAIN_SCALE
+    ui.canvas.fill_rrect(blood_eq.draw.rect(800.0f32, y2 - 9.0f32, 1.0f32, 18.0f32), blood_eq.draw.outline(), 0.0f32)
+    let _ = ui.value("Gain scale", gs, 815.0f32, y2, blood_eq.params.text_of(gs, plain_of(store, gs)), blood_eq.draw.white(), 48.0f32)
+    let auto_on = plain_of(store, blood_eq.params.AUTO_GAIN) >= 0.5
+    let _ = ui.button(946.0f32, y2, 76.0f32, 26.0f32, "Auto gain", AT_SWITCH, blood_eq.params.AUTO_GAIN, auto_on, blood_eq.draw.text())
+    let _ = ui.value("Output", out, 1034.0f32, y2, blood_eq.params.text_of(out, plain_of(store, out)), blood_eq.draw.white(), 58.0f32)
+    let (pl, pr) = blood_eq.status_peaks(st)
+    let want: [f32; 2] = [pl.to_f32(), pr.to_f32()]
+    let i = 0u64
+    while i < 2u64 {
+        let w = if running { want[i] } else { -60.0f32 }
+        ui.meter[i] = if w > ui.meter[i] { w } else { ui.meter[i] + 0.16f32 * (w - ui.meter[i]) }
+        if ui.meter[i] < -59.7f32 { ui.meter[i] = -60.0f32 }
+        let y = y2 - 8.0f32 + 9.0f32 * i.to_f32()
+        ui.canvas.fill_rrect(blood_eq.draw.rect(1152.0f32, y, 112.0f32, 6.0f32), blood_eq.draw.hex(0x0F1114u32), 2.0f32)
+        // 60 dB over 102 pixels, then 6 dB of overload in another colour.
+        let px = (ui.meter[i] + 60.0f32) * 1.697f32
+        if px > 0.5f32 { ui.canvas.fill_rrect(blood_eq.draw.rect(1152.0f32, y, if px < 102.0f32 { px } else { 102.0f32 }, 6.0f32), blood_eq.draw.good(), 2.0f32) }
+        if px > 102.0f32 { ui.canvas.fill_rrect(blood_eq.draw.rect(1254.0f32, y, px - 102.0f32, 6.0f32), blood_eq.draw.hot(), 2.0f32) }
+        i = i + 1u64
+    }
+}
+
+priv fn BloodEqUiState.draw_band_rows(
+    mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session, live: blood_eq.engine.Live, v: View, running: bool, y1: f32, y2: f32,
+) {
+    let b = ui.sel
+    let id = blood_eq.params.id_of(b, 0u32)
+    let col = if v.on { blood_eq.draw.band_color(b) } else { blood_eq.draw.hex(0x8D939Du32) }
+    let white = blood_eq.draw.white()
+    ui.canvas.fill_circle(29.0f32, y1, 13.0f32, col)
+    blood_eq.draw.t(mut ui.canvas, 29.0f32, y1 + 0.5f32, std.text.show(b + 1u32), 14.0f32, blood_eq.draw.on_color(), blood_eq.draw.SEMI, blood_eq.draw.CENTER)
+
+    let s = 0u32
+    while s < 8u32 {
+        let r = blood_eq.draw.rect(54.0f32 + s.to_f32() * 45.0f32, y1 - 14.0f32, 41.0f32, 28.0f32)
+        let on = s == v.shape
+        let hover = ui.hit(r, AT_SHAPE, s)
+        blood_eq.draw.pill(mut ui.canvas, r, on, hover, col)
+        blood_eq.draw.shape_icon(mut ui.canvas, r.x + r.w * 0.5f32, y1, s, if on { blood_eq.draw.on_color() } else { blood_eq.draw.text() })
+        s = s + 1u32
+    }
+
+    let x = 430.0f32
+    x = ui.value("Freq", id + blood_eq.params.FREQ, x, y1, blood_eq.params.text_of(id + blood_eq.params.FREQ, v.pos), white, 62.0f32)
+    if blood_eq.design.has_gain(v.shape) {
+        x = ui.value("Gain", id + blood_eq.params.GAIN, x, y1, blood_eq.params.text_of(id + blood_eq.params.GAIN, v.gain), white, 58.0f32)
+    }
+    if blood_eq.design.has_slope(v.shape) {
+        x = ui.value("Slope", id + blood_eq.params.SLOPE, x, y1, blood_eq.params.step_name(.Slope, v.slope), white, 70.0f32)
+    }
+    if blood_eq.design.has_q(v.shape, v.slope) {
+        x = ui.value("Q", id + blood_eq.params.Q, x, y1, blood_eq.params.text_of(id + blood_eq.params.Q, v.qpos), white, 32.0f32)
+    }
+
+    x = 758.0f32
+    let p = 0u32
+    while p < 5u32 {
+        let w = if p == 0u32 { 62.0f32 } else if p == 2u32 { 54.0f32 } else { 50.0f32 }
+        x = ui.button(x, y1, w, 28.0f32, blood_eq.params.place_name(p), AT_PLACE, p, p == v.place, col) + 4.0f32
+        p = p + 1u32
+    }
+    let _ = ui.button(1058.0f32, y1, 56.0f32, 28.0f32, "Solo", AT_SOLO, 0u32, session.solo == b, blood_eq.draw.hex(0xFFD24Au32))
+    let _ = ui.button(1120.0f32, y1, 74.0f32, 28.0f32, if v.on { "Turn off" } else { "Turn on" }, AT_OFF, 0u32, false, col)
+    let _ = ui.button(1200.0f32, y1, 64.0f32, 28.0f32, "Delete", AT_DELETE, 0u32, false, col)
+
+    if !blood_eq.design.can_move(v.shape) {
+        blood_eq.draw.t(mut ui.canvas, 16.0f32, y2, "Bell and shelf bands can also follow the level: choose one of those shapes to make this band dynamic.", 12.5f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+        return
+    }
+    x = ui.button(16.0f32, y2, 78.0f32, 28.0f32, "Dynamic", AT_SWITCH, id + blood_eq.params.DYN, v.dyn_on, col) + 16.0f32
+    if !v.dyn_on {
+        blood_eq.draw.t(mut ui.canvas, x, y2, "Lets the gain follow the level, by up to the range you set.", 12.5f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+        return
+    }
+    x = ui.value("Range", id + blood_eq.params.RANGE, x, y2, blood_eq.params.text_of(id + blood_eq.params.RANGE, v.range), white, 58.0f32)
+    let thr_auto = plain_of(store, id + blood_eq.params.AUTO_THR) >= 0.5
+    blood_eq.draw.t(mut ui.canvas, x, y2, "Threshold", 12.0f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    x = x + blood_eq.draw.width("Threshold", 12.0f32, blood_eq.draw.SANS) + 8.0f32
+    x = ui.button(x, y2, 42.0f32, 22.0f32, "Auto", AT_SWITCH, id + blood_eq.params.AUTO_THR, thr_auto, blood_eq.draw.text()) + 10.0f32
+    let thr = plain_of(store, id + blood_eq.params.THRESHOLD)
+    // An automatic threshold is shown where it is now; without audio there is nothing to show.
+    let thr_text = if !thr_auto { blood_eq.params.text_of(id + blood_eq.params.THRESHOLD, thr) }
+        else if running { "${blood_dsp_params.format.fmt_fixed(std.f64.round(live.thr_db[b.to_u64()].to_f64()), 0u8, false)} dB" } else { "follows" }
+    x = ui.value("", id + blood_eq.params.THRESHOLD, x, y2, thr_text, if thr_auto { blood_eq.draw.soft() } else { white }, 58.0f32)
+    x = ui.value("Attack", id + blood_eq.params.ATTACK, x, y2, blood_eq.params.text_of(id + blood_eq.params.ATTACK, plain_of(store, id + blood_eq.params.ATTACK)), white, 56.0f32)
+    x = ui.value("Release", id + blood_eq.params.RELEASE, x, y2, blood_eq.params.text_of(id + blood_eq.params.RELEASE, plain_of(store, id + blood_eq.params.RELEASE)), white, 52.0f32)
+    blood_eq.draw.t(mut ui.canvas, x, y2, "Listens to", 12.0f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    x = x + blood_eq.draw.width("Listens to", 12.0f32, blood_eq.draw.SANS) + 8.0f32
+    let r = blood_eq.draw.rect(x - 5.0f32, y2 - 12.0f32, 80.0f32, 24.0f32)
+    if ui.hit(r, AT_DETECTOR, 0u32) { ui.canvas.fill_rrect(r, blood_eq.draw.hex(0x2F333Au32), 5.0f32) }
+    blood_eq.draw.t(mut ui.canvas, x, y2, blood_eq.params.detector_name(plain_of(store, id + blood_eq.params.DETECTOR).to_u32()), 14.0f32, white, blood_eq.draw.SEMI, blood_eq.draw.LEFT)
+}
+
+// ============================================================================
+// Header
+// ============================================================================
+
+/// A header item: plain text, white with a line under it while active. Returns the x after it.
+priv fn BloodEqUiState.item(mut ui: BloodEqUiState, x: f32, s: str, kind: u32, id: u32, on: bool, can: bool) -> f32 {
+    let w = blood_eq.draw.width(s, 13.5f32, if on { blood_eq.draw.MEDIUM } else { blood_eq.draw.SANS })
+    let r = blood_eq.draw.rect(x - 9.0f32, 0.0f32, w + 18.0f32, 44.0f32)
+    let hover = ui.hit(r, kind, id) && can
+    let col = if !can { blood_eq.draw.faint() } else if on || hover { blood_eq.draw.white() } else { blood_eq.draw.soft() }
+    blood_eq.draw.t(mut ui.canvas, x, 22.0f32, s, 13.5f32, col, if on { blood_eq.draw.MEDIUM } else { blood_eq.draw.SANS }, blood_eq.draw.LEFT)
+    if on { ui.canvas.fill_rrect(blood_eq.draw.rect(x - 2.0f32, 42.0f32, w + 4.0f32, 2.0f32), blood_eq.draw.white(), 0.0f32) }
+    x + w + 20.0f32
+}
+
+priv fn BloodEqUiState.rule(mut ui: BloodEqUiState, x: f32) {
+    ui.canvas.fill_rrect(blood_eq.draw.rect(x, 13.0f32, 1.0f32, 18.0f32), blood_eq.draw.outline(), 0.0f32)
+}
+
+priv fn BloodEqUiState.draw_header(mut ui: BloodEqUiState, store: std.sync.Shared<blood_dsp_params.store.ParamStore>, session: blood_eq.session.Session) {
+    ui.canvas.fill_rrect(blood_eq.draw.rect(0.0f32, 0.0f32, 1280.0f32, 44.0f32), blood_eq.draw.panel(), 0.0f32)
+    blood_eq.draw.t(mut ui.canvas, 16.0f32, 22.0f32, "Blood EQ", 16.0f32, blood_eq.draw.white(), blood_eq.draw.SEMI, blood_eq.draw.LEFT)
+    ui.rule(98.0f32)
+
+    let name = if session.edited { "${session.preset} *" } else { session.preset.clone() }
+    let nw = blood_eq.draw.width(name, 13.5f32, blood_eq.draw.MEDIUM)
+    let pr = blood_eq.draw.rect(106.0f32, 8.0f32, nw + 32.0f32, 28.0f32)
+    if ui.hit(pr, AT_PRESET, 0u32) || ui.menu { ui.canvas.fill_rrect(pr, blood_eq.draw.hex(0x2A2E35u32), 5.0f32) }
+    blood_eq.draw.t(mut ui.canvas, 114.0f32, 22.0f32, name, 13.5f32, blood_eq.draw.white(), blood_eq.draw.MEDIUM, blood_eq.draw.LEFT)
+    blood_eq.draw.chevron(mut ui.canvas, 114.0f32 + nw + 12.0f32, 22.5f32, blood_eq.draw.soft())
+
+    let x = 114.0f32 + nw + 42.0f32
+    if x < 360.0f32 { x = 360.0f32 }
+    ui.rule(x - 14.0f32)
+    x = ui.item(x + 4.0f32, "A", AT_BANK, 0u32, session.bank == 0u32, true)
+    x = ui.item(x, "B", AT_BANK, 1u32, session.bank == 1u32, true)
+    x = ui.item(x, if session.bank == 0u32 { "Copy to B" } else { "Copy to A" }, AT_COPY, 0u32, false, true)
+    ui.rule(x - 7.0f32)
+    x = ui.item(x + 8.0f32, "Undo", AT_UNDO, 0u32, false, ui.undo.can_undo() || ui.open)
+    let _ = ui.item(x, "Redo", AT_REDO, 0u32, false, ui.undo.can_redo())
+
+    x = 792.0f32
+    blood_eq.draw.t(mut ui.canvas, x, 22.0f32, "View", 12.0f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    x = x + blood_eq.draw.width("View", 12.0f32, blood_eq.draw.SANS) + 14.0f32
+    x = ui.item(x, "3", AT_RANGE, 0u32, session.range == 0u32, true)
+    x = ui.item(x, "6", AT_RANGE, 1u32, session.range == 1u32, true)
+    x = ui.item(x, "12", AT_RANGE, 2u32, session.range == 2u32, true)
+    x = ui.item(x, "30", AT_RANGE, 3u32, session.range == 3u32, true)
+    blood_eq.draw.t(mut ui.canvas, x - 8.0f32, 22.0f32, "dB", 12.0f32, blood_eq.draw.label(), blood_eq.draw.SANS, blood_eq.draw.LEFT)
+    x = x + 22.0f32
+    ui.rule(x - 2.0f32)
+    x = ui.item(x + 14.0f32, "Input", AT_SHOW, 0u32, session.show[0], true)
+    x = ui.item(x, "Output", AT_SHOW, 1u32, session.show[1], true)
+    x = ui.item(x, "Side-chain", AT_SHOW, 2u32, session.show[2], true)
+    ui.rule(x - 7.0f32)
+    let _ = ui.item(x + 8.0f32, "Bypass", AT_SWITCH, blood_eq.params.BYPASS, plain_of(store, blood_eq.params.BYPASS) >= 0.5, true)
+    ui.canvas.fill_rrect(blood_eq.draw.rect(0.0f32, 43.5f32, 1280.0f32, 0.5f32), blood_eq.draw.edge(), 0.0f32)
+
+    if ui.menu { ui.draw_menu(session) }
+}
+
+priv fn BloodEqUiState.draw_menu(mut ui: BloodEqUiState, session: blood_eq.session.Session) {
+    let n = blood_eq.presets.COUNT
+    let r = blood_eq.draw.rect(106.0f32, 48.0f32, 260.0f32, 12.0f32 + n.to_f32() * 30.0f32)
+    // While the menu is open it is the only thing that can be pressed.
+    ui.hits.clear()
+    ui.canvas.fill_rrect(r, blood_eq.draw.hex(0x24282Du32), 8.0f32)
+    ui.canvas.stroke_rrect(r.inset(0.5f32), blood_eq.draw.hex(0x454B55u32), 7.5f32, 1.0f32)
+    let i = 0u32
+    while i < n {
+        let row = blood_eq.draw.rect(r.x + 6.0f32, r.y + 6.0f32 + i.to_f32() * 30.0f32, r.w - 12.0f32, 30.0f32)
+        if ui.hit(row, AT_MENU, i) { ui.canvas.fill_rrect(row, blood_eq.draw.hex(0x343942u32), 5.0f32) }
+        let now = session.preset == blood_eq.presets.name_of(i)
+        blood_eq.draw.t(mut ui.canvas, row.x + 12.0f32, row.y + 15.0f32, blood_eq.presets.name_of(i), 13.5f32, if now { blood_eq.draw.white() } else { blood_eq.draw.text() }, if now { blood_eq.draw.SEMI } else { blood_eq.draw.SANS }, blood_eq.draw.LEFT)
+        i = i + 1u32
+    }
+}
