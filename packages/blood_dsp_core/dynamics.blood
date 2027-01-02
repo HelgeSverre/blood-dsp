@@ -1,0 +1,1487 @@
+namespace blood_dsp_core.dynamics
+
+// Real-time-safe dynamics processors (`caps: []`, zero heap allocations in per-sample paths):
+//   - Pure control-law transfer curves (`comp_gain_curve_db`, `gate_gain_curve_db`)
+//   - `TruePeakDetector4x`: 48-tap 4x polyphase FIR inter-sample peak detector
+//   - `Compressor`: stereo feed-forward / opto / feedback FET compressor with external sidechain,
+//     sidechain HPF (`CytomicSvf`), Peak/RMS detection, stereo link, soft knee, auto release,
+//     phase-aligned parallel mix, and pre-allocated look-ahead (`0..10 ms`)
+//   - `BrickwallLimiter`: true look-ahead zero-overshoot ceiling limiter (`0.5..10 ms`) with
+//     O(1) monotonic-deque look-ahead, drift-free fixed-point dual-boxcar S-curve attack ramp,
+//     program-dependent dual-stage release, and optional 4x oversampled true-peak detection
+//   - `GateExpander`: downward expander / hard noise gate with hysteresis, hold, range floor,
+//     and internal or external bandpass-filtered sidechain
+//   - `MultibandDynamics`: 3-band phase-coherent LR4 dynamics built on `cascade.ThreeBandSplit`
+//     with automatic per-band look-ahead latency alignment and bypass/solo/mute/makeup controls
+
+/// Sidechain high-pass cutoffs at or below this frequency (Hz) cleanly bypass the filter.
+pub const SC_HPF_OFF_HZ: f64 = 20.5
+
+/// Sidechain low-pass cutoffs at or above this frequency (Hz) cleanly bypass the filter.
+pub const SC_LPF_OFF_HZ: f64 = 19999.5
+
+/// Maximum look-ahead window in milliseconds for `Compressor` and `BrickwallLimiter`.
+pub const MAX_LOOKAHEAD_MS: f64 = 10.0
+
+/// Minimum look-ahead window in milliseconds for `BrickwallLimiter`.
+pub const MIN_LIMITER_LOOKAHEAD_MS: f64 = 0.5
+
+priv const DEFAULT_SAMPLE_RATE: f64 = 48000.0
+priv const MIN_SAMPLE_RATE: f64 = 1000.0
+priv const MAX_SAMPLE_RATE: f64 = 3072000.0
+priv const LN10_OVER_20: f64 = 0.11512925464970228420
+priv const BUTTERWORTH_Q: f64 = 0.70710678118654752440
+priv const INPUT_GUARD_LIMIT: f64 = 1.0e6
+priv const AUTO_RELEASE_HOLD: f64 = 0.7
+priv const OPTO_RELEASE_HOLD: f64 = 0.75
+priv const FET_FEEDBACK_FACTOR: f64 = 0.55
+priv const FET_SAT_DRIVE: f64 = 0.6
+priv const TRUE_PEAK_ALIGN_DELAY: u64 = 8u64
+priv const TRUE_PEAK_HOLD_SAMPLES: u64 = 6u64
+priv const SCALE_40_F64: f64 = 1099511627776.0
+priv const SCALE_40_U64: u64 = 1099511627776u64
+
+// 48-tap (4 phases x 12 taps) Kaiser-windowed sinc 4x polyphase FIR interpolator (beta = 5.5).
+// Phase 0 is exact tap `hist[5]`; phases 1..3 interpolate at fractional delays 5.25, 5.50, 5.75.
+// DC gain is 1.000000000000 on every phase; Fs/4 cosine [1, 1, -1, -1] reads +3.0135 dBTP.
+priv const TP_P1: [f64; 12] = [
+    -0.003748673579,  0.012675626320, -0.031631923925,  0.069752190677,
+    -0.161573594806,  0.896965178803,  0.288804586068, -0.103735012363,
+     0.047294591825, -0.020514653721,  0.007288715996, -0.001577031296
+]
+
+priv const TP_P2: [f64; 12] = [
+    -0.003561442795,  0.013743645831, -0.036205828091,  0.081278584946,
+    -0.181398907815,  0.626143947924,  0.626143947924, -0.181398907815,
+     0.081278584946, -0.036205828091,  0.013743645831, -0.003561442795
+]
+
+priv const TP_P3: [f64; 12] = [
+    -0.001577031296,  0.007288715996, -0.020514653721,  0.047294591825,
+    -0.103735012363,  0.288804586068,  0.896965178803, -0.161573594806,
+     0.069752190677, -0.031631923925,  0.012675626320, -0.003748673579
+]
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn valid_rate(sample_rate: f64) -> f64 {
+    if !is_finite_f64(sample_rate) || !(sample_rate > MIN_SAMPLE_RATE) {
+        return DEFAULT_SAMPLE_RATE
+    }
+    if sample_rate > MAX_SAMPLE_RATE { MAX_SAMPLE_RATE } else { sample_rate }
+}
+
+priv fn sanitize_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
+    let v = blood_dsp_core.math.clamp_f64(x, -INPUT_GUARD_LIMIT, INPUT_GUARD_LIMIT)
+    blood_dsp_core.math.flush_denormal_f64(v)
+}
+
+priv fn next_pow2_u64(n: u64) -> u64 {
+    let p = 8u64
+    while p < n && p < 0x4000_0000u64 {
+        p = p * 2u64
+    }
+    p
+}
+
+priv fn one_pole_coeff(time_ms: f64, sample_rate: f64) -> f64 {
+    if !is_finite_f64(time_ms) || !(time_ms > 0.0) { return 1.0 }
+    let tau_samples = time_ms * 0.001 * sample_rate
+    if tau_samples <= 1.0e-9 { return 1.0 }
+    1.0 - std.f64.exp(-1.0 / tau_samples)
+}
+
+priv fn db_to_gain(db: f64) -> f64 {
+    if !is_finite_f64(db) { return 1.0 }
+    if db == 0.0 { return 1.0 }
+    std.f64.exp(db * LN10_OVER_20)
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn fet_saturate(x: f64) -> f64 {
+    std.f64.tanh(FET_SAT_DRIVE * x) / FET_SAT_DRIVE
+}
+
+// ============================================================================
+// 1. Pure control-law helpers
+// ============================================================================
+
+/// Static compressor gain change in dB (0.0 or negative) for detector level `level_db`.
+/// Uses a C1-continuous quadratic soft knee of width `knee_db` centered on `threshold_db`.
+/// Ratios below 1.0 are treated as 1.0 (0.0 dB gain change); non-finite inputs return 0.0.
+pub fn comp_gain_curve_db(level_db: f64, threshold_db: f64, ratio: f64, knee_db: f64) -> f64 {
+    if !is_finite_f64(level_db) || !is_finite_f64(threshold_db) { return 0.0 }
+    let r = if ratio != ratio || ratio < 1.0 { 1.0 } else { ratio }
+    let slope = (1.0 / r) - 1.0
+    if !(slope < 0.0) { return 0.0 }
+    let over = level_db - threshold_db
+    let k = if is_finite_f64(knee_db) && knee_db > 0.0 { knee_db } else { 0.0 }
+    if k > 1.0e-6 {
+        if 2.0 * over <= -k { return 0.0 }
+        if 2.0 * over < k {
+            let t = over + 0.5 * k
+            return slope * t * t / (2.0 * k)
+        }
+        return slope * over
+    }
+    if over <= 0.0 { 0.0 } else { slope * over }
+}
+
+/// Static downward-expander / gate gain change in dB (0.0 or negative), clamped at `range_db`.
+/// Above `threshold_db`, gain change is 0.0 dB; below threshold, attenuation grows as
+/// `(ratio - 1) * (level_db - threshold_db)` down to `min(range_db, 0.0)`.
+pub fn gate_gain_curve_db(level_db: f64, threshold_db: f64, ratio: f64, range_db: f64) -> f64 {
+    if !is_finite_f64(level_db) || !is_finite_f64(threshold_db) { return 0.0 }
+    let floor_db = if is_finite_f64(range_db) && range_db < 0.0 { range_db } else { 0.0 }
+    if floor_db >= 0.0 { return 0.0 }
+    let r = if !is_finite_f64(ratio) || ratio < 1.0 { 1.0 } else { ratio }
+    if r <= 1.0 || level_db >= threshold_db { return 0.0 }
+    let gr = (r - 1.0) * (level_db - threshold_db)
+    if gr < floor_db { floor_db } else { gr }
+}
+
+// ============================================================================
+// 2. Mode enums & internal stereo delay ring
+// ============================================================================
+
+/// Level detector law for dynamics processors.
+@derive(Copy, Eq)
+pub enum DetectorMode {
+    /// Instantaneous rectified peak magnitude `|x|`.
+    Peak
+    /// Exponentially weighted root-mean-square level.
+    Rms
+}
+
+/// Compressor circuit topology / sonic character.
+@derive(Copy, Eq)
+pub enum CompModel {
+    /// Clean linear feed-forward VCA compressor.
+    Vca
+    /// Optical T4B-inspired compressor with soft knee and dual-stage program-dependent release.
+    Opto
+    /// Fast 1176-inspired feedback-coupled FET compressor with subtle soft saturation.
+    Fet
+}
+
+/// Pre-allocated power-of-two stereo delay line (zero heap allocations in `tick`).
+priv struct StereoDelayRing {
+    buf_l: Vec<f64>
+    buf_r: Vec<f64>
+    write_pos: u64
+    mask: u64
+}
+
+priv fn StereoDelayRing.new(max_delay_samples: u64) -> StereoDelayRing {
+    let cap = next_pow2_u64(max_delay_samples + 4u64)
+    StereoDelayRing {
+        buf_l: Vec.filled<f64>(cap, 0.0)
+        buf_r: Vec.filled<f64>(cap, 0.0)
+        write_pos: 0u64
+        mask: cap - 1u64
+    }
+}
+
+priv fn StereoDelayRing.resize(mut r: StereoDelayRing, max_delay_samples: u64) {
+    let cap = next_pow2_u64(max_delay_samples + 4u64)
+    if r.buf_l.len() != cap {
+        r.buf_l = Vec.filled<f64>(cap, 0.0)
+        r.buf_r = Vec.filled<f64>(cap, 0.0)
+        r.mask = cap - 1u64
+    }
+    r.reset()
+}
+
+priv fn StereoDelayRing.reset(mut r: StereoDelayRing) {
+    let i = 0u64
+    let n = r.buf_l.len()
+    while i < n {
+        r.buf_l[i] = 0.0
+        r.buf_r[i] = 0.0
+        i = i + 1u64
+    }
+    r.write_pos = 0u64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn StereoDelayRing.tick(mut r: StereoDelayRing, xl: f64, xr: f64, delay: u64) -> (f64, f64) {
+    let w = r.write_pos & r.mask
+    r.buf_l[w] = xl
+    r.buf_r[w] = xr
+    let d = if delay > r.mask { r.mask } else { delay }
+    let rd = (r.write_pos + r.mask + 1u64 - d) & r.mask
+    let out_l = r.buf_l[rd]
+    let out_r = r.buf_r[rd]
+    r.write_pos = (r.write_pos + 1u64) & r.mask
+    (out_l, out_r)
+}
+
+// ============================================================================
+// 3. 4x Oversampled Polyphase True-Peak Detector
+// ============================================================================
+
+/// 4x oversampled 48-tap polyphase FIR true-peak estimator (stack-allocated, zero heap).
+/// Evaluates the exact sample endpoints `hist[5]`, `hist[6]` plus three interpolated
+/// sub-samples at +0.25, +0.50, and +0.75 samples between them.
+@derive(Copy, Eq)
+pub struct TruePeakDetector4x {
+    pub hist: [f64; 12]
+}
+
+pub fn TruePeakDetector4x.new() -> TruePeakDetector4x {
+    TruePeakDetector4x { hist: [0.0; 12] }
+}
+
+pub fn TruePeakDetector4x.reset(mut d: TruePeakDetector4x) {
+    let i = 0u64
+    while i < 12u64 {
+        d.hist[i] = 0.0
+        i = i + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakDetector4x.tick(mut d: TruePeakDetector4x, x: f64) -> f64 {
+    let i = 11u64
+    while i > 0u64 {
+        d.hist[i] = d.hist[i - 1u64]
+        i = i - 1u64
+    }
+    d.hist[0] = sanitize_f64(x)
+
+    let p1 = 0.0
+    let p2 = 0.0
+    let p3 = 0.0
+    let k = 0u64
+    while k < 12u64 {
+        let h = d.hist[k]
+        p1 = p1 + TP_P1[k] * h
+        p2 = p2 + TP_P2[k] * h
+        p3 = p3 + TP_P3[k] * h
+        k = k + 1u64
+    }
+
+    let m = max_f64(std.f64.abs(d.hist[5]), std.f64.abs(d.hist[6]))
+    m = max_f64(m, std.f64.abs(p1))
+    m = max_f64(m, std.f64.abs(p2))
+    max_f64(m, std.f64.abs(p3))
+}
+
+// ============================================================================
+// 4. Stereo Compressor (VCA / Opto / FET)
+// ============================================================================
+
+/// Stereo dynamics compressor with `Vca`, `Opto`, and `Fet` topologies, internal or external
+/// sidechain, `CytomicSvf` sidechain high-pass filter, Peak/RMS detection, variable stereo link,
+/// auto release, phase-aligned parallel dry/wet mix, and pre-allocated look-ahead (`0..10 ms`).
+pub struct Compressor {
+    pub sample_rate: f64
+    pub model: CompModel
+    pub detector: DetectorMode
+    pub threshold_db: f64
+    pub ratio: f64
+    pub knee_db: f64
+    pub attack_ms: f64
+    pub release_ms: f64
+    pub auto_release: bool
+    pub stereo_link: f64
+    pub sc_hpf_hz: f64
+    pub makeup_db: f64
+    pub mix: f64
+    pub lookahead_ms: f64
+    pub rms_window_ms: f64
+
+    priv k_att: f64
+    priv k_rel: f64
+    priv k_slow_att: f64
+    priv k_slow_rel: f64
+    priv k_opto_att: f64
+    priv k_opto_rel: f64
+    priv k_opto_slow_att: f64
+    priv k_opto_slow_rel: f64
+    priv k_fet_att: f64
+    priv k_rms: f64
+    priv makeup_lin: f64
+    priv hpf_on: bool
+    priv la_samples: u64
+
+    priv gr_db_l: f64
+    priv gr_db_r: f64
+    priv slow_db_l: f64
+    priv slow_db_r: f64
+    priv applied_db_l: f64
+    priv applied_db_r: f64
+    priv rms_sq_l: f64
+    priv rms_sq_r: f64
+
+    priv sc_hp_l: blood_dsp_core.filters.CytomicSvf
+    priv sc_hp_r: blood_dsp_core.filters.CytomicSvf
+    priv delay: StereoDelayRing
+}
+
+/// Creates a stereo VCA compressor with defaults: threshold -18 dB, ratio 4:1, knee 0 dB,
+/// attack 10 ms, release 100 ms, stereo link 1.0, sidechain HPF off, makeup 0 dB, mix 1.0,
+/// look-ahead 0 ms (ring buffer pre-allocated for up to 10 ms).
+pub fn Compressor.new(sample_rate: f64) -> Compressor {
+    let sr = valid_rate(sample_rate)
+    let max_la = std.f64.ceil(sr * MAX_LOOKAHEAD_MS * 0.001).to_u64()
+    let c = Compressor {
+        sample_rate: sr
+        model: .Vca
+        detector: .Peak
+        threshold_db: -18.0
+        ratio: 4.0
+        knee_db: 0.0
+        attack_ms: 10.0
+        release_ms: 100.0
+        auto_release: false
+        stereo_link: 1.0
+        sc_hpf_hz: 20.0
+        makeup_db: 0.0
+        mix: 1.0
+        lookahead_ms: 0.0
+        rms_window_ms: 10.0
+
+        k_att: 0.0
+        k_rel: 0.0
+        k_slow_att: 0.0
+        k_slow_rel: 0.0
+        k_opto_att: 0.0
+        k_opto_rel: 0.0
+        k_opto_slow_att: 0.0
+        k_opto_slow_rel: 0.0
+        k_fet_att: 0.0
+        k_rms: 0.0
+        makeup_lin: 1.0
+        hpf_on: false
+        la_samples: 0u64
+
+        gr_db_l: 0.0
+        gr_db_r: 0.0
+        slow_db_l: 0.0
+        slow_db_r: 0.0
+        applied_db_l: 0.0
+        applied_db_r: 0.0
+        rms_sq_l: 0.0
+        rms_sq_r: 0.0
+
+        sc_hp_l: blood_dsp_core.filters.CytomicSvf.new(sr)
+        sc_hp_r: blood_dsp_core.filters.CytomicSvf.new(sr)
+        delay: StereoDelayRing.new(max_la)
+    }
+    c.update_coeffs()
+    c
+}
+
+/// Reconfigures sample rate, resizes look-ahead storage if needed, and resets all state.
+pub fn Compressor.prepare(mut c: Compressor, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    c.sample_rate = sr
+    let max_la = std.f64.ceil(sr * MAX_LOOKAHEAD_MS * 0.001).to_u64()
+    c.delay.resize(max_la)
+    c.sc_hp_l.prepare(sr)
+    c.sc_hp_r.prepare(sr)
+    c.update_coeffs()
+    c.reset()
+}
+
+/// Clears envelope, detector, sidechain filter, and look-ahead delay state.
+pub fn Compressor.reset(mut c: Compressor) {
+    c.gr_db_l = 0.0
+    c.gr_db_r = 0.0
+    c.slow_db_l = 0.0
+    c.slow_db_r = 0.0
+    c.applied_db_l = 0.0
+    c.applied_db_r = 0.0
+    c.rms_sq_l = 0.0
+    c.rms_sq_r = 0.0
+    c.sc_hp_l.reset()
+    c.sc_hp_r.reset()
+    c.delay.reset()
+}
+
+priv fn Compressor.update_coeffs(mut c: Compressor) {
+    let sr = c.sample_rate
+    c.k_att = one_pole_coeff(c.attack_ms, sr)
+    c.k_rel = one_pole_coeff(c.release_ms, sr)
+    c.k_slow_att = one_pole_coeff(150.0, sr)
+    c.k_slow_rel = one_pole_coeff(c.release_ms * 5.0, sr)
+
+    c.k_opto_att = one_pole_coeff(max_f64(c.attack_ms, 10.0), sr)
+    c.k_opto_rel = one_pole_coeff(max_f64(c.release_ms, 40.0), sr)
+    c.k_opto_slow_att = one_pole_coeff(120.0, sr)
+    let opto_slow_ms = if c.auto_release {
+        max_f64(c.release_ms * 8.0, 750.0)
+    } else {
+        max_f64(c.release_ms * 6.0, 500.0)
+    }
+    c.k_opto_slow_rel = one_pole_coeff(opto_slow_ms, sr)
+
+    // FET attack is 4x snappier than VCA, capped at 0.45 so the feedback loop stays strictly monotonic.
+    let fet_att_ms = max_f64(c.attack_ms * 0.25, 0.05)
+    c.k_fet_att = min_f64(one_pole_coeff(fet_att_ms, sr), 0.45)
+
+    c.k_rms = one_pole_coeff(c.rms_window_ms, sr)
+    c.makeup_lin = db_to_gain(c.makeup_db)
+
+    let was_on = c.hpf_on
+    let hz = blood_dsp_core.math.clamp_f64(c.sc_hpf_hz, 20.0, 0.45 * sr)
+    c.hpf_on = hz > SC_HPF_OFF_HZ
+    if c.hpf_on {
+        if !was_on {
+            c.sc_hp_l.reset()
+            c.sc_hp_r.reset()
+        }
+        c.sc_hp_l.set_params(blood_dsp_core.filters.SvfMode.HighPass, hz, BUTTERWORTH_Q, 0.0)
+        c.sc_hp_r.set_params(blood_dsp_core.filters.SvfMode.HighPass, hz, BUTTERWORTH_Q, 0.0)
+    }
+
+    let la = std.f64.round(c.lookahead_ms * 0.001 * sr).to_u64()
+    c.la_samples = if la > c.delay.mask { c.delay.mask } else { la }
+}
+
+pub fn Compressor.set_model(mut c: Compressor, model: CompModel) {
+    c.model = model
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_detector(mut c: Compressor, mode: DetectorMode) {
+    c.detector = mode
+}
+
+pub fn Compressor.set_threshold_db(mut c: Compressor, threshold_db: f64) {
+    c.threshold_db = blood_dsp_core.math.clamp_f64(threshold_db, -60.0, 0.0)
+}
+
+pub fn Compressor.set_ratio(mut c: Compressor, ratio: f64) {
+    c.ratio = blood_dsp_core.math.clamp_f64(ratio, 1.0, 100.0)
+}
+
+pub fn Compressor.set_knee_db(mut c: Compressor, knee_db: f64) {
+    c.knee_db = blood_dsp_core.math.clamp_f64(knee_db, 0.0, 24.0)
+}
+
+pub fn Compressor.set_attack_ms(mut c: Compressor, attack_ms: f64) {
+    c.attack_ms = blood_dsp_core.math.clamp_f64(attack_ms, 0.0, 500.0)
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_release_ms(mut c: Compressor, release_ms: f64) {
+    c.release_ms = blood_dsp_core.math.clamp_f64(release_ms, 1.0, 5000.0)
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_times_ms(mut c: Compressor, attack_ms: f64, release_ms: f64) {
+    c.attack_ms = blood_dsp_core.math.clamp_f64(attack_ms, 0.0, 500.0)
+    c.release_ms = blood_dsp_core.math.clamp_f64(release_ms, 1.0, 5000.0)
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_auto_release(mut c: Compressor, enabled: bool) {
+    c.auto_release = enabled
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_stereo_link(mut c: Compressor, link: f64) {
+    c.stereo_link = blood_dsp_core.math.clamp_f64(link, 0.0, 1.0)
+}
+
+pub fn Compressor.set_sc_hpf_hz(mut c: Compressor, hz: f64) {
+    c.sc_hpf_hz = blood_dsp_core.math.clamp_f64(hz, 20.0, 2000.0)
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_makeup_db(mut c: Compressor, makeup_db: f64) {
+    c.makeup_db = blood_dsp_core.math.clamp_f64(makeup_db, -24.0, 36.0)
+    c.makeup_lin = db_to_gain(c.makeup_db)
+}
+
+pub fn Compressor.set_mix(mut c: Compressor, mix: f64) {
+    c.mix = blood_dsp_core.math.clamp_f64(mix, 0.0, 1.0)
+}
+
+pub fn Compressor.set_lookahead_ms(mut c: Compressor, lookahead_ms: f64) {
+    c.lookahead_ms = blood_dsp_core.math.clamp_f64(lookahead_ms, 0.0, MAX_LOOKAHEAD_MS)
+    c.update_coeffs()
+}
+
+pub fn Compressor.set_rms_window_ms(mut c: Compressor, rms_window_ms: f64) {
+    c.rms_window_ms = blood_dsp_core.math.clamp_f64(rms_window_ms, 0.5, 200.0)
+    c.k_rms = one_pole_coeff(c.rms_window_ms, c.sample_rate)
+}
+
+/// Look-ahead latency in whole samples, for host delay compensation.
+pub fn Compressor.latency_samples(c: Compressor) -> u32 {
+    c.la_samples.to_u32()
+}
+
+/// Current deepest gain reduction across both channels, reported in positive dB (>= 0.0).
+pub fn Compressor.gain_reduction_db(c: Compressor) -> f64 {
+    let deepest = min_f64(c.applied_db_l, c.applied_db_r)
+    if deepest < 0.0 { -deepest } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn comp_step_channel(
+    c: Compressor,
+    level_db: f64,
+    prev_gr_db: f64,
+    prev_slow_db: f64,
+) -> (f64, f64, f64) {
+    match c.model {
+        .Vca => {
+            let target = comp_gain_curve_db(level_db, c.threshold_db, c.ratio, c.knee_db)
+            let k = if target < prev_gr_db { c.k_att } else { c.k_rel }
+            let gr = blood_dsp_core.math.flush_denormal_f64(prev_gr_db + k * (target - prev_gr_db))
+            let slow = gr
+            let applied = gr
+            if c.auto_release {
+                let ks = if gr < prev_slow_db { c.k_slow_att } else { c.k_slow_rel }
+                slow = blood_dsp_core.math.flush_denormal_f64(prev_slow_db + ks * (gr - prev_slow_db))
+                let held = AUTO_RELEASE_HOLD * slow
+                if held < applied { applied = held }
+            }
+            (gr, slow, applied)
+        }
+        .Opto => {
+            let opto_knee = if c.knee_db < 12.0 {
+                12.0
+            } else {
+                blood_dsp_core.math.clamp_f64(c.knee_db + 6.0, 12.0, 24.0)
+            }
+            let target = comp_gain_curve_db(level_db, c.threshold_db, c.ratio, opto_knee)
+            let k = if target < prev_gr_db { c.k_opto_att } else { c.k_opto_rel }
+            let gr = blood_dsp_core.math.flush_denormal_f64(prev_gr_db + k * (target - prev_gr_db))
+            let ks = if gr < prev_slow_db { c.k_opto_slow_att } else { c.k_opto_slow_rel }
+            let slow = blood_dsp_core.math.flush_denormal_f64(prev_slow_db + ks * (gr - prev_slow_db))
+            let held = OPTO_RELEASE_HOLD * slow
+            let applied = if held < gr { held } else { gr }
+            (gr, slow, applied)
+        }
+        .Fet => {
+            let fb_level = level_db + FET_FEEDBACK_FACTOR * prev_gr_db
+            let target = comp_gain_curve_db(fb_level, c.threshold_db, c.ratio, c.knee_db)
+            let k = if target < prev_gr_db { c.k_fet_att } else { c.k_rel }
+            let gr = blood_dsp_core.math.flush_denormal_f64(prev_gr_db + k * (target - prev_gr_db))
+            let slow = gr
+            let applied = gr
+            if c.auto_release {
+                let ks = if gr < prev_slow_db { c.k_slow_att } else { c.k_slow_rel }
+                slow = blood_dsp_core.math.flush_denormal_f64(prev_slow_db + ks * (gr - prev_slow_db))
+                let held = AUTO_RELEASE_HOLD * slow
+                if held < applied { applied = held }
+            }
+            (gr, slow, applied)
+        }
+    }
+}
+
+/// Processes one stereo frame with an external sidechain key `(sc_l, sc_r)`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Compressor.process_stereo_sc(
+    mut c: Compressor,
+    l: f64,
+    r: f64,
+    sc_l: f64,
+    sc_r: f64,
+) -> (f64, f64) {
+    let xl = sanitize_f64(l)
+    let xr = sanitize_f64(r)
+    let sl = sanitize_f64(sc_l)
+    let sr_in = sanitize_f64(sc_r)
+
+    if c.hpf_on {
+        sl = sanitize_f64(c.sc_hp_l.tick(sl.to_f32()).to_f64())
+        sr_in = sanitize_f64(c.sc_hp_r.tick(sr_in.to_f32()).to_f64())
+    }
+
+    let det_l: f64 = 0.0
+    let det_r: f64 = 0.0
+    match c.detector {
+        .Peak => {
+            det_l = std.f64.abs(sl)
+            det_r = std.f64.abs(sr_in)
+        }
+        .Rms => {
+            c.rms_sq_l = blood_dsp_core.math.flush_denormal_f64(c.rms_sq_l + c.k_rms * (sl * sl - c.rms_sq_l))
+            c.rms_sq_r = blood_dsp_core.math.flush_denormal_f64(c.rms_sq_r + c.k_rms * (sr_in * sr_in - c.rms_sq_r))
+            det_l = std.f64.sqrt(if c.rms_sq_l > 0.0 { c.rms_sq_l } else { 0.0 })
+            det_r = std.f64.sqrt(if c.rms_sq_r > 0.0 { c.rms_sq_r } else { 0.0 })
+        }
+    }
+
+    let linked = max_f64(det_l, det_r)
+    let eff_l = det_l + c.stereo_link * (linked - det_l)
+    let eff_r = det_r + c.stereo_link * (linked - det_r)
+    let lvl_l_db = blood_dsp_core.math.lin_to_db_f64(eff_l)
+    let lvl_r_db = blood_dsp_core.math.lin_to_db_f64(eff_r)
+
+    let (gr_l, slow_l, app_l) = comp_step_channel(c, lvl_l_db, c.gr_db_l, c.slow_db_l)
+    let (gr_r, slow_r, app_r) = comp_step_channel(c, lvl_r_db, c.gr_db_r, c.slow_db_r)
+    c.gr_db_l = gr_l
+    c.slow_db_l = slow_l
+    c.applied_db_l = app_l
+    c.gr_db_r = gr_r
+    c.slow_db_r = slow_r
+    c.applied_db_r = app_r
+
+    // Look-ahead delays the audio path; dry signal is tapped post-delay for phase-aligned parallel mix.
+    let (dl, dr) = c.delay.tick(xl, xr, c.la_samples)
+
+    let wet_l = dl * db_to_gain(app_l) * c.makeup_lin
+    let wet_r = dr * db_to_gain(app_r) * c.makeup_lin
+    if c.model == .Fet {
+        wet_l = fet_saturate(wet_l)
+        wet_r = fet_saturate(wet_r)
+    }
+
+    let dry = 1.0 - c.mix
+    let out_l = blood_dsp_core.math.flush_denormal_f64(dl * dry + wet_l * c.mix)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(dr * dry + wet_r * c.mix)
+    (out_l, out_r)
+}
+
+/// Processes one stereo frame using internal sidechain detection (`(l, r)` keys itself).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Compressor.process_stereo(mut c: Compressor, l: f64, r: f64) -> (f64, f64) {
+    c.process_stereo_sc(l, r, l, r)
+}
+
+// ============================================================================
+// 5. True Look-Ahead Brickwall Limiter (with optional 4x True-Peak Detection)
+// ============================================================================
+
+/// True look-ahead brickwall ceiling limiter (`0.5..10 ms` look-ahead) with zero overshoot.
+///
+/// Architecture:
+///   1. Input drive (`0..24 dB`) -> linked stereo peak or 4x oversampled polyphase true-peak detector.
+///   2. Instantaneous required gain `g_req = min(1, ceiling / peak)` into an O(1) pre-allocated
+///      monotonic deque sliding-window minimum spanning the look-ahead window.
+///   3. Instant-attack, dual-stage program-dependent release envelope (`g_held <= g_min` always).
+///   4. Drift-free 40-bit fixed-point dual-boxcar S-curve gain smoother whose impulse support
+///      matches the look-ahead window, mathematically guaranteeing `g_applied <= g_req` when
+///      the delayed audio peak exits the look-ahead ring.
+pub struct BrickwallLimiter {
+    pub sample_rate: f64
+    pub ceiling_db: f64
+    pub drive_db: f64
+    pub release_ms: f64
+    pub lookahead_ms: f64
+    pub true_peak: bool
+
+    priv ceiling_lin: f64
+    priv drive_lin: f64
+    priv k_rel: f64
+    priv k_slow_att: f64
+    priv k_slow_rel: f64
+
+    priv la_samples: u64
+    priv audio_delay: u64
+    priv win_len: u64
+    priv box1_len: u64
+    priv box2_len: u64
+
+    priv audio_ring: StereoDelayRing
+    priv tp_l: TruePeakDetector4x
+    priv tp_r: TruePeakDetector4x
+
+    priv deq_idx: Vec<u64>
+    priv deq_val: Vec<f64>
+    priv deq_head: u64
+    priv deq_tail: u64
+    priv deq_mask: u64
+    priv sample_idx: u64
+
+    priv box1_buf: Vec<u64>
+    priv box1_pos: u64
+    priv box1_sum: u64
+    priv box2_buf: Vec<u64>
+    priv box2_pos: u64
+    priv box2_sum: u64
+
+    priv fast_db: f64
+    priv slow_db: f64
+    priv applied_gain: f64
+}
+
+priv fn limiter_caps(sample_rate: f64) -> (u64, u64) {
+    let max_la = std.f64.ceil(sample_rate * MAX_LOOKAHEAD_MS * 0.001).to_u64() + 1u64
+    let ring_cap = next_pow2_u64(max_la + TRUE_PEAK_ALIGN_DELAY + TRUE_PEAK_HOLD_SAMPLES + 8u64)
+    let box_cap = ((max_la + 4u64) / 2u64) + 8u64
+    (ring_cap, box_cap)
+}
+
+/// Creates a brickwall limiter with defaults: ceiling 0.0 dB, drive 0.0 dB, release 50 ms,
+/// look-ahead 2.0 ms, `true_peak: false` (all look-ahead buffers pre-allocated for up to 10 ms).
+pub fn BrickwallLimiter.new(sample_rate: f64) -> BrickwallLimiter {
+    let sr = valid_rate(sample_rate)
+    let (ring_cap, box_cap) = limiter_caps(sr)
+    let lim = BrickwallLimiter {
+        sample_rate: sr
+        ceiling_db: 0.0
+        drive_db: 0.0
+        release_ms: 50.0
+        lookahead_ms: 2.0
+        true_peak: false
+
+        ceiling_lin: 1.0
+        drive_lin: 1.0
+        k_rel: 0.0
+        k_slow_att: 0.0
+        k_slow_rel: 0.0
+
+        la_samples: 1u64
+        audio_delay: 1u64
+        win_len: 2u64
+        box1_len: 1u64
+        box2_len: 2u64
+
+        audio_ring: StereoDelayRing.new(ring_cap - 4u64)
+        tp_l: TruePeakDetector4x.new()
+        tp_r: TruePeakDetector4x.new()
+
+        deq_idx: Vec.filled<u64>(ring_cap, 0u64)
+        deq_val: Vec.filled<f64>(ring_cap, 1.0)
+        deq_head: 0u64
+        deq_tail: 0u64
+        deq_mask: ring_cap - 1u64
+        sample_idx: 0u64
+
+        box1_buf: Vec.filled<u64>(box_cap, SCALE_40_U64)
+        box1_pos: 0u64
+        box1_sum: SCALE_40_U64
+        box2_buf: Vec.filled<u64>(box_cap, SCALE_40_U64)
+        box2_pos: 0u64
+        box2_sum: 2u64 * SCALE_40_U64
+
+        fast_db: 0.0
+        slow_db: 0.0
+        applied_gain: 1.0
+    }
+    lim.update_coeffs(true)
+    lim
+}
+
+/// Reconfigures sample rate, resizes look-ahead storage if needed, and resets state.
+pub fn BrickwallLimiter.prepare(mut lim: BrickwallLimiter, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    lim.sample_rate = sr
+    let (ring_cap, box_cap) = limiter_caps(sr)
+    lim.audio_ring.resize(ring_cap - 4u64)
+    if lim.deq_idx.len() != ring_cap {
+        lim.deq_idx = Vec.filled<u64>(ring_cap, 0u64)
+        lim.deq_val = Vec.filled<f64>(ring_cap, 1.0)
+        lim.deq_mask = ring_cap - 1u64
+    }
+    if lim.box1_buf.len() != box_cap {
+        lim.box1_buf = Vec.filled<u64>(box_cap, SCALE_40_U64)
+        lim.box2_buf = Vec.filled<u64>(box_cap, SCALE_40_U64)
+    }
+    lim.update_coeffs(true)
+}
+
+/// Resets delay line, true-peak interpolators, monotonic deque, smoothers, and release state.
+pub fn BrickwallLimiter.reset(mut lim: BrickwallLimiter) {
+    lim.audio_ring.reset()
+    lim.tp_l.reset()
+    lim.tp_r.reset()
+    lim.deq_head = 0u64
+    lim.deq_tail = 0u64
+    lim.sample_idx = 0u64
+    let i = 0u64
+    while i < lim.box1_buf.len() {
+        lim.box1_buf[i] = SCALE_40_U64
+        lim.box2_buf[i] = SCALE_40_U64
+        i = i + 1u64
+    }
+    lim.box1_pos = 0u64
+    lim.box2_pos = 0u64
+    lim.box1_sum = lim.box1_len * SCALE_40_U64
+    lim.box2_sum = lim.box2_len * SCALE_40_U64
+    lim.fast_db = 0.0
+    lim.slow_db = 0.0
+    lim.applied_gain = 1.0
+}
+
+priv fn BrickwallLimiter.update_coeffs(mut lim: BrickwallLimiter, force_reset: bool) {
+    let sr = lim.sample_rate
+    lim.ceiling_lin = db_to_gain(lim.ceiling_db)
+    lim.drive_lin = db_to_gain(lim.drive_db)
+    lim.k_rel = one_pole_coeff(lim.release_ms, sr)
+    lim.k_slow_att = one_pole_coeff(100.0, sr)
+    lim.k_slow_rel = one_pole_coeff(lim.release_ms * 4.0, sr)
+
+    let raw_la = std.f64.round(lim.lookahead_ms * 0.001 * sr).to_u64()
+    let max_la = std.f64.ceil(sr * MAX_LOOKAHEAD_MS * 0.001).to_u64() + 1u64
+    let new_la = if raw_la < 1u64 { 1u64 } else if raw_la > max_la { max_la } else { raw_la }
+    let det_delay = if lim.true_peak { TRUE_PEAK_ALIGN_DELAY } else { 0u64 }
+    let hold_extra = if lim.true_peak { TRUE_PEAK_HOLD_SAMPLES } else { 0u64 }
+    let new_audio_delay = new_la + det_delay
+    let new_win_len = new_la + 1u64 + hold_extra
+    let new_b1 = (new_la + 2u64) / 2u64
+    let new_b2 = (new_la + 2u64) - new_b1
+
+    let geom_changed = force_reset
+        || new_la != lim.la_samples
+        || new_audio_delay != lim.audio_delay
+        || new_win_len != lim.win_len
+        || new_b1 != lim.box1_len
+        || new_b2 != lim.box2_len
+
+    lim.la_samples = new_la
+    lim.audio_delay = new_audio_delay
+    lim.win_len = new_win_len
+    lim.box1_len = new_b1
+    lim.box2_len = new_b2
+
+    if geom_changed {
+        lim.reset()
+    }
+}
+
+pub fn BrickwallLimiter.set_ceiling_db(mut lim: BrickwallLimiter, ceiling_db: f64) {
+    lim.ceiling_db = blood_dsp_core.math.clamp_f64(ceiling_db, -24.0, 0.0)
+    lim.ceiling_lin = db_to_gain(lim.ceiling_db)
+}
+
+pub fn BrickwallLimiter.set_drive_db(mut lim: BrickwallLimiter, drive_db: f64) {
+    lim.drive_db = blood_dsp_core.math.clamp_f64(drive_db, 0.0, 24.0)
+    lim.drive_lin = db_to_gain(lim.drive_db)
+}
+
+pub fn BrickwallLimiter.set_release_ms(mut lim: BrickwallLimiter, release_ms: f64) {
+    lim.release_ms = blood_dsp_core.math.clamp_f64(release_ms, 5.0, 2000.0)
+    lim.k_rel = one_pole_coeff(lim.release_ms, lim.sample_rate)
+    lim.k_slow_rel = one_pole_coeff(lim.release_ms * 4.0, lim.sample_rate)
+}
+
+pub fn BrickwallLimiter.set_lookahead_ms(mut lim: BrickwallLimiter, lookahead_ms: f64) {
+    lim.lookahead_ms = blood_dsp_core.math.clamp_f64(lookahead_ms, MIN_LIMITER_LOOKAHEAD_MS, MAX_LOOKAHEAD_MS)
+    lim.update_coeffs(false)
+}
+
+pub fn BrickwallLimiter.set_true_peak(mut lim: BrickwallLimiter, enabled: bool) {
+    lim.true_peak = enabled
+    lim.update_coeffs(false)
+}
+
+/// Total limiter latency in whole samples (look-ahead plus true-peak FIR alignment when active).
+pub fn BrickwallLimiter.latency_samples(lim: BrickwallLimiter) -> u32 {
+    lim.audio_delay.to_u32()
+}
+
+/// Current gain reduction in positive dB (>= 0.0).
+pub fn BrickwallLimiter.gain_reduction_db(lim: BrickwallLimiter) -> f64 {
+    if lim.applied_gain < 1.0 {
+        -blood_dsp_core.math.lin_to_db_f64(lim.applied_gain)
+    } else {
+        0.0
+    }
+}
+
+/// Processes one stereo frame through the look-ahead brickwall limiter.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BrickwallLimiter.process_stereo(mut lim: BrickwallLimiter, in_l: f64, in_r: f64) -> (f64, f64) {
+    let xl = sanitize_f64(in_l) * lim.drive_lin
+    let xr = sanitize_f64(in_r) * lim.drive_lin
+
+    // 1. Linked peak or 4x true-peak detection.
+    let pk: f64 = 0.0
+    if lim.true_peak {
+        let tpl = lim.tp_l.tick(xl)
+        let tpr = lim.tp_r.tick(xr)
+        pk = max_f64(tpl, tpr)
+    } else {
+        pk = max_f64(std.f64.abs(xl), std.f64.abs(xr))
+    }
+
+    let g_req = if pk > lim.ceiling_lin { lim.ceiling_lin / pk } else { 1.0 }
+
+    // 2. O(1) amortized monotonic deque sliding-window minimum over `win_len` samples.
+    let idx = lim.sample_idx
+    let mask = lim.deq_mask
+    while lim.deq_head != lim.deq_tail {
+        let back = (lim.deq_tail + mask) & mask
+        if lim.deq_val[back] >= g_req {
+            lim.deq_tail = back
+        } else {
+            break
+        }
+    }
+    lim.deq_idx[lim.deq_tail] = idx
+    lim.deq_val[lim.deq_tail] = g_req
+    lim.deq_tail = (lim.deq_tail + 1u64) & mask
+
+    while lim.deq_head != lim.deq_tail {
+        if lim.deq_idx[lim.deq_head] + lim.win_len <= idx {
+            lim.deq_head = (lim.deq_head + 1u64) & mask
+        } else {
+            break
+        }
+    }
+    lim.sample_idx = idx + 1u64
+    let g_min = lim.deq_val[lim.deq_head]
+
+    // 3. Instant-attack, dual-stage program-dependent release in dB domain (`g_held <= g_min`).
+    let gr_min_db = if g_min < 1.0 { blood_dsp_core.math.lin_to_db_f64(g_min) } else { 0.0 }
+    if gr_min_db < lim.fast_db {
+        lim.fast_db = gr_min_db
+    } else {
+        lim.fast_db = blood_dsp_core.math.flush_denormal_f64(
+            lim.fast_db + lim.k_rel * (gr_min_db - lim.fast_db),
+        )
+    }
+    let ks = if lim.fast_db < lim.slow_db { lim.k_slow_att } else { lim.k_slow_rel }
+    lim.slow_db = blood_dsp_core.math.flush_denormal_f64(
+        lim.slow_db + ks * (lim.fast_db - lim.slow_db),
+    )
+    let held_db = min_f64(lim.fast_db, AUTO_RELEASE_HOLD * lim.slow_db)
+    let g_held = if held_db < 0.0 { min_f64(g_min, db_to_gain(held_db)) } else { g_min }
+
+    // 4. Drift-free 40-bit fixed-point dual-boxcar S-curve smoother (`g_applied <= g_req` at peak).
+    let q0 = if g_held <= 0.0 {
+        0u64
+    } else if g_held >= 1.0 {
+        SCALE_40_U64
+    } else {
+        let q = std.f64.floor(g_held * SCALE_40_F64).to_u64()
+        if q > SCALE_40_U64 { SCALE_40_U64 } else { q }
+    }
+
+    let old1 = lim.box1_buf[lim.box1_pos]
+    lim.box1_sum = lim.box1_sum - old1 + q0
+    lim.box1_buf[lim.box1_pos] = q0
+    lim.box1_pos = lim.box1_pos + 1u64
+    if lim.box1_pos >= lim.box1_len { lim.box1_pos = 0u64 }
+    let q1 = lim.box1_sum / lim.box1_len
+
+    let old2 = lim.box2_buf[lim.box2_pos]
+    lim.box2_sum = lim.box2_sum - old2 + q1
+    lim.box2_buf[lim.box2_pos] = q1
+    lim.box2_pos = lim.box2_pos + 1u64
+    if lim.box2_pos >= lim.box2_len { lim.box2_pos = 0u64 }
+
+    let g_applied = lim.box2_sum.to_f64() / (lim.box2_len.to_f64() * SCALE_40_F64)
+    lim.applied_gain = g_applied
+
+    // 5. Apply smooth look-ahead gain to delayed stereo audio.
+    let (dl, dr) = lim.audio_ring.tick(xl, xr, lim.audio_delay)
+    let out_l = blood_dsp_core.math.flush_denormal_f64(dl * g_applied)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(dr * g_applied)
+    (out_l, out_r)
+}
+
+// ============================================================================
+// 6. Downward Expander / Noise Gate
+// ============================================================================
+
+/// Stereo downward expander / hard noise gate with open/close hysteresis, hold timer,
+/// range floor clamp, and optional bandpass-filtered internal or external sidechain.
+pub struct GateExpander {
+    pub sample_rate: f64
+    pub detector: DetectorMode
+    pub threshold_db: f64
+    pub hysteresis_db: f64
+    pub ratio: f64
+    pub range_db: f64
+    pub attack_ms: f64
+    pub hold_ms: f64
+    pub release_ms: f64
+    pub sc_hpf_hz: f64
+    pub sc_lpf_hz: f64
+
+    priv k_att: f64
+    priv k_rel: f64
+    priv k_det_rel: f64
+    priv k_rms: f64
+    priv hold_samples: u64
+    priv hpf_on: bool
+    priv lpf_on: bool
+
+    priv det_env: f64
+    priv rms_sq: f64
+    priv open: bool
+    priv hold_remaining: u64
+    priv gr_db: f64
+
+    priv sc_hp_l: blood_dsp_core.filters.CytomicSvf
+    priv sc_hp_r: blood_dsp_core.filters.CytomicSvf
+    priv sc_lp_l: blood_dsp_core.filters.CytomicSvf
+    priv sc_lp_r: blood_dsp_core.filters.CytomicSvf
+}
+
+/// Creates a stereo gate/expander with defaults: threshold -40 dB, hysteresis 4 dB,
+/// ratio 10:1, range floor -80 dB, attack 1 ms, hold 50 ms, release 100 ms, sidechain filters off.
+pub fn GateExpander.new(sample_rate: f64) -> GateExpander {
+    let sr = valid_rate(sample_rate)
+    let g = GateExpander {
+        sample_rate: sr
+        detector: .Peak
+        threshold_db: -40.0
+        hysteresis_db: 4.0
+        ratio: 10.0
+        range_db: -80.0
+        attack_ms: 1.0
+        hold_ms: 50.0
+        release_ms: 100.0
+        sc_hpf_hz: 20.0
+        sc_lpf_hz: 20000.0
+
+        k_att: 0.0
+        k_rel: 0.0
+        k_det_rel: 0.0
+        k_rms: 0.0
+        hold_samples: 0u64
+        hpf_on: false
+        lpf_on: false
+
+        det_env: 0.0
+        rms_sq: 0.0
+        open: false
+        hold_remaining: 0u64
+        gr_db: -80.0
+
+        sc_hp_l: blood_dsp_core.filters.CytomicSvf.new(sr)
+        sc_hp_r: blood_dsp_core.filters.CytomicSvf.new(sr)
+        sc_lp_l: blood_dsp_core.filters.CytomicSvf.new(sr)
+        sc_lp_r: blood_dsp_core.filters.CytomicSvf.new(sr)
+    }
+    g.update_coeffs()
+    g.reset()
+    g
+}
+
+/// Reconfigures sample rate and resets gate and sidechain filter state.
+pub fn GateExpander.prepare(mut g: GateExpander, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    g.sample_rate = sr
+    g.sc_hp_l.prepare(sr)
+    g.sc_hp_r.prepare(sr)
+    g.sc_lp_l.prepare(sr)
+    g.sc_lp_r.prepare(sr)
+    g.update_coeffs()
+    g.reset()
+}
+
+/// Resets the gate to closed at its range floor and clears sidechain filters.
+pub fn GateExpander.reset(mut g: GateExpander) {
+    g.det_env = 0.0
+    g.rms_sq = 0.0
+    g.open = false
+    g.hold_remaining = 0u64
+    g.gr_db = if g.ratio > 1.0 { g.range_db } else { 0.0 }
+    g.sc_hp_l.reset()
+    g.sc_hp_r.reset()
+    g.sc_lp_l.reset()
+    g.sc_lp_r.reset()
+}
+
+priv fn GateExpander.update_coeffs(mut g: GateExpander) {
+    let sr = g.sample_rate
+    g.k_att = one_pole_coeff(g.attack_ms, sr)
+    g.k_rel = one_pole_coeff(g.release_ms, sr)
+    g.k_det_rel = one_pole_coeff(2.0, sr)
+    g.k_rms = one_pole_coeff(5.0, sr)
+    g.hold_samples = std.f64.round(g.hold_ms * 0.001 * sr).to_u64()
+
+    let hp_was_on = g.hpf_on
+    let hp_hz = blood_dsp_core.math.clamp_f64(g.sc_hpf_hz, 20.0, 0.45 * sr)
+    g.hpf_on = hp_hz > SC_HPF_OFF_HZ
+    if g.hpf_on {
+        if !hp_was_on {
+            g.sc_hp_l.reset()
+            g.sc_hp_r.reset()
+        }
+        g.sc_hp_l.set_params(blood_dsp_core.filters.SvfMode.HighPass, hp_hz, BUTTERWORTH_Q, 0.0)
+        g.sc_hp_r.set_params(blood_dsp_core.filters.SvfMode.HighPass, hp_hz, BUTTERWORTH_Q, 0.0)
+    }
+
+    let lp_was_on = g.lpf_on
+    let lp_max = min_f64(SC_LPF_OFF_HZ, 0.45 * sr)
+    let lp_hz = blood_dsp_core.math.clamp_f64(g.sc_lpf_hz, 20.0, 20000.0)
+    g.lpf_on = lp_hz < lp_max
+    if g.lpf_on {
+        if !lp_was_on {
+            g.sc_lp_l.reset()
+            g.sc_lp_r.reset()
+        }
+        g.sc_lp_l.set_params(blood_dsp_core.filters.SvfMode.LowPass, lp_hz, BUTTERWORTH_Q, 0.0)
+        g.sc_lp_r.set_params(blood_dsp_core.filters.SvfMode.LowPass, lp_hz, BUTTERWORTH_Q, 0.0)
+    }
+
+    if g.gr_db < g.range_db { g.gr_db = g.range_db }
+}
+
+pub fn GateExpander.set_detector(mut g: GateExpander, mode: DetectorMode) {
+    g.detector = mode
+}
+
+pub fn GateExpander.set_threshold_db(mut g: GateExpander, threshold_db: f64) {
+    g.threshold_db = blood_dsp_core.math.clamp_f64(threshold_db, -80.0, 0.0)
+}
+
+pub fn GateExpander.set_hysteresis_db(mut g: GateExpander, hysteresis_db: f64) {
+    g.hysteresis_db = blood_dsp_core.math.clamp_f64(hysteresis_db, 0.0, 18.0)
+}
+
+pub fn GateExpander.set_ratio(mut g: GateExpander, ratio: f64) {
+    g.ratio = blood_dsp_core.math.clamp_f64(ratio, 1.0, 100.0)
+}
+
+pub fn GateExpander.set_range_db(mut g: GateExpander, range_db: f64) {
+    g.range_db = blood_dsp_core.math.clamp_f64(range_db, -90.0, 0.0)
+    if g.gr_db < g.range_db { g.gr_db = g.range_db }
+}
+
+pub fn GateExpander.set_attack_ms(mut g: GateExpander, attack_ms: f64) {
+    g.attack_ms = blood_dsp_core.math.clamp_f64(attack_ms, 0.05, 100.0)
+    g.k_att = one_pole_coeff(g.attack_ms, g.sample_rate)
+}
+
+pub fn GateExpander.set_hold_ms(mut g: GateExpander, hold_ms: f64) {
+    g.hold_ms = blood_dsp_core.math.clamp_f64(hold_ms, 0.0, 1000.0)
+    g.hold_samples = std.f64.round(g.hold_ms * 0.001 * g.sample_rate).to_u64()
+}
+
+pub fn GateExpander.set_release_ms(mut g: GateExpander, release_ms: f64) {
+    g.release_ms = blood_dsp_core.math.clamp_f64(release_ms, 5.0, 2000.0)
+    g.k_rel = one_pole_coeff(g.release_ms, g.sample_rate)
+}
+
+pub fn GateExpander.set_times_ms(mut g: GateExpander, attack_ms: f64, hold_ms: f64, release_ms: f64) {
+    g.attack_ms = blood_dsp_core.math.clamp_f64(attack_ms, 0.05, 100.0)
+    g.hold_ms = blood_dsp_core.math.clamp_f64(hold_ms, 0.0, 1000.0)
+    g.release_ms = blood_dsp_core.math.clamp_f64(release_ms, 5.0, 2000.0)
+    g.update_coeffs()
+}
+
+pub fn GateExpander.set_sc_hpf_hz(mut g: GateExpander, hz: f64) {
+    g.sc_hpf_hz = blood_dsp_core.math.clamp_f64(hz, 20.0, 20000.0)
+    g.update_coeffs()
+}
+
+pub fn GateExpander.set_sc_lpf_hz(mut g: GateExpander, hz: f64) {
+    g.sc_lpf_hz = blood_dsp_core.math.clamp_f64(hz, 20.0, 20000.0)
+    g.update_coeffs()
+}
+
+pub fn GateExpander.set_sc_bandpass_hz(mut g: GateExpander, hpf_hz: f64, lpf_hz: f64) {
+    g.sc_hpf_hz = blood_dsp_core.math.clamp_f64(hpf_hz, 20.0, 20000.0)
+    g.sc_lpf_hz = blood_dsp_core.math.clamp_f64(lpf_hz, 20.0, 20000.0)
+    g.update_coeffs()
+}
+
+/// Current gate attenuation in positive dB (>= 0.0).
+pub fn GateExpander.gain_reduction_db(g: GateExpander) -> f64 {
+    if g.gr_db < 0.0 { -g.gr_db } else { 0.0 }
+}
+
+/// True when the gate is open (either above threshold/hysteresis or holding open).
+pub fn GateExpander.is_open(g: GateExpander) -> bool {
+    g.open
+}
+
+/// Processes one stereo frame with an external sidechain key `(sc_l, sc_r)`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GateExpander.process_stereo_sc(
+    mut g: GateExpander,
+    l: f64,
+    r: f64,
+    sc_l: f64,
+    sc_r: f64,
+) -> (f64, f64) {
+    let xl = sanitize_f64(l)
+    let xr = sanitize_f64(r)
+    let sl = sanitize_f64(sc_l)
+    let sr_in = sanitize_f64(sc_r)
+
+    if g.hpf_on {
+        sl = sanitize_f64(g.sc_hp_l.tick(sl.to_f32()).to_f64())
+        sr_in = sanitize_f64(g.sc_hp_r.tick(sr_in.to_f32()).to_f64())
+    }
+    if g.lpf_on {
+        sl = sanitize_f64(g.sc_lp_l.tick(sl.to_f32()).to_f64())
+        sr_in = sanitize_f64(g.sc_lp_r.tick(sr_in.to_f32()).to_f64())
+    }
+
+    let level: f64 = 0.0
+    match g.detector {
+        .Peak => {
+            let pk = max_f64(std.f64.abs(sl), std.f64.abs(sr_in))
+            if pk > g.det_env {
+                g.det_env = pk
+            } else {
+                g.det_env = blood_dsp_core.math.flush_denormal_f64(
+                    g.det_env + g.k_det_rel * (pk - g.det_env),
+                )
+            }
+            level = g.det_env
+        }
+        .Rms => {
+            let pwr = max_f64(sl * sl, sr_in * sr_in)
+            g.rms_sq = blood_dsp_core.math.flush_denormal_f64(g.rms_sq + g.k_rms * (pwr - g.rms_sq))
+            level = std.f64.sqrt(if g.rms_sq > 0.0 { g.rms_sq } else { 0.0 })
+        }
+    }
+
+    let level_db = blood_dsp_core.math.lin_to_db_f64(level)
+    let open_th = g.threshold_db
+    let close_th = open_th - g.hysteresis_db
+    let target_db: f64 = 0.0
+
+    if g.open {
+        if level_db >= close_th {
+            g.hold_remaining = g.hold_samples
+            target_db = 0.0
+        } else if g.hold_remaining > 0u64 {
+            g.hold_remaining = g.hold_remaining - 1u64
+            target_db = 0.0
+        } else {
+            g.open = false
+            target_db = gate_gain_curve_db(level_db, open_th, g.ratio, g.range_db)
+        }
+    } else {
+        if level_db >= open_th {
+            g.open = true
+            g.hold_remaining = g.hold_samples
+            target_db = 0.0
+        } else {
+            target_db = gate_gain_curve_db(level_db, open_th, g.ratio, g.range_db)
+        }
+    }
+
+    // For a gate: opening (`target > gr`) uses Attack; closing (`target < gr`) uses Release.
+    let k = if target_db > g.gr_db { g.k_att } else { g.k_rel }
+    g.gr_db = blood_dsp_core.math.flush_denormal_f64(g.gr_db + k * (target_db - g.gr_db))
+    if g.gr_db < g.range_db { g.gr_db = g.range_db }
+    if g.gr_db > 0.0 { g.gr_db = 0.0 }
+
+    let gain = db_to_gain(g.gr_db)
+    let out_l = blood_dsp_core.math.flush_denormal_f64(xl * gain)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(xr * gain)
+    (out_l, out_r)
+}
+
+/// Processes one stereo frame using internal sidechain detection.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn GateExpander.process_stereo(mut g: GateExpander, l: f64, r: f64) -> (f64, f64) {
+    g.process_stereo_sc(l, r, l, r)
+}
+
+// ============================================================================
+// 7. Phase-Coherent 3-Band Multiband Dynamics
+// ============================================================================
+
+/// 3-band phase-coherent stereo dynamics processor built on `cascade.ThreeBandSplit` (LR4
+/// crossovers with all-pass phase compensation) and three independent `Compressor` bands.
+///
+/// Automatically aligns per-band look-ahead latencies (including bypassed bands) so `low + mid + high`
+/// remains phase-coherent and sums flat at unity across the audio spectrum.
+pub struct MultibandDynamics {
+    pub sample_rate: f64
+    pub low_hz: f64
+    pub high_hz: f64
+    pub low: Compressor
+    pub mid: Compressor
+    pub high: Compressor
+    pub bypass: [bool; 3]
+    pub solo: [bool; 3]
+    pub mute: [bool; 3]
+    pub band_makeup_db: [f64; 3]
+
+    priv band_makeup_lin: [f64; 3]
+    priv split_l: blood_dsp_core.cascade.ThreeBandSplit
+    priv split_r: blood_dsp_core.cascade.ThreeBandSplit
+    priv align_low: StereoDelayRing
+    priv align_mid: StereoDelayRing
+    priv align_high: StereoDelayRing
+}
+
+/// Creates a 3-band LR4 dynamics processor with crossovers at `low_hz` and `high_hz`.
+pub fn MultibandDynamics.new(sample_rate: f64, low_hz: f64, high_hz: f64) -> MultibandDynamics {
+    let sr = valid_rate(sample_rate)
+    let lo = blood_dsp_core.math.clamp_f64(low_hz, 20.0, 0.45 * sr)
+    let hi = blood_dsp_core.math.clamp_f64(high_hz, lo, 0.45 * sr)
+    let max_la = std.f64.ceil(sr * MAX_LOOKAHEAD_MS * 0.001).to_u64()
+    MultibandDynamics {
+        sample_rate: sr
+        low_hz: lo
+        high_hz: hi
+        low: Compressor.new(sr)
+        mid: Compressor.new(sr)
+        high: Compressor.new(sr)
+        bypass: [false, false, false]
+        solo: [false, false, false]
+        mute: [false, false, false]
+        band_makeup_db: [0.0, 0.0, 0.0]
+
+        band_makeup_lin: [1.0, 1.0, 1.0]
+        split_l: blood_dsp_core.cascade.ThreeBandSplit.new(
+            sr, blood_dsp_core.cascade.LinkwitzRileyOrder.Lr4, lo, hi,
+        )
+        split_r: blood_dsp_core.cascade.ThreeBandSplit.new(
+            sr, blood_dsp_core.cascade.LinkwitzRileyOrder.Lr4, lo, hi,
+        )
+        align_low: StereoDelayRing.new(max_la)
+        align_mid: StereoDelayRing.new(max_la)
+        align_high: StereoDelayRing.new(max_la)
+    }
+}
+
+/// Reconfigures sample rate, updates crossovers and band compressors, resizes alignment rings,
+/// and clears all state.
+pub fn MultibandDynamics.prepare(mut mb: MultibandDynamics, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    mb.sample_rate = sr
+    let lo = blood_dsp_core.math.clamp_f64(mb.low_hz, 20.0, 0.45 * sr)
+    let hi = blood_dsp_core.math.clamp_f64(mb.high_hz, lo, 0.45 * sr)
+    mb.low_hz = lo
+    mb.high_hz = hi
+    mb.split_l = blood_dsp_core.cascade.ThreeBandSplit.new(
+        sr, blood_dsp_core.cascade.LinkwitzRileyOrder.Lr4, lo, hi,
+    )
+    mb.split_r = blood_dsp_core.cascade.ThreeBandSplit.new(
+        sr, blood_dsp_core.cascade.LinkwitzRileyOrder.Lr4, lo, hi,
+    )
+    mb.low.prepare(sr)
+    mb.mid.prepare(sr)
+    mb.high.prepare(sr)
+    let max_la = std.f64.ceil(sr * MAX_LOOKAHEAD_MS * 0.001).to_u64()
+    mb.align_low.resize(max_la)
+    mb.align_mid.resize(max_la)
+    mb.align_high.resize(max_la)
+}
+
+/// Clears crossover filter states, all three band compressors, and latency alignment rings.
+pub fn MultibandDynamics.reset(mut mb: MultibandDynamics) {
+    mb.split_l.reset()
+    mb.split_r.reset()
+    mb.low.reset()
+    mb.mid.reset()
+    mb.high.reset()
+    mb.align_low.reset()
+    mb.align_mid.reset()
+    mb.align_high.reset()
+}
+
+/// Moves both LR4 crossover frequencies while keeping filter state.
+pub fn MultibandDynamics.set_crossovers(mut mb: MultibandDynamics, low_hz: f64, high_hz: f64) {
+    let lo = blood_dsp_core.math.clamp_f64(low_hz, 20.0, 0.45 * mb.sample_rate)
+    let hi = blood_dsp_core.math.clamp_f64(high_hz, lo, 0.45 * mb.sample_rate)
+    mb.low_hz = lo
+    mb.high_hz = hi
+    mb.split_l.set_crossovers(lo, hi)
+    mb.split_r.set_crossovers(lo, hi)
+}
+
+/// Sets a unified look-ahead time (in milliseconds, 0..10 ms) across all three bands.
+pub fn MultibandDynamics.set_lookahead_ms(mut mb: MultibandDynamics, ms: f64) {
+    mb.low.set_lookahead_ms(ms)
+    mb.mid.set_lookahead_ms(ms)
+    mb.high.set_lookahead_ms(ms)
+}
+
+/// Enables or disables dynamics bypass for band `0` (low), `1` (mid), or `2` (high).
+pub fn MultibandDynamics.set_band_bypass(mut mb: MultibandDynamics, band: u32, bypass: bool) {
+    if band < 3u32 { mb.bypass[band.to_u64()] = bypass }
+}
+
+/// Enables or disables solo for band `0` (low), `1` (mid), or `2` (high).
+pub fn MultibandDynamics.set_band_solo(mut mb: MultibandDynamics, band: u32, solo: bool) {
+    if band < 3u32 { mb.solo[band.to_u64()] = solo }
+}
+
+/// Enables or disables mute for band `0` (low), `1` (mid), or `2` (high).
+pub fn MultibandDynamics.set_band_mute(mut mb: MultibandDynamics, band: u32, mute: bool) {
+    if band < 3u32 { mb.mute[band.to_u64()] = mute }
+}
+
+/// Sets output makeup gain (`-24..24 dB`) for band `0` (low), `1` (mid), or `2` (high).
+pub fn MultibandDynamics.set_band_makeup_db(mut mb: MultibandDynamics, band: u32, db: f64) {
+    if band < 3u32 {
+        let clamped = blood_dsp_core.math.clamp_f64(db, -24.0, 24.0)
+        mb.band_makeup_db[band.to_u64()] = clamped
+        mb.band_makeup_lin[band.to_u64()] = db_to_gain(clamped)
+    }
+}
+
+/// Overall latency in whole samples (the maximum look-ahead latency across all three bands).
+pub fn MultibandDynamics.latency_samples(mb: MultibandDynamics) -> u32 {
+    max_u32(mb.low.latency_samples(), max_u32(mb.mid.latency_samples(), mb.high.latency_samples()))
+}
+
+/// Current gain reduction in positive dB for band `0` (low), `1` (mid), or `2` (high).
+pub fn MultibandDynamics.band_gain_reduction_db(mb: MultibandDynamics, band: u32) -> f64 {
+    if band == 0u32 {
+        if mb.bypass[0] { 0.0 } else { mb.low.gain_reduction_db() }
+    } else if band == 1u32 {
+        if mb.bypass[1] { 0.0 } else { mb.mid.gain_reduction_db() }
+    } else if band == 2u32 {
+        if mb.bypass[2] { 0.0 } else { mb.high.gain_reduction_db() }
+    } else {
+        0.0
+    }
+}
+
+/// Processes one stereo frame through the phase-coherent 3-band dynamics engine.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn MultibandDynamics.process_stereo(mut mb: MultibandDynamics, l: f64, r: f64) -> (f64, f64) {
+    let xl = sanitize_f64(l)
+    let xr = sanitize_f64(r)
+
+    let (lo_l, mid_l, hi_l) = mb.split_l.process(xl)
+    let (lo_r, mid_r, hi_r) = mb.split_r.process(xr)
+
+    let lat0 = mb.low.latency_samples()
+    let lat1 = mb.mid.latency_samples()
+    let lat2 = mb.high.latency_samples()
+    let max_lat = max_u32(lat0, max_u32(lat1, lat2))
+
+    let (b0_l, b0_r) = if mb.bypass[0] {
+        mb.align_low.tick(lo_l, lo_r, max_lat.to_u64())
+    } else {
+        let (cl, cr) = mb.low.process_stereo(lo_l, lo_r)
+        mb.align_low.tick(cl * mb.band_makeup_lin[0], cr * mb.band_makeup_lin[0], (max_lat - lat0).to_u64())
+    }
+
+    let (b1_l, b1_r) = if mb.bypass[1] {
+        mb.align_mid.tick(mid_l, mid_r, max_lat.to_u64())
+    } else {
+        let (cl, cr) = mb.mid.process_stereo(mid_l, mid_r)
+        mb.align_mid.tick(cl * mb.band_makeup_lin[1], cr * mb.band_makeup_lin[1], (max_lat - lat1).to_u64())
+    }
+
+    let (b2_l, b2_r) = if mb.bypass[2] {
+        mb.align_high.tick(hi_l, hi_r, max_lat.to_u64())
+    } else {
+        let (cl, cr) = mb.high.process_stereo(hi_l, hi_r)
+        mb.align_high.tick(cl * mb.band_makeup_lin[2], cr * mb.band_makeup_lin[2], (max_lat - lat2).to_u64())
+    }
+
+    let any_solo = mb.solo[0] || mb.solo[1] || mb.solo[2]
+    let on0 = if any_solo { mb.solo[0] } else { !mb.mute[0] }
+    let on1 = if any_solo { mb.solo[1] } else { !mb.mute[1] }
+    let on2 = if any_solo { mb.solo[2] } else { !mb.mute[2] }
+
+    let out_l = (if on0 { b0_l } else { 0.0 })
+        + (if on1 { b1_l } else { 0.0 })
+        + (if on2 { b2_l } else { 0.0 })
+    let out_r = (if on0 { b0_r } else { 0.0 })
+        + (if on1 { b1_r } else { 0.0 })
+        + (if on2 { b2_r } else { 0.0 })
+    (blood_dsp_core.math.flush_denormal_f64(out_l), blood_dsp_core.math.flush_denormal_f64(out_r))
+}

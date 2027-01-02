@@ -1,0 +1,1151 @@
+namespace blood_dsp_core.dynamics_tests
+
+priv const TAU: f64 = 6.28318530717958647692
+priv const SR: f64 = 48000.0
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn db(x: f64) -> f64 {
+    blood_dsp_core.math.lin_to_db_f64(x)
+}
+
+priv fn lin(x_db: f64) -> f64 {
+    blood_dsp_core.math.db_to_lin_f64(x_db)
+}
+
+/// Measures 4x oversampled true peak of a stream via `blood_dsp_core.rates.HalfBandFir15`.
+priv fn measure_halfband_tp4x(samples: Vec<f64>) -> f64 {
+    let up1 = blood_dsp_core.rates.HalfBandFir15.new()
+    let up2 = blood_dsp_core.rates.HalfBandFir15.new()
+    let peak = 0.0
+    let i = 0u64
+    while i < samples.len() {
+        let (a, b) = up1.up(samples[i])
+        let (c0, d0) = up2.up(a)
+        let (c1, d1) = up2.up(b)
+        let m0 = std.f64.max(std.f64.abs(c0), std.f64.abs(d0))
+        let m1 = std.f64.max(std.f64.abs(c1), std.f64.abs(d1))
+        let m = std.f64.max(m0, m1)
+        if m > peak { peak = m }
+        i = i + 1u64
+    }
+    peak
+}
+
+/// Measures 4x oversampled true peak via `TruePeakDetector4x`.
+priv fn measure_polyphase_tp4x(samples: Vec<f64>) -> f64 {
+    let det = blood_dsp_core.dynamics.TruePeakDetector4x.new()
+    let peak = 0.0
+    let i = 0u64
+    while i < samples.len() {
+        let p = det.tick(samples[i])
+        if p > peak { peak = p }
+        i = i + 1u64
+    }
+    peak
+}
+
+// ============================================================================
+// 1. Static transfer curves (pure control laws + live Compressor)
+// ============================================================================
+
+test "dynamics_pure_comp_gain_curve_hard_and_soft_knee" {
+    // Hard knee (0 dB): threshold -20 dB, ratio 4:1 -> slope = -0.75.
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-40.0, -20.0, 4.0, 0.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-20.0, -20.0, 4.0, 0.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-12.0, -20.0, 4.0, 0.0), -6.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(0.0, -20.0, 4.0, 0.0), -15.0, 1.0e-12)
+
+    // Ratio 1:1 produces 0 dB everywhere.
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(0.0, -40.0, 1.0, 12.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(0.0, -40.0, 0.5, 12.0), 0.0, 1.0e-12)
+
+    // Soft knee (12 dB wide, centered at -20 dB -> transition in [-26, -14]).
+    // Below knee (-26 dB): 0 dB.
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-26.0, -20.0, 4.0, 12.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-30.0, -20.0, 4.0, 12.0), 0.0, 1.0e-12)
+    // At threshold (-20 dB): slope * knee / 8 = -0.75 * 12 / 8 = -1.125 dB.
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-20.0, -20.0, 4.0, 12.0), -1.125, 1.0e-12)
+    // Upper knee edge (-14 dB): matches hard knee slope * 6 = -4.5 dB.
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(-14.0, -20.0, 4.0, 12.0), -4.5, 1.0e-12)
+    // Above knee (0 dB): matches hard knee -15.0 dB.
+    assert near(blood_dsp_core.dynamics.comp_gain_curve_db(0.0, -20.0, 4.0, 12.0), -15.0, 1.0e-12)
+
+    // Monotonic and non-positive across [-60, 0] dB, plus NaN safety.
+    let prev: f64 = 0.0
+    let lvl: f64 = -60.0
+    while lvl <= 0.0 {
+        let g = blood_dsp_core.dynamics.comp_gain_curve_db(lvl, -18.0, 6.0, 10.0)
+        assert g <= 0.0 && g <= prev + 1.0e-12
+        prev = g
+        lvl = lvl + 1.0
+    }
+    let nan = 0.0 / 0.0
+    assert blood_dsp_core.dynamics.comp_gain_curve_db(nan, -18.0, 4.0, 6.0) == 0.0
+}
+
+test "dynamics_pure_gate_gain_curve_and_range_clamp" {
+    // Above threshold: 0 dB.
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-10.0, -30.0, 4.0, -60.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-30.0, -30.0, 4.0, -60.0), 0.0, 1.0e-12)
+    // 2:1 expander, 10 dB below threshold -> -10 dB gain change.
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-40.0, -30.0, 2.0, -60.0), -10.0, 1.0e-12)
+    // 4:1 expander, 10 dB below threshold -> -30 dB gain change.
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-40.0, -30.0, 4.0, -60.0), -30.0, 1.0e-12)
+    // 4:1 expander, 30 dB below threshold -> -90 dB raw, clamped at range_db = -60 dB.
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-60.0, -30.0, 4.0, -60.0), -60.0, 1.0e-12)
+    // Hard gate (100:1), 2 dB below -> clamped at -45 dB.
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-32.0, -30.0, 100.0, -45.0), -45.0, 1.0e-12)
+    // Range 0 dB or ratio 1:1 -> 0 dB everywhere.
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-80.0, -20.0, 10.0, 0.0), 0.0, 1.0e-12)
+    assert near(blood_dsp_core.dynamics.gate_gain_curve_db(-80.0, -20.0, 1.0, -60.0), 0.0, 1.0e-12)
+    let nan = 0.0 / 0.0
+    assert blood_dsp_core.dynamics.gate_gain_curve_db(nan, -30.0, 4.0, -60.0) == 0.0
+}
+
+test "dynamics_compressor_live_transfer_curve_hard_and_soft_knee" {
+    let levels: [f64; 7] = [-36.0, -26.0, -20.0, -16.0, -12.0, -6.0, 0.0]
+    let knees: [f64; 2] = [0.0, 12.0]
+    let ki = 0u64
+    while ki < 2u64 {
+        let knee = knees[ki]
+        let c = blood_dsp_core.dynamics.Compressor.new(SR)
+        c.set_model(.Vca)
+        c.set_detector(.Peak)
+        c.set_threshold_db(-20.0)
+        c.set_ratio(4.0)
+        c.set_knee_db(knee)
+        c.set_times_ms(1.0, 20.0)
+        c.set_makeup_db(0.0)
+        c.set_mix(1.0)
+
+        let li = 0u64
+        while li < 7u64 {
+            c.reset()
+            let lvl_db = levels[li]
+            let amp = lin(lvl_db)
+            let out_l = 0.0
+            let n = 0u32
+            while n < 4800u32 {
+                let (yl, _yr) = c.process_stereo(amp, amp)
+                out_l = yl
+                n = n + 1u32
+            }
+            let want_gr = blood_dsp_core.dynamics.comp_gain_curve_db(lvl_db, -20.0, 4.0, knee)
+            let got_gr = db(std.f64.abs(out_l)) - lvl_db
+            assert near(got_gr, want_gr, 0.05)
+            assert near(c.gain_reduction_db(), -want_gr, 0.05)
+            li = li + 1u64
+        }
+        ki = ki + 1u64
+    }
+
+    // RMS detector mode on a steady 1 kHz sine: RMS = peak - 3.0103 dB.
+    let cr = blood_dsp_core.dynamics.Compressor.new(SR)
+    cr.set_model(.Vca)
+    cr.set_detector(.Rms)
+    cr.set_rms_window_ms(10.0)
+    cr.set_threshold_db(-20.0)
+    cr.set_ratio(4.0)
+    cr.set_knee_db(0.0)
+    cr.set_times_ms(1.0, 20.0)
+    let n = 0u32
+    while n < 12000u32 {
+        let s = std.f64.sin(TAU * 1000.0 * n.to_f64() / SR) // 0 dBFS peak, -3.0103 dBFS RMS
+        let _ = cr.process_stereo(s, s)
+        n = n + 1u32
+    }
+    let want_rms_gr = -blood_dsp_core.dynamics.comp_gain_curve_db(-3.0103, -20.0, 4.0, 0.0)
+    assert near(cr.gain_reduction_db(), want_rms_gr, 0.15)
+}
+
+// ============================================================================
+// 2. Attack / release timing and auto-release
+// ============================================================================
+
+test "dynamics_compressor_attack_release_timing_and_auto_release" {
+    let c = blood_dsp_core.dynamics.Compressor.new(SR)
+    c.set_model(.Vca)
+    c.set_detector(.Peak)
+    c.set_threshold_db(-20.0)
+    c.set_ratio(4.0)
+    c.set_knee_db(0.0)
+    c.set_times_ms(10.0, 100.0)
+    c.set_auto_release(false)
+
+    // Step to 0 dBFS -> target GR = 15.0 dB. After 10 ms (480 samples), reaches 15*(1 - 1/e).
+    let i = 0u32
+    while i < 480u32 {
+        let _ = c.process_stereo(1.0, 1.0)
+        i = i + 1u32
+    }
+    let expected_att = 15.0 * (1.0 - std.f64.exp(-1.0))
+    assert near(c.gain_reduction_db(), expected_att, 0.05)
+
+    // Settle fully at 15.0 dB.
+    i = 0u32
+    while i < 9600u32 {
+        let _ = c.process_stereo(1.0, 1.0)
+        i = i + 1u32
+    }
+    assert near(c.gain_reduction_db(), 15.0, 0.01)
+
+    // Drop to silence: after 100 ms (4800 samples), decays to 15/e.
+    i = 0u32
+    while i < 4800u32 {
+        let _ = c.process_stereo(0.0, 0.0)
+        i = i + 1u32
+    }
+    let expected_rel = 15.0 * std.f64.exp(-1.0)
+    assert near(c.gain_reduction_db(), expected_rel, 0.05)
+
+    // Auto-release: sustained compression holds significantly longer than a short impulse.
+    let c_short = blood_dsp_core.dynamics.Compressor.new(SR)
+    let c_long = blood_dsp_core.dynamics.Compressor.new(SR)
+    c_short.set_threshold_db(-20.0)
+    c_short.set_ratio(6.0)
+    c_short.set_times_ms(0.5, 50.0)
+    c_short.set_auto_release(true)
+    c_long.set_threshold_db(-20.0)
+    c_long.set_ratio(6.0)
+    c_long.set_times_ms(0.5, 50.0)
+    c_long.set_auto_release(true)
+
+    // Short burst: 5 ms (240 samples) at 0 dBFS.
+    i = 0u32
+    while i < 240u32 {
+        let _ = c_short.process_stereo(1.0, 1.0)
+        i = i + 1u32
+    }
+    // Sustained: 500 ms (24000 samples) at 0 dBFS.
+    i = 0u32
+    while i < 24000u32 {
+        let _ = c_long.process_stereo(1.0, 1.0)
+        i = i + 1u32
+    }
+    // Both achieved full peak GR before release.
+    assert c_short.gain_reduction_db() > 14.0
+    assert c_long.gain_reduction_db() > 16.0
+
+    // Measure GR after 120 ms (5760 samples) of silence.
+    i = 0u32
+    while i < 5760u32 {
+        let _ = c_short.process_stereo(0.0, 0.0)
+        let _ = c_long.process_stereo(0.0, 0.0)
+        i = i + 1u32
+    }
+    assert c_long.gain_reduction_db() > c_short.gain_reduction_db() + 4.0
+}
+
+// ============================================================================
+// 3. External sidechain ducking, stereo link, and sidechain HPF
+// ============================================================================
+
+test "dynamics_compressor_external_sidechain_and_stereo_link" {
+    // External sidechain ducking: quiet main signal ducked by loud external sidechain.
+    let c = blood_dsp_core.dynamics.Compressor.new(SR)
+    c.set_threshold_db(-20.0)
+    c.set_ratio(5.0) // 0 dBFS sc -> 20 dB over -> 16 dB GR
+    c.set_times_ms(0.5, 40.0)
+
+    let main_amp = lin(-12.0)
+    // Silent sidechain: main passes untouched.
+    let y_un = 0.0
+    let i = 0u32
+    while i < 2400u32 {
+        let (yl, _yr) = c.process_stereo_sc(main_amp, main_amp, 0.0, 0.0)
+        y_un = yl
+        i = i + 1u32
+    }
+    assert near(y_un, main_amp, 1.0e-12)
+    assert near(c.gain_reduction_db(), 0.0, 1.0e-12)
+
+    // Loud external sidechain (0 dBFS): main ducks by 16 dB.
+    let y_duck = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        let (yl, _yr) = c.process_stereo_sc(main_amp, main_amp, 1.0, 1.0)
+        y_duck = yl
+        i = i + 1u32
+    }
+    assert near(db(y_duck) - db(main_amp), -16.0, 0.05)
+
+    // Stereo link 0.0 (dual mono) vs 1.0 (full linked): loud L, quiet R.
+    let dm = blood_dsp_core.dynamics.Compressor.new(SR)
+    dm.set_threshold_db(-20.0)
+    dm.set_ratio(4.0)
+    dm.set_times_ms(0.5, 40.0)
+    dm.set_stereo_link(0.0)
+    let r_amp = lin(-30.0)
+    let dm_l = 0.0
+    let dm_r = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        let (yl, yr) = dm.process_stereo(1.0, r_amp)
+        dm_l = yl
+        dm_r = yr
+        i = i + 1u32
+    }
+    assert near(db(dm_l), -15.0, 0.05)
+    assert near(dm_r, r_amp, 1.0e-9) // Right channel completely untouched in dual mono.
+
+    let lk = blood_dsp_core.dynamics.Compressor.new(SR)
+    lk.set_threshold_db(-20.0)
+    lk.set_ratio(4.0)
+    lk.set_times_ms(0.5, 40.0)
+    lk.set_stereo_link(1.0)
+    let lk_r = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        let (_yl, yr) = lk.process_stereo(1.0, r_amp)
+        lk_r = yr
+        i = i + 1u32
+    }
+    assert near(db(lk_r) - (-30.0), -15.0, 0.05) // Right channel gets identical 15 dB GR.
+}
+
+test "dynamics_compressor_sidechain_hpf_rejects_50hz_reacts_to_2khz" {
+    let c = blood_dsp_core.dynamics.Compressor.new(SR)
+    c.set_threshold_db(-18.0)
+    c.set_ratio(8.0)
+    c.set_times_ms(1.0, 120.0)
+    c.set_sc_hpf_hz(250.0)
+
+    // 50 Hz kick tone at -6 dBFS: attenuated by ~28 dB in 250 Hz 2-pole HPF -> below threshold.
+    let amp = lin(-6.0)
+    let i = 0u32
+    while i < 14400u32 {
+        let s = amp * std.f64.sin(TAU * 50.0 * i.to_f64() / SR)
+        let _ = c.process_stereo(s, s)
+        i = i + 1u32
+    }
+    assert c.gain_reduction_db() < 0.1
+
+    // 2 kHz tone at -6 dBFS: passes 250 Hz HPF at 0 dB -> strong compression (~10.5 dB).
+    c.reset()
+    i = 0u32
+    while i < 14400u32 {
+        let s = amp * std.f64.sin(TAU * 2000.0 * i.to_f64() / SR)
+        let _ = c.process_stereo(s, s)
+        i = i + 1u32
+    }
+    assert c.gain_reduction_db() > 9.0
+
+    // With HPF <= 20.5 Hz (bypassed), 50 Hz tone triggers full compression.
+    c.set_sc_hpf_hz(20.0)
+    c.reset()
+    i = 0u32
+    while i < 14400u32 {
+        let s = amp * std.f64.sin(TAU * 50.0 * i.to_f64() / SR)
+        let _ = c.process_stereo(s, s)
+        i = i + 1u32
+    }
+    assert c.gain_reduction_db() > 9.0
+}
+
+// ============================================================================
+// 4. Look-ahead latency & phase-aligned 50/50 parallel mix
+// ============================================================================
+
+test "dynamics_compressor_lookahead_latency_and_parallel_phase_alignment" {
+    let c = blood_dsp_core.dynamics.Compressor.new(SR)
+    assert c.latency_samples() == 0u32
+    c.set_lookahead_ms(5.0)
+    assert c.latency_samples() == 240u32
+
+    // Verify exact impulse arrival at sample 240 when uncompressed.
+    c.set_ratio(1.0)
+    c.reset()
+    let hit_idx = 0u32
+    let i = 0u32
+    while i < 300u32 {
+        let x = if i == 0u32 { 0.5 } else { 0.0 }
+        let (yl, _yr) = c.process_stereo(x, x)
+        if std.f64.abs(yl) > 0.25 { hit_idx = i }
+        i = i + 1u32
+    }
+    assert hit_idx == 240u32
+
+    // 50/50 parallel mix across frequencies including comb-null frequency f = SR / (2 * 240) = 100 Hz!
+    // If dry were tapped before look-ahead, 100 Hz and 300 Hz would cancel completely (-inf dB).
+    let freqs: [f64; 5] = [100.0, 300.0, 1000.0, 4000.0, 10000.0]
+    let fi = 0u64
+    while fi < 5u64 {
+        c.reset()
+        c.set_ratio(1.0)
+        c.set_mix(0.5)
+        let hz = freqs[fi]
+        let in_sq = 0.0
+        let out_sq = 0.0
+        let n = 0u32
+        while n < 4800u32 {
+            let x = 0.5 * std.f64.sin(TAU * hz * n.to_f64() / SR)
+            let (yl, _yr) = c.process_stereo(x, x)
+            if n >= 1000u32 {
+                in_sq = in_sq + x * x
+                out_sq = out_sq + yl * yl
+            }
+            n = n + 1u32
+        }
+        let mag_db = 10.0 * std.f64.log10(out_sq / in_sq)
+        assert near(mag_db, 0.0, 0.01)
+        fi = fi + 1u64
+    }
+
+    // Look-ahead catches a sudden transient peak tighter than 0 ms look-ahead.
+    let c0 = blood_dsp_core.dynamics.Compressor.new(SR)
+    let c5 = blood_dsp_core.dynamics.Compressor.new(SR)
+    c0.set_threshold_db(-24.0)
+    c0.set_ratio(10.0)
+    c0.set_times_ms(5.0, 80.0)
+    c0.set_lookahead_ms(0.0)
+
+    c5.set_threshold_db(-24.0)
+    c5.set_ratio(10.0)
+    c5.set_times_ms(5.0, 80.0)
+    c5.set_lookahead_ms(5.0)
+
+    let peak0 = 0.0
+    let peak5 = 0.0
+    i = 0u32
+    while i < 1200u32 {
+        let x = if i >= 200u32 && i < 600u32 { 1.0 } else { 0.0 }
+        let (y0, _) = c0.process_stereo(x, x)
+        let (y5, _) = c5.process_stereo(x, x)
+        if std.f64.abs(y0) > peak0 { peak0 = std.f64.abs(y0) }
+        if std.f64.abs(y5) > peak5 { peak5 = std.f64.abs(y5) }
+        i = i + 1u32
+    }
+    assert peak5 < peak0 * 0.7
+}
+
+// ============================================================================
+// 5. CompModel Vca / Opto / Fet behavioral differences
+// ============================================================================
+
+test "dynamics_compressor_models_vca_opto_fet_behaviors" {
+    let vca = blood_dsp_core.dynamics.Compressor.new(SR)
+    let opto = blood_dsp_core.dynamics.Compressor.new(SR)
+    let fet = blood_dsp_core.dynamics.Compressor.new(SR)
+
+    vca.set_model(.Vca)
+    opto.set_model(.Opto)
+    fet.set_model(.Fet)
+
+    // Configure identical knob parameters (hard knee = 0, attack = 10 ms, release = 60 ms).
+    vca.set_threshold_db(-18.0);  vca.set_ratio(4.0);  vca.set_knee_db(0.0);  vca.set_times_ms(10.0, 60.0)
+    opto.set_threshold_db(-18.0); opto.set_ratio(4.0); opto.set_knee_db(0.0); opto.set_times_ms(10.0, 60.0)
+    fet.set_threshold_db(-18.0);  fet.set_ratio(4.0);  fet.set_knee_db(0.0);  fet.set_times_ms(10.0, 60.0)
+
+    // 1. Soft optical curve: right at threshold (-18 dBFS), hard-knee VCA has 0 dB GR while Opto compresses softly.
+    let th_amp = lin(-18.0)
+    let i = 0u32
+    while i < 9600u32 {
+        let _ = vca.process_stereo(th_amp, th_amp)
+        let _ = opto.process_stereo(th_amp, th_amp)
+        i = i + 1u32
+    }
+    assert near(vca.gain_reduction_db(), 0.0, 1.0e-6)
+    assert opto.gain_reduction_db() > 0.8
+
+    // 2. Fast FET attack: 2 ms after a 0 dBFS step, FET grabs faster than VCA and Opto.
+    vca.reset(); opto.reset(); fet.reset()
+    i = 0u32
+    while i < 96u32 { // 2 ms @ 48 kHz
+        let _ = vca.process_stereo(1.0, 1.0)
+        let _ = opto.process_stereo(1.0, 1.0)
+        let _ = fet.process_stereo(1.0, 1.0)
+        i = i + 1u32
+    }
+    assert fet.gain_reduction_db() > vca.gain_reduction_db() + 1.5
+
+    // 3. Steady-state FET feedback coupling vs VCA feed-forward, plus Opto dual-stage release tail.
+    i = 0u32
+    while i < 24000u32 { // 500 ms sustained tone at 0 dBFS
+        let _ = vca.process_stereo(1.0, 1.0)
+        let _ = opto.process_stereo(1.0, 1.0)
+        let _ = fet.process_stereo(1.0, 1.0)
+        i = i + 1u32
+    }
+    // Feedback-coupled FET has gentler steady-state GR than feed-forward VCA on identical threshold/ratio.
+    assert fet.gain_reduction_db() < vca.gain_reduction_db() - 2.0
+    assert fet.gain_reduction_db() > 5.0
+
+    // Drop to silence for 180 ms (3x release time): Opto T4B memory holds much longer than VCA.
+    i = 0u32
+    while i < 8640u32 {
+        let _ = vca.process_stereo(0.0, 0.0)
+        let _ = opto.process_stereo(0.0, 0.0)
+        i = i + 1u32
+    }
+    assert opto.gain_reduction_db() > vca.gain_reduction_db() + 4.0
+
+    // 4. FET subtle soft saturation adds 3rd harmonic on a 1 kHz sine while VCA stays pure linear.
+    vca.reset(); fet.reset()
+    vca.set_threshold_db(0.0); vca.set_ratio(1.0)
+    fet.set_threshold_db(0.0); fet.set_ratio(1.0)
+    let n_fft = 4800u32
+    let vca_re1 = 0.0; let vca_im1 = 0.0; let vca_re3 = 0.0; let vca_im3 = 0.0
+    let fet_re1 = 0.0; let fet_im1 = 0.0; let fet_re3 = 0.0; let fet_im3 = 0.0
+    i = 0u32
+    while i < n_fft {
+        let ph1 = TAU * 1000.0 * i.to_f64() / SR
+        let ph3 = 3.0 * ph1
+        let x = 0.8 * std.f64.sin(ph1)
+        let (yv, _) = vca.process_stereo(x, x)
+        let (yf, _) = fet.process_stereo(x, x)
+        vca_re1 = vca_re1 + yv * std.f64.cos(ph1)
+        vca_im1 = vca_im1 - yv * std.f64.sin(ph1)
+        vca_re3 = vca_re3 + yv * std.f64.cos(ph3)
+        vca_im3 = vca_im3 - yv * std.f64.sin(ph3)
+        fet_re1 = fet_re1 + yf * std.f64.cos(ph1)
+        fet_im1 = fet_im1 - yf * std.f64.sin(ph1)
+        fet_re3 = fet_re3 + yf * std.f64.cos(ph3)
+        fet_im3 = fet_im3 - yf * std.f64.sin(ph3)
+        i = i + 1u32
+    }
+    let vca_h3_ratio = std.f64.sqrt(vca_re3 * vca_re3 + vca_im3 * vca_im3)
+        / std.f64.sqrt(vca_re1 * vca_re1 + vca_im1 * vca_im1)
+    let fet_h3_ratio = std.f64.sqrt(fet_re3 * fet_re3 + fet_im3 * fet_im3)
+        / std.f64.sqrt(fet_re1 * fet_re1 + fet_im1 * fet_im1)
+    assert vca_h3_ratio < 1.0e-9
+    assert fet_h3_ratio > 0.005 && fet_h3_ratio < 0.1
+}
+
+// ============================================================================
+// 6. BrickwallLimiter: zero overshoot on impulses, steps, and +3 dBTP vectors
+// ============================================================================
+
+test "dynamics_brickwall_limiter_impulses_steps_drive_and_release" {
+    let lim = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    lim.set_ceiling_db(-1.0)
+    lim.set_drive_db(0.0)
+    lim.set_lookahead_ms(2.0)
+    lim.set_release_ms(50.0)
+    lim.set_true_peak(false)
+    assert lim.latency_samples() == 96u32
+    let ceil = lin(-1.0)
+
+    // Unity passthrough below ceiling.
+    let i = 0u32
+    let quiet = 0.5
+    while i < 400u32 {
+        let (yl, yr) = lim.process_stereo(quiet, -quiet)
+        if i >= 120u32 {
+            assert near(yl, quiet, 1.0e-12)
+            assert near(yr, -quiet, 1.0e-12)
+        }
+        i = i + 1u32
+    }
+    assert near(lim.gain_reduction_db(), 0.0, 1.0e-12)
+
+    // Impulse (+12 dBFS = 4.0): strict zero overshoot AND smooth pre-peak look-ahead ramp.
+    lim.reset()
+    let max_imp = 0.0
+    let gr_before_peak = 0.0
+    i = 0u32
+    while i < 1000u32 {
+        let x = if i == 100u32 { 4.0 } else { 0.0 }
+        let (yl, yr) = lim.process_stereo(x, x)
+        let m = std.f64.max(std.f64.abs(yl), std.f64.abs(yr))
+        if m > max_imp { max_imp = m }
+        // Halfway through the 96-sample look-ahead window before impulse exits at i = 196.
+        if i == 148u32 { gr_before_peak = lim.gain_reduction_db() }
+        i = i + 1u32
+    }
+    assert max_imp <= ceil + 1.0e-9
+    assert max_imp > ceil * 0.99
+    assert gr_before_peak > 1.0 // Gain already ramping smoothly BEFORE peak exits!
+
+    // Hard step (0 -> 2.0) + high drive (+12 dB) at ceiling -6 dB: strict zero overshoot.
+    lim.set_ceiling_db(-6.0)
+    lim.set_drive_db(12.0)
+    lim.set_lookahead_ms(0.5)
+    lim.reset()
+    let ceil6 = lin(-6.0)
+    let max_step = 0.0
+    i = 0u32
+    while i < 2000u32 {
+        let x = if i >= 100u32 && i < 1200u32 { 2.0 } else { 0.0 }
+        let (yl, yr) = lim.process_stereo(x, -x)
+        let m = std.f64.max(std.f64.abs(yl), std.f64.abs(yr))
+        if m > max_step { max_step = m }
+        i = i + 1u32
+    }
+    assert max_step <= ceil6 + 1.0e-9
+    assert max_step > ceil6 * 0.99
+
+    // Program-dependent dual-stage release: holds longer after sustained limiting than short impulse.
+    let lim_s = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    let lim_l = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    lim_s.set_ceiling_db(-6.0); lim_s.set_lookahead_ms(1.0); lim_s.set_release_ms(40.0)
+    lim_l.set_ceiling_db(-6.0); lim_l.set_lookahead_ms(1.0); lim_l.set_release_ms(40.0)
+
+    i = 0u32
+    while i < 100u32 { // ~2 ms short hit
+        let _ = lim_s.process_stereo(2.0, 2.0)
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < 20000u32 { // ~416 ms sustained limiting
+        let _ = lim_l.process_stereo(2.0, 2.0)
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < 4800u32 { // 100 ms release
+        let _ = lim_s.process_stereo(0.0, 0.0)
+        let _ = lim_l.process_stereo(0.0, 0.0)
+        i = i + 1u32
+    }
+    assert lim_l.gain_reduction_db() > lim_s.gain_reduction_db() + 2.0
+}
+
+test "dynamics_brickwall_limiter_true_peak_4x_intersample_vectors" {
+    let ceil_db = -1.0
+    let ceil = lin(ceil_db)
+
+    // Vector 1: [0.7071, 0.7071, -0.7071, -0.7071] has sample peak -3.01 dBFS (< -1 dB)
+    // but true peak 0.0 dBTP (> -1 dBTP)!
+    let lim_off = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    lim_off.set_ceiling_db(ceil_db)
+    lim_off.set_lookahead_ms(1.0)
+    lim_off.set_true_peak(false)
+
+    let lim_tp = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    lim_tp.set_ceiling_db(ceil_db)
+    lim_tp.set_lookahead_ms(1.0)
+    lim_tp.set_true_peak(true)
+    assert lim_tp.latency_samples() > lim_off.latency_samples()
+
+    let q = 0.7071067811865476
+    let out_off = Vec.filled<f64>(800u64, 0.0)
+    let out_tp = Vec.filled<f64>(800u64, 0.0)
+    let i = 0u64
+    while i < 800u64 {
+        let x = if i < 100u64 || i >= 600u64 {
+            0.0
+        } else if (i % 4u64) < 2u64 {
+            q
+        } else {
+            -q
+        }
+        let (yo, _) = lim_off.process_stereo(x, x)
+        let (yt, _) = lim_tp.process_stereo(x, x)
+        out_off[i] = yo
+        out_tp[i] = yt
+        i = i + 1u64
+    }
+    let tp_off = measure_polyphase_tp4x(out_off)
+    let tp_on_poly = measure_polyphase_tp4x(out_tp)
+    let tp_on_hb = measure_halfband_tp4x(out_tp)
+    // Without true-peak mode, inter-sample peak overshoots -1 dBTP (~0 dBTP).
+    assert tp_off > ceil * 1.1
+    // With true-peak mode, BOTH polyphase and HalfBandFir15 4x measurements obey ceiling strictly!
+    assert tp_on_poly <= ceil + 1.0e-4
+    assert tp_on_hb <= ceil + 2.0e-3
+
+    // Vector 2: +3.01 dBTP full-scale inter-sample vector [1.0, 1.0, -1.0, -1.0] (continuous + burst).
+    lim_tp.reset()
+    let out_3db = Vec.filled<f64>(1000u64, 0.0)
+    let max_sp_3db = 0.0
+    i = 0u64
+    while i < 1000u64 {
+        let x = if i < 100u64 || i >= 700u64 {
+            0.0
+        } else if (i % 4u64) < 2u64 {
+            1.0
+        } else {
+            -1.0
+        }
+        let (yt, yr) = lim_tp.process_stereo(x, -x)
+        out_3db[i] = yt
+        let m = std.f64.max(std.f64.abs(yt), std.f64.abs(yr))
+        if m > max_sp_3db { max_sp_3db = m }
+        i = i + 1u64
+    }
+    assert max_sp_3db <= ceil + 1.0e-9
+    assert measure_polyphase_tp4x(out_3db) <= ceil + 1.0e-4
+    assert measure_halfband_tp4x(out_3db) <= ceil + 2.0e-3
+
+    // Vector 3: short 8-sample +3 dBTP burst.
+    lim_tp.reset()
+    let out_burst = Vec.filled<f64>(600u64, 0.0)
+    i = 0u64
+    while i < 600u64 {
+        let x = if i >= 100u64 && i < 108u64 {
+            if ((i - 100u64) % 4u64) < 2u64 { 1.0 } else { -1.0 }
+        } else {
+            0.0
+        }
+        let (yt, _) = lim_tp.process_stereo(x, x)
+        out_burst[i] = yt
+        i = i + 1u64
+    }
+    assert measure_polyphase_tp4x(out_burst) <= ceil + 1.0e-4
+}
+
+// ============================================================================
+// 7. GateExpander: hysteresis, hold, range clamping, downward expansion, SC BP
+// ============================================================================
+
+test "dynamics_gate_expander_hysteresis_no_chatter" {
+    let g = blood_dsp_core.dynamics.GateExpander.new(SR)
+    g.set_threshold_db(-20.0)
+    g.set_hysteresis_db(6.0) // opens at -20 dB, closes below -26 dB
+    g.set_ratio(100.0)
+    g.set_range_db(-60.0)
+    g.set_times_ms(0.2, 0.0, 20.0)
+    g.reset()
+
+    assert !g.is_open()
+
+    // Hover at -23 dB (between close and open): stays closed.
+    let mid_amp = lin(-23.0)
+    let i = 0u32
+    while i < 1000u32 {
+        let _ = g.process_stereo(mid_amp, mid_amp)
+        assert !g.is_open()
+        i = i + 1u32
+    }
+
+    // Drive above open threshold (-14 dB): opens quickly.
+    let hi_amp = lin(-14.0)
+    i = 0u32
+    while i < 480u32 {
+        let _ = g.process_stereo(hi_amp, hi_amp)
+        i = i + 1u32
+    }
+    assert g.is_open()
+    assert g.gain_reduction_db() < 0.1
+
+    // Hover repeatedly across -20 dB between -24 dB and -18 dB (always above -26 dB close threshold):
+    // MUST stay open continuously with zero chatter!
+    i = 0u32
+    while i < 4800u32 {
+        let env_db = -21.0 + 3.0 * std.f64.sin(TAU * 25.0 * i.to_f64() / SR) // [-24, -18] dB
+        let x = lin(env_db)
+        let _ = g.process_stereo(x, x)
+        assert g.is_open()
+        assert g.gain_reduction_db() < 0.1
+        i = i + 1u32
+    }
+
+    // Drop below close threshold (-32 dB): closes.
+    let lo_amp = lin(-32.0)
+    i = 0u32
+    while i < 4800u32 {
+        let _ = g.process_stereo(lo_amp, lo_amp)
+        i = i + 1u32
+    }
+    assert !g.is_open()
+    assert g.gain_reduction_db() > 50.0
+
+    // Hover repeatedly across -26 dB between -28 dB and -22 dB (always below -20 dB open threshold):
+    // MUST stay closed continuously with zero chatter!
+    i = 0u32
+    while i < 4800u32 {
+        let env_db = -25.0 + 3.0 * std.f64.sin(TAU * 25.0 * i.to_f64() / SR) // [-28, -22] dB
+        let x = lin(env_db)
+        let _ = g.process_stereo(x, x)
+        assert !g.is_open()
+        i = i + 1u32
+    }
+}
+
+test "dynamics_gate_expander_hold_range_expansion_and_sc_bandpass" {
+    // 1. Hold duration test: 50 ms hold keeps gate open after signal drops to silence.
+    let g = blood_dsp_core.dynamics.GateExpander.new(SR)
+    g.set_threshold_db(-20.0)
+    g.set_hysteresis_db(2.0)
+    g.set_ratio(100.0)
+    g.set_range_db(-60.0)
+    g.set_times_ms(0.2, 50.0, 20.0)
+    g.reset()
+
+    let i = 0u32
+    while i < 1000u32 {
+        let _ = g.process_stereo(0.5, 0.5)
+        i = i + 1u32
+    }
+    assert g.is_open()
+    assert g.gain_reduction_db() < 0.1
+
+    // 30 ms of silence: still well within 50 ms hold window -> stays open at ~0 dB GR.
+    i = 0u32
+    while i < 1440u32 {
+        let _ = g.process_stereo(0.0, 0.0)
+        i = i + 1u32
+    }
+    assert g.is_open()
+    assert g.gain_reduction_db() < 0.1
+
+    // 150 ms more silence: hold expires and release closes gate to floor.
+    i = 0u32
+    while i < 7200u32 {
+        let _ = g.process_stereo(0.0, 0.0)
+        i = i + 1u32
+    }
+    assert !g.is_open()
+    assert near(g.gain_reduction_db(), 60.0, 0.5)
+
+    // 2. Range floor clamp (-24 dB) on a hard gate (100:1) at -60 dBFS input.
+    g.set_range_db(-24.0)
+    g.set_times_ms(0.2, 0.0, 10.0)
+    g.reset()
+    let quiet = lin(-60.0)
+    let out_q = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        let (yl, _) = g.process_stereo(quiet, quiet)
+        out_q = yl
+        i = i + 1u32
+    }
+    assert near(g.gain_reduction_db(), 24.0, 0.05)
+    assert near(db(out_q) - (-60.0), -24.0, 0.05)
+
+    // 3. Downward expander 2:1 slope: 10 dB below threshold -> 10 dB reduction.
+    let exp = blood_dsp_core.dynamics.GateExpander.new(SR)
+    exp.set_threshold_db(-20.0)
+    exp.set_hysteresis_db(0.0)
+    exp.set_ratio(2.0)
+    exp.set_range_db(-80.0)
+    exp.set_times_ms(1.0, 0.0, 10.0)
+    exp.reset()
+    let below = lin(-30.0)
+    let out_e = 0.0
+    i = 0u32
+    while i < 9600u32 {
+        let (yl, _) = exp.process_stereo(below, below)
+        out_e = yl
+        i = i + 1u32
+    }
+    assert near(exp.gain_reduction_db(), 10.0, 0.1)
+    assert near(db(out_e), -40.0, 0.1)
+
+    // 4. External sidechain + bandpass filter (400 Hz..2000 Hz): rejects 60 Hz & 10 kHz, opens on 1 kHz.
+    let bp = blood_dsp_core.dynamics.GateExpander.new(SR)
+    bp.set_threshold_db(-18.0)
+    bp.set_hysteresis_db(2.0)
+    bp.set_ratio(50.0)
+    bp.set_range_db(-60.0)
+    bp.set_times_ms(0.5, 5.0, 20.0)
+    bp.set_sc_bandpass_hz(400.0, 2000.0)
+    bp.reset()
+
+    let sc_amp = lin(-6.0)
+    // 60 Hz key rejected by 400 Hz HPF.
+    i = 0u32
+    while i < 4800u32 {
+        let sc = sc_amp * std.f64.sin(TAU * 60.0 * i.to_f64() / SR)
+        let _ = bp.process_stereo_sc(0.5, 0.5, sc, sc)
+        i = i + 1u32
+    }
+    assert !bp.is_open()
+
+    // 10 kHz key rejected by 2000 Hz LPF.
+    bp.reset()
+    i = 0u32
+    while i < 4800u32 {
+        let sc = sc_amp * std.f64.sin(TAU * 10000.0 * i.to_f64() / SR)
+        let _ = bp.process_stereo_sc(0.5, 0.5, sc, sc)
+        i = i + 1u32
+    }
+    assert !bp.is_open()
+
+    // 1 kHz key passes bandpass -> opens gate cleanly!
+    bp.reset()
+    let passed = 0.0
+    i = 0u32
+    while i < 4800u32 {
+        let sc = sc_amp * std.f64.sin(TAU * 1000.0 * i.to_f64() / SR)
+        let (yl, _) = bp.process_stereo_sc(0.5, 0.5, sc, sc)
+        passed = yl
+        i = i + 1u32
+    }
+    assert bp.is_open()
+    assert near(passed, 0.5, 0.02)
+}
+
+// ============================================================================
+// 8. MultibandDynamics: flat sum (40 Hz..16 kHz <= 0.1 dB) & band independence
+// ============================================================================
+
+test "dynamics_multiband_flat_sum_at_unity_and_latency_alignment" {
+    let freqs: [f64; 12] = [
+        40.0, 80.0, 150.0, 200.0, 300.0, 500.0,
+        1000.0, 2000.0, 3500.0, 6000.0, 10000.0, 16000.0
+    ]
+
+    // Test both 0 ms look-ahead AND mismatched per-band look-ahead (5 ms / 2 ms / 0 ms)
+    // AND with mid band bypassed!
+    let cfg = 0u32
+    while cfg < 3u32 {
+        let mb = blood_dsp_core.dynamics.MultibandDynamics.new(SR, 200.0, 2000.0)
+        mb.low.set_ratio(1.0)
+        mb.mid.set_ratio(1.0)
+        mb.high.set_ratio(1.0)
+        if cfg == 0u32 {
+            assert mb.latency_samples() == 0u32
+        } else if cfg == 1u32 {
+            mb.low.set_lookahead_ms(5.0)
+            mb.mid.set_lookahead_ms(2.0)
+            mb.high.set_lookahead_ms(0.0)
+            assert mb.latency_samples() == 240u32
+        } else {
+            mb.low.set_lookahead_ms(4.0)
+            mb.mid.set_lookahead_ms(0.0)
+            mb.high.set_lookahead_ms(1.0)
+            mb.set_band_bypass(1u32, true)
+            assert mb.latency_samples() == 192u32
+        }
+
+        let fi = 0u64
+        while fi < 12u64 {
+            mb.reset()
+            let hz = freqs[fi]
+            let in_sq = 0.0
+            let out_sq = 0.0
+            let n = 0u32
+            // 9600-sample settle + 9600-sample measurement window (0.2 s = exact integer cycles for all test Hz).
+            while n < 19200u32 {
+                let x = 0.5 * std.f64.sin(TAU * hz * n.to_f64() / SR)
+                let (yl, yr) = mb.process_stereo(x, -x)
+                if n >= 9600u32 {
+                    in_sq = in_sq + x * x
+                    out_sq = out_sq + yl * yl
+                    assert near(yl, -yr, 1.0e-12)
+                }
+                n = n + 1u32
+            }
+            let mag_db = 10.0 * std.f64.log10(out_sq / in_sq)
+            assert near(mag_db, 0.0, 0.1)
+            fi = fi + 1u64
+        }
+        cfg = cfg + 1u32
+    }
+}
+
+priv fn measure_mb_gain_db(mut mb: blood_dsp_core.dynamics.MultibandDynamics, hz: f64, amp: f64) -> f64 {
+    mb.reset()
+    let in_sq = 0.0
+    let out_sq = 0.0
+    let n = 0u32
+    while n < 19200u32 {
+        let x = amp * std.f64.sin(TAU * hz * n.to_f64() / SR)
+        let (yl, _) = mb.process_stereo(x, x)
+        if n >= 9600u32 {
+            in_sq = in_sq + x * x
+            out_sq = out_sq + yl * yl
+        }
+        n = n + 1u32
+    }
+    10.0 * std.f64.log10(out_sq / in_sq)
+}
+
+test "dynamics_multiband_independent_bands_bypass_solo_mute_makeup" {
+    // Low-only compression (60 Hz compressed, 1 kHz & 8 kHz untouched).
+    let mb = blood_dsp_core.dynamics.MultibandDynamics.new(SR, 200.0, 2000.0)
+    mb.low.set_threshold_db(-24.0); mb.low.set_ratio(8.0); mb.low.set_times_ms(1.0, 80.0)
+    mb.mid.set_ratio(1.0)
+    mb.high.set_ratio(1.0)
+
+    let amp = lin(-6.0)
+    let g_lo = measure_mb_gain_db(mut mb, 60.0, amp)
+    assert g_lo < -10.0
+    assert mb.band_gain_reduction_db(0u32) > 10.0
+    assert near(measure_mb_gain_db(mut mb, 1000.0, amp), 0.0, 0.15)
+    assert near(measure_mb_gain_db(mut mb, 8000.0, amp), 0.0, 0.15)
+
+    // Mid-only compression (1 kHz compressed, 60 Hz & 8 kHz untouched).
+    mb.low.set_ratio(1.0)
+    mb.mid.set_threshold_db(-24.0); mb.mid.set_ratio(8.0); mb.mid.set_times_ms(1.0, 80.0)
+    assert near(measure_mb_gain_db(mut mb, 60.0, amp), 0.0, 0.15)
+    assert measure_mb_gain_db(mut mb, 1000.0, amp) < -10.0
+    assert mb.band_gain_reduction_db(1u32) > 10.0
+    assert near(measure_mb_gain_db(mut mb, 8000.0, amp), 0.0, 0.15)
+
+    // High-only compression (8 kHz compressed, 60 Hz & 1 kHz untouched).
+    mb.mid.set_ratio(1.0)
+    mb.high.set_threshold_db(-24.0); mb.high.set_ratio(8.0); mb.high.set_times_ms(1.0, 80.0)
+    assert near(measure_mb_gain_db(mut mb, 60.0, amp), 0.0, 0.15)
+    assert near(measure_mb_gain_db(mut mb, 1000.0, amp), 0.0, 0.15)
+    assert measure_mb_gain_db(mut mb, 8000.0, amp) < -10.0
+    assert mb.band_gain_reduction_db(2u32) > 10.0
+
+    // Bypass band 2 -> 8 kHz returns to unity and reported GR is 0.
+    mb.set_band_bypass(2u32, true)
+    assert near(measure_mb_gain_db(mut mb, 8000.0, amp), 0.0, 0.1)
+    assert mb.band_gain_reduction_db(2u32) == 0.0
+    mb.set_band_bypass(2u32, false)
+    mb.high.set_ratio(1.0)
+
+    // Band makeup gain (+6 dB on mid band, measured at geometric center 630 Hz of 200..2000 Hz).
+    mb.set_band_makeup_db(1u32, 6.0)
+    assert near(measure_mb_gain_db(mut mb, 630.0, amp), 5.91, 0.1)
+    mb.set_band_makeup_db(1u32, 0.0)
+
+    // Mute band 1 -> geometric band center 630 Hz attenuated by ~34 dB (LR4 bleed from 200/2000 Hz),
+    // 1 kHz (1 octave below 2 kHz LR4) attenuated by ~24.6 dB, while 60 Hz is unaffected.
+    mb.set_band_mute(1u32, true)
+    assert measure_mb_gain_db(mut mb, 630.0, amp) < -32.0
+    assert measure_mb_gain_db(mut mb, 1000.0, amp) < -23.0
+    assert near(measure_mb_gain_db(mut mb, 60.0, amp), 0.0, 0.2)
+    mb.set_band_mute(1u32, false)
+
+    // Solo band 0 -> 60 Hz passes at unity, 8 kHz silenced (< -40 dB).
+    mb.set_band_solo(0u32, true)
+    assert near(measure_mb_gain_db(mut mb, 60.0, amp), 0.0, 0.2)
+    assert measure_mb_gain_db(mut mb, 8000.0, amp) < -40.0
+}
+
+// ============================================================================
+// 9. Reset determinism, multi-rate (44.1 / 48 / 96 / 192 kHz), NaN/Inf/subnormal
+// ============================================================================
+
+test "dynamics_reset_determinism_all_processors" {
+    let comp = blood_dsp_core.dynamics.Compressor.new(SR)
+    comp.set_model(.Opto); comp.set_threshold_db(-18.0); comp.set_ratio(4.0)
+    comp.set_lookahead_ms(2.0); comp.set_sc_hpf_hz(120.0); comp.set_mix(0.75)
+
+    let lim = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    lim.set_ceiling_db(-1.0); lim.set_drive_db(6.0); lim.set_lookahead_ms(1.5); lim.set_true_peak(true)
+
+    let gate = blood_dsp_core.dynamics.GateExpander.new(SR)
+    gate.set_threshold_db(-20.0); gate.set_hysteresis_db(4.0); gate.set_sc_bandpass_hz(100.0, 5000.0)
+
+    let mb = blood_dsp_core.dynamics.MultibandDynamics.new(SR, 250.0, 2500.0)
+    mb.low.set_threshold_db(-18.0); mb.low.set_lookahead_ms(2.0)
+    mb.mid.set_threshold_db(-16.0); mb.mid.set_lookahead_ms(1.0)
+    mb.high.set_threshold_db(-20.0)
+
+    let n = 1024u64
+    let c1 = Vec.filled<f64>(n, 0.0); let l1 = Vec.filled<f64>(n, 0.0)
+    let g1 = Vec.filled<f64>(n, 0.0); let m1 = Vec.filled<f64>(n, 0.0)
+
+    let i = 0u64
+    while i < n {
+        let env = if i < 400u64 { 1.2 } else { 0.02 }
+        let x = env * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)
+        let r = env * std.f64.cos(TAU * 880.0 * i.to_f64() / SR)
+        let (yc, _) = comp.process_stereo(x, r); c1[i] = yc
+        let (yl, _) = lim.process_stereo(x, r);  l1[i] = yl
+        let (yg, _) = gate.process_stereo(x, r); g1[i] = yg
+        let (ym, _) = mb.process_stereo(x, r);   m1[i] = ym
+        i = i + 1u64
+    }
+
+    comp.reset(); lim.reset(); gate.reset(); mb.reset()
+
+    i = 0u64
+    while i < n {
+        let env = if i < 400u64 { 1.2 } else { 0.02 }
+        let x = env * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)
+        let r = env * std.f64.cos(TAU * 880.0 * i.to_f64() / SR)
+        let (yc, _) = comp.process_stereo(x, r); assert yc == c1[i]
+        let (yl, _) = lim.process_stereo(x, r);  assert yl == l1[i]
+        let (yg, _) = gate.process_stereo(x, r); assert yg == g1[i]
+        let (ym, _) = mb.process_stereo(x, r);   assert ym == m1[i]
+        i = i + 1u64
+    }
+}
+
+test "dynamics_sample_rates_44k1_48k_96k_192k" {
+    let rates: [f64; 4] = [44100.0, 48000.0, 96000.0, 192000.0]
+    let comp = blood_dsp_core.dynamics.Compressor.new(48000.0)
+    let lim = blood_dsp_core.dynamics.BrickwallLimiter.new(48000.0)
+    let gate = blood_dsp_core.dynamics.GateExpander.new(48000.0)
+    let mb = blood_dsp_core.dynamics.MultibandDynamics.new(48000.0, 200.0, 2000.0)
+
+    let ri = 0u64
+    while ri < 4u64 {
+        let sr = rates[ri]
+        comp.prepare(sr)
+        comp.set_threshold_db(-18.0); comp.set_ratio(4.0); comp.set_lookahead_ms(5.0)
+        assert comp.latency_samples() == std.f64.round(0.005 * sr).to_u32()
+
+        lim.prepare(sr)
+        lim.set_ceiling_db(-1.0); lim.set_lookahead_ms(2.0); lim.set_true_peak(true)
+        assert lim.latency_samples() == std.f64.round(0.002 * sr).to_u32() + 8u32
+
+        gate.prepare(sr)
+        gate.set_threshold_db(-20.0); gate.set_hold_ms(10.0); gate.set_times_ms(0.5, 10.0, 20.0)
+
+        mb.prepare(sr)
+        mb.low.set_ratio(1.0); mb.mid.set_ratio(1.0); mb.high.set_ratio(1.0)
+        mb.set_lookahead_ms(2.0)
+        assert mb.latency_samples() == std.f64.round(0.002 * sr).to_u32()
+
+        let ceil = lin(-1.0)
+        let n = 0u32
+        while n < 4000u32 {
+            let x = 1.5 * std.f64.sin(TAU * 1000.0 * n.to_f64() / sr)
+            let (yc_l, yc_r) = comp.process_stereo(x, x)
+            let (yl_l, yl_r) = lim.process_stereo(x, x)
+            let (yg_l, yg_r) = gate.process_stereo(x, x)
+            let (ym_l, ym_r) = mb.process_stereo(x * 0.25, x * 0.25)
+            assert finite(yc_l) && finite(yc_r)
+            assert finite(yl_l) && finite(yl_r)
+            assert finite(yg_l) && finite(yg_r)
+            assert finite(ym_l) && finite(ym_r)
+            assert std.f64.abs(yl_l) <= ceil + 1.0e-9
+            assert std.f64.abs(yl_r) <= ceil + 1.0e-9
+            n = n + 1u32
+        }
+        assert comp.gain_reduction_db() > 8.0
+        assert gate.is_open()
+        ri = ri + 1u64
+    }
+}
+
+test "dynamics_nan_inf_subnormal_safety" {
+    let nan = 0.0 / 0.0
+    let pinf = 1.0 / 0.0
+    let ninf = -1.0 / 0.0
+    let subn = 1.0e-315
+    let bad: [f64; 8] = [nan, pinf, ninf, subn, -subn, 1.0e300, -1.0e300, 0.0]
+
+    let comp = blood_dsp_core.dynamics.Compressor.new(SR)
+    comp.set_detector(.Rms); comp.set_sc_hpf_hz(100.0); comp.set_lookahead_ms(2.0); comp.set_model(.Fet)
+    let lim = blood_dsp_core.dynamics.BrickwallLimiter.new(SR)
+    lim.set_ceiling_db(-1.0); lim.set_lookahead_ms(1.0); lim.set_true_peak(true)
+    let gate = blood_dsp_core.dynamics.GateExpander.new(SR)
+    gate.set_detector(.Rms); gate.set_sc_bandpass_hz(100.0, 5000.0)
+    let mb = blood_dsp_core.dynamics.MultibandDynamics.new(SR, 200.0, 2000.0)
+    mb.set_lookahead_ms(1.0)
+
+    let i = 0u64
+    while i < 8u64 {
+        let x = bad[i]
+        let (cl, cr) = comp.process_stereo_sc(x, x, x, x)
+        let (ll, lr) = lim.process_stereo(x, x)
+        let (gl, gr) = gate.process_stereo_sc(x, x, x, x)
+        let (ml, mr) = mb.process_stereo(x, x)
+        assert finite(cl) && finite(cr) && finite(comp.gain_reduction_db())
+        assert finite(ll) && finite(lr) && finite(lim.gain_reduction_db())
+        assert finite(gl) && finite(gr) && finite(gate.gain_reduction_db())
+        assert finite(ml) && finite(mr)
+        i = i + 1u64
+    }
+
+    // Subsequent clean audio recovers with finite outputs and no poisoned state.
+    let k = 0u32
+    while k < 2000u32 {
+        let x = 0.5 * std.f64.sin(TAU * 1000.0 * k.to_f64() / SR)
+        let (cl, cr) = comp.process_stereo(x, x)
+        let (ll, lr) = lim.process_stereo(x, x)
+        let (gl, gr) = gate.process_stereo(x, x)
+        let (ml, mr) = mb.process_stereo(x, x)
+        assert finite(cl) && finite(cr)
+        assert finite(ll) && finite(lr)
+        assert finite(gl) && finite(gr)
+        assert finite(ml) && finite(mr)
+        k = k + 1u32
+    }
+    assert gate.is_open()
+}
