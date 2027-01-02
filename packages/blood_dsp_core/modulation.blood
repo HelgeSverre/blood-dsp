@@ -1,0 +1,1652 @@
+namespace blood_dsp_core.modulation
+
+// Reusable real-time-safe (`caps: []`, zero RT allocations) stereo modulation effects suite:
+//   - ModWave / TremoloWave & internal phase-accumulator LFO helper
+//   - StereoChorus (2–4 voices, Clean Hermite delay path + 256-stage BBD coloration path)
+//   - Flanger (short modulated delay with positive/negative feedback & true through-zero nulling)
+//   - Phaser (2/4/6/8/12-stage first-order bilinear allpass cascade with ZDF feedback)
+//   - Tremolo (Amplitude / auto-pan, LR2 brownface Harmonic, and asymmetric Optical modes)
+//   - Vibrato (pure pitch-modulation fractional Hermite delay line in ms or semitones)
+//   - Ensemble (classic 3-phase 120-degree string-ensemble tri-chorus with slow + fast LFOs)
+//
+// All processors operate internally in f64 with algorithmic denormal flushing, NaN/Inf input
+// guards, click-free parameter smoothing, and `new` / `prepare` / `reset` / `process_stereo` /
+// `process_stereo_f32` conventions across 44.1..192 kHz.
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+
+priv const MAX_CHORUS_DELAY_MS: f64 = 50.0
+priv const MAX_FLANGER_DELAY_MS: f64 = 40.0
+priv const MAX_VIBRATO_DELAY_MS: f64 = 50.0
+priv const MAX_ENSEMBLE_DELAY_MS: f64 = 20.0
+priv const BBD_CHORUS_STAGES: u64 = 256u64
+priv const PARAM_SMOOTH_MS: f64 = 12.0
+
+// ============================================================================
+// Internal Sanitization, Limiting, Smoothing & LFO Helpers
+// ============================================================================
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn sanitize_f64(x: f64) -> f64 {
+    if is_finite_f64(x) {
+        blood_dsp_core.math.flush_denormal_f64(x)
+    } else {
+        0.0
+    }
+}
+
+priv fn finite_clamp_f64(x: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if !is_finite_f64(x) { return fallback }
+    blood_dsp_core.math.clamp_f64(x, lo, hi)
+}
+
+/// Transparent unity limiter up to `+-knee`, C1-smooth asymptotic ceiling at `+-2*knee`.
+priv fn headroom_limit(x: f64, knee: f64) -> f64 {
+    if x > knee {
+        let d = x - knee
+        return knee + (knee * d) / (knee + d)
+    }
+    if x < -knee {
+        let d = -x - knee
+        return -knee - (knee * d) / (knee + d)
+    }
+    x
+}
+
+priv fn wrap_phase01(p: f64) -> f64 {
+    let q = p - std.f64.floor(p)
+    if q >= 1.0 || !(q >= 0.0) { 0.0 } else { q }
+}
+
+/// Exponential one-pole parameter smoother with exact arrival snap.
+@derive(Copy, Eq)
+priv struct SmoothParam {
+    now: f64
+    target: f64
+    alpha: f64
+}
+
+priv fn SmoothParam.new(initial: f64, tau_ms: f64, sr: f64) -> SmoothParam {
+    SmoothParam {
+        now: initial
+        target: initial
+        alpha: blood_dsp_core.cv.one_pole_alpha(tau_ms, sr)
+    }
+}
+
+priv fn SmoothParam.set_tau(mut s: SmoothParam, tau_ms: f64, sr: f64) {
+    s.alpha = blood_dsp_core.cv.one_pole_alpha(tau_ms, sr)
+}
+
+priv fn SmoothParam.set_target(mut s: SmoothParam, target: f64) {
+    s.target = target
+}
+
+priv fn SmoothParam.snap(mut s: SmoothParam) {
+    s.now = s.target
+}
+
+priv fn SmoothParam.step(mut s: SmoothParam) -> f64 {
+    let d = s.target - s.now
+    if d > -1.0e-12 && d < 1.0e-12 {
+        s.now = s.target
+    } else {
+        s.now = blood_dsp_core.math.flush_denormal_f64(s.now + s.alpha * d)
+    }
+    s.now
+}
+
+/// Waveform for continuous delay/allpass modulation LFOs.
+@derive(Copy, Eq)
+pub enum ModWave {
+    Sine
+    Tri
+}
+
+/// Waveform for tremolo amplitude/band modulation (adds Square to `ModWave`).
+@derive(Copy, Eq)
+pub enum TremoloWave {
+    Sine
+    Tri
+    Square
+}
+
+pub fn TremoloWave.from_mod_wave(wave: ModWave) -> TremoloWave {
+    match wave {
+        .Sine => .Sine
+        .Tri => .Tri
+    }
+}
+
+priv fn eval_tri(p: f64) -> f64 {
+    if p < 0.25 {
+        4.0 * p
+    } else if p < 0.75 {
+        2.0 - 4.0 * p
+    } else {
+        4.0 * p - 4.0
+    }
+}
+
+priv fn eval_mod_wave(wave: ModWave, phase: f64) -> f64 {
+    let p = wrap_phase01(phase)
+    match wave {
+        .Sine => std.f64.sin(TAU * p)
+        .Tri => eval_tri(p)
+    }
+}
+
+priv fn eval_tremolo_wave(wave: TremoloWave, phase: f64) -> f64 {
+    let p = wrap_phase01(phase)
+    match wave {
+        .Sine => std.f64.sin(TAU * p)
+        .Tri => eval_tri(p)
+        .Square => if p < 0.5 { 1.0 } else { -1.0 }
+    }
+}
+
+/// Internal double-precision phase-accumulator LFO helper (`phase in [0, 1)`).
+@derive(Copy, Eq)
+priv struct PhaseLfo {
+    phase: f64
+    sample_rate: f64
+}
+
+priv fn PhaseLfo.new(sample_rate: f64) -> PhaseLfo {
+    PhaseLfo {
+        phase: 0.0
+        sample_rate: blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    }
+}
+
+priv fn PhaseLfo.prepare(mut lfo: PhaseLfo, sample_rate: f64) {
+    lfo.sample_rate = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    lfo.phase = 0.0
+}
+
+priv fn PhaseLfo.reset(mut lfo: PhaseLfo) {
+    lfo.phase = 0.0
+}
+
+priv fn PhaseLfo.value_at(lfo: PhaseLfo, wave: ModWave, phase_offset: f64) -> f64 {
+    eval_mod_wave(wave, lfo.phase + phase_offset)
+}
+
+priv fn PhaseLfo.tremolo_at(lfo: PhaseLfo, wave: TremoloWave, phase_offset: f64) -> f64 {
+    eval_tremolo_wave(wave, lfo.phase + phase_offset)
+}
+
+priv fn PhaseLfo.advance(mut lfo: PhaseLfo, rate_hz: f64) {
+    let inc = rate_hz / lfo.sample_rate
+    if inc > 0.0 {
+        lfo.phase = lfo.phase + inc
+        if lfo.phase >= 1.0 {
+            lfo.phase = lfo.phase - std.f64.floor(lfo.phase)
+        }
+    }
+}
+
+// ============================================================================
+// 1. StereoChorus (Clean Hermite + 256-Stage BBD Coloration)
+// ============================================================================
+
+/// Processing path for `StereoChorus`.
+@derive(Copy, Eq)
+pub enum ChorusMode {
+    /// Transparent 4-point Hermite cubic fractional delay lines.
+    Clean
+    /// 256-stage Holters-Parker bucket-brigade delay lines with analog anti-aliasing filters.
+    Bbd
+}
+
+/// Multi-voice (2–4 voice) stereo chorus with spread LFO phases, feedback, stereo phase spread,
+/// and selectable Clean Hermite or 256-stage BBD coloration paths.
+pub struct StereoChorus {
+    pub sample_rate: f64
+    pub mode: ChorusMode
+    pub voices: u32
+    pub wave: ModWave
+    fresh: bool
+    lfo: PhaseLfo
+    rate: SmoothParam
+    depth_ms: SmoothParam
+    center_ms: SmoothParam
+    feedback: SmoothParam
+    spread_deg: SmoothParam
+    mix: SmoothParam
+    delay_l: blood_dsp_core.cv.HermiteDelayLine
+    delay_r: blood_dsp_core.cv.HermiteDelayLine
+    bbd0: blood_dsp_core.bbd.Bbd
+    bbd1: blood_dsp_core.bbd.Bbd
+    bbd2: blood_dsp_core.bbd.Bbd
+    bbd3: blood_dsp_core.bbd.Bbd
+    dc_l: blood_dsp_core.utility_filters.DcBlocker64
+    dc_r: blood_dsp_core.utility_filters.DcBlocker64
+    fb_l: f64
+    fb_r: f64
+}
+
+/// Creates a stereo chorus pre-allocated for `sample_rate` (default: Clean, 2 voices, 0.8 Hz,
+/// 2.5 ms depth, 7.0 ms center delay, 0.0 feedback, 90 deg stereo spread, 0.5 mix).
+pub fn StereoChorus.new(sample_rate: f64) -> StereoChorus {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let b0 = blood_dsp_core.bbd.Bbd.new(BBD_CHORUS_STAGES)
+    let b1 = blood_dsp_core.bbd.Bbd.new(BBD_CHORUS_STAGES)
+    let b2 = blood_dsp_core.bbd.Bbd.new(BBD_CHORUS_STAGES)
+    let b3 = blood_dsp_core.bbd.Bbd.new(BBD_CHORUS_STAGES)
+    b0.drive = 0.12
+    b1.drive = 0.12
+    b2.drive = 0.12
+    b3.drive = 0.12
+    b0.set_seed(0x9E3779B97F4A7C15u64)
+    b1.set_seed(0xD1B54A32D192ED03u64)
+    b2.set_seed(0x94D049BB133111EBu64)
+    b3.set_seed(0xBF58476D1CE4E5B9u64)
+    b0.prepare(sr)
+    b1.prepare(sr)
+    b2.prepare(sr)
+    b3.prepare(sr)
+    StereoChorus {
+        sample_rate: sr
+        mode: .Clean
+        voices: 2u32
+        wave: .Sine
+        fresh: true
+        lfo: PhaseLfo.new(sr)
+        rate: SmoothParam.new(0.8, PARAM_SMOOTH_MS, sr)
+        depth_ms: SmoothParam.new(2.5, PARAM_SMOOTH_MS, sr)
+        center_ms: SmoothParam.new(7.0, PARAM_SMOOTH_MS, sr)
+        feedback: SmoothParam.new(0.0, PARAM_SMOOTH_MS, sr)
+        spread_deg: SmoothParam.new(90.0, PARAM_SMOOTH_MS, sr)
+        mix: SmoothParam.new(0.5, PARAM_SMOOTH_MS, sr)
+        delay_l: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_CHORUS_DELAY_MS * 0.001, sr)
+        delay_r: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_CHORUS_DELAY_MS * 0.001, sr)
+        bbd0: move b0
+        bbd1: move b1
+        bbd2: move b2
+        bbd3: move b3
+        dc_l: blood_dsp_core.utility_filters.DcBlocker64.new(12.0, sr)
+        dc_r: blood_dsp_core.utility_filters.DcBlocker64.new(12.0, sr)
+        fb_l: 0.0
+        fb_r: 0.0
+    }
+}
+
+/// Re-prepares delay buffers, BBD chips, smoothers, and DC blockers for `sample_rate`.
+pub fn StereoChorus.prepare(mut c: StereoChorus, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    c.sample_rate = sr
+    c.lfo.prepare(sr)
+    c.rate.set_tau(PARAM_SMOOTH_MS, sr)
+    c.depth_ms.set_tau(PARAM_SMOOTH_MS, sr)
+    c.center_ms.set_tau(PARAM_SMOOTH_MS, sr)
+    c.feedback.set_tau(PARAM_SMOOTH_MS, sr)
+    c.spread_deg.set_tau(PARAM_SMOOTH_MS, sr)
+    c.mix.set_tau(PARAM_SMOOTH_MS, sr)
+    c.delay_l = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_CHORUS_DELAY_MS * 0.001, sr)
+    c.delay_r = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_CHORUS_DELAY_MS * 0.001, sr)
+    c.bbd0.prepare(sr)
+    c.bbd1.prepare(sr)
+    c.bbd2.prepare(sr)
+    c.bbd3.prepare(sr)
+    c.dc_l.set_cutoff(12.0, sr)
+    c.dc_r.set_cutoff(12.0, sr)
+    c.reset()
+}
+
+priv fn StereoChorus.snap_params(mut c: StereoChorus) {
+    c.rate.snap()
+    c.depth_ms.snap()
+    c.center_ms.snap()
+    c.feedback.snap()
+    c.spread_deg.snap()
+    c.mix.snap()
+}
+
+/// Clears all delay lines, BBD states, feedback memory, and LFO phase without reallocating.
+pub fn StereoChorus.reset(mut c: StereoChorus) {
+    c.delay_l.reset()
+    c.delay_r.reset()
+    c.bbd0.reset()
+    c.bbd1.reset()
+    c.bbd2.reset()
+    c.bbd3.reset()
+    c.dc_l.reset()
+    c.dc_r.reset()
+    c.lfo.reset()
+    c.fb_l = 0.0
+    c.fb_r = 0.0
+    c.snap_params()
+    c.fresh = true
+}
+
+pub fn StereoChorus.set_mode(mut c: StereoChorus, mode: ChorusMode) {
+    c.mode = mode
+}
+
+/// Sets the active chorus voice count, clamped to `2..=4`.
+pub fn StereoChorus.set_voices(mut c: StereoChorus, voices: u32) {
+    let next = if voices < 2u32 { 2u32 } else if voices > 4u32 { 4u32 } else { voices }
+    if next > c.voices {
+        if c.voices < 3u32 && next >= 3u32 { c.bbd2.reset() }
+        if c.voices < 4u32 && next >= 4u32 { c.bbd3.reset() }
+    }
+    c.voices = next
+}
+
+pub fn StereoChorus.set_wave(mut c: StereoChorus, wave: ModWave) {
+    c.wave = wave
+}
+
+/// Sets LFO rate in Hz (`0.05..=10.0`).
+pub fn StereoChorus.set_rate(mut c: StereoChorus, rate_hz: f64) {
+    c.rate.set_target(finite_clamp_f64(rate_hz, 0.05, 10.0, 0.8))
+}
+
+/// Sets modulation depth in milliseconds (`0.0..=15.0`).
+pub fn StereoChorus.set_depth_ms(mut c: StereoChorus, depth_ms: f64) {
+    c.depth_ms.set_target(finite_clamp_f64(depth_ms, 0.0, 15.0, 2.5))
+}
+
+/// Sets center delay in milliseconds (`1.0..=30.0`).
+pub fn StereoChorus.set_center_delay_ms(mut c: StereoChorus, delay_ms: f64) {
+    c.center_ms.set_target(finite_clamp_f64(delay_ms, 1.0, 30.0, 7.0))
+}
+
+/// Sets signed feedback gain (`-0.85..=+0.85`).
+pub fn StereoChorus.set_feedback(mut c: StereoChorus, feedback: f64) {
+    c.feedback.set_target(finite_clamp_f64(feedback, -0.85, 0.85, 0.0))
+}
+
+/// Sets stereo LFO phase spread in degrees (`0.0..=180.0`).
+pub fn StereoChorus.set_stereo_spread(mut c: StereoChorus, degrees: f64) {
+    c.spread_deg.set_target(finite_clamp_f64(degrees, 0.0, 180.0, 90.0))
+}
+
+/// Sets dry/wet mix (`0.0 = dry`, `1.0 = wet`).
+pub fn StereoChorus.set_mix(mut c: StereoChorus, mix: f64) {
+    c.mix.set_target(finite_clamp_f64(mix, 0.0, 1.0, 0.5))
+}
+
+/// Sets analog chip saturation drive for `ChorusMode.Bbd` (`0.0..=1.0`).
+pub fn StereoChorus.set_bbd_drive(mut c: StereoChorus, drive: f64) {
+    let d = finite_clamp_f64(drive, 0.0, 1.0, 0.12)
+    c.bbd0.drive = d
+    c.bbd1.drive = d
+    c.bbd2.drive = d
+    c.bbd3.drive = d
+}
+
+/// Sets BBD pre/post filter frequency scale for `ChorusMode.Bbd`.
+pub fn StereoChorus.set_bbd_scale(mut c: StereoChorus, scale: f64) {
+    let s = finite_clamp_f64(scale, blood_dsp_core.bbd.SCALE_MIN, blood_dsp_core.bbd.SCALE_MAX, 1.0)
+    c.bbd0.set_scale(s)
+    c.bbd1.set_scale(s)
+    c.bbd2.set_scale(s)
+    c.bbd3.set_scale(s)
+}
+
+priv fn chorus_delay_ms(center_ms: f64, depth_ms: f64, lfo_val: f64, min_ms: f64) -> f64 {
+    blood_dsp_core.math.clamp_f64(center_ms + depth_ms * lfo_val, min_ms, 45.0)
+}
+
+/// Processes one stereo sample pair (`f64`, zero allocations, denormal-safe).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StereoChorus.process_stereo(mut c: StereoChorus, l: f64, r: f64) -> (f64, f64) {
+    let in_l = sanitize_f64(l)
+    let in_r = sanitize_f64(r)
+    if c.fresh {
+        c.snap_params()
+        c.fresh = false
+    }
+    let rate = c.rate.step()
+    let depth = c.depth_ms.step()
+    let center = c.center_ms.step()
+    let fb = c.feedback.step()
+    let spread_deg = c.spread_deg.step()
+    let mix = c.mix.step()
+
+    let spread_cyc = spread_deg / 360.0
+    let spread_norm = spread_deg / 180.0
+    let sr = c.sample_rate
+    let ms_to_samp = sr * 0.001
+
+    let wet_l = 0.0
+    let wet_r = 0.0
+
+    match c.mode {
+        .Clean => {
+            if c.voices == 2u32 {
+                let d0 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.0), 0.5) * ms_to_samp
+                let d1 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, spread_cyc), 0.5) * ms_to_samp
+                wet_l = c.delay_l.read_hermite(d0)
+                wet_r = c.delay_r.read_hermite(d1)
+            } else if c.voices == 3u32 {
+                let d0 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.0), 0.5) * ms_to_samp
+                let d1 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 1.0 / 3.0), 0.5) * ms_to_samp
+                let d2 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 2.0 / 3.0), 0.5) * ms_to_samp
+                let v0 = c.delay_l.read_hermite(d0)
+                let v1 = 0.5 * (c.delay_l.read_hermite(d1) + c.delay_r.read_hermite(d1))
+                let v2 = c.delay_r.read_hermite(d2)
+                let hi_w = (0.5 + 0.5 * spread_norm) / 1.5
+                let mid_w = 0.5 / 1.5
+                let lo_w = (0.5 - 0.5 * spread_norm) / 1.5
+                wet_l = hi_w * v0 + mid_w * v1 + lo_w * v2
+                wet_r = lo_w * v0 + mid_w * v1 + hi_w * v2
+            } else {
+                let d0 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.0), 0.5) * ms_to_samp
+                let d1 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, spread_cyc), 0.5) * ms_to_samp
+                let d2 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.25), 0.5) * ms_to_samp
+                let d3 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.25 + spread_cyc), 0.5) * ms_to_samp
+                wet_l = 0.5 * (c.delay_l.read_hermite(d0) + c.delay_l.read_hermite(d2))
+                wet_r = 0.5 * (c.delay_r.read_hermite(d1) + c.delay_r.read_hermite(d3))
+            }
+            c.fb_l = blood_dsp_core.math.flush_denormal_f64(wet_l)
+            c.fb_r = blood_dsp_core.math.flush_denormal_f64(wet_r)
+            c.delay_l.write(headroom_limit(in_l + fb * c.fb_l, 4.0))
+            c.delay_r.write(headroom_limit(in_r + fb * c.fb_r, 4.0))
+        }
+        .Bbd => {
+            let feed_l = headroom_limit(in_l + fb * c.fb_l, 4.0)
+            let feed_r = headroom_limit(in_r + fb * c.fb_r, 4.0)
+            let bbd_num = BBD_CHORUS_STAGES.to_f64() * 1000.0 / sr
+            if c.voices == 2u32 {
+                let d0 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.0), 1.0)
+                let d1 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, spread_cyc), 1.0)
+                wet_l = c.bbd0.tick(feed_l, bbd_num / d0)
+                wet_r = c.bbd1.tick(feed_r, bbd_num / d1)
+            } else if c.voices == 3u32 {
+                let d0 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.0), 1.0)
+                let d1 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 1.0 / 3.0), 1.0)
+                let d2 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 2.0 / 3.0), 1.0)
+                let v0 = c.bbd0.tick(feed_l, bbd_num / d0)
+                let v1 = c.bbd1.tick(0.5 * (feed_l + feed_r), bbd_num / d1)
+                let v2 = c.bbd2.tick(feed_r, bbd_num / d2)
+                let hi_w = (0.5 + 0.5 * spread_norm) / 1.5
+                let mid_w = 0.5 / 1.5
+                let lo_w = (0.5 - 0.5 * spread_norm) / 1.5
+                wet_l = hi_w * v0 + mid_w * v1 + lo_w * v2
+                wet_r = lo_w * v0 + mid_w * v1 + hi_w * v2
+            } else {
+                let d0 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.0), 1.0)
+                let d1 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, spread_cyc), 1.0)
+                let d2 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.25), 1.0)
+                let d3 = chorus_delay_ms(center, depth, c.lfo.value_at(c.wave, 0.25 + spread_cyc), 1.0)
+                let v0 = c.bbd0.tick(feed_l, bbd_num / d0)
+                let v1 = c.bbd1.tick(feed_r, bbd_num / d1)
+                let v2 = c.bbd2.tick(feed_l, bbd_num / d2)
+                let v3 = c.bbd3.tick(feed_r, bbd_num / d3)
+                wet_l = 0.5 * (v0 + v2)
+                wet_r = 0.5 * (v1 + v3)
+            }
+            wet_l = c.dc_l.tick(wet_l)
+            wet_r = c.dc_r.tick(wet_r)
+            c.fb_l = blood_dsp_core.math.flush_denormal_f64(wet_l)
+            c.fb_r = blood_dsp_core.math.flush_denormal_f64(wet_r)
+        }
+    }
+
+    c.lfo.advance(rate)
+    let out_l = blood_dsp_core.math.flush_denormal_f64(in_l * (1.0 - mix) + wet_l * mix)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(in_r * (1.0 - mix) + wet_r * mix)
+    (out_l, out_r)
+}
+
+/// Convenience `f32` stereo processing wrapper.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StereoChorus.process_stereo_f32(mut c: StereoChorus, l: f32, r: f32) -> (f32, f32) {
+    let (ol, or_) = c.process_stereo(l.to_f64(), r.to_f64())
+    (blood_dsp_core.math.flush_denormal_f32(ol.to_f32()), blood_dsp_core.math.flush_denormal_f32(or_.to_f32()))
+}
+
+/// Processes a stereo `f64` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StereoChorus.process_block(mut c: StereoChorus, mut left: [f64], mut right: [f64]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = c.process_stereo(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+/// Processes a stereo `f32` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn StereoChorus.process_block_f32(mut c: StereoChorus, mut left: [f32], mut right: [f32]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = c.process_stereo_f32(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 2. Flanger (Standard + True Through-Zero Nulling)
+// ============================================================================
+
+/// Stereo flanger with short modulated Hermite delay (0.1..15 ms), positive/negative feedback
+/// (-0.95..+0.95), stereo LFO phase spread, and true through-zero mode (`through_zero: true`)
+/// using matched fixed dry delay lines so wet and inverted-dry align and deeply cancel at zero
+/// crossing.
+pub struct Flanger {
+    pub sample_rate: f64
+    pub wave: ModWave
+    pub through_zero: bool
+    fresh: bool
+    lfo: PhaseLfo
+    rate: SmoothParam
+    delay_ms: SmoothParam
+    depth_ms: SmoothParam
+    feedback: SmoothParam
+    spread_deg: SmoothParam
+    mix: SmoothParam
+    tz_blend: SmoothParam
+    wet_l: blood_dsp_core.cv.HermiteDelayLine
+    wet_r: blood_dsp_core.cv.HermiteDelayLine
+    dry_l: blood_dsp_core.cv.HermiteDelayLine
+    dry_r: blood_dsp_core.cv.HermiteDelayLine
+    fb_l: f64
+    fb_r: f64
+}
+
+/// Creates a stereo flanger pre-allocated for `sample_rate` (default: 0.4 Hz, 2.0 ms delay,
+/// 1.5 ms depth, 0.5 feedback, 90 deg stereo spread, through_zero = false, 0.5 mix).
+pub fn Flanger.new(sample_rate: f64) -> Flanger {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    Flanger {
+        sample_rate: sr
+        wave: .Sine
+        through_zero: false
+        fresh: true
+        lfo: PhaseLfo.new(sr)
+        rate: SmoothParam.new(0.4, PARAM_SMOOTH_MS, sr)
+        delay_ms: SmoothParam.new(2.0, PARAM_SMOOTH_MS, sr)
+        depth_ms: SmoothParam.new(1.5, PARAM_SMOOTH_MS, sr)
+        feedback: SmoothParam.new(0.5, PARAM_SMOOTH_MS, sr)
+        spread_deg: SmoothParam.new(90.0, PARAM_SMOOTH_MS, sr)
+        mix: SmoothParam.new(0.5, PARAM_SMOOTH_MS, sr)
+        tz_blend: SmoothParam.new(0.0, PARAM_SMOOTH_MS, sr)
+        wet_l: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+        wet_r: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+        dry_l: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+        dry_r: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+        fb_l: 0.0
+        fb_r: 0.0
+    }
+}
+
+/// Re-prepares wet and matched-dry delay lines and smoothers for `sample_rate`.
+pub fn Flanger.prepare(mut f: Flanger, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    f.sample_rate = sr
+    f.lfo.prepare(sr)
+    f.rate.set_tau(PARAM_SMOOTH_MS, sr)
+    f.delay_ms.set_tau(PARAM_SMOOTH_MS, sr)
+    f.depth_ms.set_tau(PARAM_SMOOTH_MS, sr)
+    f.feedback.set_tau(PARAM_SMOOTH_MS, sr)
+    f.spread_deg.set_tau(PARAM_SMOOTH_MS, sr)
+    f.mix.set_tau(PARAM_SMOOTH_MS, sr)
+    f.tz_blend.set_tau(PARAM_SMOOTH_MS, sr)
+    f.wet_l = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+    f.wet_r = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+    f.dry_l = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+    f.dry_r = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_FLANGER_DELAY_MS * 0.001, sr)
+    f.reset()
+}
+
+priv fn Flanger.snap_params(mut f: Flanger) {
+    f.rate.snap()
+    f.delay_ms.snap()
+    f.depth_ms.snap()
+    f.feedback.snap()
+    f.spread_deg.snap()
+    f.mix.snap()
+    f.tz_blend.snap()
+}
+
+/// Clears all delay lines, feedback states, and LFO phase without reallocating.
+pub fn Flanger.reset(mut f: Flanger) {
+    f.wet_l.reset()
+    f.wet_r.reset()
+    f.dry_l.reset()
+    f.dry_r.reset()
+    f.lfo.reset()
+    f.fb_l = 0.0
+    f.fb_r = 0.0
+    f.snap_params()
+    f.fresh = true
+}
+
+pub fn Flanger.set_wave(mut f: Flanger, wave: ModWave) {
+    f.wave = wave
+}
+
+/// Sets LFO rate in Hz (`0.05..=10.0`).
+pub fn Flanger.set_rate(mut f: Flanger, rate_hz: f64) {
+    f.rate.set_target(finite_clamp_f64(rate_hz, 0.05, 10.0, 0.4))
+}
+
+/// Sets center/base delay in milliseconds (`0.1..=15.0`).
+pub fn Flanger.set_delay_ms(mut f: Flanger, delay_ms: f64) {
+    f.delay_ms.set_target(finite_clamp_f64(delay_ms, 0.1, 15.0, 2.0))
+}
+
+/// Sets delay excursion depth in milliseconds (`0.0..=15.0`).
+pub fn Flanger.set_depth_ms(mut f: Flanger, depth_ms: f64) {
+    f.depth_ms.set_target(finite_clamp_f64(depth_ms, 0.0, 15.0, 1.5))
+}
+
+/// Sets signed feedback gain (`-0.95..=+0.95`).
+pub fn Flanger.set_feedback(mut f: Flanger, feedback: f64) {
+    f.feedback.set_target(finite_clamp_f64(feedback, -0.95, 0.95, 0.5))
+}
+
+/// Sets stereo LFO phase spread in degrees (`0.0..=180.0`).
+pub fn Flanger.set_stereo_spread(mut f: Flanger, degrees: f64) {
+    f.spread_deg.set_target(finite_clamp_f64(degrees, 0.0, 180.0, 90.0))
+}
+
+/// Enables or disables true through-zero flanging (matched fixed dry delay + inverted dry/wet
+/// cancellation at the zero crossing).
+pub fn Flanger.set_through_zero(mut f: Flanger, enabled: bool) {
+    f.through_zero = enabled
+    f.tz_blend.set_target(if enabled { 1.0 } else { 0.0 })
+}
+
+/// Sets dry/wet mix (`0.0 = dry`, `0.5 = deepest comb/TZ null`, `1.0 = wet`).
+pub fn Flanger.set_mix(mut f: Flanger, mix: f64) {
+    f.mix.set_target(finite_clamp_f64(mix, 0.0, 1.0, 0.5))
+}
+
+/// Processes one stereo sample pair (`f64`, zero allocations, denormal-safe).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Flanger.process_stereo(mut f: Flanger, l: f64, r: f64) -> (f64, f64) {
+    let in_l = sanitize_f64(l)
+    let in_r = sanitize_f64(r)
+    if f.fresh {
+        f.snap_params()
+        f.fresh = false
+    }
+    let rate = f.rate.step()
+    let base_ms = f.delay_ms.step()
+    let depth = f.depth_ms.step()
+    let fb = f.feedback.step()
+    let spread_cyc = f.spread_deg.step() / 360.0
+    let mix = f.mix.step()
+    let tz = f.tz_blend.step()
+
+    let lfo_l = f.lfo.value_at(f.wave, 0.0)
+    let lfo_r = f.lfo.value_at(f.wave, spread_cyc)
+    let ms_to_samp = f.sample_rate * 0.001
+
+    // In through-zero mode, keep fixed dry delay >= depth + 0.25 ms so the wet delay sweeps
+    // symmetrically across the exact dry delay without ever hitting the minimum floor.
+    let tz_center_ms = if base_ms >= depth + 0.25 { base_ms } else { depth + 0.25 }
+    let eff_center_ms = base_ms + (tz_center_ms - base_ms) * tz
+
+    let dl_ms = blood_dsp_core.math.clamp_f64(eff_center_ms + depth * lfo_l, 0.1, 35.0)
+    let dr_ms = blood_dsp_core.math.clamp_f64(eff_center_ms + depth * lfo_r, 0.1, 35.0)
+    let dry_samp = tz_center_ms * ms_to_samp
+
+    let wet_l = f.wet_l.read_hermite(dl_ms * ms_to_samp)
+    let wet_r = f.wet_r.read_hermite(dr_ms * ms_to_samp)
+    let dry_del_l = f.dry_l.read_hermite(dry_samp)
+    let dry_del_r = f.dry_r.read_hermite(dry_samp)
+
+    f.fb_l = blood_dsp_core.math.flush_denormal_f64(wet_l)
+    f.fb_r = blood_dsp_core.math.flush_denormal_f64(wet_r)
+
+    f.wet_l.write(headroom_limit(in_l + fb * f.fb_l, 4.0))
+    f.wet_r.write(headroom_limit(in_r + fb * f.fb_r, 4.0))
+    f.dry_l.write(in_l)
+    f.dry_r.write(in_r)
+
+    f.lfo.advance(rate)
+
+    // Standard mode (`tz = 0`): `in * (1 - mix) + wet * mix`
+    // Through-zero mode (`tz = 1`): `dry_delayed * (1 - mix) - wet * mix` (exact null at mix=0.5, lfo=0)
+    let dry_sig_l = in_l + (dry_del_l - in_l) * tz
+    let dry_sig_r = in_r + (dry_del_r - in_r) * tz
+    let wet_pol = 1.0 - 2.0 * tz
+    let out_l = blood_dsp_core.math.flush_denormal_f64(dry_sig_l * (1.0 - mix) + wet_pol * wet_l * mix)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(dry_sig_r * (1.0 - mix) + wet_pol * wet_r * mix)
+    (out_l, out_r)
+}
+
+/// Convenience `f32` stereo processing wrapper.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Flanger.process_stereo_f32(mut f: Flanger, l: f32, r: f32) -> (f32, f32) {
+    let (ol, or_) = f.process_stereo(l.to_f64(), r.to_f64())
+    (blood_dsp_core.math.flush_denormal_f32(ol.to_f32()), blood_dsp_core.math.flush_denormal_f32(or_.to_f32()))
+}
+
+/// Processes a stereo `f64` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Flanger.process_block(mut f: Flanger, mut left: [f64], mut right: [f64]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = f.process_stereo(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+/// Processes a stereo `f32` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Flanger.process_block_f32(mut f: Flanger, mut left: [f32], mut right: [f32]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = f.process_stereo_f32(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 3. Phaser (2/4/6/8/12-Stage Bilinear First-Order Allpass Cascade)
+// ============================================================================
+
+/// Stereo multi-stage phaser built from 2, 4, 6, 8, or 12 cascaded first-order bilinear allpass
+/// sections (`a = (tan(pi*f/fs) - 1) / (tan(pi*f/fs) + 1)`) with exponential frequency sweep,
+/// algebraic zero-delay feedback (`-0.92..+0.92`), and stereo LFO phase offset.
+///
+/// The phaser wet signal is `0.5 * (u + allpass(u))` where `u = x + fb * allpass(u)`, so
+/// `mix = 1.0` delivers full notch depth (`N/2` notches) and positive feedback boosts the
+/// resonant peaks between notches while preserving deep cancellation at every notch frequency.
+pub struct Phaser {
+    pub sample_rate: f64
+    pub stages: u32
+    pub wave: ModWave
+    min_hz: f64
+    max_hz: f64
+    fresh: bool
+    lfo: PhaseLfo
+    log_lo: SmoothParam
+    log_hi: SmoothParam
+    rate: SmoothParam
+    feedback: SmoothParam
+    spread_deg: SmoothParam
+    mix: SmoothParam
+    states_l: [f64; 12]
+    states_r: [f64; 12]
+}
+
+priv fn snap_phaser_stages(stages: u32) -> u32 {
+    if stages <= 3u32 { return 2u32 }
+    if stages <= 5u32 { return 4u32 }
+    if stages <= 7u32 { return 6u32 }
+    if stages <= 10u32 { return 8u32 }
+    12u32
+}
+
+priv fn Phaser.update_log_targets(mut p: Phaser) {
+    let hi_lim = 0.45 * p.sample_rate
+    let a = blood_dsp_core.math.clamp_f64(p.min_hz, 20.0, hi_lim)
+    let b = blood_dsp_core.math.clamp_f64(p.max_hz, 20.0, hi_lim)
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    p.log_lo.set_target(std.f64.ln(lo))
+    p.log_hi.set_target(std.f64.ln(hi))
+}
+
+/// Creates a stereo phaser for `sample_rate` (default: 4 stages, 200..2400 Hz exponential sweep,
+/// 0.5 Hz rate, 0.4 feedback, 90 deg stereo offset, 1.0 mix).
+pub fn Phaser.new(sample_rate: f64) -> Phaser {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let p = Phaser {
+        sample_rate: sr
+        stages: 4u32
+        wave: .Sine
+        min_hz: 200.0
+        max_hz: 2400.0
+        fresh: true
+        lfo: PhaseLfo.new(sr)
+        log_lo: SmoothParam.new(std.f64.ln(200.0), PARAM_SMOOTH_MS, sr)
+        log_hi: SmoothParam.new(std.f64.ln(2400.0), PARAM_SMOOTH_MS, sr)
+        rate: SmoothParam.new(0.5, PARAM_SMOOTH_MS, sr)
+        feedback: SmoothParam.new(0.4, PARAM_SMOOTH_MS, sr)
+        spread_deg: SmoothParam.new(90.0, PARAM_SMOOTH_MS, sr)
+        mix: SmoothParam.new(1.0, PARAM_SMOOTH_MS, sr)
+        states_l: [0.0; 12]
+        states_r: [0.0; 12]
+    }
+    p.update_log_targets()
+    p.snap_params()
+    p
+}
+
+/// Re-prepares sample rate, frequency clamps, and smoothers, and resets allpass states.
+pub fn Phaser.prepare(mut p: Phaser, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    p.sample_rate = sr
+    p.lfo.prepare(sr)
+    p.log_lo.set_tau(PARAM_SMOOTH_MS, sr)
+    p.log_hi.set_tau(PARAM_SMOOTH_MS, sr)
+    p.rate.set_tau(PARAM_SMOOTH_MS, sr)
+    p.feedback.set_tau(PARAM_SMOOTH_MS, sr)
+    p.spread_deg.set_tau(PARAM_SMOOTH_MS, sr)
+    p.mix.set_tau(PARAM_SMOOTH_MS, sr)
+    p.update_log_targets()
+    p.reset()
+}
+
+priv fn Phaser.snap_params(mut p: Phaser) {
+    p.log_lo.snap()
+    p.log_hi.snap()
+    p.rate.snap()
+    p.feedback.snap()
+    p.spread_deg.snap()
+    p.mix.snap()
+}
+
+/// Clears all 12 stereo allpass stage states and LFO phase.
+pub fn Phaser.reset(mut p: Phaser) {
+    let i = 0u64
+    while i < 12u64 {
+        p.states_l[i] = 0.0
+        p.states_r[i] = 0.0
+        i = i + 1u64
+    }
+    p.lfo.reset()
+    p.snap_params()
+    p.fresh = true
+}
+
+/// Sets stage count to one of `{2, 4, 6, 8, 12}` (nearest valid value).
+pub fn Phaser.set_stages(mut p: Phaser, stages: u32) {
+    let next = snap_phaser_stages(stages)
+    let i = p.stages.to_u64()
+    while i < next.to_u64() {
+        p.states_l[i] = 0.0
+        p.states_r[i] = 0.0
+        i = i + 1u64
+    }
+    p.stages = next
+}
+
+pub fn Phaser.set_wave(mut p: Phaser, wave: ModWave) {
+    p.wave = wave
+}
+
+/// Sets lower sweep bound in Hz (`20..0.45*sr`).
+pub fn Phaser.set_min_hz(mut p: Phaser, min_hz: f64) {
+    p.min_hz = finite_clamp_f64(min_hz, 20.0, 0.45 * p.sample_rate, 200.0)
+    p.update_log_targets()
+}
+
+/// Sets upper sweep bound in Hz (`20..0.45*sr`).
+pub fn Phaser.set_max_hz(mut p: Phaser, max_hz: f64) {
+    p.max_hz = finite_clamp_f64(max_hz, 20.0, 0.45 * p.sample_rate, 2400.0)
+    p.update_log_targets()
+}
+
+/// Sets both lower and upper exponential sweep bounds in Hz.
+pub fn Phaser.set_range_hz(mut p: Phaser, min_hz: f64, max_hz: f64) {
+    let hi_lim = 0.45 * p.sample_rate
+    p.min_hz = finite_clamp_f64(min_hz, 20.0, hi_lim, 200.0)
+    p.max_hz = finite_clamp_f64(max_hz, 20.0, hi_lim, 2400.0)
+    p.update_log_targets()
+}
+
+/// Sets LFO rate in Hz (`0.05..=10.0`).
+pub fn Phaser.set_rate(mut p: Phaser, rate_hz: f64) {
+    p.rate.set_target(finite_clamp_f64(rate_hz, 0.05, 10.0, 0.5))
+}
+
+/// Sets signed allpass cascade feedback (`-0.92..=+0.92`).
+pub fn Phaser.set_feedback(mut p: Phaser, feedback: f64) {
+    p.feedback.set_target(finite_clamp_f64(feedback, -0.92, 0.92, 0.4))
+}
+
+/// Sets stereo LFO phase offset in degrees (`0.0..=180.0`).
+pub fn Phaser.set_stereo_spread(mut p: Phaser, degrees: f64) {
+    p.spread_deg.set_target(finite_clamp_f64(degrees, 0.0, 180.0, 90.0))
+}
+
+/// Sets dry/wet mix (`0.0 = dry`, `1.0 = full phaser notches`).
+pub fn Phaser.set_mix(mut p: Phaser, mix: f64) {
+    p.mix.set_target(finite_clamp_f64(mix, 0.0, 1.0, 1.0))
+}
+
+priv fn allpass_coeff(freq_hz: f64, sr: f64) -> f64 {
+    let f = blood_dsp_core.math.clamp_f64(freq_hz, 20.0, 0.45 * sr)
+    let k = std.f64.tan(PI * f / sr)
+    (k - 1.0) / (k + 1.0)
+}
+
+/// Processes one channel through `stages` bilinear allpass sections with algebraic ZDF feedback.
+priv fn phaser_channel(mut st: [f64; 12], stages: u64, x: f64, a: f64, fb: f64) -> f64 {
+    // Zero-input response S and instantaneous feedthrough G = a^stages
+    let s_zero = 0.0
+    let g_thru = 1.0
+    let i = 0u64
+    while i < stages {
+        s_zero = a * s_zero + st[i]
+        g_thru = g_thru * a
+        i = i + 1u64
+    }
+    let denom = 1.0 - fb * g_thru
+    let u = headroom_limit((x + fb * s_zero) / denom, 16.0)
+    let v = u
+    i = 0u64
+    while i < stages {
+        let y = a * v + st[i]
+        st[i] = blood_dsp_core.math.flush_denormal_f64(v - a * y)
+        v = y
+        i = i + 1u64
+    }
+    0.5 * (u + v)
+}
+
+/// Processes one stereo sample pair (`f64`, zero allocations, denormal-safe).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Phaser.process_stereo(mut p: Phaser, l: f64, r: f64) -> (f64, f64) {
+    let in_l = sanitize_f64(l)
+    let in_r = sanitize_f64(r)
+    if p.fresh {
+        p.snap_params()
+        p.fresh = false
+    }
+    let log_lo = p.log_lo.step()
+    let log_hi = p.log_hi.step()
+    let rate = p.rate.step()
+    let fb = p.feedback.step()
+    let spread_cyc = p.spread_deg.step() / 360.0
+    let mix = p.mix.step()
+
+    let tl = 0.5 * (p.lfo.value_at(p.wave, 0.0) + 1.0)
+    let tr = 0.5 * (p.lfo.value_at(p.wave, spread_cyc) + 1.0)
+    let fl = std.f64.exp(log_lo + tl * (log_hi - log_lo))
+    let fr = std.f64.exp(log_lo + tr * (log_hi - log_lo))
+    let al = allpass_coeff(fl, p.sample_rate)
+    let ar = allpass_coeff(fr, p.sample_rate)
+    let n = p.stages.to_u64()
+
+    let wet_l = phaser_channel(mut p.states_l, n, in_l, al, fb)
+    let wet_r = phaser_channel(mut p.states_r, n, in_r, ar, fb)
+
+    p.lfo.advance(rate)
+    let out_l = blood_dsp_core.math.flush_denormal_f64(in_l * (1.0 - mix) + wet_l * mix)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(in_r * (1.0 - mix) + wet_r * mix)
+    (out_l, out_r)
+}
+
+/// Convenience `f32` stereo processing wrapper.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Phaser.process_stereo_f32(mut p: Phaser, l: f32, r: f32) -> (f32, f32) {
+    let (ol, or_) = p.process_stereo(l.to_f64(), r.to_f64())
+    (blood_dsp_core.math.flush_denormal_f32(ol.to_f32()), blood_dsp_core.math.flush_denormal_f32(or_.to_f32()))
+}
+
+/// Processes a stereo `f64` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Phaser.process_block(mut p: Phaser, mut left: [f64], mut right: [f64]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = p.process_stereo(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+/// Processes a stereo `f32` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Phaser.process_block_f32(mut p: Phaser, mut left: [f32], mut right: [f32]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = p.process_stereo_f32(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 4. Tremolo (Amplitude / Auto-Pan, LR2 Harmonic, Asymmetric Optical)
+// ============================================================================
+
+/// Operating mode for `Tremolo`.
+@derive(Copy, Eq)
+pub enum TremoloMode {
+    /// Classic amplitude modulation; stereo phase offset (up to 180 deg) creates stereo auto-pan.
+    Amplitude
+    /// Dual-band LR2 Linkwitz-Riley crossover with out-of-phase low/high LFO modulation.
+    Harmonic
+    /// Asymmetric exponential optocoupler / vactrol curve (fast dip, slow photoresistor recovery).
+    Optical
+}
+
+/// Stereo tremolo supporting Amplitude/auto-pan, brownface LR2 Harmonic, and Optical modes.
+pub struct Tremolo {
+    pub sample_rate: f64
+    pub mode: TremoloMode
+    pub wave: TremoloWave
+    fresh: bool
+    lfo: PhaseLfo
+    rate: SmoothParam
+    depth: SmoothParam
+    spread_deg: SmoothParam
+    crossover_hz: SmoothParam
+    last_xover_hz: f64
+    xover_l: blood_dsp_core.cascade.LinkwitzRiley
+    xover_r: blood_dsp_core.cascade.LinkwitzRiley
+    opto_l: blood_dsp_core.cv.SlewLimiter
+    opto_r: blood_dsp_core.cv.SlewLimiter
+    sq_l: blood_dsp_core.cv.OnePoleSmoother
+    sq_r: blood_dsp_core.cv.OnePoleSmoother
+}
+
+priv const OPTO_RISE_MS: f64 = 8.0
+priv const OPTO_FALL_MS: f64 = 45.0
+priv const OPTO_SHUNT_K: f64 = 3.0
+priv const SQ_EDGE_MS: f64 = 1.5
+
+/// Normalized shunt-LDR optocoupler voltage-divider transfer curve `R_ldr / (R_s + R_ldr)`.
+/// Maps normalized lamp illumination `illum in [0, 1]` to normalized gain `[1, 0]` with
+/// asymmetric nonlinear photoresistor compression (`0.20` at `illum = 0.5`).
+priv fn opto_gain_norm(illum: f64) -> f64 {
+    let x = blood_dsp_core.math.clamp_f64(illum, 0.0, 1.0)
+    (1.0 - x) / (1.0 + OPTO_SHUNT_K * x)
+}
+
+/// Creates a stereo tremolo for `sample_rate` (default: Amplitude, Sine, 4.0 Hz, 0.7 depth,
+/// 0 deg stereo spread, 650 Hz harmonic crossover).
+pub fn Tremolo.new(sample_rate: f64) -> Tremolo {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    Tremolo {
+        sample_rate: sr
+        mode: .Amplitude
+        wave: .Sine
+        fresh: true
+        lfo: PhaseLfo.new(sr)
+        rate: SmoothParam.new(4.0, PARAM_SMOOTH_MS, sr)
+        depth: SmoothParam.new(0.7, PARAM_SMOOTH_MS, sr)
+        spread_deg: SmoothParam.new(0.0, PARAM_SMOOTH_MS, sr)
+        crossover_hz: SmoothParam.new(650.0, PARAM_SMOOTH_MS, sr)
+        last_xover_hz: 650.0
+        xover_l: blood_dsp_core.cascade.LinkwitzRiley.new(sr, .Lr2, 650.0)
+        xover_r: blood_dsp_core.cascade.LinkwitzRiley.new(sr, .Lr2, 650.0)
+        opto_l: blood_dsp_core.cv.SlewLimiter.new_with_initial(0.5, OPTO_RISE_MS, OPTO_FALL_MS, sr)
+        opto_r: blood_dsp_core.cv.SlewLimiter.new_with_initial(0.5, OPTO_RISE_MS, OPTO_FALL_MS, sr)
+        sq_l: blood_dsp_core.cv.OnePoleSmoother.new_with_initial(0.5, SQ_EDGE_MS, sr)
+        sq_r: blood_dsp_core.cv.OnePoleSmoother.new_with_initial(0.5, SQ_EDGE_MS, sr)
+    }
+}
+
+/// Re-prepares crossover filters, optocoupler slews, and smoothers for `sample_rate`.
+pub fn Tremolo.prepare(mut t: Tremolo, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    t.sample_rate = sr
+    t.lfo.prepare(sr)
+    t.rate.set_tau(PARAM_SMOOTH_MS, sr)
+    t.depth.set_tau(PARAM_SMOOTH_MS, sr)
+    t.spread_deg.set_tau(PARAM_SMOOTH_MS, sr)
+    t.crossover_hz.set_tau(PARAM_SMOOTH_MS, sr)
+    let xhz = blood_dsp_core.math.clamp_f64(t.crossover_hz.target, 100.0, 0.4 * sr)
+    t.crossover_hz.set_target(xhz)
+    t.last_xover_hz = xhz
+    t.xover_l = blood_dsp_core.cascade.LinkwitzRiley.new(sr, .Lr2, xhz)
+    t.xover_r = blood_dsp_core.cascade.LinkwitzRiley.new(sr, .Lr2, xhz)
+    t.opto_l.set_times_ms(OPTO_RISE_MS, OPTO_FALL_MS, sr)
+    t.opto_r.set_times_ms(OPTO_RISE_MS, OPTO_FALL_MS, sr)
+    t.sq_l.set_tau_ms(SQ_EDGE_MS, sr)
+    t.sq_r.set_tau_ms(SQ_EDGE_MS, sr)
+    t.reset()
+}
+
+priv fn Tremolo.snap_params(mut t: Tremolo) {
+    t.rate.snap()
+    t.depth.snap()
+    t.spread_deg.snap()
+    t.crossover_hz.snap()
+    if t.crossover_hz.now != t.last_xover_hz {
+        t.xover_l.set_crossover(t.crossover_hz.now)
+        t.xover_r.set_crossover(t.crossover_hz.now)
+        t.last_xover_hz = t.crossover_hz.now
+    }
+}
+
+/// Clears crossover states, optocoupler slews, and LFO phase.
+pub fn Tremolo.reset(mut t: Tremolo) {
+    t.xover_l.reset()
+    t.xover_r.reset()
+    t.lfo.reset()
+    t.opto_l.reset(0.5)
+    t.opto_r.reset(0.5)
+    t.sq_l.reset(0.5)
+    t.sq_r.reset(0.5)
+    t.snap_params()
+    t.fresh = true
+}
+
+pub fn Tremolo.set_mode(mut t: Tremolo, mode: TremoloMode) {
+    t.mode = mode
+}
+
+pub fn Tremolo.set_wave(mut t: Tremolo, wave: TremoloWave) {
+    t.wave = wave
+}
+
+/// Sets LFO rate in Hz (`0.05..=20.0`).
+pub fn Tremolo.set_rate(mut t: Tremolo, rate_hz: f64) {
+    t.rate.set_target(finite_clamp_f64(rate_hz, 0.05, 20.0, 4.0))
+}
+
+/// Sets modulation depth (`0.0..=1.0`).
+pub fn Tremolo.set_depth(mut t: Tremolo, depth: f64) {
+    t.depth.set_target(finite_clamp_f64(depth, 0.0, 1.0, 0.7))
+}
+
+/// Sets stereo LFO phase offset in degrees (`0.0..=180.0`; `180.0` = full auto-pan).
+pub fn Tremolo.set_stereo_spread(mut t: Tremolo, degrees: f64) {
+    t.spread_deg.set_target(finite_clamp_f64(degrees, 0.0, 180.0, 0.0))
+}
+
+/// Sets the LR2 crossover split frequency for `TremoloMode.Harmonic` (`100..=4000 Hz`).
+pub fn Tremolo.set_crossover_hz(mut t: Tremolo, crossover_hz: f64) {
+    let hi = blood_dsp_core.math.clamp_f64(4000.0, 100.0, 0.4 * t.sample_rate)
+    t.crossover_hz.set_target(finite_clamp_f64(crossover_hz, 100.0, hi, 650.0))
+}
+
+/// Processes one stereo sample pair (`f64`, zero allocations, denormal-safe).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Tremolo.process_stereo(mut t: Tremolo, l: f64, r: f64) -> (f64, f64) {
+    let in_l = sanitize_f64(l)
+    let in_r = sanitize_f64(r)
+    let was_fresh = t.fresh
+    if t.fresh {
+        t.snap_params()
+        t.fresh = false
+    }
+    let rate = t.rate.step()
+    let depth = t.depth.step()
+    let spread_cyc = t.spread_deg.step() / 360.0
+    let xhz = t.crossover_hz.step()
+
+    let raw_l = 0.5 * (t.lfo.tremolo_at(t.wave, 0.0) + 1.0)
+    let raw_r = 0.5 * (t.lfo.tremolo_at(t.wave, spread_cyc) + 1.0)
+    if was_fresh {
+        t.opto_l.reset(1.0 - raw_l)
+        t.opto_r.reset(1.0 - raw_r)
+        t.sq_l.reset(raw_l)
+        t.sq_r.reset(raw_r)
+    }
+
+    // Soften hard edges for Square waveform to remain click-free while keeping Sine/Tri exact.
+    let ul = match t.wave {
+        .Square => t.sq_l.process(raw_l)
+        _ => { t.sq_l.reset(raw_l); raw_l }
+    }
+    let ur = match t.wave {
+        .Square => t.sq_r.process(raw_r)
+        _ => { t.sq_r.reset(raw_r); raw_r }
+    }
+
+    let out_l = 0.0
+    let out_r = 0.0
+
+    match t.mode {
+        .Amplitude => {
+            let gl = 1.0 - depth * (1.0 - ul)
+            let gr = 1.0 - depth * (1.0 - ur)
+            out_l = in_l * gl
+            out_r = in_r * gr
+        }
+        .Harmonic => {
+            if xhz != t.last_xover_hz {
+                t.xover_l.set_crossover(xhz)
+                t.xover_r.set_crossover(xhz)
+                t.last_xover_hz = xhz
+            }
+            let (lo_l, hi_l) = t.xover_l.process(in_l)
+            let (lo_r, hi_r) = t.xover_r.process(in_r)
+            let g_lo_l = 1.0 - depth * (1.0 - ul)
+            let g_hi_l = 1.0 - depth * ul
+            let g_lo_r = 1.0 - depth * (1.0 - ur)
+            let g_hi_r = 1.0 - depth * ur
+            out_l = lo_l * g_lo_l + hi_l * g_hi_l
+            out_r = lo_r * g_lo_r + hi_r * g_hi_r
+        }
+        .Optical => {
+            // Shunt-LDR optocoupler: lamp illumination turns on fast (8 ms -> rapid attenuation dip)
+            // and CdS photoresistor decays slowly (45 ms -> warm exponential gain recovery).
+            let sl = opto_gain_norm(t.opto_l.process(1.0 - raw_l))
+            let sr_v = opto_gain_norm(t.opto_r.process(1.0 - raw_r))
+            let gl = 1.0 - depth * (1.0 - sl)
+            let gr = 1.0 - depth * (1.0 - sr_v)
+            out_l = in_l * gl
+            out_r = in_r * gr
+        }
+    }
+
+    t.lfo.advance(rate)
+    (blood_dsp_core.math.flush_denormal_f64(out_l), blood_dsp_core.math.flush_denormal_f64(out_r))
+}
+
+/// Convenience `f32` stereo processing wrapper.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Tremolo.process_stereo_f32(mut t: Tremolo, l: f32, r: f32) -> (f32, f32) {
+    let (ol, or_) = t.process_stereo(l.to_f64(), r.to_f64())
+    (blood_dsp_core.math.flush_denormal_f32(ol.to_f32()), blood_dsp_core.math.flush_denormal_f32(or_.to_f32()))
+}
+
+/// Processes a stereo `f64` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Tremolo.process_block(mut t: Tremolo, mut left: [f64], mut right: [f64]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = t.process_stereo(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+/// Processes a stereo `f32` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Tremolo.process_block_f32(mut t: Tremolo, mut left: [f32], mut right: [f32]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = t.process_stereo_f32(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 5. Vibrato (Pure Pitch-Modulation Fractional Hermite Delay Line)
+// ============================================================================
+
+/// Pure pitch-modulation stereo vibrato using 4-point Hermite cubic fractional delay lines.
+/// Depth may be specified directly in milliseconds (`set_depth_ms`) or musically in semitones
+/// (`set_depth_semitones`), automatically tracking rate changes when set in semitones.
+pub struct Vibrato {
+    pub sample_rate: f64
+    pub wave: ModWave
+    depth_in_semitones: bool
+    depth_semitones: f64
+    fresh: bool
+    lfo: PhaseLfo
+    rate: SmoothParam
+    depth_ms: SmoothParam
+    spread_deg: SmoothParam
+    mix: SmoothParam
+    delay_l: blood_dsp_core.cv.HermiteDelayLine
+    delay_r: blood_dsp_core.cv.HermiteDelayLine
+}
+
+priv fn semitones_to_delay_ms(semitones: f64, rate_hz: f64) -> f64 {
+    if !(semitones > 0.0) || !(rate_hz > 0.0) { return 0.0 }
+    let ratio_delta = std.f64.exp2(semitones / 12.0) - 1.0
+    let ms = (ratio_delta / (TAU * rate_hz)) * 1000.0
+    blood_dsp_core.math.clamp_f64(ms, 0.0, 20.0)
+}
+
+/// Creates a stereo vibrato pre-allocated for `sample_rate` (default: 5.0 Hz, 1.0 ms depth,
+/// 0 deg stereo spread, 1.0 wet mix).
+pub fn Vibrato.new(sample_rate: f64) -> Vibrato {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    Vibrato {
+        sample_rate: sr
+        wave: .Sine
+        depth_in_semitones: false
+        depth_semitones: 0.5
+        fresh: true
+        lfo: PhaseLfo.new(sr)
+        rate: SmoothParam.new(5.0, PARAM_SMOOTH_MS, sr)
+        depth_ms: SmoothParam.new(1.0, PARAM_SMOOTH_MS, sr)
+        spread_deg: SmoothParam.new(0.0, PARAM_SMOOTH_MS, sr)
+        mix: SmoothParam.new(1.0, PARAM_SMOOTH_MS, sr)
+        delay_l: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_VIBRATO_DELAY_MS * 0.001, sr)
+        delay_r: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_VIBRATO_DELAY_MS * 0.001, sr)
+    }
+}
+
+/// Re-prepares delay buffers and smoothers for `sample_rate`.
+pub fn Vibrato.prepare(mut v: Vibrato, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    v.sample_rate = sr
+    v.lfo.prepare(sr)
+    v.rate.set_tau(PARAM_SMOOTH_MS, sr)
+    v.depth_ms.set_tau(PARAM_SMOOTH_MS, sr)
+    v.spread_deg.set_tau(PARAM_SMOOTH_MS, sr)
+    v.mix.set_tau(PARAM_SMOOTH_MS, sr)
+    v.delay_l = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_VIBRATO_DELAY_MS * 0.001, sr)
+    v.delay_r = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_VIBRATO_DELAY_MS * 0.001, sr)
+    v.reset()
+}
+
+priv fn Vibrato.snap_params(mut v: Vibrato) {
+    v.rate.snap()
+    v.depth_ms.snap()
+    v.spread_deg.snap()
+    v.mix.snap()
+}
+
+/// Clears both delay lines and resets LFO phase without reallocating.
+pub fn Vibrato.reset(mut v: Vibrato) {
+    v.delay_l.reset()
+    v.delay_r.reset()
+    v.lfo.reset()
+    v.snap_params()
+    v.fresh = true
+}
+
+pub fn Vibrato.set_wave(mut v: Vibrato, wave: ModWave) {
+    v.wave = wave
+}
+
+/// Sets LFO rate in Hz (`0.05..=15.0`). Recomputes delay excursion if depth was set in semitones.
+pub fn Vibrato.set_rate(mut v: Vibrato, rate_hz: f64) {
+    let r = finite_clamp_f64(rate_hz, 0.05, 15.0, 5.0)
+    v.rate.set_target(r)
+    if v.depth_in_semitones {
+        v.depth_ms.set_target(semitones_to_delay_ms(v.depth_semitones, r))
+    }
+}
+
+/// Sets delay modulation depth directly in milliseconds (`0.0..=20.0`).
+pub fn Vibrato.set_depth_ms(mut v: Vibrato, depth_ms: f64) {
+    v.depth_in_semitones = false
+    v.depth_ms.set_target(finite_clamp_f64(depth_ms, 0.0, 20.0, 1.0))
+}
+
+/// Sets peak pitch modulation depth in semitones (`0.0..=2.0`), converted via current rate.
+pub fn Vibrato.set_depth_semitones(mut v: Vibrato, semitones: f64) {
+    let st = finite_clamp_f64(semitones, 0.0, 2.0, 0.5)
+    v.depth_in_semitones = true
+    v.depth_semitones = st
+    v.depth_ms.set_target(semitones_to_delay_ms(st, v.rate.target))
+}
+
+/// Sets stereo LFO phase offset in degrees (`0.0..=180.0`).
+pub fn Vibrato.set_stereo_spread(mut v: Vibrato, degrees: f64) {
+    v.spread_deg.set_target(finite_clamp_f64(degrees, 0.0, 180.0, 0.0))
+}
+
+/// Sets wet/dry mix (`0.0 = dry`, `1.0 = pure vibrato`, default `1.0`).
+pub fn Vibrato.set_mix(mut v: Vibrato, mix: f64) {
+    v.mix.set_target(finite_clamp_f64(mix, 0.0, 1.0, 1.0))
+}
+
+/// Processes one stereo sample pair (`f64`, zero allocations, denormal-safe).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Vibrato.process_stereo(mut v: Vibrato, l: f64, r: f64) -> (f64, f64) {
+    let in_l = sanitize_f64(l)
+    let in_r = sanitize_f64(r)
+    if v.fresh {
+        v.snap_params()
+        v.fresh = false
+    }
+    let rate = v.rate.step()
+    let depth = v.depth_ms.step()
+    let spread_cyc = v.spread_deg.step() / 360.0
+    let mix = v.mix.step()
+
+    let lfo_l = v.lfo.value_at(v.wave, 0.0)
+    let lfo_r = v.lfo.value_at(v.wave, spread_cyc)
+    let center_ms = depth + 1.0
+    let ms_to_samp = v.sample_rate * 0.001
+    let dl = blood_dsp_core.math.clamp_f64(center_ms + depth * lfo_l, 0.5, 45.0) * ms_to_samp
+    let dr = blood_dsp_core.math.clamp_f64(center_ms + depth * lfo_r, 0.5, 45.0) * ms_to_samp
+
+    let wet_l = v.delay_l.read_hermite(dl)
+    let wet_r = v.delay_r.read_hermite(dr)
+    v.delay_l.write(in_l)
+    v.delay_r.write(in_r)
+
+    v.lfo.advance(rate)
+    let out_l = blood_dsp_core.math.flush_denormal_f64(in_l * (1.0 - mix) + wet_l * mix)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(in_r * (1.0 - mix) + wet_r * mix)
+    (out_l, out_r)
+}
+
+/// Convenience `f32` stereo processing wrapper.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Vibrato.process_stereo_f32(mut v: Vibrato, l: f32, r: f32) -> (f32, f32) {
+    let (ol, or_) = v.process_stereo(l.to_f64(), r.to_f64())
+    (blood_dsp_core.math.flush_denormal_f32(ol.to_f32()), blood_dsp_core.math.flush_denormal_f32(or_.to_f32()))
+}
+
+/// Processes a stereo `f64` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Vibrato.process_block(mut v: Vibrato, mut left: [f64], mut right: [f64]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = v.process_stereo(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+/// Processes a stereo `f32` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Vibrato.process_block_f32(mut v: Vibrato, mut left: [f32], mut right: [f32]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = v.process_stereo_f32(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// 6. Ensemble (3-Phase 120-Degree String-Ensemble Tri-Chorus)
+// ============================================================================
+
+/// Classic 3-phase string-ensemble tri-chorus: 3 parallel Hermite delay lines with 120-degree
+/// LFO phase offsets driven by summed slow (~0.6 Hz) and fast (~6.0 Hz) sine LFOs, distributed
+/// across the stereo field (Left / Center / Right).
+pub struct Ensemble {
+    pub sample_rate: f64
+    fresh: bool
+    slow_lfo: PhaseLfo
+    fast_lfo: PhaseLfo
+    slow_rate: SmoothParam
+    fast_rate: SmoothParam
+    depth: SmoothParam
+    stereo_width: SmoothParam
+    mix: SmoothParam
+    line0: blood_dsp_core.cv.HermiteDelayLine
+    line1: blood_dsp_core.cv.HermiteDelayLine
+    line2: blood_dsp_core.cv.HermiteDelayLine
+}
+
+priv const ENSEMBLE_CENTER_MS: f64 = 5.5
+priv const ENSEMBLE_SLOW_DEPTH_MS: f64 = 2.8
+priv const ENSEMBLE_FAST_DEPTH_MS: f64 = 0.55
+
+/// Creates a 3-phase string ensemble for `sample_rate` (default: 0.6 Hz slow + 6.0 Hz fast LFOs,
+/// 0.7 depth, 1.0 stereo width, 0.75 mix).
+pub fn Ensemble.new(sample_rate: f64) -> Ensemble {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    Ensemble {
+        sample_rate: sr
+        fresh: true
+        slow_lfo: PhaseLfo.new(sr)
+        fast_lfo: PhaseLfo.new(sr)
+        slow_rate: SmoothParam.new(0.6, PARAM_SMOOTH_MS, sr)
+        fast_rate: SmoothParam.new(6.0, PARAM_SMOOTH_MS, sr)
+        depth: SmoothParam.new(0.7, PARAM_SMOOTH_MS, sr)
+        stereo_width: SmoothParam.new(1.0, PARAM_SMOOTH_MS, sr)
+        mix: SmoothParam.new(0.75, PARAM_SMOOTH_MS, sr)
+        line0: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_ENSEMBLE_DELAY_MS * 0.001, sr)
+        line1: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_ENSEMBLE_DELAY_MS * 0.001, sr)
+        line2: blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_ENSEMBLE_DELAY_MS * 0.001, sr)
+    }
+}
+
+/// Re-prepares the 3 modulated delay lines and smoothers for `sample_rate`.
+pub fn Ensemble.prepare(mut e: Ensemble, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    e.sample_rate = sr
+    e.slow_lfo.prepare(sr)
+    e.fast_lfo.prepare(sr)
+    e.slow_rate.set_tau(PARAM_SMOOTH_MS, sr)
+    e.fast_rate.set_tau(PARAM_SMOOTH_MS, sr)
+    e.depth.set_tau(PARAM_SMOOTH_MS, sr)
+    e.stereo_width.set_tau(PARAM_SMOOTH_MS, sr)
+    e.mix.set_tau(PARAM_SMOOTH_MS, sr)
+    e.line0 = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_ENSEMBLE_DELAY_MS * 0.001, sr)
+    e.line1 = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_ENSEMBLE_DELAY_MS * 0.001, sr)
+    e.line2 = blood_dsp_core.cv.HermiteDelayLine.from_seconds(MAX_ENSEMBLE_DELAY_MS * 0.001, sr)
+    e.reset()
+}
+
+priv fn Ensemble.snap_params(mut e: Ensemble) {
+    e.slow_rate.snap()
+    e.fast_rate.snap()
+    e.depth.snap()
+    e.stereo_width.snap()
+    e.mix.snap()
+}
+
+/// Clears all 3 delay lines and both LFO phases without reallocating.
+pub fn Ensemble.reset(mut e: Ensemble) {
+    e.line0.reset()
+    e.line1.reset()
+    e.line2.reset()
+    e.slow_lfo.reset()
+    e.fast_lfo.reset()
+    e.snap_params()
+    e.fresh = true
+}
+
+/// Sets the slow chorus LFO rate in Hz (`0.05..=4.0`, classic string ensemble ~0.5–0.8 Hz).
+pub fn Ensemble.set_slow_rate(mut e: Ensemble, rate_hz: f64) {
+    e.slow_rate.set_target(finite_clamp_f64(rate_hz, 0.05, 4.0, 0.6))
+}
+
+/// Sets the fast vibrato LFO rate in Hz (`1.0..=12.0`, classic string ensemble ~5.5–6.5 Hz).
+pub fn Ensemble.set_fast_rate(mut e: Ensemble, rate_hz: f64) {
+    e.fast_rate.set_target(finite_clamp_f64(rate_hz, 1.0, 12.0, 6.0))
+}
+
+/// Sets overall modulation depth (`0.0..=1.0`).
+pub fn Ensemble.set_depth(mut e: Ensemble, depth: f64) {
+    e.depth.set_target(finite_clamp_f64(depth, 0.0, 1.0, 0.7))
+}
+
+/// Sets stereo panning width across the 3 voices (`0.0 = mono`, `1.0 = full L/C/R spread`).
+pub fn Ensemble.set_stereo_width(mut e: Ensemble, width: f64) {
+    e.stereo_width.set_target(finite_clamp_f64(width, 0.0, 1.0, 1.0))
+}
+
+/// Sets dry/wet mix (`0.0 = dry`, `1.0 = full tri-chorus`).
+pub fn Ensemble.set_mix(mut e: Ensemble, mix: f64) {
+    e.mix.set_target(finite_clamp_f64(mix, 0.0, 1.0, 0.75))
+}
+
+/// Processes one stereo sample pair (`f64`, zero allocations, denormal-safe).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Ensemble.process_stereo(mut e: Ensemble, l: f64, r: f64) -> (f64, f64) {
+    let in_l = sanitize_f64(l)
+    let in_r = sanitize_f64(r)
+    if e.fresh {
+        e.snap_params()
+        e.fresh = false
+    }
+    let slow_hz = e.slow_rate.step()
+    let fast_hz = e.fast_rate.step()
+    let depth = e.depth.step()
+    let width = e.stereo_width.step()
+    let mix = e.mix.step()
+
+    let ms_to_samp = e.sample_rate * 0.001
+    let off1 = 1.0 / 3.0
+    let off2 = 2.0 / 3.0
+
+    let m0 = depth * (
+        ENSEMBLE_SLOW_DEPTH_MS * e.slow_lfo.value_at(.Sine, 0.0)
+        + ENSEMBLE_FAST_DEPTH_MS * e.fast_lfo.value_at(.Sine, 0.0)
+    )
+    let m1 = depth * (
+        ENSEMBLE_SLOW_DEPTH_MS * e.slow_lfo.value_at(.Sine, off1)
+        + ENSEMBLE_FAST_DEPTH_MS * e.fast_lfo.value_at(.Sine, off1)
+    )
+    let m2 = depth * (
+        ENSEMBLE_SLOW_DEPTH_MS * e.slow_lfo.value_at(.Sine, off2)
+        + ENSEMBLE_FAST_DEPTH_MS * e.fast_lfo.value_at(.Sine, off2)
+    )
+
+    let d0 = blood_dsp_core.math.clamp_f64(ENSEMBLE_CENTER_MS + m0, 0.5, 18.0) * ms_to_samp
+    let d1 = blood_dsp_core.math.clamp_f64(ENSEMBLE_CENTER_MS + m1, 0.5, 18.0) * ms_to_samp
+    let d2 = blood_dsp_core.math.clamp_f64(ENSEMBLE_CENTER_MS + m2, 0.5, 18.0) * ms_to_samp
+
+    let v0 = e.line0.read_hermite(d0)
+    let v1 = e.line1.read_hermite(d1)
+    let v2 = e.line2.read_hermite(d2)
+
+    e.line0.write(in_l)
+    e.line1.write(0.5 * (in_l + in_r))
+    e.line2.write(in_r)
+
+    e.slow_lfo.advance(slow_hz)
+    e.fast_lfo.advance(fast_hz)
+
+    let hi_w = (0.5 + 0.5 * width) / 1.5
+    let mid_w = 0.5 / 1.5
+    let lo_w = (0.5 - 0.5 * width) / 1.5
+    let wet_l = hi_w * v0 + mid_w * v1 + lo_w * v2
+    let wet_r = lo_w * v0 + mid_w * v1 + hi_w * v2
+
+    let out_l = blood_dsp_core.math.flush_denormal_f64(in_l * (1.0 - mix) + wet_l * mix)
+    let out_r = blood_dsp_core.math.flush_denormal_f64(in_r * (1.0 - mix) + wet_r * mix)
+    (out_l, out_r)
+}
+
+/// Convenience `f32` stereo processing wrapper.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Ensemble.process_stereo_f32(mut e: Ensemble, l: f32, r: f32) -> (f32, f32) {
+    let (ol, or_) = e.process_stereo(l.to_f64(), r.to_f64())
+    (blood_dsp_core.math.flush_denormal_f32(ol.to_f32()), blood_dsp_core.math.flush_denormal_f32(or_.to_f32()))
+}
+
+/// Processes a stereo `f64` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Ensemble.process_block(mut e: Ensemble, mut left: [f64], mut right: [f64]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = e.process_stereo(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}
+
+/// Processes a stereo `f32` block in place (zero allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Ensemble.process_block_f32(mut e: Ensemble, mut left: [f32], mut right: [f32]) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i = 0u64
+    while i < n {
+        let (ol, or_) = e.process_stereo_f32(left[i], right[i])
+        left[i] = ol
+        right[i] = or_
+        i = i + 1u64
+    }
+}

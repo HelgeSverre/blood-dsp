@@ -1,0 +1,1163 @@
+namespace blood_dsp_core.modulation_tests
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const SR: f64 = 48000.0
+
+priv fn is_finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn db(x: f64) -> f64 {
+    blood_dsp_core.math.lin_to_db_f64(x)
+}
+
+/// Pearson correlation coefficient between two equal-length buffers.
+priv fn pearson(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    if n == 0u64 { return 0.0 }
+    let inv_n = 1.0 / n.to_f64()
+    let ma = 0.0
+    let mb = 0.0
+    let i = 0u64
+    while i < n {
+        ma = ma + a[i]
+        mb = mb + b[i]
+        i = i + 1u64
+    }
+    ma = ma * inv_n
+    mb = mb * inv_n
+    let num = 0.0
+    let da = 0.0
+    let db_acc = 0.0
+    i = 0u64
+    while i < n {
+        let xa = a[i] - ma
+        let xb = b[i] - mb
+        num = num + xa * xb
+        da = da + xa * xa
+        db_acc = db_acc + xb * xb
+        i = i + 1u64
+    }
+    let den = std.f64.sqrt(da * db_acc)
+    if den <= 1.0e-30 { return 0.0 }
+    num / den
+}
+
+/// DFT magnitude of an impulse response `ir` at `freq_hz` for sample rate `sr`.
+priv fn dft_mag(ir: [f64], freq_hz: f64, sr: f64) -> f64 {
+    let w = TAU * freq_hz / sr
+    let re = 0.0
+    let im = 0.0
+    let i = 0u64
+    while i < ir.len() {
+        let a = w * i.to_f64()
+        re = re + ir[i] * std.f64.cos(a)
+        im = im - ir[i] * std.f64.sin(a)
+        i = i + 1u64
+    }
+    std.f64.sqrt(re * re + im * im)
+}
+
+/// Generates a rich multi-tone mono signal for chorus/ensemble decorrelation tests.
+priv fn multi_tone(n: u64, sr: f64) -> f64 {
+    let t = n.to_f64() / sr
+    0.4 * std.f64.sin(TAU * 220.0 * t)
+        + 0.3 * std.f64.sin(TAU * 554.37 * t)
+        + 0.2 * std.f64.sin(TAU * 1318.51 * t)
+}
+
+// ============================================================================
+// 1. StereoChorus: Clean & BBD Stereo Spread, Voice Counts, and Coloration
+// ============================================================================
+
+test "stereo_chorus_clean_and_bbd_decorrelation_and_mono_collapse" {
+    let modes: [blood_dsp_core.modulation.ChorusMode; 2] = [.Clean, .Bbd]
+    let voice_counts: [u32; 3] = [2u32, 3u32, 4u32]
+    let m = 0u64
+    while m < 2u64 {
+        let vi = 0u64
+        while vi < 3u64 {
+            // Zero stereo spread -> mono input must yield identical L and R.
+            let c_mono = blood_dsp_core.modulation.StereoChorus.new(SR)
+            c_mono.set_mode(modes[m])
+            c_mono.set_voices(voice_counts[vi])
+            c_mono.set_rate(1.2)
+            c_mono.set_depth_ms(2.5)
+            c_mono.set_center_delay_ms(6.0)
+            c_mono.set_stereo_spread(0.0)
+            c_mono.set_mix(1.0)
+            let max_mono_diff = 0.0
+            let i = 0u64
+            while i < 4000u64 {
+                let x = multi_tone(i, SR)
+                let (ol, or_) = c_mono.process_stereo(x, x)
+                let d = std.f64.abs(ol - or_)
+                if d > max_mono_diff { max_mono_diff = d }
+                i = i + 1u64
+            }
+            assert max_mono_diff < 1.0e-12
+
+            // Wide stereo spread (180 deg) -> strong L-R decorrelation on mono input.
+            let c_wide = blood_dsp_core.modulation.StereoChorus.new(SR)
+            c_wide.set_mode(modes[m])
+            c_wide.set_voices(voice_counts[vi])
+            c_wide.set_wave(if vi == 1u64 { .Tri } else { .Sine })
+            c_wide.set_rate(1.2)
+            c_wide.set_depth_ms(2.5)
+            c_wide.set_center_delay_ms(6.0)
+            c_wide.set_feedback(0.25)
+            c_wide.set_stereo_spread(180.0)
+            c_wide.set_mix(1.0)
+            let buf_l = Vec.new<f64>()
+            let buf_r = Vec.new<f64>()
+            let diff_e = 0.0
+            let sum_e = 0.0
+            i = 0u64
+            while i < 24000u64 {
+                let x = multi_tone(i, SR)
+                let (ol, or_) = c_wide.process_stereo(x, x)
+                assert is_finite(ol) && is_finite(or_)
+                if i >= 2400u64 {
+                    buf_l.push(ol)
+                    buf_r.push(or_)
+                    let diff = ol - or_
+                    let sum = ol + or_
+                    diff_e = diff_e + diff * diff
+                    sum_e = sum_e + sum * sum
+                }
+                i = i + 1u64
+            }
+            let corr = pearson(buf_l.view_of(), buf_r.view_of())
+            assert std.f64.abs(corr) < 0.7
+            assert std.f64.sqrt(diff_e) > 0.25 * std.f64.sqrt(sum_e)
+            vi = vi + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+test "stereo_chorus_bbd_high_frequency_coloration_vs_clean" {
+    // 256-stage BBD applies Juno-60 5th-order anti-aliasing + reconstruction filters (-3 dB ~5.4 kHz),
+    // so a 10 kHz tone must be measurably attenuated in Bbd mode relative to Clean mode.
+    let clean = blood_dsp_core.modulation.StereoChorus.new(SR)
+    clean.set_mode(.Clean)
+    clean.set_depth_ms(0.0)
+    clean.set_center_delay_ms(4.0)
+    clean.set_mix(1.0)
+
+    let bbd = blood_dsp_core.modulation.StereoChorus.new(SR)
+    bbd.set_mode(.Bbd)
+    bbd.set_depth_ms(0.0)
+    bbd.set_center_delay_ms(4.0)
+    bbd.set_mix(1.0)
+
+    let clean_e_hi = 0.0
+    let bbd_e_hi = 0.0
+    let bbd_dc = 0.0
+    let i = 0u64
+    while i < 12000u64 {
+        let x = 0.5 * std.f64.sin(TAU * 10000.0 * i.to_f64() / SR)
+        let (cl, _) = clean.process_stereo(x, x)
+        let (bl, _) = bbd.process_stereo(x, x)
+        if i >= 4000u64 {
+            clean_e_hi = clean_e_hi + cl * cl
+            bbd_e_hi = bbd_e_hi + bl * bl
+            bbd_dc = bbd_dc + bl
+        }
+        i = i + 1u64
+    }
+    let clean_rms = std.f64.sqrt(clean_e_hi / 8000.0)
+    let bbd_rms = std.f64.sqrt(bbd_e_hi / 8000.0)
+    assert clean_rms > 0.30
+    assert db(bbd_rms / clean_rms) < -8.0
+    assert std.f64.abs(bbd_dc / 8000.0) < 1.0e-3
+}
+
+// ============================================================================
+// 2. Flanger: Through-Zero Deep Nulling & Positive/Negative Feedback
+// ============================================================================
+
+test "flanger_through_zero_deep_nulling_at_zero_crossing" {
+    let fl = blood_dsp_core.modulation.Flanger.new(SR)
+    fl.set_through_zero(true)
+    fl.set_wave(.Sine)
+    fl.set_rate(1.0)
+    fl.set_delay_ms(3.0)
+    fl.set_depth_ms(2.0)
+    fl.set_feedback(0.0)
+    fl.set_stereo_spread(0.0)
+    fl.set_mix(0.5)
+
+    // Feed a rich incommensurate multi-tone signal for 1.0 second (48000 samples).
+    // Delay lines fill within 5 ms (240 samples). At sample 24000 (phase = 0.5),
+    // sin(pi) == 0, so wet delay crosses dry delay exactly and cancels ALL frequencies!
+    let n_total = 48000u64
+    let out = Vec.filled<f64>(n_total, 0.0)
+    let i = 0u64
+    while i < n_total {
+        let x = multi_tone(i, SR)
+        let (ol, or_) = fl.process_stereo(x, x)
+        assert near(ol, or_, 1.0e-12)
+        out[i] = ol
+        i = i + 1u64
+    }
+
+    // Measure 64-sample window RMS across [4000 .. 44000] (includes the phase=0.5 crossing at 24000).
+    let win = 64u64
+    let min_rms: f64 = 1.0e9
+    let max_rms: f64 = 0.0
+    let min_pos = 0u64
+    let start = 4000u64
+    while start + win <= 44000u64 {
+        let acc = 0.0
+        let k = 0u64
+        while k < win {
+            let v = out[start + k]
+            acc = acc + v * v
+            k = k + 1u64
+        }
+        let rms = std.f64.sqrt(acc / win.to_f64())
+        if rms < min_rms {
+            min_rms = rms
+            min_pos = start
+        }
+        if rms > max_rms { max_rms = rms }
+        start = start + 16u64
+    }
+
+    // Exact crossing sample at 24000 must be near zero, and the 64-sample window around it
+    // must null by > 40 dB below the comb peak across all frequencies simultaneously!
+    assert max_rms > 0.3
+    assert std.f64.abs(out[24000u64]) < 1.0e-4
+    assert db(min_rms / max_rms) < -40.0
+    assert min_pos >= 23800u64 && min_pos <= 24200u64
+}
+
+test "flanger_standard_positive_negative_feedback_and_stereo_spread" {
+    let f_pos = blood_dsp_core.modulation.Flanger.new(SR)
+    f_pos.set_through_zero(false)
+    f_pos.set_delay_ms(2.0)
+    f_pos.set_depth_ms(0.0)
+    f_pos.set_feedback(0.8)
+    f_pos.set_mix(0.5)
+
+    let f_neg = blood_dsp_core.modulation.Flanger.new(SR)
+    f_neg.set_through_zero(false)
+    f_neg.set_delay_ms(2.0)
+    f_neg.set_depth_ms(0.0)
+    f_neg.set_feedback(-0.8)
+    f_neg.set_mix(0.5)
+
+    // At 2.0 ms delay, 500 Hz is 1 full cycle (constructive for +fb, destructive for -fb).
+    let pos_e = 0.0
+    let neg_e = 0.0
+    let i = 0u64
+    while i < 9600u64 {
+        let x = 0.3 * std.f64.sin(TAU * 500.0 * i.to_f64() / SR)
+        let (pl, _) = f_pos.process_stereo(x, x)
+        let (nl, _) = f_neg.process_stereo(x, x)
+        if i >= 4800u64 {
+            pos_e = pos_e + pl * pl
+            neg_e = neg_e + nl * nl
+        }
+        i = i + 1u64
+    }
+    // Analytical gain ratio at mix=0.5, fb=+-0.8: (0.5*(1 + 1/0.2)) / (0.5*(1 + 1/1.8)) = 11.725 dB.
+    assert near(db(std.f64.sqrt(pos_e / neg_e)), 11.7253, 0.05)
+
+    // Stereo spread produces L-R decorrelation.
+    let f_st = blood_dsp_core.modulation.Flanger.new(SR)
+    f_st.set_rate(1.5)
+    f_st.set_delay_ms(3.0)
+    f_st.set_depth_ms(2.0)
+    f_st.set_feedback(0.4)
+    f_st.set_stereo_spread(180.0)
+    f_st.set_mix(0.5)
+    let bl = Vec.new<f64>()
+    let br = Vec.new<f64>()
+    i = 0u64
+    while i < 16000u64 {
+        let x = multi_tone(i, SR)
+        let (ol, or_) = f_st.process_stereo(x, x)
+        if i >= 2000u64 {
+            bl.push(ol)
+            br.push(or_)
+        }
+        i = i + 1u64
+    }
+    assert std.f64.abs(pearson(bl.view_of(), br.view_of())) < 0.75
+}
+
+// ============================================================================
+// 3. Phaser: Notch Count, Exact Allpass Nulls, Feedback Contrast, and Sweep
+// ============================================================================
+
+priv fn capture_phaser_ir(stages: u32, center_hz: f64, fb: f64, mix: f64, len: u64) -> Vec<f64> {
+    let p = blood_dsp_core.modulation.Phaser.new(SR)
+    p.set_stages(stages)
+    p.set_range_hz(center_hz, center_hz)
+    p.set_feedback(fb)
+    p.set_mix(mix)
+    let ir = Vec.filled<f64>(len, 0.0)
+    let i = 0u64
+    while i < len {
+        let imp = if i == 0u64 { 1.0 } else { 0.0 }
+        let (yl, _) = p.process_stereo(imp, imp)
+        ir[i] = yl
+        i = i + 1u64
+    }
+    move ir
+}
+
+/// Counts distinct local minima below `threshold_db` on a dense log-spaced frequency grid.
+priv fn count_notches(ir: [f64], sr: f64, threshold_db: f64) -> u32 {
+    let n_pts = 480u64
+    let lo = 40.0
+    let hi = 20000.0
+    let mags = Vec.filled<f64>(n_pts, 0.0)
+    let i = 0u64
+    while i < n_pts {
+        let f = lo * std.f64.pow(hi / lo, i.to_f64() / (n_pts - 1u64).to_f64())
+        mags[i] = db(dft_mag(ir, f, sr))
+        i = i + 1u64
+    }
+    let count = 0u32
+    i = 1u64
+    while i + 1u64 < n_pts {
+        if mags[i] < threshold_db && mags[i] < mags[i - 1u64] && mags[i] <= mags[i + 1u64] {
+            count = count + 1u32
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+test "phaser_notch_counts_for_2_4_6_8_12_stages" {
+    let stage_list: [u32; 5] = [2u32, 4u32, 6u32, 8u32, 12u32]
+    let want_notches: [u32; 5] = [1u32, 2u32, 3u32, 4u32, 6u32]
+    let k = 0u64
+    while k < 5u64 {
+        let ir = capture_phaser_ir(stage_list[k], 1200.0, 0.0, 1.0, 2048u64)
+        let got = count_notches(ir.view_of(), SR, -18.0)
+        assert got == want_notches[k]
+        k = k + 1u64
+    }
+
+    // Verify exact analytical bilinear notch locations for 4-stage phaser at fc = 1200 Hz:
+    // phase = -8*atan(tan(pi*f/fs)/tan(pi*fc/fs)) == -pi, -3*pi
+    // => tan(pi*f/fs) = tan(pi*fc/fs) * tan(pi/8) and * tan(3*pi/8).
+    let ir4 = capture_phaser_ir(4u32, 1200.0, 0.0, 1.0, 2048u64)
+    let k_fc = std.f64.tan(PI * 1200.0 / SR)
+    let f_notch1 = (SR / PI) * std.f64.atan(k_fc * std.f64.tan(PI / 8.0))
+    let f_notch2 = (SR / PI) * std.f64.atan(k_fc * std.f64.tan(3.0 * PI / 8.0))
+    assert db(dft_mag(ir4.view_of(), f_notch1, SR)) < -45.0
+    assert db(dft_mag(ir4.view_of(), f_notch2, SR)) < -45.0
+    // Peak right between the two notches is at fc = 1200 Hz (phase = -2*pi => +1 => 0 dB).
+    assert near(db(dft_mag(ir4.view_of(), 1200.0, SR)), 0.0, 0.05)
+}
+
+test "phaser_feedback_increases_peak_notch_contrast_and_sweeps_in_stereo" {
+    // Compare 4-stage phaser with fb = 0.0 vs fb = 0.7 at fc = 1200 Hz.
+    let ir_no_fb = capture_phaser_ir(4u32, 1200.0, 0.0, 1.0, 4096u64)
+    let ir_hi_fb = capture_phaser_ir(4u32, 1200.0, 0.7, 1.0, 4096u64)
+    let ir_neg_fb = capture_phaser_ir(4u32, 1200.0, -0.7, 1.0, 4096u64)
+
+    let k_fc = std.f64.tan(PI * 1200.0 / SR)
+    let f_notch1 = (SR / PI) * std.f64.atan(k_fc * std.f64.tan(PI / 8.0))
+
+    let peak_no_fb = db(dft_mag(ir_no_fb.view_of(), 1200.0, SR))
+    let peak_hi_fb = db(dft_mag(ir_hi_fb.view_of(), 1200.0, SR))
+    let notch_hi_fb = db(dft_mag(ir_hi_fb.view_of(), f_notch1, SR))
+    let peak_neg_fb = db(dft_mag(ir_neg_fb.view_of(), 1200.0, SR))
+
+    // Positive feedback boosts peak from 0 dB to ~+10.46 dB (1/(1-0.7)) while preserving deep notch.
+    assert near(peak_no_fb, 0.0, 0.1)
+    assert peak_hi_fb > peak_no_fb + 9.0
+    assert notch_hi_fb < -35.0
+    // Negative feedback attenuates the center peak relative to positive feedback.
+    assert peak_neg_fb < peak_no_fb - 3.0
+
+    // Sweep verification + stereo phase offset decorrelation:
+    let p = blood_dsp_core.modulation.Phaser.new(SR)
+    p.set_stages(4u32)
+    p.set_range_hz(250.0, 2500.0)
+    p.set_rate(2.0)
+    p.set_feedback(0.5)
+    p.set_stereo_spread(180.0)
+    p.set_mix(1.0)
+
+    let env_min = 1.0e9
+    let env_max = 0.0
+    let bl = Vec.new<f64>()
+    let br = Vec.new<f64>()
+    let win_e = 0.0
+    let win_n = 0u64
+    let i = 0u64
+    while i < 24000u64 {
+        let x = 0.4 * std.f64.sin(TAU * 900.0 * i.to_f64() / SR)
+        let (ol, or_) = p.process_stereo(x, x)
+        if i >= 1200u64 {
+            bl.push(ol)
+            br.push(or_)
+            win_e = win_e + ol * ol
+            win_n = win_n + 1u64
+            if win_n == 240u64 {
+                let rms = std.f64.sqrt(win_e / 240.0)
+                if rms < env_min { env_min = rms }
+                if rms > env_max { env_max = rms }
+                win_e = 0.0
+                win_n = 0u64
+            }
+        }
+        i = i + 1u64
+    }
+    assert db(env_max / (if env_min > 1.0e-9 { env_min } else { 1.0e-9 })) > 15.0
+    assert std.f64.abs(pearson(bl.view_of(), br.view_of())) < 0.7
+}
+
+// ============================================================================
+// 4. Tremolo: Amplitude Depth, Stereo Auto-Pan, Harmonic LR2, and Optical
+// ============================================================================
+
+test "tremolo_amplitude_depth_waveforms_and_stereo_autopan" {
+    // Depth verification with Sine waveform on DC unity carrier.
+    let tr = blood_dsp_core.modulation.Tremolo.new(SR)
+    tr.set_mode(.Amplitude)
+    tr.set_wave(.Sine)
+    tr.set_rate(4.0)
+    tr.set_depth(0.8)
+    tr.set_stereo_spread(0.0)
+    let lo = 1.0e9
+    let hi = -1.0e9
+    let i = 0u64
+    while i < 12000u64 {
+        let (ol, or_) = tr.process_stereo(1.0, 1.0)
+        assert near(ol, or_, 1.0e-12)
+        if ol < lo { lo = ol }
+        if ol > hi { hi = ol }
+        i = i + 1u64
+    }
+    assert near(lo, 0.2, 1.0e-3)
+    assert near(hi, 1.0, 1.0e-3)
+
+    // Stereo auto-pan (180 deg offset): L and R must be anti-phase with constant sum = 1.0.
+    let ap = blood_dsp_core.modulation.Tremolo.new(SR)
+    ap.set_mode(.Amplitude)
+    ap.set_wave(.Sine)
+    ap.set_rate(4.0)
+    ap.set_depth(1.0)
+    ap.set_stereo_spread(180.0)
+    let bl = Vec.new<f64>()
+    let br = Vec.new<f64>()
+    let max_sum_err = 0.0
+    i = 0u64
+    while i < 12000u64 {
+        let (ol, or_) = ap.process_stereo(1.0, 1.0)
+        bl.push(ol)
+        br.push(or_)
+        let err = std.f64.abs((ol + or_) - 1.0)
+        if err > max_sum_err { max_sum_err = err }
+        i = i + 1u64
+    }
+    assert max_sum_err < 1.0e-9
+    assert pearson(bl.view_of(), br.view_of()) < -0.999
+
+    // Square waveform reaches both plateaus smoothly without single-sample full-step click.
+    let sq = blood_dsp_core.modulation.Tremolo.new(SR)
+    sq.set_mode(.Amplitude)
+    sq.set_wave(.Square)
+    sq.set_rate(2.0)
+    sq.set_depth(1.0)
+    let prev = 1.0
+    let max_jump = 0.0
+    let sq_min = 1.0
+    let sq_max = 0.0
+    i = 0u64
+    while i < 24000u64 {
+        let (ol, _) = sq.process_stereo(1.0, 1.0)
+        if i > 0u64 {
+            let jump = std.f64.abs(ol - prev)
+            if jump > max_jump { max_jump = jump }
+        }
+        if ol < sq_min { sq_min = ol }
+        if ol > sq_max { sq_max = ol }
+        prev = ol
+        i = i + 1u64
+    }
+    assert sq_min < 0.01 && sq_max > 0.99
+    assert max_jump < 0.05
+}
+
+test "tremolo_harmonic_lr2_low_vs_high_band_phase_opposition" {
+    // Feed a 150 Hz low tone vs a 3000 Hz high tone through Harmonic mode split at 650 Hz.
+    // Their modulated amplitude envelopes must be strongly out of phase (corr < -0.95).
+    let t_lo = blood_dsp_core.modulation.Tremolo.new(SR)
+    t_lo.set_mode(.Harmonic)
+    t_lo.set_wave(.Sine)
+    t_lo.set_crossover_hz(650.0)
+    t_lo.set_rate(2.0)
+    t_lo.set_depth(1.0)
+    t_lo.set_stereo_spread(0.0)
+
+    let t_hi = blood_dsp_core.modulation.Tremolo.new(SR)
+    t_hi.set_mode(.Harmonic)
+    t_hi.set_wave(.Sine)
+    t_hi.set_crossover_hz(650.0)
+    t_hi.set_rate(2.0)
+    t_hi.set_depth(1.0)
+    t_hi.set_stereo_spread(0.0)
+
+    let env_lo = Vec.new<f64>()
+    let env_hi = Vec.new<f64>()
+    let win = 480u64 // 10 ms windows -> 50 windows per 0.5 s LFO cycle
+    let acc_lo = 0.0
+    let acc_hi = 0.0
+    let k = 0u64
+    let lo_min = 1.0e9
+    let lo_max = 0.0
+    let hi_min = 1.0e9
+    let hi_max = 0.0
+    let i = 0u64
+    while i < 48000u64 {
+        let t_s = i.to_f64() / SR
+        let x_lo = std.f64.sin(TAU * 150.0 * t_s)
+        let x_hi = std.f64.sin(TAU * 3000.0 * t_s)
+        let (yl, _) = t_lo.process_stereo(x_lo, x_lo)
+        let (yh, _) = t_hi.process_stereo(x_hi, x_hi)
+        // Analyze second cycle [24000..48000) after crossover settles.
+        if i >= 24000u64 {
+            acc_lo = acc_lo + yl * yl
+            acc_hi = acc_hi + yh * yh
+            k = k + 1u64
+            if k == win {
+                let r_lo = std.f64.sqrt(acc_lo / win.to_f64())
+                let r_hi = std.f64.sqrt(acc_hi / win.to_f64())
+                env_lo.push(r_lo)
+                env_hi.push(r_hi)
+                if r_lo < lo_min { lo_min = r_lo }
+                if r_lo > lo_max { lo_max = r_lo }
+                if r_hi < hi_min { hi_min = r_hi }
+                if r_hi > hi_max { hi_max = r_hi }
+                acc_lo = 0.0
+                acc_hi = 0.0
+                k = 0u64
+            }
+        }
+        i = i + 1u64
+    }
+    assert lo_max > 4.0 * lo_min
+    assert hi_max > 4.0 * hi_min
+    assert pearson(env_lo.view_of(), env_hi.view_of()) < -0.95
+
+    // At depth = 0, LR2 low + high sums to an exact flat-magnitude allpass!
+    let t_flat = blood_dsp_core.modulation.Tremolo.new(SR)
+    t_flat.set_mode(.Harmonic)
+    t_flat.set_crossover_hz(650.0)
+    t_flat.set_depth(0.0)
+    let freqs: [f64; 3] = [150.0, 650.0, 3000.0]
+    let f_idx = 0u64
+    while f_idx < 3u64 {
+        t_flat.reset()
+        let e_in = 0.0
+        let e_out = 0.0
+        i = 0u64
+        while i < 9600u64 {
+            let x = std.f64.sin(TAU * freqs[f_idx] * i.to_f64() / SR)
+            let (y, _) = t_flat.process_stereo(x, x)
+            if i >= 4800u64 {
+                e_in = e_in + x * x
+                e_out = e_out + y * y
+            }
+            i = i + 1u64
+        }
+        assert near(std.f64.sqrt(e_out / e_in), 1.0, 0.01)
+        f_idx = f_idx + 1u64
+    }
+}
+
+test "tremolo_optical_asymmetric_curve_and_rise_fall_slopes" {
+    let opt = blood_dsp_core.modulation.Tremolo.new(SR)
+    opt.set_mode(.Optical)
+    opt.set_wave(.Sine)
+    opt.set_rate(2.0)
+    opt.set_depth(1.0)
+
+    let amp = blood_dsp_core.modulation.Tremolo.new(SR)
+    amp.set_mode(.Amplitude)
+    amp.set_wave(.Sine)
+    amp.set_rate(2.0)
+    amp.set_depth(1.0)
+
+    // Capture 2nd full cycle [24000..48000) of 2 Hz LFO on DC unity carrier.
+    let opt_sum = 0.0
+    let opt_min = 1.0e9
+    let opt_max = -1.0e9
+    let max_rise = 0.0
+    let max_fall = 0.0
+    let prev_opt = 0.0
+
+    let amp_sum = 0.0
+    let amp_min = 1.0e9
+    let amp_max = -1.0e9
+
+    let i = 0u64
+    while i < 48000u64 {
+        let (go, _) = opt.process_stereo(1.0, 1.0)
+        let (ga, _) = amp.process_stereo(1.0, 1.0)
+        assert go >= 0.0 && go <= 1.0
+        if i >= 24000u64 {
+            opt_sum = opt_sum + go
+            if go < opt_min { opt_min = go }
+            if go > opt_max { opt_max = go }
+            if i > 24000u64 {
+                let d = go - prev_opt
+                if d > max_rise { max_rise = d }
+                if -d > max_fall { max_fall = -d }
+            }
+            amp_sum = amp_sum + ga
+            if ga < amp_min { amp_min = ga }
+            if ga > amp_max { amp_max = ga }
+        }
+        prev_opt = go
+        i = i + 1u64
+    }
+
+    let opt_mean = opt_sum / 24000.0
+    let opt_mid = 0.5 * (opt_min + opt_max)
+    let amp_mean = amp_sum / 24000.0
+    let amp_mid = 0.5 * (amp_min + amp_max)
+
+    // Amplitude sine is symmetric around midpoint; shunt-LDR optical curve is strongly skewed
+    // and drops faster (lamp turn-on) than it recovers (CdS photoresistor release)!
+    assert near(amp_mean, amp_mid, 1.0e-3)
+    assert opt_mid - opt_mean > 0.10
+    assert max_fall > 1.25 * max_rise
+
+    // Square drive exposes full optocoupler fast dip (8 ms) vs slow recovery (45 ms) ballistics.
+    let opt_sq = blood_dsp_core.modulation.Tremolo.new(SR)
+    opt_sq.set_mode(.Optical)
+    opt_sq.set_wave(.Square)
+    opt_sq.set_rate(2.0)
+    opt_sq.set_depth(1.0)
+    let sq_rise: f64 = 0.0
+    let sq_fall: f64 = 0.0
+    let prev_sq: f64 = 0.0
+    i = 0u64
+    while i < 48000u64 {
+        let (g, _) = opt_sq.process_stereo(1.0, 1.0)
+        assert g >= 0.0 && g <= 1.0
+        if i > 24000u64 {
+            let d = g - prev_sq
+            if d > sq_rise { sq_rise = d }
+            if -d > sq_fall { sq_fall = -d }
+        }
+        prev_sq = g
+        i = i + 1u64
+    }
+    assert sq_fall > 4.0 * sq_rise
+    assert sq_fall < 0.05
+}
+
+// ============================================================================
+// 5. Vibrato: Pitch Modulation, Phase Shift, and Energy Preservation
+// ============================================================================
+
+test "vibrato_pitch_modulation_semitones_and_energy_preservation" {
+    let vib = blood_dsp_core.modulation.Vibrato.new(SR)
+    vib.set_wave(.Sine)
+    vib.set_rate(5.0)
+    vib.set_depth_semitones(0.5) // +-2.93% => 1000 Hz sweeps ~971..1029 Hz
+    vib.set_stereo_spread(180.0)
+    // Default mix is 1.0 (pure pitch vibrato).
+
+    let n_total = 24000u64 // 0.5 s = 2.5 cycles of 5 Hz LFO
+    let y_l = Vec.filled<f64>(n_total, 0.0)
+    let y_r = Vec.filled<f64>(n_total, 0.0)
+    let ref_sig = Vec.filled<f64>(n_total, 0.0)
+    let e_in = 0.0
+    let e_out = 0.0
+    let i = 0u64
+    while i < n_total {
+        let x = std.f64.sin(TAU * 1000.0 * i.to_f64() / SR)
+        let (ol, or_) = vib.process_stereo(x, x)
+        y_l[i] = ol
+        y_r[i] = or_
+        ref_sig[i] = x
+        if i >= 4800u64 {
+            e_in = e_in + x * x
+            e_out = e_out + ol * ol
+        }
+        i = i + 1u64
+    }
+
+    // Energy is preserved within 2% under pure pitch modulation.
+    assert near(std.f64.sqrt(e_out / e_in), 1.0, 0.02)
+
+    // Measure instantaneous frequency from rising zero crossings over [4800..24000).
+    let last_t: f64 = -1.0
+    let min_hz: f64 = 1.0e9
+    let max_hz: f64 = 0.0
+    i = 4801u64
+    while i < n_total {
+        if y_l[i - 1u64] < 0.0 && y_l[i] >= 0.0 {
+            let frac = -y_l[i - 1u64] / (y_l[i] - y_l[i - 1u64])
+            let t = (i - 1u64).to_f64() + frac
+            if last_t >= 0.0 {
+                let hz = SR / (t - last_t)
+                if hz < min_hz { min_hz = hz }
+                if hz > max_hz { max_hz = hz }
+            }
+            last_t = t
+        }
+        i = i + 1u64
+    }
+    // Target deviation for 0.5 semitone is +-29.3 Hz around 1000 Hz.
+    assert max_hz > 1022.0 && max_hz < 1036.0
+    assert min_hz < 978.0 && min_hz > 964.0
+
+    // Non-zero phase shift vs unmodulated signal and L-R decorrelation at 180 deg spread.
+    let seg_l = Vec.new<f64>()
+    let seg_r = Vec.new<f64>()
+    let seg_ref = Vec.new<f64>()
+    i = 4800u64
+    while i < 14400u64 {
+        seg_l.push(y_l[i])
+        seg_r.push(y_r[i])
+        seg_ref.push(ref_sig[i])
+        i = i + 1u64
+    }
+    assert std.f64.abs(pearson(seg_l.view_of(), seg_ref.view_of())) < 0.5
+    assert std.f64.abs(pearson(seg_l.view_of(), seg_r.view_of())) < 0.5
+
+    // Semitone depth automatically rescales delay excursion when rate changes (e.g. 2.5 Hz -> 7.5 Hz).
+    let vib_fast = blood_dsp_core.modulation.Vibrato.new(SR)
+    vib_fast.set_wave(.Sine)
+    vib_fast.set_depth_semitones(0.5)
+    vib_fast.set_rate(7.5)
+    let yf = Vec.filled<f64>(19200u64, 0.0)
+    i = 0u64
+    while i < 19200u64 {
+        let x = std.f64.sin(TAU * 1000.0 * i.to_f64() / SR)
+        let (ol, _) = vib_fast.process_stereo(x, x)
+        yf[i] = ol
+        i = i + 1u64
+    }
+    let last_tf: f64 = -1.0
+    let min_hzf: f64 = 1.0e9
+    let max_hzf: f64 = 0.0
+    i = 4801u64
+    while i < 19200u64 {
+        if yf[i - 1u64] < 0.0 && yf[i] >= 0.0 {
+            let frac = -yf[i - 1u64] / (yf[i] - yf[i - 1u64])
+            let t = (i - 1u64).to_f64() + frac
+            if last_tf >= 0.0 {
+                let hz = SR / (t - last_tf)
+                if hz < min_hzf { min_hzf = hz }
+                if hz > max_hzf { max_hzf = hz }
+            }
+            last_tf = t
+        }
+        i = i + 1u64
+    }
+    assert max_hzf > 1020.0 && max_hzf < 1038.0
+    assert min_hzf < 980.0 && min_hzf > 962.0
+}
+
+// ============================================================================
+// 6. Ensemble: 3-Phase Tri-Chorus Stereo Decorrelation & Dual-LFO Motion
+// ============================================================================
+
+test "ensemble_3phase_stereo_decorrelation_and_mono_width_collapse" {
+    // Stereo width 0 -> exact mono compatibility on mono input.
+    let e_mono = blood_dsp_core.modulation.Ensemble.new(SR)
+    e_mono.set_stereo_width(0.0)
+    e_mono.set_mix(1.0)
+    let max_diff = 0.0
+    let i = 0u64
+    while i < 4000u64 {
+        let x = multi_tone(i, SR)
+        let (ol, or_) = e_mono.process_stereo(x, x)
+        let d = std.f64.abs(ol - or_)
+        if d > max_diff { max_diff = d }
+        i = i + 1u64
+    }
+    assert max_diff < 1.0e-12
+
+    // Full stereo width -> classic 3-phase L/C/R decorrelation.
+    let ens = blood_dsp_core.modulation.Ensemble.new(SR)
+    ens.set_slow_rate(0.6)
+    ens.set_fast_rate(6.0)
+    ens.set_depth(0.85)
+    ens.set_stereo_width(1.0)
+    ens.set_mix(1.0)
+
+    let bl = Vec.new<f64>()
+    let br = Vec.new<f64>()
+    let diff_e = 0.0
+    let sum_e = 0.0
+    i = 0u64
+    while i < 24000u64 {
+        let x = multi_tone(i, SR)
+        let (ol, or_) = ens.process_stereo(x, x)
+        assert is_finite(ol) && is_finite(or_)
+        if i >= 2400u64 {
+            bl.push(ol)
+            br.push(or_)
+            let diff = ol - or_
+            let sum = ol + or_
+            diff_e = diff_e + diff * diff
+            sum_e = sum_e + sum * sum
+        }
+        i = i + 1u64
+    }
+    assert std.f64.abs(pearson(bl.view_of(), br.view_of())) < 0.75
+    assert std.f64.sqrt(diff_e) > 0.25 * std.f64.sqrt(sum_e)
+}
+
+// ============================================================================
+// 7. Click-Free Parameter Smoothing, Reset Determinism, Multi-SR, & Safety
+// ============================================================================
+
+test "click_free_runtime_parameter_updates" {
+    let ch = blood_dsp_core.modulation.StereoChorus.new(SR)
+    let fl = blood_dsp_core.modulation.Flanger.new(SR)
+    let ph = blood_dsp_core.modulation.Phaser.new(SR)
+    let tr = blood_dsp_core.modulation.Tremolo.new(SR)
+    let vb = blood_dsp_core.modulation.Vibrato.new(SR)
+    let en = blood_dsp_core.modulation.Ensemble.new(SR)
+
+    let prev = [0.0f64; 6]
+    let worst = [0.0f64; 6]
+    let i = 0u64
+    while i < 8000u64 {
+        let x = 0.5 * std.f64.sin(TAU * 100.0 * i.to_f64() / SR)
+        if i == 2000u64 {
+            ch.set_mix(1.0)
+            ch.set_depth_ms(6.0)
+            ch.set_feedback(0.5)
+            fl.set_through_zero(true)
+            fl.set_mix(0.5)
+            fl.set_feedback(-0.6)
+            ph.set_range_hz(500.0, 4000.0)
+            ph.set_feedback(0.6)
+            tr.set_depth(1.0)
+            tr.set_rate(8.0)
+            vb.set_depth_ms(4.0)
+            vb.set_mix(0.5)
+            en.set_depth(1.0)
+            en.set_mix(1.0)
+        }
+        let (y0, _) = ch.process_stereo(x, x)
+        let (y1, _) = fl.process_stereo(x, x)
+        let (y2, _) = ph.process_stereo(x, x)
+        let (y3, _) = tr.process_stereo(x, x)
+        let (y4, _) = vb.process_stereo(x, x)
+        let (y5, _) = en.process_stereo(x, x)
+        let ys: [f64; 6] = [y0, y1, y2, y3, y4, y5]
+        if i > 1000u64 {
+            let k = 0u64
+            while k < 6u64 {
+                let jump = std.f64.abs(ys[k] - prev[k])
+                if jump > worst[k] { worst[k] = jump }
+                k = k + 1u64
+            }
+        }
+        let k = 0u64
+        while k < 6u64 { prev[k] = ys[k]; k = k + 1u64 }
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < 6u64 {
+        assert worst[k] < 0.08
+        k = k + 1u64
+    }
+}
+
+test "reset_determinism_and_f32_parity_across_all_processors" {
+    let ch_clean = blood_dsp_core.modulation.StereoChorus.new(SR)
+    ch_clean.set_voices(4u32)
+    ch_clean.set_feedback(0.3)
+
+    let ch_bbd = blood_dsp_core.modulation.StereoChorus.new(SR)
+    ch_bbd.set_mode(.Bbd)
+    ch_bbd.set_voices(2u32)
+    ch_bbd.set_feedback(0.2)
+
+    let fl = blood_dsp_core.modulation.Flanger.new(SR)
+    fl.set_through_zero(true)
+    fl.set_feedback(0.4)
+
+    let ph = blood_dsp_core.modulation.Phaser.new(SR)
+    ph.set_stages(8u32)
+    ph.set_feedback(0.5)
+
+    let tr = blood_dsp_core.modulation.Tremolo.new(SR)
+    tr.set_mode(.Harmonic)
+    tr.set_stereo_spread(120.0)
+
+    let tr_opt = blood_dsp_core.modulation.Tremolo.new(SR)
+    tr_opt.set_mode(.Optical)
+    tr_opt.set_stereo_spread(90.0)
+
+    let vb = blood_dsp_core.modulation.Vibrato.new(SR)
+    vb.set_depth_semitones(0.75)
+
+    let en = blood_dsp_core.modulation.Ensemble.new(SR)
+
+    let n = 1500u64
+    let r0 = Vec.filled<f64>(n * 16u64, 0.0)
+    let i = 0u64
+    while i < n {
+        let xl = multi_tone(i, SR)
+        let xr = multi_tone(i + 17u64, SR)
+        let (a0, b0) = ch_clean.process_stereo(xl, xr)
+        let (a1, b1) = ch_bbd.process_stereo(xl, xr)
+        let (a2, b2) = fl.process_stereo(xl, xr)
+        let (a3, b3) = ph.process_stereo(xl, xr)
+        let (a4, b4) = tr.process_stereo(xl, xr)
+        let (a5, b5) = tr_opt.process_stereo(xl, xr)
+        let (a6, b6) = vb.process_stereo(xl, xr)
+        let (a7, b7) = en.process_stereo(xl, xr)
+        let base = i * 16u64
+        r0[base + 0u64] = a0; r0[base + 1u64] = b0
+        r0[base + 2u64] = a1; r0[base + 3u64] = b1
+        r0[base + 4u64] = a2; r0[base + 5u64] = b2
+        r0[base + 6u64] = a3; r0[base + 7u64] = b3
+        r0[base + 8u64] = a4; r0[base + 9u64] = b4
+        r0[base + 10u64] = a5; r0[base + 11u64] = b5
+        r0[base + 12u64] = a6; r0[base + 13u64] = b6
+        r0[base + 14u64] = a7; r0[base + 15u64] = b7
+        i = i + 1u64
+    }
+
+    ch_clean.reset()
+    ch_bbd.reset()
+    fl.reset()
+    ph.reset()
+    tr.reset()
+    tr_opt.reset()
+    vb.reset()
+    en.reset()
+
+    i = 0u64
+    while i < n {
+        let xl = multi_tone(i, SR)
+        let xr = multi_tone(i + 17u64, SR)
+        let (a0, b0) = ch_clean.process_stereo(xl, xr)
+        let (a1, b1) = ch_bbd.process_stereo(xl, xr)
+        let (a2, b2) = fl.process_stereo(xl, xr)
+        let (a3, b3) = ph.process_stereo(xl, xr)
+        let (a4, b4) = tr.process_stereo(xl, xr)
+        let (a5, b5) = tr_opt.process_stereo(xl, xr)
+        let (a6, b6) = vb.process_stereo(xl, xr)
+        let (a7, b7) = en.process_stereo(xl, xr)
+        let base = i * 16u64
+        assert a0 == r0[base + 0u64] && b0 == r0[base + 1u64]
+        assert a1 == r0[base + 2u64] && b1 == r0[base + 3u64]
+        assert a2 == r0[base + 4u64] && b2 == r0[base + 5u64]
+        assert a3 == r0[base + 6u64] && b3 == r0[base + 7u64]
+        assert a4 == r0[base + 8u64] && b4 == r0[base + 9u64]
+        assert a5 == r0[base + 10u64] && b5 == r0[base + 11u64]
+        assert a6 == r0[base + 12u64] && b6 == r0[base + 13u64]
+        assert a7 == r0[base + 14u64] && b7 == r0[base + 15u64]
+        i = i + 1u64
+    }
+
+    // f32 convenience parity against f64 on reset processors.
+    ch_clean.reset(); fl.reset(); ph.reset(); tr.reset(); vb.reset(); en.reset()
+    let ch_f32 = blood_dsp_core.modulation.StereoChorus.new(SR)
+    ch_f32.set_voices(4u32); ch_f32.set_feedback(0.3)
+    let fl_f32 = blood_dsp_core.modulation.Flanger.new(SR)
+    fl_f32.set_through_zero(true); fl_f32.set_feedback(0.4)
+    let ph_f32 = blood_dsp_core.modulation.Phaser.new(SR)
+    ph_f32.set_stages(8u32); ph_f32.set_feedback(0.5)
+    let tr_f32 = blood_dsp_core.modulation.Tremolo.new(SR)
+    tr_f32.set_mode(.Harmonic); tr_f32.set_stereo_spread(120.0)
+    let vb_f32 = blood_dsp_core.modulation.Vibrato.new(SR)
+    vb_f32.set_depth_semitones(0.75)
+    let en_f32 = blood_dsp_core.modulation.Ensemble.new(SR)
+
+    i = 0u64
+    while i < 512u64 {
+        let xl = multi_tone(i, SR).to_f32()
+        let xr = multi_tone(i + 17u64, SR).to_f32()
+        let (a0, b0) = ch_clean.process_stereo(xl.to_f64(), xr.to_f64())
+        let (c0, d0) = ch_f32.process_stereo_f32(xl, xr)
+        assert is_finite_f32(c0) && is_finite_f32(d0) && near(a0, c0.to_f64(), 1.0e-5) && near(b0, d0.to_f64(), 1.0e-5)
+        let (a2, b2) = fl.process_stereo(xl.to_f64(), xr.to_f64())
+        let (c2, d2) = fl_f32.process_stereo_f32(xl, xr)
+        assert near(a2, c2.to_f64(), 1.0e-5) && near(b2, d2.to_f64(), 1.0e-5)
+        let (a3, b3) = ph.process_stereo(xl.to_f64(), xr.to_f64())
+        let (c3, d3) = ph_f32.process_stereo_f32(xl, xr)
+        assert near(a3, c3.to_f64(), 1.0e-5) && near(b3, d3.to_f64(), 1.0e-5)
+        let (a4, b4) = tr.process_stereo(xl.to_f64(), xr.to_f64())
+        let (c4, d4) = tr_f32.process_stereo_f32(xl, xr)
+        assert near(a4, c4.to_f64(), 1.0e-5) && near(b4, d4.to_f64(), 1.0e-5)
+        let (a6, b6) = vb.process_stereo(xl.to_f64(), xr.to_f64())
+        let (c6, d6) = vb_f32.process_stereo_f32(xl, xr)
+        assert near(a6, c6.to_f64(), 1.0e-5) && near(b6, d6.to_f64(), 1.0e-5)
+        let (a7, b7) = en.process_stereo(xl.to_f64(), xr.to_f64())
+        let (c7, d7) = en_f32.process_stereo_f32(xl, xr)
+        assert near(a7, c7.to_f64(), 1.0e-5) && near(b7, d7.to_f64(), 1.0e-5)
+        i = i + 1u64
+    }
+
+    // Per-block processing matches per-sample processing bit-for-bit.
+    ch_clean.reset()
+    let ch_blk = blood_dsp_core.modulation.StereoChorus.new(SR)
+    ch_blk.set_voices(4u32); ch_blk.set_feedback(0.3)
+    let blk_l = Vec.filled<f64>(128u64, 0.0)
+    let blk_r = Vec.filled<f64>(128u64, 0.0)
+    let ref_l = Vec.filled<f64>(128u64, 0.0)
+    let ref_r = Vec.filled<f64>(128u64, 0.0)
+    i = 0u64
+    while i < 128u64 {
+        let xl = multi_tone(i, SR)
+        let xr = multi_tone(i + 11u64, SR)
+        blk_l[i] = xl
+        blk_r[i] = xr
+        let (ol, or_) = ch_clean.process_stereo(xl, xr)
+        ref_l[i] = ol
+        ref_r[i] = or_
+        i = i + 1u64
+    }
+    ch_blk.process_block(mut blk_l.view_of_mut(), mut blk_r.view_of_mut())
+    i = 0u64
+    while i < 128u64 {
+        assert blk_l[i] == ref_l[i] && blk_r[i] == ref_r[i]
+        i = i + 1u64
+    }
+
+    // f32 block parity on Flanger, Phaser, Tremolo, Vibrato, Ensemble.
+    let fl_b = blood_dsp_core.modulation.Flanger.new(SR)
+    let ph_b = blood_dsp_core.modulation.Phaser.new(SR)
+    let tr_b = blood_dsp_core.modulation.Tremolo.new(SR)
+    let vb_b = blood_dsp_core.modulation.Vibrato.new(SR)
+    let en_b = blood_dsp_core.modulation.Ensemble.new(SR)
+    let b32_l = Vec.filled<f32>(64u64, 0.25f32)
+    let b32_r = Vec.filled<f32>(64u64, -0.25f32)
+    fl_b.process_block_f32(mut b32_l.view_of_mut(), mut b32_r.view_of_mut())
+    ph_b.process_block_f32(mut b32_l.view_of_mut(), mut b32_r.view_of_mut())
+    tr_b.process_block_f32(mut b32_l.view_of_mut(), mut b32_r.view_of_mut())
+    vb_b.process_block_f32(mut b32_l.view_of_mut(), mut b32_r.view_of_mut())
+    en_b.process_block_f32(mut b32_l.view_of_mut(), mut b32_r.view_of_mut())
+    i = 0u64
+    while i < 64u64 {
+        assert is_finite_f32(b32_l[i]) && is_finite_f32(b32_r[i])
+        i = i + 1u64
+    }
+}
+
+test "multi_sample_rate_stability_and_nan_inf_subnormal_safety" {
+    let rates: [f64; 4] = [44100.0, 48000.0, 96000.0, 192000.0]
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let subnormal = 1.0e-310
+
+    let ch = blood_dsp_core.modulation.StereoChorus.new(44100.0)
+    let fl = blood_dsp_core.modulation.Flanger.new(44100.0)
+    let ph = blood_dsp_core.modulation.Phaser.new(44100.0)
+    let tr = blood_dsp_core.modulation.Tremolo.new(44100.0)
+    let vb = blood_dsp_core.modulation.Vibrato.new(44100.0)
+    let en = blood_dsp_core.modulation.Ensemble.new(44100.0)
+
+    let r = 0u64
+    while r < 4u64 {
+        let sr = rates[r]
+        ch.prepare(sr)
+        ch.set_mode(if (r & 1u64) == 0u64 { .Clean } else { .Bbd })
+        ch.set_voices(4u32)
+        ch.set_feedback(0.75)
+
+        fl.prepare(sr)
+        fl.set_through_zero((r & 1u64) == 1u64)
+        fl.set_feedback(0.85)
+
+        ph.prepare(sr)
+        ph.set_stages(12u32)
+        ph.set_feedback(0.85)
+
+        tr.prepare(sr)
+        tr.set_mode(if r == 0u64 { .Amplitude } else if r == 1u64 { .Harmonic } else { .Optical })
+
+        vb.prepare(sr)
+        vb.set_depth_semitones(1.0)
+
+        en.prepare(sr)
+        en.set_depth(1.0)
+
+        // Feed pathological NaN, +Inf, -Inf, subnormals, then normal audio, then silence.
+        let i = 0u64
+        while i < 4000u64 {
+            let xl = if i == 0u64 { nan }
+                else if i == 1u64 { pos_inf }
+                else if i == 2u64 { neg_inf }
+                else if i < 20u64 { subnormal }
+                else if i < 1500u64 { 0.4 * std.f64.sin(TAU * 440.0 * i.to_f64() / sr) }
+                else { 0.0 }
+            let xr = if i == 0u64 { pos_inf }
+                else if i == 1u64 { nan }
+                else if i < 20u64 { subnormal }
+                else if i < 1500u64 { 0.4 * std.f64.cos(TAU * 440.0 * i.to_f64() / sr) }
+                else { 0.0 }
+
+            let (c_l, c_r) = ch.process_stereo(xl, xr)
+            let (f_l, f_r) = fl.process_stereo(xl, xr)
+            let (p_l, p_r) = ph.process_stereo(xl, xr)
+            let (t_l, t_r) = tr.process_stereo(xl, xr)
+            let (v_l, v_r) = vb.process_stereo(xl, xr)
+            let (e_l, e_r) = en.process_stereo(xl, xr)
+
+            assert is_finite(c_l) && is_finite(c_r) && std.f64.abs(c_l) < 20.0 && std.f64.abs(c_r) < 20.0
+            assert is_finite(f_l) && is_finite(f_r) && std.f64.abs(f_l) < 20.0 && std.f64.abs(f_r) < 20.0
+            assert is_finite(p_l) && is_finite(p_r) && std.f64.abs(p_l) < 35.0 && std.f64.abs(p_r) < 35.0
+            assert is_finite(t_l) && is_finite(t_r) && std.f64.abs(t_l) < 4.0 && std.f64.abs(t_r) < 4.0
+            assert is_finite(v_l) && is_finite(v_r) && std.f64.abs(v_l) < 4.0 && std.f64.abs(v_r) < 4.0
+            assert is_finite(e_l) && is_finite(e_r) && std.f64.abs(e_l) < 4.0 && std.f64.abs(e_r) < 4.0
+
+            // Subnormal inputs alone must flush cleanly to exact 0.0 before normal audio begins.
+            if i < 20u64 {
+                assert c_l == 0.0 && c_r == 0.0
+                assert f_l == 0.0 && f_r == 0.0
+                assert p_l == 0.0 && p_r == 0.0
+                assert t_l == 0.0 && t_r == 0.0
+                assert v_l == 0.0 && v_r == 0.0
+                assert e_l == 0.0 && e_r == 0.0
+            }
+            i = i + 1u64
+        }
+        r = r + 1u64
+    }
+
+    // Parameter setters must also gracefully sanitize NaN / Inf without poisoning state.
+    ch.set_rate(nan); ch.set_depth_ms(pos_inf); ch.set_feedback(neg_inf); ch.set_mix(nan)
+    fl.set_rate(nan); fl.set_delay_ms(neg_inf); fl.set_feedback(nan); fl.set_mix(pos_inf)
+    ph.set_min_hz(nan); ph.set_max_hz(pos_inf); ph.set_feedback(nan); ph.set_rate(neg_inf)
+    tr.set_rate(nan); tr.set_depth(pos_inf); tr.set_crossover_hz(nan); tr.set_stereo_spread(neg_inf)
+    vb.set_rate(nan); vb.set_depth_semitones(pos_inf); vb.set_mix(nan)
+    en.set_slow_rate(nan); en.set_fast_rate(pos_inf); en.set_depth(neg_inf); en.set_mix(nan)
+    let j = 0u64
+    while j < 128u64 {
+        let x = 0.25 * std.f64.sin(TAU * 440.0 * j.to_f64() / 192000.0)
+        let (a0, b0) = ch.process_stereo(x, x)
+        let (a1, b1) = fl.process_stereo(x, x)
+        let (a2, b2) = ph.process_stereo(x, x)
+        let (a3, b3) = tr.process_stereo(x, x)
+        let (a4, b4) = vb.process_stereo(x, x)
+        let (a5, b5) = en.process_stereo(x, x)
+        assert is_finite(a0) && is_finite(b0) && is_finite(a1) && is_finite(b1)
+        assert is_finite(a2) && is_finite(b2) && is_finite(a3) && is_finite(b3)
+        assert is_finite(a4) && is_finite(b4) && is_finite(a5) && is_finite(b5)
+        j = j + 1u64
+    }
+}
