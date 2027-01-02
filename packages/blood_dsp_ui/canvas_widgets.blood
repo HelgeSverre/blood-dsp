@@ -96,6 +96,9 @@ pub struct UiAction {
     pub rel_y: f32
     pub cursor: u32
     pub dirty: bool
+    /// The action came from the keyboard. From a `key_grid`, `drag_dx` and `drag_dy` are then parts of
+    /// the full range (right and up are positive) and `value` is -1 for Delete.
+    pub from_key: bool
 }
 
 pub fn UiAction.none() -> UiAction {
@@ -116,6 +119,7 @@ pub fn UiAction.none() -> UiAction {
         rel_y: 0.0f32
         cursor: blood_dsp_ui.canvas.CURSOR_ARROW
         dirty: false
+        from_key: false
     }
 }
 
@@ -366,6 +370,35 @@ pub struct WidgetContext {
     priv drag_span_w: f32
     priv drag_span_h: f32
     priv drag_accum_y: f32
+    priv stops: Vec<KeyStop>
+    priv stop_kind: u32
+    priv stop_id: i32
+    priv stop_opt: i32
+    priv menu_rows: i32
+    priv menu_row: i32
+    priv menu_row_id: i32
+    priv menu_keyed: bool
+}
+
+// A control without a parameter that Tab reaches. `at` is its place among the hit targets.
+@derive(Copy)
+priv struct KeyStop {
+    at: u64
+    kind: u32
+    id: i32
+    opt: i32
+    count: i32
+    mode: u32
+}
+priv const STOP_ONE: u32 = 0u32
+priv const STOP_LIST: u32 = 1u32
+priv const STOP_GRID: u32 = 2u32
+
+// One place in the Tab order: a parameter (`stop < 0`) or a `KeyStop`.
+@derive(Copy)
+priv struct TabPlace {
+    id: i32
+    stop: i32
 }
 
 /// Pixels of travel for the full range of an `xy_handle_control`, kept beside its hit target.
@@ -423,13 +456,69 @@ pub fn WidgetContext.new() -> WidgetContext {
         drag_span_w: 1.0f32
         drag_span_h: 1.0f32
         drag_accum_y: 0.0f32
+        stops: Vec.with_capacity<KeyStop>(16u64)
+        stop_kind: HIT_NONE
+        stop_id: -1i32
+        stop_opt: 0i32
+        menu_rows: 0i32
+        menu_row: 0i32
+        menu_row_id: -1i32
+        menu_keyed: false
     }
 }
 
 pub fn WidgetContext.begin_frame(mut ctx: WidgetContext) {
     ctx.hits.clear()
     ctx.spans.clear()
+    ctx.stops.clear()
+    ctx.menu_rows = 0i32
+    if ctx.open_menu_id < 0i32 {
+        ctx.menu_row_id = -1i32
+        ctx.menu_keyed = false
+    }
 }
+
+/// Lets Tab reach the control that is registered next and returns whether it has the focus. Enter and
+/// Space then send the same action as a click. Parameter controls do not need this.
+pub fn WidgetContext.key_stop(mut ctx: WidgetContext, kind: u32, id: i32, opt: i32) -> bool {
+    ctx.stops.push(KeyStop { at: ctx.hits.len(), kind, id, opt, count: 1i32, mode: STOP_ONE })
+    ctx.focused_id < 0i32 && ctx.stop_kind == kind && ctx.stop_id == id && ctx.stop_opt == opt
+}
+
+/// One Tab stop for a list whose rows are registered next with `opt = row`. Up, Down, Home and End
+/// send the same action as a click on the row they reach, starting from `selected`.
+pub fn WidgetContext.key_list(mut ctx: WidgetContext, kind: u32, id: i32, selected: i32, count: i32) -> bool {
+    ctx.stops.push(KeyStop { at: ctx.hits.len(), kind, id, opt: selected, count, mode: STOP_LIST })
+    ctx.focused_id < 0i32 && ctx.stop_kind == kind && ctx.stop_id == id
+}
+
+/// One Tab stop for a row of cells that are registered next with `opt = cell`. Returns the cell with
+/// the focus, or -1. Left, Right, Home and End choose the cell. The other keys send an action with
+/// `from_key`: Up and Down set `drag_dy`, Shift + Left and Right set `drag_dx`, Enter and Space set
+/// `gesture_begin`, and Delete sets `value` to -1.
+pub fn WidgetContext.key_grid(mut ctx: WidgetContext, kind: u32, id: i32, count: i32) -> i32 {
+    ctx.stops.push(KeyStop { at: ctx.hits.len(), kind, id, opt: 0i32, count, mode: STOP_GRID })
+    if count > 0i32 && ctx.focused_id < 0i32 && ctx.stop_kind == kind && ctx.stop_id == id {
+        clamp_i32(ctx.stop_opt, 0i32, count - 1i32)
+    } else {
+        -1i32
+    }
+}
+
+/// Lets the arrow keys and Enter choose a row of the open menu. Returns the row to highlight, or -1
+/// until a key was used. Call it while the menu is drawn.
+pub fn WidgetContext.menu_keys(mut ctx: WidgetContext, menu_id: i32, count: i32, selected: i32) -> i32 {
+    if ctx.open_menu_id != menu_id || count <= 0i32 { return -1i32 }
+    if ctx.menu_row_id != menu_id {
+        ctx.menu_row_id = menu_id
+        ctx.menu_row = selected
+    }
+    ctx.menu_rows = count
+    ctx.menu_row = clamp_i32(ctx.menu_row, 0i32, count - 1i32)
+    if ctx.menu_keyed { ctx.menu_row } else { -1i32 }
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
 
 pub fn WidgetContext.register_hit(
     mut ctx: WidgetContext,
@@ -1250,6 +1339,8 @@ pub fn WidgetContext.handle_pointer(
         return act
     }
 
+    ctx.stop_kind = HIT_NONE
+
     // Double-click resets continuous controls to default; non-continuous controls fall through to PTR_DOWN.
     if kind == blood_dsp_ui.canvas.PTR_DOUBLE_CLICK {
         let _ = update_hover(mut ctx, x, y)
@@ -1620,12 +1711,155 @@ priv fn find_focus_hit_kind(ctx: WidgetContext, id: i32) -> u32 {
     HIT_NONE
 }
 
+// Parameters and key stops in the order they were drawn, each once.
+priv fn tab_places(ctx: WidgetContext) -> Vec<TabPlace> {
+    let out = Vec.with_capacity<TabPlace>(32u64)
+    let s = 0u64
+    let i = 0u64
+    while i <= ctx.hits.len() {
+        while s < ctx.stops.len() && ctx.stops[s].at <= i {
+            out.push(TabPlace { id: -1i32, stop: s.to_i32() })
+            s = s + 1u64
+        }
+        if i < ctx.hits.len() {
+            let h = ctx.hits[i]
+            if is_focusable_param_kind(h.kind) && h.id >= 0i32 {
+                let dup = false
+                let j = 0u64
+                while j < out.len() {
+                    if out[j].stop < 0i32 && out[j].id == h.id { dup = true; break }
+                    j = j + 1u64
+                }
+                if !dup { out.push(TabPlace { id: h.id, stop: -1i32 }) }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn stop_is_focused(ctx: WidgetContext, sp: KeyStop) -> bool {
+    ctx.stop_kind == sp.kind && ctx.stop_id == sp.id && (sp.mode != STOP_ONE || ctx.stop_opt == sp.opt)
+}
+
+priv fn is_press(key_kind: u32, codepoint: u32) -> bool {
+    key_kind == blood_dsp_ui.canvas.KEY_ENTER || (key_kind == blood_dsp_ui.canvas.KEY_CHAR && codepoint == 32u32)
+}
+
+// Row that Up, Down, Home or End reaches, or -1 for any other key.
+priv fn row_for_key(key_kind: u32, now: i32, count: i32) -> i32 {
+    if key_kind == blood_dsp_ui.canvas.KEY_UP { return clamp_i32(now - 1i32, 0i32, count - 1i32) }
+    if key_kind == blood_dsp_ui.canvas.KEY_DOWN { return clamp_i32(now + 1i32, 0i32, count - 1i32) }
+    if key_kind == blood_dsp_ui.canvas.KEY_HOME { return 0i32 }
+    if key_kind == blood_dsp_ui.canvas.KEY_END { return count - 1i32 }
+    -1i32
+}
+
+priv fn menu_key(mut ctx: WidgetContext, key_kind: u32, codepoint: u32) -> UiAction {
+    let act = UiAction.none()
+    if is_press(key_kind, codepoint) {
+        act.kind = HIT_DROPDOWN_ITEM
+        act.id = ctx.open_menu_id
+        act.opt = ctx.menu_row
+        act.value = ctx.menu_row.to_f64()
+        act.triggered = true
+        act.dirty = true
+        act.from_key = true
+        ctx.open_menu_id = -1i32
+        ctx.dirty = true
+        return act
+    }
+    let row = row_for_key(key_kind, ctx.menu_row, ctx.menu_rows)
+    if row >= 0i32 {
+        // The first arrow shows the chosen row; the next ones move from it.
+        if ctx.menu_keyed || key_kind == blood_dsp_ui.canvas.KEY_HOME || key_kind == blood_dsp_ui.canvas.KEY_END {
+            ctx.menu_row = row
+        }
+        ctx.menu_keyed = true
+        ctx.dirty = true
+        act.dirty = true
+        act.from_key = true
+    }
+    act
+}
+
+priv fn stop_key(mut ctx: WidgetContext, key_kind: u32, codepoint: u32, shift: bool) -> UiAction {
+    let act = UiAction.none()
+    let found: i32 = -1i32
+    let i = 0u64
+    while i < ctx.stops.len() {
+        if stop_is_focused(ctx, ctx.stops[i]) { found = i.to_i32(); break }
+        i = i + 1u64
+    }
+    if found < 0i32 { return act }
+    let sp = ctx.stops[found.to_u64()]
+    let press = is_press(key_kind, codepoint)
+    act.id = sp.id
+    act.opt = sp.opt
+    act.from_key = true
+
+    if sp.mode == STOP_ONE {
+        let open = sp.kind == HIT_DROPDOWN && key_kind == blood_dsp_ui.canvas.KEY_DOWN
+        if !press && !open { return UiAction.none() }
+        // A menu that the plugin opens in answer to this action also starts with a highlighted row.
+        ctx.menu_keyed = true
+        if sp.kind == HIT_DROPDOWN {
+            let j = 0u64
+            while j < ctx.hits.len() {
+                if ctx.hits[j].kind == sp.kind && ctx.hits[j].id == sp.id { ctx.open_menu_anchor = ctx.hits[j].box }
+                j = j + 1u64
+            }
+            ctx.open_menu_id = sp.id
+        }
+    } else if sp.count <= 0i32 {
+        return UiAction.none()
+    } else if sp.mode == STOP_LIST {
+        let row = if press { sp.opt } else { row_for_key(key_kind, sp.opt, sp.count) }
+        if row < 0i32 { return UiAction.none() }
+        act.opt = row
+    } else {
+        let cell = clamp_i32(ctx.stop_opt, 0i32, sp.count - 1i32)
+        let side = if key_kind == blood_dsp_ui.canvas.KEY_RIGHT { 1i32 } else if key_kind == blood_dsp_ui.canvas.KEY_LEFT { -1i32 } else { 0i32 }
+        let up = if key_kind == blood_dsp_ui.canvas.KEY_UP { 1.0f32 } else if key_kind == blood_dsp_ui.canvas.KEY_DOWN { -1.0f32 } else { 0.0f32 }
+        let home = key_kind == blood_dsp_ui.canvas.KEY_HOME
+        let end = key_kind == blood_dsp_ui.canvas.KEY_END
+        act.opt = cell
+        if home || end || (side != 0i32 && !shift) {
+            ctx.stop_opt = if home { 0i32 } else if end { sp.count - 1i32 } else { clamp_i32(cell + side, 0i32, sp.count - 1i32) }
+            ctx.dirty = true
+            let moved = UiAction.none()
+            moved.dirty = true
+            moved.from_key = true
+            return moved
+        }
+        if side != 0i32 {
+            act.drag_dx = side.to_f32() * ctx.key_step
+        } else if up != 0.0f32 {
+            act.drag_dy = up * (if shift { ctx.key_fine_step } else { ctx.key_step })
+        } else if press {
+            act.gesture_begin = true
+        } else if key_kind == blood_dsp_ui.canvas.KEY_DELETE || key_kind == blood_dsp_ui.canvas.KEY_BACKSPACE {
+            act.value = -1.0
+        } else {
+            return UiAction.none()
+        }
+    }
+    act.kind = sp.kind
+    act.triggered = true
+    act.dirty = true
+    ctx.dirty = true
+    act
+}
+
 /// Handles keyboard navigation and accessibility:
 /// - `KEY_ESCAPE`: closes an open dropdown menu (or clears focus)
 /// - `KEY_TAB` / `Shift+Tab`: cycles focus across registered parameter controls
 /// - `KEY_UP` / `KEY_DOWN` / `KEY_LEFT` / `KEY_RIGHT`: nudges the focused parameter (`Shift` = fine)
 /// - `KEY_HOME` / `KEY_END`: jumps focused continuous parameter to `0.0` / `1.0`
 /// - `KEY_ENTER` / Space: toggles focused `HIT_TOGGLE`
+///
+/// Controls registered with `key_stop`, `key_list`, `key_grid` and `menu_keys` are part of this. Their
+/// actions are the ones a click sends, so pass the result to the same code as `handle_pointer`'s.
 pub fn WidgetContext.handle_key(
     mut ctx: WidgetContext,
     store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
@@ -1645,8 +1879,9 @@ pub fn WidgetContext.handle_key(
             act.dirty = true
             return act
         }
-        if ctx.focused_id >= 0i32 {
+        if ctx.focused_id >= 0i32 || ctx.stop_kind != HIT_NONE {
             ctx.focused_id = -1i32
+            ctx.stop_kind = HIT_NONE
             ctx.dirty = true
             act.dirty = true
             return act
@@ -1654,29 +1889,25 @@ pub fn WidgetContext.handle_key(
         return act
     }
 
-    if key_kind == blood_dsp_ui.canvas.KEY_TAB {
-        let ids = Vec.with_capacity<i32>(32u64)
-        let i = 0u64
-        while i < ctx.hits.len() {
-            let h = ctx.hits[i]
-            if is_focusable_param_kind(h.kind) && h.id >= 0i32 {
-                let dup = false
-                let j = 0u64
-                while j < ids.len() {
-                    if ids[j] == h.id { dup = true; break }
-                    j = j + 1u64
-                }
-                if !dup { ids.push(h.id) }
-            }
-            i = i + 1u64
-        }
-        let n = ids.len()
-        if n == 0u64 { return act }
+    if ctx.open_menu_id >= 0i32 && ctx.menu_rows > 0i32 {
+        if key_kind != blood_dsp_ui.canvas.KEY_TAB { return menu_key(mut ctx, key_kind, codepoint) }
+        ctx.open_menu_id = -1i32
+    }
 
+    if key_kind == blood_dsp_ui.canvas.KEY_TAB {
+        let places = tab_places(ctx)
+        let n = places.len()
+        if n == 0u64 { return act }
         let cur_idx: i64 = -1i64
         let k = 0u64
         while k < n {
-            if ids[k] == ctx.focused_id { cur_idx = k.to_i64(); break }
+            let p = places[k]
+            let here = if p.stop < 0i32 {
+                ctx.focused_id >= 0i32 && p.id == ctx.focused_id
+            } else {
+                ctx.focused_id < 0i32 && stop_is_focused(ctx, ctx.stops[p.stop.to_u64()])
+            }
+            if here { cur_idx = k.to_i64(); break }
             k = k + 1u64
         }
         let next_idx: u64 = if cur_idx < 0i64 {
@@ -1686,14 +1917,29 @@ pub fn WidgetContext.handle_key(
         } else {
             ((cur_idx + 1i64).to_u64()) % n
         }
-        let next_id = ids[next_idx]
-        ctx.focused_id = next_id
+        let next = places[next_idx]
         ctx.dirty = true
-        act.kind = find_focus_hit_kind(ctx, next_id)
-        act.id = next_id
-        act.triggered = true
         act.dirty = true
+        act.from_key = true
+        if next.stop >= 0i32 {
+            // Only the focus moves: an action here would look like a click.
+            let sp = ctx.stops[next.stop.to_u64()]
+            ctx.focused_id = -1i32
+            ctx.stop_kind = sp.kind
+            ctx.stop_id = sp.id
+            ctx.stop_opt = sp.opt
+            return act
+        }
+        ctx.focused_id = next.id
+        ctx.stop_kind = HIT_NONE
+        act.kind = find_focus_hit_kind(ctx, next.id)
+        act.id = next.id
+        act.triggered = true
         return act
+    }
+
+    if ctx.focused_id < 0i32 && ctx.stop_kind != HIT_NONE {
+        return stop_key(mut ctx, key_kind, codepoint, shift)
     }
 
     if ctx.focused_id < 0i32 {

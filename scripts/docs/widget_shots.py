@@ -29,6 +29,7 @@ POSES = {
     2: ["--click", "1180,332"],  # menu: open
     3: ["--click", "1066,770", "--hover", "934,770"],  # third knob focused, second under the pointer
     4: ["--hover", "790,858"],  # tooltip
+    5: ["--key", "5"],  # second page
 }
 SHOT = re.compile(
     r'Shot \{ name: "(\w+)", x: ([\d.]+)f32, y: ([\d.]+)f32, w: ([\d.]+)f32, h: ([\d.]+)f32, pose: (\d+)u32 \}'

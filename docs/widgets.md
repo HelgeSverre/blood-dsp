@@ -4,7 +4,7 @@
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="widgets/all-dark.png"><img src="widgets/all-light.png" alt="Every widget in one window" width="960"></picture>
 
-`just widget-gallery` opens this window, where every control works. Keys 1 to 4 change the look.
+`just widget-gallery` opens this window, where every control works. Keys 1 to 4 change the look and key 5 shows the editors that do not fit in the picture.
 
 ## Gallery
 
@@ -22,6 +22,7 @@
 <table>
 <tr><td align="center"><a href="#xy_pad"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/xy_pad-dark.png"><img src="widgets/xy_pad-light.png" alt="xy_pad" width="240"></picture><br><code>xy_pad</code></a></td><td align="center"><a href="#envelope"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/envelope-dark.png"><img src="widgets/envelope-light.png" alt="envelope" width="260"></picture><br><code>envelope</code></a></td><td align="center"><a href="#steps"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/steps-dark.png"><img src="widgets/steps-light.png" alt="steps" width="260"></picture><br><code>steps</code></a></td></tr>
 <tr><td align="center"><a href="#keyboard"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/keyboard-dark.png"><img src="widgets/keyboard-light.png" alt="keyboard" width="260"></picture><br><code>keyboard</code></a></td><td align="center"><a href="#waveform"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/waveform-dark.png"><img src="widgets/waveform-light.png" alt="waveform" width="260"></picture><br><code>waveform</code></a></td></tr>
+<tr><td align="center"><a href="#envelope_ahdsr"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/envelope_ahdsr-dark.png"><img src="widgets/envelope_ahdsr-light.png" alt="envelope_ahdsr" width="260"></picture><br><code>envelope_ahdsr</code></a></td><td align="center"><a href="#breakpoints"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/breakpoints-dark.png"><img src="widgets/breakpoints-light.png" alt="breakpoints" width="260"></picture><br><code>breakpoints</code></a></td><td align="center"><a href="#xy_pad_with_trail"><picture><source media="(prefers-color-scheme: dark)" srcset="widgets/xy_trail-dark.png"><img src="widgets/xy_trail-light.png" alt="xy_trail" width="200"></picture><br><code>xy_pad_with_trail</code></a></td></tr>
 </table>
 
 ### Displays
@@ -66,6 +67,8 @@
    if act.dirty { u.dirty = true }
    ```
 
+   `WidgetContext.handle_key` returns the same actions for the keyboard, so put what follows in one function and call it after both. The examples below say "in the action code" for that place.
+
 To use one of the fonts built into the framework instead, skip step 1 and `register_fonts` and take `look.with_fonts(blood_dsp_ui.canvas.FONT_REGULAR, blood_dsp_ui.canvas.FONT_BOLD)`.
 
 ### Parameters that every widget shares
@@ -88,11 +91,13 @@ The tables below list what each widget adds to these, in the order of the call.
 | Shift + drag | Ten times finer |
 | Double-click | Back to the default, set with `WidgetContext.set_param_default` |
 | Wheel | One small step on knobs, sliders and faders |
-| Tab, Shift + Tab | Next and previous parameter. Buttons, menus, lists, steps and the preset bar are reached with the pointer only |
-| Arrow keys | One step; with Shift a fifth of it |
-| Home, End | Lowest and highest value |
-| Enter, Space | Switches a focused toggle |
-| Escape | Closes an open menu |
+| Tab, Shift + Tab | Next and previous control. A list, a row of steps and the points of `breakpoints` are one stop each. Piano keys, spectrum points and waveform markers need the pointer |
+| Arrow keys | One step of a value, with Shift a fifth of it; the next row of a list or an open menu |
+| Home, End | Lowest and highest value; first and last row |
+| Enter, Space | Presses a button, switches a toggle, opens a menu or chooses its row, starts a text field |
+| Escape | Closes an open menu, then clears the focus |
+| Steps | Left and Right choose a step, Up and Down set its level, Enter turns it off or on, Delete turns it off |
+| Breakpoints | Left and Right choose a point, Up and Down set its level, Shift + Left and Right move it, Enter adds a point after it, Delete removes it |
 
 ## Looks
 
@@ -276,7 +281,7 @@ blood_dsp_ui.standard_widgets.menu(mut c, mut ctx, 1i32, blood_dsp_ui.layout.rec
 // ... all other widgets ...
 blood_dsp_ui.standard_widgets.menu_list(mut c, mut ctx, 1i32, waves, u.wave, look)
 
-// In handle_pointer
+// In the action code
 if act.kind == blood_dsp_ui.canvas_widgets.HIT_DROPDOWN_ITEM && act.id == 1i32 && act.triggered { u.wave = act.opt }
 ```
 
@@ -323,8 +328,10 @@ blood_dsp_ui.standard_widgets.text_field(mut c, mut ctx, 10i32, blood_dsp_ui.lay
 
 // In handle_pointer
 if kind == blood_dsp_ui.canvas.PTR_DOWN { u.name.blur() }
+// In the action code
 if act.kind == blood_dsp_ui.canvas_widgets.HIT_CUSTOM && act.id == 10i32 && act.triggered { u.name.focus(false) }
 // In handle_key, before WidgetContext.handle_key
+if key == blood_dsp_ui.canvas.KEY_TAB { u.name.blur() }
 if u.name.focused { let _ = u.name.handle_key(key, codepoint, modifiers) }
 ```
 
@@ -349,8 +356,11 @@ blood_dsp_ui.standard_widgets.list(mut c, mut ctx, 12i32, r, names, u.sample, u.
 
 // In handle_pointer, first
 if blood_dsp_ui.standard_widgets.list_scroll(mut u.scroll, r, kind, x, y, delta) { u.dirty = true; return }
-// and after WidgetContext.handle_pointer
-if act.kind == blood_dsp_ui.canvas_widgets.HIT_CUSTOM && act.id == 12i32 && act.triggered { u.sample = act.opt }
+// In the action code; list_show scrolls to a row that the keyboard reached
+if act.kind == blood_dsp_ui.canvas_widgets.HIT_CUSTOM && act.id == 12i32 && act.triggered {
+    u.sample = act.opt
+    blood_dsp_ui.standard_widgets.list_show(mut u.scroll, act.opt)
+}
 ```
 
 ## Editors
@@ -373,6 +383,22 @@ Two parameters on one surface. A press jumps to the pointer, Shift drags ten tim
 blood_dsp_ui.standard_widgets.xy_pad(mut c, mut ctx, store, 0u32, 1u32, blood_dsp_ui.layout.rect(20.0f32, 20.0f32, 200.0f32, 180.0f32), "Cutoff", "Resonance", "", look)
 ```
 
+### xy_pad_with_trail
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="widgets/xy_trail-dark.png"><img src="widgets/xy_trail-light.png" alt="xy_trail" width="240"></picture>
+
+`xy_pad` that shows where the handle came from, whether a hand, automation or a modulator moved it. The trail runs out within 40 frames after the last move.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `param_x` to `label_y` | | As for `xy_pad` |
+| `trail` | `XyTrail` | Keep one in the UI state and call `follow` once per frame with the two values, 0 to 1. It returns true while the window must be drawn again |
+
+```blood
+if u.trail.follow(cutoff, resonance) { u.dirty = true }
+blood_dsp_ui.standard_widgets.xy_pad_with_trail(mut c, mut ctx, store, 0u32, 1u32, blood_dsp_ui.layout.rect(20.0f32, 20.0f32, 200.0f32, 180.0f32), "Cutoff", "Resonance", u.trail, "", look)
+```
+
 ### envelope
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="widgets/envelope-dark.png"><img src="widgets/envelope-light.png" alt="envelope" width="460"></picture>
@@ -392,6 +418,50 @@ let values: [str; 4] = ["12 ms", "42 ms", "60 %", "63 ms"]
 blood_dsp_ui.standard_widgets.envelope(mut c, mut ctx, store, p, blood_dsp_ui.layout.rect(20.0f32, 20.0f32, 420.0f32, 180.0f32), values, -1.0f32, look)
 ```
 
+### envelope_ahdsr
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="widgets/envelope_ahdsr-dark.png"><img src="widgets/envelope_ahdsr-light.png" alt="envelope_ahdsr" width="520"></picture>
+
+`envelope` with a delay before the attack and a hold after it, each with a handle of its own. With all six stages the names shrink to letters below 528 px of width. At least 300 × 100 px. `blood_dsp_core.envelopes.AhdsrEnv` plays it.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `p` | `AhdsrParams` | The parameter numbers. `delay` and `hold` may be −1 to leave that stage out |
+| `r` | `Rect` | Graph and texts |
+| `values` | `[str]` | One formatted value for each stage that is shown, in the order D, A, H, D, S, R |
+| `playhead` | `f32` | 0 to 6, one unit per stage; below 0 it is hidden |
+
+```blood
+let p = blood_dsp_ui.standard_widgets.AhdsrParams { delay: -1i32, attack: 0u32, hold: 1i32, decay: 2u32, sustain: 3u32, release: 4u32 }
+let values: [str; 5] = ["12 ms", "18 ms", "42 ms", "60 %", "63 ms"]
+blood_dsp_ui.standard_widgets.envelope_ahdsr(mut c, mut ctx, store, p, blood_dsp_ui.layout.rect(20.0f32, 20.0f32, 520.0f32, 220.0f32), values, -1.0f32, look)
+```
+
+### breakpoints
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="widgets/breakpoints-dark.png"><img src="widgets/breakpoints-light.png" alt="breakpoints" width="640"></picture>
+
+Envelope with 2 to 16 points, for `blood_dsp_core.envelopes.MultiStageEnv`. Drag a point to move it between its neighbours, or the small handle between two points to bend the line. A double-click on the background adds a point, on a point removes it, and on a small handle makes the line straight. The tinted area is the loop and the upright line the sustain point.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `id` | `i32` | Comes back in `UiAction.id`. Shares its numbers with `steps` |
+| `r` | `Rect` | The editor |
+| `b` | `Breakpoints` | Keep one in the UI state. `nodes` are the points, `sustain` is −1 for none, `loop_mode`, `loop_from` and `loop_to` set the loop |
+| `span_ms` | `f32` | Time from the left to the right edge |
+| `playhead_ms` | `f32` | Time since the start; below 0 it is hidden |
+
+The points are not parameters: save them with the plugin's state, and send them to the audio side when `edit` returns true.
+
+```blood
+blood_dsp_ui.standard_widgets.breakpoints(mut c, mut ctx, 14i32, r, u.points, 2000.0f32, -1.0f32, look)
+
+// In the action code; `kind` is the pointer event, or 0 for a key
+if u.points.edit(act, u.ctx, kind, 14i32, r, 2000.0f32) { u.dirty = true; u.points_changed = true }
+// Where the envelope is set up
+u.points.apply_to(mut env)
+```
+
 ### steps
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="widgets/steps-dark.png"><img src="widgets/steps-light.png" alt="steps" width="420"></picture>
@@ -408,7 +478,7 @@ Sequencer row. The height of a step is its level and the line below marks the st
 ```blood
 blood_dsp_ui.standard_widgets.steps(mut c, mut ctx, 13i32, blood_dsp_ui.layout.rect(20.0f32, 20.0f32, 388.0f32, 90.0f32), u.levels.view_of(), 6i32, look)
 
-// In handle_pointer
+// In the action code
 if act.kind == blood_dsp_ui.canvas_widgets.HIT_CUSTOM_DRAG && act.id == 13i32 {
     let i = act.opt.to_u64()
     u.levels[i] = blood_dsp_ui.standard_widgets.step_level(act, u.ctx, u.levels[i])
@@ -574,7 +644,7 @@ blood_dsp_ui.standard_widgets.correlation_meter(mut c, blood_dsp_ui.layout.rect(
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="widgets/panel-dark.png"><img src="widgets/panel-light.png" alt="panel" width="500"></picture>
 
-A group of controls inside a thin border.
+A group of controls inside a thin border, named with `heading`.
 
 | Parameter | Type | Meaning |
 |---|---|---|
@@ -588,15 +658,16 @@ blood_dsp_ui.standard_widgets.panel(mut c, blood_dsp_ui.layout.rect(16.0f32, 16.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="widgets/heading-dark.png"><img src="widgets/heading-light.png" alt="heading" width="320"></picture>
 
-Name of a group with a line to the right edge. 20 px high.
+The name of a group, 20 px high. Use `heading` inside a `panel`. For a group without a panel, `heading_line` takes the same parameters and adds the line to the right edge in the picture.
 
 | Parameter | Type | Meaning |
 |---|---|---|
-| `r` | `Rect` | Text and line |
+| `r` | `Rect` | The text, and the line of `heading_line` |
 | `title` | `str` | Name of the group |
 
 ```blood
 blood_dsp_ui.standard_widgets.heading(mut c, blood_dsp_ui.layout.rect(32.0f32, 26.0f32, 436.0f32, 20.0f32), "Filter", look)
+blood_dsp_ui.standard_widgets.heading_line(mut c, blood_dsp_ui.layout.rect(20.0f32, 190.0f32, 460.0f32, 20.0f32), "Output", look)
 ```
 
 ### lamp
@@ -650,6 +721,17 @@ c.fill_circle(50.0f32, 74.0f32 - 48.0f32 * st.norm, 4.0f32, look.mark)
 | `xy_handle_control` | A point that moves one or two parameters and never jumps |
 | `piano_key_control` | One key |
 | `custom_control`, `custom_drag_control` | Anything else: clicks, or drags with the position in the rect |
+
+Controls for parameters are Tab stops by themselves. For the others, call one of these right before the control. Each returns what to draw the focus on:
+
+| Call | For |
+|---|---|
+| `key_stop(kind, id, opt)` | One button or field. Enter and Space send its click |
+| `key_list(kind, id, selected, count)` | Rows registered with `opt = row`. The arrow keys send a click on the next row |
+| `key_grid(kind, id, count)` | Cells registered with `opt = cell`. Returns the focused cell; the action has `from_key` set |
+| `menu_keys(menu_id, count, selected)` | The open menu. Returns the row to highlight |
+
+`UiAction.from_key` tells an action of the keyboard from one of the pointer.
 
 ## Retake the pictures
 
