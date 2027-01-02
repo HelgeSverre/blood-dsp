@@ -19,6 +19,7 @@ Core real-time DSP building blocks, audio buffers, math, CV/modular utilities, s
 | `cascade.blood` | `blood_dsp_core.cascade` | `SectionCascade` (Butterworth cuts and high-order shelves, order 1 to 16), `LinkwitzRiley` and `ThreeBandSplit` crossovers, `tilt`, `SlopeFilter` (pink and any other dB/octave) |
 | `va_filters.blood` | `blood_dsp_core.va_filters` | Zero-delay `ZdfLadder`, `ZdfDiodeLadder`, `SallenKeyLp` and the SEM-style `SemSvf`. No built-in oversampling: run them inside an oversampler when driven hard |
 | `utility_filters.blood` | `blood_dsp_core.utility_filters` | `ExpOnePole`, `DcBlocker64`, `FeedforwardComb`, `FeedbackComb`, `SchroederAllpass`, `read_lagrange3`, `ThiranRead`, `PeakResonator`, `EnvelopeFollower`, `KWeighting` (BS.1770), `PinkFilter`, `LinearSlewLimiter`, `MedianFilter3`, `MedianFilter5` |
+| `bbd.blood` | `blood_dsp_core.bbd` | `Bbd`: a bucket-brigade delay line with its input and output filter (Holters and Parker), driven by clock edges per sample; `tick` for one channel, `tick2` for two on one clock, `set_scale` for the filters, `drive` and `noise` for the chip. `Compander`: NE570-style 2:1 compressor and 1:2 expander |
 | `osc.blood` | `blood_dsp_core.osc` | `WaveShape`, `PolyBlepOsc`, `PolyBlepOsc4` (4-lane SIMD), `NoiseGen`, `poly_blep_f64` |
 | `envelopes.blood` | `blood_dsp_core.envelopes` | `EnvStage`, `AdsrEnv`, `AdsrEnv4` (4-lane SIMD), `DecayEnvelope`, `AccentSweep`, `LfoShape`, `TempoLfo`, `vca_shape_303` |
 | `delay.blood` | `blood_dsp_core.delay` | `DelayLine`, `Pow2DelayLine` |

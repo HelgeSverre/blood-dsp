@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Blood Brigade (`examples/blood_brigade`):** a stereo chorus and a bucket-brigade delay on one panel.
+  - Chorus: two 256-stage lines under the dry signal, swinging in opposite directions. I runs at 0.55 Hz and II at 0.90 Hz, both over 1.66 to 5.35 ms. Shift-click the other key to light both: that is the fast vibrato of an earlier circuit (9.75 Hz, 3.3 to 3.7 ms, both lines in step). The mix is trimmed so that a chord stays as loud as with the chorus off. HISS is the noise of the lines, 60 dB below full scale; off, silence in is silence out. WIDTH folds the two lines to mono.
+  - Delay: 40 to 1000 ms free, tapped or synced (1/16 to a whole note, halved until it fits), through a 2:1 compander and filters that follow the clock. Moving TIME bends the pitch of what is stored. Above 91 % feedback it feeds itself and stays bounded. TONE at the top is out of the circuit.
+  - Either effect first, eight presets, level, click-free bypass, undo, no latency, and a tail that follows time and feedback. 0.8 % of a core at 48 kHz on an M2 Max, 1.1 % at the shortest delay.
+- **Bucket-brigade line (`blood_dsp_core.bbd`):** the combined model of chip and filters by Holters and Parker (DAFx-18), for one channel or two on a shared clock. It has the hold loss, folding and pitch sweeps of a real chip and matches the calculated response within 0.01 dB from 44.1 to 192 kHz. Also an NE570-style compander.
+- **Archivo (`assets/fonts/archivo-*.ttf`, SIL OFL 1.1):** semibold, bold, expanded heavy and expanded black, about 11 KB each, plugin assets made by `scripts/fonts/archivo.py`.
+
 ### Changed
 - Blood EQ opens in the web playground with a six-band preset. A playground card in `examples/examples.json` can name clicks to make when it opens (`open_clicks`); plugins in a host are unaffected.
 
