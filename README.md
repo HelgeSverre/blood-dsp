@@ -8,7 +8,7 @@
 
 <br>
 
-**Write an audio plugin once in [Blood](https://github.com/anomalyco/blood). Ship CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2, Standalone, AudioWorklet, WAM 2.0, and WCLAP32 — with zero C++, zero OpenGL, and compile-checked real-time safety.**
+**Write an audio plugin once in [Blood](https://github.com/anomalyco/blood). Ship CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2, optional BYO-SDK Pro Tools AAX, Standalone, AudioWorklet, WAM 2.0, and WCLAP32 — with zero C++ in your plugin, zero OpenGL, and compile-checked real-time safety.**
 
 <p>
   <a href="https://helgesverre.github.io/blood-dsp/"><img src="https://img.shields.io/badge/Live%20Playground-Try%20in%20Browser-dc1f3a?style=flat" alt="Try Live in Browser"></a>
@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/VST3-3.8.1%2B-1f2937?style=flat" alt="VST3 3.8.1+">
   <img src="https://img.shields.io/badge/Audio%20Unit-AUv2%20%7C%20AUv3%20(macOS%2FiOS)-1f2937?style=flat" alt="AUv2 / AUv3">
   <img src="https://img.shields.io/badge/LV2-1.18%20(auto%20.ttl)-1f2937?style=flat" alt="LV2 1.18">
+  <img src="https://img.shields.io/badge/AAX-BYO--SDK%20(macOS%2FWin64)-1f2937?style=flat" alt="Pro Tools AAX (BYO-SDK)">
   <img src="https://img.shields.io/badge/Web-AudioWorklet%20%7C%20WAM%202.0%20%7C%20WCLAP32-1f2937?style=flat" alt="Web AudioWorklet / WAM 2.0 / WCLAP32">
   <img src="https://img.shields.io/badge/MIDI-1.0%20%7C%20MPE%20%7C%202.0%20UMP%20%7C%20SysEx-dc1f3a?style=flat" alt="MIDI 1.0, MPE, MIDI 2.0 UMP, SysEx">
 </p>
@@ -292,7 +293,7 @@ Building an editor? The **[Widget Library](docs/widgets.md)** shows every ready-
 | **Audio Unit v2** | macOS | `.component` (`sandboxSafe`) | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 AUv2 (`AUCocoaUIBase`, UMP, `0→12` multi-out, `4→2` sidechain) | `auval -strict`, `pluginval` L10 |
 | **Audio Unit v3** | macOS & **iOS/iPadOS** (`arm64`) | `.appex` + host `.app` | AppKit `AUViewController` (macOS) & UIKit touch/Retina `BloodAuv3View_iOS` (`iphoneos` & Simulator) | `auval -oop -strict`, iPad & iPhone |
 | **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI`, `ui:X11UI`, & `ui:WindowsUI` (vendored LV2 1.18 headers) | `sord_validate`, `lv2lint -Ewarn`, live Win32 probe |
-| **Pro Tools AAX** *(optional BYO-SDK)* | macOS, Windows x64 | `.aaxplugin` + PeTE `PageTables` XML | Direct C++17 adapter (`BLOOD_AAX_SDK_DIR`, 0 vendored Avid files), Metal/CG `NSView` & Direct2D `HWND`, AudioSuite, sidechain, `CLGain` GR meter, Aux Output Stems, `MIDIEffect` | Avid DigiShell (`aaxval` + `aaxh`), `aax_mock_host` (0 RT allocs) |
+| **Pro Tools AAX** *(optional BYO-SDK)* | macOS, Windows x64 | `.aaxplugin` + PeTE `PageTables` XML | Direct C++17 adapter (`BLOOD_AAX_SDK_DIR`, 0 vendored Avid files), Metal/CG `NSView` & Direct2D `HWND`, AudioSuite, sidechain, `CLGain` GR meter, Aux Output Stems, `MIDIEffect` | Avid DigiShell (`aaxval` + `aaxh`), macOS & Win64 `aax_mock_host` (0 RT allocs) |
 | **Standalone** | macOS, Linux, Windows | Native app + CLI | Native `blood-dsp bundle` (`miniaudio`, CoreMIDI/ALSA/WinMM, headless `--snapshot`/`--bench`/`--drag`/`--file`) | Automated PNG, file-drop & bench suite |
 | **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + the plugin Playground |
 | **WAM 2.0** | WAM 2.0 hosts | Zero-GC `BloodWamProcessor` + `descriptor.json` | Canvas2D + WebAudio worklet | Node syntax & WAM metadata checks |
@@ -308,7 +309,7 @@ Blood DSP separates strictly pure `caps: []` Blood packages from a quarantined C
 flowchart LR
     Pure["Pure Blood Core (caps: [])\nYour Plugin + blood_dsp_{core,params,midi,synth,plugin,hw,ui,ui_cpu,ui_gpu}"]
     Entry["Quarantined Entry\nblood_dsp_cabi + auto <slug>_entry\n(blood_dsp_v1_*, --rt-prefix)"]
-    Native["Native & Mobile Shims\nCLAP · VST3 · AUv2 · AUv3 (macOS/iOS)\nLV2 · Standalone · Metal/CG/D2D/Cairo · NSAccessibility"]
+    Native["Native & Mobile Shims\nCLAP · VST3 · AUv2 · AUv3 (macOS/iOS) · LV2\nAAX (BYO-SDK) · Standalone · Metal/CG/D2D/Cairo · NSAccessibility"]
     Web["Web / WASM (0 imports)\nAudioWorklet (SAB + rt-blob) · WAM 2.0 · WCLAP32\nHTML5 Canvas2D + ARIA"]
 
     Pure --> Entry
