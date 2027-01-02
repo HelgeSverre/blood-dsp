@@ -22,6 +22,7 @@
  *   --snapshot <path.png>      Render headless PNG (1x or 2x with --scale 2) and exit
  *   --scale <f>                Snapshot scale factor (default 2.0 for Retina)
  *   --click <x> <y> | <x,y>    Simulate a left-click in sequence (unlimited actions)
+ *   --double <x> <y> | <x,y>   Simulate a double-click
  *   --drag <x0,y0,x1,y1>       Simulate pointer down -> 8 drag steps -> pointer up (or 4 space args)
  *   --scroll <x,y,dy>          Simulate scroll wheel delta at (x, y) (or 3 space args)
  *   --hover <x,y>              Simulate pointer move/hover at (x, y) (or 2 space args)
@@ -33,7 +34,7 @@
  *   --file <path>              Hand a file to the editor exactly as a drop or the open dialog would
  *                              (plugins with "file_types"; BLOOD_FILE_LOG=1 prints the result)
  *   --audio <ms>               Pump offline 48 kHz audio (128-sample blocks) with queued MIDI / FX test signal
- *   --bench                    Measure UI build & Retina render frame latency
+ *   --bench                    Measure UI build & Retina render frame latency, at rest, dragging and with audio running
  */
 
 #import <Cocoa/Cocoa.h>
@@ -48,6 +49,7 @@
 #endif
 
 #import "blood_ui_file_macos.h"
+#import "blood_ui_input_macos.h"
 #import "blood_ui_export_macos.h"
 
 #ifdef BLOOD_UI_CANVAS
@@ -1066,14 +1068,6 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 #endif
 }
 
-- (uint32_t)modsFromEvent:(NSEvent *)ev {
-    uint32_t m = 0u;
-    if (ev.modifierFlags & NSEventModifierFlagShift)   m |= 1u << 0;
-    if (ev.modifierFlags & NSEventModifierFlagOption)  m |= 1u << 1;
-    if (ev.modifierFlags & NSEventModifierFlagCommand) m |= 1u << 2;
-    return m;
-}
-
 - (NSPoint)logicalPoint:(NSEvent *)ev {
     return [self convertPoint:ev.locationInWindow fromView:nil];
 }
@@ -1083,7 +1077,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     NSPoint p = [self logicalPoint:event];
     /* Only clickCount == 2 is a double-click (for knob/fader reset); 3+ rapid taps are normal presses. */
     uint32_t kind = (event.clickCount == 2) ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
-    blood_dsp_v1_gui_pointer(_sharedHandle, kind, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    blood_dsp_v1_gui_pointer(_sharedHandle, kind, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(event));
     [self drainGuiMidi];
     [self renderFrame];
 }
@@ -1091,26 +1085,26 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 - (void)rightMouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
     NSPoint p = [self logicalPoint:event];
-    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(event));
     [self drainGuiMidi];
     [self renderFrame];
 }
 
 - (void)mouseMoved:(NSEvent *)event {
     NSPoint p = [self logicalPoint:event];
-    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_MOVE, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_MOVE, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(event));
 }
 
 - (void)mouseDragged:(NSEvent *)event {
     NSPoint p = [self logicalPoint:event];
-    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_DRAG, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_DRAG, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(event));
     [self drainGuiMidi];
     [self renderFrame];
 }
 
 - (void)mouseUp:(NSEvent *)event {
     NSPoint p = [self logicalPoint:event];
-    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_UP, (float)p.x, (float)p.y, 0.0f, [self modsFromEvent:event]);
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_UP, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(event));
     [self drainGuiMidi];
     [self renderFrame];
 }
@@ -1118,7 +1112,7 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
 - (void)scrollWheel:(NSEvent *)event {
     NSPoint p = [self logicalPoint:event];
     float dy = (float)event.scrollingDeltaY;
-    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_SCROLL, (float)p.x, (float)p.y, dy, [self modsFromEvent:event]);
+    blood_dsp_v1_gui_pointer(_sharedHandle, BLOOD_PTR_SCROLL, (float)p.x, (float)p.y, dy, blood_ui_mods_from_event(event));
     [self drainGuiMidi];
     [self renderFrame];
 }
@@ -1178,61 +1172,20 @@ static int semitone_for_keycode(unsigned short kc) {
 
 #if defined(BLOOD_UI_KEY_INPUT) || defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
 - (void)keyDown:(NSEvent *)event {
+#ifdef BLOOD_UI_KEY_INPUT
+    uint32_t kind = 0u;
+    uint32_t cp = 0u;
+    if (blood_ui_key_from_event(event, &kind, &cp)
+        && blood_dsp_v1_gui_key(_sharedHandle, kind, cp, blood_ui_mods_from_event(event)) > 0) {
+        [self drainGuiMidi];
+        [self renderFrame];
+        return;
+    }
+#endif
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         [super keyDown:event];
         return;
     }
-#ifdef BLOOD_UI_KEY_INPUT
-    {
-        bool has_key = true;
-        uint32_t kind = BLOOD_KEY_CHAR;
-        uint32_t cp = 0u;
-        unsigned short kc = event.keyCode;
-        switch (kc) {
-            case 51:  /* Backspace */
-            case 117: /* Forward Delete */
-                kind = BLOOD_KEY_BACKSPACE; break;
-            case 36:  /* Return */
-            case 76:  /* Keypad Enter */
-                kind = BLOOD_KEY_ENTER; break;
-            case 53:  /* Escape */
-                kind = BLOOD_KEY_ESCAPE; break;
-            case 126: /* Up Arrow */
-                kind = BLOOD_KEY_UP; break;
-            case 125: /* Down Arrow */
-                kind = BLOOD_KEY_DOWN; break;
-            case 123: /* Left Arrow */
-                kind = BLOOD_KEY_LEFT; break;
-            case 124: /* Right Arrow */
-                kind = BLOOD_KEY_RIGHT; break;
-            case 48:  /* Tab */
-                kind = BLOOD_KEY_TAB; break;
-            default: {
-                NSString *chars = event.characters;
-                if (chars && chars.length > 0) {
-                    unichar ch = [chars characterAtIndex:0];
-                    if (ch >= 32 && ch <= 126) {
-                        kind = BLOOD_KEY_CHAR;
-                        cp = (uint32_t)ch;
-                    } else {
-                        has_key = false;
-                    }
-                } else {
-                    has_key = false;
-                }
-                break;
-            }
-        }
-        if (has_key) {
-            int32_t consumed = blood_dsp_v1_gui_key(_sharedHandle, kind, cp, [self modsFromEvent:event]);
-            if (consumed > 0) {
-                [self drainGuiMidi];
-                [self renderFrame];
-                return;
-            }
-        }
-    }
-#endif
 #if defined(BLOOD_STANDALONE_AUDIO) || defined(BLOOD_STANDALONE_HW_MIDI)
     if (event.isARepeat) return;
     unsigned short kc = event.keyCode;
@@ -1427,6 +1380,7 @@ typedef enum CliActionKind {
     CLI_ACT_AUDIO  = 8,
     CLI_ACT_FILE   = 9,
     CLI_ACT_MIDI   = 10,
+    CLI_ACT_DOUBLE = 11,
 } CliActionKind;
 
 typedef struct CliAction {
@@ -1844,6 +1798,15 @@ static void replay_cli_action(uint64_t shared_handle, CliOfflineAudio *offline, 
             cli_offline_drain_gui_midi(offline);
             break;
 
+        case CLI_ACT_DOUBLE: /* as AppKit sends it: the second press arrives as DOUBLE_CLICK */
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_MOVE, act->x, act->y, 0.0f, 0u);
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, act->x, act->y, 0.0f, 0u);
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP,   act->x, act->y, 0.0f, 0u);
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOUBLE_CLICK, act->x, act->y, 0.0f, 0u);
+            blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP,   act->x, act->y, 0.0f, 0u);
+            cli_offline_drain_gui_midi(offline);
+            break;
+
         case CLI_ACT_DRAG: {
             blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_DOWN, act->x, act->y, 0.0f, 0u);
             for (int step = 1; step <= 8; ++step) {
@@ -2002,7 +1965,7 @@ static void replay_cli_actions_with_layout(
 #endif
 }
 
-static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
+static int run_gui_bench(uint64_t shared_handle, CliOfflineAudio *offline, uint32_t w, uint32_t h) {
 #ifdef BLOOD_UI_CANVAS
     BloodDrawCmdV1 *cmds = (BloodDrawCmdV1 *)calloc(CANVAS_MAX_CMDS, sizeof(BloodDrawCmdV1));
     BloodPathSegV1 *segs = (BloodPathSegV1 *)calloc(CANVAS_MAX_SEGS, sizeof(BloodPathSegV1));
@@ -2052,6 +2015,28 @@ static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
             }
             blood_dsp_v1_gui_pointer(shared_handle, BLOOD_PTR_UP, 303.0f, 70.0f, 0.0f, 0u);
 
+            /* What a running plugin costs: 16.7 ms of audio, then the frame it changes. The audio is
+             * outside the clock. The worst frame matters as much as the mean. */
+            double live_ms = 0.0, live_build = 0.0, live_worst = 0.0;
+            int live_frames = 0;
+            uint32_t live_cmds = 0u, live_segs = 0u;
+            for (int i = 0; i < 120; ++i) {
+                cli_offline_pump_ms(offline, 16.7f);
+                uint64_t td = mach_absolute_time();
+                uint32_t dc = 0, ds = 0, dt = 0, dcur = 0;
+                int32_t moved = blood_dsp_v1_gui_build_canvas(shared_handle, cmds, CANVAS_MAX_CMDS, &dc, segs, CANVAS_MAX_SEGS, &ds, text, CANVAS_MAX_TEXT, &dt, &dcur);
+                double built = mach_ms_since(td);
+                if (moved <= 0) continue;
+                blood_ui_metal_render(metal, cmds, dc, segs, ds, text, dt);
+                double total = mach_ms_since(td);
+                live_build += built;
+                live_ms += total;
+                if (total > live_worst) live_worst = total;
+                live_cmds = dc;
+                live_segs = ds;
+                ++live_frames;
+            }
+
             char dev_name[128];
             snprintf(dev_name, sizeof(dev_name), "%s", blood_ui_metal_device_name(metal));
             blood_ui_metal_destroy(metal);
@@ -2061,6 +2046,10 @@ static int run_gui_bench(uint64_t shared_handle, uint32_t w, uint32_t h) {
                     dev_name, w * 2u, h * 2u, ms_build, clen, slen, ms_idle, changed_idle,
                     ms_full2x, steady_wall / 10.0, steady_enc / 10.0, steady_gpu / 10.0,
                     drag_ms / 10.0, st_steady.instances_drawn, st_steady.draw_calls);
+            if (live_frames > 0) {
+                fprintf(stderr, "[BENCH Metal GPU 2x Retina, audio running] avg=%.2f ms (build=%.2f) | worst=%.2f ms | %d of 120 frames changed (%u cmds, %u segs)\n",
+                        live_ms / live_frames, live_build / live_frames, live_worst, live_frames, live_cmds, live_segs);
+            }
             return 0;
         }
     }
@@ -2227,17 +2216,18 @@ int main(int argc, const char **argv) {
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
                 snap_scale = strtof(argv[++i], NULL);
-            } else if (strcmp(argv[i], "--click") == 0) {
+            } else if (strcmp(argv[i], "--click") == 0 || strcmp(argv[i], "--double") == 0) {
+                const char *flag = argv[i];
                 float v[2] = { 0.0f, 0.0f };
                 if (parse_cli_floats(argc, argv, &i, 2, v)) {
                     CliAction a;
                     memset(&a, 0, sizeof(a));
-                    a.kind = CLI_ACT_CLICK;
+                    a.kind = (strcmp(flag, "--double") == 0) ? CLI_ACT_DOUBLE : CLI_ACT_CLICK;
                     a.x = v[0];
                     a.y = v[1];
                     cli_actions_push(&actions, a);
                 } else {
-                    fprintf(stderr, "ERROR: --click requires <x> <y> or <x,y>\n");
+                    fprintf(stderr, "ERROR: %s requires <x> <y> or <x,y>\n", flag);
                     cli_actions_free(&actions);
                     blood_dsp_v1_destroy(&handles);
                     blood_dsp_v1_module_deinit();
@@ -2374,7 +2364,7 @@ int main(int argc, const char **argv) {
 
         if (do_bench) {
             replay_cli_actions_with_layout(handles.shared_handle, &offline, w, h, &actions);
-            int rc = run_gui_bench(handles.shared_handle, w, h);
+            int rc = run_gui_bench(handles.shared_handle, &offline, w, h);
             cli_offline_destroy(&offline);
             cli_actions_free(&actions);
             blood_dsp_v1_deactivate(&handles);

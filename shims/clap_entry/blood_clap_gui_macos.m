@@ -28,6 +28,7 @@
 #include "blood_rt_guard.h"
 #include "blood_ui_macos.h"
 #import "blood_ui_file_macos.h"
+#import "blood_ui_input_macos.h"
 #import "blood_ui_export_macos.h"
 #include "blood_gui_frame_cache.h"
 
@@ -134,16 +135,6 @@ static BloodClapGuiMac *gui_from_obj(id obj) {
     if (!obj) return NULL;
     NSValue *v = (NSValue *)objc_getAssociatedObject(obj, kGuiAssocKey);
     return v ? (BloodClapGuiMac *)[v pointerValue] : NULL;
-}
-
-static uint32_t gui_mods_from_event(NSEvent *ev) {
-    uint32_t m = 0u;
-    NSEventModifierFlags f = ev.modifierFlags;
-    if (f & NSEventModifierFlagShift)   m |= 1u << 0; /* MOD_SHIFT */
-    if (f & NSEventModifierFlagControl) m |= 1u << 1; /* MOD_CTRL  */
-    if (f & NSEventModifierFlagOption)  m |= 1u << 2; /* MOD_ALT   */
-    if (f & NSEventModifierFlagCommand) m |= 1u << 3; /* MOD_CMD   */
-    return m;
 }
 
 static void gui_snapshot_params_locked(BloodClapGuiMac *g, double *dst) {
@@ -777,7 +768,7 @@ static void imp_gui_mouseExited(id self, SEL _cmd, NSEvent *ev) {
     BloodClapGuiMac *g = gui_from_obj(self);
     if (!g) return;
     gui_shared_lock(g);
-    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_LEAVE, -1.0f, -1.0f, 0.0f, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_LEAVE, -1.0f, -1.0f, 0.0f, blood_ui_mods_from_event(ev));
     gui_shared_unlock(g);
     gui_render_frame(g);
 }
@@ -830,7 +821,7 @@ static void imp_gui_mouseDown(id self, SEL _cmd, NSEvent *ev) {
     uint32_t kind = is_dbl ? BLOOD_PTR_DOUBLE_CLICK : BLOOD_PTR_DOWN;
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
-    blood_dsp_v1_gui_pointer(g->shared_handle, kind, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, kind, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(ev));
     gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
     if (is_dbl) {
@@ -855,7 +846,7 @@ static void imp_gui_rightMouseDown(id self, SEL _cmd, NSEvent *ev) {
     NSPoint p = gui_map_point(g, v, ev);
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
-    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_RIGHT_DOWN, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(ev));
     gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
     gui_emit_param_diffs(g, false, 0u);
@@ -869,7 +860,7 @@ static void imp_gui_mouseMoved(id self, SEL _cmd, NSEvent *ev) {
     if (!g) return;
     NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
-    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_MOVE, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_MOVE, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(ev));
     gui_shared_unlock(g);
 }
 
@@ -880,7 +871,7 @@ static void imp_gui_mouseDragged(id self, SEL _cmd, NSEvent *ev) {
     NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
-    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_DRAG, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_DRAG, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(ev));
     gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
     g->is_dragging = true;
@@ -896,7 +887,7 @@ static void imp_gui_mouseUp(id self, SEL _cmd, NSEvent *ev) {
     NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
-    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_UP, (float)p.x, (float)p.y, 0.0f, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_UP, (float)p.x, (float)p.y, 0.0f, blood_ui_mods_from_event(ev));
     gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
     gui_emit_param_diffs(g, true, UINT32_MAX);
@@ -912,7 +903,7 @@ static void imp_gui_scrollWheel(id self, SEL _cmd, NSEvent *ev) {
     NSPoint p = gui_map_point(g, (NSView *)self, ev);
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
-    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_SCROLL, (float)p.x, (float)p.y, (float)ev.scrollingDeltaY, gui_mods_from_event(ev));
+    blood_dsp_v1_gui_pointer(g->shared_handle, BLOOD_PTR_SCROLL, (float)p.x, (float)p.y, (float)ev.scrollingDeltaY, blood_ui_mods_from_event(ev));
     gui_snapshot_params_locked(g, g->post_param_vals);
     gui_shared_unlock(g);
     gui_emit_param_diffs(g, false, 0u);
@@ -923,57 +914,13 @@ static void imp_gui_scrollWheel(id self, SEL _cmd, NSEvent *ev) {
 #ifdef BLOOD_UI_KEY_INPUT
 static bool gui_dispatch_key_event(BloodClapGuiMac *g, NSEvent *ev) {
     if (!g || !ev) return false;
-    NSEventModifierFlags flags = ev.modifierFlags;
-    bool has_cmd  = (flags & NSEventModifierFlagCommand) != 0;
-    bool has_ctrl = (flags & NSEventModifierFlagControl) != 0;
-
-    bool has_key = true;
-    uint32_t kind = BLOOD_KEY_CHAR;
+    uint32_t kind = 0u;
     uint32_t cp = 0u;
-    switch (ev.keyCode) {
-        case 51:           kind = BLOOD_KEY_BACKSPACE; break;
-        case 117:          kind = BLOOD_KEY_DELETE; break;
-        case 115:          kind = BLOOD_KEY_HOME; break;
-        case 119:          kind = BLOOD_KEY_END; break;
-        case 36: case 76:  kind = BLOOD_KEY_ENTER; break;
-        case 53:           kind = BLOOD_KEY_ESCAPE; break;
-        case 126:          kind = BLOOD_KEY_UP; break;
-        case 125:          kind = BLOOD_KEY_DOWN; break;
-        case 123:          kind = BLOOD_KEY_LEFT; break;
-        case 124:          kind = BLOOD_KEY_RIGHT; break;
-        case 48:           kind = BLOOD_KEY_TAB; break;
-        default: {
-            NSString *chars = (has_cmd || has_ctrl) ? ev.charactersIgnoringModifiers : ev.characters;
-            if ((!chars || chars.length == 0) && ev.characters.length > 0) {
-                chars = ev.characters;
-            }
-            if (chars && chars.length > 0) {
-                unichar ch = [chars characterAtIndex:0];
-                if (ch >= 32 && ch <= 126) {
-                    kind = BLOOD_KEY_CHAR;
-                    cp = (uint32_t)ch;
-                } else {
-                    has_key = false;
-                }
-            } else {
-                has_key = false;
-            }
-            break;
-        }
-    }
-    if (!has_key) return false;
-
-    /* With Cmd held, only offer Undo/Redo/Select-All shortcuts (Cmd+Z / Cmd+Shift+Z / Cmd+Y / Cmd+A)
-     * to plugin UI; let all other Cmd shortcuts (Cmd+Q, Cmd+S, Cmd+W, etc.) pass straight through to the host! */
-    if (has_cmd) {
-        bool is_plugin_cmd = (kind == BLOOD_KEY_CHAR)
-            && (cp == 'z' || cp == 'Z' || cp == 'y' || cp == 'Y' || cp == 'a' || cp == 'A');
-        if (!is_plugin_cmd) return false;
-    }
+    if (!blood_ui_key_from_event(ev, &kind, &cp)) return false;
 
     gui_shared_lock(g);
     gui_snapshot_params_locked(g, g->pre_param_vals);
-    int32_t consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, cp, gui_mods_from_event(ev));
+    int32_t consumed = blood_dsp_v1_gui_key(g->shared_handle, kind, cp, blood_ui_mods_from_event(ev));
     if (consumed > 0) {
         gui_snapshot_params_locked(g, g->post_param_vals);
     }
