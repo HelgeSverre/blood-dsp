@@ -1,0 +1,525 @@
+namespace compare_bench
+
+// Pure-Blood (`caps: []`) cross-framework benchmark suite compiled with `blood build --release`
+// and loaded through Blood DSP's real `shims/clap_entry/clap_entry_shim.c` CLAP 1.2.11 adapter.
+//
+// Exports a 3-plugin CLAP suite (`blood_dsp_v1_plugin_count() == 3`):
+//   index 0 -> eq4     : 4-band stereo parametric EQ (`blood_dsp_core.biquad.Biquad`, f64 TDF-II)
+//   index 1 -> comp    : Stereo feed-forward bus compressor (`blood_dsp_core.dynamics.Compressor`)
+//   index 2 -> cab2048 : 2,048-tap zero-delay mono IR -> stereo cabinet convolver
+//                        (`blood_dsp_core.cabinet.CabinetConvolver`)
+
+const WORKLOAD_EQ4: u32 = 0u32
+const WORKLOAD_COMP: u32 = 1u32
+const WORKLOAD_CAB2048: u32 = 2u32
+const PLUGIN_COUNT: u32 = 3u32
+
+// Shared deterministic 2,048-sample mono cabinet IR generator.
+// Bit-identical to `bench_fill_cabinet_ir()` in `bench_common.h`:
+//   - Sample 0 = 0.35f32 (crisp zero-delay direct onset for exact latency verification)
+//   - Samples 1..2047 = xorshift64 noise shaped by rational envelope 1 / (1 + 0.012 * i)
+priv fn make_cabinet_ir() -> Vec<f32> {
+    let n = blood_dsp_core.cabinet.CABINET_MAX_TAPS
+    let ir = Vec.filled<f32>(n, 0.0f32)
+    ir[0] = 0.35f32
+    let x = 0x123456789ABCDEFu64
+    let i = 1u64
+    while i < n {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        let v = (x & 0x7FFFFFFFu64).to_f64() / 2147483647.0
+        let env = 1.0 / (1.0 + 0.012 * i.to_f64())
+        ir[i] = ((v * 2.0 - 1.0) * 0.08 * env).to_f32()
+        i = i + 1u64
+    }
+    ir
+}
+
+@derive(Copy, Eq)
+priv struct Eq4Channel {
+    pub b0: blood_dsp_core.biquad.Biquad
+    pub b1: blood_dsp_core.biquad.Biquad
+    pub b2: blood_dsp_core.biquad.Biquad
+    pub b3: blood_dsp_core.biquad.Biquad
+}
+
+priv fn Eq4Channel.new(sample_rate: f64) -> Eq4Channel {
+    let c0 = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sample_rate, 80.0, 0.7071)
+    let c1 = blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sample_rate, 250.0, 1.2, -3.0)
+    let c2 = blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sample_rate, 2500.0, 1.0, 4.0)
+    let c3 = blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(sample_rate, 8000.0, 0.7071, 2.0)
+    Eq4Channel {
+        b0: blood_dsp_core.biquad.Biquad.new(c0)
+        b1: blood_dsp_core.biquad.Biquad.new(c1)
+        b2: blood_dsp_core.biquad.Biquad.new(c2)
+        b3: blood_dsp_core.biquad.Biquad.new(c3)
+    }
+}
+
+priv fn Eq4Channel.prepare(mut ch: Eq4Channel, sample_rate: f64) {
+    ch.b0.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sample_rate, 80.0, 0.7071))
+    ch.b1.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sample_rate, 250.0, 1.2, -3.0))
+    ch.b2.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_peaking(sample_rate, 2500.0, 1.0, 4.0))
+    ch.b3.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(sample_rate, 8000.0, 0.7071, 2.0))
+    ch.reset()
+}
+
+priv fn Eq4Channel.reset(mut ch: Eq4Channel) {
+    ch.b0.reset()
+    ch.b1.reset()
+    ch.b2.reset()
+    ch.b3.reset()
+}
+
+priv fn Eq4Channel.process(mut ch: Eq4Channel, x: f64) -> f64 {
+    let y = ch.b0.process(x)
+    y = ch.b1.process(y)
+    y = ch.b2.process(y)
+    ch.b3.process(y)
+}
+
+priv fn configure_comp(sample_rate: f64) -> blood_dsp_core.dynamics.Compressor {
+    let c = blood_dsp_core.dynamics.Compressor.new(sample_rate)
+    c.set_model(.Vca)
+    c.set_detector(.Peak)
+    c.set_threshold_db(-18.0)
+    c.set_ratio(4.0)
+    c.set_knee_db(0.0)
+    c.set_times_ms(10.0, 120.0)
+    c.set_auto_release(false)
+    c.set_stereo_link(1.0)
+    c.set_sc_hpf_hz(20.0)
+    c.set_makeup_db(0.0)
+    c.set_mix(1.0)
+    c.set_lookahead_ms(0.0)
+    c.reset()
+    c
+}
+
+priv struct CompareShared {
+    pub plugin_idx: u32
+    pub latency_samples: u32
+    pub tail_samples: u32
+}
+
+priv linear struct CompareAudio {
+    pub plugin_idx: u32
+    pub sample_rate: f64
+    pub eq_l: Eq4Channel
+    pub eq_r: Eq4Channel
+    pub comp: blood_dsp_core.dynamics.Compressor
+    pub conv: blood_dsp_core.cabinet.CabinetConvolver
+    pub bank: blood_dsp_core.cabinet.CabinetBank
+}
+
+priv fn destroy_audio(move a: CompareAudio) {
+    let CompareAudio {
+        plugin_idx: _,
+        sample_rate: _,
+        eq_l: _,
+        eq_r: _,
+        comp: _,
+        conv: _,
+        bank,
+    } = move a
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank)
+}
+
+priv fn audio_sentinel() -> CompareAudio {
+    CompareAudio {
+        plugin_idx: WORKLOAD_EQ4
+        sample_rate: 48000.0
+        eq_l: Eq4Channel.new(48000.0)
+        eq_r: Eq4Channel.new(48000.0)
+        comp: configure_comp(48000.0)
+        conv: blood_dsp_core.cabinet.CabinetConvolver.new()
+        bank: blood_dsp_core.cabinet.CabinetBank.empty()
+    }
+}
+
+@export("blood_dsp_v1_module_init")
+pub fn cabi_module_init() -> i32 {
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_module_deinit")
+pub fn cabi_module_deinit() {}
+
+@export("blood_dsp_v1_plugin_count")
+pub fn cabi_plugin_count() -> u32 {
+    PLUGIN_COUNT
+}
+
+@export("blood_dsp_v1_param_count")
+pub fn cabi_param_count() -> u32 {
+    0u32
+}
+
+@export("blood_dsp_v1_create")
+pub fn cabi_create(
+    index: u32,
+    out_handles: std.ffi.MutPtr<blood_dsp_cabi.abi.BloodInstanceHandlesV1>,
+) -> i32 {
+    if index >= PLUGIN_COUNT {
+        return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+    }
+    let bank = if index == WORKLOAD_CAB2048 {
+        let ir = make_cabinet_ir()
+        blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), 48000.0)
+    } else {
+        blood_dsp_core.cabinet.CabinetBank.empty()
+    }
+    let tail = if index == WORKLOAD_CAB2048 { 2047u32 } else { 0u32 }
+    let shared = CompareShared {
+        plugin_idx: index
+        latency_samples: 0u32
+        tail_samples: tail
+    }
+    let audio = CompareAudio {
+        plugin_idx: index
+        sample_rate: 48000.0
+        eq_l: Eq4Channel.new(48000.0)
+        eq_r: Eq4Channel.new(48000.0)
+        comp: configure_comp(48000.0)
+        conv: blood_dsp_core.cabinet.CabinetConvolver.new()
+        bank: move bank
+    }
+
+    let sk = std.hot.box_key<CompareShared>()
+    let ak = std.hot.box_key<CompareAudio>()
+    let sh = match std.hot.try_box_new_shared_with_key(move shared, sk) {
+        .Ok(h) => h
+        .Err(_dropped) => {
+            destroy_audio(move audio)
+            return blood_dsp_cabi.abi.BLOOD_ERR_FAILED
+        }
+    }
+    let ah = match std.hot.try_box_new_shared_with_key(move audio, ak) {
+        .Ok(h) => h
+        .Err(dropped) => {
+            destroy_audio(move dropped)
+            let _ = std.hot.try_box_into_inner<CompareShared>(sh)
+            return blood_dsp_cabi.abi.BLOOD_ERR_FAILED
+        }
+    }
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.write(out_handles, blood_dsp_cabi.abi.BloodInstanceHandlesV1 {
+            shared_handle: sh
+            audio_handle: ah
+        })
+    }
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_destroy")
+pub fn cabi_destroy(handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1) -> i32 {
+    let ok_a = if handles.audio_handle != 0u64 {
+        match std.hot.try_box_into_inner<CompareAudio>(handles.audio_handle) {
+            .Some(a) => {
+                destroy_audio(move a)
+                true
+            }
+            .None => false
+        }
+    } else {
+        true
+    }
+    let ok_s = if handles.shared_handle != 0u64 {
+        match std.hot.try_box_into_inner<CompareShared>(handles.shared_handle) {
+            .Some(_) => true
+            .None => false
+        }
+    } else {
+        true
+    }
+    if ok_a && ok_s { blood_dsp_cabi.abi.BLOOD_OK } else { blood_dsp_cabi.abi.BLOOD_ERR_BUSY }
+}
+
+@export("blood_dsp_v1_activate")
+pub fn cabi_activate(
+    handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1,
+    sample_rate: f64,
+    min_frames: u32,
+    max_frames: u32,
+    layout: blood_dsp_cabi.abi.BloodChannelPairConfigV1,
+) -> i32 {
+    let _ = min_frames
+    let _ = max_frames
+    let _ = layout
+    if !(sample_rate > 0.0) {
+        return blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+    }
+    let ak = std.hot.box_key<CompareAudio>()
+    match std.hot.try_box_ticket(handles.audio_handle, ak) {
+        .Claimed(ticket) => {
+            let (lease, a) = std.hot.box_open(move ticket)
+            a.sample_rate = sample_rate
+            if a.plugin_idx == WORKLOAD_EQ4 {
+                a.eq_l.prepare(sample_rate)
+                a.eq_r.prepare(sample_rate)
+            } else if a.plugin_idx == WORKLOAD_COMP {
+                a.comp.prepare(sample_rate)
+            } else if a.plugin_idx == WORKLOAD_CAB2048 {
+                if a.bank.sample_rate != sample_rate || a.bank.tap_count == 0u64 {
+                    let ir = make_cabinet_ir()
+                    let next_b = blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), sample_rate)
+                    let old_b = std.mem.replace(mut a.bank, move next_b)
+                    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+                    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move old_b)
+                }
+                a.conv.reset()
+            }
+            std.hot.box_restore(move lease, move a)
+            blood_dsp_cabi.abi.BLOOD_OK
+        }
+        .Invalid => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+        .Busy => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_deactivate")
+pub fn cabi_deactivate(handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1) {
+    let _ = handles
+}
+
+@export("blood_dsp_v1_set_render_mode")
+pub fn cabi_set_render_mode(handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1, mode: u32) -> i32 {
+    let _ = handles
+    let _ = mode
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_reset")
+pub fn cabi_reset(audio_handle: u64) -> i32 {
+    let ak = std.hot.box_key<CompareAudio>()
+    match std.hot.try_box_ticket(audio_handle, ak) {
+        .Claimed(ticket) => {
+            let (lease, a) = std.hot.box_open(move ticket)
+            if a.plugin_idx == WORKLOAD_EQ4 {
+                a.eq_l.reset()
+                a.eq_r.reset()
+            } else if a.plugin_idx == WORKLOAD_COMP {
+                a.comp.reset()
+            } else if a.plugin_idx == WORKLOAD_CAB2048 {
+                a.conv.reset()
+            }
+            std.hot.box_restore(move lease, move a)
+            blood_dsp_cabi.abi.BLOOD_OK
+        }
+        .Invalid => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+        .Busy => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
+
+@export("blood_dsp_v1_unstrand_after_trap")
+pub fn cabi_unstrand_after_trap(audio_handle: u64) -> i32 {
+    match std.hot.try_box_put(audio_handle, audio_sentinel()) {
+        .None => blood_dsp_cabi.abi.BLOOD_OK
+        .Some(unused) => {
+            destroy_audio(move unused)
+            blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+        }
+    }
+}
+
+@export("blood_dsp_v1_param_get")
+pub fn cabi_param_get(shared_handle: u64, param_id: u32, out_val: std.ffi.MutPtr<f64>) -> i32 {
+    let _ = shared_handle
+    let _ = param_id
+    let _ = out_val
+    blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+}
+
+@export("blood_dsp_v1_param_set")
+pub fn cabi_param_set(shared_handle: u64, param_id: u32, plain: f64) -> i32 {
+    let _ = shared_handle
+    let _ = param_id
+    let _ = plain
+    blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+}
+
+@export("blood_dsp_v1_param_format")
+pub fn cabi_param_format(
+    shared_handle: u64,
+    param_id: u32,
+    value: f64,
+    buf: std.ffi.MutPtr<u8>,
+    cap: u32,
+) -> i32 {
+    let _ = shared_handle
+    let _ = param_id
+    let _ = value
+    let _ = buf
+    let _ = cap
+    blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+}
+
+@export("blood_dsp_v1_param_parse")
+pub fn cabi_param_parse(
+    shared_handle: u64,
+    param_id: u32,
+    text: std.ffi.CStr,
+    out_val: std.ffi.MutPtr<f64>,
+) -> i32 {
+    let _ = shared_handle
+    let _ = param_id
+    let _ = text
+    let _ = out_val
+    blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+}
+
+@export("blood_dsp_v1_state_serial")
+pub fn cabi_state_serial(shared_handle: u64) -> u32 {
+    let _ = shared_handle
+    0u32
+}
+
+@export("blood_dsp_v1_latency_samples")
+pub fn cabi_latency_samples(shared_handle: u64) -> u32 {
+    let sk = std.hot.box_key<CompareShared>()
+    match std.hot.try_box_ticket(shared_handle, sk) {
+        .Claimed(ticket) => {
+            let (lease, s) = std.hot.box_open(move ticket)
+            let v = s.latency_samples
+            std.hot.box_restore(move lease, move s)
+            v
+        }
+        .Invalid => 0u32
+        .Busy => 0u32
+    }
+}
+
+@export("blood_dsp_v1_tail_samples")
+pub fn cabi_tail_samples(shared_handle: u64) -> u32 {
+    let sk = std.hot.box_key<CompareShared>()
+    match std.hot.try_box_ticket(shared_handle, sk) {
+        .Claimed(ticket) => {
+            let (lease, s) = std.hot.box_open(move ticket)
+            let v = s.tail_samples
+            std.hot.box_restore(move lease, move s)
+            v
+        }
+        .Invalid => 0u32
+        .Busy => 0u32
+    }
+}
+
+@export("blood_dsp_v1_state_save")
+pub fn cabi_state_save(
+    shared_handle: u64,
+    stream: blood_dsp_cabi.abi.BloodStreamV1,
+    context: u32,
+) -> i32 {
+    let _ = shared_handle
+    let _ = stream
+    let _ = context
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_state_load")
+pub fn cabi_state_load(
+    handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1,
+    stream: blood_dsp_cabi.abi.BloodStreamV1,
+    context: u32,
+) -> i32 {
+    let _ = handles
+    let _ = stream
+    let _ = context
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_flush")
+pub fn cabi_flush(
+    handles: blood_dsp_cabi.abi.BloodInstanceHandlesV1,
+    is_active: u8,
+    in_events: Option<std.ffi.Ptr<blood_dsp_cabi.abi.BloodEventV1>>,
+    in_count: u32,
+) -> i32 {
+    let _ = handles
+    let _ = is_active
+    let _ = in_events
+    let _ = in_count
+    blood_dsp_cabi.abi.BLOOD_OK
+}
+
+@export("blood_dsp_v1_process")
+pub fn cabi_process(
+    audio_handle: u64,
+    proc: blood_dsp_cabi.abi.BloodProcessV1,
+) -> i32 {
+    let n = proc.frames_count.to_u64()
+    if n == 0u64 {
+        return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+    }
+    if proc.audio_input_count == 0u32 || proc.audio_output_count == 0u32 {
+        return blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+    }
+
+    let ak = std.hot.box_key<CompareAudio>()
+    match std.hot.try_box_ticket(audio_handle, ak) {
+        .Claimed(ticket) => {
+            let (lease, a) = std.hot.box_open(move ticket)
+            provide { std.Unsafe } {
+                if !std.ffi.Ptr.is_null(proc.audio_inputs) && !std.ffi.MutPtr.is_null(proc.audio_outputs) {
+                    let in_bus = std.ffi.Ptr.read_at(proc.audio_inputs, 0u64)
+                    let out_bus = std.ffi.MutPtr.read_at(proc.audio_outputs, 0u64)
+                    if in_bus.channel_count >= 2u32
+                        && out_bus.channel_count >= 2u32
+                        && !std.ffi.Ptr.is_null(in_bus.in_f32)
+                        && !std.ffi.Ptr.is_null(out_bus.out_f32)
+                    {
+                        let in_l = std.ffi.Ptr.read_at(in_bus.in_f32, 0u64).ptr
+                        let in_r = std.ffi.Ptr.read_at(in_bus.in_f32, 1u64).ptr
+                        let out_l = std.ffi.Ptr.read_at(out_bus.out_f32, 0u64).ptr
+                        let out_r = std.ffi.Ptr.read_at(out_bus.out_f32, 1u64).ptr
+
+                        if !std.ffi.Ptr.is_null(in_l)
+                            && !std.ffi.Ptr.is_null(in_r)
+                            && !std.ffi.MutPtr.is_null(out_l)
+                            && !std.ffi.MutPtr.is_null(out_r)
+                        {
+                            if a.plugin_idx == WORKLOAD_EQ4 {
+                                let i = 0u64
+                                while i < n {
+                                    let xl = std.ffi.Ptr.read_at(in_l, i).to_f64()
+                                    let xr = std.ffi.Ptr.read_at(in_r, i).to_f64()
+                                    let yl = a.eq_l.process(xl).to_f32()
+                                    let yr = a.eq_r.process(xr).to_f32()
+                                    std.ffi.MutPtr.write_at(out_l, i, yl)
+                                    std.ffi.MutPtr.write_at(out_r, i, yr)
+                                    i = i + 1u64
+                                }
+                            } else if a.plugin_idx == WORKLOAD_COMP {
+                                let i = 0u64
+                                while i < n {
+                                    let xl = std.ffi.Ptr.read_at(in_l, i).to_f64()
+                                    let xr = std.ffi.Ptr.read_at(in_r, i).to_f64()
+                                    let (yl, yr) = a.comp.process_stereo(xl, xr)
+                                    std.ffi.MutPtr.write_at(out_l, i, yl.to_f32())
+                                    std.ffi.MutPtr.write_at(out_r, i, yr.to_f32())
+                                    i = i + 1u64
+                                }
+                            } else if a.plugin_idx == WORKLOAD_CAB2048 {
+                                // Mono IR -> stereo output (convolve main channel 0, duplicate to L/R)
+                                let i = 0u64
+                                while i < n {
+                                    let x = std.ffi.Ptr.read_at(in_l, i)
+                                    let y = a.conv.process_sample(x, a.bank)
+                                    std.ffi.MutPtr.write_at(out_l, i, y)
+                                    std.ffi.MutPtr.write_at(out_r, i, y)
+                                    i = i + 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.hot.box_restore(move lease, move a)
+            blood_dsp_cabi.abi.BLOOD_PROC_CONTINUE
+        }
+        .Invalid => blood_dsp_cabi.abi.BLOOD_ERR_INVALID_ARG
+        .Busy => blood_dsp_cabi.abi.BLOOD_ERR_BUSY
+    }
+}
