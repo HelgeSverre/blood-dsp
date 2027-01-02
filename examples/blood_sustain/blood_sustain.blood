@@ -3,7 +3,17 @@ namespace blood_sustain
 // Blood Sustain: all-in-one zero-latency guitar amp, stompbox drive, 2,048-tap cabinet IR,
 // controlled headphone feedback sustain, and stereo studio space effect (`caps: []`).
 //
-// Seam between `blood_sustain.{params,presets,cabs,sustain,engine,ui}` and `blood-dsp gen-entry`.
+//   params.blood    the parameter list, its scales and its text
+//   presets.blood   the factory presets
+//   guitar.blood    volume, tone and pickup switch of the guitar
+//   sustain.blood   the held note
+//   engine.blood    the audio side: gate, wah, drive, boost, amp, cabinet, tremolo, chorus, reverb
+//   cabs.blood      the built-in cabinet responses
+//   mic.blood       the microphone in front of them
+//   echo.blood      the delay
+//   ui.blood        the panel
+//
+// This file is the seam between them and `blood-dsp gen-entry`.
 
 pub const PARAM_COUNT: u32      = blood_sustain.params.PARAM_COUNT
 pub const STATE_SCHEMA_VER: u32 = 1u32
@@ -49,7 +59,12 @@ pub fn parse_param_bytes(id: u32, raw: [u8]) -> Option<f64> {
 // Bits 35..41: sustain_midi (0..127)
 // Bit  42:     gate_closed (0/1)
 // Bits 43..45: active_cab (0..7)
-// Bits 46..55: cab_onset (0..1023)
+// Bits 46..57: audio clock in ms, for the tap button (0..4095)
+
+/// The clock in the telemetry word wraps after this many milliseconds.
+pub const CLOCK_SPAN: f64 = 4096.0
+/// Everything in the word but the clock, which moves with every block and is not on the panel.
+const SEEN_BITS: u64 = 70368744177663u64 // (1 << 46) - 1
 
 pub fn pack_telemetry(t: blood_sustain.ui.Telemetry) -> u64 {
     let in_b = std.f32.round(blood_dsp_core.math.clamp_f32(t.in_peak, 0.0f32, 1.0f32) * 255.0f32).to_u64()
@@ -61,7 +76,7 @@ pub fn pack_telemetry(t: blood_sustain.ui.Telemetry) -> u64 {
     let md_b = (t.sustain_midi & 127u32).to_u64()
     let gt_b = if t.gate_closed { 1u64 } else { 0u64 }
     let cb_b = (t.active_cab & 7u32).to_u64()
-    let on_b = (if t.cab_onset > 1023u32 { 1023u32 } else { t.cab_onset }).to_u64()
+    let on_b = (t.clock_ms & 4095u32).to_u64()
     (in_b & 255u64)
         | ((out_b & 255u64) << 8u64)
         | ((cl_b & 63u64) << 16u64)
@@ -85,7 +100,7 @@ pub fn unpack_telemetry(w: u64) -> blood_sustain.ui.Telemetry {
         sustain_midi: ((w >> 35u64) & 127u64).to_u32()
         gate_closed: ((w >> 42u64) & 1u64) != 0u64
         active_cab: ((w >> 43u64) & 7u64).to_u32()
-        cab_onset: ((w >> 46u64) & 1023u64).to_u32()
+        clock_ms: ((w >> 46u64) & 4095u64).to_u32()
     }
 }
 
@@ -99,6 +114,9 @@ pub linear struct BloodSustainShared {
     pub gate: blood_dsp_ui.frame.FrameGate
     pub state_rev: blood_dsp_params.state.StateRev
     pub rate: std.sync.Shared<std.sync.Atomic<u32>>
+    pub tail_samples: std.sync.Shared<std.sync.Atomic<u32>>
+    /// Frames the host has asked for: the tap button's clock while no audio runs.
+    pub frames: u64
     pub cab_worker: blood_dsp_core.rt_sync.AssetPipeWorker<blood_dsp_core.cabinet.CabinetBank>
     pub cab_key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>
     pub ui: Vec<blood_sustain.ui.BloodSustainUiState>
@@ -117,9 +135,12 @@ pub linear struct BloodSustainAudio {
     pub last_gen: u64
     pub status: blood_dsp_core.rt_status.RtStatusWriter
     pub rate: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub tail: Option<std.sync.Shared<std.sync.Atomic<u32>>>
     pub e: blood_sustain.engine.Engine
     pub peak_in: f32
     pub peak_out: f32
+    /// Audio time in ms, for the tap button.
+    pub clock: f64
 }
 
 priv fn build_builtin_curves(sr: f64) -> Vec<Vec<f32>> {
@@ -157,6 +178,7 @@ pub fn create_pair() -> (BloodSustainShared, BloodSustainAudio) {
     let st = std.sync.Shared.new(move store)
     let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
     let rate = std.sync.Shared.new(std.sync.Atomic.new(48000u32))
+    let tail = std.sync.Shared.new(std.sync.Atomic.new(0u32))
 
     let sh = BloodSustainShared {
         store: std.sync.Shared.share(st)
@@ -164,6 +186,8 @@ pub fn create_pair() -> (BloodSustainShared, BloodSustainAudio) {
         gate: blood_dsp_ui.frame.FrameGate.new()
         state_rev: blood_dsp_params.state.StateRev.new()
         rate: std.sync.Shared.share(rate)
+        tail_samples: std.sync.Shared.share(tail)
+        frames: 0u64
         cab_worker: move cab_worker
         cab_key
         ui: Vec.new<blood_sustain.ui.BloodSustainUiState>()
@@ -179,9 +203,11 @@ pub fn create_pair() -> (BloodSustainShared, BloodSustainAudio) {
         last_gen: 0u64
         status: move status_tx
         rate: .Some(move rate)
+        tail: .Some(move tail)
         e: move e
         peak_in: 0.0f32
         peak_out: 0.0f32
+        clock: 0.0
     }
     au.prepare(48000.0, 128u32)
     (move sh, move au)
@@ -193,22 +219,25 @@ pub fn BloodSustainAudio.empty_sentinel() -> BloodSustainAudio {
         last_gen: 0u64
         status: blood_dsp_core.rt_status.RtStatusWriter.detached()
         rate: .None
+        tail: .None
         e: blood_sustain.engine.Engine.hollow()
         peak_in: 0.0f32
         peak_out: 0.0f32
+        clock: 0.0
     }
 }
 
 pub fn BloodSustainShared.destroy(move s: BloodSustainShared) {
     let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
     let BloodSustainShared {
-        store, status, gate: _, state_rev: _, rate, cab_worker, cab_key: _,
+        store, status, gate: _, state_rev: _, rate, tail_samples, frames: _, cab_worker, cab_key: _,
         ui, want_dialog: _, has_custom_ir: _, custom_ir_name: _, custom_ir_wav,
         cab_curves, curves_sr: _,
     } = move s
     store.release()
     status.release()
     rate.release()
+    tail_samples.release()
     cab_worker.destroy_off_rt(cap, { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) })
     let _ = move ui
     let _ = move custom_ir_wav
@@ -217,9 +246,10 @@ pub fn BloodSustainShared.destroy(move s: BloodSustainShared) {
 
 pub fn BloodSustainAudio.destroy(move a: BloodSustainAudio) {
     let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
-    let BloodSustainAudio { store, last_gen: _, status, rate, e, peak_in: _, peak_out: _ } = move a
+    let BloodSustainAudio { store, last_gen: _, status, rate, tail, e, peak_in: _, peak_out: _, clock: _ } = move a
     match move store { .Some(s) => s.release(), .None => {} }
     match move rate { .Some(r) => r.release(), .None => {} }
+    match move tail { .Some(t) => t.release(), .None => {} }
     status.release()
     e.destroy_off_rt(cap)
 }
@@ -234,6 +264,15 @@ pub fn BloodSustainAudio.prepare(mut a: BloodSustainAudio, sample_rate: f64, _ma
         .Some(r) => { std.sync.Shared.with(r, { x => x.store(std.f64.round(a.e.sr).to_u32(), std.sync.Ordering.Relaxed) }) }
         .None => {}
     }
+    a.publish_tail()
+}
+
+priv fn BloodSustainAudio.publish_tail(a: BloodSustainAudio) {
+    let v = std.f64.round(a.e.tail_seconds() * a.e.sr).to_u32()
+    match a.tail {
+        .Some(t) => { std.sync.Shared.with(t, { x => x.store(v, std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
 }
 
 pub fn BloodSustainAudio.reset(mut a: BloodSustainAudio) {
@@ -244,6 +283,7 @@ pub fn BloodSustainAudio.reset(mut a: BloodSustainAudio) {
 
 pub fn BloodSustainAudio.set_param(mut a: BloodSustainAudio, id: u32, plain: f64) {
     a.e.set_param(id, plain)
+    a.publish_tail()
 }
 
 /// Zero added block latency (oversampler filter phase & IR onset are kept distinct from fixed delay).
@@ -265,6 +305,8 @@ pub fn BloodSustainAudio.process_stereo(mut a: BloodSustainAudio, in_l: f32, in_
     if pout > a.peak_out { a.peak_out = pout }
 
     if a.status.due(1u32) {
+        a.clock = a.clock + blood_dsp_core.rt_status.PUBLISH_PERIOD_FRAMES.to_f64() * 1000.0 / a.e.sr
+        while a.clock >= CLOCK_SPAN { a.clock = a.clock - CLOCK_SPAN }
         let tel = blood_sustain.ui.Telemetry {
             in_peak: a.peak_in
             out_peak: a.peak_out
@@ -275,7 +317,7 @@ pub fn BloodSustainAudio.process_stereo(mut a: BloodSustainAudio, in_l: f32, in_
             sustain_midi: a.e.sustain.last_midi_note
             gate_closed: a.e.gate_closed
             active_cab: a.e.cab.active_idx
-            cab_onset: a.e.cab.active_onset()
+            clock_ms: a.clock.to_u32()
         }
         a.status.publish(pack_telemetry(tel))
         a.peak_in = 0.0f32
@@ -333,6 +375,18 @@ pub fn decode_state_payload(mut s: BloodSustainShared, bytes: [u8]) -> bool {
         .None => return false
     }
     if !r.apply_params_chunk(tag_params(), s.store) { return false }
+    // A state from before a parameter existed means its default, not what is set now.
+    let saved = match r.find_chunk(tag_params()) {
+        .Some(chunk) => match blood_dsp_params.state.decode_params_and_blob(chunk) {
+            .Some(d) => d.param_count
+            .None => PARAM_COUNT
+        }
+        .None => PARAM_COUNT
+    }
+    while saved < PARAM_COUNT {
+        let _ = s.set_param_plain(saved, blood_sustain.params.spec_of(saved).default_plain, .StateRestore)
+        saved = saved + 1u32
+    }
     let restored_name = ""
     match r.find_chunk(tag_meta()) {
         .Some(meta) => {
