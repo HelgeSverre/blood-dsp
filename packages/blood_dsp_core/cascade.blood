@@ -196,6 +196,7 @@ pub fn SectionCascade.set_high_shelf(mut f: SectionCascade, order: u32, freq_hz:
 }
 
 /// Filters one sample through every active section.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn SectionCascade.process(mut f: SectionCascade, x: f64) -> f64 {
     let y = if f.has_first { f.first.process(x) } else { x }
     let i = 0u64
@@ -575,4 +576,592 @@ pub fn SlopeFilter.magnitude(f: SlopeFilter, freq_hz: f64) -> f64 {
 /// Magnitude in dB at `freq_hz`.
 pub fn SlopeFilter.magnitude_db(f: SlopeFilter, freq_hz: f64) -> f64 {
     blood_dsp_core.biquad.magnitude_to_db(f.magnitude(freq_hz))
+}
+
+// ============================================================================
+// Classical IIR prototypes: Chebyshev Type I, Chebyshev Type II, Elliptic/Cauer
+// ============================================================================
+
+/// Highest Elliptic / Cauer filter order supported by `SectionCascade` and the standalone designers.
+pub const MAX_ELLIPTIC_ORDER: u32 = 8u32
+
+priv fn sinh_f64(x: f64) -> f64 {
+    let ep = std.f64.exp(x)
+    0.5 * (ep - 1.0 / ep)
+}
+
+priv fn cosh_f64(x: f64) -> f64 {
+    let ep = std.f64.exp(x)
+    0.5 * (ep + 1.0 / ep)
+}
+
+priv fn asinh_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        std.f64.ln(x + std.f64.sqrt(x * x + 1.0))
+    } else {
+        -std.f64.ln(-x + std.f64.sqrt(x * x + 1.0))
+    }
+}
+
+priv fn asin_f64(x: f64) -> f64 {
+    let c = blood_dsp_core.math.clamp_f64(x, -1.0, 1.0)
+    std.f64.atan2(c, std.f64.sqrt(std.f64.max(0.0, 1.0 - c * c)))
+}
+
+priv fn atan_f64(x: f64) -> f64 {
+    std.f64.atan2(x, 1.0)
+}
+
+priv fn clamp_cheb1_ripple(ripple_db: f64) -> f64 {
+    if !(ripple_db == ripple_db) { return 0.5 }
+    blood_dsp_core.math.clamp_f64(ripple_db, 0.01, 6.0)
+}
+
+priv fn clamp_cheb2_stopband(stopband_db: f64) -> f64 {
+    if !(stopband_db == stopband_db) { return 40.0 }
+    blood_dsp_core.math.clamp_f64(stopband_db, 12.0, 100.0)
+}
+
+priv fn clamp_ellip_order(order: u32) -> u32 {
+    if order < 1u32 { return 1u32 }
+    if order > MAX_ELLIPTIC_ORDER { return MAX_ELLIPTIC_ORDER }
+    order
+}
+
+priv fn clamp_ellip_ripple(ripple_db: f64) -> f64 {
+    if !(ripple_db == ripple_db) { return 0.5 }
+    blood_dsp_core.math.clamp_f64(ripple_db, 0.05, 3.0)
+}
+
+priv fn clamp_ellip_stopband(stopband_db: f64) -> f64 {
+    if !(stopband_db == stopband_db) { return 40.0 }
+    blood_dsp_core.math.clamp_f64(stopband_db, 20.0, 90.0)
+}
+
+/// Arithmetic-geometric mean `AGM(a0, b0)` for positive `a0, b0`. Converges quadratically in ~8 steps.
+priv fn agm_f64(a0: f64, b0: f64) -> f64 {
+    let a = a0
+    let b = b0
+    let iter = 0u32
+    while iter < 32u32 {
+        let diff = std.f64.abs(a - b)
+        if diff <= 1.0e-15 * a { break }
+        let an = 0.5 * (a + b)
+        let bn = std.f64.sqrt(a * b)
+        a = an
+        b = bn
+        iter = iter + 1u32
+    }
+    0.5 * (a + b)
+}
+
+/// Complete elliptic integral of the first kind `K(k)` computed from complementary modulus `kp = sqrt(1 - k^2)`.
+priv fn ellipk_from_kp(kp: f64) -> f64 {
+    let c = blood_dsp_core.math.clamp_f64(kp, 1.0e-15, 1.0)
+    (0.5 * PI) / agm_f64(1.0, c)
+}
+
+/// Complete elliptic integral of the first kind `K(k)` via Gauss AGM (~8 iterations to f64 precision).
+/// Modulus `k` is clamped to `[0, 1 - 1e-15]`.
+pub fn complete_elliptic_k(k: f64) -> f64 {
+    let kc = blood_dsp_core.math.clamp_f64(std.f64.abs(if k == k { k } else { 0.0 }), 0.0, 1.0 - 1.0e-15)
+    let kp = std.f64.sqrt(std.f64.max(1.0e-30, 1.0 - kc * kc))
+    ellipk_from_kp(kp)
+}
+
+/// Incomplete elliptic integral of the first kind `F(phi, k)` via descending Landen / AGM recurrence,
+/// using the branch-cut-free angle increment `phi_{n+1} = 2*phi_n - atan2((a-b)sin(2phi_n), (a+b)+(a-b)cos(2phi_n))`.
+priv fn ellipf_from_kp(phi0: f64, kp: f64) -> f64 {
+    let a = 1.0
+    let b = blood_dsp_core.math.clamp_f64(kp, 1.0e-15, 1.0)
+    let phi = phi0
+    let pow2: f64 = 1.0
+    let iter = 0u32
+    while iter < 32u32 {
+        if std.f64.abs(a - b) <= 1.0e-15 * a { break }
+        let two_phi = 2.0 * phi
+        let d = a - b
+        let s = a + b
+        let alpha = std.f64.atan2(d * std.f64.sin(two_phi), s + d * std.f64.cos(two_phi))
+        phi = two_phi - alpha
+        let an = 0.5 * s
+        let bn = std.f64.sqrt(a * b)
+        a = an
+        b = bn
+        pow2 = pow2 * 2.0
+        iter = iter + 1u32
+    }
+    phi / (pow2 * a)
+}
+
+/// Real Jacobi elliptic functions `(sn, cn, dn)` evaluated at `u = u_norm * K(k)` using Gauss AGM
+/// with both `k` and complementary modulus `kp = sqrt(1 - k^2)` supplied to avoid cancellation near `k = 1`.
+priv fn ellipj_norm(u_norm: f64, k: f64, kp: f64) -> (f64, f64, f64) {
+    let a: [f64; 24] = [0.0; 24]
+    let c: [f64; 24] = [0.0; 24]
+    a[0] = 1.0
+    c[0] = k
+    let b = kp
+    let m = 0u64
+    let pow2: f64 = 1.0
+    while m < 23u64 {
+        if std.f64.abs(c[m]) <= 1.0e-15 * a[m] { break }
+        let an = 0.5 * (a[m] + b)
+        let bn = std.f64.sqrt(a[m] * b)
+        let cn = 0.5 * (a[m] - b)
+        m = m + 1u64
+        a[m] = an
+        c[m] = cn
+        b = bn
+        pow2 = pow2 * 2.0
+    }
+    let phi = pow2 * u_norm * (0.5 * PI)
+    let n = m
+    while n > 0u64 {
+        let ratio = (c[n] / a[n]) * std.f64.sin(phi)
+        phi = 0.5 * (phi + asin_f64(ratio))
+        n = n - 1u64
+    }
+    let sn = std.f64.sin(phi)
+    let cn = std.f64.cos(phi)
+    let dn = std.f64.sqrt(kp * kp + k * k * cn * cn)
+    (sn, cn, dn)
+}
+
+/// Real Jacobi elliptic functions `(sn(u, k), cn(u, k), dn(u, k))` computed via Gauss AGM.
+pub fn jacobi_elliptic(u: f64, k: f64) -> (f64, f64, f64) {
+    let kc = blood_dsp_core.math.clamp_f64(std.f64.abs(if k == k { k } else { 0.0 }), 0.0, 1.0 - 1.0e-15)
+    let kp = std.f64.sqrt(std.f64.max(1.0e-30, 1.0 - kc * kc))
+    let kk = ellipk_from_kp(kp)
+    let u_clean = if u == u { u } else { 0.0 }
+    ellipj_norm(u_clean / kk, kc, kp)
+}
+
+/// Evaluates Jacobi theta series ratios `(k, k')` from elliptic nome `q <= exp(-pi) ~ 0.043214`.
+/// Converges to full IEEE-754 f64 precision in 5 terms with zero cancellation.
+priv fn moduli_from_small_nome(q: f64) -> (f64, f64) {
+    let t2 = 0.0
+    let t3 = 1.0
+    let t4 = 1.0
+    let q_n2 = q
+    let sign = -1.0
+    let n = 1u32
+    while n <= 8u32 {
+        let term = 2.0 * q_n2
+        t3 = t3 + term
+        t4 = t4 + sign * term
+        if term < 1.0e-17 { break }
+        // Advance q^(n^2) -> q^((n+1)^2) = q^(n^2) * q^(2n+1)
+        let n_next = n + 1u32
+        q_n2 = std.f64.pow(q, (n_next * n_next).to_f64())
+        sign = -sign
+        n = n + 1u32
+    }
+    let m = 0u32
+    while m <= 8u32 {
+        let p = (m * (m + 1u32)).to_f64()
+        let term = std.f64.pow(q, p)
+        t2 = t2 + term
+        if term < 1.0e-17 { break }
+        m = m + 1u32
+    }
+    t2 = 2.0 * std.f64.pow(q, 0.25) * t2
+    let r2 = t2 / t3
+    let r4 = t4 / t3
+    (r2 * r2, r4 * r4)
+}
+
+/// Solves the elliptic degree equation `K(k)/K'(k) = N * K(k1)/K'(k1)` for both `(k, k')`
+/// using the smaller of the nome `q` and complementary nome `q'` (`<= exp(-pi)`).
+priv fn elliptic_selectivity(order: u32, k1: f64, k1p: f64) -> (f64, f64) {
+    let k_k1 = ellipk_from_kp(k1p)
+    let k_k1p = ellipk_from_kp(k1)
+    let ratio = order.to_f64() * k_k1 / k_k1p // = K(k) / K'(k)
+    if ratio <= 1.0 {
+        let q = std.f64.exp(-PI / ratio)
+        moduli_from_small_nome(q)
+    } else {
+        // Complementary nome q' = exp(-pi * K(k) / K'(k)) swaps k <-> k'.
+        let qp = std.f64.exp(-PI * ratio)
+        let (kp, k) = moduli_from_small_nome(qp)
+        (k, kp)
+    }
+}
+
+/// Stack-allocated filter section cascade (optional first-order section + up to 8 biquad sections).
+/// Returned by standalone Chebyshev I / II and Elliptic designers with zero heap allocations.
+@derive(Copy, Eq)
+pub struct CascadeSections {
+    pub sections: [blood_dsp_core.biquad.BiquadCoeffs; 8]
+    pub section_count: u64
+    pub first: blood_dsp_core.biquad.FirstOrderCoeffs
+    pub has_first: bool
+}
+
+/// Pass-through section design (`H(z) = 1`).
+pub fn CascadeSections.identity() -> CascadeSections {
+    CascadeSections {
+        sections: [blood_dsp_core.biquad.BiquadCoeffs.identity(); 8]
+        section_count: 0u64
+        first: blood_dsp_core.biquad.FirstOrderCoeffs.identity()
+        has_first: false
+    }
+}
+
+/// Packs all active sections (including any odd first-order section promoted to `b2 = 0, a2 = 0`)
+/// into a flat `[BiquadCoeffs; 8]` array plus section count (`0..=8`).
+/// Suitable for loading directly into `blood_dsp_core.eq.SlidingSvfChain`.
+pub fn CascadeSections.to_biquads(d: CascadeSections) -> ([blood_dsp_core.biquad.BiquadCoeffs; 8], u64) {
+    let out: [blood_dsp_core.biquad.BiquadCoeffs; 8] = [blood_dsp_core.biquad.BiquadCoeffs.identity(); 8]
+    let n = 0u64
+    if d.has_first && n < 8u64 {
+        out[n] = blood_dsp_core.biquad.BiquadCoeffs {
+            b0: d.first.b0, b1: d.first.b1, b2: 0.0, a1: d.first.a1, a2: 0.0
+        }
+        n = n + 1u64
+    }
+    let i = 0u64
+    while i < d.section_count && n < 8u64 {
+        out[n] = d.sections[i]
+        n = n + 1u64
+        i = i + 1u64
+    }
+    (out, n)
+}
+
+/// True when every active section in the design is strictly stable.
+pub fn CascadeSections.is_stable(d: CascadeSections) -> bool {
+    if d.has_first && !d.first.is_stable() { return false }
+    let i = 0u64
+    while i < d.section_count {
+        if !d.sections[i].is_stable() { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Linear magnitude of the full section design at `freq_hz`.
+pub fn CascadeSections.magnitude(d: CascadeSections, freq_hz: f64, sample_rate: f64) -> f64 {
+    let m = if d.has_first { d.first.magnitude(freq_hz, sample_rate) } else { 1.0 }
+    let i = 0u64
+    while i < d.section_count {
+        m = m * d.sections[i].magnitude(freq_hz, sample_rate)
+        i = i + 1u64
+    }
+    m
+}
+
+/// Magnitude in dB of the full section design at `freq_hz`.
+pub fn CascadeSections.magnitude_db(d: CascadeSections, freq_hz: f64, sample_rate: f64) -> f64 {
+    blood_dsp_core.biquad.magnitude_to_db(d.magnitude(freq_hz, sample_rate))
+}
+
+priv fn bilinear_sec2(
+    sr: f64, fc: f64, n0: f64, n1: f64, n2: f64, d0: f64, d1: f64, d2: f64, high: bool,
+) -> blood_dsp_core.biquad.BiquadCoeffs {
+    if high {
+        // Low-pass to high-pass analog transform `s -> 1/s` reverses polynomial coefficients.
+        blood_dsp_core.biquad.BiquadCoeffs.bilinear(sr, fc, n2, n1, n0, d2, d1, d0)
+    } else {
+        blood_dsp_core.biquad.BiquadCoeffs.bilinear(sr, fc, n0, n1, n2, d0, d1, d2)
+    }
+}
+
+priv fn bilinear_sec1(
+    sr: f64, fc: f64, n0: f64, n1: f64, d0: f64, d1: f64, high: bool,
+) -> blood_dsp_core.biquad.FirstOrderCoeffs {
+    if high {
+        blood_dsp_core.biquad.FirstOrderCoeffs.bilinear(sr, fc, n1, n0, d1, d0)
+    } else {
+        blood_dsp_core.biquad.FirstOrderCoeffs.bilinear(sr, fc, n0, n1, d0, d1)
+    }
+}
+
+// ---- Chebyshev Type I ------------------------------------------------------
+
+priv fn design_chebyshev1(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64, high: bool,
+) -> CascadeSections {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let n = clamp_order(order)
+    let rp = clamp_cheb1_ripple(ripple_db)
+    let eps2 = std.f64.pow(10.0, rp / 10.0) - 1.0
+    let eps = std.f64.sqrt(eps2)
+    let v0 = asinh_f64(1.0 / eps) / n.to_f64()
+    let sh = sinh_f64(v0)
+    let ch = cosh_f64(v0)
+
+    let d = CascadeSections.identity()
+    let count = section_count(n)
+    let odd = (n % 2u32) == 1u32
+    d.section_count = count
+    d.has_first = odd
+
+    if odd {
+        // Real pole at s = -sh -> H1(s) = sh / (s + sh)
+        d.first = bilinear_sec1(sr, cutoff_hz, sh, 0.0, sh, 1.0, high)
+    }
+
+    // Even orders have |H(0)| = 1/sqrt(1 + eps^2) so peak passband gain is exactly 0 dB.
+    let even_gain = if odd { 1.0 } else { 1.0 / std.f64.sqrt(1.0 + eps2) }
+    let i = 0u64
+    while i < count {
+        // Order sections from lowest Q to highest Q (m = count down to 1).
+        let m = count - i
+        let theta = (2u64 * m - 1u64).to_f64() * PI / (2.0 * n.to_f64())
+        let sigma = sh * std.f64.sin(theta)
+        let omega = ch * std.f64.cos(theta)
+        let w0_sq = sigma * sigma + omega * omega
+        let g = if i == 0u64 { even_gain } else { 1.0 }
+        d.sections[i] = bilinear_sec2(sr, cutoff_hz, g * w0_sq, 0.0, 0.0, w0_sq, 2.0 * sigma, 1.0, high)
+        i = i + 1u64
+    }
+    d
+}
+
+/// Designs a Chebyshev Type I low-pass cascade of `order` 1..16 with equiripple passband ripple
+/// `ripple_db` (clamped to `0.01 .. 6.0` dB) and passband edge at `cutoff_hz` (`-ripple_db` dB).
+/// Peak passband gain is normalized to exact 0 dB (even orders compensate `-ripple_db` at DC).
+pub fn design_chebyshev1_lowpass(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64,
+) -> CascadeSections {
+    design_chebyshev1(sample_rate, order, cutoff_hz, ripple_db, false)
+}
+
+/// Designs a Chebyshev Type I high-pass cascade (`s -> 1/s` analog transform of `design_chebyshev1_lowpass`).
+/// Peak passband gain is normalized to exact 0 dB (even orders compensate `-ripple_db` at Nyquist).
+pub fn design_chebyshev1_highpass(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64,
+) -> CascadeSections {
+    design_chebyshev1(sample_rate, order, cutoff_hz, ripple_db, true)
+}
+
+// ---- Chebyshev Type II (Inverse Chebyshev) ---------------------------------
+
+priv fn design_chebyshev2(
+    sample_rate: f64, order: u32, cutoff_hz: f64, stopband_db: f64, high: bool,
+) -> CascadeSections {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let n = clamp_order(order)
+    let rs = clamp_cheb2_stopband(stopband_db)
+    let g_stop = std.f64.sqrt(std.f64.pow(10.0, rs / 10.0) - 1.0)
+    let v0 = asinh_f64(g_stop) / n.to_f64()
+    let sh = sinh_f64(v0)
+    let ch = cosh_f64(v0)
+
+    let d = CascadeSections.identity()
+    let count = section_count(n)
+    let odd = (n % 2u32) == 1u32
+    d.section_count = count
+    d.has_first = odd
+
+    if odd {
+        // Real pole at s = -1/sh -> H1(s) = (1/sh) / (s + 1/sh)
+        let sigma_r = 1.0 / sh
+        d.first = bilinear_sec1(sr, cutoff_hz, sigma_r, 0.0, sigma_r, 1.0, high)
+    }
+
+    let i = 0u64
+    while i < count {
+        // Order sections from lowest pole Q to highest pole Q.
+        let m = count - i
+        let u = (2u64 * m - 1u64).to_f64() * PI / (2.0 * n.to_f64())
+        let su = std.f64.sin(u)
+        let cu = std.f64.cos(u)
+        let a = sh * su
+        let b = ch * cu
+        let den = a * a + b * b
+        let sigma = a / den
+        let wp_sq = 1.0 / den
+        // Purely imaginary transmission zeros at s = +-j / cos(u), mapping onto the unit circle.
+        let inv_wz_sq = cu * cu
+        // Unity DC gain section: (wp_sq / wz_sq) * (s^2 + wz_sq) / (s^2 + 2*sigma*s + wp_sq)
+        d.sections[i] = bilinear_sec2(sr, cutoff_hz, wp_sq, 0.0, wp_sq * inv_wz_sq, wp_sq, 2.0 * sigma, 1.0, high)
+        i = i + 1u64
+    }
+    d
+}
+
+/// Designs a Chebyshev Type II (Inverse Chebyshev) low-pass cascade of `order` 1..16 with a
+/// monotonically flat passband (0 dB at DC) and equiripple stopband attenuation `stopband_db`
+/// (clamped to `12 .. 100` dB) starting at stopband edge `cutoff_hz`, with transmission zeros on the unit circle.
+pub fn design_chebyshev2_lowpass(
+    sample_rate: f64, order: u32, cutoff_hz: f64, stopband_db: f64,
+) -> CascadeSections {
+    design_chebyshev2(sample_rate, order, cutoff_hz, stopband_db, false)
+}
+
+/// Designs a Chebyshev Type II high-pass cascade: monotonically flat passband (0 dB at Nyquist)
+/// and equiripple stopband attenuation `>= stopband_db` for `0 .. cutoff_hz`.
+pub fn design_chebyshev2_highpass(
+    sample_rate: f64, order: u32, cutoff_hz: f64, stopband_db: f64,
+) -> CascadeSections {
+    design_chebyshev2(sample_rate, order, cutoff_hz, stopband_db, true)
+}
+
+// ---- Elliptic / Cauer ------------------------------------------------------
+
+priv fn design_elliptic(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64, stopband_db: f64, high: bool,
+) -> CascadeSections {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let n = clamp_ellip_order(order)
+    let rp = clamp_ellip_ripple(ripple_db)
+    let rs = clamp_ellip_stopband(stopband_db)
+
+    let eps_p2 = std.f64.pow(10.0, rp / 10.0) - 1.0
+    let eps_p = std.f64.sqrt(eps_p2)
+    let eps_s = std.f64.sqrt(std.f64.pow(10.0, rs / 10.0) - 1.0)
+    let k1 = eps_p / eps_s
+    let k1p = std.f64.sqrt(std.f64.max(1.0e-30, 1.0 - k1 * k1))
+    let (k, kp) = elliptic_selectivity(n, k1, k1p)
+
+    // Solve sc(w1, k1') = 1/eps_p -> w1 = F(atan(1/eps_p), k1'), normalized to B = (w1/K(k1')) * K(k').
+    let phi = atan_f64(1.0 / eps_p)
+    let w1 = ellipf_from_kp(phi, k1)
+    let k_k1p = ellipk_from_kp(k1)
+    let b_norm = w1 / k_k1p
+    let (s1, c1, d1) = ellipj_norm(b_norm, kp, k)
+
+    let d = CascadeSections.identity()
+    let count = (n / 2u32).to_u64()
+    let odd = (n % 2u32) == 1u32
+    d.section_count = count
+    d.has_first = odd
+
+    if odd {
+        // Real pole at s_r = -sc(B, k') = -s1 / c1
+        let sigma_r = s1 / c1
+        d.first = bilinear_sec1(sr, cutoff_hz, sigma_r, 0.0, sigma_r, 1.0, high)
+    }
+
+    let even_gain = if odd { 1.0 } else { 1.0 / std.f64.sqrt(1.0 + eps_p2) }
+    let i = 0u64
+    while i < count {
+        // Order sections from lowest Q to highest Q (m = count down to 1).
+        let m = count - i
+        let u_m = (2u64 * m - 1u64).to_f64() / n.to_f64()
+        let x_norm = 1.0 - u_m
+        let (sx, cx, dx) = ellipj_norm(x_norm, k, kp)
+
+        // Complex pole s_p = (-cx*dx*s1*c1 + j*sx*d1) / (c1^2 + k^2*sx^2*s1^2)
+        let denom = c1 * c1 + (k * sx * s1) * (k * sx * s1)
+        let sigma = (cx * dx * s1 * c1) / denom
+        let omega = (sx * d1) / denom
+        let wp_sq = sigma * sigma + omega * omega
+
+        // Finite stopband transmission zero on imaginary axis: wz = 1 / (k * cd(u_m * K, k)) = 1 / (k * sx)
+        let inv_wz_sq = (k * sx) * (k * sx)
+        let g = if i == 0u64 { even_gain } else { 1.0 }
+        d.sections[i] = bilinear_sec2(
+            sr, cutoff_hz,
+            g * wp_sq, 0.0, g * wp_sq * inv_wz_sq,
+            wp_sq, 2.0 * sigma, 1.0,
+            high,
+        )
+        i = i + 1u64
+    }
+    d
+}
+
+/// Designs an Elliptic (Cauer) low-pass cascade of `order` 1..8 with equiripple passband ripple
+/// `ripple_db` (`0.05 .. 3.0` dB) up to `cutoff_hz` and equiripple stopband attenuation `stopband_db`
+/// (`20 .. 90` dB), placing exact AGM-computed poles and finite stopband transmission zeros.
+pub fn design_elliptic_lowpass(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64, stopband_db: f64,
+) -> CascadeSections {
+    design_elliptic(sample_rate, order, cutoff_hz, ripple_db, stopband_db, false)
+}
+
+/// Designs an Elliptic (Cauer) high-pass cascade (`s -> 1/s` analog transform of `design_elliptic_lowpass`).
+pub fn design_elliptic_highpass(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64, stopband_db: f64,
+) -> CascadeSections {
+    design_elliptic(sample_rate, order, cutoff_hz, ripple_db, stopband_db, true)
+}
+
+/// Returns the exact bilinear-warped digital stopband edge frequency (in Hz) where an elliptic
+/// filter of the given parameters first reaches `-stopband_db` dB.
+pub fn elliptic_stopband_hz(
+    sample_rate: f64, order: u32, cutoff_hz: f64, ripple_db: f64, stopband_db: f64, highpass: bool,
+) -> f64 {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let fc = blood_dsp_core.biquad.clamp_design_hz(cutoff_hz, sr)
+    let n = clamp_ellip_order(order)
+    let rp = clamp_ellip_ripple(ripple_db)
+    let rs = clamp_ellip_stopband(stopband_db)
+    let eps_p = std.f64.sqrt(std.f64.pow(10.0, rp / 10.0) - 1.0)
+    let eps_s = std.f64.sqrt(std.f64.pow(10.0, rs / 10.0) - 1.0)
+    let k1 = eps_p / eps_s
+    let k1p = std.f64.sqrt(std.f64.max(1.0e-30, 1.0 - k1 * k1))
+    let (k, _) = elliptic_selectivity(n, k1, k1p)
+    let wc = std.f64.tan(PI * fc / sr)
+    let ws = if highpass { wc * k } else { wc / k }
+    (sr / PI) * atan_f64(ws)
+}
+
+// ---- SectionCascade setters for Chebyshev I, Chebyshev II, Elliptic --------
+
+/// Loads a `CascadeSections` design into `SectionCascade`, clearing any newly activated sections
+/// while preserving state on sections that remain active.
+pub fn SectionCascade.apply_sections(mut f: SectionCascade, d: CascadeSections) {
+    let i = f.section_count
+    while i < d.section_count {
+        f.sections[i].reset()
+        i = i + 1u64
+    }
+    f.section_count = d.section_count
+    if d.has_first && !f.has_first { f.first.reset() }
+    f.has_first = d.has_first
+    f.first.set_coeffs(d.first)
+    let j = 0u64
+    while j < d.section_count {
+        f.sections[j].set_coeffs(d.sections[j])
+        j = j + 1u64
+    }
+}
+
+/// Chebyshev Type I low-pass of `order` 1..16 with passband ripple `ripple_db` (`0.01 .. 6.0` dB)
+/// and passband edge at `cutoff_hz`. Peak passband gain is normalized to exact 0 dB.
+pub fn SectionCascade.set_chebyshev1_lowpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, ripple_db: f64,
+) {
+    f.apply_sections(design_chebyshev1_lowpass(f.sample_rate, order, cutoff_hz, ripple_db))
+}
+
+/// Chebyshev Type I high-pass of `order` 1..16; parameters as in `set_chebyshev1_lowpass`.
+pub fn SectionCascade.set_chebyshev1_highpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, ripple_db: f64,
+) {
+    f.apply_sections(design_chebyshev1_highpass(f.sample_rate, order, cutoff_hz, ripple_db))
+}
+
+/// Chebyshev Type II (Inverse Chebyshev) low-pass of `order` 1..16 with monotonically flat passband
+/// and equiripple stopband attenuation `stopband_db` (`12 .. 100` dB) from stopband edge `cutoff_hz`.
+pub fn SectionCascade.set_chebyshev2_lowpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, stopband_db: f64,
+) {
+    f.apply_sections(design_chebyshev2_lowpass(f.sample_rate, order, cutoff_hz, stopband_db))
+}
+
+/// Chebyshev Type II high-pass of `order` 1..16; parameters as in `set_chebyshev2_lowpass`.
+pub fn SectionCascade.set_chebyshev2_highpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, stopband_db: f64,
+) {
+    f.apply_sections(design_chebyshev2_highpass(f.sample_rate, order, cutoff_hz, stopband_db))
+}
+
+/// Elliptic (Cauer) low-pass of `order` 1..8 with passband ripple `ripple_db` (`0.05 .. 3.0` dB)
+/// up to `cutoff_hz` and stopband attenuation `stopband_db` (`20 .. 90` dB).
+pub fn SectionCascade.set_elliptic_lowpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, ripple_db: f64, stopband_db: f64,
+) {
+    f.apply_sections(design_elliptic_lowpass(f.sample_rate, order, cutoff_hz, ripple_db, stopband_db))
+}
+
+/// Elliptic (Cauer) high-pass of `order` 1..8; parameters as in `set_elliptic_lowpass`.
+pub fn SectionCascade.set_elliptic_highpass(
+    mut f: SectionCascade, order: u32, cutoff_hz: f64, ripple_db: f64, stopband_db: f64,
+) {
+    f.apply_sections(design_elliptic_highpass(f.sample_rate, order, cutoff_hz, ripple_db, stopband_db))
 }

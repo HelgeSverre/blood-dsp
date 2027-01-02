@@ -1,0 +1,1515 @@
+namespace blood_dsp_core.eq
+
+// Advanced EQ & Crossover Toolkit (pure Blood `caps: []`, zero RT heap allocations):
+//   1. Linear-Phase Symmetric Type I FIR Kernel Designers (`Hann`, `Hamming`, `BlackmanHarris`,
+//      `Kaiser`; windowed-sinc LP/HP/BP & frequency-sampled `RealFftF64` arbitrary-curve EQ)
+//   2. `linear struct LinearPhaseKernel` + `ReaperCap` reclamation + SIMD `f32x4` `LinearPhaseFir`,
+//      hop-crossfaded `AssetPipe` `LinearPhaseEq`, and exact complementary `LinearPhaseCrossover`
+//   3. `SlidingSvfChain` — modulation-safe stereo cascade of up to 8 `Svf64` sections with
+//      per-sample linear coefficient sliding (`aim` / `slide` / `land`) from arbitrary `BiquadCoeffs`
+//   4. `DynamicEqBand` — stereo dynamic Bell / LowShelf / HighShelf band with internal or external
+//      sidechain, bandpass/shelf detector (with solo-listen + level telemetry), cut & boost range,
+//      smooth `SlidingSvfChain` execution, and exact live magnitude curve helper.
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+
+/// Maximum supported Type I odd tap count for direct SIMD linear-phase FIR kernels.
+pub const FIR_MAX_TAPS: u64 = 513u64
+/// Padded tap buffer length (multiple of 8 for branchless 2x `f32x4` unrolled SIMD loops).
+pub const FIR_PADDED_TAPS: u64 = 520u64
+/// Power-of-two ring length for mirrored stereo FIR delay lines (`>= FIR_PADDED_TAPS`).
+pub const FIR_RING_LEN: u64 = 1024u64
+priv const FIR_RING_MASK: u64 = 1023u64
+/// Hop boundary and raised-cosine crossfade length (samples) for live `LinearPhaseEq` swaps.
+pub const EQ_SWAP_HOP: u64 = 64u64
+/// Maximum number of second-order SVF sections in `SlidingSvfChain`.
+pub const SLIDING_SVF_MAX_SECTIONS: u64 = 8u64
+/// Control block interval (samples) for `DynamicEqBand` coefficient updates.
+pub const DYN_EQ_CONTROL_BLOCK: u64 = 16u64
+
+priv fn sanitize_f32(x: f32) -> f32 {
+    if (x - x) != 0.0f32 {
+        0.0f32
+    } else {
+        blood_dsp_core.math.flush_denormal_f32(x)
+    }
+}
+
+priv fn sanitize_f64(x: f64) -> f64 {
+    if (x - x) != 0.0 {
+        0.0
+    } else {
+        blood_dsp_core.math.flush_denormal_f64(x)
+    }
+}
+
+priv fn hsum4(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+/// Clamps tap count to an odd Type I length in `1 ..= FIR_MAX_TAPS` (513).
+pub fn sanitize_odd_taps(num_taps: u64) -> u64 {
+    if num_taps <= 1u64 { return 1u64 }
+    let n = if num_taps > FIR_MAX_TAPS { FIR_MAX_TAPS } else { num_taps }
+    if (n & 1u64) == 0u64 {
+        if n < FIR_MAX_TAPS { n + 1u64 } else { n - 1u64 }
+    } else {
+        n
+    }
+}
+
+// ============================================================================
+// 1. FIR Window Functions & Off-Thread Symmetric Type I Kernel Designers
+// ============================================================================
+
+/// Symmetric window family for Type I linear-phase FIR design.
+@derive(Copy, Eq)
+pub enum FirWindow {
+    Hann
+    Hamming
+    BlackmanHarris
+    Kaiser
+}
+
+/// Modified Bessel function of the first kind, order zero `I_0(x)`, accurate to f64 precision on `[0, 20]`.
+priv fn bessel_i0(x: f64) -> f64 {
+    let half = 0.5 * std.f64.abs(x)
+    let half2 = half * half
+    let sum = 1.0
+    let term = 1.0
+    let k = 1u32
+    while k <= 64u32 {
+        let kf = k.to_f64()
+        term = term * half2 / (kf * kf)
+        sum = sum + term
+        if term <= 1.0e-16 * sum { break }
+        k = k + 1u32
+    }
+    sum
+}
+
+/// Evaluates symmetric window value at index `k` (`0 .. n-1`) for odd length `n = 2*m + 1`.
+priv fn eval_window(k: u64, n: u64, win: FirWindow, beta: f64) -> f64 {
+    if n <= 1u64 { return 1.0 }
+    let nm1 = (n - 1u64).to_f64()
+    let theta = TAU * k.to_f64() / nm1
+    match win {
+        .Hann => 0.5 - 0.5 * std.f64.cos(theta)
+        .Hamming => 0.54 - 0.46 * std.f64.cos(theta)
+        .BlackmanHarris => {
+            0.35875
+                - 0.48829 * std.f64.cos(theta)
+                + 0.14128 * std.f64.cos(2.0 * theta)
+                - 0.01168 * std.f64.cos(3.0 * theta)
+        }
+        .Kaiser => {
+            let b = if beta == beta { blood_dsp_core.math.clamp_f64(beta, 0.0, 20.0) } else { 6.0 }
+            let half = 0.5 * nm1
+            let t = (k.to_f64() - half) / half
+            let rad = std.f64.max(0.0, 1.0 - t * t)
+            let denom = bessel_i0(b)
+            if denom > 0.0 { bessel_i0(b * std.f64.sqrt(rad)) / denom } else { 1.0 }
+        }
+    }
+}
+
+/// Linear heap-owned symmetric linear-phase FIR kernel (built off-thread, reclaimed via `ReaperCap`).
+/// Taps `0..num_taps` hold the exact odd-length Type I impulse response; `num_taps..FIR_PADDED_TAPS`
+/// are zero-padded for branchless SIMD convolution.
+pub linear struct LinearPhaseKernel {
+    pub taps: Vec<f32>
+    pub num_taps: u64
+    pub group_delay_samples: u32
+}
+
+/// Zero-allocation empty placeholder kernel (outputs silence; used to seed `AssetPipe` slots).
+pub fn LinearPhaseKernel.empty() -> LinearPhaseKernel {
+    LinearPhaseKernel {
+        taps: Vec.new<f32>()
+        num_taps: 0u64
+        group_delay_samples: 0u32
+    }
+}
+
+/// Identity impulse kernel of odd length `num_taps` (`h[(N-1)/2] = 1.0`, exact delay `(N-1)/2`).
+pub fn LinearPhaseKernel.identity(num_taps: u64) -> LinearPhaseKernel {
+    let n = sanitize_odd_taps(num_taps)
+    let m = (n - 1u64) / 2u64
+    let taps = Vec.filled<f32>(FIR_PADDED_TAPS, 0.0f32)
+    taps[m] = 1.0f32
+    LinearPhaseKernel {
+        taps: move taps
+        num_taps: n
+        group_delay_samples: m.to_u32()
+    }
+}
+
+/// Non-RT destructor sealed behind `ReaperCap`.
+pub fn reclaim_linear_phase_kernel(
+    move k: LinearPhaseKernel,
+    _cap: blood_dsp_core.rt_sync.ReaperCap,
+) {
+    let LinearPhaseKernel { taps, num_taps: _, group_delay_samples: _ } = move k
+    let _ = move taps
+}
+
+/// Typed `std.hot.BoxKey` for `AssetPipe<LinearPhaseKernel>`.
+pub fn linear_phase_kernel_key() -> std.hot.BoxKey<LinearPhaseKernel> {
+    std.hot.box_key<LinearPhaseKernel>()
+}
+
+/// Evaluates the exact real zero-phase amplitude response of a symmetric Type I tap vector at `freq_hz`.
+priv fn eval_taps_magnitude_slice(taps: [f32], num_taps: u64, freq_hz: f64, sample_rate: f64) -> f64 {
+    if num_taps == 0u64 || taps.len() < num_taps { return 0.0 }
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let f = blood_dsp_core.math.clamp_f64(freq_hz, 0.0, 0.5 * sr)
+    let w = TAU * f / sr
+    let m = (num_taps - 1u64) / 2u64
+    let acc = taps[m].to_f64()
+    let d = 1u64
+    while d <= m {
+        acc = acc + 2.0 * taps[m - d].to_f64() * std.f64.cos(w * d.to_f64())
+        d = d + 1u64
+    }
+    std.f64.abs(acc)
+}
+
+/// Exact linear magnitude `|H(e^{jw})|` of a `LinearPhaseKernel` at `freq_hz`.
+pub fn LinearPhaseKernel.magnitude(k: LinearPhaseKernel, freq_hz: f64, sample_rate: f64) -> f64 {
+    eval_taps_magnitude_slice(k.taps.view_of(), k.num_taps, freq_hz, sample_rate)
+}
+
+/// Exact magnitude in dB of a `LinearPhaseKernel` at `freq_hz`.
+pub fn LinearPhaseKernel.magnitude_db(k: LinearPhaseKernel, freq_hz: f64, sample_rate: f64) -> f64 {
+    blood_dsp_core.biquad.magnitude_to_db(k.magnitude(freq_hz, sample_rate))
+}
+
+/// Writes an odd-length unity-DC windowed-sinc lowpass kernel in-place into `out` (`len >= FIR_PADDED_TAPS`).
+priv fn fill_sinc_lowpass_taps(
+    mut out: [f32], num_taps: u64, cutoff_hz: f64, sample_rate: f64, win: FirWindow, beta: f64,
+) -> (u64, u32) {
+    let n = sanitize_odd_taps(num_taps)
+    let m = (n - 1u64) / 2u64
+    let z = 0u64
+    while z < out.len() {
+        out[z] = 0.0f32
+        z = z + 1u64
+    }
+    if n == 1u64 {
+        out[0] = 1.0f32
+        return (1u64, 0u32)
+    }
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let fc = blood_dsp_core.math.clamp_f64(if cutoff_hz == cutoff_hz { cutoff_hz } else { 1000.0 }, 1.0, 0.495 * sr)
+    let fnorm = fc / sr
+
+    let tmp: [f64; 513] = [0.0; 513]
+    let center_val = 2.0 * fnorm * eval_window(m, n, win, beta)
+    tmp[m] = center_val
+    let sum = center_val
+    let d = 1u64
+    while d <= m {
+        let df = d.to_f64()
+        let h_ideal = std.f64.sin(TAU * fnorm * df) / (PI * df)
+        let v = h_ideal * eval_window(m - d, n, win, beta)
+        tmp[m - d] = v
+        tmp[m + d] = v
+        sum = sum + 2.0 * v
+        d = d + 1u64
+    }
+
+    let inv_sum = if std.f64.abs(sum) > 1.0e-12 { 1.0 / sum } else { 1.0 }
+    out[m] = (tmp[m] * inv_sum).to_f32()
+    let k = 1u64
+    while k <= m {
+        let v = (tmp[m - k] * inv_sum).to_f32()
+        out[m - k] = v
+        out[m + k] = v
+        k = k + 1u64
+    }
+    (n, m.to_u32())
+}
+
+/// Designs an odd-tap Type I symmetric linear-phase windowed-sinc low-pass kernel normalized
+/// for exact unity DC gain.
+pub fn design_sinc_lowpass(
+    num_taps: u64, cutoff_hz: f64, sample_rate: f64, win: FirWindow, beta: f64,
+) -> LinearPhaseKernel {
+    let taps = Vec.filled<f32>(FIR_PADDED_TAPS, 0.0f32)
+    let view = taps.view_of_mut()
+    let (n, delay) = fill_sinc_lowpass_taps(mut view, num_taps, cutoff_hz, sample_rate, win, beta)
+    LinearPhaseKernel { taps: move taps, num_taps: n, group_delay_samples: delay }
+}
+
+/// Designs an odd-tap Type I symmetric linear-phase windowed-sinc high-pass kernel via spectral
+/// inversion (`delta[n - M] - h_lp[n]`), normalized for exact unity Nyquist passband gain and exact 0 at DC.
+pub fn design_sinc_highpass(
+    num_taps: u64, cutoff_hz: f64, sample_rate: f64, win: FirWindow, beta: f64,
+) -> LinearPhaseKernel {
+    let taps = Vec.filled<f32>(FIR_PADDED_TAPS, 0.0f32)
+    let view = taps.view_of_mut()
+    let (n, delay) = fill_sinc_lowpass_taps(mut view, num_taps, cutoff_hz, sample_rate, win, beta)
+    let m = (n - 1u64) / 2u64
+    if n == 1u64 {
+        taps[0] = 1.0f32
+        return LinearPhaseKernel { taps: move taps, num_taps: 1u64, group_delay_samples: 0u32 }
+    }
+    let tmp: [f64; 513] = [0.0; 513]
+    tmp[m] = 1.0 - taps[m].to_f64()
+    let d = 1u64
+    while d <= m {
+        let v = -taps[m - d].to_f64()
+        tmp[m - d] = v
+        tmp[m + d] = v
+        d = d + 1u64
+    }
+    // Evaluate Nyquist response: sum((-1)^k h[k]) = (-1)^m * (h[m] + 2 * sum_{d=1}^m (-1)^d h[m-d])
+    let nyq = tmp[m]
+    let sign = -1.0
+    let j = 1u64
+    while j <= m {
+        nyq = nyq + 2.0 * sign * tmp[m - j]
+        sign = -sign
+        j = j + 1u64
+    }
+    let inv_nyq = if std.f64.abs(nyq) > 1.0e-9 { 1.0 / std.f64.abs(nyq) } else { 1.0 }
+    taps[m] = (tmp[m] * inv_nyq).to_f32()
+    let k = 1u64
+    while k <= m {
+        let v = (tmp[m - k] * inv_nyq).to_f32()
+        taps[m - k] = v
+        taps[m + k] = v
+        k = k + 1u64
+    }
+    LinearPhaseKernel { taps: move taps, num_taps: n, group_delay_samples: delay }
+}
+
+/// Designs an odd-tap Type I symmetric linear-phase windowed-sinc band-pass kernel normalized
+/// for exact unity gain at the passband center frequency `0.5 * (low_hz + high_hz)`.
+pub fn design_sinc_bandpass(
+    num_taps: u64, low_hz: f64, high_hz: f64, sample_rate: f64, win: FirWindow, beta: f64,
+) -> LinearPhaseKernel {
+    let n = sanitize_odd_taps(num_taps)
+    let m = (n - 1u64) / 2u64
+    let taps = Vec.filled<f32>(FIR_PADDED_TAPS, 0.0f32)
+    if n == 1u64 {
+        taps[0] = 1.0f32
+        return LinearPhaseKernel { taps: move taps, num_taps: 1u64, group_delay_samples: 0u32 }
+    }
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let a = blood_dsp_core.math.clamp_f64(if low_hz == low_hz { low_hz } else { 200.0 }, 1.0, 0.49 * sr)
+    let b = blood_dsp_core.math.clamp_f64(if high_hz == high_hz { high_hz } else { 4000.0 }, 1.0, 0.495 * sr)
+    let lo = if a < b { a } else { b }
+    let hi = if b > lo + 1.0 { b } else { std.f64.min(lo + 1.0, 0.495 * sr) }
+    let flo = lo / sr
+    let fhi = hi / sr
+
+    let tmp: [f64; 513] = [0.0; 513]
+    tmp[m] = 2.0 * (fhi - flo) * eval_window(m, n, win, beta)
+    let d = 1u64
+    while d <= m {
+        let df = d.to_f64()
+        let h_ideal = (std.f64.sin(TAU * fhi * df) - std.f64.sin(TAU * flo * df)) / (PI * df)
+        let v = h_ideal * eval_window(m - d, n, win, beta)
+        tmp[m - d] = v
+        tmp[m + d] = v
+        d = d + 1u64
+    }
+
+    // Normalize at passband midpoint for exact unity passband gain.
+    let w_mid = TAU * (0.5 * (flo + fhi))
+    let resp = tmp[m]
+    let j = 1u64
+    while j <= m {
+        resp = resp + 2.0 * tmp[m - j] * std.f64.cos(w_mid * j.to_f64())
+        j = j + 1u64
+    }
+    let inv_resp = if std.f64.abs(resp) > 1.0e-9 { 1.0 / resp } else { 1.0 }
+    taps[m] = (tmp[m] * inv_resp).to_f32()
+    let k = 1u64
+    while k <= m {
+        let v = (tmp[m - k] * inv_resp).to_f32()
+        taps[m - k] = v
+        taps[m + k] = v
+        k = k + 1u64
+    }
+    LinearPhaseKernel { taps: move taps, num_taps: n, group_delay_samples: m.to_u32() }
+}
+
+priv fn next_pow2_min(v: u64, min_pow2: u64, max_pow2: u64) -> u64 {
+    let p = min_pow2
+    while p < v && p < max_pow2 {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Designs a frequency-sampled symmetric Type I linear-phase FIR EQ kernel from an arbitrary
+/// desired linear magnitude curve `target_mag_bins` (uniformly spaced from DC at index 0 to
+/// Nyquist at index `len - 1`) via `RealFftF64` IFFT + circular shift + symmetric window.
+pub fn design_linear_phase_eq(
+    num_taps: u64, target_mag_bins: [f64], win: FirWindow, beta: f64,
+) -> LinearPhaseKernel {
+    let n = sanitize_odd_taps(num_taps)
+    let m = (n - 1u64) / 2u64
+    let taps = Vec.filled<f32>(FIR_PADDED_TAPS, 0.0f32)
+    let bins = target_mag_bins.len()
+    if n == 1u64 {
+        let g = if bins > 0u64 && std.f64.is_finite(target_mag_bins[0]) && target_mag_bins[0] >= 0.0 {
+            target_mag_bins[0]
+        } else {
+            1.0
+        }
+        taps[0] = g.to_f32()
+        return LinearPhaseKernel { taps: move taps, num_taps: 1u64, group_delay_samples: 0u32 }
+    }
+
+    // Oversample FFT grid >= 4*N and >= 2*(bins-1) to eliminate time-domain aliasing.
+    let need_a = n * 4u64
+    let need_b = if bins > 1u64 { (bins - 1u64) * 2u64 } else { 64u64 }
+    let need = if need_a > need_b { need_a } else { need_b }
+    let fft_n = next_pow2_min(need, 64u64, 16384u64)
+    let half = fft_n / 2u64
+
+    let re = Vec.filled<f64>(fft_n, 0.0)
+    let im = Vec.filled<f64>(fft_n, 0.0)
+    let time = Vec.filled<f64>(fft_n, 0.0)
+
+    let k = 0u64
+    while k <= half {
+        let mag = if bins == 0u64 {
+            1.0
+        } else if bins == 1u64 {
+            let v = target_mag_bins[0]
+            if std.f64.is_finite(v) && v > 0.0 { v } else { 0.0 }
+        } else {
+            let pos = (k.to_f64() / half.to_f64()) * (bins - 1u64).to_f64()
+            let i0 = std.f64.floor(pos).to_u64()
+            let i1 = if i0 + 1u64 < bins { i0 + 1u64 } else { bins - 1u64 }
+            let frac = pos - i0.to_f64()
+            let a = target_mag_bins[i0]
+            let b = target_mag_bins[i1]
+            let ac = if std.f64.is_finite(a) && a > 0.0 { a } else { 0.0 }
+            let bc = if std.f64.is_finite(b) && b > 0.0 { b } else { 0.0 }
+            ac + frac * (bc - ac)
+        }
+        re[k] = mag
+        im[k] = 0.0
+        k = k + 1u64
+    }
+
+    let fft = blood_dsp_core.spectral.RealFftF64.new(fft_n)
+    let rev = re.view_of_mut()
+    let imv = im.view_of_mut()
+    let tv = time.view_of_mut()
+    fft.inverse(mut rev, mut imv, mut tv)
+
+    // Circular shift by M samples and apply symmetric window, enforcing exact bit-level symmetry.
+    taps[m] = (time[0] * eval_window(m, n, win, beta)).to_f32()
+    let d = 1u64
+    while d <= m {
+        let sym = 0.5 * (time[d] + time[fft_n - d])
+        let v = (sym * eval_window(m - d, n, win, beta)).to_f32()
+        taps[m - d] = v
+        taps[m + d] = v
+        d = d + 1u64
+    }
+
+    LinearPhaseKernel { taps: move taps, num_taps: n, group_delay_samples: m.to_u32() }
+}
+
+// ============================================================================
+// 2. SIMD LinearPhaseFir, AssetPipe LinearPhaseEq, and LinearPhaseCrossover
+// ============================================================================
+
+/// Evaluates stereo direct FIR dot product against `taps[0..num_taps]` using unrolled `f32x4` SIMD.
+/// `taps` must be zero-padded to at least `round_up_4(num_taps)` and `ring_l`/`ring_r` mirrored.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn eval_fir_stereo_slices(
+    ring_l: [f32], ring_r: [f32], pos: u64, taps: [f32], num_taps: u64,
+) -> (f32, f32) {
+    if num_taps == 0u64 || taps.len() < num_taps {
+        return (0.0f32, 0.0f32)
+    }
+    if num_taps == 1u64 {
+        let h0 = taps[0]
+        return (ring_l[pos] * h0, ring_r[pos] * h0)
+    }
+    let limit = if (num_taps & 3u64) == 0u64 { num_taps } else { num_taps + (4u64 - (num_taps & 3u64)) }
+    if limit > taps.len() { limit = taps.len() & 0xFFFF_FFFF_FFFF_FFFCu64 }
+
+    let acc_l0 = std.simd.f32x4.splat(0.0f32)
+    let acc_l1 = std.simd.f32x4.splat(0.0f32)
+    let acc_r0 = std.simd.f32x4.splat(0.0f32)
+    let acc_r1 = std.simd.f32x4.splat(0.0f32)
+    let k = 0u64
+    while k + 8u64 <= limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let xl0 = std.simd.f32x4.load_slice(ring_l, pos + k)
+        let xr0 = std.simd.f32x4.load_slice(ring_r, pos + k)
+        acc_l0 = std.simd.f32x4.fma(h0, xl0, acc_l0)
+        acc_r0 = std.simd.f32x4.fma(h0, xr0, acc_r0)
+
+        let h1 = std.simd.f32x4.load_slice(taps, k + 4u64)
+        let xl1 = std.simd.f32x4.load_slice(ring_l, pos + k + 4u64)
+        let xr1 = std.simd.f32x4.load_slice(ring_r, pos + k + 4u64)
+        acc_l1 = std.simd.f32x4.fma(h1, xl1, acc_l1)
+        acc_r1 = std.simd.f32x4.fma(h1, xr1, acc_r1)
+        k = k + 8u64
+    }
+    while k + 4u64 <= limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let xl0 = std.simd.f32x4.load_slice(ring_l, pos + k)
+        let xr0 = std.simd.f32x4.load_slice(ring_r, pos + k)
+        acc_l0 = std.simd.f32x4.fma(h0, xl0, acc_l0)
+        acc_r0 = std.simd.f32x4.fma(h0, xr0, acc_r0)
+        k = k + 4u64
+    }
+    (
+        blood_dsp_core.math.flush_denormal_f32(hsum4(acc_l0 + acc_l1)),
+        blood_dsp_core.math.flush_denormal_f32(hsum4(acc_r0 + acc_r1)),
+    )
+}
+
+/// Direct 4-wide SIMD mirrored-ring stereo linear-phase FIR processor (up to `FIR_MAX_TAPS` = 513 taps).
+/// Exact group delay / latency is `(num_taps - 1) / 2` samples. Zero RT heap allocations.
+pub struct LinearPhaseFir {
+    pub ring_l: Vec<f32>
+    pub ring_r: Vec<f32>
+    pub pos: u64
+    pub num_taps: u64
+}
+
+/// Allocates mirrored stereo ring buffers off-RT sized for kernels up to `FIR_MAX_TAPS` (513).
+/// `num_taps` sets the initial reported latency `(sanitize_odd_taps(num_taps) - 1) / 2`.
+pub fn LinearPhaseFir.new(num_taps: u64) -> LinearPhaseFir {
+    LinearPhaseFir {
+        ring_l: Vec.filled<f32>(FIR_RING_LEN * 2u64, 0.0f32)
+        ring_r: Vec.filled<f32>(FIR_RING_LEN * 2u64, 0.0f32)
+        pos: 0u64
+        num_taps: sanitize_odd_taps(num_taps)
+    }
+}
+
+/// Clears both stereo ring buffers and resets the write cursor.
+pub fn LinearPhaseFir.reset(mut f: LinearPhaseFir) {
+    let i = 0u64
+    let n = f.ring_l.len()
+    while i < n {
+        f.ring_l[i] = 0.0f32
+        f.ring_r[i] = 0.0f32
+        i = i + 1u64
+    }
+    f.pos = 0u64
+}
+
+/// Exact algorithmic group delay in samples: `(num_taps - 1) / 2`.
+pub fn LinearPhaseFir.latency_samples(f: LinearPhaseFir) -> u32 {
+    if f.num_taps <= 1u64 { 0u32 } else { ((f.num_taps - 1u64) / 2u64).to_u32() }
+}
+
+/// Pushes one stereo sample pair into the mirrored ring and returns the new ring index `p`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn LinearPhaseFir.push_stereo(mut f: LinearPhaseFir, l: f32, r: f32) -> u64 {
+    let cl = sanitize_f32(l)
+    let cr = sanitize_f32(r)
+    let p = (f.pos + FIR_RING_LEN - 1u64) & FIR_RING_MASK
+    f.pos = p
+    f.ring_l[p] = cl
+    f.ring_l[p + FIR_RING_LEN] = cl
+    f.ring_r[p] = cr
+    f.ring_r[p + FIR_RING_LEN] = cr
+    p
+}
+
+/// Processes one stereo sample pair against `kernel` using 4-wide SIMD. Zero RT allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LinearPhaseFir.process_stereo(
+    mut f: LinearPhaseFir, l: f32, r: f32, kernel: LinearPhaseKernel,
+) -> (f32, f32) {
+    let p = f.push_stereo(l, r)
+    if kernel.num_taps > 0u64 {
+        f.num_taps = kernel.num_taps
+    }
+    eval_fir_stereo_slices(f.ring_l.view_of(), f.ring_r.view_of(), p, kernel.taps.view_of(), kernel.num_taps)
+}
+
+/// Processes one mono sample against `kernel`. Zero RT allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LinearPhaseFir.process_mono(mut f: LinearPhaseFir, x: f32, kernel: LinearPhaseKernel) -> f32 {
+    let (yl, _) = f.process_stereo(x, 0.0f32, kernel)
+    yl
+}
+
+/// Reads the stereo sample delayed by `delay_samples` from the current ring cursor (`0 .. FIR_RING_LEN - 1`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LinearPhaseFir.delayed_stereo(f: LinearPhaseFir, delay_samples: u64) -> (f32, f32) {
+    let d = if delay_samples < FIR_RING_LEN { delay_samples } else { FIR_RING_LEN - 1u64 }
+    let idx = f.pos + d
+    (f.ring_l[idx], f.ring_r[idx])
+}
+
+// ---- LinearPhaseEq (AssetPipe + hop-boundary raised-cosine crossfade) ------
+
+/// RT-safe linear-phase stereo EQ owning active & fading `LinearPhaseKernel`s plus optional
+/// `AssetPipeAudio<LinearPhaseKernel>`. Adopts incoming EQ kernels at 64-sample hop boundaries
+/// with a click-free 64-sample raised-cosine crossfade and zero RT allocations or frees.
+pub linear struct LinearPhaseEq {
+    pub fir: LinearPhaseFir
+    pub active_kernel: LinearPhaseKernel
+    pub fading_kernel: LinearPhaseKernel
+    pub pipe: Option<blood_dsp_core.rt_sync.AssetPipeAudio<LinearPhaseKernel>>
+    pub key: std.hot.BoxKey<LinearPhaseKernel>
+    pub hop_pos: u64
+    pub fade_remaining: u64
+    pub fade_lut: Vec<f32>
+    pub swap_count: u64
+    pub has_history: bool
+}
+
+priv fn build_fade_lut() -> Vec<f32> {
+    let lut = Vec.filled<f32>(EQ_SWAP_HOP, 1.0f32)
+    let i = 0u64
+    while i < EQ_SWAP_HOP {
+        let t = (i.to_f64() + 0.5) / EQ_SWAP_HOP.to_f64()
+        lut[i] = (0.5 - 0.5 * std.f64.cos(PI * t)).to_f32()
+        i = i + 1u64
+    }
+    lut
+}
+
+/// Constructs a `LinearPhaseEq` wired to an `AssetPipeAudio<LinearPhaseKernel>` for live off-thread curve edits.
+pub fn LinearPhaseEq.new_with_pipe(
+    move initial_kernel: LinearPhaseKernel,
+    move pipe: blood_dsp_core.rt_sync.AssetPipeAudio<LinearPhaseKernel>,
+    key: std.hot.BoxKey<LinearPhaseKernel>,
+) -> LinearPhaseEq {
+    let nt = initial_kernel.num_taps
+    LinearPhaseEq {
+        fir: LinearPhaseFir.new(nt)
+        active_kernel: move initial_kernel
+        fading_kernel: LinearPhaseKernel.empty()
+        pipe: .Some(move pipe)
+        key
+        hop_pos: 0u64
+        fade_remaining: 0u64
+        fade_lut: build_fade_lut()
+        swap_count: 0u64
+        has_history: false
+    }
+}
+
+/// Constructs a standalone `LinearPhaseEq` without an `AssetPipe`.
+pub fn LinearPhaseEq.new_static(move initial_kernel: LinearPhaseKernel) -> LinearPhaseEq {
+    let nt = initial_kernel.num_taps
+    LinearPhaseEq {
+        fir: LinearPhaseFir.new(nt)
+        active_kernel: move initial_kernel
+        fading_kernel: LinearPhaseKernel.empty()
+        pipe: .None
+        key: linear_phase_kernel_key()
+        hop_pos: 0u64
+        fade_remaining: 0u64
+        fade_lut: build_fade_lut()
+        swap_count: 0u64
+        has_history: false
+    }
+}
+
+/// Convenience helper creating a wired `(AssetPipeWorker, LinearPhaseEq, BoxKey)` triple.
+pub fn linear_phase_eq_pair(
+    move initial_kernel: LinearPhaseKernel,
+) -> (
+    blood_dsp_core.rt_sync.AssetPipeWorker<LinearPhaseKernel>,
+    LinearPhaseEq,
+    std.hot.BoxKey<LinearPhaseKernel>,
+) {
+    let key = linear_phase_kernel_key()
+    let (worker, audio) = blood_dsp_core.rt_sync.asset_pipe_pair<LinearPhaseKernel>(
+        key,
+        { => LinearPhaseKernel.empty() },
+        { cap, move k => reclaim_linear_phase_kernel(move k, cap) },
+    )
+    let eq = LinearPhaseEq.new_with_pipe(move initial_kernel, move audio, key)
+    (move worker, move eq, key)
+}
+
+/// Exact group delay in samples of the currently active kernel: `(num_taps - 1) / 2`.
+pub fn LinearPhaseEq.latency_samples(eq: LinearPhaseEq) -> u32 {
+    eq.active_kernel.group_delay_samples
+}
+
+/// Clears the FIR delay lines and crossfade state.
+pub fn LinearPhaseEq.reset(mut eq: LinearPhaseEq) {
+    eq.fir.reset()
+    eq.hop_pos = 0u64
+    eq.fade_remaining = 0u64
+    eq.has_history = false
+}
+
+/// Non-RT kernel replacement; reclaims the displaced kernel via `ReaperCap`.
+pub fn LinearPhaseEq.set_kernel_off_rt(
+    mut eq: LinearPhaseEq,
+    move next_kernel: LinearPhaseKernel,
+    cap: blood_dsp_core.rt_sync.ReaperCap,
+) {
+    eq.fir.num_taps = next_kernel.num_taps
+    let old = std.mem.replace(mut eq.active_kernel, move next_kernel)
+    reclaim_linear_phase_kernel(move old, cap)
+    eq.fade_remaining = 0u64
+}
+
+/// Non-RT teardown: closes the optional pipe and reclaims both owned linear kernels.
+pub fn LinearPhaseEq.destroy_off_rt(
+    move eq: LinearPhaseEq,
+    cap: blood_dsp_core.rt_sync.ReaperCap,
+) {
+    let LinearPhaseEq {
+        fir: _,
+        active_kernel,
+        fading_kernel,
+        pipe,
+        key: _,
+        hop_pos: _,
+        fade_remaining: _,
+        fade_lut: _,
+        swap_count: _,
+        has_history: _,
+    } = move eq
+    match move pipe {
+        .Some(ap) => ap.close_off_rt()
+        .None => {}
+    }
+    reclaim_linear_phase_kernel(move active_kernel, cap)
+    reclaim_linear_phase_kernel(move fading_kernel, cap)
+}
+
+/// RT-safe kernel adoption from `eq.pipe`. Moves the outgoing active kernel into `fading_kernel`
+/// and retires the prior `fading_kernel` back to the off-thread reaper with zero heap allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn try_adopt_eq_kernel_rt(mut eq: LinearPhaseEq) -> bool {
+    if eq.fade_remaining > 0u64 { return false }
+    match eq.pipe {
+        .None => false
+        .Some(pipe) => {
+            if pipe.try_swap_rt(eq.key, mut eq.fading_kernel) {
+                let outgoing = std.mem.replace(mut eq.active_kernel, LinearPhaseKernel.empty())
+                let incoming = std.mem.replace(mut eq.fading_kernel, move outgoing)
+                let empty_tmp = std.mem.replace(mut eq.active_kernel, move incoming)
+                let LinearPhaseKernel { taps, num_taps: _, group_delay_samples: _ } = move empty_tmp
+                let _ = move taps
+                eq.fir.num_taps = eq.active_kernel.num_taps
+                eq.swap_count = eq.swap_count + 1u64
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Processes one stereo sample pair on the RT audio thread with zero heap allocations or frees.
+/// Polls `pipe` at 64-sample hop boundaries (or immediately before sample 0 after `reset()`)
+/// and applies a 64-sample raised-cosine crossfade across kernel swaps.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LinearPhaseEq.process_stereo_rt(mut eq: LinearPhaseEq, l: f32, r: f32) -> (f32, f32) {
+    if !eq.has_history {
+        let _ = try_adopt_eq_kernel_rt(mut eq)
+    }
+    eq.has_history = true
+    let p = eq.fir.push_stereo(l, r)
+    let rl = eq.fir.ring_l.view_of()
+    let rr = eq.fir.ring_r.view_of()
+    let (nl, nr) = eval_fir_stereo_slices(
+        rl, rr, p, eq.active_kernel.taps.view_of(), eq.active_kernel.num_taps,
+    )
+    let out_l = nl
+    let out_r = nr
+    if eq.fade_remaining > 0u64 {
+        let (ol, or_) = eval_fir_stereo_slices(
+            rl, rr, p, eq.fading_kernel.taps.view_of(), eq.fading_kernel.num_taps,
+        )
+        let w = eq.fade_lut[EQ_SWAP_HOP - eq.fade_remaining]
+        let inv_w = 1.0f32 - w
+        out_l = ol * inv_w + nl * w
+        out_r = or_ * inv_w + nr * w
+        eq.fade_remaining = eq.fade_remaining - 1u64
+    }
+
+    eq.hop_pos = eq.hop_pos + 1u64
+    if eq.hop_pos == EQ_SWAP_HOP {
+        eq.hop_pos = 0u64
+        if eq.fade_remaining == 0u64 && try_adopt_eq_kernel_rt(mut eq) {
+            eq.fade_remaining = EQ_SWAP_HOP
+        }
+    }
+    (blood_dsp_core.math.flush_denormal_f32(out_l), blood_dsp_core.math.flush_denormal_f32(out_r))
+}
+
+// ---- LinearPhaseCrossover (exact complementary linear-phase split) ---------
+
+/// Two-band linear-phase stereo crossover splitting input into `(low_l, low_r, high_l, high_r)`
+/// via an odd-tap Type I low-pass FIR plus exact `(N-1)/2`-sample delayed complementary subtraction:
+/// `high = delayed_input - low`.
+/// Guarantees bit-accurate unity sum (`low + high == delayed_input`) and identical linear phase
+/// across both bands with exact group delay `(num_taps - 1) / 2`.
+pub struct LinearPhaseCrossover {
+    pub fir: LinearPhaseFir
+    pub low_taps: Vec<f32>
+    pub num_taps: u64
+    pub group_delay: u32
+    pub sample_rate: f64
+    pub crossover_hz: f64
+}
+
+/// Constructs a linear-phase crossover off-RT with odd `num_taps` (up to 513) and window `win`.
+pub fn LinearPhaseCrossover.new(
+    sample_rate: f64, crossover_hz: f64, num_taps: u64, win: FirWindow, beta: f64,
+) -> LinearPhaseCrossover {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let fc = blood_dsp_core.math.clamp_f64(if crossover_hz == crossover_hz { crossover_hz } else { 1000.0 }, 1.0, 0.495 * sr)
+    let taps = Vec.filled<f32>(FIR_PADDED_TAPS, 0.0f32)
+    let view = taps.view_of_mut()
+    let (n, delay) = fill_sinc_lowpass_taps(mut view, num_taps, fc, sr, win, beta)
+    LinearPhaseCrossover {
+        fir: LinearPhaseFir.new(n)
+        low_taps: move taps
+        num_taps: n
+        group_delay: delay
+        sample_rate: sr
+        crossover_hz: fc
+    }
+}
+
+/// Redesigns the crossover low-pass kernel in-place (zero allocations) keeping the existing tap count.
+pub fn LinearPhaseCrossover.set_crossover(
+    mut x: LinearPhaseCrossover, crossover_hz: f64, win: FirWindow, beta: f64,
+) {
+    let fc = blood_dsp_core.math.clamp_f64(
+        if crossover_hz == crossover_hz { crossover_hz } else { 1000.0 }, 1.0, 0.495 * x.sample_rate,
+    )
+    x.crossover_hz = fc
+    let view = x.low_taps.view_of_mut()
+    let (n, delay) = fill_sinc_lowpass_taps(mut view, x.num_taps, fc, x.sample_rate, win, beta)
+    x.num_taps = n
+    x.group_delay = delay
+    x.fir.num_taps = n
+}
+
+/// Clears the crossover delay lines.
+pub fn LinearPhaseCrossover.reset(mut x: LinearPhaseCrossover) {
+    x.fir.reset()
+}
+
+/// Exact linear-phase group delay in samples: `(num_taps - 1) / 2`.
+pub fn LinearPhaseCrossover.latency_samples(x: LinearPhaseCrossover) -> u32 {
+    x.group_delay
+}
+
+/// Splits one stereo sample pair into `(low_l, low_r, high_l, high_r)` with exact unity sum
+/// `low + high == delayed_input`. Zero RT heap allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LinearPhaseCrossover.process_stereo(
+    mut x: LinearPhaseCrossover, in_l: f32, in_r: f32,
+) -> (f32, f32, f32, f32) {
+    let p = x.fir.push_stereo(in_l, in_r)
+    let (low_l, low_r) = eval_fir_stereo_slices(
+        x.fir.ring_l.view_of(), x.fir.ring_r.view_of(), p, x.low_taps.view_of(), x.num_taps,
+    )
+    let d_idx = p + x.group_delay.to_u64()
+    let del_l = x.fir.ring_l[d_idx]
+    let del_r = x.fir.ring_r[d_idx]
+    let high_l = blood_dsp_core.math.flush_denormal_f32(del_l - low_l)
+    let high_r = blood_dsp_core.math.flush_denormal_f32(del_r - low_r)
+    (low_l, low_r, high_l, high_r)
+}
+
+/// Splits one mono sample into `(low, high)` with exact unity sum `low + high == delayed_input`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LinearPhaseCrossover.process_mono(mut x: LinearPhaseCrossover, in_x: f32) -> (f32, f32) {
+    let (lo, _, hi, _) = x.process_stereo(in_x, 0.0f32)
+    (lo, hi)
+}
+
+/// Analytical linear magnitudes `(low_mag, high_mag)` at `freq_hz`.
+pub fn LinearPhaseCrossover.magnitudes(x: LinearPhaseCrossover, freq_hz: f64) -> (f64, f64) {
+    let sr = x.sample_rate
+    let f = blood_dsp_core.math.clamp_f64(freq_hz, 0.0, 0.5 * sr)
+    let w = TAU * f / sr
+    let m = (x.num_taps - 1u64) / 2u64
+    let amp = x.low_taps[m].to_f64()
+    let d = 1u64
+    while d <= m {
+        amp = amp + 2.0 * x.low_taps[m - d].to_f64() * std.f64.cos(w * d.to_f64())
+        d = d + 1u64
+    }
+    (std.f64.abs(amp), std.f64.abs(1.0 - amp))
+}
+
+// ============================================================================
+// 3. SlidingSvfChain — Modulation-Safe Stereo Cascade of up to 8 Svf64 Sections
+// ============================================================================
+
+priv fn svf_passthrough() -> blood_dsp_core.filters.SvfCoeffs {
+    blood_dsp_core.filters.SvfCoeffs { g: 1.0, k: 1.0, m0: 1.0, m1: 0.0, m2: 0.0 }
+}
+
+priv fn svf_open_at(t: blood_dsp_core.filters.SvfCoeffs) -> blood_dsp_core.filters.SvfCoeffs {
+    blood_dsp_core.filters.SvfCoeffs { g: t.g, k: t.k, m0: 1.0, m1: 0.0, m2: 0.0 }
+}
+
+priv fn svf_core_of(c: blood_dsp_core.filters.SvfCoeffs) -> blood_dsp_core.cv.TptSvfCoeffs64 {
+    let a1 = 1.0 / (1.0 + c.g * (c.g + c.k))
+    let a2 = c.g * a1
+    blood_dsp_core.cv.TptSvfCoeffs64 { g: c.g, k: c.k, a1, a2, a3: c.g * a2 }
+}
+
+priv fn biquad_to_svf_or_pass(q: blood_dsp_core.biquad.BiquadCoeffs) -> blood_dsp_core.filters.SvfCoeffs {
+    match blood_dsp_core.filters.svf_from_biquad(q) {
+        .Some(c) => c.sanitized()
+        .None => svf_passthrough()
+    }
+}
+
+/// Stereo modulation-safe cascade of up to 8 trapezoidal `Svf64` sections with per-sample linear
+/// coefficient sliding (`aim` / `slide` / `land`) converted from arbitrary `BiquadCoeffs` via
+/// `blood_dsp_core.filters.svf_from_biquad`.
+///
+/// Every convex linear interpolation between two stable SVF coefficient sets is strictly stable,
+/// preventing clicks, zipper noise, and state blow-ups during fast frequency/Q/gain sweeps.
+/// 100% stack-allocated (`@derive(Copy)`), zero heap allocations anywhere.
+@derive(Copy)
+pub struct SlidingSvfChain {
+    pub section_count: u64
+    pub target_count: u64
+    pub current: [blood_dsp_core.filters.SvfCoeffs; 8]
+    pub step: [blood_dsp_core.filters.SvfCoeffs; 8]
+    pub goal: [blood_dsp_core.filters.SvfCoeffs; 8]
+    pub core: [blood_dsp_core.cv.TptSvfCoeffs64; 8]
+    pub state_l: [blood_dsp_core.cv.TptSvfState64; 8]
+    pub state_r: [blood_dsp_core.cv.TptSvfState64; 8]
+    pub remaining: u32
+    pub sliding: bool
+}
+
+/// Creates an empty (unity pass-through) `SlidingSvfChain`.
+pub fn SlidingSvfChain.new() -> SlidingSvfChain {
+    let pass = svf_passthrough()
+    let zero_step = blood_dsp_core.filters.SvfCoeffs { g: 0.0, k: 0.0, m0: 0.0, m1: 0.0, m2: 0.0 }
+    SlidingSvfChain {
+        section_count: 0u64
+        target_count: 0u64
+        current: [pass; 8]
+        step: [zero_step; 8]
+        goal: [pass; 8]
+        core: [svf_core_of(pass); 8]
+        state_l: [blood_dsp_core.cv.TptSvfState64.new(); 8]
+        state_r: [blood_dsp_core.cv.TptSvfState64.new(); 8]
+        remaining: 0u32
+        sliding: false
+    }
+}
+
+/// Clears all stereo integrator states while preserving the active filter coefficients.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.reset(mut ch: SlidingSvfChain) {
+    let i = 0u64
+    while i < SLIDING_SVF_MAX_SECTIONS {
+        ch.state_l[i].reset()
+        ch.state_r[i].reset()
+        i = i + 1u64
+    }
+}
+
+/// Immediately jumps to `count` biquad sections (no ramp), converting each via `svf_from_biquad`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.set_biquads(
+    mut ch: SlidingSvfChain, biquads: [blood_dsp_core.biquad.BiquadCoeffs], count: u64,
+) {
+    let n = if count < biquads.len() { count } else { biquads.len() }
+    if n > SLIDING_SVF_MAX_SECTIONS { n = SLIDING_SVF_MAX_SECTIONS }
+    let i = 0u64
+    while i < n {
+        let c = biquad_to_svf_or_pass(biquads[i])
+        if i >= ch.section_count {
+            ch.state_l[i].reset()
+            ch.state_r[i].reset()
+        }
+        ch.current[i] = c
+        ch.goal[i] = c
+        ch.core[i] = svf_core_of(c)
+        i = i + 1u64
+    }
+    ch.section_count = n
+    ch.target_count = n
+    ch.remaining = 0u32
+    ch.sliding = false
+}
+
+/// Immediately jumps to `count` biquads from a fixed stack array `[BiquadCoeffs; 8]`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.set_biquad_array(
+    mut ch: SlidingSvfChain, biquads: [blood_dsp_core.biquad.BiquadCoeffs; 8], count: u64,
+) {
+    let n = if count > SLIDING_SVF_MAX_SECTIONS { SLIDING_SVF_MAX_SECTIONS } else { count }
+    let i = 0u64
+    while i < n {
+        let c = biquad_to_svf_or_pass(biquads[i])
+        if i >= ch.section_count {
+            ch.state_l[i].reset()
+            ch.state_r[i].reset()
+        }
+        ch.current[i] = c
+        ch.goal[i] = c
+        ch.core[i] = svf_core_of(c)
+        i = i + 1u64
+    }
+    ch.section_count = n
+    ch.target_count = n
+    ch.remaining = 0u32
+    ch.sliding = false
+}
+
+/// Immediately jumps to a single biquad section.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.set_biquad(mut ch: SlidingSvfChain, q: blood_dsp_core.biquad.BiquadCoeffs) {
+    let c = biquad_to_svf_or_pass(q)
+    if ch.section_count == 0u64 {
+        ch.state_l[0].reset()
+        ch.state_r[0].reset()
+    }
+    ch.current[0] = c
+    ch.goal[0] = c
+    ch.core[0] = svf_core_of(c)
+    ch.section_count = 1u64
+    ch.target_count = 1u64
+    ch.remaining = 0u32
+    ch.sliding = false
+}
+
+/// Immediately jumps to any `blood_dsp_core.cascade.CascadeSections` (Butterworth / Cheb I / II / Elliptic).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.set_cascade_sections(
+    mut ch: SlidingSvfChain, d: blood_dsp_core.cascade.CascadeSections,
+) {
+    let (arr, n) = d.to_biquads()
+    ch.set_biquad_array(arr, n)
+}
+
+/// Starts a linear per-sample coefficient slide toward `count` target SVF sections over `ramp_samples`.
+/// Newly added sections fade in smoothly from unity pass-through; removed sections fade out to unity
+/// before being deactivated at `land()`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn SlidingSvfChain.aim_svf_array(
+    mut ch: SlidingSvfChain,
+    targets: [blood_dsp_core.filters.SvfCoeffs; 8],
+    count: u64,
+    ramp_samples: u32,
+) {
+    let n_tgt = if count > SLIDING_SVF_MAX_SECTIONS { SLIDING_SVF_MAX_SECTIONS } else { count }
+    if ramp_samples <= 1u32 {
+        let i = 0u64
+        while i < n_tgt {
+            if i >= ch.section_count {
+                ch.state_l[i].reset()
+                ch.state_r[i].reset()
+            }
+            ch.current[i] = targets[i]
+            ch.goal[i] = targets[i]
+            ch.core[i] = svf_core_of(targets[i])
+            i = i + 1u64
+        }
+        ch.section_count = n_tgt
+        ch.target_count = n_tgt
+        ch.remaining = 0u32
+        ch.sliding = false
+        return
+    }
+
+    let inv = 1.0 / ramp_samples.to_f64()
+    let active = if n_tgt > ch.section_count { n_tgt } else { ch.section_count }
+    let i = 0u64
+    while i < active {
+        let t = if i < n_tgt { targets[i] } else { svf_open_at(ch.current[i]) }
+        if i >= ch.section_count {
+            ch.current[i] = svf_open_at(t)
+            ch.core[i] = svf_core_of(ch.current[i])
+            ch.state_l[i].reset()
+            ch.state_r[i].reset()
+        }
+        let c = ch.current[i]
+        ch.goal[i] = t
+        ch.step[i] = blood_dsp_core.filters.SvfCoeffs {
+            g: (t.g - c.g) * inv
+            k: (t.k - c.k) * inv
+            m0: (t.m0 - c.m0) * inv
+            m1: (t.m1 - c.m1) * inv
+            m2: (t.m2 - c.m2) * inv
+        }
+        i = i + 1u64
+    }
+    ch.section_count = active
+    ch.target_count = n_tgt
+    ch.remaining = ramp_samples
+    ch.sliding = true
+}
+
+/// Aims the chain toward `count` target biquads from a slice over `ramp_samples`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.aim_biquads(
+    mut ch: SlidingSvfChain,
+    biquads: [blood_dsp_core.biquad.BiquadCoeffs],
+    count: u64,
+    ramp_samples: u32,
+) {
+    let n = if count < biquads.len() { count } else { biquads.len() }
+    if n > SLIDING_SVF_MAX_SECTIONS { n = SLIDING_SVF_MAX_SECTIONS }
+    let targets: [blood_dsp_core.filters.SvfCoeffs; 8] = [svf_passthrough(); 8]
+    let i = 0u64
+    while i < n {
+        targets[i] = biquad_to_svf_or_pass(biquads[i])
+        i = i + 1u64
+    }
+    ch.aim_svf_array(targets, n, ramp_samples)
+}
+
+/// Aims the chain toward `count` target biquads from a fixed array over `ramp_samples`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.aim_biquad_array(
+    mut ch: SlidingSvfChain,
+    biquads: [blood_dsp_core.biquad.BiquadCoeffs; 8],
+    count: u64,
+    ramp_samples: u32,
+) {
+    let n = if count > SLIDING_SVF_MAX_SECTIONS { SLIDING_SVF_MAX_SECTIONS } else { count }
+    let targets: [blood_dsp_core.filters.SvfCoeffs; 8] = [svf_passthrough(); 8]
+    let i = 0u64
+    while i < n {
+        targets[i] = biquad_to_svf_or_pass(biquads[i])
+        i = i + 1u64
+    }
+    ch.aim_svf_array(targets, n, ramp_samples)
+}
+
+/// Aims a single-section chain toward `q` over `ramp_samples`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.aim_biquad(
+    mut ch: SlidingSvfChain, q: blood_dsp_core.biquad.BiquadCoeffs, ramp_samples: u32,
+) {
+    let targets: [blood_dsp_core.filters.SvfCoeffs; 8] = [svf_passthrough(); 8]
+    targets[0] = biquad_to_svf_or_pass(q)
+    ch.aim_svf_array(targets, 1u64, ramp_samples)
+}
+
+/// Aims the chain toward any `CascadeSections` design over `ramp_samples`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.aim_cascade_sections(
+    mut ch: SlidingSvfChain, d: blood_dsp_core.cascade.CascadeSections, ramp_samples: u32,
+) {
+    let (arr, n) = d.to_biquads()
+    ch.aim_biquad_array(arr, n, ramp_samples)
+}
+
+/// Advances all active sections by one linear slide step; lands cleanly on exact targets at the final step.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.slide(mut ch: SlidingSvfChain) {
+    if !ch.sliding { return }
+    if ch.remaining <= 1u32 {
+        ch.land()
+        return
+    }
+    let i = 0u64
+    while i < ch.section_count {
+        ch.current[i].g = ch.current[i].g + ch.step[i].g
+        ch.current[i].k = ch.current[i].k + ch.step[i].k
+        ch.current[i].m0 = ch.current[i].m0 + ch.step[i].m0
+        ch.current[i].m1 = ch.current[i].m1 + ch.step[i].m1
+        ch.current[i].m2 = ch.current[i].m2 + ch.step[i].m2
+        ch.core[i] = svf_core_of(ch.current[i])
+        i = i + 1u64
+    }
+    ch.remaining = ch.remaining - 1u32
+}
+
+/// Finishes any active slide exactly on its goal coefficients and drops faded-out trailing sections.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.land(mut ch: SlidingSvfChain) {
+    if !ch.sliding { return }
+    ch.sliding = false
+    ch.remaining = 0u32
+    let i = 0u64
+    while i < ch.target_count {
+        ch.current[i] = ch.goal[i]
+        ch.core[i] = svf_core_of(ch.current[i])
+        i = i + 1u64
+    }
+    ch.section_count = ch.target_count
+}
+
+/// Filters one stereo sample pair without advancing the slide (for callers driving `slide()` explicitly).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.process_stereo_noslide(
+    mut ch: SlidingSvfChain, in_l: f64, in_r: f64,
+) -> (f64, f64) {
+    let l = sanitize_f64(in_l)
+    let r = sanitize_f64(in_r)
+    let i = 0u64
+    while i < ch.section_count {
+        let c = ch.current[i]
+        let core = ch.core[i]
+        let (lpl, bpl, _) = ch.state_l[i].process(core, l)
+        l = c.m0 * l + c.m1 * bpl + c.m2 * lpl
+        let (lpr, bpr, _) = ch.state_r[i].process(core, r)
+        r = c.m0 * r + c.m1 * bpr + c.m2 * lpr
+        i = i + 1u64
+    }
+    if !(std.f64.abs(l) + std.f64.abs(r) < 1.0e9) {
+        ch.reset()
+        return (0.0, 0.0)
+    }
+    (blood_dsp_core.math.flush_denormal_f64(l), blood_dsp_core.math.flush_denormal_f64(r))
+}
+
+/// Advances any active slide by one sample and filters one stereo sample pair. Zero RT allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.process_stereo(
+    mut ch: SlidingSvfChain, in_l: f64, in_r: f64,
+) -> (f64, f64) {
+    if ch.sliding { ch.slide() }
+    ch.process_stereo_noslide(in_l, in_r)
+}
+
+/// Advances any active slide by one sample and filters one mono sample (left channel state).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SlidingSvfChain.process_mono(mut ch: SlidingSvfChain, x: f64) -> f64 {
+    if ch.sliding { ch.slide() }
+    let v = sanitize_f64(x)
+    let i = 0u64
+    while i < ch.section_count {
+        let c = ch.current[i]
+        let (lp, bp, _) = ch.state_l[i].process(ch.core[i], v)
+        v = c.m0 * v + c.m1 * bp + c.m2 * lp
+        i = i + 1u64
+    }
+    if !(std.f64.abs(v) < 1.0e9) {
+        ch.reset()
+        return 0.0
+    }
+    blood_dsp_core.math.flush_denormal_f64(v)
+}
+
+/// Exact linear magnitude of the current active SVF cascade at `freq_hz`.
+pub fn SlidingSvfChain.magnitude(ch: SlidingSvfChain, freq_hz: f64, sample_rate: f64) -> f64 {
+    let m = 1.0
+    let i = 0u64
+    while i < ch.section_count {
+        m = m * ch.current[i].magnitude(freq_hz, sample_rate)
+        i = i + 1u64
+    }
+    m
+}
+
+/// Exact magnitude in dB of the current active SVF cascade at `freq_hz`.
+pub fn SlidingSvfChain.magnitude_db(ch: SlidingSvfChain, freq_hz: f64, sample_rate: f64) -> f64 {
+    blood_dsp_core.biquad.magnitude_to_db(ch.magnitude(freq_hz, sample_rate))
+}
+
+// ============================================================================
+// 4. DynamicEqBand — Stereo Dynamic Bell / LowShelf / HighShelf EQ Band
+// ============================================================================
+
+/// Filter shape of a `DynamicEqBand`.
+@derive(Copy, Eq)
+pub enum DynEqShape {
+    Bell
+    LowShelf
+    HighShelf
+}
+
+priv fn design_dyn_eq_filter(
+    shape: DynEqShape, sr: f64, freq_hz: f64, q: f64, gain_db: f64,
+) -> blood_dsp_core.biquad.BiquadCoeffs {
+    if std.f64.abs(gain_db) < 1.0e-6 {
+        return blood_dsp_core.biquad.BiquadCoeffs.identity()
+    }
+    match shape {
+        .Bell => blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, freq_hz, q, gain_db)
+        .LowShelf => blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(sr, freq_hz, q, gain_db)
+        .HighShelf => blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(sr, freq_hz, q, gain_db)
+    }
+}
+
+priv fn design_dyn_detector_filter(
+    shape: DynEqShape, sr: f64, freq_hz: f64, q: f64,
+) -> blood_dsp_core.biquad.BiquadCoeffs {
+    match shape {
+        .Bell => blood_dsp_core.biquad.BiquadCoeffs.matched_bandpass(sr, freq_hz, q)
+        .LowShelf => blood_dsp_core.biquad.BiquadCoeffs.matched_lowpass(sr, freq_hz, blood_dsp_core.biquad.BUTTERWORTH_Q)
+        .HighShelf => blood_dsp_core.biquad.BiquadCoeffs.matched_highpass(sr, freq_hz, blood_dsp_core.biquad.BUTTERWORTH_Q)
+    }
+}
+
+priv fn smooth_coeff(time_ms: f64, rate_hz: f64) -> f64 {
+    let tau = time_ms * 0.001
+    if tau <= 1.0e-6 { return 1.0 }
+    1.0 - std.f64.exp(-1.0 / (tau * rate_hz))
+}
+
+/// Stereo dynamic EQ band supporting `Bell`, `LowShelf`, and `HighShelf` shapes with internal or
+/// external sidechain detection, dynamic cut (`range_db < 0`) and dynamic boost (`range_db > 0`),
+/// optional detector solo-listen, click-free `SlidingSvfChain` execution, and live gain/curve telemetry.
+/// 100% stack-allocated (`@derive(Copy)`), zero heap allocations anywhere.
+@derive(Copy)
+pub struct DynamicEqBand {
+    pub sample_rate: f64
+    pub shape: DynEqShape
+    pub freq_hz: f64
+    pub q: f64
+    pub static_gain_db: f64
+    pub threshold_db: f64
+    pub ratio: f64
+    pub range_db: f64
+    pub attack_ms: f64
+    pub release_ms: f64
+    pub solo_detector: bool
+
+    pub eq_chain: SlidingSvfChain
+    pub det_chain: SlidingSvfChain
+    pub env: f64
+    pub dyn_gain_db: f64
+    pub last_designed_gain_db: f64
+    pub k_det_rel: f64
+    pub k_att: f64
+    pub k_rel: f64
+    pub clock: u64
+    pub dirty: bool
+    pub fresh: bool
+}
+
+priv fn DynamicEqBand.recompute_ballistics(mut b: DynamicEqBand) {
+    let ctl_rate = b.sample_rate / DYN_EQ_CONTROL_BLOCK.to_f64()
+    b.k_att = smooth_coeff(b.attack_ms, ctl_rate)
+    b.k_rel = smooth_coeff(b.release_ms, ctl_rate)
+    // Peak detector hold time tracks audio peaks cleanly without slowing fast release settings.
+    let tau_det = blood_dsp_core.math.clamp_f64(0.35 * b.release_ms * 0.001, 0.002, 0.030)
+    b.k_det_rel = std.f64.exp(-1.0 / (tau_det * b.sample_rate))
+}
+
+priv fn DynamicEqBand.snap_filters(mut b: DynamicEqBand) {
+    let total = blood_dsp_core.math.clamp_f64(b.static_gain_db + b.dyn_gain_db, -48.0, 48.0)
+    b.eq_chain.set_biquad(design_dyn_eq_filter(b.shape, b.sample_rate, b.freq_hz, b.q, total))
+    b.det_chain.set_biquad(design_dyn_detector_filter(b.shape, b.sample_rate, b.freq_hz, b.q))
+    b.last_designed_gain_db = total
+    b.dirty = false
+}
+
+/// Constructs a stereo `DynamicEqBand` initialized at `1 kHz`, `Bell`, Q `0.7071`, 0 dB static gain,
+/// threshold `-24 dB`, ratio `2:1`, range `0 dB`, attack `10 ms`, release `100 ms`.
+pub fn DynamicEqBand.new(sample_rate: f64) -> DynamicEqBand {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let b = DynamicEqBand {
+        sample_rate: sr
+        shape: .Bell
+        freq_hz: 1000.0
+        q: blood_dsp_core.biquad.BUTTERWORTH_Q
+        static_gain_db: 0.0
+        threshold_db: -24.0
+        ratio: 2.0
+        range_db: 0.0
+        attack_ms: 10.0
+        release_ms: 100.0
+        solo_detector: false
+        eq_chain: SlidingSvfChain.new()
+        det_chain: SlidingSvfChain.new()
+        env: 0.0
+        dyn_gain_db: 0.0
+        last_designed_gain_db: 0.0
+        k_det_rel: 0.999
+        k_att: 0.1
+        k_rel: 0.01
+        clock: 0u64
+        dirty: false
+        fresh: true
+    }
+    b.recompute_ballistics()
+    b.snap_filters()
+    b
+}
+
+/// Updates sample rate, clears filter/envelope state, and re-designs filters for the new rate.
+pub fn DynamicEqBand.prepare(mut b: DynamicEqBand, sample_rate: f64) {
+    b.sample_rate = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    b.freq_hz = blood_dsp_core.math.clamp_f64(b.freq_hz, 20.0, 0.49 * b.sample_rate)
+    b.recompute_ballistics()
+    b.reset()
+}
+
+/// Resets filter states, detector envelope, and dynamic offset for deterministic replay.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DynamicEqBand.reset(mut b: DynamicEqBand) {
+    b.eq_chain.reset()
+    b.det_chain.reset()
+    b.env = 0.0
+    b.dyn_gain_db = 0.0
+    b.clock = 0u64
+    b.fresh = true
+    b.snap_filters()
+}
+
+/// Configures all EQ and dynamics parameters at once (all NaN/out-of-range inputs clamped safely).
+/// - `freq_hz`: `20 .. 0.49 * sample_rate`
+/// - `q`: `0.1 .. 20.0`
+/// - `static_gain_db`: `-24 .. +24 dB`
+/// - `threshold_db`: `-60 .. 0 dB`
+/// - `ratio`: `1.0 .. 20.0`
+/// - `range_db`: `-24 .. +24 dB` (`< 0` = dynamic cut, `> 0` = dynamic boost, `0` = static only)
+/// - `attack_ms`: `0.1 .. 500.0 ms`
+/// - `release_ms`: `1.0 .. 5000.0 ms`
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DynamicEqBand.set_params(
+    mut b: DynamicEqBand,
+    shape: DynEqShape,
+    freq_hz: f64,
+    q: f64,
+    static_gain_db: f64,
+    threshold_db: f64,
+    ratio: f64,
+    range_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+) {
+    let f = if freq_hz == freq_hz { blood_dsp_core.math.clamp_f64(freq_hz, 20.0, 0.49 * b.sample_rate) } else { 1000.0 }
+    let qq = if q == q { blood_dsp_core.math.clamp_f64(q, 0.1, 20.0) } else { blood_dsp_core.biquad.BUTTERWORTH_Q }
+    let sg = if static_gain_db == static_gain_db { blood_dsp_core.math.clamp_f64(static_gain_db, -24.0, 24.0) } else { 0.0 }
+    let thr = if threshold_db == threshold_db { blood_dsp_core.math.clamp_f64(threshold_db, -60.0, 0.0) } else { -24.0 }
+    let rat = if ratio == ratio { blood_dsp_core.math.clamp_f64(ratio, 1.0, 20.0) } else { 2.0 }
+    let rng = if range_db == range_db { blood_dsp_core.math.clamp_f64(range_db, -24.0, 24.0) } else { 0.0 }
+    let att = if attack_ms == attack_ms { blood_dsp_core.math.clamp_f64(attack_ms, 0.1, 500.0) } else { 10.0 }
+    let rel = if release_ms == release_ms { blood_dsp_core.math.clamp_f64(release_ms, 1.0, 5000.0) } else { 100.0 }
+
+    let filter_changed = (shape != b.shape) || (f != b.freq_hz) || (qq != b.q) || (sg != b.static_gain_db)
+    b.shape = shape
+    b.freq_hz = f
+    b.q = qq
+    b.static_gain_db = sg
+    b.threshold_db = thr
+    b.ratio = rat
+    b.range_db = rng
+    b.attack_ms = att
+    b.release_ms = rel
+    b.recompute_ballistics()
+    if b.fresh {
+        b.snap_filters()
+    } else if filter_changed {
+        b.dirty = true
+    }
+}
+
+/// Enables or disables solo-listening to the filtered sidechain detector signal.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DynamicEqBand.set_solo_detector(mut b: DynamicEqBand, solo: bool) {
+    b.solo_detector = solo
+}
+
+/// Live total band gain in dB (`static_gain_db + dynamic_offset_db`).
+pub fn DynamicEqBand.current_gain_db(b: DynamicEqBand) -> f64 {
+    blood_dsp_core.math.clamp_f64(b.static_gain_db + b.dyn_gain_db, -48.0, 48.0)
+}
+
+/// Live dynamic gain offset alone in dB (0.0 when below threshold or `range_db == 0`).
+pub fn DynamicEqBand.dynamic_offset_db(b: DynamicEqBand) -> f64 {
+    b.dyn_gain_db
+}
+
+/// Current sidechain detector level in dBFS (floored at `-120.0 dB`).
+pub fn DynamicEqBand.detector_level_db(b: DynamicEqBand) -> f64 {
+    if b.env > 1.0e-6 { 20.0 * std.f64.log10(b.env) } else { -120.0 }
+}
+
+/// Analytical live magnitude response in dB of this band at `freq_hz`.
+pub fn DynamicEqBand.magnitude_db(b: DynamicEqBand, freq_hz: f64) -> f64 {
+    b.eq_chain.magnitude_db(freq_hz, b.sample_rate)
+}
+
+/// Control-rate dynamics update executed every `DYN_EQ_CONTROL_BLOCK` (16) samples.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn DynamicEqBand.control_step(mut b: DynamicEqBand) {
+    b.eq_chain.land()
+    b.det_chain.land()
+
+    let level_db = if b.env > 1.0e-6 { 20.0 * std.f64.log10(b.env) } else { -120.0 }
+    let over = level_db - b.threshold_db
+    let target_dyn = if over > 0.0 && b.range_db != 0.0 {
+        let raw = over * (1.0 - 1.0 / b.ratio)
+        if b.range_db < 0.0 {
+            let max_cut = -b.range_db
+            -(if raw < max_cut { raw } else { max_cut })
+        } else {
+            if raw < b.range_db { raw } else { b.range_db }
+        }
+    } else {
+        0.0
+    }
+
+    let engaging = std.f64.abs(target_dyn) > std.f64.abs(b.dyn_gain_db)
+    let coeff = if engaging { b.k_att } else { b.k_rel }
+    b.dyn_gain_db = blood_dsp_core.math.flush_denormal_f64(b.dyn_gain_db + coeff * (target_dyn - b.dyn_gain_db))
+    if std.f64.abs(b.dyn_gain_db) < 1.0e-6 && target_dyn == 0.0 {
+        b.dyn_gain_db = 0.0
+    }
+
+    let total = blood_dsp_core.math.clamp_f64(b.static_gain_db + b.dyn_gain_db, -48.0, 48.0)
+    if b.dirty {
+        b.det_chain.aim_biquad(
+            design_dyn_detector_filter(b.shape, b.sample_rate, b.freq_hz, b.q),
+            DYN_EQ_CONTROL_BLOCK.to_u32(),
+        )
+    }
+    if b.dirty || std.f64.abs(total - b.last_designed_gain_db) > 1.0e-7 {
+        b.eq_chain.aim_biquad(
+            design_dyn_eq_filter(b.shape, b.sample_rate, b.freq_hz, b.q, total),
+            DYN_EQ_CONTROL_BLOCK.to_u32(),
+        )
+        b.last_designed_gain_db = total
+        b.dirty = false
+    }
+}
+
+/// Processes one stereo sample pair driven by an explicit external stereo sidechain `(sc_l, sc_r)`.
+/// Zero RT heap allocations; NaN/Inf/subnormal safe.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DynamicEqBand.process_stereo_sc(
+    mut b: DynamicEqBand, in_l: f64, in_r: f64, sc_l: f64, sc_r: f64,
+) -> (f64, f64) {
+    if b.fresh {
+        b.fresh = false
+        b.clock = 0u64
+    } else if b.clock == 0u64 {
+        b.control_step()
+    }
+    b.clock = (b.clock + 1u64) % DYN_EQ_CONTROL_BLOCK
+
+    let (det_l, det_r) = b.det_chain.process_stereo(sc_l, sc_r)
+    let al = std.f64.abs(det_l)
+    let ar = std.f64.abs(det_r)
+    let p = if al > ar { al } else { ar }
+    b.env = blood_dsp_core.math.flush_denormal_f64(
+        if p > b.env { p } else { b.env * b.k_det_rel },
+    )
+
+    let (out_l, out_r) = b.eq_chain.process_stereo(in_l, in_r)
+    if b.solo_detector {
+        (det_l, det_r)
+    } else {
+        (out_l, out_r)
+    }
+}
+
+/// Processes one stereo sample pair using the band's own input as internal sidechain.
+/// Zero RT heap allocations; NaN/Inf/subnormal safe.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn DynamicEqBand.process_stereo(mut b: DynamicEqBand, in_l: f64, in_r: f64) -> (f64, f64) {
+    b.process_stereo_sc(in_l, in_r, in_l, in_r)
+}

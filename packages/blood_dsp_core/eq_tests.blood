@@ -1,0 +1,986 @@
+namespace blood_dsp_core.eq_tests
+
+// Exhaustive verification suite for GitHub issue #21 (filter & EQ toolkit):
+//   - Chebyshev Type I (orders 1..16, LP/HP, passband ripple bounds, closed-form & sharper than Butterworth)
+//   - Chebyshev Type II (orders 1..16, LP/HP, flat passband < 0.05 dB, stopband >= stopband_db, unit-circle zeros)
+//   - Elliptic / Cauer (AGM K(k) & sn/cn/dn, orders 1..8, LP/HP, ripple + stopband + sharper than Cheb I & II, stability)
+//   - Linear-phase Type I FIR (all 4 windows, exact symmetry, (N-1)/2 delay, sinc LP/HP/BP, RealFftF64 EQ,
+//     complementary LinearPhaseCrossover unity sum < 1e-5, AssetPipe click-free swap + ReaperCap teardown)
+//   - SlidingSvfChain (steady-state exact match vs Biquad/SectionCascade, zipper-free sweep, section grow/shrink)
+//   - DynamicEqBand (below-threshold static unity, accurate cut & boost, Bell/LowShelf/HighShelf, external SC,
+//     solo detector, reset determinism, 44.1/48/96/192 kHz, NaN/Inf/subnormal safety)
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const Q_BW: f64 = 0.70710678118654752440
+priv const SR: f64 = 48000.0
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+priv fn db(x: f64) -> f64 { 20.0 * std.f64.log10(if x > 1.0e-30 { x } else { 1.0e-30 }) }
+
+priv fn log_hz(i: u32, n: u32, lo: f64, hi: f64) -> f64 {
+    lo * std.f64.pow(hi / lo, i.to_f64() / (n - 1u32).to_f64())
+}
+
+priv fn lin_hz(i: u32, n: u32, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * (i.to_f64() / (n - 1u32).to_f64())
+}
+
+priv fn warp(f: f64, fc: f64, sr: f64) -> f64 {
+    std.f64.tan(PI * f / sr) / std.f64.tan(PI * fc / sr)
+}
+
+priv fn dft_mag_f64(ir: [f64], hz: f64, sr: f64) -> f64 {
+    let w = TAU * hz / sr
+    let re = 0.0
+    let im = 0.0
+    let n = 0u64
+    while n < ir.len() {
+        let a = w * n.to_f64()
+        re = re + ir[n] * std.f64.cos(a)
+        im = im - ir[n] * std.f64.sin(a)
+        n = n + 1u64
+    }
+    std.f64.sqrt(re * re + im * im)
+}
+
+priv fn dft_mag_f32(ir: [f32], hz: f64, sr: f64) -> f64 {
+    let w = TAU * hz / sr
+    let re = 0.0
+    let im = 0.0
+    let n = 0u64
+    while n < ir.len() {
+        let a = w * n.to_f64()
+        let v = ir[n].to_f64()
+        re = re + v * std.f64.cos(a)
+        im = im - v * std.f64.sin(a)
+        n = n + 1u64
+    }
+    std.f64.sqrt(re * re + im * im)
+}
+
+/// Chebyshev polynomial T_N(x) by exact three-term recurrence.
+priv fn cheb_poly(n: u32, x: f64) -> f64 {
+    if n == 0u32 { return 1.0 }
+    if n == 1u32 { return x }
+    let t0 = 1.0
+    let t1 = x
+    let k = 2u32
+    while k <= n {
+        let t2 = 2.0 * x * t1 - t0
+        t0 = t1
+        t1 = t2
+        k = k + 1u32
+    }
+    t1
+}
+
+/// Binary search for the frequency in `[lo, hi]` where a low-pass cascade crosses `target_db`.
+priv fn find_lp_crossing_hz(f: blood_dsp_core.cascade.SectionCascade, lo_in: f64, hi_in: f64, target_db: f64) -> f64 {
+    let lo = lo_in
+    let hi = hi_in
+    let i = 0u32
+    while i < 64u32 {
+        let mid = 0.5 * (lo + hi)
+        if f.magnitude_db(mid) > target_db {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        i = i + 1u32
+    }
+    0.5 * (lo + hi)
+}
+
+priv struct TestRng {
+    pub state: u64
+}
+
+priv fn TestRng.new(seed: u64) -> TestRng {
+    TestRng { state: if seed != 0u64 { seed } else { 0x1234_5678_9ABC_DEF1u64 } }
+}
+
+@overflow(wrap)
+priv fn TestRng.next_f32(mut r: TestRng) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    let v = (x & 0x7FFF_FFFFu64).to_f64() / 2147483647.0
+    (v * 2.0 - 1.0).to_f32()
+}
+
+// ============================================================================
+// 1. Chebyshev Type I Tests
+// ============================================================================
+
+test "chebyshev1_closed_form_ripple_bounds_and_unity_peak_all_orders" {
+    let ripples: [f64; 4] = [0.05, 0.5, 1.0, 3.0]
+    let f = blood_dsp_core.cascade.SectionCascade.new(SR)
+    let ri = 0u64
+    while ri < 4u64 {
+        let rp = ripples[ri]
+        let eps2 = std.f64.pow(10.0, rp / 10.0) - 1.0
+        let n = 1u32
+        while n <= 16u32 {
+            // Low-pass
+            f.set_chebyshev1_lowpass(n, 2000.0, rp)
+            assert f.is_stable()
+            assert near(f.magnitude_db(2000.0), -rp, 1.0e-5)
+            // Odd orders hit 0 dB at DC; even orders compensate -ripple_db at DC so peak is 0 dB.
+            let expected_dc = if (n % 2u32) == 1u32 { 0.0 } else { -rp }
+            assert near(f.magnitude_db(0.0), expected_dc, 1.0e-5)
+
+            let pb_max = -600.0
+            let pb_min = 600.0
+            let i = 0u32
+            while i < 120u32 {
+                let hz = lin_hz(i, 120u32, 0.0, 2000.0)
+                let mdb = f.magnitude_db(hz)
+                if mdb > pb_max { pb_max = mdb }
+                if mdb < pb_min { pb_min = mdb }
+                let tn = cheb_poly(n, warp(hz, 2000.0, SR))
+                let want = -10.0 * std.f64.log10(1.0 + eps2 * tn * tn)
+                assert near(mdb, want, 1.0e-4)
+                i = i + 1u32
+            }
+            assert pb_max <= 1.0e-5
+            assert pb_min >= -rp - 1.0e-4
+            if n >= 2u32 {
+                assert pb_max > -0.05 // reaches peak near 0 dB
+            }
+
+            // High-pass
+            f.set_chebyshev1_highpass(n, 2000.0, rp)
+            assert f.is_stable()
+            assert near(f.magnitude_db(2000.0), -rp, 1.0e-5)
+            let expected_nyq = if (n % 2u32) == 1u32 { 0.0 } else { -rp }
+            assert near(f.magnitude_db(24000.0), expected_nyq, 1.0e-5)
+            assert f.magnitude_db(1.0) < -20.0 * n.to_f64() + 20.0
+            let j = 0u32
+            while j < 80u32 {
+                let hz = log_hz(j, 80u32, 2000.0, 23990.0)
+                let mdb = f.magnitude_db(hz)
+                assert mdb <= 1.0e-5 && mdb >= -rp - 1.0e-4
+                j = j + 1u32
+            }
+            n = n + 1u32
+        }
+        ri = ri + 1u64
+    }
+}
+
+test "chebyshev1_sharper_rolloff_than_butterworth_and_impulse_matches" {
+    let orders: [u32; 4] = [2u32, 4u32, 6u32, 8u32]
+    let cheb = blood_dsp_core.cascade.SectionCascade.new(SR)
+    let bw = blood_dsp_core.cascade.SectionCascade.new(SR)
+    let k = 0u64
+    while k < 4u64 {
+        let n = orders[k]
+        // At equal -3.0103 dB cutoff (ripple = 3.0103 dB), Chebyshev I is strictly steeper for all N >= 2.
+        cheb.set_chebyshev1_lowpass(n, 1000.0, 3.010299956639812)
+        bw.set_butterworth_lowpass(n, 1000.0, Q_BW, .Cookbook)
+        assert cheb.magnitude_db(2000.0) < bw.magnitude_db(2000.0) - 4.0
+        assert cheb.magnitude_db(4000.0) < bw.magnitude_db(4000.0) - 4.0
+
+        // Even with tight 1.0 dB ripple, Chebyshev I drops more steeply from fc -> 2*fc for all N >= 2,
+        // and already beats Butterworth in absolute dB for all N >= 4!
+        cheb.set_chebyshev1_lowpass(n, 1000.0, 1.0)
+        let cheb_drop = cheb.magnitude_db(1000.0) - cheb.magnitude_db(2000.0)
+        let bw_drop = bw.magnitude_db(1000.0) - bw.magnitude_db(2000.0)
+        assert cheb_drop > bw_drop + 1.0
+        if n >= 4u32 {
+            assert cheb.magnitude_db(2000.0) < bw.magnitude_db(2000.0) - 6.0
+        }
+
+        cheb.set_chebyshev1_highpass(n, 2000.0, 3.010299956639812)
+        bw.set_butterworth_highpass(n, 2000.0, Q_BW, .Cookbook)
+        assert cheb.magnitude_db(1000.0) < bw.magnitude_db(1000.0) - 4.0
+        k = k + 1u64
+    }
+
+    // Time-domain impulse DFT verification
+    cheb.reset()
+    cheb.set_chebyshev1_lowpass(6u32, 2000.0, 0.5)
+    let ir = Vec.filled<f64>(4096u64, 0.0)
+    let i = 0u64
+    while i < 4096u64 {
+        ir[i] = cheb.process(if i == 0u64 { 1.0 } else { 0.0 })
+        i = i + 1u64
+    }
+    let test_f: [f64; 4] = [500.0, 1500.0, 2000.0, 4000.0]
+    let m = 0u64
+    while m < 4u64 {
+        assert near(dft_mag_f64(ir.view_of(), test_f[m], SR), cheb.magnitude(test_f[m]), 1.0e-6)
+        m = m + 1u64
+    }
+}
+
+// ============================================================================
+// 2. Chebyshev Type II (Inverse Chebyshev) Tests
+// ============================================================================
+
+test "chebyshev2_flat_passband_stopband_attenuation_and_unit_circle_zeros" {
+    let orders: [u32; 6] = [1u32, 2u32, 4u32, 6u32, 8u32, 16u32]
+    let stops: [f64; 3] = [30.0, 50.0, 80.0]
+    let f = blood_dsp_core.cascade.SectionCascade.new(SR)
+
+    let si = 0u64
+    while si < 3u64 {
+        let rs = stops[si]
+        let oi = 0u64
+        while oi < 6u64 {
+            let n = orders[oi]
+            // Low-pass: stopband edge at 4000 Hz
+            f.set_chebyshev2_lowpass(n, 4000.0, rs)
+            assert f.is_stable()
+            assert near(f.magnitude_db(0.0), 0.0, 1.0e-6)
+            assert near(f.magnitude_db(4000.0), -rs, 1.0e-4)
+
+            // Exact closed-form match & monotonically flat passband (< 0.05 dB inside flat passband)
+            let g2 = std.f64.pow(10.0, rs / 10.0) - 1.0
+            let prev = f.magnitude_db(0.0)
+            let p = 1u32
+            while p < 40u32 {
+                let hz = lin_hz(p, 40u32, 20.0, 3500.0)
+                let cur = f.magnitude_db(hz)
+                let inv_w = 1.0 / warp(hz, 4000.0, SR)
+                let tn = cheb_poly(n, inv_w)
+                let tn2 = tn * tn
+                let want = 10.0 * std.f64.log10(tn2 / (g2 + tn2))
+                assert near(cur, want, 1.0e-3)
+                assert cur <= prev + 1.0e-9
+                prev = cur
+                p = p + 1u32
+            }
+            if n >= 6u32 {
+                // Flat passband < 0.05 dB across 0..1000 Hz even at 80 dB stopband attenuation
+                assert f.magnitude_db(1000.0) > -0.05
+            }
+
+            // Entire stopband >= rs attenuation
+            let j = 0u32
+            while j < 120u32 {
+                let hz = lin_hz(j, 120u32, 4000.0, 23990.0)
+                assert f.magnitude_db(hz) <= -rs + 1.0e-3
+                j = j + 1u32
+            }
+
+            // High-pass: stopband edge at 2000 Hz
+            f.set_chebyshev2_highpass(n, 2000.0, rs)
+            assert f.is_stable()
+            assert near(f.magnitude_db(24000.0), 0.0, 1.0e-6)
+            assert near(f.magnitude_db(2000.0), -rs, 1.0e-4)
+            if n >= 6u32 {
+                assert f.magnitude_db(8000.0) > -0.05
+                assert f.magnitude_db(16000.0) > -0.05
+            }
+            let h = 0u32
+            while h < 80u32 {
+                let hz = lin_hz(h, 80u32, 1.0, 2000.0)
+                assert f.magnitude_db(hz) <= -rs + 1.0e-3
+                h = h + 1u32
+            }
+            oi = oi + 1u64
+        }
+        si = si + 1u64
+    }
+
+    // Verify finite transmission zeros sit strictly on the unit circle for N = 4 LP at 4000 Hz.
+    let d4 = blood_dsp_core.cascade.design_chebyshev2_lowpass(SR, 4u32, 4000.0, 60.0)
+    assert d4.section_count == 2u64
+    // Analog zeros at W_z = 1 / cos((2m - 1)*pi/8) for m = 1, 2
+    let k_warp = std.f64.tan(PI * 4000.0 / SR)
+    let m = 1u32
+    while m <= 2u32 {
+        let wz = 1.0 / std.f64.cos((2u32 * m - 1u32).to_f64() * PI / 8.0)
+        let fz = (SR / PI) * std.f64.atan2(k_warp * wz, 1.0)
+        assert d4.magnitude_db(fz, SR) < -120.0
+        m = m + 1u32
+    }
+}
+
+// ============================================================================
+// 3. Elliptic / Cauer Tests (AGM + Filter Accuracy + Transition Sharpness)
+// ============================================================================
+
+test "agm_elliptic_math_identities" {
+    // K(0) == pi/2
+    assert near(blood_dsp_core.cascade.complete_elliptic_k(0.0), 0.5 * PI, 1.0e-14)
+    // K(1/sqrt(2)) == 1.8540746773013719...
+    let k_half = 1.0 / std.f64.sqrt(2.0)
+    let kk = blood_dsp_core.cascade.complete_elliptic_k(k_half)
+    assert near(kk, 1.8540746773013719, 1.0e-13)
+
+    // sn^2 + cn^2 = 1 and dn^2 + k^2*sn^2 = 1 across moduli and arguments
+    let ks: [f64; 4] = [0.1, 0.5, 0.85, 0.999]
+    let i = 0u64
+    while i < 4u64 {
+        let k = ks[i]
+        let kp = std.f64.sqrt(1.0 - k * k)
+        let kv = blood_dsp_core.cascade.complete_elliptic_k(k)
+        // Exact half-quarter-period identity: sn(K/2, k) = 1 / sqrt(1 + k')
+        let (sn_h, cn_h, dn_h) = blood_dsp_core.cascade.jacobi_elliptic(0.5 * kv, k)
+        assert near(sn_h, 1.0 / std.f64.sqrt(1.0 + kp), 1.0e-12)
+        assert near(dn_h, std.f64.sqrt(kp), 1.0e-12)
+        assert near(sn_h * sn_h + cn_h * cn_h, 1.0, 1.0e-14)
+
+        let j = 0u32
+        while j < 10u32 {
+            let u = kv * (j.to_f64() / 9.0)
+            let (sn, cn, dn) = blood_dsp_core.cascade.jacobi_elliptic(u, k)
+            assert near(sn * sn + cn * cn, 1.0, 1.0e-14)
+            assert near(dn * dn + k * k * sn * sn, 1.0, 1.0e-14)
+            j = j + 1u32
+        }
+        i = i + 1u64
+    }
+}
+
+test "elliptic_ripple_stopband_stability_and_impulse_all_orders" {
+    let f = blood_dsp_core.cascade.SectionCascade.new(SR)
+    let rp = 0.5
+    let rs = 50.0
+    let fc = 2000.0
+
+    let n = 1u32
+    while n <= 8u32 {
+        // Low-pass
+        f.set_elliptic_lowpass(n, fc, rp, rs)
+        assert f.is_stable()
+        assert near(f.magnitude_db(fc), -rp, 1.0e-4)
+        let expected_dc = if (n % 2u32) == 1u32 { 0.0 } else { -rp }
+        assert near(f.magnitude_db(0.0), expected_dc, 1.0e-4)
+
+        let fs_edge = blood_dsp_core.cascade.elliptic_stopband_hz(SR, n, fc, rp, rs, false)
+        assert fs_edge > fc
+        assert near(f.magnitude_db(fs_edge), -rs, 1.0e-3)
+
+        // Passband ripple strictly within [-rp, 0]
+        let i = 0u32
+        while i < 100u32 {
+            let hz = lin_hz(i, 100u32, 0.0, fc)
+            let mdb = f.magnitude_db(hz)
+            assert mdb <= 1.0e-4 && mdb >= -rp - 1.0e-4
+            i = i + 1u32
+        }
+        // Stopband attenuation >= rs from fs_edge to Nyquist
+        let j = 0u32
+        while j < 100u32 {
+            let hz = lin_hz(j, 100u32, fs_edge, 23990.0)
+            assert f.magnitude_db(hz) <= -rs + 1.0e-2
+            j = j + 1u32
+        }
+
+        // High-pass
+        f.set_elliptic_highpass(n, 4000.0, rp, rs)
+        assert f.is_stable()
+        assert near(f.magnitude_db(4000.0), -rp, 1.0e-4)
+        let expected_nyq = if (n % 2u32) == 1u32 { 0.0 } else { -rp }
+        assert near(f.magnitude_db(24000.0), expected_nyq, 1.0e-4)
+        let hp_stop = blood_dsp_core.cascade.elliptic_stopband_hz(SR, n, 4000.0, rp, rs, true)
+        assert hp_stop < 4000.0
+        assert near(f.magnitude_db(hp_stop), -rs, 1.0e-3)
+        let h = 0u32
+        while h < 80u32 {
+            let hz = lin_hz(h, 80u32, 1.0, hp_stop)
+            assert f.magnitude_db(hz) <= -rs + 1.0e-2
+            h = h + 1u32
+        }
+        n = n + 1u32
+    }
+
+    // Time-domain impulse DFT verification for order 5 elliptic LP
+    f.reset()
+    f.set_elliptic_lowpass(5u32, 2000.0, 0.5, 60.0)
+    let ir = Vec.filled<f64>(4096u64, 0.0)
+    let idx = 0u64
+    while idx < 4096u64 {
+        ir[idx] = f.process(if idx == 0u64 { 1.0 } else { 0.0 })
+        idx = idx + 1u64
+    }
+    let test_f: [f64; 4] = [500.0, 1800.0, 2000.0, 3500.0]
+    let m = 0u64
+    while m < 4u64 {
+        assert near(dft_mag_f64(ir.view_of(), test_f[m], SR), f.magnitude(test_f[m]), 1.0e-5)
+        m = m + 1u64
+    }
+}
+
+test "elliptic_sharper_transition_than_both_chebyshev1_and_chebyshev2" {
+    let orders: [u32; 4] = [3u32, 4u32, 6u32, 8u32]
+    let rp = 0.5
+    let rs = 60.0
+    let fc = 2000.0
+    let c1 = blood_dsp_core.cascade.SectionCascade.new(SR)
+    let c2 = blood_dsp_core.cascade.SectionCascade.new(SR)
+    let el = blood_dsp_core.cascade.SectionCascade.new(SR)
+
+    let k = 0u64
+    while k < 4u64 {
+        let n = orders[k]
+        c1.set_chebyshev1_lowpass(n, fc, rp)
+        c2.set_chebyshev2_lowpass(n, 6000.0, rs)
+        el.set_elliptic_lowpass(n, fc, rp, rs)
+
+        // Transition ratio = tan(pi*f_stop/sr) / tan(pi*f_pass/sr) between -rp dB and -rs dB.
+        let c1_stop = find_lp_crossing_hz(c1, fc, 23900.0, -rs)
+        let ratio_c1 = warp(c1_stop, fc, SR)
+
+        let c2_pass = find_lp_crossing_hz(c2, 10.0, 6000.0, -rp)
+        let ratio_c2 = warp(6000.0, c2_pass, SR)
+
+        let el_stop = blood_dsp_core.cascade.elliptic_stopband_hz(SR, n, fc, rp, rs, false)
+        let ratio_el = warp(el_stop, fc, SR)
+
+        // Elliptic must have a strictly smaller (sharper!) transition ratio than both Cheb I & Cheb II!
+        assert ratio_el < ratio_c1 * 0.85
+        assert ratio_el < ratio_c2 * 0.85
+        k = k + 1u64
+    }
+}
+
+test "classical_iir_stability_across_sample_rates_and_extremes" {
+    let srs: [f64; 4] = [44100.0, 48000.0, 96000.0, 192000.0]
+    let si = 0u64
+    while si < 4u64 {
+        let sr = srs[si]
+        let f = blood_dsp_core.cascade.SectionCascade.new(sr)
+        let fcs: [f64; 3] = [40.0, 1000.0, 0.42 * sr]
+        let fi = 0u64
+        while fi < 3u64 {
+            let fc = fcs[fi]
+            f.set_chebyshev1_lowpass(12u32, fc, 3.0)
+            assert f.is_stable()
+            f.set_chebyshev2_highpass(12u32, fc, 80.0)
+            assert f.is_stable()
+            f.set_elliptic_lowpass(8u32, fc, 0.05, 90.0)
+            assert f.is_stable()
+            f.set_elliptic_highpass(8u32, fc, 3.0, 20.0)
+            assert f.is_stable()
+            fi = fi + 1u64
+        }
+        si = si + 1u64
+    }
+
+    // Hostile NaN/Inf/out-of-range inputs remain strictly stable and finite.
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let f = blood_dsp_core.cascade.SectionCascade.new(nan)
+    f.set_chebyshev1_lowpass(99u32, nan, inf)
+    assert f.is_stable()
+    let y1 = f.process(1.0)
+    assert (y1 - y1) == 0.0
+    f.set_chebyshev2_highpass(0u32, -100.0, nan)
+    assert f.is_stable()
+    let y2 = f.process(1.0)
+    assert (y2 - y2) == 0.0
+    f.set_elliptic_lowpass(99u32, inf, nan, -50.0)
+    assert f.is_stable()
+    let y3 = f.process(1.0)
+    assert (y3 - y3) == 0.0
+}
+
+// ============================================================================
+// 4. Linear-Phase FIR, Crossover, and AssetPipe Swap Tests
+// ============================================================================
+
+test "linear_phase_fir_exact_symmetry_group_delay_and_sinc_responses" {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let wins: [blood_dsp_core.eq.FirWindow; 4] = [.Hann, .Hamming, .BlackmanHarris, .Kaiser]
+    let wi = 0u64
+    while wi < 4u64 {
+        let lp = blood_dsp_core.eq.design_sinc_lowpass(129u64, 4000.0, SR, wins[wi], 8.0)
+        assert lp.num_taps == 129u64
+        assert lp.group_delay_samples == 64u32
+        // Exact bit-for-bit symmetry h[k] == h[N - 1 - k]
+        let k = 0u64
+        while k < 64u64 {
+            assert lp.taps[k] == lp.taps[128u64 - k]
+            k = k + 1u64
+        }
+        // Unity DC gain and deep stopband
+        assert near(lp.magnitude(0.0, SR), 1.0, 1.0e-5)
+        assert lp.magnitude_db(12000.0, SR) < -40.0
+        blood_dsp_core.eq.reclaim_linear_phase_kernel(move lp, cap)
+        wi = wi + 1u64
+    }
+
+    // High-pass & Band-pass symmetry, passband unity, stopband attenuation, and exact impulse delay
+    let hp = blood_dsp_core.eq.design_sinc_highpass(129u64, 4000.0, SR, .Kaiser, 8.0)
+    let j = 0u64
+    while j < 64u64 {
+        assert hp.taps[j] == hp.taps[128u64 - j]
+        j = j + 1u64
+    }
+    assert hp.magnitude(0.0, SR) < 1.0e-5
+    assert near(hp.magnitude(24000.0, SR), 1.0, 1.0e-4)
+    assert hp.magnitude_db(1000.0, SR) < -65.0
+
+    let bp = blood_dsp_core.eq.design_sinc_bandpass(257u64, 2000.0, 6000.0, SR, .BlackmanHarris, 0.0)
+    assert bp.num_taps == 257u64
+    assert bp.group_delay_samples == 128u32
+    let b = 0u64
+    while b < 128u64 {
+        assert bp.taps[b] == bp.taps[256u64 - b]
+        b = b + 1u64
+    }
+    assert near(bp.magnitude(4000.0, SR), 1.0, 1.0e-4)
+    assert bp.magnitude_db(200.0, SR) < -60.0
+    assert bp.magnitude_db(14000.0, SR) < -60.0
+
+    // Impulse response peak at exact (N-1)/2 = 256 for max-length 513-tap FIR
+    let lp513 = blood_dsp_core.eq.design_sinc_lowpass(513u64, 6000.0, SR, .Kaiser, 8.5)
+    let fir = blood_dsp_core.eq.LinearPhaseFir.new(513u64)
+    assert fir.latency_samples() == 256u32
+    let peak_idx = 0u64
+    let peak_val = -1.0f32
+    let ir_l = Vec.filled<f32>(1024u64, 0.0f32)
+    let i = 0u64
+    while i < 1024u64 {
+        let imp = if i == 0u64 { 1.0f32 } else { 0.0f32 }
+        let (yl, yr) = fir.process_stereo(imp, imp * 0.5f32, lp513)
+        assert std.f32.abs(yr - yl * 0.5f32) < 1.0e-6f32
+        ir_l[i] = yl
+        if yl > peak_val {
+            peak_val = yl
+            peak_idx = i
+        }
+        i = i + 1u64
+    }
+    assert peak_idx == 256u64
+    assert near(dft_mag_f32(ir_l.view_of(), 1000.0, SR), 1.0, 1.0e-4)
+    assert db(dft_mag_f32(ir_l.view_of(), 10000.0, SR)) < -75.0
+
+    blood_dsp_core.eq.reclaim_linear_phase_kernel(move hp, cap)
+    blood_dsp_core.eq.reclaim_linear_phase_kernel(move bp, cap)
+    blood_dsp_core.eq.reclaim_linear_phase_kernel(move lp513, cap)
+}
+
+test "linear_phase_eq_frequency_sampled_curve_matches_target" {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    // 1. Flat curve (all 1.0) -> exact delayed delta at (N-1)/2
+    let flat = Vec.filled<f64>(257u64, 1.0)
+    let k_flat = blood_dsp_core.eq.design_linear_phase_eq(129u64, flat.view_of(), .Hann, 0.0)
+    assert std.f32.abs(k_flat.taps[64] - 1.0f32) < 1.0e-5f32
+    let z = 0u64
+    while z < 129u64 {
+        if z != 64u64 { assert std.f32.abs(k_flat.taps[z]) < 1.0e-5f32 }
+        z = z + 1u64
+    }
+
+    // 2. Arbitrary EQ curve: +6 dB bell at 2 kHz, -6 dB bell at 8 kHz sampled from analytical biquads
+    let bell1 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, 2000.0, 1.5, 6.0)
+    let bell2 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, 8000.0, 2.0, -6.0)
+    let bins = Vec.filled<f64>(513u64, 1.0)
+    let b = 0u64
+    while b < 513u64 {
+        let hz = (b.to_f64() / 512.0) * (0.5 * SR)
+        bins[b] = bell1.magnitude(hz, SR) * bell2.magnitude(hz, SR)
+        b = b + 1u64
+    }
+    let k_eq = blood_dsp_core.eq.design_linear_phase_eq(257u64, bins.view_of(), .Kaiser, 6.0)
+    assert k_eq.num_taps == 257u64
+    assert k_eq.group_delay_samples == 128u32
+    // Exact symmetry
+    let s = 0u64
+    while s < 128u64 {
+        assert k_eq.taps[s] == k_eq.taps[256u64 - s]
+        s = s + 1u64
+    }
+    // Check response tracks desired combined target curve accurately across the spectrum
+    // (257-tap Kaiser beta=6 mainlobe smooths peak slightly; 513-tap tightens error < 0.08 dB)
+    let k_eq513 = blood_dsp_core.eq.design_linear_phase_eq(513u64, bins.view_of(), .Kaiser, 6.0)
+    assert k_eq513.num_taps == 513u64
+    assert k_eq513.group_delay_samples == 256u32
+    let check_hz: [f64; 5] = [200.0, 2000.0, 4500.0, 8000.0, 16000.0]
+    let ci = 0u64
+    while ci < 5u64 {
+        let hz = check_hz[ci]
+        let want_db = db(bell1.magnitude(hz, SR) * bell2.magnitude(hz, SR))
+        assert std.f64.abs(k_eq.magnitude_db(hz, SR) - want_db) <= 0.30
+        assert std.f64.abs(k_eq513.magnitude_db(hz, SR) - want_db) <= 0.08
+        ci = ci + 1u64
+    }
+
+    blood_dsp_core.eq.reclaim_linear_phase_kernel(move k_flat, cap)
+    blood_dsp_core.eq.reclaim_linear_phase_kernel(move k_eq, cap)
+    blood_dsp_core.eq.reclaim_linear_phase_kernel(move k_eq513, cap)
+}
+
+test "linear_phase_crossover_exact_unity_sum_and_band_isolation" {
+    let xover = blood_dsp_core.eq.LinearPhaseCrossover.new(SR, 2000.0, 257u64, .Kaiser, 8.0)
+    let delay = xover.latency_samples()
+    assert delay == 128u32
+
+    // Random stereo signal: verify low + high == delayed_input within < 1e-5 sample-for-sample!
+    let rng = TestRng.new(42u64)
+    let n_samp = 2048u64
+    let in_l = Vec.filled<f32>(n_samp, 0.0f32)
+    let in_r = Vec.filled<f32>(n_samp, 0.0f32)
+    let max_sum_err = 0.0f32
+    let i = 0u64
+    while i < n_samp {
+        let xl = rng.next_f32()
+        let xr = rng.next_f32()
+        in_l[i] = xl
+        in_r[i] = xr
+        let (ll, lr, hl, hr) = xover.process_stereo(xl, xr)
+        let exp_l = if i >= delay.to_u64() { in_l[i - delay.to_u64()] } else { 0.0f32 }
+        let exp_r = if i >= delay.to_u64() { in_r[i - delay.to_u64()] } else { 0.0f32 }
+        let el = std.f32.abs((ll + hl) - exp_l)
+        let er = std.f32.abs((lr + hr) - exp_r)
+        if el > max_sum_err { max_sum_err = el }
+        if er > max_sum_err { max_sum_err = er }
+        i = i + 1u64
+    }
+    assert max_sum_err < 1.0e-5f32
+
+    // Band separation & -6.02 dB crossover point
+    let (ml_lo, mh_lo) = xover.magnitudes(400.0)
+    let (ml_xo, mh_xo) = xover.magnitudes(2000.0)
+    let (ml_hi, mh_hi) = xover.magnitudes(8000.0)
+    assert near(db(ml_lo), 0.0, 0.05) && db(mh_lo) < -65.0
+    assert near(db(ml_xo), -6.0206, 0.15) && near(db(mh_xo), -6.0206, 0.15)
+    assert db(ml_hi) < -65.0 && near(db(mh_hi), 0.0, 0.05)
+
+    // In-place retuning preserves unity sum and shifts crossover frequency cleanly
+    xover.set_crossover(4000.0, .BlackmanHarris, 0.0)
+    xover.reset()
+    let (ml_new_xo, mh_new_xo) = xover.magnitudes(4000.0)
+    assert near(db(ml_new_xo), -6.0206, 0.15) && near(db(mh_new_xo), -6.0206, 0.15)
+    let (m_lo, m_hi) = xover.process_mono(1.0f32)
+    assert std.f32.abs(m_lo + m_hi) < 1.0e-5f32 // at sample 0, delayed_input is 0
+}
+
+test "linear_phase_eq_asset_pipe_click_free_swap_and_reclaim" {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let k_init = blood_dsp_core.eq.LinearPhaseKernel.identity(129u64)
+    let (worker, eq, key) = blood_dsp_core.eq.linear_phase_eq_pair(move k_init)
+    assert eq.latency_samples() == 64u32
+
+    // Prime with a 500 Hz sine wave (amplitude 0.5)
+    let prev_l = 0.0f32
+    let i = 0u64
+    while i < 256u64 {
+        let s = (0.5 * std.f64.sin(TAU * 500.0 * i.to_f64() / SR)).to_f32()
+        let (yl, _) = eq.process_stereo_rt(s, s)
+        prev_l = yl
+        i = i + 1u64
+    }
+
+    // Build a +6 dB low-frequency / flat kernel (2.0x gain) and publish off-thread
+    let boost_bins = Vec.filled<f64>(129u64, 2.0)
+    let k_boost = blood_dsp_core.eq.design_linear_phase_eq(129u64, boost_bins.view_of(), .Hann, 0.0)
+    let published = worker.publish(
+        key,
+        cap,
+        move k_boost,
+        { c, move k => blood_dsp_core.eq.reclaim_linear_phase_kernel(move k, c) },
+    )
+    assert published
+
+    // Process 256 more samples across the hop boundary + 64-sample raised-cosine crossfade.
+    // Max derivative of 500 Hz amplitude-1.0 sine is 2*pi*500/48000 = 0.0654 per sample;
+    // an abrupt step from 0.5 -> 1.0 would jump up to 0.50, while raised-cosine stays < 0.09!
+    let max_delta = 0.0f32
+    let max_out_after = 0.0f32
+    let j = 0u64
+    while j < 256u64 {
+        let n = 256u64 + j
+        let s = (0.5 * std.f64.sin(TAU * 500.0 * n.to_f64() / SR)).to_f32()
+        let (yl, _) = eq.process_stereo_rt(s, s)
+        let d = std.f32.abs(yl - prev_l)
+        if d > max_delta { max_delta = d }
+        prev_l = yl
+        if j >= 160u64 && std.f32.abs(yl) > max_out_after { max_out_after = std.f32.abs(yl) }
+        j = j + 1u64
+    }
+    assert eq.swap_count == 1u64
+    assert max_delta < 0.12f32
+    assert std.f32.abs(max_out_after - 1.0f32) < 0.02f32
+
+    // Drain reaper off-thread and confirm the displaced kernel was returned cleanly
+    let reclaimed = worker.drain_reaper(
+        key,
+        cap,
+        { => blood_dsp_core.eq.LinearPhaseKernel.empty() },
+        { c, move k => blood_dsp_core.eq.reclaim_linear_phase_kernel(move k, c) },
+    )
+    assert reclaimed == 1u64
+
+    eq.destroy_off_rt(cap)
+    worker.destroy_off_rt(cap, { c, move k => blood_dsp_core.eq.reclaim_linear_phase_kernel(move k, c) })
+}
+
+// ============================================================================
+// 5. SlidingSvfChain Tests
+// ============================================================================
+
+test "sliding_svf_chain_matches_biquad_and_cascade_exactly" {
+    // 1. Single matched bell section matches Biquad impulse response to < 1e-10
+    let q = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(SR, 1500.0, 2.5, 9.0)
+    let bq = blood_dsp_core.biquad.Biquad.new(q)
+    let svf = blood_dsp_core.eq.SlidingSvfChain.new()
+    svf.set_biquad(q)
+    assert near(svf.magnitude_db(1500.0, SR), q.magnitude_db(1500.0, SR), 1.0e-8)
+
+    let max_err = 0.0
+    let i = 0u64
+    while i < 2048u64 {
+        let inp = if i == 0u64 { 1.0 } else { 0.0 }
+        let yb = bq.process(inp)
+        let (yl, yr) = svf.process_stereo(inp, inp)
+        assert yl == yr
+        let e = std.f64.abs(yl - yb)
+        if e > max_err { max_err = e }
+        i = i + 1u64
+    }
+    assert max_err < 1.0e-10
+
+    // 2. Multi-section 6th-order Elliptic cascade matches SectionCascade to < 1e-9
+    let ellip_d = blood_dsp_core.cascade.design_elliptic_lowpass(SR, 6u32, 2500.0, 0.5, 60.0)
+    let cas = blood_dsp_core.cascade.SectionCascade.new(SR)
+    cas.apply_sections(ellip_d)
+    let svf_cas = blood_dsp_core.eq.SlidingSvfChain.new()
+    svf_cas.set_cascade_sections(ellip_d)
+    assert svf_cas.section_count == 3u64
+    let max_cas_err = 0.0
+    let j = 0u64
+    while j < 2048u64 {
+        let inp = if j == 0u64 { 1.0 } else { 0.0 }
+        let yc = cas.process(inp)
+        let ys = svf_cas.process_mono(inp)
+        let e = std.f64.abs(yc - ys)
+        if e > max_cas_err { max_cas_err = e }
+        j = j + 1u64
+    }
+    assert max_cas_err < 1.0e-9
+}
+
+test "sliding_svf_chain_zipper_free_fast_sweep_and_section_resize" {
+    let ch = blood_dsp_core.eq.SlidingSvfChain.new()
+    ch.set_biquad(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, 200.0, 4.0))
+
+    // Sweep cutoff rapidly from 200 Hz -> 8000 Hz over 960 samples (20 ms) in 16-sample hops
+    let prev = 0.0
+    let max_jump = 0.0
+    let n = 0u64
+    while n < 960u64 {
+        if (n % 16u64) == 0u64 {
+            let t = (n + 16u64).to_f64() / 960.0
+            let fc = 200.0 * std.f64.pow(40.0, t)
+            ch.aim_biquad(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(SR, fc, 4.0), 16u32)
+        }
+        let x = 0.25 * std.f64.sin(TAU * 440.0 * n.to_f64() / SR)
+        let (yl, yr) = ch.process_stereo(x, x)
+        assert (yl - yl) == 0.0 && (yr - yr) == 0.0
+        assert std.f64.abs(yl) < 4.0
+        if n > 0u64 {
+            let d = std.f64.abs(yl - prev)
+            if d > max_jump { max_jump = d }
+        }
+        prev = yl
+        n = n + 1u64
+    }
+    assert !ch.sliding
+    assert max_jump < 0.25
+
+    // Grow from 1 section -> 4 sections (8th-order Elliptic), then shrink back to 1 section cleanly
+    let d8 = blood_dsp_core.cascade.design_elliptic_lowpass(SR, 8u32, 3000.0, 0.5, 60.0)
+    ch.aim_cascade_sections(d8, 32u32)
+    assert ch.section_count == 4u64 && ch.sliding
+    let s = 0u32
+    while s < 32u32 {
+        let _ = ch.process_mono(0.1)
+        s = s + 1u32
+    }
+    assert !ch.sliding && ch.section_count == 4u64
+
+    ch.aim_biquad(blood_dsp_core.biquad.BiquadCoeffs.identity(), 32u32)
+    assert ch.section_count == 4u64 && ch.target_count == 1u64 && ch.sliding
+    let s2 = 0u32
+    while s2 < 32u32 {
+        let _ = ch.process_mono(0.1)
+        s2 = s2 + 1u32
+    }
+    assert !ch.sliding && ch.section_count == 1u64
+}
+
+// ============================================================================
+// 6. DynamicEqBand Tests
+// ============================================================================
+
+priv fn measure_band_tone_db(
+    mut b: blood_dsp_core.eq.DynamicEqBand,
+    freq_hz: f64,
+    amp_in: f64,
+    sc_amp: f64,
+    external_sc: bool,
+    sr: f64,
+    warmup: u64,
+    meas: u64,
+) -> f64 {
+    let sum_in2 = 0.0
+    let sum_out2 = 0.0
+    let n = 0u64
+    while n < warmup + meas {
+        let s = std.f64.sin(TAU * freq_hz * n.to_f64() / sr)
+        let x = amp_in * s
+        let (yl, _) = if external_sc {
+            let sc = sc_amp * s
+            b.process_stereo_sc(x, x, sc, sc)
+        } else {
+            b.process_stereo(x, x)
+        }
+        if n >= warmup {
+            sum_in2 = sum_in2 + x * x
+            sum_out2 = sum_out2 + yl * yl
+        }
+        n = n + 1u64
+    }
+    10.0 * std.f64.log10((sum_out2 + 1.0e-30) / (sum_in2 + 1.0e-30))
+}
+
+test "dynamic_eq_static_unity_below_threshold_and_accurate_cut_and_boost" {
+    let b = blood_dsp_core.eq.DynamicEqBand.new(SR)
+    // 1. Below threshold: static unity (0 dB static, threshold -20 dB, ratio 4:1, range -12 dB)
+    b.set_params(.Bell, 1000.0, 1.5, 0.0, -20.0, 4.0, -12.0, 5.0, 50.0)
+    let amp_quiet = blood_dsp_core.math.db_to_lin_f64(-32.0)
+    let gain_quiet = measure_band_tone_db(mut b, 1000.0, amp_quiet, 0.0, false, SR, 4000u64, 2000u64)
+    assert near(gain_quiet, 0.0, 0.02)
+    assert near(b.dynamic_offset_db(), 0.0, 1.0e-4)
+    assert near(b.current_gain_db(), 0.0, 1.0e-4)
+
+    // 2. Dynamic CUT above threshold: -8 dBFS input (+12 dB over -20 dB thr) at 4:1 -> -9.0 dB cut!
+    b.reset()
+    let amp_loud = blood_dsp_core.math.db_to_lin_f64(-8.0)
+    let gain_cut = measure_band_tone_db(mut b, 1000.0, amp_loud, 0.0, false, SR, 8000u64, 4000u64)
+    assert near(b.current_gain_db(), -9.0, 0.35)
+    assert near(gain_cut, -9.0, 0.4)
+    assert near(b.magnitude_db(1000.0), b.current_gain_db(), 0.15)
+
+    // Range clamp check: 0 dBFS input (+20 dB over -> 15 dB raw) must clamp at range = -12.0 dB!
+    let gain_clamped = measure_band_tone_db(mut b, 1000.0, 1.0, 0.0, false, SR, 8000u64, 4000u64)
+    assert near(b.current_gain_db(), -12.0, 0.2)
+    assert near(gain_clamped, -12.0, 0.25)
+
+    // 3. Dynamic BOOST above threshold: +12 dB range, -20 dB thr, 4:1, -8 dBFS input -> +9.0 dB boost!
+    b.reset()
+    b.set_params(.Bell, 1000.0, 1.5, 0.0, -20.0, 4.0, 12.0, 5.0, 50.0)
+    let gain_boost = measure_band_tone_db(mut b, 1000.0, amp_loud, 0.0, false, SR, 8000u64, 4000u64)
+    assert near(b.current_gain_db(), 9.0, 0.35)
+    assert near(gain_boost, 9.0, 0.4)
+
+    // 4. Static gain + dynamic offset combine cleanly (+3 dB static - 9 dB dynamic = -6 dB)
+    b.reset()
+    b.set_params(.Bell, 1000.0, 1.5, 3.0, -20.0, 4.0, -12.0, 5.0, 50.0)
+    let gain_combo = measure_band_tone_db(mut b, 1000.0, amp_loud, 0.0, false, SR, 8000u64, 4000u64)
+    assert near(b.current_gain_db(), -6.0, 0.35)
+    assert near(gain_combo, -6.0, 0.4)
+}
+
+test "dynamic_eq_low_shelf_high_shelf_external_sidechain_and_solo" {
+    // 1. LowShelf dynamic cut triggered by 120 Hz bass energy
+    let lo = blood_dsp_core.eq.DynamicEqBand.new(SR)
+    lo.set_params(.LowShelf, 300.0, Q_BW, 0.0, -20.0, 4.0, -12.0, 5.0, 80.0)
+    let amp_m8 = blood_dsp_core.math.db_to_lin_f64(-8.0)
+    let lo_gain = measure_band_tone_db(mut lo, 80.0, amp_m8, 0.0, false, SR, 12000u64, 4000u64)
+    assert lo.current_gain_db() < -5.0 && lo_gain < -5.0
+
+    // 2. HighShelf dynamic boost triggered by 8 kHz treble energy
+    let hi = blood_dsp_core.eq.DynamicEqBand.new(SR)
+    hi.set_params(.HighShelf, 3000.0, Q_BW, 0.0, -20.0, 4.0, 12.0, 5.0, 80.0)
+    let hi_gain = measure_band_tone_db(mut hi, 8000.0, amp_m8, 0.0, false, SR, 8000u64, 4000u64)
+    assert hi.current_gain_db() > 7.0 && hi_gain > 7.0
+
+    // 3. External sidechain: quiet main (-36 dBFS) ducked by loud SC (-6 dBFS),
+    //    and loud main (-6 dBFS) untouched when SC is silent!
+    let sc_band = blood_dsp_core.eq.DynamicEqBand.new(SR)
+    sc_band.set_params(.Bell, 1000.0, 1.5, 0.0, -24.0, 4.0, -12.0, 5.0, 50.0)
+    let amp_m36 = blood_dsp_core.math.db_to_lin_f64(-36.0)
+    let amp_m6 = blood_dsp_core.math.db_to_lin_f64(-6.0)
+    let ducked = measure_band_tone_db(mut sc_band, 1000.0, amp_m36, amp_m6, true, SR, 8000u64, 4000u64)
+    assert near(sc_band.current_gain_db(), -12.0, 0.3)
+    assert near(ducked, -12.0, 0.35)
+
+    sc_band.reset()
+    let untouched = measure_band_tone_db(mut sc_band, 1000.0, amp_m6, 0.0, true, SR, 6000u64, 3000u64)
+    assert near(sc_band.current_gain_db(), 0.0, 1.0e-4)
+    assert near(untouched, 0.0, 0.02)
+
+    // 4. Solo detector isolates in-band frequency and attenuates out-of-band frequency
+    sc_band.reset()
+    sc_band.set_solo_detector(true)
+    let in_band_db = measure_band_tone_db(mut sc_band, 1000.0, 0.5, 0.0, false, SR, 4000u64, 2000u64)
+    assert near(in_band_db, 0.0, 0.1)
+    assert sc_band.detector_level_db() > -8.0
+    sc_band.reset()
+    let out_band_db = measure_band_tone_db(mut sc_band, 8000.0, 0.5, 0.0, false, SR, 4000u64, 2000u64)
+    assert out_band_db < -18.0
+}
+
+test "dynamic_eq_reset_determinism_sample_rates_and_nan_inf_subnormal_safety" {
+    // 1. Reset determinism: bit-identical output replay
+    let b = blood_dsp_core.eq.DynamicEqBand.new(SR)
+    b.set_params(.Bell, 1200.0, 2.0, 2.0, -18.0, 3.0, -10.0, 4.0, 40.0)
+    let pass1 = Vec.filled<f64>(1024u64, 0.0)
+    let i = 0u64
+    while i < 1024u64 {
+        let x = 0.7 * std.f64.sin(TAU * 1200.0 * i.to_f64() / SR)
+        let (yl, _) = b.process_stereo(x, x * 0.5)
+        pass1[i] = yl
+        i = i + 1u64
+    }
+    b.reset()
+    let j = 0u64
+    while j < 1024u64 {
+        let x = 0.7 * std.f64.sin(TAU * 1200.0 * j.to_f64() / SR)
+        let (yl, _) = b.process_stereo(x, x * 0.5)
+        assert yl == pass1[j]
+        j = j + 1u64
+    }
+
+    // 2. Sample rates 44.1 / 48 / 96 / 192 kHz
+    let srs: [f64; 4] = [44100.0, 48000.0, 96000.0, 192000.0]
+    let si = 0u64
+    while si < 4u64 {
+        let sr = srs[si]
+        let band = blood_dsp_core.eq.DynamicEqBand.new(sr)
+        band.set_params(.Bell, 1000.0, 1.5, 0.0, -20.0, 4.0, -12.0, 5.0, 50.0)
+        let amp = blood_dsp_core.math.db_to_lin_f64(-8.0)
+        let warm = (sr * 0.15).to_u64()
+        let meas = (sr * 0.05).to_u64()
+        let g = measure_band_tone_db(mut band, 1000.0, amp, 0.0, false, sr, warm, meas)
+        assert near(g, -9.0, 0.5)
+        si = si + 1u64
+    }
+
+    // 3. NaN, Inf, -Inf, and subnormal injection never corrupts state or produces non-finite audio
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let sub = 1.0e-310
+    b.reset()
+    b.set_params(.Bell, nan, inf, nan, -inf, nan, inf, -1.0, nan)
+    let k = 0u64
+    while k < 128u64 {
+        let in_l = if k == 0u64 { nan } else if k == 1u64 { inf } else if k == 2u64 { -inf } else if k < 16u64 { sub } else { 0.0 }
+        let sc_l = if k == 3u64 { nan } else if k == 4u64 { inf } else { sub }
+        let (yl, yr) = b.process_stereo_sc(in_l, sub, sc_l, -inf)
+        assert (yl - yl) == 0.0 && (yr - yr) == 0.0
+        k = k + 1u64
+    }
+    // After flushing with silence, subnormals are flushed cleanly to 0.0
+    let (fl, fr) = b.process_stereo(0.0, 0.0)
+    assert fl == 0.0 && fr == 0.0
+    assert (b.current_gain_db() - b.current_gain_db()) == 0.0
+
+    // NaN/Inf safety on LinearPhaseCrossover too
+    let xo = blood_dsp_core.eq.LinearPhaseCrossover.new(48000.0, 1000.0, 65u64, .Hann, 0.0)
+    let nan32 = 0.0f32 / 0.0f32
+    let inf32 = 1.0f32 / 0.0f32
+    let (ll, lr, hl, hr) = xo.process_stereo(nan32, inf32)
+    assert (ll - ll) == 0.0f32 && (lr - lr) == 0.0f32 && (hl - hl) == 0.0f32 && (hr - hr) == 0.0f32
+}
