@@ -115,6 +115,9 @@ const WASM_MODULE_CACHE = new Map();
 
 async function fetchAndCompileBloodWasm(wasmUrl) {
   const resp = await fetch(wasmUrl);
+  if (!resp.ok) {
+    throw new Error(`${new URL(resp.url).pathname} is missing (HTTP ${resp.status}). In a checkout, run: just build-core-wasm`);
+  }
   if (typeof WebAssembly.compileStreaming === "function") {
     try {
       return await WebAssembly.compileStreaming(resp.clone());

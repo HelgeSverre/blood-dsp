@@ -248,9 +248,9 @@ run key *args: (_standalone key)
 examples: _ensure-cli
     @{ printf 'KEY\tBUNDLE\tUI\tTITLE\n'; build/bin/blood-dsp examples list; } | column -t -s "$(printf '\t')"
 
-# Serve the web playground
+# Build what changed for the web and serve the playground
 [group('run')]
-web-demo port="8787": _ensure-cli
+web-demo port="8787": build-core-wasm
     build/bin/blood-dsp serve --port "{{port}}"
 
 # Retake an example's README screenshot from its standalone, then its web thumbnail
