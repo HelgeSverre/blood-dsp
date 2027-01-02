@@ -39,6 +39,10 @@ pub const HIT_PIANO_KEY: u32     = 15u32
 pub const HIT_CUSTOM: u32        = 16u32
 pub const HIT_MENU_PANEL: u32    = 17u32
 pub const HIT_CUSTOM_DRAG: u32   = 18u32
+/// Two-parameter surface (`xy_pad_control`): `id` is the horizontal parameter, `opt` the vertical one.
+pub const HIT_XY_PAD: u32        = 19u32
+/// Draggable point that moves one or two parameters (`xy_handle_control`). `-1` means no parameter.
+pub const HIT_XY_HANDLE: u32     = 20u32
 /// Base constant for plugin-defined custom hit target kinds (`>= 64`) that never collide with built-ins.
 pub const HIT_CUSTOM_BASE: u32   = 64u32
 
@@ -469,6 +473,29 @@ pub struct WidgetContext {
     priv drag_accum_norm: f32
     priv param_defaults: Vec<f32>
     priv midi_queue: Vec<UiMidiMsg>
+    priv spans: Vec<HandleSpan>
+    priv drag_span_w: f32
+    priv drag_span_h: f32
+    priv drag_accum_y: f32
+}
+
+/// Pixels of travel for the full range of an `xy_handle_control`, kept beside its hit target.
+@derive(Copy)
+priv struct HandleSpan {
+    pid_x: i32
+    pid_y: i32
+    w: f32
+    h: f32
+}
+
+/// State of a two-parameter control. `x` and `y` are normalized, `y` grows upward.
+@derive(Copy, Eq)
+pub struct XyState {
+    pub hovered: bool
+    pub active: bool
+    pub focused: bool
+    pub x: f32
+    pub y: f32
 }
 
 pub fn WidgetContext.new() -> WidgetContext {
@@ -503,11 +530,16 @@ pub fn WidgetContext.new() -> WidgetContext {
         drag_accum_norm: 0.0f32
         param_defaults: Vec.new<f32>()
         midi_queue: Vec.with_capacity<UiMidiMsg>(16u64)
+        spans: Vec.with_capacity<HandleSpan>(16u64)
+        drag_span_w: 1.0f32
+        drag_span_h: 1.0f32
+        drag_accum_y: 0.0f32
     }
 }
 
 pub fn WidgetContext.begin_frame(mut ctx: WidgetContext) {
     ctx.hits.clear()
+    ctx.spans.clear()
 }
 
 pub fn WidgetContext.register_hit(
@@ -889,6 +921,84 @@ pub fn WidgetContext.custom_drag_control(
     st
 }
 
+/// Headless two-parameter surface. A press jumps to the pointer and a drag follows it; Shift drags
+/// ten times finer (`knob_fine_mult`) and a double-click resets both parameters. Tab reaches the
+/// two parameters one after the other, and the arrow keys move the focused one.
+pub fn WidgetContext.xy_pad_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_x: u32,
+    param_y: u32,
+    r: blood_dsp_ui.scene.Rect,
+    tooltip: str,
+) -> XyState {
+    let st = xy_state(ctx, store, HIT_XY_PAD, param_x.to_i32(), param_y.to_i32())
+    register_key_stop(mut ctx, param_x.to_i32(), r)
+    register_key_stop(mut ctx, param_y.to_i32(), r)
+    ctx.register_hit(r, HIT_XY_PAD, param_x.to_i32(), param_y.to_i32(), tooltip)
+    st
+}
+
+/// Headless draggable point for a curve or an envelope. `param_x` or `param_y` may be `-1` when the
+/// point moves one way only. `span_w` and `span_h` are the pixels of travel for the full range.
+/// The point moves with the pointer and never jumps. Shift, double-click and keys as `xy_pad_control`.
+pub fn WidgetContext.xy_handle_control(
+    mut ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    param_x: i32,
+    param_y: i32,
+    r: blood_dsp_ui.scene.Rect,
+    span_w: f32,
+    span_h: f32,
+    tooltip: str,
+) -> XyState {
+    let st = xy_state(ctx, store, HIT_XY_HANDLE, param_x, param_y)
+    register_key_stop(mut ctx, param_x, r)
+    register_key_stop(mut ctx, param_y, r)
+    ctx.register_hit(r, HIT_XY_HANDLE, param_x, param_y, tooltip)
+    ctx.spans.push(HandleSpan { pid_x: param_x, pid_y: param_y, w: span_w, h: span_h })
+    st
+}
+
+// An empty rect is never under the pointer, so this target only serves Tab and the arrow keys.
+priv fn register_key_stop(mut ctx: WidgetContext, pid: i32, r: blood_dsp_ui.scene.Rect) {
+    if pid >= 0i32 {
+        ctx.register_hit(blood_dsp_ui.layout.rect(r.cx(), r.cy(), 0.0f32, 0.0f32), HIT_KNOB, pid, 0i32, "")
+    }
+}
+
+priv fn read_norm_or(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, pid: i32, other: f32) -> f32 {
+    if pid < 0i32 { return other }
+    blood_dsp_core.math.clamp_f32(read_norm(store, pid.to_u32()), 0.0f32, 1.0f32)
+}
+
+priv fn xy_state(
+    ctx: WidgetContext,
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    kind: u32,
+    pid_x: i32,
+    pid_y: i32,
+) -> XyState {
+    XyState {
+        hovered: ctx.is_hovered(kind, pid_x, pid_y)
+        active: ctx.active_kind == kind && ctx.active_id == pid_x && ctx.active_opt == pid_y
+        focused: ctx.focused_id >= 0i32 && (ctx.focused_id == pid_x || ctx.focused_id == pid_y)
+        x: read_norm_or(store, pid_x, 0.0f32)
+        y: read_norm_or(store, pid_y, 0.0f32)
+    }
+}
+
+priv fn write_xy(
+    store: std.sync.Shared<blood_dsp_params.store.ParamStore>,
+    pid_x: i32,
+    pid_y: i32,
+    x: f32,
+    y: f32,
+) {
+    if pid_x >= 0i32 { write_norm(store, pid_x.to_u32(), x) }
+    if pid_y >= 0i32 { write_norm(store, pid_y.to_u32(), y) }
+}
+
 priv fn read_norm(store: std.sync.Shared<blood_dsp_params.store.ParamStore>, param_id: u32) -> f32 {
     std.sync.Shared.with(store, { st => st.get_normalized(param_id.to_u64()) })
 }
@@ -911,7 +1021,7 @@ priv fn cursor_for_hit_kind(kind: u32) -> u32 {
     if kind == HIT_SLIDER_H {
         return blood_dsp_ui.canvas.CURSOR_LEFT_RIGHT
     }
-    if kind == HIT_CUSTOM_DRAG {
+    if kind == HIT_CUSTOM_DRAG || kind == HIT_XY_PAD || kind == HIT_XY_HANDLE {
         return blood_dsp_ui.canvas.CURSOR_CROSSHAIR
     }
     if kind == HIT_MENU_PANEL {
@@ -1053,6 +1163,10 @@ pub fn WidgetContext.handle_pointer(
             if (ctx.active_kind == HIT_KNOB || ctx.active_kind == HIT_SLIDER_H || ctx.active_kind == HIT_SLIDER_V) && ctx.active_id >= 0i32 {
                 act.gesture_end = true
                 act.value = read_norm(store, ctx.active_id.to_u32()).to_f64()
+            } else if ctx.active_kind == HIT_XY_PAD || ctx.active_kind == HIT_XY_HANDLE {
+                act.gesture_end = true
+                act.rel_x = ctx.drag_accum_norm
+                act.rel_y = ctx.drag_accum_y
             } else if ctx.active_kind == HIT_CUSTOM_DRAG || ctx.active_kind >= HIT_CUSTOM_BASE {
                 let (rx, ry) = hit_rel_xy(ctx.drag_rect, x, y)
                 act.gesture_end = true
@@ -1129,6 +1243,34 @@ pub fn WidgetContext.handle_pointer(
             act.opt = ctx.active_opt
             act.value = next_v.to_f64()
             act.cursor = blood_dsp_ui.canvas.CURSOR_UP_DOWN
+            act.dirty = true
+            return act
+        }
+        if ctx.active_kind == HIT_XY_PAD || ctx.active_kind == HIT_XY_HANDLE {
+            let fmult = if ctx.knob_fine_mult > 1.0f32 { ctx.knob_fine_mult } else { 10.0f32 }
+            let k = if fine { 1.0f32 / fmult } else { 1.0f32 }
+            let dx = x - ctx.drag_last_x
+            let dy = y - ctx.drag_last_y
+            ctx.drag_last_x = x
+            ctx.drag_last_y = y
+            if ctx.active_kind == HIT_XY_PAD && !fine {
+                let (rx, ry) = hit_rel_xy(ctx.drag_rect, x, y)
+                ctx.drag_accum_norm = rx
+                ctx.drag_accum_y = 1.0f32 - ry
+            } else {
+                ctx.drag_accum_norm = blood_dsp_core.math.clamp_f32(ctx.drag_accum_norm + k * dx / ctx.drag_span_w, 0.0f32, 1.0f32)
+                ctx.drag_accum_y = blood_dsp_core.math.clamp_f32(ctx.drag_accum_y - k * dy / ctx.drag_span_h, 0.0f32, 1.0f32)
+            }
+            write_xy(store, ctx.active_id, ctx.active_opt, ctx.drag_accum_norm, ctx.drag_accum_y)
+            ctx.dirty = true
+            act.kind = ctx.active_kind
+            act.id = ctx.active_id
+            act.opt = ctx.active_opt
+            act.drag_dx = dx
+            act.drag_dy = dy
+            act.rel_x = ctx.drag_accum_norm
+            act.rel_y = ctx.drag_accum_y
+            act.cursor = blood_dsp_ui.canvas.CURSOR_CROSSHAIR
             act.dirty = true
             return act
         }
@@ -1237,6 +1379,27 @@ pub fn WidgetContext.handle_pointer(
                     act.id = h.id
                     act.opt = h.opt
                     act.value = def_v.to_f64()
+                    act.triggered = true
+                    act.gesture_begin = true
+                    act.gesture_end = true
+                    act.cursor = cursor_for_hit_kind(h.kind)
+                    act.dirty = true
+                    return act
+                }
+                if h.kind == HIT_XY_PAD || h.kind == HIT_XY_HANDLE {
+                    let dx = if h.id >= 0i32 { default_norm_for(ctx, h.id.to_u32()) } else { 0.0f32 }
+                    let dy = if h.opt >= 0i32 { default_norm_for(ctx, h.opt.to_u32()) } else { 0.0f32 }
+                    write_xy(store, h.id, h.opt, dx, dy)
+                    ctx.focused_id = if h.id >= 0i32 { h.id } else { h.opt }
+                    ctx.active_kind = HIT_NONE
+                    ctx.active_id = -1i32
+                    ctx.active_opt = 0i32
+                    ctx.dirty = true
+                    act.kind = h.kind
+                    act.id = h.id
+                    act.opt = h.opt
+                    act.rel_x = dx
+                    act.rel_y = dy
                     act.triggered = true
                     act.gesture_begin = true
                     act.gesture_end = true
@@ -1485,6 +1648,40 @@ pub fn WidgetContext.handle_pointer(
                 act.midi_status = 0x90u8
                 act.midi_d1 = h.id.to_u8()
                 act.midi_d2 = 100u8
+                act.dirty = true
+                return act
+            }
+
+            if h.kind == HIT_XY_PAD || h.kind == HIT_XY_HANDLE {
+                ctx.begin_custom_drag(h.kind, h.id, h.opt, h.box, x, y)
+                ctx.drag_span_w = max_f32(h.box.w, 1.0f32)
+                ctx.drag_span_h = max_f32(h.box.h, 1.0f32)
+                ctx.drag_accum_norm = read_norm_or(store, h.id, 0.0f32)
+                ctx.drag_accum_y = read_norm_or(store, h.opt, 0.0f32)
+                if h.kind == HIT_XY_HANDLE {
+                    let si = 0u64
+                    while si < ctx.spans.len() {
+                        let sp = ctx.spans[si]
+                        if sp.pid_x == h.id && sp.pid_y == h.opt {
+                            ctx.drag_span_w = max_f32(sp.w, 1.0f32)
+                            ctx.drag_span_h = max_f32(sp.h, 1.0f32)
+                        }
+                        si = si + 1u64
+                    }
+                } else if !fine {
+                    let (rx, ry) = hit_rel_xy(h.box, x, y)
+                    ctx.drag_accum_norm = rx
+                    ctx.drag_accum_y = 1.0f32 - ry
+                    write_xy(store, h.id, h.opt, rx, 1.0f32 - ry)
+                }
+                ctx.focused_id = if h.id >= 0i32 { h.id } else { h.opt }
+                act.kind = h.kind
+                act.id = h.id
+                act.opt = h.opt
+                act.rel_x = ctx.drag_accum_norm
+                act.rel_y = ctx.drag_accum_y
+                act.triggered = true
+                act.gesture_begin = true
                 act.dirty = true
                 return act
             }
