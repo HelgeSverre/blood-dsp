@@ -1,6 +1,6 @@
 # Framework Development Guide
 
-This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the reference portfolio (17 reference plugins across 16 bundles).
+This guide is for **Blood DSP framework contributors** and developers who clone this repository to work on the core packages, format shims, or the reference portfolio (18 reference plugins across 17 bundles).
 
 *(If you are building your own audio plugin using Blood DSP, you do **not** need to clone this repository — follow the **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** instead.)*
 

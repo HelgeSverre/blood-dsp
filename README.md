@@ -142,6 +142,11 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
       <strong><a href="https://helgesverre.github.io/blood-dsp/#bloodwork">Bloodwork</a></strong><br>
       <sub>0→0 MIDI · Monitor and logger that passes every message through: decoded log, 16 channel vials, stuck-note flags, clipboard copy &amp; <code>.mid</code> export</sub>
     </td>
+    <td align="center" width="33%">
+      <a href="https://helgesverre.github.io/blood-dsp/#blood_eq"><img src="assets/examples/blood_eq.png" alt="Blood EQ 24-Band Equalizer" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_eq">Blood EQ</a></strong><br>
+      <sub>4→2 · 24-band equalizer: matched filters, stereo, left/right and mid/side bands, dynamic bells &amp; shelves with external side-chain, and a curve you edit over the live spectrum</sub>
+    </td>
   </tr>
 </table>
 

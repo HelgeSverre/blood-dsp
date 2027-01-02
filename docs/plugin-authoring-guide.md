@@ -2,7 +2,7 @@
 
 This guide covers building, testing, linting, and bundling your own audio plugin with **Blood DSP** — without cloning the Blood DSP repository.
 
-*(Looking to contribute to Blood DSP itself or build the 17 reference plugins across 16 bundles? See the **[Framework Development Guide](framework-development.md)** instead.)*
+*(Looking to contribute to Blood DSP itself or build the 18 reference plugins across 17 bundles? See the **[Framework Development Guide](framework-development.md)** instead.)*
 
 ---
 
