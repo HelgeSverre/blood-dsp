@@ -411,7 +411,10 @@ _standalone key: _preflight _ensure-cli
     fi
     if [[ "$EX_UI" == "none" ]]; then
       "{{blood_cc}}" -std=c11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
-        -DBLOOD_RT_PREFIX="$EX_PFX" -I build/deps/miniaudio -I shims/include \
+        -DBLOOD_RT_PREFIX="$EX_PFX" \
+        -DBLOOD_STANDALONE_AUDIO_IN="${EX_IN}u" -DBLOOD_STANDALONE_MAIN_IN_CH="${EX_MAIN_IN}u" \
+        -DBLOOD_STANDALONE_AUDIO_OUT="${EX_OUT}u" -DBLOOD_STANDALONE_MAIN_OUT_CH="${EX_MAIN_OUT}u" \
+        -I build/deps/miniaudio -I shims/include -I shims/standalone \
         shims/standalone/standalone_main.c "$core" \
         -framework CoreAudio -framework CoreFoundation -framework AudioToolbox \
         -lpthread -lm -o "$EX_BIN"
@@ -447,9 +450,10 @@ _standalone key: _preflight _ensure-cli
     "{{blood_cc}}" -fobjc-arc -O2 -Wall -Wextra -Werror \
       -DBLOOD_RT_PREFIX="$EX_PFX" -DBLOOD_UI_CANVAS=1 -DBLOOD_UI_METAL=1 $key_def \
       -DBLOOD_STANDALONE_AUDIO=1 -DBLOOD_STANDALONE_PLUGIN_INDEX="${EX_INDEX}u" \
-      -DBLOOD_STANDALONE_AUDIO_IN="${EX_IN}u" -DBLOOD_STANDALONE_AUDIO_OUT="${EX_OUT}u" \
+      -DBLOOD_STANDALONE_AUDIO_IN="${EX_IN}u" -DBLOOD_STANDALONE_MAIN_IN_CH="${EX_MAIN_IN}u" \
+      -DBLOOD_STANDALONE_AUDIO_OUT="${EX_OUT}u" -DBLOOD_STANDALONE_MAIN_OUT_CH="${EX_MAIN_OUT}u" \
       -DBLOOD_STANDALONE_TITLE="\"${EX_TITLE}\"" \
-      -I "$assets" -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native \
+      -I "$assets" -I build/gen -I build/deps/miniaudio -I shims/include -I shims/ui_native -I shims/standalone \
       shims/ui_native/blood_ui_macos.m shims/ui_native/blood_ui_metal.m shims/standalone/blood_standalone_gui_macos.m "$core" \
       -framework Cocoa -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore -framework ImageIO -framework CoreAudio \
       -framework AudioToolbox -framework CoreMIDI -framework CoreFoundation \

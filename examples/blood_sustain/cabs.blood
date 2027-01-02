@@ -1,0 +1,244 @@
+namespace blood_sustain.cabs
+
+// Studio-voiced procedural 2,048-tap cabinet impulse responses and 64-point log-frequency magnitude
+// curve analysis. All built-in IRs are synthesized off-thread at the session sample rate from
+// physically motivated driver cone resonances, enclosure modes, off-axis mic damping, and early
+// reflections — zero copyrighted audio assets, zero RT allocations.
+
+pub const BUILTIN_CAB_COUNT: u32 = 4u32
+pub const CURVE_POINTS: u64 = 64u64
+pub const CURVE_MIN_HZ: f64 = 35.0
+pub const CURVE_MAX_HZ: f64 = 16000.0
+
+priv fn run_biquad_chain(
+    mut buf: Vec<f32>,
+    c0: blood_dsp_core.biquad.BiquadCoeffs,
+    c1: blood_dsp_core.biquad.BiquadCoeffs,
+    c2: blood_dsp_core.biquad.BiquadCoeffs,
+    c3: blood_dsp_core.biquad.BiquadCoeffs,
+    c4: blood_dsp_core.biquad.BiquadCoeffs,
+    c5: blood_dsp_core.biquad.BiquadCoeffs,
+) {
+    let f0 = blood_dsp_core.biquad.Biquad.new(c0)
+    let f1 = blood_dsp_core.biquad.Biquad.new(c1)
+    let f2 = blood_dsp_core.biquad.Biquad.new(c2)
+    let f3 = blood_dsp_core.biquad.Biquad.new(c3)
+    let f4 = blood_dsp_core.biquad.Biquad.new(c4)
+    let f5 = blood_dsp_core.biquad.Biquad.new(c5)
+    let i = 0u64
+    let n = buf.len()
+    while i < n {
+        let x = buf[i].to_f64()
+        x = f0.process(x)
+        x = f1.process(x)
+        x = f2.process(x)
+        x = f3.process(x)
+        x = f4.process(x)
+        x = f5.process(x)
+        buf[i] = x.to_f32()
+        i = i + 1u64
+    }
+}
+
+priv fn add_reflection(mut buf: Vec<f32>, delay_ms: f64, gain: f32, sr: f64) {
+    let d = std.f64.round(delay_ms * 0.001 * sr).to_u64()
+    if d == 0u64 || d >= buf.len() { return }
+    let i = buf.len() - 1u64
+    while i >= d {
+        buf[i] = buf[i] + buf[i - d] * gain
+        if i == d { break }
+        i = i - 1u64
+    }
+}
+
+priv fn normalize_cab_energy(mut buf: Vec<f32>, target_l2: f64) {
+    // Apply gentle raised-cosine fade-out on the last 128 taps so truncation at 2,048 is click-free
+    let n = buf.len()
+    let fade = 128u64
+    let pi = 3.14159265358979323846
+    let k = 0u64
+    while k < fade && n > fade {
+        let idx = n - fade + k
+        let w = 0.5 + 0.5 * std.f64.cos(pi * (k.to_f64() / fade.to_f64()))
+        buf[idx] = (buf[idx].to_f64() * w).to_f32()
+        k = k + 1u64
+    }
+    let e = 0.0
+    let i = 0u64
+    while i < n {
+        let s = buf[i].to_f64()
+        e = e + s * s
+        i = i + 1u64
+    }
+    if e > 1.0e-12 {
+        let sc = (target_l2 / std.f64.sqrt(e)).to_f32()
+        let j = 0u64
+        while j < n {
+            buf[j] = buf[j] * sc
+            j = j + 1u64
+        }
+    }
+}
+
+/// Generates a 2,048-tap studio-voiced mono cabinet IR for built-in index `0..3` at `sample_rate`.
+///   0 = 4x12 12L   (focused high-headroom 12" driver in closed 4x12 — singing lead platform)
+///   1 = 4x12 Warm  (classic 25W ceramic British 4x12 — woody mids, softer top)
+///   2 = 2x12 Open  (open-back 2x12 combo — airy chime, wide box reflections)
+///   3 = Flight Box (small combo mic'd inside a tight flight case — boxy mid peaks & early reflections)
+pub fn generate_builtin_ir(model: u32, sample_rate: f64) -> Vec<f32> {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    let n = blood_dsp_core.cabinet.CABINET_MAX_TAPS
+    let ir = Vec.filled<f32>(n, 0.0f32)
+    ir[0] = 1.0f32
+
+    if model == blood_sustain.params.CAB_4X12_12L {
+        // High-headroom closed 4x12: tight 88 Hz resonance, clear 1.8 kHz presence,
+        // subtle 420 Hz cabinet notch, gentle 5.4 kHz beaming roll-off
+        let c0 = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, 72.0, 0.92)
+        let c1 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 95.0, 2.2, 4.2)
+        let c2 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 410.0, 2.0, -3.4)
+        let c3 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 1850.0, 1.35, 4.6)
+        let c4 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 3650.0, 2.4, -4.8)
+        let c5 = blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 5200.0, 0.85)
+        run_biquad_chain(mut ir, c0, c1, c2, c3, c4, c5)
+        // Secondary steeper ultrasonic cone roll-off
+        let lp2 = blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 6400.0, 0.72))
+        let i = 0u64
+        while i < n { ir[i] = lp2.process(ir[i].to_f64()).to_f32(); i = i + 1u64 }
+        add_reflection(mut ir, 0.42, -0.18f32, sr)
+        add_reflection(mut ir, 1.15, 0.12f32, sr)
+        add_reflection(mut ir, 2.35, -0.07f32, sr)
+        add_reflection(mut ir, 4.80, 0.035f32, sr)
+        normalize_cab_energy(mut ir, 0.56)
+        return ir
+    }
+
+    if model == blood_sustain.params.CAB_4X12_WARM {
+        // Warm British 4x12: woody 115 Hz low-mid thump, 2.35 kHz vocal cone peak,
+        // classic 650 Hz baffle dip, smooth 4.3 kHz dark mic roll-off
+        let c0 = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, 82.0, 1.05)
+        let c1 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 118.0, 2.1, 5.2)
+        let c2 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 640.0, 1.8, -4.6)
+        let c3 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 2350.0, 1.8, 5.4)
+        let c4 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 3900.0, 2.6, -6.2)
+        let c5 = blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 4350.0, 0.88)
+        run_biquad_chain(mut ir, c0, c1, c2, c3, c4, c5)
+        let lp2 = blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 5200.0, 0.72))
+        let i = 0u64
+        while i < n { ir[i] = lp2.process(ir[i].to_f64()).to_f32(); i = i + 1u64 }
+        add_reflection(mut ir, 0.55, -0.22f32, sr)
+        add_reflection(mut ir, 1.45, 0.14f32, sr)
+        add_reflection(mut ir, 3.10, -0.08f32, sr)
+        add_reflection(mut ir, 6.20, 0.04f32, sr)
+        normalize_cab_energy(mut ir, 0.56)
+        return ir
+    }
+
+    if model == blood_sustain.params.CAB_2X12_OPEN {
+        // Open-back 2x12 combo: lighter bottom, open 520 Hz scoop, bright 3.1 kHz sparkle
+        let c0 = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, 95.0, 0.82)
+        let c1 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 130.0, 1.9, 3.2)
+        let c2 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 520.0, 1.5, -5.0)
+        let c3 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 3100.0, 1.6, 4.4)
+        let c4 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 4800.0, 2.4, -3.5)
+        let c5 = blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 5900.0, 0.82)
+        run_biquad_chain(mut ir, c0, c1, c2, c3, c4, c5)
+        let lp2 = blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 7200.0, 0.70))
+        let i = 0u64
+        while i < n { ir[i] = lp2.process(ir[i].to_f64()).to_f32(); i = i + 1u64 }
+        add_reflection(mut ir, 0.85, -0.20f32, sr)
+        add_reflection(mut ir, 2.20, 0.16f32, sr)
+        add_reflection(mut ir, 5.40, -0.10f32, sr)
+        add_reflection(mut ir, 9.80, 0.055f32, sr)
+        normalize_cab_energy(mut ir, 0.55)
+        return ir
+    }
+
+    // CAB_FLIGHT_BOX (model == 3): boxy small combo inside a closed flight case
+    // Strong 210 Hz & 580 Hz enclosure modes, tight comb early reflections (0.6..6 ms), rolled top
+    let c0 = blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, 115.0, 1.15)
+    let c1 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 215.0, 3.2, 6.2)
+    let c2 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 580.0, 2.8, 4.8)
+    let c3 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 1180.0, 2.6, -6.5)
+    let c4 = blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 1750.0, 2.2, 3.8)
+    let c5 = blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 3650.0, 0.95)
+    run_biquad_chain(mut ir, c0, c1, c2, c3, c4, c5)
+    let lp2 = blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, 4400.0, 0.75))
+    let i = 0u64
+    while i < n { ir[i] = lp2.process(ir[i].to_f64()).to_f32(); i = i + 1u64 }
+    add_reflection(mut ir, 0.68, -0.34f32, sr)
+    add_reflection(mut ir, 1.32, 0.28f32, sr)
+    add_reflection(mut ir, 2.15, -0.22f32, sr)
+    add_reflection(mut ir, 3.60, 0.16f32, sr)
+    add_reflection(mut ir, 5.75, -0.10f32, sr)
+    add_reflection(mut ir, 8.90, 0.06f32, sr)
+    normalize_cab_energy(mut ir, 0.56)
+    ir
+}
+
+/// Builds a prepared `CabinetBank` for a built-in cabinet index (`0..3`) or unity for Direct (`4`).
+pub fn build_builtin_bank(model: u32, sample_rate: f64) -> blood_dsp_core.cabinet.CabinetBank {
+    if model >= BUILTIN_CAB_COUNT {
+        return blood_dsp_core.cabinet.CabinetBank.identity(sample_rate)
+    }
+    let ir = generate_builtin_ir(model, sample_rate)
+    blood_dsp_core.cabinet.CabinetBank.from_mono_ir(ir.view_of(), sample_rate)
+}
+
+/// Computes a 64-point log-spaced magnitude curve (in dB, normalized near 0 dB peak) from any
+/// `CabinetBank` off-thread via a 2,048-point `RealFftF32`, for live UI frequency-response display.
+pub fn compute_ir_curve_db(bank: blood_dsp_core.cabinet.CabinetBank) -> Vec<f32> {
+    let out = Vec.filled<f32>(CURVE_POINTS, 0.0f32)
+    if bank.tap_count <= 1u64 || bank.taps.len() < blood_dsp_core.cabinet.CABINET_MAX_TAPS {
+        // Flat 0 dB line for Direct / Unity
+        return out
+    }
+    let n = blood_dsp_core.cabinet.CABINET_MAX_TAPS
+    let fft = blood_dsp_core.spectral.RealFftF32.new(n)
+    let re = Vec.filled<f32>(n, 0.0f32)
+    let im = Vec.filled<f32>(n, 0.0f32)
+    let rev = re.view_of_mut()
+    let imv = im.view_of_mut()
+    fft.forward(bank.taps.view_of(), mut rev, mut imv)
+
+    let sr = blood_dsp_core.biquad.safe_sample_rate(bank.sample_rate)
+    let half = n / 2u64
+    let ratio = CURVE_MAX_HZ / CURVE_MIN_HZ
+    let max_db = -120.0
+
+    let i = 0u64
+    while i < CURVE_POINTS {
+        let t0 = if i == 0u64 { 0.0 } else { (i.to_f64() - 0.5) / (CURVE_POINTS - 1u64).to_f64() }
+        let t1 = if i + 1u64 >= CURVE_POINTS { 1.0 } else { (i.to_f64() + 0.5) / (CURVE_POINTS - 1u64).to_f64() }
+        let f0 = CURVE_MIN_HZ * std.f64.pow(ratio, t0)
+        let f1 = CURVE_MIN_HZ * std.f64.pow(ratio, t1)
+        let b0 = std.f64.floor(f0 * n.to_f64() / sr).to_u64()
+        let b1 = std.f64.ceil(f1 * n.to_f64() / sr).to_u64()
+        if b0 < 1u64 { b0 = 1u64 }
+        if b1 <= b0 { b1 = b0 + 1u64 }
+        if b1 > half { b1 = half }
+        let sum_sq = 0.0
+        let cnt = 0u64
+        let b = b0
+        while b < b1 {
+            let rr = re[b].to_f64()
+            let ii = im[b].to_f64()
+            sum_sq = sum_sq + rr * rr + ii * ii
+            cnt = cnt + 1u64
+            b = b + 1u64
+        }
+        let rms = if cnt > 0u64 { std.f64.sqrt(sum_sq / cnt.to_f64()) } else { 1.0e-6 }
+        let db = blood_dsp_core.biquad.magnitude_to_db(rms)
+        if db > max_db { max_db = db }
+        out[i] = db.to_f32()
+        i = i + 1u64
+    }
+    // Normalize so peak sits at 0 dB and floor at -36 dB for clean cabinet curve framing
+    let j = 0u64
+    while j < CURVE_POINTS {
+        let rel = out[j].to_f64() - max_db
+        out[j] = blood_dsp_core.math.clamp_f64(rel, -36.0, 6.0).to_f32()
+        j = j + 1u64
+    }
+    out
+}

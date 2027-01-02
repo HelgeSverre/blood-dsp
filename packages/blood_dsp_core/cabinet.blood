@@ -1,0 +1,854 @@
+namespace blood_dsp_core.cabinet
+
+// Zero-delay full-length cabinet impulse response convolution (up to 2,048 taps, pure Blood, `caps: []`).
+//
+// Provides two allocation-free RT engines sharing one off-thread linear `CabinetBank` contract:
+//   1. `DirectCabinetFir` — 4-wide SIMD direct mono FIR up to 2,048 taps (0 samples algorithmic delay).
+//   2. `CabinetConvolver` — 64-tap SIMD direct head + 31 delayed 64-tap 128-point overlap-save FFT
+//      tail partitions (0 samples algorithmic delay; first tail partition is due at sample 64).
+//   3. `CabinetProcessor` — linear RT wrapper owning active & fading `CabinetBank`s plus optional
+//      `AssetPipeAudio<CabinetBank>`, adopting incoming IR banks coherently at 64-sample hop boundaries
+//      and retiring displaced banks strictly off-thread via `ReaperCap`.
+//
+// Algorithmic delay is always 0 samples (`CABINET_ALGORITHMIC_DELAY_SAMPLES`) and is kept distinct
+// from `CabinetBank.ir_onset_samples` (the measured physical onset inside the IR data itself).
+
+pub const CABINET_HOP: u64 = 64u64
+pub const CABINET_FFT_SIZE: u64 = 128u64
+pub const CABINET_BINS: u64 = 65u64
+/// Padded complex bin stride per tail partition (multiple of 4 for branchless `f32x4` SIMD MAC).
+/// Bins `0..=64` store Hermitian spectra; lanes `65..67` are zero-padded.
+pub const CABINET_BIN_STRIDE: u64 = 68u64
+pub const CABINET_TAIL_PARTS: u64 = 31u64
+/// Maximum supported cabinet IR length: 64 direct head taps + 31 * 64 tail taps = 2,048 taps
+/// (~42.67 ms at 48 kHz). Longer IRs passed to `CabinetBank.from_mono_ir` are truncated to this limit.
+pub const CABINET_MAX_TAPS: u64 = 2048u64
+/// Fixed buffering delay added by both `DirectCabinetFir` and `CabinetConvolver`.
+pub const CABINET_ALGORITHMIC_DELAY_SAMPLES: u32 = 0u32
+
+/// Policy when adopting a new `CabinetBank` at a 64-sample hop boundary.
+@derive(Copy, Eq)
+pub enum CabinetSwapMode {
+    /// Switch head and upcoming tail coherently at the hop boundary with no crossfade.
+    /// Matches a reference direct FIR switch at that boundary within `< 1e-4`.
+    CoherentHop
+    /// Switch coherently at the hop boundary and apply a 64-sample raised-cosine crossfade
+    /// between the previous bank and the new bank (click-free interactive IR switching).
+    CrossfadeHop
+}
+
+/// Measures the sample index of the IR's onset (first tap with `|ir[i]| >= peak_fraction * max(|ir|)`).
+/// Returns `0u32` for silent or empty IRs. Distinct from `CABINET_ALGORITHMIC_DELAY_SAMPLES`.
+pub fn measure_ir_onset(ir: [f32], peak_fraction: f32) -> u32 {
+    let n = if ir.len() < CABINET_MAX_TAPS { ir.len() } else { CABINET_MAX_TAPS }
+    if n == 0u64 { return 0u32 }
+    let peak = 0.0f32
+    let i = 0u64
+    while i < n {
+        let v = ir[i]
+        if v == v {
+            let av = std.f32.abs(v)
+            if av > peak { peak = av }
+        }
+        i = i + 1u64
+    }
+    if peak <= 1.0e-12f32 { return 0u32 }
+    let frac = if peak_fraction > 0.0f32 && peak_fraction <= 1.0f32 { peak_fraction } else { 0.05f32 }
+    let thresh = peak * frac
+    let j = 0u64
+    while j < n {
+        let v = ir[j]
+        if v == v && std.f32.abs(v) >= thresh {
+            return j.to_u32()
+        }
+        j = j + 1u64
+    }
+    0u32
+}
+
+priv fn sanitize_f32(x: f32) -> f32 {
+    if (x - x) != 0.0f32 {
+        0.0f32
+    } else {
+        blood_dsp_core.math.flush_denormal_f32(x)
+    }
+}
+
+priv fn hsum4(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+/// Linear heap-owned prepared mono cabinet IR bank (prepared off-thread, reclaimed via `ReaperCap`).
+pub linear struct CabinetBank {
+    pub sample_rate: f64
+    /// Actual non-zero / active IR length clamped to `0..=CABINET_MAX_TAPS`.
+    pub tap_count: u64
+    /// Number of active 64-tap tail partitions (`0..=31`).
+    pub active_tail_parts: u64
+    /// Measured physical IR onset in samples (separate from algorithmic delay = 0).
+    pub ir_onset_samples: u32
+    /// Time-domain taps (length `CABINET_MAX_TAPS` when non-empty; empty for `CabinetBank.empty()`).
+    pub taps: Vec<f32>
+    /// Precomputed 128-point FFT real bins for partitions `0..CABINET_TAIL_PARTS`, stride `CABINET_BIN_STRIDE`.
+    pub tail_re: Vec<f32>
+    /// Precomputed 128-point FFT imag bins for partitions `0..CABINET_TAIL_PARTS`, stride `CABINET_BIN_STRIDE`.
+    pub tail_im: Vec<f32>
+}
+
+/// Creates a zero-allocation empty placeholder bank (outputs silence; used to seed `AssetPipe` slots).
+pub fn CabinetBank.empty() -> CabinetBank {
+    CabinetBank {
+        sample_rate: 48000.0
+        tap_count: 0u64
+        active_tail_parts: 0u64
+        ir_onset_samples: 0u32
+        taps: Vec.new<f32>()
+        tail_re: Vec.new<f32>()
+        tail_im: Vec.new<f32>()
+    }
+}
+
+/// Creates a unity impulse bank (`h[0] = 1.0`, `tap_count = 1`, `active_tail_parts = 0`).
+pub fn CabinetBank.identity(sample_rate: f64) -> CabinetBank {
+    let taps = Vec.filled<f32>(CABINET_MAX_TAPS, 0.0f32)
+    taps[0] = 1.0f32
+    CabinetBank {
+        sample_rate: if sample_rate > 1.0 { sample_rate } else { 48000.0 }
+        tap_count: 1u64
+        active_tail_parts: 0u64
+        ir_onset_samples: 0u32
+        taps: move taps
+        tail_re: Vec.new<f32>()
+        tail_im: Vec.new<f32>()
+    }
+}
+
+/// Prepares a mono IR bank off-thread: copies up to `CABINET_MAX_TAPS` (2,048) taps, measures
+/// physical onset, and precomputes 128-point FFTs for all active 64-tap tail partitions.
+pub fn CabinetBank.from_mono_ir(ir: [f32], sample_rate: f64) -> CabinetBank {
+    let sr = if sample_rate > 1.0 { sample_rate } else { 48000.0 }
+    let copy_len = if ir.len() < CABINET_MAX_TAPS { ir.len() } else { CABINET_MAX_TAPS }
+    let taps = Vec.filled<f32>(CABINET_MAX_TAPS, 0.0f32)
+    let last_nz = 0u64
+    let i = 0u64
+    while i < copy_len {
+        let v = sanitize_f32(ir[i])
+        taps[i] = v
+        if v != 0.0f32 {
+            last_nz = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let onset = measure_ir_onset(taps.view_of(), 0.05f32)
+    let active_tail_parts = if last_nz <= CABINET_HOP {
+        0u64
+    } else {
+        (last_nz - CABINET_HOP + CABINET_HOP - 1u64) / CABINET_HOP
+    }
+    if active_tail_parts > CABINET_TAIL_PARTS {
+        active_tail_parts = CABINET_TAIL_PARTS
+    }
+
+    let tail_re = Vec.filled<f32>(CABINET_TAIL_PARTS * CABINET_BIN_STRIDE, 0.0f32)
+    let tail_im = Vec.filled<f32>(CABINET_TAIL_PARTS * CABINET_BIN_STRIDE, 0.0f32)
+    if active_tail_parts > 0u64 {
+        let fft = blood_dsp_core.spectral.RealFftF32.new(CABINET_FFT_SIZE)
+        let pad = Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        let re = Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        let im = Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        let p = 0u64
+        while p < active_tail_parts {
+            let src_off = (p + 1u64) * CABINET_HOP
+            let k = 0u64
+            while k < CABINET_HOP {
+                pad[k] = taps[src_off + k]
+                pad[CABINET_HOP + k] = 0.0f32
+                k = k + 1u64
+            }
+            let re_v = re.view_of_mut()
+            let im_v = im.view_of_mut()
+            fft.forward(pad.view_of(), mut re_v, mut im_v)
+            let dst_off = p * CABINET_BIN_STRIDE
+            let b = 0u64
+            while b < CABINET_BINS {
+                tail_re[dst_off + b] = re[b]
+                tail_im[dst_off + b] = im[b]
+                b = b + 1u64
+            }
+            p = p + 1u64
+        }
+    }
+
+    CabinetBank {
+        sample_rate: sr
+        tap_count: last_nz
+        active_tail_parts
+        ir_onset_samples: onset
+        taps: move taps
+        tail_re: move tail_re
+        tail_im: move tail_im
+    }
+}
+
+/// Off-thread WAV IR decoder and resampler. Mixes multi-channel WAVs to mono, resamples to
+/// `target_sample_rate`, optionally normalizes L2 energy so arbitrary user IRs sit near unity
+/// loudness, and prepares a `CabinetBank` truncated to `CABINET_MAX_TAPS` (2,048).
+pub fn CabinetBank.from_wav_bytes(
+    wav: [u8],
+    target_sample_rate: f64,
+    normalize_energy: bool,
+) -> Option<CabinetBank> {
+    let sr = if target_sample_rate > 1.0 { target_sample_rate } else { 48000.0 }
+    match blood_dsp_core.audiofile.decode_wav_at(wav, sr, CABINET_MAX_TAPS * 2u64) {
+        .None => .None
+        .Some(dec) => {
+            let n = if dec.left.len() < CABINET_MAX_TAPS { dec.left.len() } else { CABINET_MAX_TAPS }
+            if n == 0u64 { return .None }
+            let mono = Vec.filled<f32>(n, 0.0f32)
+            let energy = 0.0
+            let i = 0u64
+            while i < n {
+                let s = if dec.right.len() > i {
+                    0.5f32 * (dec.left[i] + dec.right[i])
+                } else {
+                    dec.left[i]
+                }
+                let clean = sanitize_f32(s)
+                mono[i] = clean
+                let sf = clean.to_f64()
+                energy = energy + sf * sf
+                i = i + 1u64
+            }
+            if normalize_energy && energy > 1.0e-12 {
+                // Target moderate unity-energy gain (~0.5 L2 norm keeps guitar speaker IRs near 0 dB RMS)
+                let scale = (0.5 / std.f64.sqrt(energy)).to_f32()
+                let j = 0u64
+                while j < n {
+                    mono[j] = mono[j] * scale
+                    j = j + 1u64
+                }
+            }
+            .Some(CabinetBank.from_mono_ir(mono.view_of(), sr))
+        }
+    }
+}
+
+/// Non-RT destructor sealed behind `ReaperCap`.
+pub fn reclaim_cabinet_bank(_cap: blood_dsp_core.rt_sync.ReaperCap, move bank: CabinetBank) {
+    let CabinetBank {
+        sample_rate: _,
+        tap_count: _,
+        active_tail_parts: _,
+        ir_onset_samples: _,
+        taps,
+        tail_re,
+        tail_im,
+    } = move bank
+    let _ = move taps
+    let _ = move tail_re
+    let _ = move tail_im
+}
+
+/// RT-safe zero-allocation swap of two owned `CabinetBank` values (no heap allocations or frees).
+pub fn swap_cabinet_banks(mut a: CabinetBank, mut b: CabinetBank) {
+    let tmp_a = std.mem.replace(mut a, CabinetBank.empty())
+    let tmp_b = std.mem.replace(mut b, move tmp_a)
+    let empty_tmp = std.mem.replace(mut a, move tmp_b)
+    let CabinetBank {
+        sample_rate: _,
+        tap_count: _,
+        active_tail_parts: _,
+        ir_onset_samples: _,
+        taps,
+        tail_re,
+        tail_im,
+    } = move empty_tmp
+    let _ = move taps
+    let _ = move tail_re
+    let _ = move tail_im
+}
+
+/// Typed `std.hot.BoxKey` for `AssetPipe<CabinetBank>`.
+pub fn cabinet_bank_key() -> std.hot.BoxKey<CabinetBank> {
+    std.hot.box_key<CabinetBank>()
+}
+
+// ============================================================================
+// 1. DirectCabinetFir — Zero-delay SIMD direct mono FIR (up to 2,048 taps)
+// ============================================================================
+
+/// Direct time-domain mono FIR convolver (up to `CABINET_MAX_TAPS` = 2,048 taps, 0 block delay).
+/// Uses a mirrored ring buffer and 4-wide `std.simd.f32x4` FMA loops; zero RT allocations.
+pub struct DirectCabinetFir {
+    pub ring: Vec<f32>
+    pub pos: u64
+}
+
+pub fn DirectCabinetFir.new() -> DirectCabinetFir {
+    DirectCabinetFir {
+        ring: Vec.filled<f32>(CABINET_MAX_TAPS * 2u64, 0.0f32)
+        pos: 0u64
+    }
+}
+
+pub fn DirectCabinetFir.reset(mut f: DirectCabinetFir) {
+    let i = 0u64
+    let n = f.ring.len()
+    while i < n {
+        f.ring[i] = 0.0f32
+        i = i + 1u64
+    }
+    f.pos = 0u64
+}
+
+pub fn DirectCabinetFir.latency_samples(_f: DirectCabinetFir) -> u32 {
+    CABINET_ALGORITHMIC_DELAY_SAMPLES
+}
+
+/// Processes one mono sample against `bank.taps[0..bank.tap_count]`. Allocation-free.
+pub fn DirectCabinetFir.process_sample(mut f: DirectCabinetFir, x: f32, bank: CabinetBank) -> f32 {
+    let clean = sanitize_f32(x)
+    let p = (f.pos + CABINET_MAX_TAPS - 1u64) & (CABINET_MAX_TAPS - 1u64)
+    f.pos = p
+    f.ring[p] = clean
+    f.ring[p + CABINET_MAX_TAPS] = clean
+
+    let n = bank.tap_count
+    if n == 0u64 || bank.taps.len() < CABINET_MAX_TAPS {
+        return 0.0f32
+    }
+    if n == 1u64 {
+        return clean * bank.taps[0]
+    }
+    let taps = bank.taps.view_of()
+    let ring = f.ring.view_of()
+    let n_aligned = (n + 3u64) & (CABINET_MAX_TAPS - 4u64 + 3u64)
+    // Round up to multiple of 4 (safe because `taps` is zero-padded to 2048 and `ring` is mirrored to 4096)
+    let limit = if (n & 3u64) == 0u64 { n } else { n + (4u64 - (n & 3u64)) }
+    if limit > CABINET_MAX_TAPS { limit = CABINET_MAX_TAPS }
+    let _ = n_aligned
+
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let k = 0u64
+    while k + 8u64 <= limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let x0 = std.simd.f32x4.load_slice(ring, p + k)
+        acc0 = std.simd.f32x4.fma(h0, x0, acc0)
+        let h1 = std.simd.f32x4.load_slice(taps, k + 4u64)
+        let x1 = std.simd.f32x4.load_slice(ring, p + k + 4u64)
+        acc1 = std.simd.f32x4.fma(h1, x1, acc1)
+        k = k + 8u64
+    }
+    while k < limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let x0 = std.simd.f32x4.load_slice(ring, p + k)
+        acc0 = std.simd.f32x4.fma(h0, x0, acc0)
+        k = k + 4u64
+    }
+    blood_dsp_core.math.flush_denormal_f32(hsum4(acc0 + acc1))
+}
+
+// ============================================================================
+// 2. CabinetConvolver — Zero-delay 64-tap direct head + 31x64 FFT tail
+// ============================================================================
+
+/// Zero-delay mono hybrid convolver:
+/// - Taps `0..63`: direct 64-tap 4-wide SIMD FIR (0 samples latency).
+/// - Taps `64..2047`: 31 delayed 64-tap uniform partitions via 128-point overlap-save `RealFftF32`
+///   with a shared 31-slot input frequency-domain delay line (FDL).
+///
+/// The first tail partition arrives at sample 64, matching direct convolution with zero added
+/// block delay across arbitrary irregular host block sizes (`1, 7, 32, 63, 64, 65, 127, ...`).
+pub struct CabinetConvolver {
+    pub fft: blood_dsp_core.spectral.RealFftF32
+    /// Mirrored 128-sample ring buffer for the 64-tap direct head.
+    pub ring: Vec<f32>
+    pub ring_pos: u64
+    /// 128-sample overlap-save input window `[prev_64, curr_64]`.
+    pub fft_in: Vec<f32>
+    /// Current hop's precomputed tail samples `tail[0..64]`.
+    pub tail: Vec<f32>
+    /// Fading bank's final hop tail samples `fade_tail[0..64]` (used only during `CrossfadeHop`).
+    pub fade_tail: Vec<f32>
+    /// Frequency-domain delay line of past 31 input spectra (real), stride `CABINET_BIN_STRIDE`.
+    pub x_re: Vec<f32>
+    /// Frequency-domain delay line of past 31 input spectra (imag), stride `CABINET_BIN_STRIDE`.
+    pub x_im: Vec<f32>
+    pub scr_re: Vec<f32>
+    pub scr_im: Vec<f32>
+    pub scr_time: Vec<f32>
+    /// Sample index within the current 64-sample hop (`0..63`).
+    pub hop_pos: u64
+    /// Next write slot in the 31-slot circular FDL (`0..30`).
+    pub fdl_idx: u64
+    /// Remaining samples in active 64-sample crossfade (`0..=64`).
+    pub fade_remaining: u64
+    /// Precomputed 64-point raised-cosine crossfade ramp (`0.0 -> 1.0`).
+    pub fade_lut: Vec<f32>
+    /// Whether any sample has been pushed since creation or `reset()`.
+    pub has_history: bool
+}
+
+pub fn CabinetConvolver.new() -> CabinetConvolver {
+    let lut = Vec.filled<f32>(CABINET_HOP, 1.0f32)
+    let pi = 3.1415926535897932384626433832795
+    let i = 0u64
+    while i < CABINET_HOP {
+        let t = (i.to_f64() + 0.5) / CABINET_HOP.to_f64()
+        lut[i] = (0.5 - 0.5 * std.f64.cos(pi * t)).to_f32()
+        i = i + 1u64
+    }
+    CabinetConvolver {
+        fft: blood_dsp_core.spectral.RealFftF32.new(CABINET_FFT_SIZE)
+        ring: Vec.filled<f32>(CABINET_HOP * 2u64, 0.0f32)
+        ring_pos: 0u64
+        fft_in: Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        tail: Vec.filled<f32>(CABINET_HOP, 0.0f32)
+        fade_tail: Vec.filled<f32>(CABINET_HOP, 0.0f32)
+        x_re: Vec.filled<f32>(CABINET_TAIL_PARTS * CABINET_BIN_STRIDE, 0.0f32)
+        x_im: Vec.filled<f32>(CABINET_TAIL_PARTS * CABINET_BIN_STRIDE, 0.0f32)
+        scr_re: Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        scr_im: Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        scr_time: Vec.filled<f32>(CABINET_FFT_SIZE, 0.0f32)
+        hop_pos: 0u64
+        fdl_idx: 0u64
+        fade_remaining: 0u64
+        fade_lut: move lut
+        has_history: false
+    }
+}
+
+pub fn CabinetConvolver.reset(mut c: CabinetConvolver) {
+    let i = 0u64
+    while i < c.ring.len() { c.ring[i] = 0.0f32; i = i + 1u64 }
+    let j = 0u64
+    while j < c.fft_in.len() { c.fft_in[j] = 0.0f32; j = j + 1u64 }
+    let k = 0u64
+    while k < CABINET_HOP {
+        c.tail[k] = 0.0f32
+        c.fade_tail[k] = 0.0f32
+        k = k + 1u64
+    }
+    let m = 0u64
+    let fdl_len = c.x_re.len()
+    while m < fdl_len {
+        c.x_re[m] = 0.0f32
+        c.x_im[m] = 0.0f32
+        m = m + 1u64
+    }
+    c.ring_pos = 0u64
+    c.hop_pos = 0u64
+    c.fdl_idx = 0u64
+    c.fade_remaining = 0u64
+    c.has_history = false
+}
+
+pub fn CabinetConvolver.latency_samples(_c: CabinetConvolver) -> u32 {
+    CABINET_ALGORITHMIC_DELAY_SAMPLES
+}
+
+/// Evaluates the 64-tap direct head dot product using 4-wide `f32x4` SIMD (zero allocations).
+priv fn eval_head_64(ring: [f32], pos: u64, bank: CabinetBank) -> f32 {
+    if bank.tap_count == 0u64 || bank.taps.len() < CABINET_HOP {
+        return 0.0f32
+    }
+    let taps = bank.taps.view_of()
+    if bank.tap_count == 1u64 {
+        return taps[0] * ring[pos]
+    }
+    let head_len = if bank.tap_count < CABINET_HOP { bank.tap_count } else { CABINET_HOP }
+    let limit = if (head_len & 3u64) == 0u64 { head_len } else { head_len + (4u64 - (head_len & 3u64)) }
+    if limit > CABINET_HOP { limit = CABINET_HOP }
+
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let k = 0u64
+    while k + 8u64 <= limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let x0 = std.simd.f32x4.load_slice(ring, pos + k)
+        acc0 = std.simd.f32x4.fma(h0, x0, acc0)
+        let h1 = std.simd.f32x4.load_slice(taps, k + 4u64)
+        let x1 = std.simd.f32x4.load_slice(ring, pos + k + 4u64)
+        acc1 = std.simd.f32x4.fma(h1, x1, acc1)
+        k = k + 8u64
+    }
+    while k < limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let x0 = std.simd.f32x4.load_slice(ring, pos + k)
+        acc0 = std.simd.f32x4.fma(h0, x0, acc0)
+        k = k + 4u64
+    }
+    hsum4(acc0 + acc1)
+}
+
+/// Computes the 64-sample tail block for `bank` from the current FDL slot `latest_slot` into `dst_tail`.
+priv fn compute_tail_for_bank(
+    mut c: CabinetConvolver,
+    bank: CabinetBank,
+    latest_slot: u64,
+    write_to_fade: bool,
+) {
+    let parts = bank.active_tail_parts
+    if parts == 0u64 || bank.tail_re.len() < CABINET_TAIL_PARTS * CABINET_BIN_STRIDE {
+        let k = 0u64
+        while k < CABINET_HOP {
+            if write_to_fade { c.fade_tail[k] = 0.0f32 } else { c.tail[k] = 0.0f32 }
+            k = k + 1u64
+        }
+        return
+    }
+
+    // Clear frequency-domain accumulator bins `0..CABINET_BIN_STRIDE`
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let scr_re_v = c.scr_re.view_of_mut()
+    let scr_im_v = c.scr_im.view_of_mut()
+    let z = 0u64
+    while z < CABINET_BIN_STRIDE {
+        std.simd.f32x4.store_slice(zero4, mut scr_re_v, z)
+        std.simd.f32x4.store_slice(zero4, mut scr_im_v, z)
+        z = z + 4u64
+    }
+
+    let x_re = c.x_re.view_of()
+    let x_im = c.x_im.view_of()
+    let h_re = bank.tail_re.view_of()
+    let h_im = bank.tail_im.view_of()
+
+    // Accumulate FDL[latest_slot - p] * H[p] across all active partitions
+    let p = 0u64
+    while p < parts {
+        let slot = if latest_slot >= p {
+            latest_slot - p
+        } else {
+            latest_slot + CABINET_TAIL_PARTS - p
+        }
+        let x_off = slot * CABINET_BIN_STRIDE
+        let h_off = p * CABINET_BIN_STRIDE
+        let b = 0u64
+        while b < CABINET_BIN_STRIDE {
+            let xr = std.simd.f32x4.load_slice(x_re, x_off + b)
+            let xi = std.simd.f32x4.load_slice(x_im, x_off + b)
+            let hr = std.simd.f32x4.load_slice(h_re, h_off + b)
+            let hi = std.simd.f32x4.load_slice(h_im, h_off + b)
+            let ar = std.simd.f32x4.load_slice(scr_re_v, b)
+            let ai = std.simd.f32x4.load_slice(scr_im_v, b)
+            // Complex MAC: (xr + i*xi)*(hr + i*hi) = (xr*hr - xi*hi) + i*(xr*hi + xi*hr)
+            let nr = std.simd.f32x4.fma(xr, hr, ar - (xi * hi))
+            let ni = std.simd.f32x4.fma(xr, hi, std.simd.f32x4.fma(xi, hr, ai))
+            std.simd.f32x4.store_slice(nr, mut scr_re_v, b)
+            std.simd.f32x4.store_slice(ni, mut scr_im_v, b)
+            b = b + 4u64
+        }
+        p = p + 1u64
+    }
+
+    let stm = c.scr_time.view_of_mut()
+    c.fft.inverse(mut scr_re_v, mut scr_im_v, mut stm)
+    let m = 0u64
+    while m < CABINET_HOP {
+        let s = blood_dsp_core.math.flush_denormal_f32(c.scr_time[CABINET_HOP + m])
+        if write_to_fade { c.fade_tail[m] = s } else { c.tail[m] = s }
+        m = m + 1u64
+    }
+}
+
+/// Completes the 64-sample hop: computes the forward FFT of `fft_in`, stores it in the FDL,
+/// shifts the overlap window, and synthesizes the upcoming hop's tail for `next_bank`
+/// (plus optionally `fade_bank` when starting a 64-sample crossfade).
+priv fn finish_hop_step(
+    mut c: CabinetConvolver,
+    next_bank: CabinetBank,
+    with_fade: bool,
+    fade_bank: CabinetBank,
+) {
+    let scr_re_v = c.scr_re.view_of_mut()
+    let scr_im_v = c.scr_im.view_of_mut()
+    c.fft.forward(c.fft_in.view_of(), mut scr_re_v, mut scr_im_v)
+
+    let latest_slot = c.fdl_idx
+    let dst_off = latest_slot * CABINET_BIN_STRIDE
+    let b = 0u64
+    while b < CABINET_BINS {
+        c.x_re[dst_off + b] = c.scr_re[b]
+        c.x_im[dst_off + b] = c.scr_im[b]
+        b = b + 1u64
+    }
+    // Zero-pad lanes 65..67
+    c.x_re[dst_off + 65u64] = 0.0f32
+    c.x_re[dst_off + 66u64] = 0.0f32
+    c.x_re[dst_off + 67u64] = 0.0f32
+    c.x_im[dst_off + 65u64] = 0.0f32
+    c.x_im[dst_off + 66u64] = 0.0f32
+    c.x_im[dst_off + 67u64] = 0.0f32
+
+    compute_tail_for_bank(mut c, next_bank, latest_slot, false)
+    if with_fade {
+        compute_tail_for_bank(mut c, fade_bank, latest_slot, true)
+    }
+
+    // Shift overlap-save input window: prev_64 = curr_64
+    let m = 0u64
+    while m < CABINET_HOP {
+        c.fft_in[m] = c.fft_in[CABINET_HOP + m]
+        m = m + 1u64
+    }
+    c.hop_pos = 0u64
+    c.fdl_idx = if latest_slot + 1u64 >= CABINET_TAIL_PARTS { 0u64 } else { latest_slot + 1u64 }
+}
+
+/// Processes one mono sample using `bank` for both the current direct head and the upcoming hop's tail.
+/// Allocation-free; 0 samples algorithmic delay.
+pub fn CabinetConvolver.process_sample(mut c: CabinetConvolver, x: f32, bank: CabinetBank) -> f32 {
+    let clean = sanitize_f32(x)
+    c.has_history = true
+    let p = (c.ring_pos + CABINET_HOP - 1u64) & (CABINET_HOP - 1u64)
+    c.ring_pos = p
+    c.ring[p] = clean
+    c.ring[p + CABINET_HOP] = clean
+
+    let head = eval_head_64(c.ring.view_of(), p, bank)
+    let i = c.hop_pos
+    let y = head + c.tail[i]
+    c.fft_in[CABINET_HOP + i] = clean
+    c.hop_pos = i + 1u64
+    if c.hop_pos == CABINET_HOP {
+        finish_hop_step(mut c, bank, false, bank)
+    }
+    blood_dsp_core.math.flush_denormal_f32(y)
+}
+
+/// Processes one mono sample with a scheduled next-hop bank (`next_bank` is used when synthesizing
+/// the upcoming hop's tail at `hop_pos == 64` so head and tail switch coherently on the exact boundary).
+pub fn CabinetConvolver.process_sample_scheduled(
+    mut c: CabinetConvolver,
+    x: f32,
+    current_bank: CabinetBank,
+    next_bank: CabinetBank,
+) -> f32 {
+    let clean = sanitize_f32(x)
+    c.has_history = true
+    let p = (c.ring_pos + CABINET_HOP - 1u64) & (CABINET_HOP - 1u64)
+    c.ring_pos = p
+    c.ring[p] = clean
+    c.ring[p + CABINET_HOP] = clean
+
+    let head = eval_head_64(c.ring.view_of(), p, current_bank)
+    let i = c.hop_pos
+    let y = head + c.tail[i]
+    c.fft_in[CABINET_HOP + i] = clean
+    c.hop_pos = i + 1u64
+    if c.hop_pos == CABINET_HOP {
+        finish_hop_step(mut c, next_bank, false, next_bank)
+    }
+    blood_dsp_core.math.flush_denormal_f32(y)
+}
+
+// ============================================================================
+// 3. CabinetProcessor — Linear RT wrapper with coherent hop-boundary AssetPipe
+// ============================================================================
+
+/// RT-safe linear cabinet processor owning active & fading `CabinetBank`s plus optional
+/// `AssetPipeAudio<CabinetBank>`. Adopts incoming IR banks coherently at 64-sample hop boundaries
+/// (or immediately when history is empty after `reset()`), with zero RT allocations or frees.
+pub linear struct CabinetProcessor {
+    pub conv: CabinetConvolver
+    pub active_bank: CabinetBank
+    pub fading_bank: CabinetBank
+    pub swap_mode: CabinetSwapMode
+    pub pipe: Option<blood_dsp_core.rt_sync.AssetPipeAudio<CabinetBank>>
+    pub key: std.hot.BoxKey<CabinetBank>
+    pub swap_count: u64
+}
+
+pub fn CabinetProcessor.new_with_pipe(
+    move initial_bank: CabinetBank,
+    swap_mode: CabinetSwapMode,
+    move pipe: blood_dsp_core.rt_sync.AssetPipeAudio<CabinetBank>,
+    key: std.hot.BoxKey<CabinetBank>,
+) -> CabinetProcessor {
+    CabinetProcessor {
+        conv: CabinetConvolver.new()
+        active_bank: move initial_bank
+        fading_bank: CabinetBank.empty()
+        swap_mode
+        pipe: .Some(move pipe)
+        key
+        swap_count: 0u64
+    }
+}
+
+pub fn CabinetProcessor.new_static(
+    move initial_bank: CabinetBank,
+    swap_mode: CabinetSwapMode,
+) -> CabinetProcessor {
+    CabinetProcessor {
+        conv: CabinetConvolver.new()
+        active_bank: move initial_bank
+        fading_bank: CabinetBank.empty()
+        swap_mode
+        pipe: .None
+        key: cabinet_bank_key()
+        swap_count: 0u64
+    }
+}
+
+pub fn CabinetProcessor.reset(mut p: CabinetProcessor) {
+    p.conv.reset()
+}
+
+pub fn CabinetProcessor.algorithmic_delay_samples(_p: CabinetProcessor) -> u32 {
+    CABINET_ALGORITHMIC_DELAY_SAMPLES
+}
+
+pub fn CabinetProcessor.ir_onset_samples(p: CabinetProcessor) -> u32 {
+    p.active_bank.ir_onset_samples
+}
+
+/// Non-RT bank replacement (e.g. during `prepare` or unit tests); reclaims displaced bank via `ReaperCap`.
+pub fn CabinetProcessor.set_bank_off_rt(
+    mut p: CabinetProcessor,
+    cap: blood_dsp_core.rt_sync.ReaperCap,
+    move next_bank: CabinetBank,
+) {
+    let old = std.mem.replace(mut p.active_bank, move next_bank)
+    reclaim_cabinet_bank(cap, move old)
+    p.conv.fade_remaining = 0u64
+}
+
+/// Non-RT teardown: closes the optional pipe and reclaims both owned linear banks.
+pub fn CabinetProcessor.destroy_off_rt(
+    move p: CabinetProcessor,
+    cap: blood_dsp_core.rt_sync.ReaperCap,
+) {
+    let CabinetProcessor {
+        conv: _,
+        active_bank,
+        fading_bank,
+        swap_mode: _,
+        pipe,
+        key: _,
+        swap_count: _,
+    } = move p
+    match move pipe {
+        .Some(ap) => ap.close_off_rt()
+        .None => {}
+    }
+    reclaim_cabinet_bank(cap, move active_bank)
+    reclaim_cabinet_bank(cap, move fading_bank)
+}
+
+/// Attempts an RT-safe hop-boundary bank adoption from `p.pipe`.
+/// Returns `true` if a new bank was adopted (`active_bank` is now the new bank).
+/// In `CoherentHop` mode the previous bank is retired to the reaper immediately;
+/// in `CrossfadeHop` mode the previous bank moves into `fading_bank` for the 64-sample fade
+/// and the prior `fading_bank` is retired to the reaper immediately.
+priv fn try_adopt_at_hop_rt(mut p: CabinetProcessor) -> bool {
+    if p.conv.fade_remaining > 0u64 {
+        return false
+    }
+    match p.pipe {
+        .None => false
+        .Some(pipe) => {
+            match p.swap_mode {
+                .CoherentHop => {
+                    if pipe.try_swap_rt(p.key, mut p.active_bank) {
+                        p.swap_count = p.swap_count + 1u64
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .CrossfadeHop => {
+                    // Swap incoming bank into `fading_bank` (retiring old `fading_bank` to reaper),
+                    // then exchange `active_bank` <-> `fading_bank` so `active_bank` is NEW and
+                    // `fading_bank` holds the outgoing OLD bank for the 64-sample fade.
+                    if pipe.try_swap_rt(p.key, mut p.fading_bank) {
+                        let outgoing = std.mem.replace(mut p.active_bank, CabinetBank.empty())
+                        let incoming = std.mem.replace(mut p.fading_bank, move outgoing)
+                        let empty_tmp = std.mem.replace(mut p.active_bank, move incoming)
+                        // `empty_tmp` is `CabinetBank.empty()` (no heap allocations), still linear:
+                        let CabinetBank {
+                            sample_rate: _,
+                            tap_count: _,
+                            active_tail_parts: _,
+                            ir_onset_samples: _,
+                            taps,
+                            tail_re,
+                            tail_im,
+                        } = move empty_tmp
+                        let _ = move taps
+                        let _ = move tail_re
+                        let _ = move tail_im
+                        p.swap_count = p.swap_count + 1u64
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Processes one mono sample on the RT audio thread.
+/// Zero heap allocations, zero frees, zero added block latency.
+/// Polls `pipe` coherently at hop boundaries (or before the first sample after `reset()`).
+pub fn CabinetProcessor.process_sample_rt(mut p: CabinetProcessor, x: f32) -> f32 {
+    // If no history has accumulated yet (fresh or right after reset), adopt immediately so sample 0 uses it.
+    if !p.conv.has_history {
+        let _ = try_adopt_at_hop_rt(mut p)
+    }
+
+    let clean = sanitize_f32(x)
+    p.conv.has_history = true
+    let rp = (p.conv.ring_pos + CABINET_HOP - 1u64) & (CABINET_HOP - 1u64)
+    p.conv.ring_pos = rp
+    p.conv.ring[rp] = clean
+    p.conv.ring[rp + CABINET_HOP] = clean
+
+    let i = p.conv.hop_pos
+    let y_new = eval_head_64(p.conv.ring.view_of(), rp, p.active_bank) + p.conv.tail[i]
+    let y = if p.conv.fade_remaining > 0u64 {
+        let y_old = eval_head_64(p.conv.ring.view_of(), rp, p.fading_bank) + p.conv.fade_tail[i]
+        let fade_idx = CABINET_HOP - p.conv.fade_remaining
+        let w = p.conv.fade_lut[fade_idx]
+        p.conv.fade_remaining = p.conv.fade_remaining - 1u64
+        y_old * (1.0f32 - w) + y_new * w
+    } else {
+        y_new
+    }
+
+    p.conv.fft_in[CABINET_HOP + i] = clean
+    p.conv.hop_pos = i + 1u64
+    if p.conv.hop_pos == CABINET_HOP {
+        let adopted = try_adopt_at_hop_rt(mut p)
+        let start_fade = adopted && p.swap_mode == .CrossfadeHop
+        if start_fade {
+            p.conv.fade_remaining = CABINET_HOP
+        }
+        finish_hop_step(mut p.conv, p.active_bank, start_fade, p.fading_bank)
+    }
+
+    blood_dsp_core.math.flush_denormal_f32(y)
+}
+
+/// Convenience helper for creating a `(AssetPipeWorker<CabinetBank>, CabinetProcessor)` pair.
+pub fn cabinet_processor_pair(
+    move initial_bank: CabinetBank,
+    swap_mode: CabinetSwapMode,
+) -> (
+    blood_dsp_core.rt_sync.AssetPipeWorker<CabinetBank>,
+    CabinetProcessor,
+    std.hot.BoxKey<CabinetBank>,
+) {
+    let key = cabinet_bank_key()
+    let (worker, audio) = blood_dsp_core.rt_sync.asset_pipe_pair<CabinetBank>(
+        key,
+        { => CabinetBank.empty() },
+        { cap, move b => reclaim_cabinet_bank(cap, move b) },
+    )
+    let proc = CabinetProcessor.new_with_pipe(move initial_bank, swap_mode, move audio, key)
+    (move worker, move proc, key)
+}

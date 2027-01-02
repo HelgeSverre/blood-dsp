@@ -72,6 +72,7 @@
 #define MA_NO_NODE_GRAPH
 #define MA_NO_ENGINE
 #include "miniaudio.h"
+#include "blood_standalone_audio.h"
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
@@ -168,25 +169,37 @@ static void linux_set_net_wm_icon(Display *dpy, Window win) {
 #ifndef BLOOD_STANDALONE_HW_MIDI
 /* Wait-free SPSC MIDI ring: GUI/main thread -> audio thread */
 #define STANDALONE_MIDI_CAP 256u
+#define STANDALONE_CHUNK_MAX 2048u
 typedef struct StandaloneMidiMsg {
     uint8_t st, d1, d2, pad;
 } StandaloneMidiMsg;
 
 typedef struct StandaloneAudioCtx {
-    BloodInstanceHandlesV1 handles;
-    double                 sample_rate;
-    uint32_t               audio_in_ch;
-    uint32_t               audio_out_ch;
-    atomic_bool            active;
-    atomic_bool            faulted;
-    atomic_uint            midi_r;
-    atomic_uint            midi_w;
-    StandaloneMidiMsg      midi_q[STANDALONE_MIDI_CAP];
-    float                  in_l[4096];
-    float                  in_r[4096];
-    float                  out_l[4096];
-    float                  out_r[4096];
-    int64_t                sample_pos;
+    BloodInstanceHandlesV1     handles;
+    BloodStandaloneAudioConfig cfg;
+    BloodStandaloneAudioStats  stats;
+    double                     sample_rate;
+    uint32_t                   main_in_ch;
+    uint32_t                   total_in_ch;
+    uint32_t                   main_out_ch;
+    atomic_bool                active;
+    atomic_bool                faulted;
+    atomic_bool                monitor_armed;
+    atomic_uint                midi_r;
+    atomic_uint                midi_w;
+    StandaloneMidiMsg          midi_q[STANDALONE_MIDI_CAP];
+    float                      in_l[STANDALONE_CHUNK_MAX];
+    float                      in_r[STANDALONE_CHUNK_MAX];
+    float                      sc_l[STANDALONE_CHUNK_MAX];
+    float                      sc_r[STANDALONE_CHUNK_MAX];
+    float                      out_l[STANDALONE_CHUNK_MAX];
+    float                      out_r[STANDALONE_CHUNK_MAX];
+    double                     demo_phase;
+    float                      demo_env;
+    double                     demo_freq;
+    uint32_t                   demo_step;
+    uint32_t                   demo_cnt;
+    int64_t                    sample_pos;
 } StandaloneAudioCtx;
 
 static void standalone_push_midi(StandaloneAudioCtx *ctx, uint8_t st, uint8_t d1, uint8_t d2) {
@@ -202,32 +215,36 @@ static void on_gui_midi_audio(void *user_data, uint8_t st, uint8_t d1, uint8_t d
     standalone_push_midi((StandaloneAudioCtx *)user_data, st, d1, d2);
 }
 
+static void ma_notify_cb(const ma_device_notification *n) {
+    if (!n || !n->pDevice) return;
+    StandaloneAudioCtx *ctx = (StandaloneAudioCtx *)n->pDevice->pUserData;
+    if (!ctx) return;
+    if (n->type == ma_device_notification_type_stopped
+        || n->type == ma_device_notification_type_rerouted
+        || n->type == ma_device_notification_type_interruption_began) {
+        if (atomic_exchange_explicit(&ctx->monitor_armed, false, memory_order_acq_rel)) {
+            fprintf(stderr, "[WARN] Audio device stopped/rerouted -> live monitoring disarmed for safety\n");
+        }
+    }
+}
+
 static void ma_data_cb(ma_device *dev, void *pOut, const void *pIn, ma_uint32 frameCount) {
     StandaloneAudioCtx *ctx = (StandaloneAudioCtx *)dev->pUserData;
     float *out = (float *)pOut;
     const float *in = (const float *)pIn;
     if (!ctx || !out) return;
-    uint32_t n = (frameCount > 4096u) ? 4096u : (uint32_t)frameCount;
+    const uint32_t dev_out_ch = (dev->playback.channels > 0u) ? (uint32_t)dev->playback.channels : 2u;
+    const uint32_t dev_in_ch = (uint32_t)dev->capture.channels;
+    blood_sa_record_callback_frames(&ctx->stats, (uint32_t)frameCount);
+
     if (!atomic_load_explicit(&ctx->active, memory_order_acquire)
         || atomic_load_explicit(&ctx->faulted, memory_order_acquire)) {
-        memset(out, 0, (size_t)frameCount * 2u * sizeof(float));
+        memset(out, 0, (size_t)frameCount * (size_t)dev_out_ch * sizeof(float));
         return;
     }
 
     BLOOD_RT_THREAD_ENTER();
     BloodFtzGuard ftz = blood_ftz_enter();
-
-    if (in && ctx->audio_in_ch >= 2u) {
-        for (uint32_t i = 0u; i < n; ++i) {
-            ctx->in_l[i] = in[i * 2u];
-            ctx->in_r[i] = in[i * 2u + 1u];
-        }
-    } else {
-        memset(ctx->in_l, 0, n * sizeof(float));
-        memset(ctx->in_r, 0, n * sizeof(float));
-    }
-    memset(ctx->out_l, 0, n * sizeof(float));
-    memset(ctx->out_r, 0, n * sizeof(float));
 
     BloodEventV1 evs[64];
     uint32_t ev_count = 0u;
@@ -245,53 +262,101 @@ static void ma_data_cb(ma_device *dev, void *pOut, const void *pIn, ma_uint32 fr
     }
     atomic_store_explicit(&ctx->midi_r, r, memory_order_release);
 
-    BloodInF32ChanV1 in_chs[2] = { { ctx->in_l }, { ctx->in_r } };
-    BloodOutF32ChanV1 out_chs[2] = { { ctx->out_l }, { ctx->out_r } };
-    BloodAudioBusPtrsV1 in_bus = { in_chs, NULL, NULL, NULL, (ctx->audio_in_ch > 0u) ? 2u : 0u, 32u, 0u, 0u, 0u };
-    BloodAudioBusPtrsV1 out_bus = { NULL, (ctx->audio_out_ch > 0u) ? out_chs : NULL, NULL, NULL, (ctx->audio_out_ch > 0u) ? 2u : 0u, 32u, 0u, 0u, 0u };
-    BloodEventV1 out_evs[64];
-    uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
+    const bool cap_armed = ctx->stats.duplex_active
+        && atomic_load_explicit(&ctx->monitor_armed, memory_order_acquire);
+    const bool has_sc = (ctx->total_in_ch > ctx->main_in_ch);
+    const uint32_t in_bus_cnt = (ctx->main_in_ch == 0u) ? 0u : (has_sc ? 2u : 1u);
+    const uint32_t out_bus_cnt = (ctx->main_out_ch > 0u) ? 1u : 0u;
+    const uint32_t out_bus_ch = (ctx->main_out_ch == 1u) ? 1u : ((ctx->main_out_ch >= 2u) ? 2u : 0u);
 
-    BloodTransportV1 tr;
-    memset(&tr, 0, sizeof(tr));
-    tr.flags = (1u << 0) | (1u << 1) | (1u << 4);
-    tr.tempo_bpm = 120.0;
-    tr.song_pos_beats = ((double)ctx->sample_pos / 48000.0) * (120.0 / 60.0);
-    tr.tsig_num = 4u;
-    tr.tsig_denom = 4u;
+    ma_uint32 done = 0u;
+    while (done < frameCount) {
+        uint32_t n = (uint32_t)(frameCount - done);
+        if (n > STANDALONE_CHUNK_MAX) n = STANDALONE_CHUNK_MAX;
+        const float *in_chunk = (in && dev_in_ch > 0u) ? (in + (size_t)done * (size_t)dev_in_ch) : NULL;
 
-    BloodProcessV1 proc;
-    memset(&proc, 0, sizeof(proc));
-    proc.steady_time = ctx->sample_pos;
-    proc.frames_count = n;
-    proc.transport = &tr;
-    proc.audio_input_count = (ctx->audio_in_ch > 0u) ? 1u : 0u;
-    proc.audio_output_count = (ctx->audio_out_ch > 0u) ? 1u : 0u;
-    proc.audio_inputs = (ctx->audio_in_ch > 0u) ? &in_bus : NULL;
-    proc.audio_outputs = (ctx->audio_out_ch > 0u) ? &out_bus : NULL;
-    proc.in_events = (ev_count > 0u) ? evs : NULL;
-    proc.in_event_count = ev_count;
-    proc.out_event_cap = 64u;
-    proc.out_events = out_evs;
-    proc.out_event_count = &out_ev;
-    proc.out_sysex_used = &out_sx;
-    proc.out_dropped_events = &out_drop;
-
-    int32_t rc = blood_dsp_v1_process(ctx->handles.audio_handle, &proc);
-    if (rc == BLOOD_TRAP_OR_FAULT || BLOOD_RT_LAST_TRAP_CODE() != 0) {
-        blood_dsp_v1_unstrand_after_trap(ctx->handles.audio_handle);
-        atomic_store_explicit(&ctx->faulted, true, memory_order_release);
-        memset(out, 0, (size_t)frameCount * 2u * sizeof(float));
-    } else {
-        for (uint32_t i = 0u; i < n; ++i) {
-            out[i * 2u] = ctx->out_l[i];
-            out[i * 2u + 1u] = ctx->out_r[i];
+        uint32_t main_bus_ch = 0u;
+        if (ctx->main_in_ch > 0u && ctx->cfg.demo_tone && !ctx->stats.duplex_active) {
+            static const double kNotes[8] = { 220.0, 261.6256, 329.6276, 391.9954, 440.0, 329.6276, 293.6648, 246.9417 };
+            for (uint32_t i = 0u; i < n; ++i) {
+                if ((ctx->demo_cnt % 18000u) == 0u) {
+                    ctx->demo_freq = kNotes[ctx->demo_step & 7u];
+                    ctx->demo_step++;
+                    ctx->demo_env = 0.42f;
+                }
+                ctx->demo_cnt++;
+                ctx->demo_phase += ctx->demo_freq / ctx->sample_rate;
+                if (ctx->demo_phase >= 1.0) ctx->demo_phase -= 1.0;
+                float s = (float)(2.0 * ctx->demo_phase - 1.0) * ctx->demo_env;
+                ctx->in_l[i] = s;
+                ctx->in_r[i] = (ctx->main_in_ch >= 2u) ? (s * 0.92f) : 0.0f;
+                ctx->demo_env *= 0.99972f;
+            }
+            main_bus_ch = (ctx->main_in_ch == 1u) ? 1u : 2u;
+        } else {
+            main_bus_ch = blood_sa_deinterleave_capture(
+                in_chunk, n, dev_in_ch, ctx->cfg.in_channel_0, ctx->main_in_ch,
+                cap_armed, ctx->in_l, ctx->in_r
+            );
         }
-        if (frameCount > n) {
-            memset(out + (size_t)n * 2u, 0, (size_t)(frameCount - n) * 2u * sizeof(float));
+        if (has_sc) {
+            memset(ctx->sc_l, 0, (size_t)n * sizeof(float));
+            memset(ctx->sc_r, 0, (size_t)n * sizeof(float));
         }
+        memset(ctx->out_l, 0, (size_t)n * sizeof(float));
+        memset(ctx->out_r, 0, (size_t)n * sizeof(float));
+
+        BloodInF32ChanV1 in_chs0[2] = { { ctx->in_l }, { ctx->in_r } };
+        BloodInF32ChanV1 in_chs1[2] = { { ctx->sc_l }, { ctx->sc_r } };
+        BloodAudioBusPtrsV1 in_buses[2] = {
+            { (main_bus_ch > 0u) ? in_chs0 : NULL, NULL, NULL, NULL, main_bus_ch, 32u, 0u, 0u, 0u },
+            { in_chs1, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+        };
+        BloodOutF32ChanV1 out_chs[2] = { { ctx->out_l }, { ctx->out_r } };
+        BloodAudioBusPtrsV1 out_bus = { NULL, (out_bus_ch > 0u) ? out_chs : NULL, NULL, NULL, out_bus_ch, 32u, 0u, 0u, 0u };
+        BloodEventV1 out_evs[64];
+        uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
+
+        BloodTransportV1 tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.flags = (1u << 0) | (1u << 1) | (1u << 4);
+        tr.tempo_bpm = 120.0;
+        tr.song_pos_beats = ((double)ctx->sample_pos / ctx->sample_rate) * (120.0 / 60.0);
+        tr.tsig_num = 4u;
+        tr.tsig_denom = 4u;
+
+        BloodProcessV1 proc;
+        memset(&proc, 0, sizeof(proc));
+        proc.steady_time = ctx->sample_pos;
+        proc.frames_count = n;
+        proc.transport = &tr;
+        proc.audio_input_count = in_bus_cnt;
+        proc.audio_output_count = out_bus_cnt;
+        proc.audio_inputs = (in_bus_cnt > 0u) ? in_buses : NULL;
+        proc.audio_outputs = (out_bus_cnt > 0u) ? &out_bus : NULL;
+        if (done == 0u && ev_count > 0u) {
+            proc.in_events = evs;
+            proc.in_event_count = ev_count;
+        }
+        proc.out_event_cap = 64u;
+        proc.out_events = out_evs;
+        proc.out_event_count = &out_ev;
+        proc.out_sysex_used = &out_sx;
+        proc.out_dropped_events = &out_drop;
+
+        int32_t rc = blood_dsp_v1_process(ctx->handles.audio_handle, &proc);
+        if (rc == BLOOD_TRAP_OR_FAULT || BLOOD_RT_LAST_TRAP_CODE() != 0) {
+            blood_dsp_v1_unstrand_after_trap(ctx->handles.audio_handle);
+            atomic_store_explicit(&ctx->faulted, true, memory_order_release);
+            memset(out + (size_t)done * (size_t)dev_out_ch, 0, (size_t)(frameCount - done) * (size_t)dev_out_ch * sizeof(float));
+            break;
+        }
+        const float *r_src = (out_bus_ch == 1u) ? ctx->out_l : ctx->out_r;
+        blood_sa_interleave_playback(ctx->out_l, r_src, n, dev_out_ch, ctx->cfg.out_pair_0,
+                                     out + (size_t)done * (size_t)dev_out_ch);
+        ctx->sample_pos += (int64_t)n;
+        done += n;
     }
-    ctx->sample_pos += (int64_t)n;
     blood_ftz_leave(ftz);
 }
 #else
@@ -365,6 +430,10 @@ int main(int argc, char **argv) {
     float snapshot_scale = 2.0f;
     uint64_t quit_after_ms = 0ull;
     const char *file_path = NULL;
+#ifndef BLOOD_STANDALONE_HW_MIDI
+    BloodStandaloneAudioConfig audio_cfg;
+    blood_sa_config_init(&audio_cfg, BLOOD_STANDALONE_MAIN_IN_CH, BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_MAIN_OUT_CH);
+#endif
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
@@ -376,8 +445,26 @@ int main(int argc, char **argv) {
             quit_after_ms = (uint64_t)strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
             file_path = argv[++i];
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            fprintf(stderr, "Usage: %s [--snapshot <png>] [--scale <f>] [--quit-after-ms <ms>] [--file <path>]\n", argv[0]);
+#ifndef BLOOD_STANDALONE_HW_MIDI
+            blood_sa_print_audio_cli_help();
+#endif
+            return 0;
         }
+#ifndef BLOOD_STANDALONE_HW_MIDI
+        else {
+            int prc = blood_sa_parse_arg(&audio_cfg, argc, (const char *const *)argv, &i);
+            if (prc < 0) return 1;
+        }
+#endif
     }
+
+#ifndef BLOOD_STANDALONE_HW_MIDI
+    if (audio_cfg.list_devices) {
+        return blood_sa_list_devices_ma();
+    }
+#endif
 
     signal(SIGINT, on_sig_quit);
     signal(SIGTERM, on_sig_quit);
@@ -437,36 +524,83 @@ int main(int argc, char **argv) {
     StandaloneAudioCtx audio_ctx;
     memset(&audio_ctx, 0, sizeof(audio_ctx));
     audio_ctx.handles = handles;
-    audio_ctx.sample_rate = 48000.0;
-    audio_ctx.audio_in_ch = BLOOD_STANDALONE_AUDIO_IN;
-    audio_ctx.audio_out_ch = BLOOD_STANDALONE_AUDIO_OUT;
+    audio_ctx.cfg = audio_cfg;
+    blood_sa_stats_reset(&audio_ctx.stats);
+    audio_ctx.main_in_ch = audio_cfg.main_in_ch;
+    audio_ctx.total_in_ch = audio_cfg.total_in_ch;
+    audio_ctx.main_out_ch = audio_cfg.main_out_ch;
+    audio_ctx.sample_rate = (double)audio_cfg.req_sample_rate;
+    atomic_store_explicit(&audio_ctx.monitor_armed, audio_cfg.monitor_armed, memory_order_release);
 
-    BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_AUDIO_OUT };
-    blood_dsp_v1_activate(&handles, 48000.0, 1u, 4096u, &layout);
-    atomic_store_explicit(&audio_ctx.active, true, memory_order_release);
+    if (audio_cfg.live_input && audio_ctx.main_in_ch == 0u) {
+        fprintf(stderr, "[WARN] --live-input ignored: plugin declares 0 audio input channels (instrument/MIDI)\n");
+        audio_ctx.cfg.live_input = false;
+        atomic_store_explicit(&audio_ctx.monitor_armed, false, memory_order_release);
+    }
 
-    ma_device_config cfg = ma_device_config_init(
-        (BLOOD_STANDALONE_AUDIO_IN > 0u) ? ma_device_type_duplex : ma_device_type_playback
-    );
-    cfg.sampleRate = 48000u;
-    cfg.periodSizeInFrames = 256u;
+    ma_context ma_ctx;
+    bool ma_ctx_ok = (ma_context_init(NULL, 0u, NULL, &ma_ctx) == MA_SUCCESS);
+    ma_device_id in_id, out_id;
+    bool has_in_id = false, has_out_id = false;
+    uint32_t max_in_ch = 2u, max_out_ch = 2u;
+    bool want_duplex = (audio_ctx.main_in_ch > 0u && audio_ctx.cfg.live_input);
+    if (ma_ctx_ok) {
+        (void)blood_sa_resolve_device_ma(&ma_ctx, false, audio_ctx.cfg.out_device_query, &out_id, &has_out_id,
+                                         audio_ctx.stats.out_device_name, sizeof(audio_ctx.stats.out_device_name), &max_out_ch);
+        if (want_duplex) {
+            if (!blood_sa_resolve_device_ma(&ma_ctx, true, audio_ctx.cfg.in_device_query, &in_id, &has_in_id,
+                                            audio_ctx.stats.in_device_name, sizeof(audio_ctx.stats.in_device_name), &max_in_ch)) {
+                fprintf(stderr, "[WARN] Capture interface unavailable; continuing with playback-only (no fallback test tone)\n");
+                want_duplex = false;
+                atomic_store_explicit(&audio_ctx.monitor_armed, false, memory_order_release);
+            }
+        }
+    }
+
+    ma_device_config cfg = ma_device_config_init(want_duplex ? ma_device_type_duplex : ma_device_type_playback);
+    cfg.sampleRate = audio_ctx.cfg.req_sample_rate;
+    cfg.periodSizeInFrames = audio_ctx.cfg.req_period_frames;
     cfg.playback.format = ma_format_f32;
-    cfg.playback.channels = 2u;
-    if (BLOOD_STANDALONE_AUDIO_IN > 0u) {
+    uint32_t want_out_ch = (audio_ctx.cfg.out_pair_0 + 2u > 2u) ? (audio_ctx.cfg.out_pair_0 + 2u) : 2u;
+    if (max_out_ch > 0u && want_out_ch > max_out_ch) want_out_ch = max_out_ch;
+    cfg.playback.channels = want_out_ch;
+    if (has_out_id) cfg.playback.pDeviceID = &out_id;
+    if (want_duplex) {
         cfg.capture.format = ma_format_f32;
-        cfg.capture.channels = 2u;
+        uint32_t want_in_ch = audio_ctx.cfg.in_channel_0 + 1u;
+        if (audio_ctx.main_in_ch > want_in_ch) want_in_ch = audio_ctx.main_in_ch;
+        if (max_in_ch > 0u && want_in_ch > max_in_ch) want_in_ch = max_in_ch;
+        cfg.capture.channels = (want_in_ch > 0u) ? want_in_ch : 1u;
+        if (has_in_id) cfg.capture.pDeviceID = &in_id;
     }
     cfg.dataCallback = ma_data_cb;
+    cfg.notificationCallback = ma_notify_cb;
     cfg.pUserData = &audio_ctx;
 
     ma_device dev;
     bool audio_started = false;
-    if (ma_device_init(NULL, &cfg, &dev) == MA_SUCCESS) {
+    if (ma_device_init(ma_ctx_ok ? &ma_ctx : NULL, &cfg, &dev) == MA_SUCCESS) {
+        audio_ctx.sample_rate = (dev.sampleRate > 0u) ? (double)dev.sampleRate : (double)audio_ctx.cfg.req_sample_rate;
+        audio_ctx.stats.actual_sample_rate = dev.sampleRate;
+        audio_ctx.stats.actual_playback_period = dev.playback.internalPeriodSizeInFrames;
+        audio_ctx.stats.actual_capture_period = want_duplex ? dev.capture.internalPeriodSizeInFrames : 0u;
+        audio_ctx.stats.actual_playback_ch = dev.playback.channels;
+        audio_ctx.stats.actual_capture_ch = want_duplex ? dev.capture.channels : 0u;
+        audio_ctx.stats.duplex_active = want_duplex;
+        BloodChannelPairConfigV1 layout = { audio_ctx.main_in_ch, audio_ctx.main_out_ch };
+        blood_dsp_v1_activate(&handles, audio_ctx.sample_rate, 1u, STANDALONE_CHUNK_MAX, &layout);
+        atomic_store_explicit(&audio_ctx.active, true, memory_order_release);
         if (ma_device_start(&dev) == MA_SUCCESS) {
             audio_started = true;
+            blood_sa_log_negotiated_ma(&audio_ctx.cfg, &audio_ctx.stats);
         } else {
             ma_device_uninit(&dev);
         }
+    } else {
+        fprintf(stderr, "[WARN] Audio device init failed (requested %u Hz / %u frames); continuing headless audio\n",
+                (unsigned)audio_ctx.cfg.req_sample_rate, (unsigned)audio_ctx.cfg.req_period_frames);
+        BloodChannelPairConfigV1 layout = { audio_ctx.main_in_ch, audio_ctx.main_out_ch };
+        blood_dsp_v1_activate(&handles, audio_ctx.sample_rate, 1u, STANDALONE_CHUNK_MAX, &layout);
     }
 
     BloodClapGuiLinux *gui = blood_clap_gui_linux_create(
@@ -642,6 +776,7 @@ int main(int argc, char **argv) {
 #else
     atomic_store_explicit(&audio_ctx.active, false, memory_order_release);
     if (audio_started) ma_device_uninit(&dev);
+    if (ma_ctx_ok) ma_context_uninit(&ma_ctx);
     blood_dsp_v1_deactivate(&handles);
 #endif
 

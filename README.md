@@ -153,6 +153,13 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
       <sub>2→2 · Two-button stereo chorus (Shift-click lights both) and a bucket-brigade delay with compander, tap tempo, host sync &amp; feedback up to self-oscillation</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://helgesverre.github.io/blood-dsp/#blood_sustain"><img src="assets/examples/blood_sustain.png" alt="Blood Sustain Guitar Amp Suite" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_sustain">Blood Sustain</a></strong><br>
+      <sub>1→2 / 2→2 · All-in-one guitar amp suite: four circuit-modeled drive stomps, 2×/4× oversampled valve amps with sag, zero-delay 2,048-tap cab IRs + WAV loader, wah &amp; headphone feedback sustain</sub>
+    </td>
+  </tr>
 </table>
 
 ---

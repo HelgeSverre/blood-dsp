@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Blood Sustain (`examples/blood_sustain`):** a guitar amp suite with drive pedals, oversampled valve amps, cabinets, wah and sustain.
+- **Cabinet convolver in `blood_dsp_core`:** zero-delay impulse responses of up to 2,048 taps (`cabinet.blood`).
+- **Live input in the standalone apps:** play a guitar through the plugin, with input routing, monitoring and device choice.
 - **Blood Brigade (`examples/blood_brigade`):** a stereo chorus and a bucket-brigade delay on one panel.
   - Chorus: two 256-stage lines under the dry signal, swinging in opposite directions. I runs at 0.55 Hz and II at 0.90 Hz, both over 1.66 to 5.35 ms. Shift-click the other key to light both: that is the fast vibrato of an earlier circuit (9.75 Hz, 3.3 to 3.7 ms, both lines in step). The mix is trimmed so that a chord stays as loud as with the chorus off. HISS is the noise of the lines, 60 dB below full scale; off, silence in is silence out. WIDTH folds the two lines to mono.
   - Delay: 40 to 1000 ms free, tapped or synced (1/16 to a whole note, halved until it fits), through a 2:1 compander and filters that follow the clock. Moving TIME bends the pitch of what is stored. Above 91 % feedback it feeds itself and stays bounded. TONE at the top is out of the circuit.

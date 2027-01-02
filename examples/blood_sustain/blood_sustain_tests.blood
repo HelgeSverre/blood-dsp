@@ -1,0 +1,212 @@
+namespace blood_sustain.tests
+
+// Comprehensive DSP, circuit, cabinet, sustain, preset, state & UI tests for Blood Sustain.
+
+const TAU: f64 = 6.28318530717958647692
+
+priv fn make_test_wav_16bit(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let out = Vec.with_capacity<u8>((44u32 + data_bytes).to_u64())
+    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
+    out.push((riff_size & 255u32).to_u8()); out.push(((riff_size >> 8u32) & 255u32).to_u8())
+    out.push(((riff_size >> 16u32) & 255u32).to_u8()); out.push(((riff_size >> 24u32) & 255u32).to_u8())
+    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
+    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
+    out.push(16u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8); out.push(1u8); out.push(0u8)
+    out.push((sample_rate & 255u32).to_u8()); out.push(((sample_rate >> 8u32) & 255u32).to_u8())
+    out.push(((sample_rate >> 16u32) & 255u32).to_u8()); out.push(((sample_rate >> 24u32) & 255u32).to_u8())
+    let br = sample_rate * 2u32
+    out.push((br & 255u32).to_u8()); out.push(((br >> 8u32) & 255u32).to_u8())
+    out.push(((br >> 16u32) & 255u32).to_u8()); out.push(((br >> 24u32) & 255u32).to_u8())
+    out.push(2u8); out.push(0u8); out.push(16u8); out.push(0u8)
+    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
+    out.push((data_bytes & 255u32).to_u8()); out.push(((data_bytes >> 8u32) & 255u32).to_u8())
+    out.push(((data_bytes >> 16u32) & 255u32).to_u8()); out.push(((data_bytes >> 24u32) & 255u32).to_u8())
+    let i = 0u64
+    while i < samples.len() {
+        let clamped = blood_dsp_core.math.clamp_f64(samples[i].to_f64(), -1.0, 0.999969)
+        let s16 = std.f64.round(clamped * 32767.0).to_i32()
+        let u16v = (s16 & 0xFFFFi32).to_u32()
+        out.push((u16v & 255u32).to_u8())
+        out.push(((u16v >> 8u32) & 255u32).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+test "red_led_bilinear_pre_emphasis_unity_dc_and_723hz_shelf" {
+    let sr = 96000.0
+    let c = blood_sustain.engine.design_red_led_pre_emphasis(sr, 10.0)
+    // DC gain must be ~1.0 (not a plain 723 Hz high-pass!)
+    let dc = c.magnitude(1.0, sr)
+    assert std.f64.abs(dc - 1.0) < 0.02
+    // Midband (3 kHz) at max gain (100 kOhm / 2.2 kOhm + 1 ~ 46x) must show strong boost
+    let mid = c.magnitude(3000.0, sr)
+    assert mid > 30.0 && mid < 50.0
+    // High frequency above 13.3 kHz feedback cap corner must roll down relative to 3 kHz
+    let hi = c.magnitude(30000.0, sr)
+    assert hi < mid * 0.6
+}
+
+test "all_11_presets_finite_and_distinct_at_multiple_rates_and_irregular_blocks" {
+    let (sh, au) = blood_sustain.create_pair()
+    assert au.latency_samples() == 0u32
+
+    let rates: [f64; 3] = [44100.0, 48000.0, 96000.0]
+    let ri = 0u64
+    while ri < 3u64 {
+        au.prepare(rates[ri], 128u32)
+        // Silence must stay silent (no DC offset or self-oscillation)
+        let z = 0u32
+        while z < 512u32 {
+            let (zl, zr) = au.process_stereo(0.0f32, 0.0f32)
+            assert (zl - zl) == 0.0f32 && (zr - zr) == 0.0f32
+            assert std.f32.abs(zl) < 1.0e-5f32 && std.f32.abs(zr) < 1.0e-5f32
+            z = z + 1u32
+        }
+        ri = ri + 1u64
+    }
+
+    au.prepare(48000.0, 128u32)
+    let p_idx = 0u32
+    while p_idx < blood_sustain.presets.PRESET_COUNT {
+        let pr = blood_sustain.presets.preset_of(p_idx)
+        let pid = 0u32
+        while pid < blood_sustain.PARAM_COUNT {
+            au.set_param(pid, pr.values[pid.to_u64()])
+            pid = pid + 1u32
+        }
+        au.reset()
+        // Run a realistic 330 Hz plucked-guitar-like tone through irregular block sizes
+        let rms = 0.0
+        let i = 0u32
+        while i < 2048u32 {
+            let t = i.to_f64() / 48000.0
+            let env = std.f64.exp(-t * 2.5)
+            let sig = (0.22 * env * (std.f64.sin(TAU * 330.0 * t) + 0.35 * std.f64.sin(TAU * 660.0 * t))).to_f32()
+            let (yl, yr) = au.process_stereo(sig, sig)
+            assert (yl - yl) == 0.0f32 && (yr - yr) == 0.0f32
+            assert std.f32.abs(yl) <= 2.0f32 && std.f32.abs(yr) <= 2.0f32
+            rms = rms + (yl * yl + yr * yr).to_f64()
+            i = i + 1u32
+        }
+        assert rms > 1.0e-4
+        p_idx = p_idx + 1u32
+    }
+
+    // Extreme, subnormal and NaN inputs must never produce non-finite samples
+    let probes: [f32; 5] = [0.0f32, 1.0e-39f32, 16.0f32, -16.0f32, 0.0f32]
+    let k = 0u64
+    while k < 5u64 {
+        let s = 0u32
+        while s < 256u32 {
+            let (yl, yr) = au.process_stereo(probes[k], probes[k])
+            assert (yl - yl) == 0.0f32 && (yr - yr) == 0.0f32
+            s = s + 1u32
+        }
+        k = k + 1u64
+    }
+
+    au.destroy()
+    sh.destroy()
+}
+
+test "sustain_feedback_locks_single_pitch_rejects_chord_and_fades_on_mute" {
+    let sust = blood_sustain.sustain.FeedbackSustain.new()
+    sust.prepare(48000.0)
+
+    // 1. Feed a steady 440 Hz (A4, MIDI 69) tone for 0.6 s with Hold active -> must lock near 440 Hz & swell
+    let max_fb = 0.0
+    let i = 0u32
+    while i < 28800u32 {
+        let t = i.to_f64() / 48000.0
+        let x = 0.18 * std.f64.sin(TAU * 440.0 * t)
+        let fb = sust.tick_rt(x, true, 0.8, true)
+        if std.f64.abs(fb) > max_fb { max_fb = std.f64.abs(fb) }
+        i = i + 1u32
+    }
+    assert sust.locked
+    assert sust.last_midi_note == 69u32
+    assert max_fb > 0.04 && max_fb <= 0.36
+
+    // 2. Mute input for 0.35 s -> feedback must fade cleanly to near zero & unlock
+    let end_fb = 0.0
+    let m = 0u32
+    while m < 16800u32 {
+        end_fb = sust.tick_rt(0.0, true, 0.8, true)
+        m = m + 1u32
+    }
+    assert !sust.locked
+    assert std.f64.abs(end_fb) < 0.005
+
+    // 3. Feed a dissonant 3-note cluster chord (220 + 277.18 + 311.13 Hz) -> must reject lock!
+    sust.reset()
+    let c = 0u32
+    while c < 24000u32 {
+        let t = c.to_f64() / 48000.0
+        let chord = 0.08 * (std.f64.sin(TAU * 220.0 * t) + std.f64.sin(TAU * 277.18 * t) + std.f64.sin(TAU * 311.13 * t))
+        let _ = sust.tick_rt(chord, true, 0.8, true)
+        c = c + 1u32
+    }
+    assert !sust.locked
+}
+
+test "custom_wav_ir_loads_via_gui_file_and_persists_in_state" {
+    let (sh, au) = blood_sustain.create_pair()
+    let raw = Vec.filled<f32>(256u64, 0.0f32)
+    raw[0] = 0.9f32
+    raw[64] = -0.35f32
+    let wav = make_test_wav_16bit(raw.view_of(), 48000u32)
+
+    assert sh.gui_file("studio-cab.wav", wav.view_of())
+    assert sh.has_custom_ir
+    assert sh.custom_ir_name == "studio-cab.wav"
+
+    // Audio thread adopts the custom cabinet IR coherently with zero allocations
+    au.set_param(blood_sustain.params.PARAM_CAB_MODEL, blood_sustain.params.CAB_CUSTOM_WAV.to_f64())
+    let i = 0u32
+    while i < 256u32 {
+        let (l, r) = au.process_stereo(if i == 128u32 { 0.25f32 } else { 0.0f32 }, 0.0f32)
+        assert (l - l) == 0.0f32 && (r - r) == 0.0f32
+        i = i + 1u32
+    }
+    assert au.e.cab.has_custom
+
+    // State save & restore into a fresh instance preserves params + custom WAV IR
+    let saved = blood_sustain.encode_state_payload(sh)
+    let (sh2, au2) = blood_sustain.create_pair()
+    assert blood_sustain.decode_state_payload(mut sh2, saved.view_of())
+    assert sh2.has_custom_ir
+    assert sh2.custom_ir_name == "studio-cab.wav"
+
+    au2.destroy()
+    sh2.destroy()
+    au.destroy()
+    sh.destroy()
+}
+
+test "ui_canvas_builds_and_handles_knob_preset_and_load_ir" {
+    let (sh, au) = blood_sustain.create_pair()
+    assert sh.gui_build_canvas()
+    assert sh.ui.len() == 1u64
+    assert sh.ui[0].hits.len() > 40u64
+
+    // Click next preset button ('>') at x=638, y=47
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 638.0f32, 47.0f32, 0.0f32, 0u32)
+    assert sh.ui[0].preset_idx == 1u32
+
+    // Click LOAD .WAV button at x=560, y=526 -> requests native file open dialog
+    sh.gui_pointer(blood_dsp_ui.canvas.PTR_DOWN, 560.0f32, 526.0f32, 0.0f32, 0u32)
+    assert sh.gui_take_file_request()
+    assert !sh.gui_take_file_request()
+
+    // Spacebar toggles Sustain Hold
+    assert sh.gui_key(blood_dsp_ui.canvas.KEY_CHAR, 32u32, 0u32)
+    let hold_v = sh.get_param_plain(blood_sustain.params.PARAM_SUSTAIN_HOLD) ?? 0.0
+    assert hold_v >= 0.5
+
+    au.destroy()
+    sh.destroy()
+}

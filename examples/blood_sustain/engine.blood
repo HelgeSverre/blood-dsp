@@ -1,0 +1,1158 @@
+namespace blood_sustain.engine
+
+// Zero-latency mono-guitar-to-stereo-return amp & stompbox DSP engine (`caps: []`, zero RT allocs).
+//
+// Signal chain:
+//   Input Select (Sum / L / R) -> Smoothed Trim -> Zero-Lookahead Noise Gate
+//   -> Optional Out-of-Phase Pickup Contour -> Optional Pre-Drive Swept Wah (SVF Q=3, 400..1900 Hz)
+//   -> Parallel Controlled Feedback Sustain Injection
+//   -> 2x/4x Stateful Oversampled Region (`HiirOversampler4x`):
+//        Drive Stompbox (Bypass / Red LED / Soft Mid / Hard Split / Dense Wall)
+//        -> Amp Head (Clean 45 / Vintage 50 / Hot Lead / Direct) + Tone Stack + Power Supply Sag
+//   -> Zero-Delay 2,048-Tap Cabinet IR Convolver (5 built-in + custom WAV via AssetPipe) + HPF/LPF
+//   -> Stereo Return: Optical Tremolo -> Restrained Stereo Chorus -> Studio Hall Reverb
+//   -> Output Level -> Soft Bypass -> Safety Output Clamp
+
+const TAU: f64 = 6.28318530717958647692
+
+priv fn identity_biquad() -> blood_dsp_core.biquad.Biquad {
+    blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs {
+        b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0
+    })
+}
+
+/// Smooth hard-knee clipper with unity slope near zero: `knee * u / (1 + |u|^p)^(1/p)`.
+priv fn smooth_knee(v: f64, knee: f64, p8: bool) -> f64 {
+    let k = if knee > 1.0e-5 { knee } else { 1.0e-5 }
+    let u = v / k
+    let au = std.f64.abs(u)
+    if au > 6.0 {
+        return if u >= 0.0 { k } else { -k }
+    }
+    let u2 = au * au
+    let u4 = u2 * u2
+    if p8 {
+        let u8 = u4 * u4
+        let denom = std.f64.pow(1.0 + u8, 0.125)
+        return k * (u / denom)
+    }
+    // Order-12 sharper silicon knee
+    let u12 = u4 * u4 * u4
+    let denom = std.f64.pow(1.0 + u12, 1.0 / 12.0)
+    k * (u / denom)
+}
+
+/// Bilinear discretization of the Red LED first op-amp stage:
+///   Zg(s) = 2200 + 1 / (s * 100e-9)       (corner ~723 Hz; DC limit of H1 is exactly 1.0)
+///   Zf(s) = Rgain / (1 + s * Rgain * 120e-12)  (treble roll-off ~13.3 kHz at 100 kOhm)
+///   H1(s) = 1 + Zf(s) / Zg(s)
+pub fn design_red_led_pre_emphasis(internal_sr: f64, drive_0_10: f64) -> blood_dsp_core.biquad.BiquadCoeffs {
+    let f = blood_dsp_core.biquad.safe_sample_rate(internal_sr)
+    let r1 = 2200.0
+    let c1 = 100.0e-9
+    let c2 = 120.0e-12
+    // Logarithmic pot taper from 3.5 kOhm to 100 kOhm across 0..10
+    let t = blood_dsp_core.math.clamp_f64(drive_0_10 / 10.0, 0.0, 1.0)
+    let rgain = 3500.0 * std.f64.pow(100000.0 / 3500.0, t)
+
+    let k = 2.0 * f
+    let k2 = k * k
+    let p2 = r1 * c1 * rgain * c2
+    let q1 = r1 * c1 + rgain * c2
+    let p1 = q1 + rgain * c1
+
+    let a0 = 1.0 + q1 * k + p2 * k2
+    let inv_a0 = if a0 > 1.0e-18 { 1.0 / a0 } else { 1.0 }
+    blood_dsp_core.biquad.BiquadCoeffs {
+        b0: (1.0 + p1 * k + p2 * k2) * inv_a0
+        b1: (2.0 - 2.0 * p2 * k2) * inv_a0
+        b2: (1.0 - p1 * k + p2 * k2) * inv_a0
+        a1: (2.0 - 2.0 * p2 * k2) * inv_a0
+        a2: (1.0 - q1 * k + p2 * k2) * inv_a0
+    }
+}
+
+/// Multi-bank zero-delay cabinet manager owning 4 precomputed built-in `CabinetBank`s, an
+/// optional custom WAV `CabinetBank` (updated via `AssetPipeAudio`), and an identity bank.
+/// Switches between any two banks coherently at the next 64-sample hop boundary with a
+/// 64-sample raised-cosine crossfade. Zero RT heap allocations or frees!
+pub linear struct CabRack {
+    pub conv: blood_dsp_core.cabinet.CabinetConvolver
+    pub bank_12l: blood_dsp_core.cabinet.CabinetBank
+    pub bank_warm: blood_dsp_core.cabinet.CabinetBank
+    pub bank_open: blood_dsp_core.cabinet.CabinetBank
+    pub bank_box: blood_dsp_core.cabinet.CabinetBank
+    pub bank_direct: blood_dsp_core.cabinet.CabinetBank
+    pub bank_custom: blood_dsp_core.cabinet.CabinetBank
+    pub bank_retired_fade: blood_dsp_core.cabinet.CabinetBank
+    pub pipe: Option<blood_dsp_core.rt_sync.AssetPipeAudio<blood_dsp_core.cabinet.CabinetBank>>
+    pub key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>
+    pub active_idx: u32
+    pub fading_idx: u32
+    pub has_custom: bool
+    pub custom_pending_fade: bool
+}
+
+pub fn CabRack.new_with_pipe(
+    sample_rate: f64,
+    move pipe: blood_dsp_core.rt_sync.AssetPipeAudio<blood_dsp_core.cabinet.CabinetBank>,
+    key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>,
+) -> CabRack {
+    CabRack {
+        conv: blood_dsp_core.cabinet.CabinetConvolver.new()
+        bank_12l: blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_4X12_12L, sample_rate)
+        bank_warm: blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_4X12_WARM, sample_rate)
+        bank_open: blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_2X12_OPEN, sample_rate)
+        bank_box: blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_FLIGHT_BOX, sample_rate)
+        bank_direct: blood_dsp_core.cabinet.CabinetBank.identity(sample_rate)
+        bank_custom: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_retired_fade: blood_dsp_core.cabinet.CabinetBank.empty()
+        pipe: .Some(move pipe)
+        key
+        active_idx: blood_sustain.params.CAB_4X12_12L
+        fading_idx: blood_sustain.params.CAB_4X12_12L
+        has_custom: false
+        custom_pending_fade: false
+    }
+}
+
+pub fn CabRack.hollow() -> CabRack {
+    CabRack {
+        conv: blood_dsp_core.cabinet.CabinetConvolver.new()
+        bank_12l: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_warm: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_open: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_box: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_direct: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_custom: blood_dsp_core.cabinet.CabinetBank.empty()
+        bank_retired_fade: blood_dsp_core.cabinet.CabinetBank.empty()
+        pipe: .None
+        key: blood_dsp_core.cabinet.cabinet_bank_key()
+        active_idx: blood_sustain.params.CAB_DIRECT_OFF
+        fading_idx: blood_sustain.params.CAB_DIRECT_OFF
+        has_custom: false
+        custom_pending_fade: false
+    }
+}
+
+pub fn CabRack.prepare(mut r: CabRack, sample_rate: f64) {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let o0 = std.mem.replace(mut r.bank_12l, blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_4X12_12L, sample_rate))
+    let o1 = std.mem.replace(mut r.bank_warm, blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_4X12_WARM, sample_rate))
+    let o2 = std.mem.replace(mut r.bank_open, blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_2X12_OPEN, sample_rate))
+    let o3 = std.mem.replace(mut r.bank_box, blood_sustain.cabs.build_builtin_bank(blood_sustain.params.CAB_FLIGHT_BOX, sample_rate))
+    let o4 = std.mem.replace(mut r.bank_direct, blood_dsp_core.cabinet.CabinetBank.identity(sample_rate))
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move o0)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move o1)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move o2)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move o3)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move o4)
+    r.conv.reset()
+}
+
+pub fn CabRack.reset(mut r: CabRack) {
+    r.conv.reset()
+    r.custom_pending_fade = false
+}
+
+pub fn CabRack.destroy_off_rt(move r: CabRack, cap: blood_dsp_core.rt_sync.ReaperCap) {
+    let CabRack {
+        conv: _,
+        bank_12l,
+        bank_warm,
+        bank_open,
+        bank_box,
+        bank_direct,
+        bank_custom,
+        bank_retired_fade,
+        pipe,
+        key: _,
+        active_idx: _,
+        fading_idx: _,
+        has_custom: _,
+        custom_pending_fade: _,
+    } = move r
+    match move pipe {
+        .Some(ap) => ap.close_off_rt()
+        .None => {}
+    }
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_12l)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_warm)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_open)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_box)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_direct)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_custom)
+    blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank_retired_fade)
+}
+
+priv fn eval_head_idx(r: CabRack, idx: u32, rp: u64) -> f32 {
+    // Evaluate 64-tap direct head for selected bank slot (0..4 built-in, 5 custom, 6 retired fade)
+    let bank_taps_ok = true
+    let _ = bank_taps_ok
+    if idx == blood_sustain.params.CAB_4X12_12L { return eval_head_bank(r.conv.ring.view_of(), rp, r.bank_12l) }
+    if idx == blood_sustain.params.CAB_4X12_WARM { return eval_head_bank(r.conv.ring.view_of(), rp, r.bank_warm) }
+    if idx == blood_sustain.params.CAB_2X12_OPEN { return eval_head_bank(r.conv.ring.view_of(), rp, r.bank_open) }
+    if idx == blood_sustain.params.CAB_FLIGHT_BOX { return eval_head_bank(r.conv.ring.view_of(), rp, r.bank_box) }
+    if idx == blood_sustain.params.CAB_CUSTOM_WAV && r.has_custom {
+        return eval_head_bank(r.conv.ring.view_of(), rp, r.bank_custom)
+    }
+    if idx == 6u32 {
+        return eval_head_bank(r.conv.ring.view_of(), rp, r.bank_retired_fade)
+    }
+    eval_head_bank(r.conv.ring.view_of(), rp, r.bank_direct)
+}
+
+priv fn eval_head_bank(ring: [f32], pos: u64, bank: blood_dsp_core.cabinet.CabinetBank) -> f32 {
+    if bank.tap_count == 0u64 || bank.taps.len() < blood_dsp_core.cabinet.CABINET_HOP {
+        return 0.0f32
+    }
+    let taps = bank.taps.view_of()
+    if bank.tap_count == 1u64 {
+        return taps[0] * ring[pos]
+    }
+    let head_len = if bank.tap_count < blood_dsp_core.cabinet.CABINET_HOP { bank.tap_count } else { blood_dsp_core.cabinet.CABINET_HOP }
+    let limit = if (head_len & 3u64) == 0u64 { head_len } else { head_len + (4u64 - (head_len & 3u64)) }
+    if limit > blood_dsp_core.cabinet.CABINET_HOP { limit = blood_dsp_core.cabinet.CABINET_HOP }
+
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let k = 0u64
+    while k + 8u64 <= limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let x0 = std.simd.f32x4.load_slice(ring, pos + k)
+        acc0 = std.simd.f32x4.fma(h0, x0, acc0)
+        let h1 = std.simd.f32x4.load_slice(taps, k + 4u64)
+        let x1 = std.simd.f32x4.load_slice(ring, pos + k + 4u64)
+        acc1 = std.simd.f32x4.fma(h1, x1, acc1)
+        k = k + 8u64
+    }
+    while k < limit {
+        let h0 = std.simd.f32x4.load_slice(taps, k)
+        let x0 = std.simd.f32x4.load_slice(ring, pos + k)
+        acc0 = std.simd.f32x4.fma(h0, x0, acc0)
+        k = k + 4u64
+    }
+    let a = std.simd.f32x4.to_array(acc0 + acc1)
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+priv fn compute_tail_idx(mut r: CabRack, idx: u32, latest_slot: u64, to_fade: bool) {
+    if idx == blood_sustain.params.CAB_4X12_12L { compute_tail_bank(mut r.conv, r.bank_12l, latest_slot, to_fade); return }
+    if idx == blood_sustain.params.CAB_4X12_WARM { compute_tail_bank(mut r.conv, r.bank_warm, latest_slot, to_fade); return }
+    if idx == blood_sustain.params.CAB_2X12_OPEN { compute_tail_bank(mut r.conv, r.bank_open, latest_slot, to_fade); return }
+    if idx == blood_sustain.params.CAB_FLIGHT_BOX { compute_tail_bank(mut r.conv, r.bank_box, latest_slot, to_fade); return }
+    if idx == blood_sustain.params.CAB_CUSTOM_WAV && r.has_custom {
+        compute_tail_bank(mut r.conv, r.bank_custom, latest_slot, to_fade)
+        return
+    }
+    if idx == 6u32 {
+        compute_tail_bank(mut r.conv, r.bank_retired_fade, latest_slot, to_fade)
+        return
+    }
+    compute_tail_bank(mut r.conv, r.bank_direct, latest_slot, to_fade)
+}
+
+priv fn compute_tail_bank(
+    mut c: blood_dsp_core.cabinet.CabinetConvolver,
+    bank: blood_dsp_core.cabinet.CabinetBank,
+    latest_slot: u64,
+    write_to_fade: bool,
+) {
+    let hop = blood_dsp_core.cabinet.CABINET_HOP
+    let stride = blood_dsp_core.cabinet.CABINET_BIN_STRIDE
+    let max_parts = blood_dsp_core.cabinet.CABINET_TAIL_PARTS
+    let parts = bank.active_tail_parts
+    if parts == 0u64 || bank.tail_re.len() < max_parts * stride {
+        let k = 0u64
+        while k < hop {
+            if write_to_fade { c.fade_tail[k] = 0.0f32 } else { c.tail[k] = 0.0f32 }
+            k = k + 1u64
+        }
+        return
+    }
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let scr_re_v = c.scr_re.view_of_mut()
+    let scr_im_v = c.scr_im.view_of_mut()
+    let z = 0u64
+    while z < stride {
+        std.simd.f32x4.store_slice(zero4, mut scr_re_v, z)
+        std.simd.f32x4.store_slice(zero4, mut scr_im_v, z)
+        z = z + 4u64
+    }
+    let x_re = c.x_re.view_of()
+    let x_im = c.x_im.view_of()
+    let h_re = bank.tail_re.view_of()
+    let h_im = bank.tail_im.view_of()
+    let p = 0u64
+    while p < parts {
+        let slot = if latest_slot >= p { latest_slot - p } else { latest_slot + max_parts - p }
+        let x_off = slot * stride
+        let h_off = p * stride
+        let b = 0u64
+        while b < stride {
+            let xr = std.simd.f32x4.load_slice(x_re, x_off + b)
+            let xi = std.simd.f32x4.load_slice(x_im, x_off + b)
+            let hr = std.simd.f32x4.load_slice(h_re, h_off + b)
+            let hi = std.simd.f32x4.load_slice(h_im, h_off + b)
+            let ar = std.simd.f32x4.load_slice(scr_re_v, b)
+            let ai = std.simd.f32x4.load_slice(scr_im_v, b)
+            let nr = std.simd.f32x4.fma(xr, hr, ar - (xi * hi))
+            let ni = std.simd.f32x4.fma(xr, hi, std.simd.f32x4.fma(xi, hr, ai))
+            std.simd.f32x4.store_slice(nr, mut scr_re_v, b)
+            std.simd.f32x4.store_slice(ni, mut scr_im_v, b)
+            b = b + 4u64
+        }
+        p = p + 1u64
+    }
+    let stm = c.scr_time.view_of_mut()
+    c.fft.inverse(mut scr_re_v, mut scr_im_v, mut stm)
+    let m = 0u64
+    while m < hop {
+        let s = blood_dsp_core.math.flush_denormal_f32(c.scr_time[hop + m])
+        if write_to_fade { c.fade_tail[m] = s } else { c.tail[m] = s }
+        m = m + 1u64
+    }
+}
+
+priv fn CabRack.poll_custom_pipe_rt(mut r: CabRack) -> bool {
+    if r.conv.fade_remaining > 0u64 { return false }
+    match r.pipe {
+        .None => false
+        .Some(pipe) => {
+            if pipe.try_swap_rt(r.key, mut r.bank_retired_fade) {
+                // Exchange bank_custom <-> bank_retired_fade so bank_custom is NEW and
+                // bank_retired_fade holds the outgoing old custom bank for crossfade!
+                blood_dsp_core.cabinet.swap_cabinet_banks(mut r.bank_custom, mut r.bank_retired_fade)
+                r.has_custom = r.bank_custom.tap_count > 0u64
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Processes one mono sample through the active zero-delay 2,048-tap cabinet bank.
+/// Switches coherently at hop boundaries with a 64-sample raised-cosine crossfade.
+pub fn CabRack.tick_rt(mut r: CabRack, x: f32, target_model: u32) -> f32 {
+    let want = if target_model == blood_sustain.params.CAB_CUSTOM_WAV && !r.has_custom {
+        blood_sustain.params.CAB_4X12_12L
+    } else if target_model > blood_sustain.params.CAB_CUSTOM_WAV {
+        blood_sustain.params.CAB_4X12_12L
+    } else {
+        target_model
+    }
+    if !r.conv.has_history {
+        let got_custom = r.poll_custom_pipe_rt()
+        if got_custom && target_model == blood_sustain.params.CAB_CUSTOM_WAV && r.has_custom {
+            r.active_idx = blood_sustain.params.CAB_CUSTOM_WAV
+        } else {
+            r.active_idx = want
+        }
+    }
+
+    let hop = blood_dsp_core.cabinet.CABINET_HOP
+    let stride = blood_dsp_core.cabinet.CABINET_BIN_STRIDE
+    let bins = blood_dsp_core.cabinet.CABINET_BINS
+    let max_parts = blood_dsp_core.cabinet.CABINET_TAIL_PARTS
+
+    let clean = if (x - x) != 0.0f32 { 0.0f32 } else { blood_dsp_core.math.flush_denormal_f32(x) }
+    r.conv.has_history = true
+    let rp = (r.conv.ring_pos + hop - 1u64) & (hop - 1u64)
+    r.conv.ring_pos = rp
+    r.conv.ring[rp] = clean
+    r.conv.ring[rp + hop] = clean
+
+    let i = r.conv.hop_pos
+    let y_new = eval_head_idx(r, r.active_idx, rp) + r.conv.tail[i]
+    let y = if r.conv.fade_remaining > 0u64 {
+        let y_old = eval_head_idx(r, r.fading_idx, rp) + r.conv.fade_tail[i]
+        let fi = hop - r.conv.fade_remaining
+        let w = r.conv.fade_lut[fi]
+        r.conv.fade_remaining = r.conv.fade_remaining - 1u64
+        y_old * (1.0f32 - w) + y_new * w
+    } else {
+        y_new
+    }
+
+    r.conv.fft_in[hop + i] = clean
+    r.conv.hop_pos = i + 1u64
+    if r.conv.hop_pos == hop {
+        let got_custom = r.poll_custom_pipe_rt()
+        let next_want = if target_model == blood_sustain.params.CAB_CUSTOM_WAV && r.has_custom {
+            blood_sustain.params.CAB_CUSTOM_WAV
+        } else {
+            want
+        }
+        let start_fade = false
+        if r.conv.fade_remaining == 0u64 {
+            if got_custom && r.active_idx == blood_sustain.params.CAB_CUSTOM_WAV && next_want == blood_sustain.params.CAB_CUSTOM_WAV {
+                r.fading_idx = 6u32
+                start_fade = true
+            } else if next_want != r.active_idx {
+                r.fading_idx = r.active_idx
+                r.active_idx = next_want
+                start_fade = true
+            }
+        }
+        if start_fade {
+            r.conv.fade_remaining = hop
+        }
+
+        // Forward FFT of overlap-save input window -> store in FDL
+        let scr_re_v = r.conv.scr_re.view_of_mut()
+        let scr_im_v = r.conv.scr_im.view_of_mut()
+        r.conv.fft.forward(r.conv.fft_in.view_of(), mut scr_re_v, mut scr_im_v)
+        let latest = r.conv.fdl_idx
+        let dst = latest * stride
+        let b = 0u64
+        while b < bins {
+            r.conv.x_re[dst + b] = r.conv.scr_re[b]
+            r.conv.x_im[dst + b] = r.conv.scr_im[b]
+            b = b + 1u64
+        }
+        r.conv.x_re[dst + 65u64] = 0.0f32; r.conv.x_re[dst + 66u64] = 0.0f32; r.conv.x_re[dst + 67u64] = 0.0f32
+        r.conv.x_im[dst + 65u64] = 0.0f32; r.conv.x_im[dst + 66u64] = 0.0f32; r.conv.x_im[dst + 67u64] = 0.0f32
+
+        compute_tail_idx(mut r, r.active_idx, latest, false)
+        if start_fade {
+            compute_tail_idx(mut r, r.fading_idx, latest, true)
+        }
+        let m = 0u64
+        while m < hop {
+            r.conv.fft_in[m] = r.conv.fft_in[hop + m]
+            m = m + 1u64
+        }
+        r.conv.hop_pos = 0u64
+        r.conv.fdl_idx = if latest + 1u64 >= max_parts { 0u64 } else { latest + 1u64 }
+    }
+    blood_dsp_core.math.flush_denormal_f32(y)
+}
+
+pub fn CabRack.active_onset(r: CabRack) -> u32 {
+    if r.active_idx == blood_sustain.params.CAB_4X12_12L { return r.bank_12l.ir_onset_samples }
+    if r.active_idx == blood_sustain.params.CAB_4X12_WARM { return r.bank_warm.ir_onset_samples }
+    if r.active_idx == blood_sustain.params.CAB_2X12_OPEN { return r.bank_open.ir_onset_samples }
+    if r.active_idx == blood_sustain.params.CAB_FLIGHT_BOX { return r.bank_box.ir_onset_samples }
+    if r.active_idx == blood_sustain.params.CAB_CUSTOM_WAV && r.has_custom { return r.bank_custom.ir_onset_samples }
+    0u32
+}
+
+// ============================================================================
+// Oversampled Drive + Amp State (runs at internal rate F = sr * os_factor)
+// ============================================================================
+
+pub struct DriveAmpState {
+    pub internal_sr: f64
+    // Red LED bilinear H1 pre-emphasis + post-clip 3-band EQ
+    pub red_pre: blood_dsp_core.biquad.Biquad
+    pub drv_bass_bq: blood_dsp_core.biquad.Biquad
+    pub drv_mid_bq: blood_dsp_core.biquad.Biquad
+    pub drv_treb_bq: blood_dsp_core.biquad.Biquad
+    // Soft Mid / Hard Split / Dense Wall stateful filters
+    pub soft_lp720: f64
+    pub soft_treb_lp: f64
+    pub hard_pre_hp: f64
+    pub hard_lp250: f64
+    pub hard_hp1k: f64
+    pub dense_hp1: f64
+    pub dense_hp2: f64
+    pub dense_peak_lo: blood_dsp_core.biquad.Biquad
+    pub dense_peak_hi: blood_dsp_core.biquad.Biquad
+    // Amp stateful cascade
+    pub amp_in_hp: f64
+    pub amp_coup1: f64
+    pub amp_coup2: f64
+    pub amp_coup3: f64
+    pub amp_fizz_lp: f64
+    pub amp_sag_env: f64
+    pub amp_bass_bq: blood_dsp_core.biquad.Biquad
+    pub amp_mid_bq: blood_dsp_core.biquad.Biquad
+    pub amp_treb_bq: blood_dsp_core.biquad.Biquad
+    pub amp_pres_bq: blood_dsp_core.biquad.Biquad
+    pub amp_hot_lo: blood_dsp_core.biquad.Biquad
+    // Live metering accumulators (peak within status window)
+    pub drive_clip_peak: f32
+    pub sag_comp_peak: f32
+}
+
+pub fn DriveAmpState.new() -> DriveAmpState {
+    DriveAmpState {
+        internal_sr: 96000.0
+        red_pre: identity_biquad()
+        drv_bass_bq: identity_biquad()
+        drv_mid_bq: identity_biquad()
+        drv_treb_bq: identity_biquad()
+        soft_lp720: 0.0
+        soft_treb_lp: 0.0
+        hard_pre_hp: 0.0
+        hard_lp250: 0.0
+        hard_hp1k: 0.0
+        dense_hp1: 0.0
+        dense_hp2: 0.0
+        dense_peak_lo: identity_biquad()
+        dense_peak_hi: identity_biquad()
+        amp_in_hp: 0.0
+        amp_coup1: 0.0
+        amp_coup2: 0.0
+        amp_coup3: 0.0
+        amp_fizz_lp: 0.0
+        amp_sag_env: 0.0
+        amp_bass_bq: identity_biquad()
+        amp_mid_bq: identity_biquad()
+        amp_treb_bq: identity_biquad()
+        amp_pres_bq: identity_biquad()
+        amp_hot_lo: identity_biquad()
+        drive_clip_peak: 0.0f32
+        sag_comp_peak: 0.0f32
+    }
+}
+
+pub fn DriveAmpState.reset(mut s: DriveAmpState) {
+    s.red_pre.reset()
+    s.drv_bass_bq.reset()
+    s.drv_mid_bq.reset()
+    s.drv_treb_bq.reset()
+    s.soft_lp720 = 0.0
+    s.soft_treb_lp = 0.0
+    s.hard_pre_hp = 0.0
+    s.hard_lp250 = 0.0
+    s.hard_hp1k = 0.0
+    s.dense_hp1 = 0.0
+    s.dense_hp2 = 0.0
+    s.dense_peak_lo.reset()
+    s.dense_peak_hi.reset()
+    s.amp_in_hp = 0.0
+    s.amp_coup1 = 0.0
+    s.amp_coup2 = 0.0
+    s.amp_coup3 = 0.0
+    s.amp_fizz_lp = 0.0
+    s.amp_sag_env = 0.0
+    s.amp_bass_bq.reset()
+    s.amp_mid_bq.reset()
+    s.amp_treb_bq.reset()
+    s.amp_pres_bq.reset()
+    s.amp_hot_lo.reset()
+    s.drive_clip_peak = 0.0f32
+    s.sag_comp_peak = 0.0f32
+}
+
+// ============================================================================
+// Main Blood Sustain Audio Engine
+// ============================================================================
+
+pub linear struct Engine {
+    pub sr: f64
+    pub params: [f64; 40]
+    pub dirty_filters: bool
+    pub prev_os: u32
+
+    // Smoothed controls
+    pub sm_in_trim: blood_dsp_params.smoother.Smoother
+    pub sm_out_gain: blood_dsp_params.smoother.Smoother
+    pub sm_wah_pos: blood_dsp_params.smoother.Smoother
+    pub sm_drv_level: blood_dsp_params.smoother.Smoother
+    pub sm_amp_master: blood_dsp_params.smoother.Smoother
+    pub sm_chorus_mix: blood_dsp_params.smoother.Smoother
+    pub sm_reverb_mix: blood_dsp_params.smoother.Smoother
+    pub soft_bypass: blood_dsp_plugin.bypass.SoftBypass
+
+    // Zero-lookahead noise gate
+    pub gate_env: f64
+    pub gate_gain: f64
+    pub gate_closed: bool
+
+    // Out-of-Phase Pickup Contour (dual notch + vocal upper-mid edge)
+    pub phase_notch1: blood_dsp_core.biquad.Biquad
+    pub phase_notch2: blood_dsp_core.biquad.Biquad
+    pub phase_edge: blood_dsp_core.biquad.Biquad
+
+    // Pre-drive Swept Wah (Cytomic SVF Q=3, exponential 400..1900 Hz)
+    pub wah_svf: blood_dsp_core.filters.CytomicSvf
+
+    // Controlled headphone feedback sustain
+    pub sustain: blood_sustain.sustain.FeedbackSustain
+
+    // Oversampler + mutable internal-rate Drive & Amp state
+    pub os: blood_dsp_core.rates.HiirOversampler4x
+    pub da: DriveAmpState
+
+    // Zero-delay 2,048-tap cabinet rack + post-cab HPF/LPF
+    pub cab: CabRack
+    pub cab_hpf: blood_dsp_core.biquad.Biquad
+    pub cab_lpf: blood_dsp_core.biquad.Biquad
+
+    // Post-cab stereo modulation & studio reverb
+    pub trem_phase: f64
+    pub chorus_phase: f64
+    pub chorus_l: blood_dsp_core.delay.DelayLine
+    pub chorus_r: blood_dsp_core.delay.DelayLine
+    pub plate: blood_dsp_core.reverb.DattorroPlate
+    pub dc_l: f64
+    pub dc_r: f64
+    pub dc_in_l: f64
+    pub dc_in_r: f64
+}
+
+pub fn Engine.new_with_pipe(
+    move cab_pipe: blood_dsp_core.rt_sync.AssetPipeAudio<blood_dsp_core.cabinet.CabinetBank>,
+    cab_key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>,
+) -> Engine {
+    let vals = [0.0f64; 40]
+    let i = 0u32
+    while i < blood_sustain.params.PARAM_COUNT {
+        vals[i.to_u64()] = blood_sustain.params.spec_of(i).default_plain
+        i = i + 1u32
+    }
+    let e = Engine {
+        sr: 48000.0
+        params: vals
+        dirty_filters: true
+        prev_os: 0u32
+        sm_in_trim: blood_dsp_params.smoother.Smoother.new(1.0f32, .Exponential)
+        sm_out_gain: blood_dsp_params.smoother.Smoother.new(1.0f32, .Exponential)
+        sm_wah_pos: blood_dsp_params.smoother.Smoother.new(0.55f32, .Exponential)
+        sm_drv_level: blood_dsp_params.smoother.Smoother.new(0.6f32, .Exponential)
+        sm_amp_master: blood_dsp_params.smoother.Smoother.new(0.65f32, .Exponential)
+        sm_chorus_mix: blood_dsp_params.smoother.Smoother.new(0.0f32, .Exponential)
+        sm_reverb_mix: blood_dsp_params.smoother.Smoother.new(0.08f32, .Exponential)
+        soft_bypass: blood_dsp_plugin.bypass.SoftBypass.new(0u64)
+        gate_env: 0.0
+        gate_gain: 1.0
+        gate_closed: false
+        phase_notch1: identity_biquad()
+        phase_notch2: identity_biquad()
+        phase_edge: identity_biquad()
+        wah_svf: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        sustain: blood_sustain.sustain.FeedbackSustain.new()
+        os: blood_dsp_core.rates.HiirOversampler4x.new()
+        da: DriveAmpState.new()
+        cab: CabRack.new_with_pipe(48000.0, move cab_pipe, cab_key)
+        cab_hpf: identity_biquad()
+        cab_lpf: identity_biquad()
+        trem_phase: 0.0
+        chorus_phase: 0.0
+        chorus_l: blood_dsp_core.delay.DelayLine.new(2400.0f32)
+        chorus_r: blood_dsp_core.delay.DelayLine.new(2400.0f32)
+        plate: blood_dsp_core.reverb.DattorroPlate.new(48000.0)
+        dc_l: 0.0
+        dc_r: 0.0
+        dc_in_l: 0.0
+        dc_in_r: 0.0
+    }
+    e.refresh_filters_rt()
+    e
+}
+
+pub fn Engine.hollow() -> Engine {
+    let vals = [0.0f64; 40]
+    Engine {
+        sr: 48000.0
+        params: vals
+        dirty_filters: false
+        prev_os: 0u32
+        sm_in_trim: blood_dsp_params.smoother.Smoother.new(1.0f32, .Exponential)
+        sm_out_gain: blood_dsp_params.smoother.Smoother.new(1.0f32, .Exponential)
+        sm_wah_pos: blood_dsp_params.smoother.Smoother.new(0.55f32, .Exponential)
+        sm_drv_level: blood_dsp_params.smoother.Smoother.new(0.6f32, .Exponential)
+        sm_amp_master: blood_dsp_params.smoother.Smoother.new(0.65f32, .Exponential)
+        sm_chorus_mix: blood_dsp_params.smoother.Smoother.new(0.0f32, .Exponential)
+        sm_reverb_mix: blood_dsp_params.smoother.Smoother.new(0.0f32, .Exponential)
+        soft_bypass: blood_dsp_plugin.bypass.SoftBypass.new(0u64)
+        gate_env: 0.0
+        gate_gain: 1.0
+        gate_closed: false
+        phase_notch1: identity_biquad()
+        phase_notch2: identity_biquad()
+        phase_edge: identity_biquad()
+        wah_svf: blood_dsp_core.filters.CytomicSvf.new(48000.0)
+        sustain: blood_sustain.sustain.FeedbackSustain.new()
+        os: blood_dsp_core.rates.HiirOversampler4x.new()
+        da: DriveAmpState.new()
+        cab: CabRack.hollow()
+        cab_hpf: identity_biquad()
+        cab_lpf: identity_biquad()
+        trem_phase: 0.0
+        chorus_phase: 0.0
+        chorus_l: blood_dsp_core.delay.DelayLine.new(64.0f32)
+        chorus_r: blood_dsp_core.delay.DelayLine.new(64.0f32)
+        plate: blood_dsp_core.reverb.DattorroPlate.new(48000.0)
+        dc_l: 0.0
+        dc_r: 0.0
+        dc_in_l: 0.0
+        dc_in_r: 0.0
+    }
+}
+
+pub fn Engine.destroy_off_rt(move e: Engine, cap: blood_dsp_core.rt_sync.ReaperCap) {
+    let Engine {
+        sr: _, params: _, dirty_filters: _, prev_os: _,
+        sm_in_trim: _, sm_out_gain: _, sm_wah_pos: _, sm_drv_level: _,
+        sm_amp_master: _, sm_chorus_mix: _, sm_reverb_mix: _, soft_bypass: _,
+        gate_env: _, gate_gain: _, gate_closed: _,
+        phase_notch1: _, phase_notch2: _, phase_edge: _,
+        wah_svf: _, sustain: _, os: _, da: _,
+        cab,
+        cab_hpf: _, cab_lpf: _,
+        trem_phase: _, chorus_phase: _, chorus_l: _, chorus_r: _, plate: _,
+        dc_l: _, dc_r: _, dc_in_l: _, dc_in_r: _,
+    } = move e
+    cab.destroy_off_rt(cap)
+}
+
+pub fn Engine.prepare(mut e: Engine, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    e.sr = sr
+    e.sm_in_trim.prepare(sr, 10.0)
+    e.sm_out_gain.prepare(sr, 10.0)
+    e.sm_wah_pos.prepare(sr, 8.0)
+    e.sm_drv_level.prepare(sr, 12.0)
+    e.sm_amp_master.prepare(sr, 12.0)
+    e.sm_chorus_mix.prepare(sr, 15.0)
+    e.sm_reverb_mix.prepare(sr, 15.0)
+    e.soft_bypass.prepare(sr, 0u64)
+    e.wah_svf.prepare(sr)
+    e.sustain.prepare(sr)
+    e.cab.prepare(sr)
+    e.chorus_l.prepare((0.05 * sr).to_f32())
+    e.chorus_r.prepare((0.05 * sr).to_f32())
+    e.plate.prepare(sr)
+    e.dirty_filters = true
+    e.refresh_filters_rt()
+    e.reset()
+}
+
+pub fn Engine.reset(mut e: Engine) {
+    e.os.reset()
+    e.da.reset()
+    e.cab.reset()
+    e.sustain.reset()
+    e.phase_notch1.reset()
+    e.phase_notch2.reset()
+    e.phase_edge.reset()
+    e.wah_svf.reset()
+    e.cab_hpf.reset()
+    e.cab_lpf.reset()
+    e.chorus_l.reset()
+    e.chorus_r.reset()
+    e.plate.reset()
+    e.gate_env = 0.0
+    e.gate_gain = 1.0
+    e.gate_closed = false
+    e.trem_phase = 0.0
+    e.chorus_phase = 0.0
+    e.dc_l = 0.0
+    e.dc_r = 0.0
+    e.dc_in_l = 0.0
+    e.dc_in_r = 0.0
+}
+
+pub fn Engine.set_param(mut e: Engine, id: u32, plain: f64) {
+    if id >= blood_sustain.params.PARAM_COUNT { return }
+    let spec = blood_sustain.params.spec_of(id)
+    let v = blood_dsp_core.math.clamp_f64(plain, spec.min, spec.max)
+    e.params[id.to_u64()] = v
+
+    if id == blood_sustain.params.PARAM_BYPASS {
+        e.soft_bypass.set_bypassed(v >= 0.5)
+    } else if id == blood_sustain.params.PARAM_IN_TRIM {
+        e.sm_in_trim.set_target(blood_dsp_core.math.db_to_lin_f64(v).to_f32())
+    } else if id == blood_sustain.params.PARAM_OUT_LEVEL {
+        e.sm_out_gain.set_target(blood_dsp_core.math.db_to_lin_f64(v).to_f32())
+    } else if id == blood_sustain.params.PARAM_WAH_POS {
+        e.sm_wah_pos.set_target((v * 0.01).to_f32())
+    } else if id == blood_sustain.params.PARAM_DRIVE_LEVEL {
+        e.sm_drv_level.set_target((v * 0.1).to_f32())
+    } else if id == blood_sustain.params.PARAM_AMP_MASTER {
+        e.sm_amp_master.set_target((v * 0.1).to_f32())
+    } else if id == blood_sustain.params.PARAM_CHORUS_ON || id == blood_sustain.params.PARAM_CHORUS_MIX {
+        let on = e.params[blood_sustain.params.PARAM_CHORUS_ON.to_u64()] >= 0.5
+        e.sm_chorus_mix.set_target((if on { e.params[blood_sustain.params.PARAM_CHORUS_MIX.to_u64()] * 0.01 } else { 0.0 }).to_f32())
+    } else if id == blood_sustain.params.PARAM_REVERB_ON || id == blood_sustain.params.PARAM_REVERB_MIX {
+        let on = e.params[blood_sustain.params.PARAM_REVERB_ON.to_u64()] >= 0.5
+        e.sm_reverb_mix.set_target((if on { e.params[blood_sustain.params.PARAM_REVERB_MIX.to_u64()] * 0.01 } else { 0.0 }).to_f32())
+    } else {
+        e.dirty_filters = true
+    }
+}
+
+/// Recomputes all biquad filter coefficients at the active host & oversampled rates (zero allocs).
+pub fn Engine.refresh_filters_rt(mut e: Engine) {
+    let sr = e.sr
+    let os_idx = std.f64.round(e.params[blood_sustain.params.PARAM_OVERSAMPLE.to_u64()]).to_u32()
+    let os_mult = if os_idx >= 1u32 { 4.0 } else { 2.0 }
+    let fs_int = sr * os_mult
+    if os_idx != e.prev_os {
+        e.prev_os = os_idx
+        e.os.reset()
+        e.da.reset()
+    }
+    e.da.internal_sr = fs_int
+
+    // Out-of-Phase Pickup Contour (hollow dual notch + vocal 2.5 kHz edge)
+    let ph_d = e.params[blood_sustain.params.PARAM_PHASE_DEPTH.to_u64()] * 0.01
+    e.phase_notch1.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 330.0, 2.2, -9.5 * ph_d))
+    e.phase_notch2.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 1280.0, 2.6, -7.5 * ph_d))
+    e.phase_edge.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 2650.0, 1.8, 5.2 * ph_d))
+
+    // Drive Red LED bilinear H1(s) pre-emphasis + post-clip interactive 3-band EQ (at fs_int)
+    let d_gain = e.params[blood_sustain.params.PARAM_DRIVE_GAIN.to_u64()]
+    let d_bass = e.params[blood_sustain.params.PARAM_DRIVE_BASS.to_u64()]
+    let d_mid = e.params[blood_sustain.params.PARAM_DRIVE_MID.to_u64()]
+    let d_treb = e.params[blood_sustain.params.PARAM_DRIVE_TREBLE.to_u64()]
+    e.da.red_pre.set_coeffs(design_red_led_pre_emphasis(fs_int, d_gain))
+    e.da.drv_bass_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(fs_int, 135.0, 0.72, (d_bass - 5.0) * 1.4))
+    // Interactive mid: setting 10 removes the passive mid dip and lifts ~+3.5 dB @ 900 Hz Q=0.75
+    let mid_db = (d_mid - 6.5) * 1.25
+    e.da.drv_mid_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(fs_int, 900.0, 0.75, mid_db))
+    e.da.drv_treb_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(fs_int, 2900.0, 0.72, (d_treb - 5.0) * 1.3))
+
+    // Dense Wall post-drive twin resonances (80 Hz + 1.05 kHz, Page 6)
+    e.da.dense_peak_lo.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(fs_int, 82.0, 1.9, 6.5 + (d_bass - 5.0) * 0.9))
+    e.da.dense_peak_hi.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(fs_int, 1050.0, 2.3, 8.5 + (d_mid - 5.0) * 0.9))
+
+    // Amp tone stack (at fs_int): British Bass / Mid / Treble / Presence + Hot Lead low restore
+    let a_bass = e.params[blood_sustain.params.PARAM_AMP_BASS.to_u64()]
+    let a_mid = e.params[blood_sustain.params.PARAM_AMP_MID.to_u64()]
+    let a_treb = e.params[blood_sustain.params.PARAM_AMP_TREBLE.to_u64()]
+    let a_pres = e.params[blood_sustain.params.PARAM_AMP_PRESENCE.to_u64()]
+    e.da.amp_bass_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(fs_int, 115.0, 0.72, (a_bass - 5.0) * 1.5))
+    e.da.amp_mid_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(fs_int, 720.0, 0.85, (a_mid - 5.0) * 1.45))
+    e.da.amp_treb_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(fs_int, 2600.0, 0.72, (a_treb - 5.0) * 1.4))
+    e.da.amp_pres_bq.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(fs_int, 4400.0, 0.78, (a_pres - 5.0) * 1.35))
+    e.da.amp_hot_lo.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(fs_int, 105.0, 0.80, 3.8))
+
+    // Post-cab HPF & LPF (at base sample rate sr)
+    e.cab_hpf.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_highpass(sr, e.params[blood_sustain.params.PARAM_CAB_HPF.to_u64()], 0.7071))
+    e.cab_lpf.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_lowpass(sr, e.params[blood_sustain.params.PARAM_CAB_LPF.to_u64()], 0.7071))
+    e.dirty_filters = false
+}
+
+/// Runs one oversampled sample through the active Drive Stompbox + Amp Head at internal rate `F`.
+priv fn tick_oversampled_rt(
+    mut da: DriveAmpState,
+    x_in: f64,
+    drive_model: u32,
+    drive_gain: f64,
+    drive_treb: f64,
+    drive_lvl_01: f64,
+    amp_model: u32,
+    amp_gain: f64,
+    amp_sag: f64,
+    amp_master_01: f64,
+) -> f64 {
+    let fs = da.internal_sr
+    let dt = 1.0 / fs
+    let x = x_in
+
+    // ------------------------------------------------------------------------
+    // 1. Stompbox Drive (Bypass / Red LED / Soft Mid / Hard Split / Dense Wall)
+    // ------------------------------------------------------------------------
+    if drive_model == blood_sustain.params.DRIVE_RED_LED {
+        // Stage 1: bilinear H1(s) = 1 + Zf/Zg (723 Hz unity-DC boost, ~13.3 kHz roll-off)
+        // Calibrate normalized input (~0.25 peaks) into ~0.32 V guitar pickup voltage
+        let v1 = da.red_pre.process(x * 0.65)
+        // Op-amp headroom ceiling before Stage 2 inverting LED clipper (~+/- 4.5 V)
+        let v_op = 4.5 * std.f64.tanh(v1 / 4.5)
+        // Stage 2: inverting gain into opposing red LEDs (knee ~1.85 V, slight asymmetry)
+        let v_led_in = -v_op * (1.25 + 0.16 * drive_gain)
+        let clip_ratio = std.f64.abs(v_led_in) / 1.85
+        let cr_f = blood_dsp_core.math.clamp_f32((clip_ratio * 0.35).to_f32(), 0.0f32, 1.0f32)
+        if cr_f > da.drive_clip_peak { da.drive_clip_peak = cr_f }
+        // Opposing red LED smooth hard knee (order 8) with subtle 2% LED asymmetry
+        let clipped = smooth_knee(v_led_in + 0.04, 1.85, true) - smooth_knee(0.04, 1.85, true)
+        // Normalize LED voltage back to audio range + post-clip 3-band tone + Level
+        let shaped = da.drv_treb_bq.process(da.drv_mid_bq.process(da.drv_bass_bq.process(clipped * 0.24)))
+        x = shaped * (0.25 + 1.55 * drive_lvl_01)
+    } else if drive_model == blood_sustain.params.DRIVE_SOFT_MID {
+        // Feedback-loop soft clipping: x + k * tanh(g * HP720(x)) + treble smoothing + tone
+        let a_hp = 1.0 - std.f64.exp(-TAU * 720.0 * dt)
+        da.soft_lp720 = da.soft_lp720 + (x - da.soft_lp720) * a_hp
+        let hp = x - da.soft_lp720
+        let g = 1.8 + drive_gain * 2.4
+        let k = 0.55 + 0.03 * drive_gain
+        let pre = g * hp
+        let cr_f = blood_dsp_core.math.clamp_f32((std.f64.abs(pre) * 0.28).to_f32(), 0.0f32, 1.0f32)
+        if cr_f > da.drive_clip_peak { da.drive_clip_peak = cr_f }
+        let raw = x * 0.48 + k * std.f64.tanh(pre)
+        let a_lp = 1.0 - std.f64.exp(-TAU * (2800.0 + drive_treb * 380.0) * dt)
+        da.soft_treb_lp = da.soft_treb_lp + (raw - da.soft_treb_lp) * a_lp
+        let shaped = da.drv_treb_bq.process(da.drv_mid_bq.process(da.drv_bass_bq.process(da.soft_treb_lp * 0.62)))
+        x = shaped * (0.30 + 1.75 * drive_lvl_01)
+    } else if drive_model == blood_sustain.params.DRIVE_HARD_SPLIT {
+        // Transistor pre-boost -> opposing silicon shunt hard clip -> split 250 Hz LP / 1 kHz HP blend
+        let a_pre = 1.0 - std.f64.exp(-TAU * 120.0 * dt)
+        da.hard_pre_hp = da.hard_pre_hp + (x - da.hard_pre_hp) * a_pre
+        let boosted = (x - da.hard_pre_hp) * (2.2 + drive_gain * 2.8)
+        let cr_f = blood_dsp_core.math.clamp_f32((std.f64.abs(boosted) * 0.42).to_f32(), 0.0f32, 1.0f32)
+        if cr_f > da.drive_clip_peak { da.drive_clip_peak = cr_f }
+        let clipped = smooth_knee(boosted + 0.06, 0.72, false) - smooth_knee(0.06, 0.72, false)
+        // Split tone network: 250 Hz low-pass + 1 kHz high-pass blended by Treble knob
+        let a_lp = 1.0 - std.f64.exp(-TAU * 250.0 * dt)
+        let a_hp = 1.0 - std.f64.exp(-TAU * 1000.0 * dt)
+        da.hard_lp250 = da.hard_lp250 + (clipped - da.hard_lp250) * a_lp
+        da.hard_hp1k = da.hard_hp1k + (clipped - da.hard_hp1k) * a_hp
+        let blend = blood_dsp_core.math.clamp_f64(drive_treb * 0.1, 0.0, 1.0)
+        let split = da.hard_lp250 * (1.0 - blend) + (clipped - da.hard_hp1k) * blend
+        let shaped = da.drv_mid_bq.process(da.drv_bass_bq.process(split * 0.95))
+        x = shaped * (0.28 + 1.65 * drive_lvl_01)
+    } else if drive_model == blood_sustain.params.DRIVE_DENSE_WALL {
+        // Cascaded high-saturation asymmetric stages + twin 82 Hz & 1.05 kHz resonant peaks
+        let a1 = 1.0 - std.f64.exp(-TAU * 140.0 * dt)
+        da.dense_hp1 = da.dense_hp1 + (x - da.dense_hp1) * a1
+        let g1 = 3.5 + drive_gain * 3.4
+        let s1 = std.f64.tanh(g1 * (x - da.dense_hp1) + 0.14) - 0.13909245
+        let a2 = 1.0 - std.f64.exp(-TAU * 180.0 * dt)
+        da.dense_hp2 = da.dense_hp2 + (s1 - da.dense_hp2) * a2
+        let s2_in = (s1 - da.dense_hp2) * (2.6 + drive_gain * 0.7)
+        let cr_f = blood_dsp_core.math.clamp_f32((std.f64.abs(s2_in) * 0.45).to_f32(), 0.0f32, 1.0f32)
+        if cr_f > da.drive_clip_peak { da.drive_clip_peak = cr_f }
+        let s2 = smooth_knee(s2_in - 0.08, 0.68, false) - smooth_knee(-0.08, 0.68, false)
+        let eq = da.drv_treb_bq.process(da.dense_peak_hi.process(da.dense_peak_lo.process(s2 * 0.45)))
+        x = eq * (0.25 + 1.50 * drive_lvl_01)
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Amp Head (Clean 45 / Vintage 50 / Hot Lead / Direct)
+    // ------------------------------------------------------------------------
+    if amp_model == blood_sustain.params.AMP_DIRECT {
+        let eq = da.amp_treb_bq.process(da.amp_mid_bq.process(da.amp_bass_bq.process(x)))
+        let trim = 0.25 + 0.12 * amp_gain
+        return eq * trim * (0.25 + 1.25 * amp_master_01)
+    }
+
+    // Input coupling HP (65 Hz)
+    let a_in = 1.0 - std.f64.exp(-TAU * 65.0 * dt)
+    da.amp_in_hp = da.amp_in_hp + (x - da.amp_in_hp) * a_in
+    let ax = x - da.amp_in_hp
+
+    let post_preamp = ax
+    if amp_model == blood_sustain.params.AMP_CLEAN_45 {
+        // High-headroom clean British platform: clean headroom with warm gentle tube rounding on peaks
+        let g = 0.55 + amp_gain * 0.16
+        let driven = ax * g
+        // Wide linear region (+/- 1.45 before soft tube compression) keeps pedal distortion pristine
+        post_preamp = 1.45 * std.f64.tanh((driven + 0.03) / 1.45) - 1.45 * std.f64.tanh(0.03 / 1.45)
+    } else if amp_model == blood_sustain.params.AMP_VINTAGE_50 {
+        // Exact Page 4 stateful cascade: two biased stages tanh(gx + b) - tanh(b) separated by 100 Hz HP
+        let g1 = 1.15 + amp_gain * 0.42
+        let b = 0.08
+        let tb = 0.07982977 // tanh(0.08)
+        let s1 = std.f64.tanh(g1 * ax + b) - tb
+        let a_c1 = 1.0 - std.f64.exp(-TAU * 100.0 * dt)
+        da.amp_coup1 = da.amp_coup1 + (s1 - da.amp_coup1) * a_c1
+        let trim = (s1 - da.amp_coup1) * 0.72
+        let g2 = 1.25 + amp_gain * 0.34
+        post_preamp = std.f64.tanh(g2 * trim + b) - tb
+    } else {
+        // AMP_HOT_LEAD: bass-light 160 Hz pre-tighten + 3 cascaded asymmetric biased stages + low restore
+        let a_c1 = 1.0 - std.f64.exp(-TAU * 160.0 * dt)
+        da.amp_coup1 = da.amp_coup1 + (ax - da.amp_coup1) * a_c1
+        let s1 = std.f64.tanh((2.0 + amp_gain * 0.55) * (ax - da.amp_coup1) + 0.10) - 0.09966799
+        let a_c2 = 1.0 - std.f64.exp(-TAU * 115.0 * dt)
+        da.amp_coup2 = da.amp_coup2 + (s1 - da.amp_coup2) * a_c2
+        let s2 = std.f64.tanh((1.8 + amp_gain * 0.40) * (s1 - da.amp_coup2) * 0.78 - 0.07) + 0.06988589
+        let a_c3 = 1.0 - std.f64.exp(-TAU * 140.0 * dt)
+        da.amp_coup3 = da.amp_coup3 + (s2 - da.amp_coup3) * a_c3
+        let s3 = std.f64.tanh((1.6 + amp_gain * 0.28) * (s2 - da.amp_coup3) * 0.76 + 0.09) - 0.08975778
+        post_preamp = da.amp_hot_lo.process(s3)
+    }
+
+    // Tone stack (Bass, Mid, Treble, Presence) + gentle transformer ultrasonic roll-off
+    let toned = da.amp_pres_bq.process(da.amp_treb_bq.process(da.amp_mid_bq.process(da.amp_bass_bq.process(post_preamp))))
+    let a_fizz = 1.0 - std.f64.exp(-TAU * 7800.0 * dt)
+    da.amp_fizz_lp = da.amp_fizz_lp + (toned - da.amp_fizz_lp) * a_fizz
+
+    // Power-amp stage & supply sag (Page 4: 15 ms attack / 150 ms release, swing / (1 + sag * env))
+    let pwr_in = da.amp_fizz_lp * (0.35 + 1.35 * amp_master_01)
+    let rect = std.f64.abs(pwr_in)
+    let tc_sag = if rect > da.amp_sag_env { 0.015 } else { 0.150 }
+    da.amp_sag_env = da.amp_sag_env + (rect - da.amp_sag_env) * (1.0 - std.f64.exp(-dt / tc_sag))
+    da.amp_sag_env = blood_dsp_core.math.flush_denormal_f64(da.amp_sag_env)
+
+    // Sag scales smoothly 0..10 -> 0..0.45 supply droop factor
+    let sag_k = amp_sag * 0.045
+    let sag_div = 1.0 + sag_k * da.amp_sag_env
+    let comp = (1.0 - 1.0 / sag_div).to_f32()
+    if comp > da.sag_comp_peak { da.sag_comp_peak = comp }
+
+    // Soft push-pull output transformer compression scaled by sagged rail
+    let rail = 1.35 / sag_div
+    let pwr_out = rail * std.f64.tanh(pwr_in / (if rail > 0.25 { rail } else { 0.25 }))
+    blood_dsp_core.math.flush_denormal_f64(pwr_out)
+}
+
+/// Processes one stereo host frame (`1->2` or `2->2`), returning `(out_l, out_r)`.
+/// Zero heap allocations, zero frees, zero added block latency.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
+    if e.dirty_filters {
+        e.refresh_filters_rt()
+    }
+    let dry_l = if (in_l - in_l) != 0.0f32 { 0.0f32 } else { blood_dsp_core.math.flush_denormal_f32(in_l) }
+    let dry_r = if (in_r - in_r) != 0.0f32 { 0.0f32 } else { blood_dsp_core.math.flush_denormal_f32(in_r) }
+
+    // 1. Input selector: Mono Sum (0.5*(L+R) -> unity on duplicated 1->2!), Left (In 1), or Right (In 2)
+    let src_idx = std.f64.round(e.params[blood_sustain.params.PARAM_IN_SOURCE.to_u64()]).to_u32()
+    let raw_in = if src_idx == blood_sustain.params.IN_LEFT {
+        dry_l.to_f64()
+    } else if src_idx == blood_sustain.params.IN_RIGHT {
+        dry_r.to_f64()
+    } else {
+        0.5 * (dry_l.to_f64() + dry_r.to_f64())
+    }
+
+    // 2. Smoothed input trim
+    let trim = e.sm_in_trim.next().to_f64()
+    let x = raw_in * trim
+
+    // 3. Zero-lookahead noise gate (completely transparent when threshold <= -89.5 dB)
+    let gate_db = e.params[blood_sustain.params.PARAM_GATE_THRESH.to_u64()]
+    if gate_db > -89.5 {
+        let dt = 1.0 / e.sr
+        let ax = std.f64.abs(x)
+        let tc = if ax > e.gate_env { 0.0005 } else { 0.045 }
+        e.gate_env = e.gate_env + (ax - e.gate_env) * (1.0 - std.f64.exp(-dt / tc))
+        let thr_open = blood_dsp_core.math.db_to_lin_f64(gate_db)
+        let thr_close = thr_open * 0.65
+        let target_g = if e.gate_env >= thr_open {
+            1.0
+        } else if e.gate_env <= thr_close {
+            0.0
+        } else {
+            (e.gate_env - thr_close) / (thr_open - thr_close)
+        }
+        let gtc = if target_g > e.gate_gain { 0.0006 } else { 0.035 }
+        e.gate_gain = e.gate_gain + (target_g - e.gate_gain) * (1.0 - std.f64.exp(-dt / gtc))
+        e.gate_closed = e.gate_gain < 0.2
+        x = x * e.gate_gain
+    } else {
+        e.gate_gain = 1.0
+        e.gate_closed = false
+    }
+
+    // 4. Parallel Controlled Feedback Sustain (analyzes clean guitar before wah/drive, injects into preamp)
+    let hold_on = e.params[blood_sustain.params.PARAM_SUSTAIN_HOLD.to_u64()] >= 0.5
+    let sust_lvl = e.params[blood_sustain.params.PARAM_SUSTAIN_LEVEL.to_u64()] * 0.01
+    let sust_oct = e.params[blood_sustain.params.PARAM_SUSTAIN_HARM.to_u64()] >= 0.5
+    let fb_sig = e.sustain.tick_rt(x, hold_on, sust_lvl, sust_oct)
+    x = x + fb_sig
+
+    // 5. Optional Out-of-Phase Pickup Contour
+    if e.params[blood_sustain.params.PARAM_PHASE_ON.to_u64()] >= 0.5 {
+        x = e.phase_edge.process(e.phase_notch2.process(e.phase_notch1.process(x)))
+    }
+
+    // 6. Optional Pre-Drive Swept Wah (SVF Q=3, exponential 400 Hz..1.9 kHz)
+    let wah_pos = e.sm_wah_pos.next().to_f64()
+    if e.params[blood_sustain.params.PARAM_WAH_ON.to_u64()] >= 0.5 {
+        let wah_hz = 400.0 * std.f64.pow(1900.0 / 400.0, blood_dsp_core.math.clamp_f64(wah_pos, 0.0, 1.0))
+        e.wah_svf.set_params(.BandPass, wah_hz, 3.0, 0.0)
+        let bp = e.wah_svf.tick(x.to_f32()).to_f64()
+        // Resonant vocal wah mixes crisp bandpass peak with body
+        x = x * 0.28 + bp * 1.85
+    }
+
+    // 7. Stateful 2x / 4x Oversampled Drive + Amp Chain (`HiirOversampler4x`)
+    let drv_model = std.f64.round(e.params[blood_sustain.params.PARAM_DRIVE_MODEL.to_u64()]).to_u32()
+    let drv_gain = e.params[blood_sustain.params.PARAM_DRIVE_GAIN.to_u64()]
+    let drv_treb = e.params[blood_sustain.params.PARAM_DRIVE_TREBLE.to_u64()]
+    let drv_lvl = e.sm_drv_level.next().to_f64()
+    let amp_model = std.f64.round(e.params[blood_sustain.params.PARAM_AMP_MODEL.to_u64()]).to_u32()
+    let amp_gain = e.params[blood_sustain.params.PARAM_AMP_GAIN.to_u64()]
+    let amp_sag = e.params[blood_sustain.params.PARAM_AMP_SAG.to_u64()]
+    let amp_master = e.sm_amp_master.next().to_f64()
+    let use_4x = e.params[blood_sustain.params.PARAM_OVERSAMPLE.to_u64()] >= 0.5
+
+    let xf = x.to_f32()
+    let amp_mono_f32 = if !use_4x {
+        let (a, b) = e.os.up1.upsample(xf)
+        let u = tick_oversampled_rt(mut e.da, a.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let v = tick_oversampled_rt(mut e.da, b.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        e.os.down1.downsample(u, v)
+    } else {
+        let (a, b) = e.os.up1.upsample(xf)
+        let (c0, d0) = e.os.up2.upsample(a)
+        let y0 = tick_oversampled_rt(mut e.da, c0.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let y1 = tick_oversampled_rt(mut e.da, d0.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let (c1, d1) = e.os.up2.upsample(b)
+        let y2 = tick_oversampled_rt(mut e.da, c1.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let y3 = tick_oversampled_rt(mut e.da, d1.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let lo = e.os.down2.downsample(y0, y1)
+        let hi = e.os.down2.downsample(y2, y3)
+        e.os.down1.downsample(lo, hi)
+    }
+
+    // 8. Zero-Delay 2,048-Tap Cabinet IR + HPF/LPF
+    let cab_model = std.f64.round(e.params[blood_sustain.params.PARAM_CAB_MODEL.to_u64()]).to_u32()
+    let cab_mono = e.cab.tick_rt(amp_mono_f32, cab_model).to_f64()
+    if cab_model != blood_sustain.params.CAB_DIRECT_OFF {
+        cab_mono = e.cab_lpf.process(e.cab_hpf.process(cab_mono))
+    }
+
+    // 9. Optical Tremolo: 1 - d * (1 + sin(phi)) / 2
+    if e.params[blood_sustain.params.PARAM_TREM_ON.to_u64()] >= 0.5 {
+        let rate = e.params[blood_sustain.params.PARAM_TREM_RATE.to_u64()]
+        let depth = e.params[blood_sustain.params.PARAM_TREM_DEPTH.to_u64()] * 0.01
+        e.trem_phase = e.trem_phase + rate / e.sr
+        if e.trem_phase >= 1.0 { e.trem_phase = e.trem_phase - 1.0 }
+        let mod_amp = 1.0 - depth * 0.5 * (1.0 + std.f64.sin(TAU * e.trem_phase))
+        cab_mono = cab_mono * mod_amp
+    }
+
+    // 10. Stereo Chorus (Page 6: 15 ms +/- 0.6 ms at 0.35 Hz with opposing stereo modulation)
+    let ch_mix = e.sm_chorus_mix.next().to_f64()
+    let ch_in = cab_mono.to_f32()
+    e.chorus_l.push(ch_in)
+    e.chorus_r.push(ch_in)
+    let st_l = cab_mono
+    let st_r = cab_mono
+    if ch_mix > 0.0005 {
+        let ch_rate = e.params[blood_sustain.params.PARAM_CHORUS_RATE.to_u64()]
+        e.chorus_phase = e.chorus_phase + ch_rate / e.sr
+        if e.chorus_phase >= 1.0 { e.chorus_phase = e.chorus_phase - 1.0 }
+        let lfo = std.f64.sin(TAU * e.chorus_phase)
+        let center = 0.015 * e.sr
+        let swing = 0.00065 * e.sr
+        let wl = e.chorus_l.tap_hermite((center + swing * lfo).to_f32()).to_f64()
+        let wr = e.chorus_r.tap_hermite((center - swing * lfo).to_f32()).to_f64()
+        st_l = cab_mono * (1.0 - ch_mix) + wl * ch_mix
+        st_r = cab_mono * (1.0 - ch_mix) + wr * ch_mix
+    }
+
+    // 11. Studio Reverb Return (Page 7: 25 ms pre-delay, 1.6 s decay, 180 Hz HP / 5.5 kHz LP)
+    let rev_mix = e.sm_reverb_mix.next().to_f64()
+    if rev_mix > 0.0005 {
+        let decay_sec = e.params[blood_sustain.params.PARAM_REVERB_DECAY.to_u64()]
+        // Map 0.4..4.5 s to Dattorro decay 0.32..0.88 cleanly
+        let norm_dec = blood_dsp_core.math.clamp_f64((decay_sec - 0.4) / 4.1, 0.0, 1.0)
+        let rp = blood_dsp_core.reverb.PlateParams {
+            decay: (0.32 + 0.56 * std.f64.sqrt(norm_dec)).to_f32()
+            damping: 0.42f32
+            predelay_ms: e.params[blood_sustain.params.PARAM_REVERB_PREDELAY.to_u64()].to_f32()
+            low_cut_hz: 180.0f32
+            diffusion: 0.72f32
+            mod_depth: 0.22f32
+            mod_rate_hz: 0.75f32
+            width: 0.92f32
+            high_cut_hz: 5500.0f32
+            freeze: 0.0f32
+            room_size: 1.0f32
+        }
+        let (rl, rr) = e.plate.tick(st_l.to_f32(), st_r.to_f32(), rp)
+        st_l = st_l + rl.to_f64() * rev_mix * 1.45
+        st_r = st_r + rr.to_f64() * rev_mix * 1.45
+    }
+
+    // 12. Output DC blocker + smoothed Output Level + SoftBypass + safety ceiling
+    let dc_r = 1.0 - (TAU * 12.0 / e.sr)
+    e.dc_l = blood_dsp_core.math.flush_denormal_f64(dc_r * (e.dc_l + st_l - e.dc_in_l))
+    e.dc_in_l = st_l
+    e.dc_r = blood_dsp_core.math.flush_denormal_f64(dc_r * (e.dc_r + st_r - e.dc_in_r))
+    e.dc_in_r = st_r
+
+    let og = e.sm_out_gain.next().to_f64()
+    let wet_l = blood_dsp_core.math.safe_output_f32((e.dc_l * og).to_f32(), 2.0f32)
+    let wet_r = blood_dsp_core.math.safe_output_f32((e.dc_r * og).to_f32(), 2.0f32)
+    e.soft_bypass.process_stereo_sample(dry_l, dry_r, wet_l, wet_r)
+}

@@ -136,6 +136,7 @@ static void standalone_save_persisted_state(uint64_t shared_handle, const char *
 #define MA_NO_NODE_GRAPH
 #define MA_NO_ENGINE
 #include "miniaudio.h"
+#include "blood_standalone_audio.h"
 #include "blood_rt_guard.h"
 #include <CoreAudio/CoreAudio.h>
 #import <CoreMIDI/CoreMIDI.h>
@@ -172,6 +173,12 @@ static double mach_ms_since(uint64_t t0) {
 #ifndef BLOOD_STANDALONE_AUDIO_OUT
 #define BLOOD_STANDALONE_AUDIO_OUT 2u
 #endif
+#ifndef BLOOD_STANDALONE_MAIN_IN_CH
+#define BLOOD_STANDALONE_MAIN_IN_CH ((BLOOD_STANDALONE_AUDIO_IN >= 2u) ? 2u : BLOOD_STANDALONE_AUDIO_IN)
+#endif
+#ifndef BLOOD_STANDALONE_MAIN_OUT_CH
+#define BLOOD_STANDALONE_MAIN_OUT_CH ((BLOOD_STANDALONE_AUDIO_OUT >= 2u) ? 2u : BLOOD_STANDALONE_AUDIO_OUT)
+#endif
 
 #define CANVAS_MAX_CMDS 16384u
 #define CANVAS_MAX_SEGS 65536u
@@ -203,37 +210,45 @@ typedef struct MidiMsg3 {
 } MidiMsg3;
 
 typedef struct StandaloneAudioEngine {
-    BloodInstanceHandlesV1 handles;
-    double                 sample_rate;
-    atomic_int             fault_latched;
+    BloodInstanceHandlesV1     handles;
+    BloodStandaloneAudioConfig cfg;
+    BloodStandaloneAudioStats  stats;
+    double                     sample_rate;
+    atomic_int                 fault_latched;
+    atomic_bool                monitor_armed;
+    atomic_bool                demo_tone_on;
+    atomic_bool                device_stopped_flag;
+    bool                       plugin_activated;
 
-    os_unfair_lock         prod_lock;
-    atomic_uint            ring_head;
-    atomic_uint            ring_tail;
-    MidiMsg3               ring[MIDI_RING_CAP];
+    os_unfair_lock             prod_lock;
+    atomic_uint                ring_head;
+    atomic_uint                ring_tail;
+    MidiMsg3                   ring[MIDI_RING_CAP];
 
-    float                  in_l[AUDIO_MAX_CHUNK];
-    float                  in_r[AUDIO_MAX_CHUNK];
-    float                  sc_l[AUDIO_MAX_CHUNK];
-    float                  sc_r[AUDIO_MAX_CHUNK];
-    float                  out_l[AUDIO_MAX_CHUNK];
-    float                  out_r[AUDIO_MAX_CHUNK];
-    double                 song_beats;
-    double                 preview_phase;
-    float                  preview_env;
-    double                 preview_freq;
-    uint32_t               preview_step;
-    uint32_t               preview_cnt;
+    float                      in_l[AUDIO_MAX_CHUNK];
+    float                      in_r[AUDIO_MAX_CHUNK];
+    float                      sc_l[AUDIO_MAX_CHUNK];
+    float                      sc_r[AUDIO_MAX_CHUNK];
+    float                      out_l[AUDIO_MAX_CHUNK];
+    float                      out_r[AUDIO_MAX_CHUNK];
+    double                     song_beats;
+    double                     preview_phase;
+    float                      preview_env;
+    double                     preview_freq;
+    uint32_t                   preview_step;
+    uint32_t                   preview_cnt;
 
-    ma_device              device;
-    bool                   audio_started;
-    void                  *workgroup;
-    bool                   wg_joined;
-    os_workgroup_join_token_s wg_token;
+    ma_context                 ma_ctx;
+    bool                       ma_ctx_ok;
+    ma_device                  device;
+    bool                       audio_started;
+    void                      *workgroup;
+    bool                       wg_joined;
+    os_workgroup_join_token_s  wg_token;
 
-    MIDIClientRef          midi_client;
-    MIDIPortRef            midi_in_port;
-    bool                   midi_ready;
+    MIDIClientRef              midi_client;
+    MIDIPortRef                midi_in_port;
+    bool                       midi_ready;
 } StandaloneAudioEngine;
 
 static void midi_ring_push(StandaloneAudioEngine *eng, uint8_t status, uint8_t d1, uint8_t d2) {
@@ -277,11 +292,28 @@ static void *query_default_output_workgroup(void) {
     return wg;
 }
 
+static void standalone_audio_notify_cb(const ma_device_notification *n) {
+    if (!n || !n->pDevice) return;
+    StandaloneAudioEngine *eng = (StandaloneAudioEngine *)n->pDevice->pUserData;
+    if (!eng) return;
+    if (n->type == ma_device_notification_type_stopped
+        || n->type == ma_device_notification_type_rerouted
+        || n->type == ma_device_notification_type_interruption_began) {
+        atomic_store_explicit(&eng->device_stopped_flag, true, memory_order_release);
+        if (atomic_exchange_explicit(&eng->monitor_armed, false, memory_order_acq_rel)) {
+            fprintf(stderr, "[WARN] CoreAudio device stopped/unplugged -> live monitoring disarmed for safety\n");
+        }
+    }
+}
+
 static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInput, ma_uint32 frameCount) {
-    (void)pInput;
     StandaloneAudioEngine *eng = (StandaloneAudioEngine *)dev->pUserData;
     float *out = (float *)pOutput;
+    const float *in = (const float *)pInput;
     if (!eng || !out) return;
+    const uint32_t dev_out_ch = (dev->playback.channels > 0u) ? (uint32_t)dev->playback.channels : 2u;
+    const uint32_t dev_in_ch = (uint32_t)dev->capture.channels;
+    blood_sa_record_callback_frames(&eng->stats, (uint32_t)frameCount);
 
     if (eng->workgroup && !eng->wg_joined) {
         if (os_workgroup_join((__bridge os_workgroup_t)eng->workgroup, &eng->wg_token) == 0) {
@@ -290,7 +322,7 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
     }
 
     if (atomic_load_explicit(&eng->fault_latched, memory_order_acquire) != 0) {
-        memset(out, 0, (size_t)frameCount * 2u * sizeof(float));
+        memset(out, 0, (size_t)frameCount * (size_t)dev_out_ch * sizeof(float));
         return;
     }
 
@@ -315,14 +347,24 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
         atomic_store_explicit(&eng->ring_tail, tail, memory_order_release);
     }
 
+    const uint32_t main_in = eng->cfg.main_in_ch;
+    const uint32_t main_out = eng->cfg.main_out_ch;
+    const bool has_sc = (eng->cfg.total_in_ch > main_in);
+    const uint32_t in_bus_cnt = (main_in == 0u) ? 0u : (has_sc ? 2u : 1u);
+    const uint32_t out_bus_cnt = (main_out > 0u) ? 1u : 0u;
+    const uint32_t out_bus_ch = (main_out == 1u) ? 1u : ((main_out >= 2u) ? 2u : 0u);
+    const bool cap_armed = eng->stats.duplex_active && atomic_load_explicit(&eng->monitor_armed, memory_order_acquire);
+    const bool want_demo = atomic_load_explicit(&eng->demo_tone_on, memory_order_acquire) && !eng->stats.duplex_active;
+
     BloodFtzGuard ftz = blood_ftz_enter();
     ma_uint32 done = 0u;
     while (done < frameCount) {
         ma_uint32 chunk = frameCount - done;
         if (chunk > AUDIO_MAX_CHUNK) chunk = AUDIO_MAX_CHUNK;
 
-        /* Optional stereo test pluck generator when hosting an audio effect (BLOOD_STANDALONE_AUDIO_IN > 0) */
-        if (BLOOD_STANDALONE_AUDIO_IN > 0u) {
+        uint32_t main_bus_ch = 0u;
+        if (main_in > 0u && want_demo) {
+            /* Explicit synthetic demo pluck when user opted into --demo-tone or Audio -> Demo Test Tone */
             static const double kNotes[8] = { 220.0, 261.6256, 329.6276, 391.9954, 440.0, 329.6276, 293.6648, 246.9417 };
             for (ma_uint32 i = 0u; i < chunk; ++i) {
                 if ((eng->preview_cnt % 18000u) == 0u) {
@@ -337,25 +379,34 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
                 float sub = (eng->preview_phase < 0.5) ? 0.5f : -0.5f;
                 float s = (0.65f * saw + 0.35f * sub) * eng->preview_env;
                 eng->in_l[i] = s;
-                eng->in_r[i] = s * 0.92f;
-                eng->sc_l[i] = s;
-                eng->sc_r[i] = s;
+                eng->in_r[i] = (main_in >= 2u) ? (s * 0.92f) : 0.0f;
                 eng->preview_env *= 0.99972f;
             }
+            main_bus_ch = (main_in == 1u) ? 1u : 2u;
+        } else {
+            const float *in_chunk = (in && dev_in_ch > 0u) ? (in + (size_t)done * (size_t)dev_in_ch) : NULL;
+            main_bus_ch = blood_sa_deinterleave_capture(
+                in_chunk, (uint32_t)chunk, dev_in_ch, eng->cfg.in_channel_0, main_in,
+                cap_armed, eng->in_l, eng->in_r
+            );
         }
+        if (has_sc) {
+            memset(eng->sc_l, 0, (size_t)chunk * sizeof(float));
+            memset(eng->sc_r, 0, (size_t)chunk * sizeof(float));
+        }
+        memset(eng->out_l, 0, (size_t)chunk * sizeof(float));
+        memset(eng->out_r, 0, (size_t)chunk * sizeof(float));
 
         BloodInF32ChanV1 in_chs0[2] = { { eng->in_l }, { eng->in_r } };
         BloodInF32ChanV1 in_chs1[2] = { { eng->sc_l }, { eng->sc_r } };
         BloodAudioBusPtrsV1 in_buses[2] = {
-            { in_chs0, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
+            { (main_bus_ch > 0u) ? in_chs0 : NULL, NULL, NULL, NULL, main_bus_ch, 32u, 0u, 0u, 0u },
             { in_chs1, NULL, NULL, NULL, 2u, 32u, 0u, 0u, 0u },
         };
         BloodOutF32ChanV1 out_chs[2] = { { eng->out_l }, { eng->out_r } };
-        BloodAudioBusPtrsV1 out_bus = { NULL, out_chs, NULL, NULL, 2u, 32u, 0u, 0u, 0u };
+        BloodAudioBusPtrsV1 out_bus = { NULL, (out_bus_ch > 0u) ? out_chs : NULL, NULL, NULL, out_bus_ch, 32u, 0u, 0u, 0u };
         BloodEventV1 out_evs[64];
         uint32_t out_ev = 0u, out_sx = 0u, out_drop = 0u;
-        uint32_t in_bus_cnt = (BLOOD_STANDALONE_AUDIO_IN >= 4u) ? 2u : ((BLOOD_STANDALONE_AUDIO_IN > 0u) ? 1u : 0u);
-        uint32_t out_bus_cnt = (BLOOD_STANDALONE_AUDIO_OUT > 0u) ? 1u : 0u;
 
         BloodTransportV1 tr;
         memset(&tr, 0, sizeof(tr));
@@ -388,7 +439,7 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
         if (BLOOD_RT_LAST_TRAP_CODE() != 0 || rc == BLOOD_TRAP_OR_FAULT) {
             atomic_store_explicit(&eng->fault_latched, 1, memory_order_release);
             blood_dsp_v1_unstrand_after_trap(eng->handles.audio_handle);
-            memset(out + done * 2u, 0, (size_t)(frameCount - done) * 2u * sizeof(float));
+            memset(out + (size_t)done * (size_t)dev_out_ch, 0, (size_t)(frameCount - done) * (size_t)dev_out_ch * sizeof(float));
             break;
         }
 
@@ -412,41 +463,146 @@ static void standalone_audio_cb(ma_device *dev, void *pOutput, const void *pInpu
             }
         }
 
-        for (ma_uint32 i = 0u; i < chunk; ++i) {
-            out[(done + i) * 2u + 0u] = eng->out_l[i];
-            out[(done + i) * 2u + 1u] = eng->out_r[i];
-        }
+        const float *r_src = (out_bus_ch == 1u) ? eng->out_l : eng->out_r;
+        blood_sa_interleave_playback(eng->out_l, r_src, (uint32_t)chunk, dev_out_ch, eng->cfg.out_pair_0,
+                                     out + (size_t)done * (size_t)dev_out_ch);
         eng->song_beats += ((double)chunk / eng->sample_rate) * (120.0 / 60.0);
         done += chunk;
     }
     blood_ftz_leave(ftz);
 }
 
-static bool audio_engine_start(StandaloneAudioEngine *eng, BloodInstanceHandlesV1 handles) {
-    memset(eng, 0, sizeof(*eng));
-    eng->handles = handles;
-    eng->sample_rate = 48000.0;
-    eng->prod_lock = OS_UNFAIR_LOCK_INIT;
-    eng->workgroup = query_default_output_workgroup();
+static bool audio_engine_open_device(StandaloneAudioEngine *eng) {
+    if (!eng) return false;
+    if (eng->audio_started) {
+        ma_device_uninit(&eng->device);
+        eng->audio_started = false;
+        eng->wg_joined = false;
+    }
+    blood_sa_stats_reset(&eng->stats);
+    atomic_store_explicit(&eng->device_stopped_flag, false, memory_order_release);
 
-    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    if (eng->cfg.live_input && eng->cfg.main_in_ch == 0u) {
+        fprintf(stderr, "[WARN] --live-input ignored: zero-input instrument/MIDI app stays playback-only\n");
+        eng->cfg.live_input = false;
+        eng->cfg.monitor_armed = false;
+    }
+    atomic_store_explicit(&eng->monitor_armed, eng->cfg.monitor_armed, memory_order_release);
+    atomic_store_explicit(&eng->demo_tone_on, eng->cfg.demo_tone, memory_order_release);
+
+    if (!eng->ma_ctx_ok) {
+        eng->ma_ctx_ok = (ma_context_init(NULL, 0u, NULL, &eng->ma_ctx) == MA_SUCCESS);
+    }
+
+    ma_device_id in_id, out_id;
+    bool has_in_id = false, has_out_id = false;
+    uint32_t max_in_ch = 2u, max_out_ch = 2u;
+    bool want_duplex = (eng->cfg.main_in_ch > 0u && eng->cfg.live_input);
+
+    if (eng->ma_ctx_ok) {
+        (void)blood_sa_resolve_device_ma(&eng->ma_ctx, false, eng->cfg.out_device_query, &out_id, &has_out_id,
+                                         eng->stats.out_device_name, sizeof(eng->stats.out_device_name), &max_out_ch);
+        if (want_duplex) {
+            if (!blood_sa_resolve_device_ma(&eng->ma_ctx, true, eng->cfg.in_device_query, &in_id, &has_in_id,
+                                            eng->stats.in_device_name, sizeof(eng->stats.in_device_name), &max_in_ch)) {
+                fprintf(stderr, "[WARN] Capture device unavailable; keeping playback-only with silence (no test tone fallback)\n");
+                want_duplex = false;
+                eng->stats.capture_denied = true;
+                eng->cfg.monitor_armed = false;
+                atomic_store_explicit(&eng->monitor_armed, false, memory_order_release);
+            }
+        }
+    }
+
+    ma_device_config cfg = ma_device_config_init(want_duplex ? ma_device_type_duplex : ma_device_type_playback);
     cfg.playback.format    = ma_format_f32;
-    cfg.playback.channels  = 2u;
-    cfg.sampleRate         = 48000u;
-    cfg.periodSizeInFrames = 256u;
-    cfg.dataCallback       = standalone_audio_cb;
-    cfg.pUserData          = eng;
+    uint32_t want_out_ch = (eng->cfg.out_pair_0 + 2u > 2u) ? (eng->cfg.out_pair_0 + 2u) : 2u;
+    if (max_out_ch > 0u && want_out_ch > max_out_ch) want_out_ch = max_out_ch;
+    cfg.playback.channels  = want_out_ch;
+    if (has_out_id) cfg.playback.pDeviceID = &out_id;
+    if (want_duplex) {
+        cfg.capture.format = ma_format_f32;
+        uint32_t want_in_ch = eng->cfg.in_channel_0 + 1u;
+        if (eng->cfg.main_in_ch > want_in_ch) want_in_ch = eng->cfg.main_in_ch;
+        if (max_in_ch > 0u && want_in_ch > max_in_ch) want_in_ch = max_in_ch;
+        cfg.capture.channels = (want_in_ch > 0u) ? want_in_ch : 1u;
+        if (has_in_id) cfg.capture.pDeviceID = &in_id;
+    }
+    cfg.sampleRate           = eng->cfg.req_sample_rate;
+    cfg.periodSizeInFrames   = eng->cfg.req_period_frames;
+    cfg.dataCallback         = standalone_audio_cb;
+    cfg.notificationCallback = standalone_audio_notify_cb;
+    cfg.pUserData            = eng;
 
-    if (ma_device_init(NULL, &cfg, &eng->device) != MA_SUCCESS) {
-        fprintf(stderr, "[WARN] CoreAudio playback init failed; continuing without live audio\n");
+    ma_result init_rc = ma_device_init(eng->ma_ctx_ok ? &eng->ma_ctx : NULL, &cfg, &eng->device);
+    if (init_rc != MA_SUCCESS && want_duplex) {
+        /* Permission denial or incompatible capture stream: never fall back to synthetic tone! */
+        fprintf(stderr,
+                "[WARN] CoreAudio duplex init failed (rc=%d) — check macOS Microphone permission "
+                "(System Settings -> Privacy & Security -> Microphone) and device sample rate. "
+                "Continuing playback-only with silence.\n", (int)init_rc);
+        want_duplex = false;
+        eng->stats.capture_denied = true;
+        eng->cfg.monitor_armed = false;
+        atomic_store_explicit(&eng->monitor_armed, false, memory_order_release);
+        cfg = ma_device_config_init(ma_device_type_playback);
+        cfg.playback.format    = ma_format_f32;
+        cfg.playback.channels  = want_out_ch;
+        if (has_out_id) cfg.playback.pDeviceID = &out_id;
+        cfg.sampleRate           = eng->cfg.req_sample_rate;
+        cfg.periodSizeInFrames   = eng->cfg.req_period_frames;
+        cfg.dataCallback         = standalone_audio_cb;
+        cfg.notificationCallback = standalone_audio_notify_cb;
+        cfg.pUserData            = eng;
+        init_rc = ma_device_init(eng->ma_ctx_ok ? &eng->ma_ctx : NULL, &cfg, &eng->device);
+    }
+    if (init_rc != MA_SUCCESS) {
+        fprintf(stderr, "[WARN] CoreAudio init failed (rc=%d); continuing without live audio\n", (int)init_rc);
         return false;
     }
+
+    eng->sample_rate = (eng->device.sampleRate > 0u) ? (double)eng->device.sampleRate : (double)eng->cfg.req_sample_rate;
+    eng->stats.actual_sample_rate = eng->device.sampleRate;
+    eng->stats.actual_playback_period = eng->device.playback.internalPeriodSizeInFrames;
+    eng->stats.actual_capture_period = want_duplex ? eng->device.capture.internalPeriodSizeInFrames : 0u;
+    eng->stats.actual_playback_ch = eng->device.playback.channels;
+    eng->stats.actual_capture_ch = want_duplex ? eng->device.capture.channels : 0u;
+    eng->stats.duplex_active = want_duplex;
+
+    /* Reconfigure plugin off the callback thread with the actual negotiated sample rate & layout */
+    if (eng->plugin_activated) {
+        blood_dsp_v1_deactivate(&eng->handles);
+        eng->plugin_activated = false;
+    }
+    BloodChannelPairConfigV1 layout = { eng->cfg.main_in_ch, eng->cfg.main_out_ch };
+    if (blood_dsp_v1_activate(&eng->handles, eng->sample_rate, 1u, AUDIO_MAX_CHUNK, &layout) == BLOOD_OK) {
+        eng->plugin_activated = true;
+    }
+
     if (ma_device_start(&eng->device) != MA_SUCCESS) {
-        fprintf(stderr, "[WARN] CoreAudio playback start failed; continuing without live audio\n");
+        fprintf(stderr, "[WARN] CoreAudio start failed; continuing without live audio\n");
         ma_device_uninit(&eng->device);
         return false;
     }
     eng->audio_started = true;
+    blood_sa_log_negotiated_ma(&eng->cfg, &eng->stats);
+    return true;
+}
+
+static bool audio_engine_start(StandaloneAudioEngine *eng, BloodInstanceHandlesV1 handles, const BloodStandaloneAudioConfig *cfg) {
+    memset(eng, 0, sizeof(*eng));
+    eng->handles = handles;
+    eng->plugin_activated = true;
+    if (cfg) {
+        eng->cfg = *cfg;
+    } else {
+        blood_sa_config_init(&eng->cfg, BLOOD_STANDALONE_MAIN_IN_CH, BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_MAIN_OUT_CH);
+    }
+    eng->sample_rate = (double)eng->cfg.req_sample_rate;
+    eng->prod_lock = OS_UNFAIR_LOCK_INIT;
+    eng->workgroup = query_default_output_workgroup();
+
+    bool ok = audio_engine_open_device(eng);
 
     if (MIDIClientCreate(CFSTR("BloodDSPStandalone"), NULL, NULL, &eng->midi_client) == noErr) {
         StandaloneAudioEngine *eng_ptr = eng;
@@ -481,11 +637,11 @@ static bool audio_engine_start(StandaloneAudioEngine *eng, BloodInstanceHandlesV
                 MIDIEndpointRef src = MIDIGetSource(i);
                 if (src) MIDIPortConnectSource(eng->midi_in_port, src, NULL);
             }
-            fprintf(stderr, "[OK] CoreAudio 48kHz/256 + CoreMIDI ready (%lu MIDI sources connected)\n",
+            fprintf(stderr, "[OK] CoreMIDI ready (%lu MIDI sources connected)\n",
                     (unsigned long)nsrc);
         }
     }
-    return true;
+    return ok;
 }
 
 static void audio_engine_stop(StandaloneAudioEngine *eng) {
@@ -498,6 +654,18 @@ static void audio_engine_stop(StandaloneAudioEngine *eng) {
     if (eng->audio_started) {
         ma_device_uninit(&eng->device);
         eng->audio_started = false;
+    }
+    if (eng->ma_ctx_ok) {
+        ma_context_uninit(&eng->ma_ctx);
+        eng->ma_ctx_ok = false;
+    }
+    uint32_t cb_cnt = BLOOD_SA_LOAD_RLX(eng->stats.callback_count);
+    if (cb_cnt > 0u) {
+        fprintf(stderr, "[OK] Observed CoreAudio callbacks=%u (frames min=%u max=%u last=%u)\n",
+                (unsigned)cb_cnt,
+                (unsigned)BLOOD_SA_LOAD_RLX(eng->stats.obs_min_frames),
+                (unsigned)BLOOD_SA_LOAD_RLX(eng->stats.obs_max_frames),
+                (unsigned)BLOOD_SA_LOAD_RLX(eng->stats.obs_last_frames));
     }
     if (eng->workgroup && eng->wg_joined) {
         os_workgroup_leave((__bridge os_workgroup_t)eng->workgroup, &eng->wg_token);
@@ -1228,7 +1396,7 @@ static int semitone_for_keycode(unsigned short kc) {
 
 @end
 
-@interface BloodAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate> {
+@interface BloodAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate> {
     NSWindow     *_window;
     BloodGuiView *_view;
     NSTimer      *_timer;
@@ -1237,31 +1405,266 @@ static int semitone_for_keycode(unsigned short kc) {
     uint32_t _h;
 #ifdef BLOOD_STANDALONE_AUDIO
     StandaloneAudioEngine *_audio;
+    BloodStandaloneAudioConfig _audioCfg;
+    NSMenu *_audioMenu;
 #endif
 #ifdef BLOOD_STANDALONE_HW_MIDI
     BloodMidiHwMac *_hwMidi;
 #endif
 }
+#ifdef BLOOD_STANDALONE_AUDIO
+- (instancetype)initWithHandles:(BloodInstanceHandlesV1)handles w:(uint32_t)w h:(uint32_t)h audioCfg:(const BloodStandaloneAudioConfig *)cfg;
+#else
 - (instancetype)initWithHandles:(BloodInstanceHandlesV1)handles w:(uint32_t)w h:(uint32_t)h;
+#endif
 @end
 
 @implementation BloodAppDelegate
 
+#ifdef BLOOD_STANDALONE_AUDIO
+- (instancetype)initWithHandles:(BloodInstanceHandlesV1)handles w:(uint32_t)w h:(uint32_t)h audioCfg:(const BloodStandaloneAudioConfig *)cfg {
+    self = [super init];
+    if (self) {
+        _handles = handles;
+        _w = w;
+        _h = h;
+        _audio = (StandaloneAudioEngine *)calloc(1, sizeof(StandaloneAudioEngine));
+        if (cfg) {
+            _audioCfg = *cfg;
+        } else {
+            blood_sa_config_init(&_audioCfg, BLOOD_STANDALONE_MAIN_IN_CH, BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_MAIN_OUT_CH);
+        }
+    }
+    return self;
+}
+#else
 - (instancetype)initWithHandles:(BloodInstanceHandlesV1)handles w:(uint32_t)w h:(uint32_t)h {
     self = [super init];
     if (self) {
         _handles = handles;
         _w = w;
         _h = h;
-#ifdef BLOOD_STANDALONE_AUDIO
-        _audio = (StandaloneAudioEngine *)calloc(1, sizeof(StandaloneAudioEngine));
-#endif
 #ifdef BLOOD_STANDALONE_HW_MIDI
         _hwMidi = NULL;
 #endif
     }
     return self;
 }
+#endif
+
+#ifdef BLOOD_STANDALONE_AUDIO
+- (void)rebuildAudioMenu {
+    if (!_audioMenu || !_audio) return;
+    [_audioMenu removeAllItems];
+
+    uint32_t obs_min = BLOOD_SA_LOAD_RLX(_audio->stats.obs_min_frames);
+    uint32_t obs_max = BLOOD_SA_LOAD_RLX(_audio->stats.obs_max_frames);
+    bool mon = atomic_load_explicit(&_audio->monitor_armed, memory_order_acquire);
+    NSString *statusTitle;
+    if (_audio->audio_started) {
+        NSString *obsStr = (obs_max > 0u) ? [NSString stringWithFormat:@"obs %u..%u", obs_min, obs_max] : @"idle";
+        statusTitle = [NSString stringWithFormat:@"%u Hz · req %u / actual %u spl (%@)%@",
+                       _audio->stats.actual_sample_rate,
+                       _audio->cfg.req_period_frames,
+                       _audio->stats.actual_playback_period,
+                       obsStr,
+                       _audio->stats.duplex_active ? (mon ? @" · MON ON" : @" · MON OFF") : @""];
+    } else {
+        statusTitle = @"Audio Stopped";
+    }
+    NSMenuItem *stItem = [[NSMenuItem alloc] initWithTitle:statusTitle action:nil keyEquivalent:@""];
+    stItem.enabled = NO;
+    [_audioMenu addItem:stItem];
+    [_audioMenu addItem:[NSMenuItem separatorItem]];
+
+    if (_audio->cfg.main_in_ch > 0u) {
+        NSMenuItem *liveItem = [[NSMenuItem alloc] initWithTitle:@"Live Input (Duplex)"
+                                                          action:@selector(toggleLiveInput:)
+                                                   keyEquivalent:@"i"];
+        liveItem.target = self;
+        liveItem.state = _audio->cfg.live_input ? NSControlStateValueOn : NSControlStateValueOff;
+        [_audioMenu addItem:liveItem];
+
+        NSMenuItem *monItem = [[NSMenuItem alloc] initWithTitle:@"Monitor Input"
+                                                         action:@selector(toggleMonitor:)
+                                                  keyEquivalent:@"m"];
+        monItem.target = self;
+        monItem.enabled = _audio->stats.duplex_active;
+        monItem.state = mon ? NSControlStateValueOn : NSControlStateValueOff;
+        [_audioMenu addItem:monItem];
+
+        NSMenuItem *demoItem = [[NSMenuItem alloc] initWithTitle:@"Demo Test Tone"
+                                                          action:@selector(toggleDemoTone:)
+                                                   keyEquivalent:@"t"];
+        demoItem.target = self;
+        demoItem.state = atomic_load_explicit(&_audio->demo_tone_on, memory_order_acquire)
+            ? NSControlStateValueOn : NSControlStateValueOff;
+        [_audioMenu addItem:demoItem];
+        [_audioMenu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *inDevParent = [[NSMenuItem alloc] initWithTitle:@"Input Device" action:nil keyEquivalent:@""];
+        NSMenu *inDevMenu = [[NSMenu alloc] initWithTitle:@"Input Device"];
+        NSMenuItem *defIn = [[NSMenuItem alloc] initWithTitle:@"System Default" action:@selector(pickInputDevice:) keyEquivalent:@""];
+        defIn.target = self;
+        defIn.representedObject = @"";
+        defIn.state = (_audio->cfg.in_device_query[0] == '\0') ? NSControlStateValueOn : NSControlStateValueOff;
+        [inDevMenu addItem:defIn];
+        if (_audio->ma_ctx_ok) {
+            ma_device_info *pb = NULL, *cap = NULL;
+            ma_uint32 pb_cnt = 0u, cap_cnt = 0u;
+            if (ma_context_get_devices(&_audio->ma_ctx, &pb, &pb_cnt, &cap, &cap_cnt) == MA_SUCCESS) {
+                for (ma_uint32 i = 0u; i < cap_cnt; ++i) {
+                    NSString *nm = [NSString stringWithUTF8String:cap[i].name];
+                    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:nm action:@selector(pickInputDevice:) keyEquivalent:@""];
+                    it.target = self;
+                    it.representedObject = nm;
+                    it.state = (strcmp(_audio->cfg.in_device_query, cap[i].name) == 0) ? NSControlStateValueOn : NSControlStateValueOff;
+                    [inDevMenu addItem:it];
+                }
+            }
+        }
+        inDevParent.submenu = inDevMenu;
+        [_audioMenu addItem:inDevParent];
+
+        NSMenuItem *inChParent = [[NSMenuItem alloc] initWithTitle:@"Input Channel" action:nil keyEquivalent:@""];
+        NSMenu *inChMenu = [[NSMenu alloc] initWithTitle:@"Input Channel"];
+        for (uint32_t ch = 1u; ch <= 4u; ++ch) {
+            NSString *lbl = [NSString stringWithFormat:@"Channel %u", ch];
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:lbl action:@selector(pickInputChannel:) keyEquivalent:@""];
+            it.target = self;
+            it.tag = (NSInteger)ch;
+            it.state = (_audio->cfg.in_channel_0 + 1u == ch) ? NSControlStateValueOn : NSControlStateValueOff;
+            [inChMenu addItem:it];
+        }
+        inChParent.submenu = inChMenu;
+        [_audioMenu addItem:inChParent];
+    }
+
+    NSMenuItem *outDevParent = [[NSMenuItem alloc] initWithTitle:@"Output Device" action:nil keyEquivalent:@""];
+    NSMenu *outDevMenu = [[NSMenu alloc] initWithTitle:@"Output Device"];
+    NSMenuItem *defOut = [[NSMenuItem alloc] initWithTitle:@"System Default" action:@selector(pickOutputDevice:) keyEquivalent:@""];
+    defOut.target = self;
+    defOut.representedObject = @"";
+    defOut.state = (_audio->cfg.out_device_query[0] == '\0') ? NSControlStateValueOn : NSControlStateValueOff;
+    [outDevMenu addItem:defOut];
+    if (_audio->ma_ctx_ok) {
+        ma_device_info *pb = NULL, *cap = NULL;
+        ma_uint32 pb_cnt = 0u, cap_cnt = 0u;
+        if (ma_context_get_devices(&_audio->ma_ctx, &pb, &pb_cnt, &cap, &cap_cnt) == MA_SUCCESS) {
+            for (ma_uint32 i = 0u; i < pb_cnt; ++i) {
+                NSString *nm = [NSString stringWithUTF8String:pb[i].name];
+                NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:nm action:@selector(pickOutputDevice:) keyEquivalent:@""];
+                it.target = self;
+                it.representedObject = nm;
+                it.state = (strcmp(_audio->cfg.out_device_query, pb[i].name) == 0) ? NSControlStateValueOn : NSControlStateValueOff;
+                [outDevMenu addItem:it];
+            }
+        }
+    }
+    outDevParent.submenu = outDevMenu;
+    [_audioMenu addItem:outDevParent];
+
+    NSMenuItem *srParent = [[NSMenuItem alloc] initWithTitle:@"Sample Rate" action:nil keyEquivalent:@""];
+    NSMenu *srMenu = [[NSMenu alloc] initWithTitle:@"Sample Rate"];
+    static const uint32_t kRates[4] = { 44100u, 48000u, 88200u, 96000u };
+    for (int i = 0; i < 4; ++i) {
+        NSString *lbl = [NSString stringWithFormat:@"%u Hz", kRates[i]];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:lbl action:@selector(pickSampleRate:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = (NSInteger)kRates[i];
+        it.state = (_audio->cfg.req_sample_rate == kRates[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        [srMenu addItem:it];
+    }
+    srParent.submenu = srMenu;
+    [_audioMenu addItem:srParent];
+
+    NSMenuItem *bsParent = [[NSMenuItem alloc] initWithTitle:@"Buffer Size" action:nil keyEquivalent:@""];
+    NSMenu *bsMenu = [[NSMenu alloc] initWithTitle:@"Buffer Size"];
+    static const uint32_t kBufs[5] = { 32u, 64u, 128u, 256u, 512u };
+    for (int i = 0; i < 5; ++i) {
+        NSString *lbl = [NSString stringWithFormat:@"%u frames", kBufs[i]];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:lbl action:@selector(pickBufferSize:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = (NSInteger)kBufs[i];
+        it.state = (_audio->cfg.req_period_frames == kBufs[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        [bsMenu addItem:it];
+    }
+    bsParent.submenu = bsMenu;
+    [_audioMenu addItem:bsParent];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu == _audioMenu) [self rebuildAudioMenu];
+}
+
+- (void)toggleLiveInput:(id)sender {
+    (void)sender;
+    if (!_audio || _audio->cfg.main_in_ch == 0u) return;
+    _audio->cfg.live_input = !_audio->cfg.live_input;
+    _audio->cfg.monitor_armed = false;
+    audio_engine_open_device(_audio);
+    [self rebuildAudioMenu];
+}
+
+- (void)toggleMonitor:(id)sender {
+    (void)sender;
+    if (!_audio || !_audio->stats.duplex_active) return;
+    bool next = !atomic_load_explicit(&_audio->monitor_armed, memory_order_acquire);
+    _audio->cfg.monitor_armed = next;
+    atomic_store_explicit(&_audio->monitor_armed, next, memory_order_release);
+    fprintf(stderr, "[OK] Live input monitoring %s\n", next ? "ARMED (ON)" : "MUTED (OFF)");
+    [self rebuildAudioMenu];
+}
+
+- (void)toggleDemoTone:(id)sender {
+    (void)sender;
+    if (!_audio || _audio->cfg.main_in_ch == 0u) return;
+    bool next = !atomic_load_explicit(&_audio->demo_tone_on, memory_order_acquire);
+    _audio->cfg.demo_tone = next;
+    atomic_store_explicit(&_audio->demo_tone_on, next, memory_order_release);
+    [self rebuildAudioMenu];
+}
+
+- (void)pickInputDevice:(NSMenuItem *)sender {
+    if (!_audio) return;
+    NSString *nm = (NSString *)sender.representedObject;
+    blood_sa_copy_str(_audio->cfg.in_device_query, sizeof(_audio->cfg.in_device_query), nm ? nm.UTF8String : "");
+    _audio->cfg.live_input = true;
+    _audio->cfg.monitor_armed = false;
+    audio_engine_open_device(_audio);
+    [self rebuildAudioMenu];
+}
+
+- (void)pickOutputDevice:(NSMenuItem *)sender {
+    if (!_audio) return;
+    NSString *nm = (NSString *)sender.representedObject;
+    blood_sa_copy_str(_audio->cfg.out_device_query, sizeof(_audio->cfg.out_device_query), nm ? nm.UTF8String : "");
+    _audio->cfg.monitor_armed = false;
+    audio_engine_open_device(_audio);
+    [self rebuildAudioMenu];
+}
+
+- (void)pickInputChannel:(NSMenuItem *)sender {
+    if (!_audio || sender.tag < 1) return;
+    _audio->cfg.in_channel_0 = (uint32_t)(sender.tag - 1);
+    if (_audio->cfg.live_input) audio_engine_open_device(_audio);
+    [self rebuildAudioMenu];
+}
+
+- (void)pickSampleRate:(NSMenuItem *)sender {
+    if (!_audio || sender.tag < 8000) return;
+    _audio->cfg.req_sample_rate = (uint32_t)sender.tag;
+    audio_engine_open_device(_audio);
+    [self rebuildAudioMenu];
+}
+
+- (void)pickBufferSize:(NSMenuItem *)sender {
+    if (!_audio || sender.tag < 16) return;
+    _audio->cfg.req_period_frames = (uint32_t)sender.tag;
+    audio_engine_open_device(_audio);
+    [self rebuildAudioMenu];
+}
+#endif
 
 - (void)setupMenus {
     NSMenu *bar = [[NSMenu alloc] init];
@@ -1270,6 +1673,13 @@ static int semitone_for_keycode(unsigned short kc) {
     NSMenu *appMenu = [[NSMenu alloc] init];
     [appMenu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     [appItem setSubmenu:appMenu];
+#ifdef BLOOD_STANDALONE_AUDIO
+    NSMenuItem *audioItem = [[NSMenuItem alloc] initWithTitle:@"Audio" action:nil keyEquivalent:@""];
+    _audioMenu = [[NSMenu alloc] initWithTitle:@"Audio"];
+    _audioMenu.delegate = self;
+    [audioItem setSubmenu:_audioMenu];
+    [bar addItem:audioItem];
+#endif
     [NSApp setMainMenu:bar];
 }
 
@@ -1288,7 +1698,10 @@ static int semitone_for_keycode(unsigned short kc) {
     }
 #endif
 #ifdef BLOOD_STANDALONE_AUDIO
-    if (_audio) audio_engine_start(_audio, _handles);
+    if (_audio) {
+        audio_engine_start(_audio, _handles, &_audioCfg);
+        [self rebuildAudioMenu];
+    }
 #endif
 #ifdef BLOOD_STANDALONE_HW_MIDI
     standalone_load_persisted_state(&_handles, "jt4000_library");
@@ -2212,6 +2625,10 @@ int main(int argc, const char **argv) {
         const char *snap_path = NULL;
         bool do_bench = false;
         CliActionList actions = { NULL, 0u, 0u };
+#ifdef BLOOD_STANDALONE_AUDIO
+        BloodStandaloneAudioConfig audio_cfg;
+        blood_sa_config_init(&audio_cfg, BLOOD_STANDALONE_MAIN_IN_CH, BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_MAIN_OUT_CH);
+#endif
 
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
@@ -2348,11 +2765,40 @@ int main(int argc, const char **argv) {
                 snap_path = argv[++i];
             } else if (strcmp(argv[i], "--bench") == 0) {
                 do_bench = true;
+            } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+                fprintf(stderr, "Usage: %s [--snapshot <png>] [--scale <f>] [--bench] [--file <path>]\n", argv[0]);
+#ifdef BLOOD_STANDALONE_AUDIO
+                blood_sa_print_audio_cli_help();
+#endif
+                cli_actions_free(&actions);
+                blood_dsp_v1_destroy(&handles);
+                blood_dsp_v1_module_deinit();
+                return 0;
             }
+#ifdef BLOOD_STANDALONE_AUDIO
+            else {
+                int prc = blood_sa_parse_arg(&audio_cfg, argc, argv, &i);
+                if (prc < 0) {
+                    cli_actions_free(&actions);
+                    blood_dsp_v1_destroy(&handles);
+                    blood_dsp_v1_module_deinit();
+                    return 1;
+                }
+            }
+#endif
         }
 
+#ifdef BLOOD_STANDALONE_AUDIO
+        if (audio_cfg.list_devices) {
+            cli_actions_free(&actions);
+            blood_dsp_v1_destroy(&handles);
+            blood_dsp_v1_module_deinit();
+            return blood_sa_list_devices_ma();
+        }
+#endif
+
         const bool is_headless = (snap_path != NULL || do_bench);
-        BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_AUDIO_IN, BLOOD_STANDALONE_AUDIO_OUT };
+        BloodChannelPairConfigV1 layout = { BLOOD_STANDALONE_MAIN_IN_CH, BLOOD_STANDALONE_MAIN_OUT_CH };
         const uint32_t max_frames = is_headless ? CLI_OFFLINE_BLOCK : 2048u;
         bool activated = (blood_dsp_v1_activate(&handles, 48000.0, 1u, max_frames, &layout) == BLOOD_OK);
 
@@ -2388,7 +2834,11 @@ int main(int argc, const char **argv) {
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+#ifdef BLOOD_STANDALONE_AUDIO
+        BloodAppDelegate *del = [[BloodAppDelegate alloc] initWithHandles:handles w:w h:h audioCfg:&audio_cfg];
+#else
         BloodAppDelegate *del = [[BloodAppDelegate alloc] initWithHandles:handles w:w h:h];
+#endif
         [NSApp setDelegate:del];
         [NSApp run];
     }

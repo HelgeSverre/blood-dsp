@@ -916,7 +916,8 @@
     const toCfg = (p) => ({
       key: p.key, name: p.name, wasmUrl: asset(p.wasm), manifestUrl: asset(p.manifest),
       pluginIndex: p.pluginIndex, audioIn: p.audioIn, audioOut: p.audioOut,
-      noteOut: p.noteOut, hwMidi: p.hwMidi, paramCount: p.paramCount, openClicks: p.openClicks || [],
+      noteOut: p.noteOut, hwMidi: p.hwMidi, paramCount: p.paramCount,
+      testLoop: p.testLoop || "", openClicks: p.openClicks || [],
     });
     const PLUGINS = EXAMPLES.plugins.filter((p) => !p.dev).map(toCfg);
     // Framework probes: no card in the rail, reachable only by URL (`#file_probe`) when served from a checkout.
@@ -975,6 +976,9 @@
     let pendingMidi = [];
     let testSigTimer = 0;
     let testSigGain = null;
+    let testLoopSource = null;
+    let testLoopSeq = 0;
+    const testLoopCache = new Map();
     let testSigOn = false;
     let previewSynth = null;
     let demoChordOn = false;
@@ -1277,19 +1281,32 @@
 
     function stopTestSignal() {
       testSigOn = false;
+      testLoopSeq++;
       if (testSigTimer) { clearInterval(testSigTimer); testSigTimer = 0; }
+      if (testLoopSource) {
+        try { testLoopSource.stop(); } catch {}
+        try { testLoopSource.disconnect(); } catch {}
+        testLoopSource = null;
+      }
       if (testSigGain) { try { testSigGain.disconnect(); } catch {} testSigGain = null; }
       btnTestSig.setAttribute("aria-pressed", "false");
     }
 
-    function startTestSignal() {
-      if (!audioCtx || !audioNode || curCfg.audioIn === 0) return;
-      stopTestSignal();
-      testSigOn = true;
-      testSigGain = audioCtx.createGain();
-      testSigGain.gain.value = 0.55;
-      testSigGain.connect(audioNode.node, 0, 0);
+    function loadTestLoopBuffer(url) {
+      if (!testLoopCache.has(url)) {
+        testLoopCache.set(url, (async () => {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const raw = await res.arrayBuffer();
+          return await audioCtx.decodeAudioData(raw);
+        })());
+      }
+      return testLoopCache.get(url);
+    }
 
+    function startSynthTestSignal() {
+      if (!audioCtx || !audioNode || !testSigGain) return;
+      testSigGain.gain.value = 0.55;
       // Rhythmic 4-note stereo chord arpeggio followed by a 1.3s silence gap
       // so Spectral Afterimage frozen tails, Reverberb decays, and Pathogen delays are clearly audible.
       const phrase = [
@@ -1329,7 +1346,42 @@
       };
       firePluck();
       testSigTimer = setInterval(firePluck, 420);
+    }
+
+    function startTestSignal() {
+      if (!audioCtx || !audioNode || curCfg.audioIn === 0) return;
+      stopTestSignal();
+      testSigOn = true;
+      testSigGain = audioCtx.createGain();
+      testSigGain.channelCount = 2;
+      testSigGain.channelCountMode = "explicit";
+      testSigGain.channelInterpretation = "speakers";
+      testSigGain.connect(audioNode.node, 0, 0);
       btnTestSig.setAttribute("aria-pressed", "true");
+
+      if (curCfg.testLoop) {
+        const myLoopSeq = ++testLoopSeq;
+        const myLoadSeq = loadSeq;
+        const url = asset(curCfg.testLoop);
+        testSigGain.gain.value = 1.0;
+        loadTestLoopBuffer(url).then((buf) => {
+          if (!testSigOn || myLoopSeq !== testLoopSeq || myLoadSeq !== loadSeq || !audioCtx || !testSigGain) return;
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.loop = true;
+          src.connect(testSigGain);
+          src.start(0);
+          testLoopSource = src;
+        }).catch((err) => {
+          testLoopCache.delete(url);
+          if (!testSigOn || myLoopSeq !== testLoopSeq || myLoadSeq !== loadSeq) return;
+          telemEl.textContent = `Could not load audio loop (${err.message}); using synth test loop`;
+          startSynthTestSignal();
+        });
+        return;
+      }
+
+      startSynthTestSignal();
     }
 
     function startAudioForCurrentPlugin() {
@@ -1504,12 +1556,15 @@
       btnTestSig.hidden = cfg.audioIn === 0 && !cfg.noteOut;
       btnTestSig.querySelector("span:last-child").textContent =
         cfg.key === "pathogen_arp" ? "Demo Chord"
-        : (cfg.key === "bloodwork" ? "Test MIDI" : "Test Loop");
+        : (cfg.key === "bloodwork" ? "Test MIDI"
+            : (cfg.key === "blood_sustain" ? "Guitar Loop" : "Test Loop"));
       btnTestSig.title = cfg.key === "pathogen_arp"
         ? "Hold a four-note chord into the arpeggiator and hear it through a saw synth"
         : (cfg.key === "bloodwork"
             ? "Send a short MIDI note, CC, pitch bend, and SysEx burst into Bloodwork"
-            : "Feed a rhythmic stereo synth phrase into audio effects");
+            : (cfg.testLoop
+                ? "Feed a clean dry CC0 electric guitar riff into this effect"
+                : "Feed a rhythmic stereo synth phrase into audio effects"));
       paramSyncCount = 0;
 
       statusEl.textContent = `Loading ${cfg.name}…`;
@@ -1600,7 +1655,9 @@
         const sizePart = sizeKb ? ` · ${sizeKb}` : "";
         statusEl.textContent = `${cfg.name} · 0 WASM imports${sizePart} · ${uiHost.logicalW}×${uiHost.logicalH} @ ${window.devicePixelRatio || 1}× · ${uiHost.paramCount} params`;
         telemEl.textContent = cfg.audioIn > 0
-          ? "Click the plugin to activate WebAudio + stereo Test Loop"
+          ? (cfg.testLoop
+              ? "Click the plugin to activate WebAudio + clean CC0 Guitar Loop"
+              : "Click the plugin to activate WebAudio + stereo Test Loop")
           : (cfg.key === "bloodwork"
               ? "Play Z–M / Q–I, connect WebMIDI, or press Test MIDI to inspect messages."
               : (cfg.hwMidi
@@ -1660,7 +1717,9 @@
           ? "Enable WebAudio first to hear the Demo Chord."
           : (curCfg.key === "bloodwork"
               ? "Enable WebAudio first to send Test MIDI."
-              : "Enable WebAudio first to run the stereo Test Loop.");
+              : (curCfg.testLoop
+                  ? "Enable WebAudio first to play the clean Guitar Loop."
+                  : "Enable WebAudio first to run the stereo Test Loop."));
         return;
       }
       if (curCfg.key === "pathogen_arp") {
