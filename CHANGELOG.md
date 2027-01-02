@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Standard widgets (`blood_dsp_ui.standard_widgets`):** 26 controls and displays with one look for plugins that do not draw their own: knob, slider, fader, number field, toggle, button, options, menu, preset bar, text field, list, XY pad, envelope, steps, keyboard, waveform, spectrum with draggable points, oscilloscope, level, gain reduction, loudness and correlation meters, panel, heading, lamp and tooltip. Four looks (Graphite, Paper, Dark Studio, Light Lab), one colour to set, and a disabled state. `docs/widgets.md` shows each with a picture, its parameters and an example. `just widget-gallery` opens them all in one window and `just widget-shots` retakes the pictures.
+- **Two parameters at once in the headless controls:** `WidgetContext.xy_pad_control` for a surface and `xy_handle_control` for a point on a curve, with Shift for fine, double-click to reset, and Tab and arrow keys.
 - **Blood Sustain (`examples/blood_sustain`):** a guitar amp suite with drive pedals, oversampled valve amps, cabinets, wah and sustain.
 - **Cabinet convolver in `blood_dsp_core`:** zero-delay impulse responses of up to 2,048 taps (`cabinet.blood`).
 - **Live input in the standalone apps:** play a guitar through the plugin, with input routing, monitoring and device choice.
@@ -18,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Archivo (`assets/fonts/archivo-*.ttf`, SIL OFL 1.1):** semibold, bold, expanded heavy and expanded black, about 11 KB each, plugin assets made by `scripts/fonts/archivo.py`.
 
 ### Changed
+- `blood-dsp new --gui` starts with the standard widgets and puts their font, Instrument Sans, in the project.
 - Previous and next arrows are small solid triangles instead of the characters `<` and `>` in the shared preset bar, JT4000, Nineohnine, Biopsy and Vitriol. `blood_dsp_ui.canvas_widgets.arrow_icon` draws them.
 - Blood EQ opens in the web playground with a six-band preset. A playground card in `examples/examples.json` can name clicks to make when it opens (`open_clicks`); plugins in a host are unaffected.
 

@@ -5,6 +5,7 @@ Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and m
 ## For Plugin Authors
 
 - **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** — Installing the `blood-dsp` CLI (no repo clone), adding Blood DSP `.Git` packages to `package.blood`, scaffolding zero-FFI plugins (`blood-dsp new`), `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 cross-compilation.
+- **[Widget Library](widgets.md)** — Every standard widget with a picture, its parameters and a code example.
 - **[API Reference](api-reference.md)** — Source-verified reference for all 12 Blood packages (`blood_dsp_core` through `blood_dsp_test`), the 4 C-ABI headers (`shims/include/`), the WebAudio/Canvas2D/ARIA JS runtime (`shims/web/`), and the `blood-dsp` CLI.
 - **[Architecture Overview](architecture.md)** — Capability boundaries (`caps: []` vs quarantined entry), 4-layer real-time safety, `blood_dsp_v1` C-ABI, native/mobile/Web targets, Metal GPU / CoreGraphics / Direct2D / Cairo / HTML5 Canvas2D rendering, and Accessibility.
 
