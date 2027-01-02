@@ -169,6 +169,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
 - **One pure-Blood codebase, 9 targets:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
 - **4-layer real-time safety:** Empty `needs {}` effects ban I/O, clocks, tasks, and `Unsafe` at compile time; `linear` assets + `ReaperCap` prevent audio-thread frees; `@budget(max_heap_allocs: 0)` catches accidental allocations; `blood-dsp lint-rt` and outer C-shim FTZ/DAZ (`blood_rt_guard.h`) close remaining holes.
 - **Hardware-accelerated native & browser UIs:** Pure-Blood `Canvas2D` vector streams render identically via **macOS Metal GPU** (default `CAMetalLayer` w/ automatic CoreGraphics fallback — `1` draw call, `16×–37×` faster than CG), **iOS UIKit/CoreGraphics**, **Windows Direct2D + DirectWrite OFL fonts**, **Linux X11/Cairo/Pango**, and **HTML5 Canvas2D**, with native **macOS `NSAccessibility`**, **Windows UIA**, **Linux AT-SPI2**, and **Web ARIA** built in.
+- **Ready-made plugin controls:** Knobs, faders, menus, envelopes, step editors, a keyboard, spectrum displays and meters share one look, with light and dark versions. See them all in the **[Widget Library](docs/widgets.md)**.
 - **MIDI 1.0, MPE, MIDI 2.0 UMP & SysEx Hardware Editors:** Unified RT-safe `blood_dsp_midi` codecs plus off-RT `service MidiHardware` (`blood_dsp_hw` + `pkg/bsqlite` WAL `blood_dsp_hw_librarian`) for DIN-paced hardware synth editors testable without cables.
 - **Zero-import WebAssembly:** Compiles directly with `blood build --target wasm32-unknown` (zero Emscripten or WASI-SDK), supporting lock-free `SharedArrayBuffer` seqlocks (`8 KB rt-blob` live telemetry) with automatic `MessagePort` fallback.
 - **100% MIT licensed:** Built exclusively on permissive MIT / Apache-2.0 / ISC headers and SDKs.
@@ -278,6 +279,8 @@ pub fn BloodDriveAudio.process_stereo(a: BloodDriveAudio, in_l: f32, in_r: f32) 
 
 See the **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** for the full walkthrough, `plugin.json` schema, Canvas2D UI guide, and iOS AUv3 cross-compilation.
 
+Building an editor? The **[Widget Library](docs/widgets.md)** shows every ready-made control with a picture, its parameters and a code example. `blood-dsp new --gui` starts with them.
+
 ---
 
 ## Supported Formats
@@ -333,6 +336,7 @@ flowchart LR
 
 ### For Plugin Authors
 - **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** — Installing the CLI, consuming `.Git` packages, scaffolding zero-FFI plugins, `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 builds.
+- **[Widget Library](docs/widgets.md)** — Every standard widget with a picture, its parameters and a code example.
 - **[External Blood DSP Libraries Guide](docs/external-dsp-libraries.md)** — Wrapping third-party `caps: []` Blood DSP crates (`blood-sound`, `bruit`, or internal libraries) inside Blood DSP plugins with verified lifecycle, `AssetPipe`, `SoftBypass`, and `lint-rt` patterns.
 - **[API Reference](docs/api-reference.md)** — Source-verified reference for all 12 Blood packages, 4 C-ABI headers, Web JS runtime modules, and `blood-dsp` CLI commands.
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
