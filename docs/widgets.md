@@ -419,7 +419,7 @@ if act.kind == blood_dsp_ui.canvas_widgets.HIT_CUSTOM_DRAG && act.id == 13i32 {
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="widgets/keyboard-dark.png"><img src="widgets/keyboard-light.png" alt="keyboard" width="500"></picture>
 
-Playable keyboard of one to six octaves. A key pressed lower down plays louder, and a drag slides from key to key. Lit keys use the plugin's colour, or `modulation` when that colour is black or white.
+Playable keyboard of one to six octaves. Every press has velocity 100, and a drag slides from key to key. Lit keys use the plugin's colour, or `modulation` when that colour is black or white.
 
 | Parameter | Type | Meaning |
 |---|---|---|
