@@ -12,6 +12,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **State-variable filter:** exact response for drawing curves, per-sample coefficient ramps, an f64 version, a version that stays accurate at low cutoffs in f32, and conversion from any stable biquad. `VicanekBiquad` is unchanged and is a cookbook design; its documentation now says so.
 - **Analog-style filters (`blood_dsp_core.va_filters`):** zero-delay transistor ladder, diode ladder, Sallen-Key and SEM-style filters.
 - **Utility filters (`blood_dsp_core.utility_filters`):** DC blocker by cutoff, combs, fractional-delay reads, resonator, envelope follower, K-weighting, pink filters, slew limiter and medians.
+- **Blood EQ (`examples/blood_eq`):** a parametric and dynamic equalizer with up to 24 bands in eight shapes (low cut, low shelf, bell, notch, high shelf, high cut, band pass, tilt). Each band works on the stereo signal, left, right, mid or side, and bell and shelf bands can follow the level of the band, the whole input or the side-chain. The editor shows the response curve over the input, output and side-chain spectra, with A/B banks, undo, presets and typed values. Audio passes without latency.
+- **Real glyph widths for a plugin's own fonts:** `Canvas2D.set_font_advances(slot, ascii, others)` takes the advances of a user font, and `Canvas2D.measure_text` is then exact for it instead of an estimate. The text field widget places its caret and selection with it.
+- **Instrument Sans (`assets/fonts/instrument-sans-*.ttf`, SIL OFL 1.1):** regular, semibold and bold with tabular digits, about 10 KB each. They are plugin assets, so only a plugin that lists them carries them. `scripts/fonts/instrument_sans.py` makes them from the variable font.
+- **Standalone `--double x,y` (macOS headless replay):** a double-click. `--bench` also measures the editor with audio running.
+
+### Changed
+- Linux editors link `fontconfig`, which Cairo and Pango already need.
+
+### Fixed
+- **Font files registered with `register_font` load on Linux and on the web:** the name was taken as a font family there, so Reverberb's labels were drawn in a fallback font. Linux reads the embedded bytes and the web runtime fetches the file.
+- **An idle web editor repaints when an image or font arrives:** it stayed without them until something else changed.
+- **Keyboard shortcuts in the macOS standalone:** Option and Command were reported as the wrong modifiers, Control was ignored, Command+Z, Y and A never reached the editor, and Delete, Home and End did nothing. The standalone and the plugin editor now share one key mapping, tested in CI.
+- The documentation and comments no longer call the built-in interface fonts Inter. `ui-regular.ttf` and `ui-bold.ttf` are Chakra Petch Regular and SemiBold; the files are unchanged, and the unused Inter licence text is gone.
 
 ## [0.3.0] - 2027-01-01
 
