@@ -19,7 +19,6 @@ from fontTools import subset
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.scaleUpem import scale_upem
 from fontTools.varLib import instancer
-
 from instrument_sans import ASCII, OTHER, tabular_digits, width
 
 STYLES = {
@@ -35,15 +34,29 @@ def rename(font: TTFont, style: str) -> None:
     for name_id in (16, 17, 21, 22, 25):
         names.removeNames(nameID=name_id)
     compact = f"Archivo-{style.replace(' ', '')}"
-    for name_id, value in {1: f"Archivo {style}", 2: "Regular", 3: compact, 4: f"Archivo {style}", 6: compact}.items():
+    for name_id, value in {
+        1: f"Archivo {style}",
+        2: "Regular",
+        3: compact,
+        4: f"Archivo {style}",
+        6: compact,
+    }.items():
         names.setName(value, name_id, 3, 1, 0x409)
 
 
 def main(source: str, out_dir: str) -> None:
     for key, (style, weight, stretch) in STYLES.items():
-        font = instancer.instantiateVariableFont(TTFont(source), {"wght": weight, "wdth": stretch})
+        font = instancer.instantiateVariableFont(
+            TTFont(source), {"wght": weight, "wdth": stretch}
+        )
         tabular_digits(font)
-        options = subset.Options(layout_features=[], name_IDs=["*"], notdef_outline=True, hinting=False, glyph_names=False)
+        options = subset.Options(
+            layout_features=[],
+            name_IDs=["*"],
+            notdef_outline=True,
+            hinting=False,
+            glyph_names=False,
+        )
         options.drop_tables += ["GSUB", "GPOS", "GDEF", "STAT"]
         subsetter = subset.Subsetter(options)
         subsetter.populate(unicodes=ASCII + OTHER)
@@ -60,7 +73,10 @@ def main(source: str, out_dir: str) -> None:
         font.save(path)
         print(f"{path} {path.stat().st_size} bytes")
         print("  ascii:", ", ".join(str(width(font, code)) for code in ASCII))
-        print("  other:", ", ".join(f"(0x{code:X}, {width(font, code)})" for code in OTHER))
+        print(
+            "  other:",
+            ", ".join(f"(0x{code:X}, {width(font, code)})" for code in OTHER),
+        )
 
 
 if __name__ == "__main__":
