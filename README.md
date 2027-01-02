@@ -321,7 +321,7 @@ flowchart LR
 | **`blood_dsp_plugin`** | `caps: []` | `PluginMeta`, `HardwareTopology`, latency-compensated `SoftBypass`, `Editor` trait & `linear` `EditorHandle` |
 | **`blood_dsp_hw`** | `caps: []` | Pure off-RT hardware synth editor engine over mockable `service MidiHardware`: `SysExParamBinding`, 6-byte DIN TX pacer, drag coalescer, echo suppressor, `BulkTransferFsm`, local-authorized `TotalRecallChunk` |
 | **`blood_dsp_hw_librarian`** | `[.Clock, .Env, .Fs, .Stdio]` | Desktop persistent patch librarian on first-party `pkg/bsqlite` WAL + `pkg/fuzzy` |
-| **`blood_dsp_ui`** | `caps: []` | 22-opcode `Canvas2D` vector API (`BloodDrawCmdV1`), headless `WidgetContext.*_control` interaction layer + styled widgets (`TextFieldState`, knobs, meters, keybeds), `layout` helpers, `UiModel`, `A11yTree` + 6 WCAG 2.1 AA / color-blind palettes |
+| **`blood_dsp_ui`** | `caps: []` | 22-opcode `Canvas2D` vector API (`BloodDrawCmdV1`), headless `WidgetContext.*_control` interaction layer + [standard widgets](docs/widgets.md) (knobs, menus, envelopes, spectrum, meters, keyboard), `layout` helpers, `UiModel`, `A11yTree` + 6 WCAG 2.1 AA / color-blind palettes |
 | **`blood_dsp_ui_cpu`** | `caps: []` | Pure-Blood 32×32 dirty-tile software rasterizer + BGRA PNG encoder |
 | **`blood_dsp_ui_gpu`** | `caps: []` | Pure-Blood GPU display-list batcher (128-byte `@repr(C)` `GpuInstance`, Z-ordered `DrawRun`s) paired with the analytical SDF macOS Metal renderer (`shims/ui_native/blood_ui_metal.m`) |
 | **`blood_dsp_cabi`** | `caps: []` + `ffi` | Canonical `@repr(C)` `blood_dsp_v1` ABI mirrors, `"BDSP"` stream bridge, event decoder |
