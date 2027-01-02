@@ -6,27 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added
-- **Matched filter designs (`blood_dsp_core.biquad`):** f64 second- and first-order sections with cookbook and analog-matched designs, and exact magnitude, phase and group delay. A +12 dB bell stays within 0.84 dB of the analog curve up to 18 kHz at 44.1 kHz, where the cookbook design is up to 7.5 dB off.
-- **Filter cascades (`blood_dsp_core.cascade`):** Butterworth cuts from 6 to 96 dB/octave, high-order shelves, Linkwitz-Riley crossovers with a three-band split that sums flat, tilt, and pink or any other constant slope.
-- **State-variable filter:** exact response for drawing curves, per-sample coefficient ramps, an f64 version, a version that stays accurate at low cutoffs in f32, and conversion from any stable biquad. `VicanekBiquad` is unchanged and is a cookbook design; its documentation now says so.
-- **Analog-style filters (`blood_dsp_core.va_filters`):** zero-delay transistor ladder, diode ladder, Sallen-Key and SEM-style filters.
-- **Utility filters (`blood_dsp_core.utility_filters`):** DC blocker by cutoff, combs, fractional-delay reads, resonator, envelope follower, K-weighting, pink filters, slew limiter and medians.
-- **Blood EQ (`examples/blood_eq`):** a parametric and dynamic equalizer with up to 24 bands in eight shapes (low cut, low shelf, bell, notch, high shelf, high cut, band pass, tilt). Each band works on the stereo signal, left, right, mid or side, and bell and shelf bands can follow the level of the band, the whole input or the side-chain. The editor shows the response curve over the input, output and side-chain spectra, with A/B banks, undo, presets and typed values. Audio passes without latency.
-- **Real glyph widths for a plugin's own fonts:** `Canvas2D.set_font_advances(slot, ascii, others)` takes the advances of a user font, and `Canvas2D.measure_text` is then exact for it instead of an estimate. The text field widget places its caret and selection with it.
-- **Instrument Sans (`assets/fonts/instrument-sans-*.ttf`, SIL OFL 1.1):** regular, semibold and bold with tabular digits, about 10 KB each. They are plugin assets, so only a plugin that lists them carries them. `scripts/fonts/instrument_sans.py` makes them from the variable font.
-- **Standalone `--double x,y` (macOS headless replay):** a double-click. `--bench` also measures the editor with audio running.
-
-### Changed
-- Linux editors link `fontconfig`, which Cairo and Pango already need.
-
-### Fixed
-- **Font files registered with `register_font` load on Linux and on the web:** the name was taken as a font family there, so Reverberb's labels were drawn in a fallback font. Linux reads the embedded bytes and the web runtime fetches the file.
-- **An idle web editor repaints when an image or font arrives:** it stayed without them until something else changed.
-- **Keyboard shortcuts in the macOS standalone:** Option and Command were reported as the wrong modifiers, Control was ignored, Command+Z, Y and A never reached the editor, and Delete, Home and End did nothing. The standalone and the plugin editor now share one key mapping, tested in CI.
-- The documentation and comments no longer call the built-in interface fonts Inter. `ui-regular.ttf` and `ui-bold.ttf` are Chakra Petch Regular and SemiBold; the files are unchanged, and the unused Inter licence text is gone.
-
-## [0.3.0] - 2027-01-01
+## [0.3.0] - 2027-01-02
 
 ### Added
 - Individual plugin downloads and suite installers with separate plugin and format choices on macOS, Windows and Linux. Standalone apps are opt-in. The SDK remains a separate download.
@@ -44,12 +24,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`scripts/verify/windows/verify-midi.ps1`:** builds Bloodwork on Windows and runs the CLAP and VST3 MIDI thru stubs against it.
 - **`scripts/verify/midi/` and `just midi-thru`:** host stubs for the C ABI, CLAP, VST3, LV2 and Audio Unit plus a Node check of the playground worklet, all driving Bloodwork.
 - **Bloodwork (`examples/bloodwork`):** a MIDI monitor and logger that passes every message through. 16 channel vials that fill with activity, a live panel per active channel (held notes, pitch bend, pressure, the controllers in use, program and bank), and a log of up to 10,000 rows with a decoded reading and the raw bytes. RPN and NRPN sequences and 14-bit controller pairs are one row each; pitch bend is shown in semitones of the range the channel set by RPN 0; MPE zones are recognised from the configuration message; SysEx shows its manufacturer; MIDI clock gives a tempo. A note held longer than 8 seconds and a note-off with no note-on are flagged. Filters per message type, solo and hide per channel, pause without losing messages, time as bar.beat or seconds, COPY (tab-separated text) and SAVE .MID (format 0). CLAP note effect, Audio Unit MIDI effect (`aumi`), VST3 instrument with a silent output, LV2 `MIDIPlugin`. No parameters; the view settings are plugin state.
+- **Matched filter designs (`blood_dsp_core.biquad`):** f64 second- and first-order sections with cookbook and analog-matched designs, and exact magnitude, phase and group delay. A +12 dB bell stays within 0.84 dB of the analog curve up to 18 kHz at 44.1 kHz, where the cookbook design is up to 7.5 dB off.
+- **Filter cascades (`blood_dsp_core.cascade`):** Butterworth cuts from 6 to 96 dB/octave, high-order shelves, Linkwitz-Riley crossovers with a three-band split that sums flat, tilt, and pink or any other constant slope.
+- **State-variable filter:** exact response for drawing curves, per-sample coefficient ramps, an f64 version, a version that stays accurate at low cutoffs in f32, and conversion from any stable biquad. `VicanekBiquad` is unchanged and is a cookbook design; its documentation now says so.
+- **Analog-style filters (`blood_dsp_core.va_filters`):** zero-delay transistor ladder, diode ladder, Sallen-Key and SEM-style filters.
+- **Utility filters (`blood_dsp_core.utility_filters`):** DC blocker by cutoff, combs, fractional-delay reads, resonator, envelope follower, K-weighting, pink filters, slew limiter and medians.
+- **Blood EQ (`examples/blood_eq`):** a parametric and dynamic equalizer with up to 24 bands in eight shapes (low cut, low shelf, bell, notch, high shelf, high cut, band pass, tilt). Each band works on the stereo signal, left, right, mid or side, and bell and shelf bands can follow the level of their own region or of the full range, in the input or in the side-chain. The editor shows the response curve over the input, output and side-chain spectra, with A/B banks, undo, presets and typed values. Audio passes without latency.
+- **Real glyph widths for a plugin's own fonts:** `Canvas2D.set_font_advances(slot, ascii, others)` takes the advances of a user font, and `Canvas2D.measure_text` is then exact for it instead of an estimate. The text field widget places its caret and selection with it.
+- **Instrument Sans (`assets/fonts/instrument-sans-*.ttf`, SIL OFL 1.1):** regular, semibold and bold with tabular digits, about 10 KB each. They are plugin assets, so only a plugin that lists them carries them. `scripts/fonts/instrument_sans.py` makes them from the variable font.
+- **Standalone `--double x,y` (macOS headless replay):** a double-click. `--bench` also measures the editor with audio running.
 
 ### Changed
 - The Linux DEB installs plugins only. The Linux suite tarball includes an interactive installer for plugins and standalone apps.
 - The JT-4000 Micro Editor uses its full name in hosts and launchers. Plugin IDs and bundle paths stay the same.
 - The web playground uses the full page width, keeps the plugin list in a sticky column on the right, and has a one-column layout for phones. The header badge and statistics line are gone.
 - `just examples` prints an aligned table with a header row.
+- Linux editors link `fontconfig`, which Cairo and Pango already need.
 
 ### Fixed
 - **A reopened editor is no longer black:** a host that destroys and recreates the editor (FL Studio does when leaving the wrapper settings) left the new editor with nothing to draw until something changed. The closing editor now hands its last frame to the next one, on macOS, Windows and Linux.
@@ -61,6 +51,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **clap-wrapper patches 0009 and 0010:** the wrapped Audio Unit carries system common and real-time messages (clock, start, stop, song position) in and out, and the wrapped VST3 keeps a poly pressure event whose note id it does not know.
 - **LV2 sends MIDI messages at their own length:** every MIDI 1.0 output event was written as three bytes, so a program change, channel pressure, clock, start or stop left the plugin with padding zeros. A `midi:MidiEvent` atom now holds exactly the message.
 - **clap-wrapper patch 0011:** the wrapped VST3 rounds controller, pitch bend, channel pressure and program change values instead of truncating them, so a centred pitch wheel arrives as 8192 and not 8191.
+- **Font files registered with `register_font` load on Linux and on the web:** the name was taken as a font family there, so Reverberb's labels were drawn in a fallback font. Linux reads the embedded bytes and the web runtime fetches the file.
+- **An idle web editor repaints when an image or font arrives:** it stayed without them until something else changed.
+- **Keyboard shortcuts in the macOS standalone:** Option and Command were reported as the wrong modifiers, Control was ignored, Command+Z, Y and A never reached the editor, and Delete, Home and End did nothing. The standalone and the plugin editor now share one key mapping, tested in CI.
+- The documentation and comments no longer call the built-in interface fonts Inter. `ui-regular.ttf` and `ui-bold.ttf` are Chakra Petch Regular and SemiBold; the files are unchanged, and the unused Inter licence text is gone.
 
 ## [0.2.0] - 2026-12-31
 
