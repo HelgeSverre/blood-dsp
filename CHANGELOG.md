@@ -13,7 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Amp and pedals: a bright channel, a solo boost of up to 12 dB ahead of the amp, and a Swell time for the held note.
   - Microphone in front of the built-in cabinets: from the cone's centre to its edge and from 1 to 60 cm, with proximity bass up close and the room's first reflections further away.
   - Delay of 40 to 1000 ms, as tape (wander, saturation, darker repeats) or digital. The chorus has a wide stereo mode. The reported tail follows delay and reverb.
-  - 15 new parameters (ids 40 to 54). At their defaults the sound is what it was, held by a null test. 14 presets.
+  - 15 new parameters (ids 40 to 54). At their defaults the tone is what it was, held by a null test. 14 presets.
+  - The output is 13 dB lower, so that no preset goes over full scale at 48 or 96 kHz; driven presets used to clip at +6 dBFS. The clean and edge-of-breakup presets have a higher Output to make up for it.
 - **Cabinet convolver in `blood_dsp_core`:** zero-delay impulse responses of up to 2,048 taps (`cabinet.blood`).
 - **Live input in the standalone apps:** play a guitar through the plugin, with input routing, monitoring and device choice.
 - **Blood Brigade (`examples/blood_brigade`):** a stereo chorus and a bucket-brigade delay on one panel.
