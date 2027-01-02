@@ -21,6 +21,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Previous and next arrows are small solid triangles instead of the characters `<` and `>` in the shared preset bar, JT4000, Nineohnine, Biopsy and Vitriol. `blood_dsp_ui.canvas_widgets.arrow_icon` draws them.
 - Blood EQ opens in the web playground with a six-band preset. A playground card in `examples/examples.json` can name clicks to make when it opens (`open_clicks`); plugins in a host are unaffected.
 
+### Removed
+- `WidgetPalette.warm_analog` and `WidgetPalette.oled_hardware`. `dark_studio` and `light_lab` stay.
+
 ## [0.3.0] - 2027-01-02
 
 ### Added
