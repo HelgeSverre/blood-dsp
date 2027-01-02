@@ -1,0 +1,396 @@
+namespace blood_dsp_core.bbd
+
+// Bucket-brigade delay line, its filters and its compander.
+//
+// The line is the combined model of M. Holters and J. Parker, "A Combined Model for a Bucket
+// Brigade Device and its Input and Output Filters" (DAFx-18). The chip runs on its own clock, not
+// on the audio clock: between two audio samples there are some clock edges, every second one takes
+// a charge in and the others let one out. The two analog filters are sums of one-pole sections, so
+// their output at the instant of any edge is known exactly:
+//
+//   H(s) = sum r_m / (s - p_m),  P = exp(p Ts)
+//   chip input at an edge a fraction d into the sample:  sum r_in P_in^d x_in
+//   a step of the chip's output by delta at d:           x_out += (r_out / p_out) P_out^(1-d) delta
+//
+// That gives what a real chip gives: the staircase of its output and the sinc loss that comes with
+// it, the folding of everything above half its clock, and the exact pitch of stored sound when the
+// clock moves. N stages hold N/2 samples and delay by N edges of the two-phase clock.
+//
+// The filters are those of the Juno-60's chorus, table 1 of the paper (5th order before and after);
+// `set_scale` moves both along the frequency axis. They are normalised to unity gain at DC.
+
+const POWER_STEPS: u64 = 32u64
+
+priv fn pole_re(out: bool, i: u64) -> f64 {
+    if out { if i == 0u64 { -176261.0 } else if i == 1u64 { -51468.0 } else { -26276.0 } }
+    else { if i == 0u64 { -46580.0 } else if i == 1u64 { -55482.0 } else { -26292.0 } }
+}
+priv fn pole_im(out: bool, i: u64) -> f64 {
+    if i == 0u64 { 0.0 } else if out { if i == 1u64 { 21437.0 } else { -59699.0 } } else { if i == 1u64 { 25082.0 } else { -59437.0 } }
+}
+priv fn root_re(out: bool, i: u64) -> f64 {
+    if out { if i == 0u64 { 5092.0 } else if i == 1u64 { 11256.0 } else { -13802.0 } }
+    else { if i == 0u64 { 251589.0 } else if i == 1u64 { -130428.0 } else { 4634.0 } }
+}
+priv fn root_im(out: bool, i: u64) -> f64 {
+    if i == 0u64 { 0.0 } else if out { if i == 1u64 { -99566.0 } else { -24606.0 } } else { if i == 1u64 { -4165.0 } else { -22873.0 } }
+}
+
+/// The filters' gain at a frequency in Hz, as analog circuits: `out` picks the one after the chip.
+/// `scale` as in `Bbd.set_scale`.
+pub fn filter_magnitude(out: bool, freq_hz: f64, scale: f64) -> f64 {
+    let (re, im) = response(out, 6.283185307179586 * freq_hz / scale)
+    let (dc, _) = response(out, 0.0)
+    std.f64.sqrt(re * re + im * im) / std.f64.abs(dc)
+}
+
+/// H(jw) of the unscaled filter.
+priv fn response(out: bool, w: f64) -> (f64, f64) {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let i = 0u64
+    while i < 3u64 {
+        // Each conjugate pair counts twice, once per half.
+        let half = 0u64
+        while half < (if i == 0u64 { 1u64 } else { 2u64 }) {
+            let sign = if half == 0u64 { 1.0 } else { -1.0 }
+            let a = -pole_re(out, i)
+            let b = w - sign * pole_im(out, i)
+            let m = a * a + b * b
+            let (x, y) = (root_re(out, i), sign * root_im(out, i))
+            re = re + (x * a + y * b) / m
+            im = im + (y * a - x * b) / m
+            half = half + 1u64
+        }
+        i = i + 1u64
+    }
+    (re, im)
+}
+
+/// The gain of the whole line at a frequency: both filters and the hold of the output staircase.
+pub fn line_magnitude(freq_hz: f64, clock_hz: f64, scale: f64) -> f64 {
+    let x = 3.141592653589793 * freq_hz / clock_hz
+    let hold = if x < 1.0e-9 { 1.0 } else { std.f64.abs(std.f64.sin(x) / x) }
+    filter_magnitude(false, freq_hz, scale) * filter_magnitude(true, freq_hz, scale) * hold
+}
+
+/// Five numbers: a real pole's, and the real and imaginary parts of two complex ones'.
+@derive(Copy)
+priv struct Five { a: f64, br: f64, bi: f64, cr: f64, ci: f64 }
+
+priv fn zero5() -> Five { Five { a: 0.0, br: 0.0, bi: 0.0, cr: 0.0, ci: 0.0 } }
+
+priv fn mul5(x: Five, y: Five) -> Five {
+    Five {
+        a: x.a * y.a
+        br: x.br * y.br - x.bi * y.bi, bi: x.br * y.bi + x.bi * y.br
+        cr: x.cr * y.cr - x.ci * y.ci, ci: x.cr * y.ci + x.ci * y.cr
+    }
+}
+
+/// exp(c t) for the three poles.
+priv fn exp5(c: Five, t: f64) -> Five {
+    let (a, b, d) = (std.f64.exp(c.a * t), std.f64.exp(c.br * t), std.f64.exp(c.cr * t))
+    Five { a, br: b * std.f64.cos(c.bi * t), bi: b * std.f64.sin(c.bi * t), cr: d * std.f64.cos(c.ci * t), ci: d * std.f64.sin(c.ci * t) }
+}
+
+/// One of the two filters at a sample rate and scale.
+priv struct Filter {
+    out: bool
+    /// What a unit input (before the chip) or a unit step (after it) adds to the state.
+    root: Five
+    /// Pole times sample time, and the 2nd and 3rd terms of its exponential series.
+    c1: Five
+    c2: Five
+    c3: Five
+    /// P^(i / POWER_STEPS). `pw` at the end is P, the decay over one sample.
+    pw: Vec<f64>
+    one: Five
+}
+
+priv fn Filter.new(out: bool) -> Filter {
+    Filter { out, root: zero5(), c1: zero5(), c2: zero5(), c3: zero5(), pw: Vec.filled<f64>((POWER_STEPS + 1u64) * 5u64, 0.0), one: zero5() }
+}
+
+priv fn Filter.set(mut f: Filter, sample_rate: f64, scale: f64) {
+    let t = scale / sample_rate
+    let o = f.out
+    let (dc, _) = response(o, 0.0)
+    let c = Five { a: pole_re(o, 0u64) * t, br: pole_re(o, 1u64) * t, bi: pole_im(o, 1u64) * t, cr: pole_re(o, 2u64) * t, ci: pole_im(o, 2u64) * t }
+    f.c1 = c
+    let c2 = mul5(c, c)
+    f.c2 = Five { a: c2.a / 2.0, br: c2.br / 2.0, bi: c2.bi / 2.0, cr: c2.cr / 2.0, ci: c2.ci / 2.0 }
+    let c3 = mul5(c2, c)
+    f.c3 = Five { a: c3.a / 6.0, br: c3.br / 6.0, bi: c3.bi / 6.0, cr: c3.cr / 6.0, ci: c3.ci / 6.0 }
+    // Before the chip the states carry r Ts, so they stay right while the scale moves; after it
+    // they carry r / p, which the scale does not change at all. The factor 2 is the conjugate half.
+    let g = (if o { 1.0 } else { t }) / dc
+    let w = Five { a: root_re(o, 0u64) * g, br: 2.0 * root_re(o, 1u64) * g, bi: 2.0 * root_im(o, 1u64) * g, cr: 2.0 * root_re(o, 2u64) * g, ci: 2.0 * root_im(o, 2u64) * g }
+    f.root = if o { over_pole(w) } else { w }
+    // The table: every entry from the one before, which costs one complex product per pole.
+    let step = exp5(c, 1.0 / POWER_STEPS.to_f64())
+    let p = Five { a: 1.0, br: 1.0, bi: 0.0, cr: 1.0, ci: 0.0 }
+    let i = 0u64
+    while i <= POWER_STEPS {
+        let k = i * 5u64
+        f.pw[k] = p.a
+        f.pw[k + 1u64] = p.br
+        f.pw[k + 2u64] = p.bi
+        f.pw[k + 3u64] = p.cr
+        f.pw[k + 4u64] = p.ci
+        f.one = p
+        p = mul5(p, step)
+        i = i + 1u64
+    }
+}
+
+/// w / p for the output filter's poles.
+priv fn over_pole(w: Five) -> Five {
+    let (b, bi) = (pole_re(true, 1u64), -pole_im(true, 1u64))
+    let (c, ci) = (pole_re(true, 2u64), -pole_im(true, 2u64))
+    let (mb, mc) = (b * b + bi * bi, c * c + ci * ci)
+    let q = mul5(w, Five { a: 1.0 / pole_re(true, 0u64), br: b / mb, bi: bi / mb, cr: c / mc, ci: ci / mc })
+    q
+}
+
+/// P^d for 0 <= d <= 1: the nearest table entry times the exponential series of what is left.
+/// The error is below 1e-7 of the value at 44.1 kHz and the largest scale.
+priv fn Filter.power(f: Filter, d: f64) -> Five {
+    let at = (d * POWER_STEPS.to_f64() + 0.5).to_u64()
+    if at > POWER_STEPS { at = POWER_STEPS }
+    let r = d - at.to_f64() * (1.0 / POWER_STEPS.to_f64())
+    let k = at * 5u64
+    let t = f.pw.view_of()
+    let (c1, c2, c3) = (f.c1, f.c2, f.c3)
+    mul5(
+        Five { a: t[k], br: t[k + 1u64], bi: t[k + 2u64], cr: t[k + 3u64], ci: t[k + 4u64] }
+        Five {
+            a: 1.0 + r * (c1.a + r * (c2.a + r * c3.a))
+            br: 1.0 + r * (c1.br + r * (c2.br + r * c3.br)), bi: r * (c1.bi + r * (c2.bi + r * c3.bi))
+            cr: 1.0 + r * (c1.cr + r * (c2.cr + r * c3.cr)), ci: r * (c1.ci + r * (c2.ci + r * c3.ci))
+        }
+    )
+}
+
+@derive(Copy)
+priv struct Side { x: Five, y: Five, held: f64 }
+
+priv fn side0() -> Side { Side { x: zero5(), y: zero5(), held: 0.0 } }
+
+/// Smallest and largest factor for `Bbd.set_scale`.
+pub const SCALE_MIN: f64 = 0.1
+pub const SCALE_MAX: f64 = 1.6
+
+/// A bucket-brigade line with its input and output filter: one channel, or two on a shared clock.
+pub struct Bbd {
+    pub sample_rate: f64
+    pub scale: f64
+    /// Chip distortion: f(x) = (v - v^2/8 - v^3/18) / drive with v = drive x held to -1..1
+    /// (C. Raffel and J. Smith, DAFx-10). 0 leaves the samples alone. The even term leaves a small
+    /// DC offset under sound; put a high-pass behind the line.
+    pub drive: f64
+    /// RMS of the noise added to every sample that leaves the chip. Slow clocks sound noisier, as
+    /// the same noise then falls into a narrower band.
+    pub noise: f64
+    half: u64
+    buf: Vec<f64>
+    w: u64
+    pre: Filter
+    post: Filter
+    l: Side
+    r: Side
+    /// Samples from the last audio sample to the next edge, and whether that edge lets out.
+    next: f64
+    out: bool
+    seed: u64
+}
+
+/// A line of `stages` stages (even, at least 4), which hold `stages / 2` samples. Allocates.
+pub fn Bbd.new(stages: u64) -> Bbd {
+    let half = if stages < 4u64 { 2u64 } else { stages / 2u64 }
+    let b = Bbd {
+        sample_rate: 48000.0, scale: 1.0, drive: 0.0, noise: 0.0
+        half, buf: Vec.filled<f64>(half * 2u64, 0.0), w: 0u64
+        pre: Filter.new(false), post: Filter.new(true), l: side0(), r: side0()
+        next: 0.0, out: false, seed: 0x9E3779B97F4A7C15u64
+    }
+    b.prepare(48000.0)
+    b
+}
+
+/// Sets the audio rate and empties the line.
+pub fn Bbd.prepare(mut b: Bbd, sample_rate: f64) {
+    b.sample_rate = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    b.pre.set(b.sample_rate, b.scale)
+    b.post.set(b.sample_rate, b.scale)
+    b.reset()
+}
+
+/// Moves both filters: at 1 the one before the chip is 3 dB down at 6526 Hz, the one after it at
+/// 8764 Hz. May be called while sound runs; costs about 70 complex products.
+pub fn Bbd.set_scale(mut b: Bbd, scale: f64) {
+    let k = blood_dsp_core.math.clamp_f64(scale, SCALE_MIN, SCALE_MAX)
+    if k == b.scale { return }
+    b.scale = k
+    b.pre.set(b.sample_rate, k)
+    b.post.set(b.sample_rate, k)
+}
+
+/// Seeds the noise, so that two lines do not hiss alike.
+pub fn Bbd.set_seed(mut b: Bbd, seed: u64) { b.seed = seed | 1u64 }
+
+/// Empties the line and the filters.
+pub fn Bbd.reset(mut b: Bbd) {
+    let i = 0u64
+    while i < b.buf.len() { b.buf[i] = 0.0; i = i + 1u64 }
+    b.w = 0u64
+    b.l = side0()
+    b.r = side0()
+    b.next = 0.0
+    b.out = false
+}
+
+/// Edges of the two-phase clock per audio sample for a delay in seconds.
+pub fn Bbd.edges_for(b: Bbd, seconds: f64) -> f64 { (b.half * 2u64).to_f64() / (seconds * b.sample_rate) }
+
+/// Chip clock in Hz at a number of edges per audio sample.
+pub fn Bbd.clock_hz(b: Bbd, edges: f64) -> f64 { edges * b.sample_rate * 0.5 }
+
+@overflow(wrap)
+priv fn Bbd.hiss(mut b: Bbd) -> f64 {
+    if b.noise <= 0.0 { return 0.0 }
+    // xorshift64*: uniform over -1..1, scaled to an RMS of 1.
+    let s = b.seed
+    s = s ^ (s >> 12u64)
+    s = s ^ (s << 25u64)
+    s = s ^ (s >> 27u64)
+    b.seed = s
+    let u = ((s * 0x2545F4914F6CDD1Du64) >> 12u64).to_f64() * (2.0 / 4503599627370496.0) - 1.0
+    u * 1.7320508075688772 * b.noise
+}
+
+priv fn bend(x: f64, drive: f64) -> f64 {
+    if drive <= 0.0 { return x }
+    let v = blood_dsp_core.math.clamp_f64(x * drive, -1.0, 1.0)
+    (v - v * v * 0.125 - v * v * v * (1.0 / 18.0)) / drive
+}
+
+priv fn take(s: Side, w: Five) -> f64 {
+    s.x.a * w.a + s.x.br * w.br - s.x.bi * w.bi + s.x.cr * w.cr - s.x.ci * w.ci
+}
+
+priv fn give(mut s: Side, w: Five, v: f64) {
+    let d = v - s.held
+    s.held = v
+    s.y.a = s.y.a + w.a * d
+    s.y.br = s.y.br + w.br * d
+    s.y.bi = s.y.bi + w.bi * d
+    s.y.cr = s.y.cr + w.cr * d
+    s.y.ci = s.y.ci + w.ci * d
+}
+
+priv fn fade(x: f64) -> f64 { blood_dsp_core.math.flush_denormal_f64(x) }
+
+/// Output at the audio sample; then the input is taken in and the states decay over one sample.
+priv fn turn(mut s: Side, u: f64, root: Five, pin: Five, pout: Five) -> f64 {
+    let y = s.held + s.y.a + s.y.br + s.y.cr
+    let x = mul5(s.x, pin)
+    s.x = Five { a: fade(x.a + root.a * u), br: fade(x.br + root.br * u), bi: fade(x.bi + root.bi * u), cr: fade(x.cr + root.cr * u), ci: fade(x.ci + root.ci * u) }
+    let q = mul5(s.y, pout)
+    s.y = Five { a: fade(q.a), br: fade(q.br), bi: fade(q.bi), cr: fade(q.cr), ci: fade(q.ci) }
+    y
+}
+
+/// One audio sample through both channels. `edges` is the clock, in edges per audio sample: the
+/// delay is `stages / (edges * sample_rate)` seconds. It may change with every sample.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Bbd.tick2(mut b: Bbd, in_l: f64, in_r: f64, edges: f64) -> (f64, f64) {
+    b.run(edges, true)
+    (turn(mut b.l, in_l, b.pre.root, b.pre.one, b.post.one), turn(mut b.r, in_r, b.pre.root, b.pre.one, b.post.one))
+}
+
+/// One audio sample through the first channel alone.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Bbd.tick(mut b: Bbd, x: f64, edges: f64) -> f64 {
+    b.run(edges, false)
+    turn(mut b.l, x, b.pre.root, b.pre.one, b.post.one)
+}
+
+/// The clock edges between the last audio sample and this one.
+priv fn Bbd.run(mut b: Bbd, edges: f64, both: bool) {
+    let step = 1.0 / blood_dsp_core.math.clamp_f64(edges, 0.0001, 64.0)
+    while b.next < 1.0 {
+        if b.out {
+            let w = mul5(b.post.root, b.post.power(1.0 - b.next))
+            let at = b.w * 2u64
+            let vl = fade(b.buf[at] + b.hiss())
+            give(mut b.l, w, vl)
+            if both {
+                let vr = fade(b.buf[at + 1u64] + b.hiss())
+                give(mut b.r, w, vr)
+            }
+        } else {
+            let w = b.pre.power(b.next)
+            let at = b.w * 2u64
+            b.buf[at] = bend(take(b.l, w), b.drive)
+            if both { b.buf[at + 1u64] = bend(take(b.r, w), b.drive) }
+            b.w = if b.w + 1u64 >= b.half { 0u64 } else { b.w + 1u64 }
+        }
+        b.out = !b.out
+        b.next = b.next + step
+    }
+    b.next = b.next - 1.0
+}
+
+// ============================================================================
+// Compander
+// ============================================================================
+
+/// A 2:1 compressor and 1:2 expander pair of the NE570 kind, after the equations of Raffel and
+/// Smith: y = x / avg|y| and x = y avg|y|, with a one-pole average behind a full-wave rectifier.
+/// Full-scale sine stays near full scale; 20 dB less comes out 10 dB less. Below `COMPANDER_FLOOR`
+/// both halves have constant gain, which bounds the compressor's and keeps the pair exact.
+pub struct Compander {
+    k: f64
+    comp: f64
+    exp: f64
+}
+
+/// The average at which the compressor stops turning up: inputs below about -64 dB.
+pub const COMPANDER_FLOOR: f64 = 0.02
+
+/// `tau_ms` is the time of the average: 2.2 to 10 ms in delay pedals, 20 in telephony.
+pub fn Compander.new(tau_ms: f64, sample_rate: f64) -> Compander {
+    let c = Compander { k: 0.0, comp: 0.0, exp: 0.0 }
+    c.prepare(tau_ms, sample_rate)
+    c
+}
+
+/// Sets time and rate and clears both averages.
+pub fn Compander.prepare(mut c: Compander, tau_ms: f64, sample_rate: f64) {
+    let n = blood_dsp_core.math.clamp_f64(tau_ms, 0.1, 1000.0) * 0.001 * blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    c.k = 1.0 - std.f64.exp(-1.0 / n)
+    c.reset()
+}
+
+/// Clears both averages.
+pub fn Compander.reset(mut c: Compander) {
+    c.comp = 0.0
+    c.exp = 0.0
+}
+
+/// Before the line.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Compander.compress(mut c: Compander, x: f64) -> f64 {
+    let y = x / (if c.comp > COMPANDER_FLOOR { c.comp } else { COMPANDER_FLOOR })
+    c.comp = blood_dsp_core.math.flush_denormal_f64(c.comp + c.k * (std.f64.abs(y) - c.comp))
+    y
+}
+
+/// After the line.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Compander.expand(mut c: Compander, y: f64) -> f64 {
+    let x = y * (if c.exp > COMPANDER_FLOOR { c.exp } else { COMPANDER_FLOOR })
+    c.exp = blood_dsp_core.math.flush_denormal_f64(c.exp + c.k * (std.f64.abs(y) - c.exp))
+    x
+}
