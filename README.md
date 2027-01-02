@@ -147,6 +147,11 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
       <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_eq">Blood EQ</a></strong><br>
       <sub>4→2 · 24-band equalizer: matched filters, stereo, left/right and mid/side bands, dynamic bells &amp; shelves with external side-chain, and a curve you edit over the live spectrum</sub>
     </td>
+    <td align="center" width="33%">
+      <a href="https://helgesverre.github.io/blood-dsp/#blood_sustain"><img src="assets/examples/blood_sustain.png" alt="Blood Sustain Guitar Amp Suite" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_sustain">Blood Sustain</a></strong><br>
+      <sub>1→2 / 2→2 · All-in-one guitar amp suite: four circuit-modeled drive stomps, 2×/4× oversampled valve amps with sag, zero-delay 2,048-tap cab IRs + WAV loader, wah &amp; headphone feedback sustain</sub>
+    </td>
   </tr>
 </table>
 

@@ -1,0 +1,334 @@
+namespace blood_sustain.sustain
+
+// Controlled headphone acoustic-feedback sustain resonator (zero RT heap allocations).
+//
+// Follows the Page 7 specification:
+//   - Parallel analysis path band-limits clean input (75 Hz..1.35 kHz) and tracks one strong
+//     monophonic fundamental via a compact YIN / cumulative-mean-normalized difference detector.
+//   - Rejects chords, noise, and uncertain detections (requires low CMND < 0.16 and steady pitch
+//     within +/- 35 cents for ~180 ms).
+//   - Once locked and `hold_active` is enabled, excites a bounded harmonic resonator at `f0` or
+//     `2 * f0` (tracking smooth bends and vibrato), swells into the preamp over ~300 ms starting
+//     around -18 dB below the direct note, limits gain independently, and fades out rapidly on
+//     string mute or a new pick transient.
+
+const ANALYZE_BUF: u64 = 512u64
+const ANALYZE_MASK: u64 = 511u64
+const ANALYZE_HOP: u64 = 64u64
+const MAX_LAG: u64 = 240u64 // ~50 Hz at 12 kHz decimated analysis rate (4x decimated from 48 kHz!)
+const TAU: f64 = 6.28318530717958647692
+
+pub struct FeedbackSustain {
+    pub sample_rate: f64
+    pub dec_step: u64          // integer decimation factor so analysis runs near ~12 kHz
+    pub dec_cnt: u64
+    pub dec_lp: f64            // anti-alias pre-filter for analysis path
+    pub dec_hp: f64            // DC/rumble cut for analysis path
+    pub dec_prev_in: f64
+    pub ring: [f32; 512]
+    pub ring_pos: u64
+    pub hop_cnt: u64
+
+    // Envelope & transient detection (at full host sample rate)
+    pub fast_env: f64
+    pub slow_env: f64
+    pub ref_level: f64
+
+    // Pitch lock state
+    pub locked: bool
+    pub candidate_hz: f64
+    pub tracked_hz: f64
+    pub stable_sec: f64
+    pub swell: f64             // 0..1 smooth feedback fade envelope
+    pub phase: f64             // oscillator phase for bounded harmonic excitation
+    pub res_y1: f64            // gentle 2-pole damping smoother
+    pub res_y2: f64
+    pub last_midi_note: u32    // 0 = none, 1..127 = locked MIDI note for UI display
+}
+
+pub fn FeedbackSustain.new() -> FeedbackSustain {
+    FeedbackSustain {
+        sample_rate: 48000.0
+        dec_step: 4u64
+        dec_cnt: 0u64
+        dec_lp: 0.0
+        dec_hp: 0.0
+        dec_prev_in: 0.0
+        ring: [0.0f32; 512]
+        ring_pos: 0u64
+        hop_cnt: 0u64
+        fast_env: 0.0
+        slow_env: 0.0
+        ref_level: 0.0
+        locked: false
+        candidate_hz: 0.0
+        tracked_hz: 220.0
+        stable_sec: 0.0
+        swell: 0.0
+        phase: 0.0
+        res_y1: 0.0
+        res_y2: 0.0
+        last_midi_note: 0u32
+    }
+}
+
+pub fn FeedbackSustain.prepare(mut s: FeedbackSustain, sample_rate: f64) {
+    let sr = blood_dsp_core.biquad.safe_sample_rate(sample_rate)
+    s.sample_rate = sr
+    // Target ~12 kHz analysis rate (48k -> 4, 44.1k -> 4, 96k -> 8, 192k -> 16)
+    let dec = std.f64.round(sr / 12000.0).to_u64()
+    s.dec_step = if dec < 2u64 { 2u64 } else if dec > 16u64 { 16u64 } else { dec }
+    s.reset()
+}
+
+pub fn FeedbackSustain.reset(mut s: FeedbackSustain) {
+    let i = 0u64
+    while i < ANALYZE_BUF {
+        s.ring[i] = 0.0f32
+        i = i + 1u64
+    }
+    s.dec_cnt = 0u64
+    s.dec_lp = 0.0
+    s.dec_hp = 0.0
+    s.dec_prev_in = 0.0
+    s.ring_pos = 0u64
+    s.hop_cnt = 0u64
+    s.fast_env = 0.0
+    s.slow_env = 0.0
+    s.ref_level = 0.0
+    s.locked = false
+    s.candidate_hz = 0.0
+    s.tracked_hz = 220.0
+    s.stable_sec = 0.0
+    s.swell = 0.0
+    s.phase = 0.0
+    s.res_y1 = 0.0
+    s.res_y2 = 0.0
+    s.last_midi_note = 0u32
+}
+
+priv fn hz_to_midi(hz: f64) -> u32 {
+    if hz < 50.0 || hz > 2500.0 { return 0u32 }
+    let n = 69.0 + 12.0 * (std.f64.ln(hz / 440.0) / 0.6931471805599453)
+    let r = std.f64.round(n).to_i32()
+    if r < 1i32 { 0u32 } else if r > 127i32 { 127u32 } else { r.to_u32() }
+}
+
+/// Runs a compact YIN cumulative-mean-normalized difference detector over the last 256 decimated
+/// samples (~21 ms window at 12 kHz -> guitar E2 82 Hz .. E6 1318 Hz). Zero allocations!
+priv fn analyze_pitch_rt(mut s: FeedbackSustain) {
+    let fs_dec = s.sample_rate / s.dec_step.to_f64()
+    let win = 224u64
+    let min_lag = std.f64.floor(fs_dec / 1350.0).to_u64()
+    let max_lag = std.f64.ceil(fs_dec / 72.0).to_u64()
+    if min_lag < 6u64 { min_lag = 6u64 }
+    if max_lag > MAX_LAG { max_lag = MAX_LAG }
+    if max_lag >= ANALYZE_BUF - win { max_lag = ANALYZE_BUF - win - 1u64 }
+
+    // Energy gate: reject silence / tiny room floor
+    let base = (s.ring_pos + ANALYZE_BUF - win) & ANALYZE_MASK
+    let energy = 0.0
+    let j = 0u64
+    while j < win {
+        let v = s.ring[(base + j) & ANALYZE_MASK].to_f64()
+        energy = energy + v * v
+        j = j + 1u64
+    }
+    let rms = std.f64.sqrt(energy / win.to_f64())
+    let hop_sec = (ANALYZE_HOP * s.dec_step).to_f64() / s.sample_rate
+    if rms < 0.004 {
+        s.stable_sec = 0.0
+        s.locked = false
+        s.candidate_hz = 0.0
+        s.last_midi_note = 0u32
+        return
+    }
+
+    // YIN difference & CMND search (first dip below 0.16 threshold avoids octave-subharmonic lock)
+    let running_sum: f64 = 0.0
+    let best_lag: u64 = 0u64
+    let best_cmnd: f64 = 1.0
+    let found_dip: bool = false
+    let prev_cmnd: f64 = 1.0
+    let prev_prev_cmnd: f64 = 1.0
+    let lag_diff_prev: f64 = 0.0
+    let lag_diff_best: f64 = 0.0
+    let lag_diff_next: f64 = 0.0
+    let capture_next: bool = false
+
+    let tau = 1u64
+    while tau <= max_lag {
+        let diff = 0.0
+        let k = 0u64
+        // Stride by 2 inside the inner sum for ultra-low CPU cost (~112 MACs/lag)
+        while k < win {
+            let a = s.ring[(base + k) & ANALYZE_MASK].to_f64()
+            let b = s.ring[(base + k + ANALYZE_BUF - tau) & ANALYZE_MASK].to_f64()
+            let d = a - b
+            diff = diff + d * d
+            k = k + 2u64
+        }
+        running_sum = running_sum + diff
+        let cmnd = if running_sum > 1.0e-12 { diff * tau.to_f64() / running_sum } else { 1.0 }
+
+        if capture_next {
+            lag_diff_next = cmnd
+            capture_next = false
+            break
+        }
+        if tau >= min_lag {
+            // Local minimum check at tau - 1
+            if prev_cmnd < 0.16 && prev_cmnd <= prev_prev_cmnd && prev_cmnd <= cmnd {
+                best_lag = tau - 1u64
+                best_cmnd = prev_cmnd
+                lag_diff_prev = prev_prev_cmnd
+                lag_diff_best = prev_cmnd
+                lag_diff_next = cmnd
+                found_dip = true
+                break
+            }
+            if cmnd < best_cmnd {
+                best_cmnd = cmnd
+                best_lag = tau
+                lag_diff_prev = prev_cmnd
+                lag_diff_best = cmnd
+                capture_next = false
+            }
+        }
+        prev_prev_cmnd = prev_cmnd
+        prev_cmnd = cmnd
+        tau = tau + 1u64
+    }
+
+    // Strict periodicity check rejects chords & broadband noise
+    if (!found_dip && best_cmnd > 0.15) || best_lag < min_lag {
+        s.stable_sec = if s.stable_sec > hop_sec * 2.0 { s.stable_sec - hop_sec * 2.0 } else { 0.0 }
+        if s.stable_sec <= 0.0 {
+            s.locked = false
+            s.last_midi_note = 0u32
+        }
+        return
+    }
+
+    // Parabolic interpolation around best_lag for smooth vibrato/bend tracking
+    let denom = lag_diff_prev - 2.0 * lag_diff_best + lag_diff_next
+    let shift = if found_dip && std.f64.abs(denom) > 1.0e-9 {
+        blood_dsp_core.math.clamp_f64(0.5 * (lag_diff_prev - lag_diff_next) / denom, -0.5, 0.5)
+    } else {
+        0.0
+    }
+    let hz = fs_dec / (best_lag.to_f64() + shift)
+    if hz < 72.0 || hz > 1350.0 {
+        s.locked = false
+        return
+    }
+
+    if s.candidate_hz <= 0.0 {
+        s.candidate_hz = hz
+        s.stable_sec = hop_sec
+    } else {
+        let ratio = hz / s.candidate_hz
+        // Within ~+/- 45 cents (allows natural finger vibrato & slow bends without losing lock!)
+        if ratio > 0.97 && ratio < 1.03 {
+            s.candidate_hz = s.candidate_hz * 0.65 + hz * 0.35
+            s.stable_sec = s.stable_sec + hop_sec
+            if s.stable_sec >= 0.18 {
+                s.locked = true
+                s.tracked_hz = if s.swell < 0.05 { s.candidate_hz } else { s.tracked_hz * 0.72 + s.candidate_hz * 0.28 }
+                s.last_midi_note = hz_to_midi(s.tracked_hz)
+            }
+        } else {
+            // New pitch detected — reset stability window cleanly
+            s.candidate_hz = hz
+            s.stable_sec = 0.0
+            s.locked = false
+            s.last_midi_note = 0u32
+        }
+    }
+}
+
+/// Processes one clean input sample and returns the bounded feedback excitation signal to add
+/// into the preamp input (zero when `hold_active == false` or not locked). Allocation-free.
+pub fn FeedbackSustain.tick_rt(
+    mut s: FeedbackSustain,
+    clean_in: f64,
+    hold_active: bool,
+    level_01: f64,
+    octave_harmonic: bool,
+) -> f64 {
+    let dt = 1.0 / s.sample_rate
+    let ax = std.f64.abs(clean_in)
+
+    // Fast/slow envelope for mute & fresh-pick transient detection
+    let fast_a = 1.0 - std.f64.exp(-dt / 0.004)
+    let slow_a = 1.0 - std.f64.exp(-dt / 0.065)
+    s.fast_env = s.fast_env + (ax - s.fast_env) * fast_a
+    s.slow_env = s.slow_env + (ax - s.slow_env) * slow_a
+
+    // Fresh pick attack (fast > 2.6x slow above floor) dips feedback briefly so attack stays immediate
+    let new_attack = s.fast_env > 0.025 && s.fast_env > s.slow_env * 2.6
+    let muted = s.slow_env < 0.0022
+    if new_attack {
+        s.stable_sec = 0.0
+        s.locked = false
+        s.ref_level = s.fast_env
+    } else if s.fast_env > s.ref_level {
+        s.ref_level = s.fast_env
+    } else if muted {
+        s.ref_level = s.ref_level * 0.995
+        s.locked = false
+        s.stable_sec = 0.0
+    }
+
+    // Band-limit & decimate clean input into analysis ring (75 Hz HP + 1.4 kHz LP)
+    let lp_a = 1.0 - std.f64.exp(-TAU * 1400.0 * dt)
+    let hp_r = std.f64.exp(-TAU * 75.0 * dt)
+    s.dec_hp = hp_r * (s.dec_hp + clean_in - s.dec_prev_in)
+    s.dec_prev_in = clean_in
+    s.dec_lp = s.dec_lp + (s.dec_hp - s.dec_lp) * lp_a
+
+    s.dec_cnt = s.dec_cnt + 1u64
+    if s.dec_cnt >= s.dec_step {
+        s.dec_cnt = 0u64
+        s.ring[s.ring_pos] = s.dec_lp.to_f32()
+        s.ring_pos = (s.ring_pos + 1u64) & ANALYZE_MASK
+        s.hop_cnt = s.hop_cnt + 1u64
+        if s.hop_cnt >= ANALYZE_HOP {
+            s.hop_cnt = 0u64
+            if hold_active && !muted {
+                analyze_pitch_rt(mut s)
+            } else {
+                s.locked = false
+                s.stable_sec = 0.0
+                s.last_midi_note = 0u32
+            }
+        }
+    }
+
+    // Smooth swell envelope (~320 ms bloom in, ~55 ms release on mute/attack/release)
+    let target = if hold_active && s.locked && !muted && level_01 > 0.001 { 1.0 } else { 0.0 }
+    let tc = if target > s.swell { 0.32 } else { 0.055 }
+    s.swell = s.swell + (target - s.swell) * (1.0 - std.f64.exp(-dt / tc))
+    s.swell = blood_dsp_core.math.flush_denormal_f64(s.swell)
+    if s.swell < 1.0e-6 {
+        return 0.0
+    }
+
+    // Bounded harmonic resonator: fundamental + subtle 2nd/3rd harmonic bloom (or 2x octave bloom)
+    let mult = if octave_harmonic { 2.0 } else { 1.0 }
+    let f_out = blood_dsp_core.math.clamp_f64(s.tracked_hz * mult, 72.0, 2600.0)
+    s.phase = s.phase + f_out * dt
+    if s.phase >= 1.0 { s.phase = s.phase - 1.0 }
+    let ph = TAU * s.phase
+    let raw_osc = if octave_harmonic {
+        0.78 * std.f64.sin(ph) + 0.22 * std.f64.sin(0.5 * ph)
+    } else {
+        0.82 * std.f64.sin(ph) + 0.18 * std.f64.sin(2.0 * ph)
+    }
+
+    // Start ~18 dB (-18 dB = 0.125) below reference pick level and bloom up safely, hard-bounded at 0.35
+    let base_amp = blood_dsp_core.math.clamp_f64(s.ref_level, 0.04, 0.45)
+    let gain = base_amp * (0.125 + 0.72 * level_01) * s.swell
+    let limited = 0.35 * std.f64.tanh((raw_osc * gain) / 0.35)
+    blood_dsp_core.math.flush_denormal_f64(limited)
+}

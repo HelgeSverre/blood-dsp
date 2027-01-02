@@ -1,0 +1,492 @@
+namespace blood_sustain
+
+// Blood Sustain: all-in-one zero-latency guitar amp, stompbox drive, 2,048-tap cabinet IR,
+// controlled headphone feedback sustain, and stereo studio space effect (`caps: []`).
+//
+// Seam between `blood_sustain.{params,presets,cabs,sustain,engine,ui}` and `blood-dsp gen-entry`.
+
+pub const PARAM_COUNT: u32      = blood_sustain.params.PARAM_COUNT
+pub const STATE_SCHEMA_VER: u32 = 1u32
+
+pub fn param_spec_of(id: u32) -> blood_dsp_params.spec.ParamSpec {
+    blood_sustain.params.spec_of(id)
+}
+
+pub fn denormalize_norm_fast(id: u32, norm: f64) -> f64 {
+    blood_sustain.params.denormalize(id, norm)
+}
+
+pub fn normalize_plain_fast(id: u32, plain: f64) -> f64 {
+    blood_sustain.params.normalize(id, plain)
+}
+
+pub fn format_param_bytes(id: u32, value: f64, mut tmp: Vec<u8>) -> bool {
+    if id >= PARAM_COUNT || value != value { return false }
+    let t = blood_sustain.params.format_value(id, value)
+    let b = std.bytes.of_str(t)
+    let i = 0u64
+    while i < b.len() {
+        tmp.push(b[i])
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_param_bytes(id: u32, raw: [u8]) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    blood_sustain.params.parse_value(id, raw)
+}
+
+// ============================================================================
+// Packed 64-bit RT Status Telemetry Word (audio -> editor, works on Web & Native)
+// ============================================================================
+// Bits  0..7:  in_peak (0..255)
+// Bits  8..15: out_peak (0..255)
+// Bits 16..21: drive_clip (0..63)
+// Bits 22..27: sag_comp (0..63)
+// Bits 28..33: sustain_swell (0..63)
+// Bit  34:     sustain_locked (0/1)
+// Bits 35..41: sustain_midi (0..127)
+// Bit  42:     gate_closed (0/1)
+// Bits 43..45: active_cab (0..7)
+// Bits 46..55: cab_onset (0..1023)
+
+pub fn pack_telemetry(t: blood_sustain.ui.Telemetry) -> u64 {
+    let in_b = std.f32.round(blood_dsp_core.math.clamp_f32(t.in_peak, 0.0f32, 1.0f32) * 255.0f32).to_u64()
+    let out_b = std.f32.round(blood_dsp_core.math.clamp_f32(t.out_peak, 0.0f32, 1.0f32) * 255.0f32).to_u64()
+    let cl_b = std.f32.round(blood_dsp_core.math.clamp_f32(t.clip_amt, 0.0f32, 1.0f32) * 63.0f32).to_u64()
+    let sg_b = std.f32.round(blood_dsp_core.math.clamp_f32(t.sag_amt, 0.0f32, 1.0f32) * 63.0f32).to_u64()
+    let sw_b = std.f32.round(blood_dsp_core.math.clamp_f32(t.sustain_swell, 0.0f32, 1.0f32) * 63.0f32).to_u64()
+    let lk_b = if t.sustain_locked { 1u64 } else { 0u64 }
+    let md_b = (t.sustain_midi & 127u32).to_u64()
+    let gt_b = if t.gate_closed { 1u64 } else { 0u64 }
+    let cb_b = (t.active_cab & 7u32).to_u64()
+    let on_b = (if t.cab_onset > 1023u32 { 1023u32 } else { t.cab_onset }).to_u64()
+    (in_b & 255u64)
+        | ((out_b & 255u64) << 8u64)
+        | ((cl_b & 63u64) << 16u64)
+        | ((sg_b & 63u64) << 22u64)
+        | ((sw_b & 63u64) << 28u64)
+        | (lk_b << 34u64)
+        | (md_b << 35u64)
+        | (gt_b << 42u64)
+        | (cb_b << 43u64)
+        | (on_b << 46u64)
+}
+
+pub fn unpack_telemetry(w: u64) -> blood_sustain.ui.Telemetry {
+    blood_sustain.ui.Telemetry {
+        in_peak: (w & 255u64).to_f32() / 255.0f32
+        out_peak: ((w >> 8u64) & 255u64).to_f32() / 255.0f32
+        clip_amt: ((w >> 16u64) & 63u64).to_f32() / 63.0f32
+        sag_amt: ((w >> 22u64) & 63u64).to_f32() / 63.0f32
+        sustain_swell: ((w >> 28u64) & 63u64).to_f32() / 63.0f32
+        sustain_locked: ((w >> 34u64) & 1u64) != 0u64
+        sustain_midi: ((w >> 35u64) & 127u64).to_u32()
+        gate_closed: ((w >> 42u64) & 1u64) != 0u64
+        active_cab: ((w >> 43u64) & 7u64).to_u32()
+        cab_onset: ((w >> 46u64) & 1023u64).to_u32()
+    }
+}
+
+// ============================================================================
+// Shared / Audio Pair
+// ============================================================================
+
+pub linear struct BloodSustainShared {
+    pub store: std.sync.Shared<blood_dsp_params.store.ParamStore>
+    pub status: blood_dsp_core.rt_status.RtStatus
+    pub gate: blood_dsp_ui.frame.FrameGate
+    pub state_rev: blood_dsp_params.state.StateRev
+    pub rate: std.sync.Shared<std.sync.Atomic<u32>>
+    pub cab_worker: blood_dsp_core.rt_sync.AssetPipeWorker<blood_dsp_core.cabinet.CabinetBank>
+    pub cab_key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>
+    pub ui: Vec<blood_sustain.ui.BloodSustainUiState>
+    pub want_dialog: bool
+    pub has_custom_ir: bool
+    pub custom_ir_name: str
+    /// Raw custom WAV bytes saved so DAW state reload & sample-rate changes can rebuild the IR cleanly.
+    pub custom_ir_wav: Vec<u8>
+    /// Cached 64-point log-frequency magnitude curves (indices 0..3 built-in, 4 direct, 5 custom).
+    pub cab_curves: Vec<Vec<f32>>
+    pub curves_sr: u32
+}
+
+pub linear struct BloodSustainAudio {
+    pub store: Option<std.sync.Shared<blood_dsp_params.store.ParamStore>>
+    pub last_gen: u64
+    pub status: blood_dsp_core.rt_status.RtStatusWriter
+    pub rate: Option<std.sync.Shared<std.sync.Atomic<u32>>>
+    pub e: blood_sustain.engine.Engine
+    pub peak_in: f32
+    pub peak_out: f32
+}
+
+priv fn build_builtin_curves(sr: f64) -> Vec<Vec<f32>> {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let list = Vec.with_capacity<Vec<f32>>(6u64)
+    let m = 0u32
+    while m < 5u32 {
+        let bank = blood_sustain.cabs.build_builtin_bank(m, sr)
+        let curve = blood_sustain.cabs.compute_ir_curve_db(bank)
+        blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move bank)
+        list.push(move curve)
+        m = m + 1u32
+    }
+    // Slot 5: custom curve (defaults to flat 0 dB until a WAV IR is loaded)
+    list.push(Vec.filled<f32>(blood_sustain.cabs.CURVE_POINTS, 0.0f32))
+    list
+}
+
+pub fn create_pair() -> (BloodSustainShared, BloodSustainAudio) {
+    let store = blood_dsp_params.store.ParamStore.new(PARAM_COUNT.to_u64())
+    let cab_key = blood_dsp_core.cabinet.cabinet_bank_key()
+    let (cab_worker, cab_audio) = blood_dsp_core.rt_sync.asset_pipe_pair<blood_dsp_core.cabinet.CabinetBank>(
+        cab_key,
+        { => blood_dsp_core.cabinet.CabinetBank.empty() },
+        { cap, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(cap, move b) },
+    )
+    let e = blood_sustain.engine.Engine.new_with_pipe(move cab_audio, cab_key)
+    let i = 0u32
+    while i < PARAM_COUNT {
+        let spec = blood_sustain.params.spec_of(i)
+        store.set_normalized_from(i.to_u64(), blood_sustain.params.normalize(i, spec.default_plain).to_f32(), .StateRestore)
+        e.set_param(i, spec.default_plain)
+        i = i + 1u32
+    }
+    let st = std.sync.Shared.new(move store)
+    let (status, status_tx) = blood_dsp_core.rt_status.rt_status_pair()
+    let rate = std.sync.Shared.new(std.sync.Atomic.new(48000u32))
+
+    let sh = BloodSustainShared {
+        store: std.sync.Shared.share(st)
+        status: move status
+        gate: blood_dsp_ui.frame.FrameGate.new()
+        state_rev: blood_dsp_params.state.StateRev.new()
+        rate: std.sync.Shared.share(rate)
+        cab_worker: move cab_worker
+        cab_key
+        ui: Vec.new<blood_sustain.ui.BloodSustainUiState>()
+        want_dialog: false
+        has_custom_ir: false
+        custom_ir_name: ""
+        custom_ir_wav: Vec.new<u8>()
+        cab_curves: build_builtin_curves(48000.0)
+        curves_sr: 48000u32
+    }
+    let au = BloodSustainAudio {
+        store: .Some(move st)
+        last_gen: 0u64
+        status: move status_tx
+        rate: .Some(move rate)
+        e: move e
+        peak_in: 0.0f32
+        peak_out: 0.0f32
+    }
+    au.prepare(48000.0, 128u32)
+    (move sh, move au)
+}
+
+pub fn BloodSustainAudio.empty_sentinel() -> BloodSustainAudio {
+    BloodSustainAudio {
+        store: .None
+        last_gen: 0u64
+        status: blood_dsp_core.rt_status.RtStatusWriter.detached()
+        rate: .None
+        e: blood_sustain.engine.Engine.hollow()
+        peak_in: 0.0f32
+        peak_out: 0.0f32
+    }
+}
+
+pub fn BloodSustainShared.destroy(move s: BloodSustainShared) {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let BloodSustainShared {
+        store, status, gate: _, state_rev: _, rate, cab_worker, cab_key: _,
+        ui, want_dialog: _, has_custom_ir: _, custom_ir_name: _, custom_ir_wav,
+        cab_curves, curves_sr: _,
+    } = move s
+    store.release()
+    status.release()
+    rate.release()
+    cab_worker.destroy_off_rt(cap, { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) })
+    let _ = move ui
+    let _ = move custom_ir_wav
+    let _ = move cab_curves
+}
+
+pub fn BloodSustainAudio.destroy(move a: BloodSustainAudio) {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let BloodSustainAudio { store, last_gen: _, status, rate, e, peak_in: _, peak_out: _ } = move a
+    match move store { .Some(s) => s.release(), .None => {} }
+    match move rate { .Some(r) => r.release(), .None => {} }
+    status.release()
+    e.destroy_off_rt(cap)
+}
+
+// ============================================================================
+// Audio Lifecycle & RT Process
+// ============================================================================
+
+pub fn BloodSustainAudio.prepare(mut a: BloodSustainAudio, sample_rate: f64, _max_block: u32) {
+    a.e.prepare(sample_rate)
+    match a.rate {
+        .Some(r) => { std.sync.Shared.with(r, { x => x.store(std.f64.round(a.e.sr).to_u32(), std.sync.Ordering.Relaxed) }) }
+        .None => {}
+    }
+}
+
+pub fn BloodSustainAudio.reset(mut a: BloodSustainAudio) {
+    a.e.reset()
+    a.peak_in = 0.0f32
+    a.peak_out = 0.0f32
+}
+
+pub fn BloodSustainAudio.set_param(mut a: BloodSustainAudio, id: u32, plain: f64) {
+    a.e.set_param(id, plain)
+}
+
+/// Zero added block latency (oversampler filter phase & IR onset are kept distinct from fixed delay).
+pub fn BloodSustainAudio.latency_samples(_a: BloodSustainAudio) -> u32 {
+    blood_dsp_core.cabinet.CABINET_ALGORITHMIC_DELAY_SAMPLES
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn BloodSustainAudio.process_stereo(mut a: BloodSustainAudio, in_l: f32, in_r: f32) -> (f32, f32) {
+    let pi = std.f32.abs(in_l)
+    let pir = std.f32.abs(in_r)
+    let pin = if pi > pir { pi } else { pir }
+    if pin > a.peak_in { a.peak_in = pin }
+
+    let (yl, yr) = a.e.tick_rt(in_l, in_r)
+    let po = std.f32.abs(yl)
+    let por = std.f32.abs(yr)
+    let pout = if po > por { po } else { por }
+    if pout > a.peak_out { a.peak_out = pout }
+
+    if a.status.due(1u32) {
+        let tel = blood_sustain.ui.Telemetry {
+            in_peak: a.peak_in
+            out_peak: a.peak_out
+            clip_amt: a.e.da.drive_clip_peak
+            sag_amt: a.e.da.sag_comp_peak
+            sustain_swell: a.e.sustain.swell.to_f32()
+            sustain_locked: a.e.sustain.locked
+            sustain_midi: a.e.sustain.last_midi_note
+            gate_closed: a.e.gate_closed
+            active_cab: a.e.cab.active_idx
+            cab_onset: a.e.cab.active_onset()
+        }
+        a.status.publish(pack_telemetry(tel))
+        a.peak_in = 0.0f32
+        a.peak_out = 0.0f32
+        a.e.da.drive_clip_peak = 0.0f32
+        a.e.da.sag_comp_peak = 0.0f32
+    }
+    (yl, yr)
+}
+
+// ============================================================================
+// Parameters, State Persistence & Off-Thread Custom WAV IR Loading
+// ============================================================================
+
+pub fn BloodSustainShared.get_param_plain(s: BloodSustainShared, id: u32) -> Option<f64> {
+    if id >= PARAM_COUNT { return .None }
+    let norm = std.sync.Shared.with(s.store, { st => st.get_normalized(id.to_u64()) })
+    .Some(blood_sustain.params.denormalize(id, norm.to_f64()))
+}
+
+pub fn BloodSustainShared.set_param_plain(mut s: BloodSustainShared, id: u32, plain: f64, source: blood_dsp_params.store.ParamSource) -> bool {
+    if id >= PARAM_COUNT { return false }
+    let norm = blood_sustain.params.normalize(id, plain).to_f32()
+    std.sync.Shared.with(s.store, { st => st.set_normalized_from(id.to_u64(), norm, source) })
+    true
+}
+
+priv fn tag_params() -> [u8; 4] { blood_dsp_params.state.make_tag(80u8, 82u8, 77u8, 83u8) } // "PRMS"
+priv fn tag_meta() -> [u8; 4]   { blood_dsp_params.state.make_tag(77u8, 69u8, 84u8, 65u8) } // "META"
+priv fn tag_ir() -> [u8; 4]     { blood_dsp_params.state.make_tag(67u8, 65u8, 66u8, 73u8) } // "CABI"
+
+pub fn encode_state_payload(s: BloodSustainShared) -> Vec<u8> {
+    let w = blood_dsp_params.state.StateChunkWriter.new()
+    w.write_params_store(tag_params(), s.store, false)
+    // META: 1 byte preset index + custom IR name UTF-8 bytes
+    let meta = Vec.new<u8>()
+    let pidx = if s.ui.len() > 0u64 { s.ui[0].preset_idx.to_u8() } else { 0u8 }
+    meta.push(pidx)
+    let nb = std.bytes.of_str(s.custom_ir_name)
+    let k = 0u64
+    while k < nb.len() && k < 128u64 {
+        meta.push(nb[k])
+        k = k + 1u64
+    }
+    w.write_chunk(tag_meta(), meta.view_of())
+    if s.has_custom_ir && s.custom_ir_wav.len() > 0u64 && s.custom_ir_wav.len() <= 4194304u64 {
+        w.write_chunk(tag_ir(), s.custom_ir_wav.view_of())
+    }
+    w.finish_raw()
+}
+
+pub fn decode_state_payload(mut s: BloodSustainShared, bytes: [u8]) -> bool {
+    let r = match blood_dsp_params.state.StateChunkReader.from_raw(bytes) {
+        .Some(x) => move x
+        .None => return false
+    }
+    if !r.apply_params_chunk(tag_params(), s.store) { return false }
+    let restored_name = ""
+    match r.find_chunk(tag_meta()) {
+        .Some(meta) => {
+            if meta.len() >= 1u64 {
+                let idx = meta[0].to_u32()
+                if s.ui.len() == 0u64 { s.ui.push(blood_sustain.ui.BloodSustainUiState.new()) }
+                s.ui[0].preset_idx = if idx < blood_sustain.presets.PRESET_COUNT { idx } else { 0u32 }
+            }
+            if meta.len() > 1u64 {
+                let nb = Vec.with_capacity<u8>(meta.len() - 1u64)
+                let i = 1u64
+                while i < meta.len() { nb.push(meta[i]); i = i + 1u64 }
+                restored_name = std.text.from_utf8(nb) ?? ""
+            }
+        }
+        .None => {}
+    }
+    match r.find_chunk(tag_ir()) {
+        .Some(ir_wav) => {
+            let _ = s.load_custom_wav_internal(restored_name, ir_wav, false)
+        }
+        .None => {}
+    }
+    s.gate.touch()
+    true
+}
+
+priv fn BloodSustainShared.drain_cab_reaper(mut s: BloodSustainShared) {
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    let _ = s.cab_worker.drain_reaper(
+        s.cab_key,
+        cap,
+        { => blood_dsp_core.cabinet.CabinetBank.empty() },
+        { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+    )
+}
+
+priv fn BloodSustainShared.load_custom_wav_internal(
+    mut s: BloodSustainShared,
+    name: str,
+    bytes: [u8],
+    select_custom: bool,
+) -> bool {
+    s.drain_cab_reaper()
+    let sr = std.sync.Shared.with(s.rate, { x => x.load(std.sync.Ordering.Relaxed) }).to_f64()
+    let cap = blood_dsp_core.rt_sync.reaper_cap_non_rt()
+    match blood_dsp_core.cabinet.CabinetBank.from_wav_bytes(bytes, sr, true) {
+        .None => false
+        .Some(bank) => {
+            let curve = blood_sustain.cabs.compute_ir_curve_db(bank)
+            let ok = s.cab_worker.publish(
+                s.cab_key,
+                cap,
+                move bank,
+                { c, move b => blood_dsp_core.cabinet.reclaim_cabinet_bank(c, move b) },
+            )
+            if !ok { return false }
+            s.has_custom_ir = true
+            s.custom_ir_name = if name.len() > 0u64 { name.clone() } else { "custom-ir.wav" }
+            s.custom_ir_wav = Vec.with_capacity<u8>(bytes.len())
+            let i = 0u64
+            while i < bytes.len() { s.custom_ir_wav.push(bytes[i]); i = i + 1u64 }
+            if s.cab_curves.len() > 5u64 {
+                s.cab_curves[5] = move curve
+            }
+            if select_custom {
+                let _ = s.set_param_plain(
+                    blood_sustain.params.PARAM_CAB_MODEL,
+                    blood_sustain.params.CAB_CUSTOM_WAV.to_f64(),
+                    .PluginUi,
+                )
+            }
+            s.gate.touch()
+            true
+        }
+    }
+}
+
+/// Called by the host on drag-and-drop or file dialog selection of a `.wav` cabinet IR.
+pub fn BloodSustainShared.gui_file(mut s: BloodSustainShared, name: str, bytes: [u8]) -> bool {
+    s.load_custom_wav_internal(name, bytes, true)
+}
+
+pub fn BloodSustainShared.gui_take_file_request(mut s: BloodSustainShared) -> bool {
+    let want = s.want_dialog
+    s.want_dialog = false
+    want
+}
+
+// ============================================================================
+// Editor Glue
+// ============================================================================
+
+pub fn BloodSustainShared.gui_build_canvas(mut s: BloodSustainShared) -> bool {
+    if s.ui.len() == 0u64 { s.ui.push(blood_sustain.ui.BloodSustainUiState.new()) }
+    s.drain_cab_reaper()
+
+    let dt = blood_dsp_core.rt_status.FRAME_SEC
+    let st = s.status.poll(dt)
+    let running = s.status.running()
+    let sr_now = std.sync.Shared.with(s.rate, { x => x.load(std.sync.Ordering.Relaxed) })
+    if sr_now >= 8000u32 && sr_now != s.curves_sr {
+        s.curves_sr = sr_now
+        let fresh = build_builtin_curves(sr_now.to_f64())
+        let k = 0u64
+        while k < 5u64 && k < s.cab_curves.len() {
+            s.cab_curves[k] = fresh[k].clone()
+            k = k + 1u64
+        }
+        if s.has_custom_ir && s.custom_ir_wav.len() > 0u64 {
+            let wav_copy = s.custom_ir_wav.clone()
+            let _ = s.load_custom_wav_internal(s.custom_ir_name.clone(), wav_copy.view_of(), false)
+        }
+    }
+
+    s.gate.watch(st)
+    s.gate.watch_bool(running)
+    s.gate.watch_store(s.store)
+    if s.gate.can_rest(dt) { return false }
+
+    let tel = unpack_telemetry(st)
+    let cab_norm = std.sync.Shared.with(s.store, { p => p.get_normalized(blood_sustain.params.PARAM_CAB_MODEL.to_u64()) })
+    let cab_idx = std.f64.round(blood_sustain.params.denormalize(blood_sustain.params.PARAM_CAB_MODEL, cab_norm.to_f64())).to_u64()
+    let curve_idx = if cab_idx == 5u64 && s.has_custom_ir {
+        5u64
+    } else if cab_idx < 5u64 {
+        cab_idx
+    } else {
+        0u64
+    }
+    let _ = s.ui[0].build_canvas(
+        s.store,
+        tel,
+        s.cab_curves[curve_idx].view_of(),
+        s.custom_ir_name,
+        s.has_custom_ir,
+    )
+    let active_anim = running || s.ui[0].smooth_out > 0.004f32 || s.ui[0].smooth_in > 0.004f32 || s.ui[0].smooth_swell > 0.004f32
+    s.gate.animate(active_anim)
+    s.gate.finish(s.ui[0].canvas)
+}
+
+pub fn BloodSustainShared.gui_pointer(mut s: BloodSustainShared, kind: u32, x: f32, y: f32, delta: f32, modifiers: u32) {
+    if s.ui.len() == 0u64 { let _ = s.gui_build_canvas() }
+    let act = s.ui[0].handle_pointer(s.store, kind, x, y, delta, modifiers)
+    if act == blood_sustain.ui.ACT_LOAD_IR { s.want_dialog = true }
+    if act == blood_sustain.ui.ACT_PRESET_CHANGED { s.state_rev.bump() }
+    s.gate.touch()
+}
+
+pub fn BloodSustainShared.gui_key(mut s: BloodSustainShared, kind: u32, codepoint: u32, modifiers: u32) -> bool {
+    if s.ui.len() == 0u64 { let _ = s.gui_build_canvas() }
+    let (used, act) = s.ui[0].handle_key(s.store, kind, codepoint, modifiers)
+    if act == blood_sustain.ui.ACT_PRESET_CHANGED { s.state_rev.bump() }
+    if used { s.gate.touch() }
+    used
+}
