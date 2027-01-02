@@ -1,0 +1,844 @@
+namespace blood_dsp_core.metering_tests
+
+priv const TAU: f64 = 6.283185307179586476925286766559
+priv const SQRT2: f64 = 1.414213562373095048801688724210
+priv const SR: f64 = 48000.0
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn near_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+priv fn db_to_lin(db: f64) -> f64 {
+    blood_dsp_core.math.db_to_lin_f64(db)
+}
+
+priv fn peak_band_idx(bands: [f32]) -> u64 {
+    let best = 0u64
+    let best_v = -999.0f32
+    let i = 0u64
+    while i < bands.len() {
+        if bands[i] > best_v {
+            best_v = bands[i]
+            best = i
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+@overflow(wrap)
+priv fn next_rand_f64(mut state: u64) -> f64 {
+    // Deterministic xorshift64* in [-1.0, +1.0]
+    let x = state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    let r = (x * 2685821657736338717u64) >> 40u64
+    (r.to_f64() / 16777216.0) * 2.0 - 1.0
+}
+
+// ============================================================================
+// 1. LoudnessMeter — BS.1770-4 / EBU R128 Calibration, Gating & LRA
+// ============================================================================
+
+test "metering_loudness_bs1770_calibration_mono_and_stereo" {
+    let rates: [f64; 3] = [44100.0, 48000.0, 96000.0]
+    let ri = 0u64
+    while ri < 3u64 {
+        let sr = rates[ri]
+        let n_frames = (sr * 3.5).to_u64()
+
+        // 1a. Mono 997 Hz sine at -23.0 dBFS RMS (peak = sqrt(2) * 10^(-23/20)) -> -23.0 LUFS
+        let m_mono = blood_dsp_core.metering.LoudnessMeter.new(sr)
+        let peak_m23_rms = SQRT2 * db_to_lin(-23.0)
+        let i = 0u64
+        while i < n_frames {
+            let x = peak_m23_rms * std.f64.sin(TAU * 997.0 * i.to_f64() / sr)
+            m_mono.process_mono(x)
+            i = i + 1u64
+        }
+        assert near(m_mono.momentary_lufs(), -23.0, 0.15)
+        assert near(m_mono.short_term_lufs(), -23.0, 0.15)
+        assert near(m_mono.integrated_lufs(), -23.0, 0.15)
+        assert near(m_mono.max_momentary_lufs(), -23.0, 0.15)
+        assert near(m_mono.max_short_term_lufs(), -23.0, 0.15)
+
+        // 1b. Stereo equal channels at -26.0103 dBFS RMS each (peak = 10^(-23/20)) -> -23.0 LUFS
+        let m_st23 = blood_dsp_core.metering.LoudnessMeter.new(sr)
+        let peak_st_m23 = db_to_lin(-23.0)
+        i = 0u64
+        while i < n_frames {
+            let x = peak_st_m23 * std.f64.sin(TAU * 997.0 * i.to_f64() / sr)
+            m_st23.process_stereo(x, x)
+            i = i + 1u64
+        }
+        assert near(m_st23.momentary_lufs(), -23.0, 0.15)
+        assert near(m_st23.short_term_lufs(), -23.0, 0.15)
+        assert near(m_st23.integrated_lufs(), -23.0, 0.15)
+
+        // 1c. Stereo equal channels at -23.0 dBFS RMS each (BS.1770-4 Table 1) -> -20.0 LUFS
+        let m_st20 = blood_dsp_core.metering.LoudnessMeter.new(sr)
+        i = 0u64
+        while i < n_frames {
+            let x = peak_m23_rms * std.f64.sin(TAU * 997.0 * i.to_f64() / sr)
+            m_st20.process_stereo(x, x)
+            i = i + 1u64
+        }
+        assert near(m_st20.momentary_lufs(), -20.0, 0.15)
+        assert near(m_st20.short_term_lufs(), -20.0, 0.15)
+        assert near(m_st20.integrated_lufs(), -20.0, 0.15)
+
+        ri = ri + 1u64
+    }
+}
+
+test "metering_loudness_absolute_and_relative_gating" {
+    let m = blood_dsp_core.metering.LoudnessMeter.new(SR)
+
+    // 1. Silence stays at LUFS_FLOOR with 0 gated blocks.
+    let i = 0u64
+    while i < 96000u64 {
+        m.process_stereo(0.0, 0.0)
+        i = i + 1u64
+    }
+    assert m.integrated_lufs() == blood_dsp_core.metering.LUFS_FLOOR
+    assert m.momentary_lufs() == blood_dsp_core.metering.LUFS_FLOOR
+    assert m.gated_block_count() == 0u64
+    assert m.lra_lu() == 0.0
+
+    // 2. Sub-gate signal (-75 dBFS RMS mono -> -75 LUFS < -70 LUFS) is ignored by absolute gate.
+    m.reset()
+    let amp_sub = SQRT2 * db_to_lin(-75.0)
+    i = 0u64
+    while i < 96000u64 {
+        let x = amp_sub * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m.process_mono(x)
+        i = i + 1u64
+    }
+    assert m.gated_block_count() == 0u64
+    assert m.integrated_lufs() == blood_dsp_core.metering.LUFS_FLOOR
+
+    // 3. -23 LUFS passage (3 s) followed by silence (1 s, then +4 s more):
+    //    After 1 s of silence the 3 trailing 400 ms fade-out transition blocks have passed
+    //    (analytical BS.1770-4 = -23.0 + 10*log10(28.5/30) = -23.223 LUFS), and adding
+    //    4 more seconds of silence leaves Integrated LUFS bit-identical (absolute -70 LUFS gate!).
+    m.reset()
+    let amp_23 = db_to_lin(-23.0)
+    i = 0u64
+    while i < 144000u64 {
+        let x = amp_23 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m.process_stereo(x, x)
+        i = i + 1u64
+    }
+    let i_after_tone = m.integrated_lufs()
+    assert near(i_after_tone, -23.0, 0.15)
+    i = 0u64
+    while i < 48000u64 {
+        m.process_stereo(0.0, 0.0)
+        i = i + 1u64
+    }
+    let i_after_1s_sil = m.integrated_lufs()
+    let blk_after_1s_sil = m.gated_block_count()
+    let want_with_tail = -23.0 + 10.0 * std.f64.log10(28.5 / 30.0)
+    assert near(i_after_1s_sil, want_with_tail, 0.10)
+    i = 0u64
+    while i < 192000u64 {
+        m.process_stereo(0.0, 0.0)
+        i = i + 1u64
+    }
+    assert m.integrated_lufs() == i_after_1s_sil
+    assert m.gated_block_count() == blk_after_1s_sil
+    assert m.momentary_lufs() == blood_dsp_core.metering.LUFS_FLOOR
+    assert near(m.max_momentary_lufs(), -23.0, 0.15)
+
+    // 4. Relative -10 LU gate: 3 s loud (-14 LUFS) + 3 s quiet (-30 LUFS, 16 LU quieter).
+    //    Ungated mean is ~-16.9 LUFS, so relative gate = -26.9 LUFS; the -30 LUFS blocks
+    //    must be rejected so Integrated LUFS stays near -14.0 LUFS!
+    m.reset()
+    let amp_14 = db_to_lin(-14.0)
+    let amp_30 = db_to_lin(-30.0)
+    i = 0u64
+    while i < 144000u64 {
+        let x = amp_14 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m.process_stereo(x, x)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 144000u64 {
+        let x = amp_30 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m.process_stereo(x, x)
+        i = i + 1u64
+    }
+    assert near(m.integrated_lufs(), -14.0, 0.30)
+}
+
+test "metering_loudness_lra_steady_vs_dynamic" {
+    // Steady 997 Hz sine for 6 seconds -> LRA near 0 LU.
+    let m_steady = blood_dsp_core.metering.LoudnessMeter.new(SR)
+    let amp_23 = db_to_lin(-23.0)
+    let i = 0u64
+    while i < 288000u64 {
+        let x = amp_23 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m_steady.process_stereo(x, x)
+        i = i + 1u64
+    }
+    assert m_steady.lra_lu() < 0.2
+
+    // Dynamic program: 5 s at -16 LUFS followed by 5 s at -28 LUFS (12 LU dynamic spread).
+    // Both levels survive the -20 LU relative LRA gate -> LRA should measure ~12 LU!
+    let m_dyn = blood_dsp_core.metering.LoudnessMeter.new(SR)
+    let amp_16 = db_to_lin(-16.0)
+    let amp_28 = db_to_lin(-28.0)
+    i = 0u64
+    while i < 240000u64 {
+        let x = amp_16 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m_dyn.process_stereo(x, x)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 240000u64 {
+        let x = amp_28 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m_dyn.process_stereo(x, x)
+        i = i + 1u64
+    }
+    let lra = m_dyn.lra_lu()
+    assert lra > 9.0 && lra < 13.0
+
+    // LRA relative -20 LU gate: 5 s at -16 LUFS + 5 s at -42 LUFS (26 LU quieter, below -20 LU gate).
+    // Ungated mean of the 3 s blocks is ~-19 LUFS, so the -20 LU relative gate (~-39 LUFS) rejects
+    // all 21 pure -42 LUFS blocks (leaving only the 21 loud blocks + 29 sliding transition blocks,
+    // analytical 10th pct = -16 + 10*log10(5/30) = -23.78 LUFS -> LRA ~ 7.78 LU, NOT 26.0 LU!).
+    // Adding 4 more seconds of -42 LUFS leaves LRA bit-identical because -42 LUFS stays below gate.
+    let m_lra_gate = blood_dsp_core.metering.LoudnessMeter.new(SR)
+    let amp_42 = db_to_lin(-42.0)
+    i = 0u64
+    while i < 240000u64 {
+        let x = amp_16 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m_lra_gate.process_stereo(x, x)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 240000u64 {
+        let x = amp_42 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m_lra_gate.process_stereo(x, x)
+        i = i + 1u64
+    }
+    let lra_before_more = m_lra_gate.lra_lu()
+    assert near(lra_before_more, 7.78, 0.5)
+    i = 0u64
+    while i < 192000u64 {
+        let x = amp_42 * std.f64.sin(TAU * 997.0 * i.to_f64() / SR)
+        m_lra_gate.process_stereo(x, x)
+        i = i + 1u64
+    }
+    assert m_lra_gate.lra_lu() == lra_before_more
+}
+
+// ============================================================================
+// 2. TruePeakMeter — 4x Oversampled Inter-Sample Peak, Hold & Falloff
+// ============================================================================
+
+test "metering_true_peak_intersample_detection_and_falloff" {
+    let tp = blood_dsp_core.metering.TruePeakMeter.new(SR)
+
+    // 1. Classic Fs/4 45-deg cosine [0.7071, 0.7071, -0.7071, -0.7071]:
+    //    Sample peak = -3.01 dBFS, steady-state true peak = 0.00 dBTP (+3.01 dB overshoot!).
+    //    Warm up the 12-tap FIR first so the measurement reflects steady-state Fs/4 reconstruction
+    //    rather than the band-unlimited abrupt start edge.
+    let pat_half: [f64; 4] = [0.7071067811865476, 0.7071067811865476, -0.7071067811865476, -0.7071067811865476]
+    let i = 0u64
+    while i < 24u64 {
+        tp.process_stereo(pat_half[i & 3u64], 0.0)
+        i = i + 1u64
+    }
+    tp.reset_hold()
+    while i < 88u64 {
+        tp.process_stereo(pat_half[i & 3u64], 0.0)
+        i = i + 1u64
+    }
+    assert near(tp.max_sample_peak_l_dbfs(), -3.0103, 0.02)
+    assert near(tp.max_l_dbtp(), 0.0, 0.05)
+    assert (tp.max_l_dbtp() - tp.max_sample_peak_l_dbfs()) > 2.5
+    assert tp.max_r_dbtp() == blood_dsp_core.metering.TRUE_PEAK_FLOOR_DB
+    assert near(tp.max_dbtp(), tp.max_l_dbtp(), 1.0e-12)
+
+    // 2. Full-scale [1, 1, -1, -1]: sample peak = 0.0 dBFS, steady-state true peak = +3.01 dBTP (> +2.5 dBTP).
+    tp.reset()
+    let pat_fs: [f64; 4] = [1.0, 1.0, -1.0, -1.0]
+    i = 0u64
+    while i < 24u64 {
+        let v = pat_fs[i & 3u64]
+        tp.process_stereo(v, v)
+        i = i + 1u64
+    }
+    tp.reset_hold()
+    while i < 88u64 {
+        let v = pat_fs[i & 3u64]
+        tp.process_stereo(v, v)
+        i = i + 1u64
+    }
+    assert near(tp.max_sample_peak_dbfs(), 0.0, 0.01)
+    assert near(tp.max_dbtp(), 3.0135, 0.05)
+    assert tp.max_dbtp() > 2.5
+
+    // 3. Configurable falloff (20 dB/s): 0.5 s of silence drops instantaneous peak by ~10 dB
+    //    while held max_dbtp remains unchanged until reset_hold().
+    tp.reset()
+    tp.set_falloff_db_per_sec(20.0)
+    // Smooth cosine ramp up to DC 1.0 (L) and 0.5 (R) avoids step-edge sinc overshoot
+    i = 0u64
+    while i < 48u64 {
+        let env = 0.5 - 0.5 * std.f64.cos(3.14159265358979323846 * i.to_f64() / 47.0)
+        tp.process_stereo(env, 0.5 * env)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 24u64 {
+        tp.process_stereo(1.0, 0.5)
+        i = i + 1u64
+    }
+    assert near(tp.peak_l_dbtp(), 0.0, 0.02)
+    assert near(tp.peak_r_dbtp(), -6.0206, 0.02)
+    // Smooth cosine ramp down (no step-edge sinc overshoot) then 0.5 s silence (24000 samples)
+    i = 0u64
+    while i < 48u64 {
+        let env = 0.5 + 0.5 * std.f64.cos(3.14159265358979323846 * i.to_f64() / 47.0)
+        tp.process_stereo(env, 0.5 * env)
+        i = i + 1u64
+    }
+    let peak_before_sil = tp.peak_l_dbtp()
+    i = 0u64
+    while i < 24000u64 {
+        tp.process_stereo(0.0, 0.0)
+        i = i + 1u64
+    }
+    // 0.5 s * 20 dB/s = exact 10.0 dB falloff while held max_l/r_dbtp stay pinned at 0 / -6 dBTP
+    assert near(tp.peak_l_dbtp() - peak_before_sil, -10.0, 0.05)
+    assert near(tp.max_l_dbtp(), 0.0, 0.02)
+    assert near(tp.max_r_dbtp(), -6.0206, 0.02)
+
+    // reset_hold() clears max_* while preserving current decayed peak_*
+    let decayed_before = tp.peak_l_dbtp()
+    tp.reset_hold()
+    assert tp.max_dbtp() == blood_dsp_core.metering.TRUE_PEAK_FLOOR_DB
+    assert near(tp.peak_l_dbtp(), decayed_before, 1.0e-12)
+}
+
+// ============================================================================
+// 3. CorrelationMeter & StereoField — Phase, Balance, Width & Vectorscope
+// ============================================================================
+
+test "metering_correlation_balance_width_and_scope" {
+    let cm = blood_dsp_core.metering.CorrelationMeter.new(SR)
+    cm.set_time_constant_ms(100.0)
+
+    // 1. Identical L == R -> correlation = +1.0, balance = 0.0, width = 0.0
+    let i = 0u64
+    while i < 48000u64 {
+        let s = 0.5 * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)
+        cm.process_stereo(s, s)
+        i = i + 1u64
+    }
+    assert near(cm.correlation(), 1.0, 0.005)
+    assert near(cm.balance(), 0.0, 0.005)
+    assert near(cm.width(), 0.0, 0.005)
+    let sf_mono = cm.stereo_field()
+    assert near(sf_mono.correlation, 1.0, 0.005)
+    assert near(sf_mono.rms_l, sf_mono.rms_r, 0.005)
+    assert sf_mono.rms_side < 1.0e-6
+
+    // 2. Inverted L == -R -> correlation = -1.0, balance = 0.0, width = 1.0
+    cm.reset()
+    i = 0u64
+    while i < 48000u64 {
+        let s = 0.5 * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)
+        cm.process_stereo(s, -s)
+        i = i + 1u64
+    }
+    assert near(cm.correlation(), -1.0, 0.005)
+    assert near(cm.balance(), 0.0, 0.005)
+    assert near(cm.width(), 1.0, 0.005)
+    let sf_inv = cm.stereo_field()
+    assert sf_inv.rms_mid < 1.0e-6 && sf_inv.rms_side > 0.4
+
+    // 3. Orthogonal sin / cos -> correlation ~ 0.0, balance ~ 0.0, width ~ 0.5
+    cm.reset()
+    i = 0u64
+    while i < 48000u64 {
+        let ph = TAU * 440.0 * i.to_f64() / SR
+        cm.process_stereo(0.5 * std.f64.sin(ph), 0.5 * std.f64.cos(ph))
+        i = i + 1u64
+    }
+    assert near(cm.correlation(), 0.0, 0.02)
+    assert near(cm.balance(), 0.0, 0.02)
+    assert near(cm.width(), 0.5, 0.02)
+
+    // 4. Uncorrelated noise -> correlation near 0.0
+    cm.reset()
+    cm.set_time_constant_ms(300.0)
+    let rng_l = 0x1234_5678_9ABC_DEF1u64
+    let rng_r = 0xFEDC_BA98_7654_3211u64
+    i = 0u64
+    while i < 96000u64 {
+        let nl = next_rand_f64(mut rng_l)
+        let nr = next_rand_f64(mut rng_r)
+        cm.process_stereo(nl, nr)
+        i = i + 1u64
+    }
+    assert std.f64.abs(cm.correlation()) < 0.1
+    assert near(cm.balance(), 0.0, 0.08)
+    assert near(cm.width(), 0.5, 0.08)
+
+    // 5. L-only -> balance = -1.0; R-only -> balance = +1.0
+    cm.reset()
+    i = 0u64
+    while i < 24000u64 {
+        let s = 0.5 * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)
+        cm.process_stereo(s, 0.0)
+        i = i + 1u64
+    }
+    assert near(cm.balance(), -1.0, 0.005)
+    assert cm.correlation() == 0.0
+
+    cm.reset()
+    i = 0u64
+    while i < 24000u64 {
+        let s = 0.5 * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)
+        cm.process_stereo(0.0, s)
+        i = i + 1u64
+    }
+    assert near(cm.balance(), 1.0, 0.005)
+    assert cm.correlation() == 0.0
+
+    // 6. Fixed-size decimated vectorscope ring wrap-around & chronological copy_scope
+    let sc = blood_dsp_core.metering.CorrelationMeter.with_scope(SR, 8u64, 2u64)
+    // Feed 24 samples -> 12 decimated writes (samples 1,3,5,...,23), ring keeps last 8 (9,11,...,23)
+    i = 0u64
+    while i < 24u64 {
+        sc.process_stereo(i.to_f64(), -(i.to_f64()))
+        i = i + 1u64
+    }
+    assert sc.scope_len() == 8u64
+    let out_l = Vec.filled<f32>(8u64, 0.0f32)
+    let out_r = Vec.filled<f32>(8u64, 0.0f32)
+    let ol = out_l.view_of_mut()
+    let or_ = out_r.view_of_mut()
+    let copied = sc.copy_scope(mut ol, mut or_)
+    assert copied == 8u64
+    let k = 0u64
+    while k < 8u64 {
+        let expected = (9u64 + 2u64 * k).to_f32()
+        assert near_f32(out_l[k], expected, 1.0e-5f32)
+        assert near_f32(out_r[k], -expected, 1.0e-5f32)
+        k = k + 1u64
+    }
+}
+
+// ============================================================================
+// 4. SpectrumAnalyzer — Sine Accuracy, Tilt, Peak Hold & u8 rt_blob Roundtrip
+// ============================================================================
+
+priv fn run_sine_into_analyzer(
+    mut a: blood_dsp_core.metering.SpectrumAnalyzer,
+    freq_hz: f64,
+    amp: f64,
+    total_samples: u64,
+) {
+    let i = 0u64
+    while i < total_samples {
+        let s = (amp * std.f64.sin(TAU * freq_hz * i.to_f64() / a.sample_rate)).to_f32()
+        a.feed(s)
+        let _ = a.compute()
+        i = i + 1u64
+    }
+}
+
+test "metering_spectrum_analyzer_sine_peaks_tilt_and_u8_pack" {
+    // 1. Test Hann and Blackman-Harris windows on 1 kHz and 4 kHz full-scale sines -> 0 dB +/- 1.5 dB
+    let wins: [blood_dsp_core.metering.SpectrumWindow; 2] = [.Hann, .BlackmanHarris]
+    let wi = 0u64
+    while wi < 2u64 {
+        let a = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 4096u64, 128u64, 20.0, 20000.0)
+        a.set_window(wins[wi])
+        a.set_tilt_db_per_oct(0.0)
+        a.set_ballistics(10.0, 200.0)
+
+        // 1 kHz full-scale sine
+        run_sine_into_analyzer(mut a, 1000.0, 1.0, 24000u64)
+        let b1 = a.bands_db()
+        let p1 = peak_band_idx(b1)
+        let f1 = a.band_hz(p1)
+        assert std.f64.abs(std.f64.log2(f1 / 1000.0)) < 0.08
+        assert near_f32(b1[p1], 0.0f32, 1.5f32)
+        assert near_f32(a.band_db(p1), b1[p1], 1.0e-6f32)
+
+        // 4 kHz full-scale sine
+        a.reset()
+        run_sine_into_analyzer(mut a, 4000.0, 1.0, 24000u64)
+        let b4 = a.bands_db()
+        let p4 = peak_band_idx(b4)
+        let f4 = a.band_hz(p4)
+        assert std.f64.abs(std.f64.log2(f4 / 4000.0)) < 0.08
+        assert near_f32(b4[p4], 0.0f32, 1.5f32)
+
+        wi = wi + 1u64
+    }
+
+    // 2. Spectral tilt: 4.5 dB/oct anchored at 1 kHz shifts 2 kHz vs 1 kHz by exact +4.5 dB!
+    let a_flat = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 4096u64, 128u64, 20.0, 20000.0)
+    a_flat.set_tilt_db_per_oct(0.0)
+    a_flat.set_ballistics(5.0, 200.0)
+    run_sine_into_analyzer(mut a_flat, 1000.0, 1.0, 24000u64)
+    let p_1k_flat = peak_band_idx(a_flat.bands_db())
+    let v_1k_flat = a_flat.band_db(p_1k_flat)
+
+    a_flat.reset()
+    run_sine_into_analyzer(mut a_flat, 2000.0, 1.0, 24000u64)
+    let p_2k_flat = peak_band_idx(a_flat.bands_db())
+    let v_2k_flat = a_flat.band_db(p_2k_flat)
+
+    let a_tilt = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 4096u64, 128u64, 20.0, 20000.0)
+    a_tilt.set_tilt_db_per_oct(4.5)
+    a_tilt.set_ballistics(5.0, 200.0)
+    run_sine_into_analyzer(mut a_tilt, 1000.0, 1.0, 24000u64)
+    let v_1k_tilt = a_tilt.band_db(p_1k_flat)
+
+    a_tilt.reset()
+    run_sine_into_analyzer(mut a_tilt, 2000.0, 1.0, 24000u64)
+    let v_2k_tilt = a_tilt.band_db(p_2k_flat)
+
+    // Compare at the exact same bands: shift at 2 kHz minus shift at 1 kHz == 4.5 * log2(f2/f1)
+    let expected_shift = 4.5 * std.f64.log2(a_tilt.band_hz(p_2k_flat) / a_tilt.band_hz(p_1k_flat))
+    let got_shift = ((v_2k_tilt - v_2k_flat) - (v_1k_tilt - v_1k_flat)).to_f64()
+    assert near(got_shift, expected_shift, 0.05)
+    assert near((v_2k_tilt - v_1k_tilt).to_f64(), 4.5, 0.35)
+
+    // 3. Peak-hold line holds during hold_ms and decays afterwards while bands drop faster.
+    let a_pk = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 2048u64, 64u64, 20.0, 20000.0)
+    a_pk.set_ballistics(5.0, 50.0)
+    a_pk.set_peak_hold(500.0, 20.0)
+    run_sine_into_analyzer(mut a_pk, 1000.0, 1.0, 16000u64)
+    let pk_idx = peak_band_idx(a_pk.bands_db())
+    let pk_high = a_pk.peak_db(pk_idx)
+    assert near_f32(pk_high, 0.0f32, 1.5f32)
+
+    // Feed 0.3 s of silence (< 500 ms hold): band drops significantly, peak still holds!
+    let i = 0u64
+    while i < 14400u64 {
+        a_pk.feed(0.0f32)
+        let _ = a_pk.compute()
+        i = i + 1u64
+    }
+    assert a_pk.band_db(pk_idx) < pk_high - 15.0f32
+    assert near_f32(a_pk.peak_db(pk_idx), pk_high, 0.5f32)
+
+    // Feed 0.6 s more silence (past 500 ms hold): peak now decays!
+    i = 0u64
+    while i < 28800u64 {
+        a_pk.feed(0.0f32)
+        let _ = a_pk.compute()
+        i = i + 1u64
+    }
+    assert a_pk.peak_db(pk_idx) < pk_high - 5.0f32
+
+    // 4. Compact 1-byte/band pack_bands_u8 / unpack_bands_u8 roundtrip within 0.5 dB.
+    let a_pack = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 2048u64, 128u64, 20.0, 20000.0)
+    a_pack.set_ballistics(5.0, 200.0)
+    run_sine_into_analyzer(mut a_pack, 1000.0, 0.5, 16000u64)
+    let packed = Vec.new<u8>()
+    a_pack.pack_bands_u8(mut packed, -120.0f32, 6.0f32)
+    assert packed.len() == 128u64
+
+    let unpacked = Vec.filled<f32>(128u64, 0.0f32)
+    let dst = unpacked.view_of_mut()
+    let n_unp = blood_dsp_core.metering.unpack_bands_u8(packed.view_of(), mut dst, -120.0f32, 6.0f32)
+    assert n_unp == 128u64
+
+    let orig = a_pack.bands_db()
+    i = 0u64
+    while i < 128u64 {
+        assert near_f32(unpacked[i], orig[i], 0.5f32)
+        i = i + 1u64
+    }
+
+    // Verify zero-alloc slice pack matches Vec pack byte-for-byte.
+    let slice_buf = Vec.filled<u8>(128u64, 0u8)
+    let sb = slice_buf.view_of_mut()
+    assert a_pack.pack_bands_u8_into(mut sb, -120.0f32, 6.0f32) == 128u64
+    i = 0u64
+    while i < 128u64 {
+        assert slice_buf[i] == packed[i]
+        i = i + 1u64
+    }
+
+    // 5. Verify boundary FFT sizes (512 & 8192) and band counts (32 & 512).
+    let a_small = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 512u64, 32u64, 20.0, 20000.0)
+    a_small.set_ballistics(5.0, 200.0)
+    run_sine_into_analyzer(mut a_small, 2000.0, 1.0, 8192u64)
+    assert a_small.bands_db().len() == 32u64
+    let ps = peak_band_idx(a_small.bands_db())
+    assert std.f64.abs(std.f64.log2(a_small.band_hz(ps) / 2000.0)) < 0.25
+    assert near_f32(a_small.band_db(ps), 0.0f32, 1.5f32)
+
+    let a_large = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 8192u64, 512u64, 20.0, 20000.0)
+    a_large.set_ballistics(5.0, 200.0)
+    run_sine_into_analyzer(mut a_large, 1000.0, 1.0, 24576u64)
+    assert a_large.bands_db().len() == 512u64
+    let pl = peak_band_idx(a_large.bands_db())
+    assert std.f64.abs(std.f64.log2(a_large.band_hz(pl) / 1000.0)) < 0.04
+    assert near_f32(a_large.band_db(pl), 0.0f32, 1.5f32)
+}
+
+// ============================================================================
+// 5. OnsetDetector — Impulse/Drum Detection, Holdoff, Steady-Sine & Silence
+// ============================================================================
+
+test "metering_onset_detector_impulses_drums_holdoff_and_rejection" {
+    let modes: [blood_dsp_core.metering.OnsetMode; 3] = [.SpectralFlux, .HighFreqContent, .Combined]
+    let hit_offsets: [u64; 4] = [9600u64, 24000u64, 38400u64, 52800u64] // 0.2s, 0.5s, 0.8s, 1.1s
+    let total = 67200u64 // 1.4 s
+
+    // 1. Synthetic percussive drum train detected reliably across all 3 modes & both FFT sizes.
+    let mi = 0u64
+    while mi < 3u64 {
+        let det = blood_dsp_core.metering.OnsetDetector.with_config(SR, 512u64, 128u64, modes[mi])
+        let rng = 0xCAFE_BABE_1234_5679u64
+        let detected = Vec.new<u64>()
+        let i = 0u64
+        while i < total {
+            let s = 0.0
+            let h = 0u64
+            while h < 4u64 {
+                let off = hit_offsets[h]
+                if i >= off && i < off + 2400u64 {
+                    let dt = (i - off).to_f64() / SR
+                    let env = std.f64.exp(-dt / 0.012)
+                    let click = next_rand_f64(mut rng) * 0.7 + std.f64.sin(TAU * 180.0 * dt) * 0.3
+                    s = s + env * click
+                }
+                h = h + 1u64
+            }
+            if det.process_sample(s.to_f32()) {
+                assert det.last_strength() > 0.0f32
+                detected.push(i)
+            }
+            i = i + 1u64
+        }
+        assert detected.len() == 4u64
+        let h = 0u64
+        while h < 4u64 {
+            // Causal STFT detection within 0..+15 ms (720 samples) of hit onset
+            assert detected[h] >= hit_offsets[h]
+            assert detected[h] <= hit_offsets[h] + 720u64
+            h = h + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    // 2. Unit impulse train with 1024/256 STFT config.
+    let det1024 = blood_dsp_core.metering.OnsetDetector.with_config(SR, 1024u64, 256u64, .Combined)
+    assert det1024.fft_size() == 1024u64
+    assert det1024.hop_size() == 256u64
+    let imp_hits = Vec.new<u64>()
+    let i = 0u64
+    while i < total {
+        let s = 0.0f32
+        let h = 0u64
+        while h < 4u64 {
+            if i == hit_offsets[h] { s = 1.0f32 }
+            h = h + 1u64
+        }
+        if det1024.process_sample(s) {
+            imp_hits.push(i)
+        }
+        i = i + 1u64
+    }
+    assert imp_hits.len() == 4u64
+    let h = 0u64
+    while h < 4u64 {
+        assert imp_hits[h] >= hit_offsets[h]
+        assert imp_hits[h] <= hit_offsets[h] + 1024u64
+        h = h + 1u64
+    }
+
+    // 3. Holdoff enforcement: two impulses 20 ms apart with 50 ms holdoff -> ONLY 1 trigger;
+    //    third impulse 120 ms later -> 2nd trigger!
+    let det_h = blood_dsp_core.metering.OnsetDetector.new(SR)
+    det_h.set_holdoff_ms(50.0)
+    let triggers = 0u64
+    i = 0u64
+    while i < 24000u64 {
+        let s = if i == 4800u64 || i == 5760u64 || i == 11520u64 { 1.0f32 } else { 0.0f32 }
+        if det_h.process_sample(s) {
+            triggers = triggers + 1u64
+        }
+        i = i + 1u64
+    }
+    assert triggers == 2u64
+
+    // 4. Stays completely silent on steady sine wave AND on silence across all 3 modes!
+    mi = 0u64
+    while mi < 3u64 {
+        let det_s = blood_dsp_core.metering.OnsetDetector.with_config(SR, 512u64, 128u64, modes[mi])
+        let sine_triggers = 0u64
+        i = 0u64
+        while i < 48000u64 {
+            let x = (0.75 * std.f64.sin(TAU * 440.0 * i.to_f64() / SR)).to_f32()
+            if det_s.process_sample(x) { sine_triggers = sine_triggers + 1u64 }
+            i = i + 1u64
+        }
+        assert sine_triggers == 0u64
+
+        det_s.reset()
+        let sil_triggers = 0u64
+        i = 0u64
+        while i < 48000u64 {
+            if det_s.process_sample(0.0f32) { sil_triggers = sil_triggers + 1u64 }
+            i = i + 1u64
+        }
+        assert sil_triggers == 0u64
+        mi = mi + 1u64
+    }
+}
+
+// ============================================================================
+// 6. Reset Determinism, Multi-Rate, NaN/Inf/Subnormal Safety & @budget(0) RT
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rt_metering_tick_all(
+    mut lufs: blood_dsp_core.metering.LoudnessMeter,
+    mut tp: blood_dsp_core.metering.TruePeakMeter,
+    mut corr: blood_dsp_core.metering.CorrelationMeter,
+    mut spec: blood_dsp_core.metering.SpectrumAnalyzer,
+    mut onset: blood_dsp_core.metering.OnsetDetector,
+    l: f32,
+    r: f32,
+) -> bool {
+    lufs.process_stereo_f32(l, r)
+    tp.process_stereo_f32(l, r)
+    corr.process_stereo_f32(l, r)
+    spec.feed_stereo(l, r)
+    let _ = spec.compute()
+    onset.process_stereo(l, r)
+}
+
+test "metering_reset_determinism_multirate_safety_and_budget" {
+    // 1. Reset determinism across all 5 primitives + @budget(0) RT loop.
+    let lufs = blood_dsp_core.metering.LoudnessMeter.new(SR)
+    let tp = blood_dsp_core.metering.TruePeakMeter.new(SR)
+    let corr = blood_dsp_core.metering.CorrelationMeter.new(SR)
+    let spec = blood_dsp_core.metering.SpectrumAnalyzer.with_config(SR, 1024u64, 64u64, 20.0, 20000.0)
+    let onset = blood_dsp_core.metering.OnsetDetector.new(SR)
+
+    let run1_onsets = 0u64
+    let i = 0u64
+    while i < 48000u64 {
+        let ph = TAU * 997.0 * i.to_f64() / SR
+        let imp = if i == 12000u64 || i == 30000u64 { 0.8 } else { 0.0 }
+        let l = (0.2 * std.f64.sin(ph) + imp).to_f32()
+        let r = (0.15 * std.f64.sin(ph + 0.3) + imp).to_f32()
+        if rt_metering_tick_all(mut lufs, mut tp, mut corr, mut spec, mut onset, l, r) {
+            run1_onsets = run1_onsets + 1u64
+        }
+        i = i + 1u64
+    }
+    let m1 = lufs.momentary_lufs()
+    let i1 = lufs.integrated_lufs()
+    let tp1 = tp.max_dbtp()
+    let c1 = corr.correlation()
+    let b1 = corr.balance()
+    let w1 = corr.width()
+    let sp1 = spec.band_db(32u64)
+    let os1 = onset.last_strength()
+
+    lufs.reset()
+    tp.reset()
+    corr.reset()
+    spec.reset()
+    onset.reset()
+
+    let run2_onsets = 0u64
+    i = 0u64
+    while i < 48000u64 {
+        let ph = TAU * 997.0 * i.to_f64() / SR
+        let imp = if i == 12000u64 || i == 30000u64 { 0.8 } else { 0.0 }
+        let l = (0.2 * std.f64.sin(ph) + imp).to_f32()
+        let r = (0.15 * std.f64.sin(ph + 0.3) + imp).to_f32()
+        if rt_metering_tick_all(mut lufs, mut tp, mut corr, mut spec, mut onset, l, r) {
+            run2_onsets = run2_onsets + 1u64
+        }
+        i = i + 1u64
+    }
+    assert lufs.momentary_lufs() == m1
+    assert lufs.integrated_lufs() == i1
+    assert tp.max_dbtp() == tp1
+    assert corr.correlation() == c1
+    assert corr.balance() == b1
+    assert corr.width() == w1
+    assert spec.band_db(32u64) == sp1
+    assert onset.last_strength() == os1
+    assert run2_onsets == run1_onsets && run1_onsets >= 2u64
+
+    // 2. Multi-rate prepare (44.1 / 48 / 96 kHz) + NaN / +Inf / -Inf / subnormal safety.
+    let nan32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pos_inf32 = std.f32.from_bits(0x7F80_0000u32)
+    let neg_inf32 = std.f32.from_bits(0xFF80_0000u32)
+    let sub32 = std.f32.from_bits(0x0000_0001u32)
+
+    let rates: [f64; 3] = [44100.0, 48000.0, 96000.0]
+    let ri = 0u64
+    while ri < 3u64 {
+        let sr = rates[ri]
+        lufs.prepare(sr)
+        tp.prepare(sr)
+        corr.prepare(sr)
+        spec.prepare(sr)
+        onset.prepare(sr)
+
+        // Inject hostile samples followed by normal audio
+        let _ = rt_metering_tick_all(mut lufs, mut tp, mut corr, mut spec, mut onset, nan32, pos_inf32)
+        let _ = rt_metering_tick_all(mut lufs, mut tp, mut corr, mut spec, mut onset, neg_inf32, sub32)
+        let _ = rt_metering_tick_all(mut lufs, mut tp, mut corr, mut spec, mut onset, sub32, nan32)
+
+        let n_ok = (sr * 0.6).to_u64()
+        let k = 0u64
+        while k < n_ok {
+            let x = (0.3 * std.f64.sin(TAU * 1000.0 * k.to_f64() / sr)).to_f32()
+            let _ = rt_metering_tick_all(mut lufs, mut tp, mut corr, mut spec, mut onset, x, x)
+            k = k + 1u64
+        }
+
+        assert finite_f64(lufs.momentary_lufs())
+        assert finite_f64(lufs.short_term_lufs())
+        assert finite_f64(lufs.integrated_lufs())
+        assert finite_f64(lufs.lra_lu())
+        assert finite_f64(tp.max_dbtp()) && finite_f64(tp.peak_l_dbtp())
+        assert finite_f64(corr.correlation()) && corr.correlation() >= -1.0 && corr.correlation() <= 1.0
+        assert finite_f64(corr.balance()) && corr.balance() >= -1.0 && corr.balance() <= 1.0
+        assert finite_f64(corr.width()) && corr.width() >= 0.0 && corr.width() <= 1.0
+        let sb = spec.bands_db()
+        let bi = 0u64
+        while bi < sb.len() {
+            assert finite_f32(sb[bi])
+            bi = bi + 1u64
+        }
+        assert finite_f32(onset.last_strength())
+        assert finite_f32(onset.last_odf())
+        assert finite_f32(onset.last_threshold())
+        ri = ri + 1u64
+    }
+}

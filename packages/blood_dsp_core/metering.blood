@@ -1,0 +1,1961 @@
+namespace blood_dsp_core.metering
+
+// Real-time-safe metering & audio analysis primitives (`caps: []`, zero heap allocations
+// on per-sample / per-block paths, `@budget(max_heap_allocs: 0)` enforced):
+//
+//   1. `LoudnessMeter`    — ITU-R BS.1770-4 / EBU R128 Momentary (400 ms), Short-Term (3 s),
+//                           two-stage gated Integrated LUFS (-70 LUFS abs, -10 LU rel),
+//                           and EBU Tech 3342 Loudness Range (LRA, 10th-95th pct, -20 LU rel)
+//                           via O(1)-memory 1000-bin high-resolution energy histograms.
+//   2. `TruePeakMeter`    — Stereo ITU-R BS.1770-4 4x oversampled polyphase FIR true-peak
+//                           meter reusing `dynamics.TruePeakDetector4x`, with decayed peak,
+//                           held max true peak, sample peak comparison, and dB/s falloff.
+//   3. `CorrelationMeter` & `StereoField`
+//                         — Exponentially-weighted phase correlation (-1..+1), stereo L/R RMS
+//                           balance (-1..+1), Mid/Side width ratio (0..1), and fixed-size
+//                           decimated goniometer/vectorscope ring.
+//   4. `SpectrumAnalyzer` — Generalized log-spaced octave-smoothed FFT spectrum analyzer
+//                           (512..8192 FFT, 32..512 bands, Hann / Blackman-Harris window
+//                           normalized to 0 dBFS for full-scale sines, spectral tilt, audio-clock
+//                           rise/fall ballistics, peak-hold with hold+decay, and 1-byte/band
+//                           `pack_bands_u8` / `unpack_bands_u8` `rt_blob` transport).
+//   5. `OnsetDetector`    — Pre-allocated STFT onset detector (`SpectralFlux`, `HighFreqContent`,
+//                           `Combined`) with adaptive sliding median + local mean threshold and
+//                           inter-onset holdoff.
+
+/// Finite silence floor returned by `LoudnessMeter` (LUFS).
+pub const LUFS_FLOOR: f64 = -144.0
+
+/// Finite silence floor returned by `TruePeakMeter` (dBTP / dBFS).
+pub const TRUE_PEAK_FLOOR_DB: f64 = -144.0
+
+/// Default finite floor for `SpectrumAnalyzer` bands (dBFS).
+pub const SPECTRUM_FLOOR_DB: f32 = -120.0f32
+
+priv const TAU_F64: f64 = 6.283185307179586476925286766559
+priv const DEFAULT_SAMPLE_RATE: f64 = 48000.0
+priv const MIN_SAMPLE_RATE: f64 = 1000.0
+priv const MAX_SAMPLE_RATE: f64 = 3072000.0
+priv const INPUT_GUARD_F64: f64 = 1.0e6
+priv const INPUT_GUARD_F32: f32 = 1.0e6f32
+
+// ITU-R BS.1770-4 / EBU R128 constants & O(1)-memory histogram geometry
+priv const LUFS_OFFSET: f64 = -0.691
+priv const LUFS_ABS_GATE: f64 = -70.0
+priv const LUFS_REL_GATE_INT: f64 = -10.0
+priv const LUFS_REL_GATE_LRA: f64 = -20.0
+priv const LUFS_HIST_MIN: f64 = -70.0
+priv const LUFS_HIST_BINS: u64 = 1000u64
+priv const LUFS_HIST_BINS_PER_LU: f64 = 10.0
+priv const LUFS_SUB_RING_LEN: u64 = 30u64
+priv const LUFS_MOMENTARY_BLOCKS: u64 = 4u64
+priv const LUFS_SHORT_TERM_BLOCKS: u64 = 30u64
+
+// Onset detector adaptive threshold history length (in STFT hops)
+priv const ONSET_HIST_LEN: u64 = 15u64
+
+// ============================================================================
+// Internal Sanitization & Math Helpers
+// ============================================================================
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+priv fn valid_rate(sample_rate: f64) -> f64 {
+    if !is_finite_f64(sample_rate) || !(sample_rate > MIN_SAMPLE_RATE) {
+        return DEFAULT_SAMPLE_RATE
+    }
+    if sample_rate > MAX_SAMPLE_RATE { MAX_SAMPLE_RATE } else { sample_rate }
+}
+
+priv fn sanitize_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
+    let v = blood_dsp_core.math.clamp_f64(x, -INPUT_GUARD_F64, INPUT_GUARD_F64)
+    blood_dsp_core.math.flush_denormal_f64(v)
+}
+
+priv fn sanitize_f32(x: f32) -> f32 {
+    if !is_finite_f32(x) { return 0.0f32 }
+    let v = blood_dsp_core.math.clamp_f32(x, -INPUT_GUARD_F32, INPUT_GUARD_F32)
+    blood_dsp_core.math.flush_denormal_f32(v)
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn energy_to_lufs(mean_sq: f64) -> f64 {
+    if !is_finite_f64(mean_sq) || !(mean_sq > 1.0e-15) {
+        return LUFS_FLOOR
+    }
+    let l = LUFS_OFFSET + 10.0 * std.f64.log10(mean_sq)
+    if l < LUFS_FLOOR { LUFS_FLOOR } else { l }
+}
+
+priv fn peak_lin_to_db(lin: f64) -> f64 {
+    if !is_finite_f64(lin) || !(lin > 6.309573444801933e-8) {
+        return TRUE_PEAK_FLOOR_DB
+    }
+    let db = 20.0 * std.f64.log10(lin)
+    if db < TRUE_PEAK_FLOOR_DB { TRUE_PEAK_FLOOR_DB } else { db }
+}
+
+priv fn one_pole_alpha(tau_ms: f64, sample_rate: f64) -> f64 {
+    if !is_finite_f64(tau_ms) || !(tau_ms > 0.0) { return 1.0 }
+    let tau_samples = tau_ms * 0.001 * sample_rate
+    if tau_samples <= 1.0e-9 { return 1.0 }
+    1.0 - std.f64.exp(-1.0 / tau_samples)
+}
+
+priv fn lufs_hist_bin(lufs: f64) -> u64 {
+    let raw = std.f64.floor((lufs - LUFS_HIST_MIN) * LUFS_HIST_BINS_PER_LU)
+    if !(raw >= 0.0) { return 0u64 }
+    let idx = raw.to_u64()
+    if idx >= LUFS_HIST_BINS { LUFS_HIST_BINS - 1u64 } else { idx }
+}
+
+// ============================================================================
+// 1. LoudnessMeter — ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 LRA
+// ============================================================================
+
+/// Stereo ITU-R BS.1770-4 / EBU R128 loudness meter with zero RT heap allocations
+/// and O(1) memory footprint regardless of program duration.
+///
+/// Calibration: `L = -0.691 + 10 * log10(mean_sq_L + mean_sq_R)` after K-weighting.
+/// A 997 Hz mono sine at -23.0 dBFS RMS (or equal stereo at -26.01 dBFS RMS per channel)
+/// reads -23.0 LUFS; equal stereo at -23.0 dBFS RMS per channel reads -20.0 LUFS.
+pub struct LoudnessMeter {
+    pub sample_rate: f64
+    priv block_samples: u64
+    priv kw_l: blood_dsp_core.utility_filters.KWeighting
+    priv kw_r: blood_dsp_core.utility_filters.KWeighting
+
+    priv cur_energy: f64
+    priv cur_samples: u64
+
+    priv sub_ring: [f64; 30]
+    priv ring_pos: u64
+    priv sub_count: u64
+
+    priv momentary: f64
+    priv short_term: f64
+    priv max_momentary: f64
+    priv max_short_term: f64
+    priv has_momentary: bool
+    priv has_short_term: bool
+
+    // O(1)-memory 1000-bin histograms (-70.0..+30.0 LUFS at 0.1 LU resolution)
+    priv int_counts: Vec<u64>
+    priv int_energy: Vec<f64>
+    priv int_abs_count: u64
+    priv int_abs_energy: f64
+
+    priv lra_counts: Vec<u64>
+    priv lra_energy: Vec<f64>
+    priv lra_abs_count: u64
+    priv lra_abs_energy: f64
+}
+
+/// Allocates a BS.1770-4 stereo loudness meter for `sample_rate` (off-RT).
+pub fn LoudnessMeter.new(sample_rate: f64) -> LoudnessMeter {
+    let sr = valid_rate(sample_rate)
+    let bs = std.f64.round(0.1 * sr).to_u64()
+    LoudnessMeter {
+        sample_rate: sr
+        block_samples: if bs > 0u64 { bs } else { 1u64 }
+        kw_l: blood_dsp_core.utility_filters.KWeighting.new(sr)
+        kw_r: blood_dsp_core.utility_filters.KWeighting.new(sr)
+
+        cur_energy: 0.0
+        cur_samples: 0u64
+
+        sub_ring: [0.0; 30]
+        ring_pos: 0u64
+        sub_count: 0u64
+
+        momentary: LUFS_FLOOR
+        short_term: LUFS_FLOOR
+        max_momentary: LUFS_FLOOR
+        max_short_term: LUFS_FLOOR
+        has_momentary: false
+        has_short_term: false
+
+        int_counts: Vec.filled<u64>(LUFS_HIST_BINS, 0u64)
+        int_energy: Vec.filled<f64>(LUFS_HIST_BINS, 0.0)
+        int_abs_count: 0u64
+        int_abs_energy: 0.0
+
+        lra_counts: Vec.filled<u64>(LUFS_HIST_BINS, 0u64)
+        lra_energy: Vec.filled<f64>(LUFS_HIST_BINS, 0.0)
+        lra_abs_count: 0u64
+        lra_abs_energy: 0.0
+    }
+}
+
+/// Reconfigures K-weighting filters and 100 ms block size for `sample_rate` and resets state.
+pub fn LoudnessMeter.prepare(mut m: LoudnessMeter, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    let bs = std.f64.round(0.1 * sr).to_u64()
+    m.sample_rate = sr
+    m.block_samples = if bs > 0u64 { bs } else { 1u64 }
+    m.kw_l = blood_dsp_core.utility_filters.KWeighting.new(sr)
+    m.kw_r = blood_dsp_core.utility_filters.KWeighting.new(sr)
+    m.reset()
+}
+
+/// Clears filter history, sliding windows, max holds, and both gating histograms (zero allocs).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.reset(mut m: LoudnessMeter) {
+    m.kw_l.reset()
+    m.kw_r.reset()
+    m.cur_energy = 0.0
+    m.cur_samples = 0u64
+    let i = 0u64
+    while i < LUFS_SUB_RING_LEN {
+        m.sub_ring[i] = 0.0
+        i = i + 1u64
+    }
+    m.ring_pos = 0u64
+    m.sub_count = 0u64
+    m.momentary = LUFS_FLOOR
+    m.short_term = LUFS_FLOOR
+    m.max_momentary = LUFS_FLOOR
+    m.max_short_term = LUFS_FLOOR
+    m.has_momentary = false
+    m.has_short_term = false
+
+    let b = 0u64
+    while b < LUFS_HIST_BINS {
+        m.int_counts[b] = 0u64
+        m.int_energy[b] = 0.0
+        m.lra_counts[b] = 0u64
+        m.lra_energy[b] = 0.0
+        b = b + 1u64
+    }
+    m.int_abs_count = 0u64
+    m.int_abs_energy = 0.0
+    m.lra_abs_count = 0u64
+    m.lra_abs_energy = 0.0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn LoudnessMeter.commit_subblock(mut m: LoudnessMeter) {
+    let sub_mean = m.cur_energy / m.cur_samples.to_f64()
+    m.cur_energy = 0.0
+    m.cur_samples = 0u64
+
+    m.sub_ring[m.ring_pos] = sub_mean
+    m.ring_pos = m.ring_pos + 1u64
+    if m.ring_pos >= LUFS_SUB_RING_LEN {
+        m.ring_pos = 0u64
+    }
+    m.sub_count = m.sub_count + 1u64
+
+    // 400 ms Momentary window (4 x 100 ms blocks) + Integrated gating histogram
+    if m.sub_count >= LUFS_MOMENTARY_BLOCKS {
+        let sum4 = 0.0
+        let k = 0u64
+        while k < LUFS_MOMENTARY_BLOCKS {
+            let idx = (m.ring_pos + LUFS_SUB_RING_LEN - 1u64 - k) % LUFS_SUB_RING_LEN
+            sum4 = sum4 + m.sub_ring[idx]
+            k = k + 1u64
+        }
+        let m_energy = sum4 * 0.25
+        let m_lufs = energy_to_lufs(m_energy)
+        m.momentary = m_lufs
+        if !m.has_momentary || m_lufs > m.max_momentary {
+            m.max_momentary = m_lufs
+            m.has_momentary = true
+        }
+        if m_lufs > LUFS_ABS_GATE {
+            let bin = lufs_hist_bin(m_lufs)
+            m.int_counts[bin] = m.int_counts[bin] + 1u64
+            m.int_energy[bin] = m.int_energy[bin] + m_energy
+            m.int_abs_count = m.int_abs_count + 1u64
+            m.int_abs_energy = m.int_abs_energy + m_energy
+        }
+    }
+
+    // 3.0 s Short-Term window (30 x 100 ms blocks) + EBU Tech 3342 LRA histogram
+    if m.sub_count >= LUFS_SHORT_TERM_BLOCKS {
+        let sum30 = 0.0
+        let j = 0u64
+        while j < LUFS_SHORT_TERM_BLOCKS {
+            sum30 = sum30 + m.sub_ring[j]
+            j = j + 1u64
+        }
+        let st_energy = sum30 / 30.0
+        let st_lufs = energy_to_lufs(st_energy)
+        m.short_term = st_lufs
+        if !m.has_short_term || st_lufs > m.max_short_term {
+            m.max_short_term = st_lufs
+            m.has_short_term = true
+        }
+        if st_lufs > LUFS_ABS_GATE {
+            let bin = lufs_hist_bin(st_lufs)
+            m.lra_counts[bin] = m.lra_counts[bin] + 1u64
+            m.lra_energy[bin] = m.lra_energy[bin] + st_energy
+            m.lra_abs_count = m.lra_abs_count + 1u64
+            m.lra_abs_energy = m.lra_abs_energy + st_energy
+        }
+    }
+}
+
+/// Processes one stereo audio frame (`f64`), updating K-weighting and 100 ms accumulators.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.process_stereo(mut m: LoudnessMeter, l: f64, r: f64) {
+    let xl = sanitize_f64(l)
+    let xr = sanitize_f64(r)
+    let kl = m.kw_l.tick(xl)
+    let kr = m.kw_r.tick(xr)
+    m.cur_energy = m.cur_energy + (kl * kl + kr * kr)
+    m.cur_samples = m.cur_samples + 1u64
+    if m.cur_samples >= m.block_samples {
+        m.commit_subblock()
+    }
+}
+
+/// Processes one stereo audio frame (`f32`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.process_stereo_f32(mut m: LoudnessMeter, l: f32, r: f32) {
+    m.process_stereo(l.to_f64(), r.to_f64())
+}
+
+/// Processes one mono audio sample (single channel `G = 1.0`, matching BS.1770-4 mono).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.process_mono(mut m: LoudnessMeter, x: f64) {
+    m.process_stereo(x, 0.0)
+}
+
+/// Processes an interleaved/split stereo `f32` block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.process_block(mut m: LoudnessMeter, left: [f32], right: [f32]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        m.process_stereo(left[i].to_f64(), right[i].to_f64())
+        i = i + 1u64
+    }
+}
+
+/// Processes a split stereo `f64` block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.process_block_f64(mut m: LoudnessMeter, left: [f64], right: [f64]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        m.process_stereo(left[i], right[i])
+        i = i + 1u64
+    }
+}
+
+/// Latest 400 ms sliding Momentary loudness in LUFS (`LUFS_FLOOR` before 400 ms elapsed).
+pub fn LoudnessMeter.momentary_lufs(m: LoudnessMeter) -> f64 {
+    m.momentary
+}
+
+/// Latest 3.0 s sliding Short-Term loudness in LUFS (`LUFS_FLOOR` before 3.0 s elapsed).
+pub fn LoudnessMeter.short_term_lufs(m: LoudnessMeter) -> f64 {
+    m.short_term
+}
+
+/// Maximum Momentary loudness observed since last reset (LUFS).
+pub fn LoudnessMeter.max_momentary_lufs(m: LoudnessMeter) -> f64 {
+    m.max_momentary
+}
+
+/// Maximum Short-Term loudness observed since last reset (LUFS).
+pub fn LoudnessMeter.max_short_term_lufs(m: LoudnessMeter) -> f64 {
+    m.max_short_term
+}
+
+/// Number of 400 ms blocks that exceeded the -70.0 LUFS absolute gate since reset.
+pub fn LoudnessMeter.gated_block_count(m: LoudnessMeter) -> u64 {
+    m.int_abs_count
+}
+
+/// ITU-R BS.1770-4 / EBU R128 two-stage gated Integrated loudness in LUFS.
+/// Stage 1: absolute gate at -70.0 LUFS; Stage 2: relative gate at -10.0 LU below ungated mean.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.integrated_lufs(m: LoudnessMeter) -> f64 {
+    if m.int_abs_count == 0u64 || !(m.int_abs_energy > 0.0) {
+        return LUFS_FLOOR
+    }
+    let abs_mean_e = m.int_abs_energy / m.int_abs_count.to_f64()
+    let gamma_r = energy_to_lufs(abs_mean_e) + LUFS_REL_GATE_INT
+
+    let start_bin = 0u64
+    if gamma_r > LUFS_HIST_MIN {
+        let raw = std.f64.floor((gamma_r - LUFS_HIST_MIN) * LUFS_HIST_BINS_PER_LU)
+        if raw >= LUFS_HIST_BINS.to_f64() {
+            return LUFS_FLOOR
+        }
+        if raw > 0.0 {
+            start_bin = raw.to_u64()
+        }
+    }
+
+    let rel_count = 0u64
+    let rel_energy = 0.0
+    let b = start_bin
+    while b < LUFS_HIST_BINS {
+        let c = m.int_counts[b]
+        if c > 0u64 {
+            let e = m.int_energy[b]
+            if b == start_bin && gamma_r > LUFS_HIST_MIN {
+                // Exact mean loudness check for the single boundary bin containing gamma_r.
+                let bin_lufs = energy_to_lufs(e / c.to_f64())
+                if bin_lufs > gamma_r {
+                    rel_count = rel_count + c
+                    rel_energy = rel_energy + e
+                }
+            } else {
+                rel_count = rel_count + c
+                rel_energy = rel_energy + e
+            }
+        }
+        b = b + 1u64
+    }
+    if rel_count == 0u64 || !(rel_energy > 0.0) {
+        return LUFS_FLOOR
+    }
+    energy_to_lufs(rel_energy / rel_count.to_f64())
+}
+
+/// EBU Tech 3342 Loudness Range (LRA) in LU: 10th-to-95th percentile spread of 3 s
+/// short-term blocks surviving the -70.0 LUFS absolute gate and -20.0 LU relative gate.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn LoudnessMeter.lra_lu(m: LoudnessMeter) -> f64 {
+    if m.lra_abs_count < 2u64 || !(m.lra_abs_energy > 0.0) {
+        return 0.0
+    }
+    let abs_mean_e = m.lra_abs_energy / m.lra_abs_count.to_f64()
+    let gamma_r = energy_to_lufs(abs_mean_e) + LUFS_REL_GATE_LRA
+
+    let start_bin = 0u64
+    if gamma_r > LUFS_HIST_MIN {
+        let raw = std.f64.floor((gamma_r - LUFS_HIST_MIN) * LUFS_HIST_BINS_PER_LU)
+        if raw >= LUFS_HIST_BINS.to_f64() {
+            return 0.0
+        }
+        if raw > 0.0 {
+            start_bin = raw.to_u64()
+        }
+    }
+
+    let include_start = true
+    if gamma_r > LUFS_HIST_MIN {
+        let c0 = m.lra_counts[start_bin]
+        if c0 == 0u64 {
+            include_start = false
+        } else {
+            let bin_lufs = energy_to_lufs(m.lra_energy[start_bin] / c0.to_f64())
+            include_start = bin_lufs > gamma_r
+        }
+    }
+
+    let first_bin = if include_start { start_bin } else { start_bin + 1u64 }
+    let gated_total = 0u64
+    let b = first_bin
+    while b < LUFS_HIST_BINS {
+        gated_total = gated_total + m.lra_counts[b]
+        b = b + 1u64
+    }
+    if gated_total < 2u64 {
+        return 0.0
+    }
+
+    let lo_rank = std.f64.floor(0.10 * (gated_total - 1u64).to_f64()).to_u64()
+    let hi_rank = std.f64.floor(0.95 * (gated_total - 1u64).to_f64() + 0.5).to_u64()
+    if hi_rank >= gated_total { hi_rank = gated_total - 1u64 }
+
+    let lo_lufs = LUFS_FLOOR
+    let hi_lufs = LUFS_FLOOR
+    let found_lo = false
+    let found_hi = false
+    let cum = 0u64
+    b = first_bin
+    while b < LUFS_HIST_BINS && !found_hi {
+        let c = m.lra_counts[b]
+        if c > 0u64 {
+            let next_cum = cum + c
+            if !found_lo && lo_rank < next_cum {
+                lo_lufs = energy_to_lufs(m.lra_energy[b] / c.to_f64())
+                found_lo = true
+            }
+            if !found_hi && hi_rank < next_cum {
+                hi_lufs = energy_to_lufs(m.lra_energy[b] / c.to_f64())
+                found_hi = true
+            }
+            cum = next_cum
+        }
+        b = b + 1u64
+    }
+    if !found_lo || !found_hi || hi_lufs <= lo_lufs {
+        return 0.0
+    }
+    hi_lufs - lo_lufs
+}
+
+// ============================================================================
+// 2. TruePeakMeter — ITU-R BS.1770-4 4x Oversampled Stereo True-Peak Meter
+// ============================================================================
+
+/// Stereo ITU-R BS.1770-4 4x oversampled true-peak meter reusing `dynamics.TruePeakDetector4x`.
+/// Tracks decayed instantaneous true peak, held maximum true peak, and standard sample peak
+/// for inter-sample overshoot comparison. Zero heap allocations (pure value struct).
+@derive(Copy, Eq)
+pub struct TruePeakMeter {
+    pub sample_rate: f64
+    pub falloff_db_per_sec: f64
+    priv falloff_lin: f64
+    priv det_l: blood_dsp_core.dynamics.TruePeakDetector4x
+    priv det_r: blood_dsp_core.dynamics.TruePeakDetector4x
+    priv cur_tp_l: f64
+    priv cur_tp_r: f64
+    priv cur_sp_l: f64
+    priv cur_sp_r: f64
+    priv hold_tp_l: f64
+    priv hold_tp_r: f64
+    priv hold_sp_l: f64
+    priv hold_sp_r: f64
+}
+
+priv fn compute_falloff_lin(db_per_sec: f64, sr: f64) -> f64 {
+    if !is_finite_f64(db_per_sec) || !(db_per_sec > 0.0) { return 1.0 }
+    let clamped = blood_dsp_core.math.clamp_f64(db_per_sec, 0.0, 240.0)
+    blood_dsp_core.math.db_to_lin_f64(-clamped / sr)
+}
+
+/// Creates a stereo 4x true-peak meter with default 20.0 dB/s falloff rate.
+pub fn TruePeakMeter.new(sample_rate: f64) -> TruePeakMeter {
+    let sr = valid_rate(sample_rate)
+    let falloff = 20.0
+    TruePeakMeter {
+        sample_rate: sr
+        falloff_db_per_sec: falloff
+        falloff_lin: compute_falloff_lin(falloff, sr)
+        det_l: blood_dsp_core.dynamics.TruePeakDetector4x.new()
+        det_r: blood_dsp_core.dynamics.TruePeakDetector4x.new()
+        cur_tp_l: 0.0
+        cur_tp_r: 0.0
+        cur_sp_l: 0.0
+        cur_sp_r: 0.0
+        hold_tp_l: 0.0
+        hold_tp_r: 0.0
+        hold_sp_l: 0.0
+        hold_sp_r: 0.0
+    }
+}
+
+/// Updates sample rate, recomputes per-sample decay factor, and clears all meter state.
+pub fn TruePeakMeter.prepare(mut m: TruePeakMeter, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    m.sample_rate = sr
+    m.falloff_lin = compute_falloff_lin(m.falloff_db_per_sec, sr)
+    m.reset()
+}
+
+/// Sets the instantaneous peak falloff rate in dB/s (`0.0` = infinite hold, clamped to `0..240`).
+pub fn TruePeakMeter.set_falloff_db_per_sec(mut m: TruePeakMeter, db_per_sec: f64) {
+    let v = if is_finite_f64(db_per_sec) {
+        blood_dsp_core.math.clamp_f64(db_per_sec, 0.0, 240.0)
+    } else {
+        20.0
+    }
+    m.falloff_db_per_sec = v
+    m.falloff_lin = compute_falloff_lin(v, m.sample_rate)
+}
+
+/// Resets only the held maximum true-peak and sample-peak readouts (preserves FIR history).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakMeter.reset_hold(mut m: TruePeakMeter) {
+    m.hold_tp_l = 0.0
+    m.hold_tp_r = 0.0
+    m.hold_sp_l = 0.0
+    m.hold_sp_r = 0.0
+}
+
+/// Clears FIR history, decayed peaks, and held maximums.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakMeter.reset(mut m: TruePeakMeter) {
+    m.det_l.reset()
+    m.det_r.reset()
+    m.cur_tp_l = 0.0
+    m.cur_tp_r = 0.0
+    m.cur_sp_l = 0.0
+    m.cur_sp_r = 0.0
+    m.hold_tp_l = 0.0
+    m.hold_tp_r = 0.0
+    m.hold_sp_l = 0.0
+    m.hold_sp_r = 0.0
+}
+
+/// Processes one stereo frame (`f64`), updating 4x true-peak and sample-peak detectors.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakMeter.process_stereo(mut m: TruePeakMeter, l: f64, r: f64) {
+    let xl = sanitize_f64(l)
+    let xr = sanitize_f64(r)
+    let sl = std.f64.abs(xl)
+    let sr_a = std.f64.abs(xr)
+    let tpl = m.det_l.tick(xl)
+    let tpr = m.det_r.tick(xr)
+
+    let k = m.falloff_lin
+    let dec_tpl = blood_dsp_core.math.flush_denormal_f64(m.cur_tp_l * k)
+    let dec_tpr = blood_dsp_core.math.flush_denormal_f64(m.cur_tp_r * k)
+    let dec_spl = blood_dsp_core.math.flush_denormal_f64(m.cur_sp_l * k)
+    let dec_spr = blood_dsp_core.math.flush_denormal_f64(m.cur_sp_r * k)
+
+    m.cur_tp_l = if tpl > dec_tpl { tpl } else { dec_tpl }
+    m.cur_tp_r = if tpr > dec_tpr { tpr } else { dec_tpr }
+    m.cur_sp_l = if sl > dec_spl { sl } else { dec_spl }
+    m.cur_sp_r = if sr_a > dec_spr { sr_a } else { dec_spr }
+
+    if tpl > m.hold_tp_l { m.hold_tp_l = tpl }
+    if tpr > m.hold_tp_r { m.hold_tp_r = tpr }
+    if sl > m.hold_sp_l { m.hold_sp_l = sl }
+    if sr_a > m.hold_sp_r { m.hold_sp_r = sr_a }
+}
+
+/// Processes one stereo frame (`f32`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakMeter.process_stereo_f32(mut m: TruePeakMeter, l: f32, r: f32) {
+    m.process_stereo(l.to_f64(), r.to_f64())
+}
+
+/// Processes a split stereo `f32` block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakMeter.process_block(mut m: TruePeakMeter, left: [f32], right: [f32]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        m.process_stereo(left[i].to_f64(), right[i].to_f64())
+        i = i + 1u64
+    }
+}
+
+/// Processes a split stereo `f64` block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn TruePeakMeter.process_block_f64(mut m: TruePeakMeter, left: [f64], right: [f64]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        m.process_stereo(left[i], right[i])
+        i = i + 1u64
+    }
+}
+
+pub fn TruePeakMeter.peak_l_lin(m: TruePeakMeter) -> f64 { m.cur_tp_l }
+pub fn TruePeakMeter.peak_r_lin(m: TruePeakMeter) -> f64 { m.cur_tp_r }
+pub fn TruePeakMeter.peak_l_dbtp(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.cur_tp_l) }
+pub fn TruePeakMeter.peak_r_dbtp(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.cur_tp_r) }
+
+pub fn TruePeakMeter.max_l_lin(m: TruePeakMeter) -> f64 { m.hold_tp_l }
+pub fn TruePeakMeter.max_r_lin(m: TruePeakMeter) -> f64 { m.hold_tp_r }
+pub fn TruePeakMeter.max_l_dbtp(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.hold_tp_l) }
+pub fn TruePeakMeter.max_r_dbtp(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.hold_tp_r) }
+pub fn TruePeakMeter.max_dbtp(m: TruePeakMeter) -> f64 {
+    peak_lin_to_db(max_f64(m.hold_tp_l, m.hold_tp_r))
+}
+
+pub fn TruePeakMeter.sample_peak_l_lin(m: TruePeakMeter) -> f64 { m.cur_sp_l }
+pub fn TruePeakMeter.sample_peak_r_lin(m: TruePeakMeter) -> f64 { m.cur_sp_r }
+pub fn TruePeakMeter.sample_peak_l_dbfs(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.cur_sp_l) }
+pub fn TruePeakMeter.sample_peak_r_dbfs(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.cur_sp_r) }
+pub fn TruePeakMeter.max_sample_peak_l_dbfs(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.hold_sp_l) }
+pub fn TruePeakMeter.max_sample_peak_r_dbfs(m: TruePeakMeter) -> f64 { peak_lin_to_db(m.hold_sp_r) }
+pub fn TruePeakMeter.max_sample_peak_dbfs(m: TruePeakMeter) -> f64 {
+    peak_lin_to_db(max_f64(m.hold_sp_l, m.hold_sp_r))
+}
+
+// ============================================================================
+// 3. CorrelationMeter & StereoField — Phase Correlation, Balance, Width & Scope
+// ============================================================================
+
+/// Instantaneous stereo field measurement snapshot returned by `CorrelationMeter.stereo_field()`.
+@derive(Copy, Eq)
+pub struct StereoField {
+    /// Phase correlation `r` in `[-1.0, +1.0]` (+1 mono/in-phase, 0 uncorrelated, -1 inverted).
+    pub correlation: f64
+    /// Stereo RMS balance in `[-1.0, +1.0]` (-1 left-only, 0 center, +1 right-only).
+    pub balance: f64
+    /// Mid/Side width ratio in `[0.0, 1.0]` (0 pure mid/mono, 0.5 uncorrelated, 1 pure side).
+    pub width: f64
+    /// Exponentially-weighted Left channel RMS.
+    pub rms_l: f64
+    /// Exponentially-weighted Right channel RMS.
+    pub rms_r: f64
+    /// Exponentially-weighted Mid RMS `(L + R) / sqrt(2)`.
+    pub rms_mid: f64
+    /// Exponentially-weighted Side RMS `(L - R) / sqrt(2)`.
+    pub rms_side: f64
+}
+
+/// Stereo phase correlation, RMS balance, Mid/Side width meter, and optional fixed-size
+/// decimated goniometer / vectorscope ring (zero RT heap allocations).
+pub struct CorrelationMeter {
+    pub sample_rate: f64
+    pub time_constant_ms: f64
+    priv alpha: f64
+    priv e_ll: f64
+    priv e_rr: f64
+    priv e_lr: f64
+
+    priv scope_l: Vec<f32>
+    priv scope_r: Vec<f32>
+    priv scope_cap: u64
+    priv scope_write: u64
+    priv scope_filled: u64
+    priv scope_dec: u64
+    priv scope_dec_cnt: u64
+}
+
+/// Creates a correlation meter with default 300 ms time constant and a 256-point scope ring.
+pub fn CorrelationMeter.new(sample_rate: f64) -> CorrelationMeter {
+    CorrelationMeter.with_scope(sample_rate, 256u64, 1u64)
+}
+
+/// Creates a correlation meter with configurable goniometer ring capacity (`0` disables scope)
+/// and sample decimation factor (`>= 1`).
+pub fn CorrelationMeter.with_scope(
+    sample_rate: f64,
+    scope_cap: u64,
+    decimation: u64,
+) -> CorrelationMeter {
+    let sr = valid_rate(sample_rate)
+    let tau = 300.0
+    let cap = if scope_cap > 65536u64 { 65536u64 } else { scope_cap }
+    let dec = if decimation > 0u64 { decimation } else { 1u64 }
+    CorrelationMeter {
+        sample_rate: sr
+        time_constant_ms: tau
+        alpha: one_pole_alpha(tau, sr)
+        e_ll: 0.0
+        e_rr: 0.0
+        e_lr: 0.0
+
+        scope_l: Vec.filled<f32>(cap, 0.0f32)
+        scope_r: Vec.filled<f32>(cap, 0.0f32)
+        scope_cap: cap
+        scope_write: 0u64
+        scope_filled: 0u64
+        scope_dec: dec
+        scope_dec_cnt: 0u64
+    }
+}
+
+/// Updates sample rate, recomputes smoothing coefficient, and resets state.
+pub fn CorrelationMeter.prepare(mut m: CorrelationMeter, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    m.sample_rate = sr
+    m.alpha = one_pole_alpha(m.time_constant_ms, sr)
+    m.reset()
+}
+
+/// Sets the exponential integration time constant in milliseconds (`1.0..10000.0`, default 300 ms).
+pub fn CorrelationMeter.set_time_constant_ms(mut m: CorrelationMeter, tau_ms: f64) {
+    let tau = if is_finite_f64(tau_ms) {
+        blood_dsp_core.math.clamp_f64(tau_ms, 1.0, 10000.0)
+    } else {
+        300.0
+    }
+    m.time_constant_ms = tau
+    m.alpha = one_pole_alpha(tau, m.sample_rate)
+}
+
+/// Sets the goniometer ring decimation factor (`>= 1`).
+pub fn CorrelationMeter.set_scope_decimation(mut m: CorrelationMeter, decimation: u64) {
+    m.scope_dec = if decimation > 0u64 { decimation } else { 1u64 }
+    m.scope_dec_cnt = 0u64
+}
+
+/// Clears moment accumulators and the scope ring (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CorrelationMeter.reset(mut m: CorrelationMeter) {
+    m.e_ll = 0.0
+    m.e_rr = 0.0
+    m.e_lr = 0.0
+    let i = 0u64
+    while i < m.scope_cap {
+        m.scope_l[i] = 0.0f32
+        m.scope_r[i] = 0.0f32
+        i = i + 1u64
+    }
+    m.scope_write = 0u64
+    m.scope_filled = 0u64
+    m.scope_dec_cnt = 0u64
+}
+
+/// Processes one stereo frame (`f64`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CorrelationMeter.process_stereo(mut m: CorrelationMeter, l: f64, r: f64) {
+    let xl = sanitize_f64(l)
+    let xr = sanitize_f64(r)
+    let a = m.alpha
+    m.e_ll = blood_dsp_core.math.flush_denormal_f64(m.e_ll + a * (xl * xl - m.e_ll))
+    m.e_rr = blood_dsp_core.math.flush_denormal_f64(m.e_rr + a * (xr * xr - m.e_rr))
+    m.e_lr = blood_dsp_core.math.flush_denormal_f64(m.e_lr + a * (xl * xr - m.e_lr))
+
+    if m.scope_cap > 0u64 {
+        m.scope_dec_cnt = m.scope_dec_cnt + 1u64
+        if m.scope_dec_cnt >= m.scope_dec {
+            m.scope_dec_cnt = 0u64
+            m.scope_l[m.scope_write] = xl.to_f32()
+            m.scope_r[m.scope_write] = xr.to_f32()
+            m.scope_write = m.scope_write + 1u64
+            if m.scope_write >= m.scope_cap {
+                m.scope_write = 0u64
+            }
+            if m.scope_filled < m.scope_cap {
+                m.scope_filled = m.scope_filled + 1u64
+            }
+        }
+    }
+}
+
+/// Processes one stereo frame (`f32`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CorrelationMeter.process_stereo_f32(mut m: CorrelationMeter, l: f32, r: f32) {
+    m.process_stereo(l.to_f64(), r.to_f64())
+}
+
+/// Processes a split stereo `f32` block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CorrelationMeter.process_block(mut m: CorrelationMeter, left: [f32], right: [f32]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        m.process_stereo(left[i].to_f64(), right[i].to_f64())
+        i = i + 1u64
+    }
+}
+
+/// Processes a split stereo `f64` block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CorrelationMeter.process_block_f64(mut m: CorrelationMeter, left: [f64], right: [f64]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        m.process_stereo(left[i], right[i])
+        i = i + 1u64
+    }
+}
+
+/// Stereo phase correlation `E[L*R] / sqrt(E[L^2]*E[R^2] + eps)` clamped to `[-1.0, +1.0]`.
+pub fn CorrelationMeter.correlation(m: CorrelationMeter) -> f64 {
+    let ell = if m.e_ll > 0.0 { m.e_ll } else { 0.0 }
+    let err = if m.e_rr > 0.0 { m.e_rr } else { 0.0 }
+    if ell <= 1.0e-24 || err <= 1.0e-24 {
+        return 0.0
+    }
+    let denom = std.f64.sqrt(ell * err + 1.0e-30)
+    if !(denom > 0.0) { return 0.0 }
+    blood_dsp_core.math.clamp_f64(m.e_lr / denom, -1.0, 1.0)
+}
+
+/// Stereo L/R RMS balance in `[-1.0, +1.0]` (-1 = L-only, 0 = center/silence, +1 = R-only).
+pub fn CorrelationMeter.balance(m: CorrelationMeter) -> f64 {
+    let rms_l = std.f64.sqrt(if m.e_ll > 0.0 { m.e_ll } else { 0.0 })
+    let rms_r = std.f64.sqrt(if m.e_rr > 0.0 { m.e_rr } else { 0.0 })
+    let sum = rms_l + rms_r
+    if !(sum > 1.0e-12) { return 0.0 }
+    blood_dsp_core.math.clamp_f64((rms_r - rms_l) / sum, -1.0, 1.0)
+}
+
+/// Mid/Side width ratio in `[0.0, 1.0]` (0 = mono L=R, 0.5 = uncorrelated, 1 = pure side L=-R).
+pub fn CorrelationMeter.width(m: CorrelationMeter) -> f64 {
+    let ell = if m.e_ll > 0.0 { m.e_ll } else { 0.0 }
+    let err = if m.e_rr > 0.0 { m.e_rr } else { 0.0 }
+    let em = 0.5 * (ell + err + 2.0 * m.e_lr)
+    let es = 0.5 * (ell + err - 2.0 * m.e_lr)
+    let rms_m = std.f64.sqrt(if em > 0.0 { em } else { 0.0 })
+    let rms_s = std.f64.sqrt(if es > 0.0 { es } else { 0.0 })
+    let sum = rms_m + rms_s
+    if !(sum > 1.0e-12) { return 0.0 }
+    blood_dsp_core.math.clamp_f64(rms_s / sum, 0.0, 1.0)
+}
+
+/// Returns a complete `StereoField` snapshot (correlation, balance, width, L/R/Mid/Side RMS).
+pub fn CorrelationMeter.stereo_field(m: CorrelationMeter) -> StereoField {
+    let ell = if m.e_ll > 0.0 { m.e_ll } else { 0.0 }
+    let err = if m.e_rr > 0.0 { m.e_rr } else { 0.0 }
+    let em = 0.5 * (ell + err + 2.0 * m.e_lr)
+    let es = 0.5 * (ell + err - 2.0 * m.e_lr)
+    let rms_l = std.f64.sqrt(ell)
+    let rms_r = std.f64.sqrt(err)
+    let rms_mid = std.f64.sqrt(if em > 0.0 { em } else { 0.0 })
+    let rms_side = std.f64.sqrt(if es > 0.0 { es } else { 0.0 })
+    StereoField {
+        correlation: m.correlation()
+        balance: m.balance()
+        width: m.width()
+        rms_l
+        rms_r
+        rms_mid
+        rms_side
+    }
+}
+
+/// Number of decimated scope points currently available in the vectorscope ring.
+pub fn CorrelationMeter.scope_len(m: CorrelationMeter) -> u64 {
+    m.scope_filled
+}
+
+/// Configured capacity of the vectorscope ring (`0` if disabled).
+pub fn CorrelationMeter.scope_capacity(m: CorrelationMeter) -> u64 {
+    m.scope_cap
+}
+
+/// Copies up to `min(scope_len, out_l.len(), out_r.len())` of the latest decimated stereo
+/// samples in chronological order (oldest -> newest) into `out_l` and `out_r`.
+/// Returns the exact number of samples copied. Zero heap allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CorrelationMeter.copy_scope(
+    m: CorrelationMeter,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) -> u64 {
+    if m.scope_cap == 0u64 || m.scope_filled == 0u64 {
+        return 0u64
+    }
+    let want = min_u64(m.scope_filled, min_u64(out_l.len(), out_r.len()))
+    if want == 0u64 { return 0u64 }
+    let start = (m.scope_write + m.scope_cap - want) % m.scope_cap
+    let i = 0u64
+    while i < want {
+        let idx = (start + i) % m.scope_cap
+        out_l[i] = m.scope_l[idx]
+        out_r[i] = m.scope_r[idx]
+        i = i + 1u64
+    }
+    want
+}
+
+// ============================================================================
+// 4. SpectrumAnalyzer — Generalized Log-Spaced Tilted FFT Analyzer + rt_blob
+// ============================================================================
+
+/// Analysis window function for `SpectrumAnalyzer`.
+@derive(Copy, Eq)
+pub enum SpectrumWindow {
+    /// Periodic Hann window (good frequency resolution, -31 dB sidelobes, ENBW = 1.50 bins).
+    Hann
+    /// 4-term minimum Blackman-Harris window (-92 dB sidelobes, ENBW = 2.00 bins).
+    BlackmanHarris
+}
+
+priv fn valid_spec_fft_size(fft_size: u64) -> u64 {
+    if fft_size == 512u64
+        || fft_size == 1024u64
+        || fft_size == 2048u64
+        || fft_size == 4096u64
+        || fft_size == 8192u64
+    {
+        fft_size
+    } else {
+        4096u64
+    }
+}
+
+priv fn valid_band_count(bands: u64) -> u64 {
+    if bands < 32u64 { 32u64 } else if bands > 512u64 { 512u64 } else { bands }
+}
+
+priv fn spec_db_of_power(p: f64) -> f64 {
+    if is_finite_f64(p) && p > 1.0e-14 {
+        10.0 * std.f64.log10(p)
+    } else {
+        -140.0
+    }
+}
+
+/// Real-time-safe log-spaced octave-smoothed FFT spectrum analyzer promoted and generalized
+/// from `examples/blood_eq/analyzer.blood`.
+///
+/// Features configurable FFT size (`512..8192`), band count (`32..512`, default `128`),
+/// frequency bounds (`min_hz..max_hz`), Hann or Blackman-Harris window normalized so a
+/// full-scale sine reads `0 dBFS`, spectral tilt (`dB/octave` anchored at 1 kHz),
+/// audio-clock rise/fall ballistics, peak-hold line with hold time & linear dB/s decay,
+/// and 1-byte/band `rt_blob` quantization (`pack_bands_u8` / `unpack_bands_u8`).
+pub struct SpectrumAnalyzer {
+    pub sample_rate: f64
+    pub fft_size: u64
+    pub band_count: u64
+    pub min_hz: f64
+    pub max_hz: f64
+    pub window_kind: SpectrumWindow
+    pub tilt_db_per_oct: f64
+    pub floor_db: f32
+    pub serial: u32
+
+    priv ring_mask: u64
+    priv hop_samples: u64
+    priv enbw: f64
+    priv rise_sec: f64
+    priv fall_sec: f64
+    priv peak_hold_sec: f64
+    priv peak_decay_db_per_sec: f64
+
+    priv fft: blood_dsp_core.spectral.RealFftF32
+    priv window: Vec<f32>
+    priv ring: Vec<f32>
+    priv write_pos: u64
+    priv fresh: u64
+
+    priv time_buf: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+
+    priv center_hz: Vec<f64>
+    priv center_bin: Vec<f64>
+    priv lo_bin: Vec<f64>
+    priv hi_bin: Vec<f64>
+    priv tilt: Vec<f32>
+
+    priv bands: Vec<f32>
+    priv peaks: Vec<f32>
+    priv peak_timers: Vec<f32>
+}
+
+/// Creates a `SpectrumAnalyzer` with defaults: 4096-point Hann FFT, 128 log-spaced bands
+/// across 20..20000 Hz, 0.0 dB/oct tilt, 25 ms rise / 280 ms fall, 1000 ms peak hold.
+pub fn SpectrumAnalyzer.new(sample_rate: f64) -> SpectrumAnalyzer {
+    SpectrumAnalyzer.with_config(sample_rate, 4096u64, 128u64, 20.0, 20000.0)
+}
+
+/// Creates a `SpectrumAnalyzer` with explicit FFT size (`512..8192`), band count (`32..512`),
+/// and frequency bounds (`min_hz..max_hz`).
+pub fn SpectrumAnalyzer.with_config(
+    sample_rate: f64,
+    fft_size: u64,
+    band_count: u64,
+    min_hz: f64,
+    max_hz: f64,
+) -> SpectrumAnalyzer {
+    let sr = valid_rate(sample_rate)
+    let n = valid_spec_fft_size(fft_size)
+    let nb = valid_band_count(band_count)
+    let f_lo = if is_finite_f64(min_hz) && min_hz >= 1.0 { min_hz } else { 20.0 }
+    let f_hi = if is_finite_f64(max_hz) && max_hz > f_lo * 1.1 { max_hz } else { max_f64(20000.0, f_lo * 2.0) }
+    let def_hop = min_u64(n / 4u64, max_u64(64u64, std.f64.round(sr / 120.0).to_u64()))
+    let a = SpectrumAnalyzer {
+        sample_rate: sr
+        fft_size: n
+        band_count: nb
+        min_hz: f_lo
+        max_hz: f_hi
+        window_kind: .Hann
+        tilt_db_per_oct: 0.0
+        floor_db: SPECTRUM_FLOOR_DB
+        serial: 0u32
+
+        ring_mask: n - 1u64
+        hop_samples: if def_hop > 0u64 { def_hop } else { 1u64 }
+        enbw: 1.5
+        rise_sec: 0.025
+        fall_sec: 0.28
+        peak_hold_sec: 1.0
+        peak_decay_db_per_sec: 20.0
+
+        fft: blood_dsp_core.spectral.RealFftF32.new(n)
+        window: Vec.filled<f32>(n, 0.0f32)
+        ring: Vec.filled<f32>(n, 0.0f32)
+        write_pos: 0u64
+        fresh: 0u64
+
+        time_buf: Vec.filled<f32>(n, 0.0f32)
+        re: Vec.filled<f32>(n, 0.0f32)
+        im: Vec.filled<f32>(n, 0.0f32)
+
+        center_hz: Vec.filled<f64>(nb, 20.0)
+        center_bin: Vec.filled<f64>(nb, 0.0)
+        lo_bin: Vec.filled<f64>(nb, 0.0)
+        hi_bin: Vec.filled<f64>(nb, 0.0)
+        tilt: Vec.filled<f32>(nb, 0.0f32)
+
+        bands: Vec.filled<f32>(nb, SPECTRUM_FLOOR_DB)
+        peaks: Vec.filled<f32>(nb, SPECTRUM_FLOOR_DB)
+        peak_timers: Vec.filled<f32>(nb, 0.0f32)
+    }
+    a.rebuild_window()
+    a.rebuild_bands()
+    a
+}
+
+priv fn SpectrumAnalyzer.rebuild_window(mut a: SpectrumAnalyzer) {
+    let n = a.fft_size
+    let nf = n.to_f64()
+    let w_sum = 0.0
+    let w_sq_sum = 0.0
+    let i = 0u64
+    while i < n {
+        let ph = TAU_F64 * i.to_f64() / nf
+        let w = match a.window_kind {
+            .Hann => 0.5 - 0.5 * std.f64.cos(ph)
+            .BlackmanHarris => {
+                0.35875
+                    - 0.48829 * std.f64.cos(ph)
+                    + 0.14128 * std.f64.cos(2.0 * ph)
+                    - 0.01168 * std.f64.cos(3.0 * ph)
+            }
+        }
+        a.window[i] = w.to_f32()
+        w_sum = w_sum + w
+        w_sq_sum = w_sq_sum + w * w
+        i = i + 1u64
+    }
+    // Coherent gain normalization: 2 / sum(w) makes a full-scale sine have |X[k]|^2 == 1.0 (0 dBFS).
+    let scale = if w_sum > 1.0e-12 { 2.0 / w_sum } else { 1.0 }
+    a.enbw = if w_sum > 1.0e-12 { nf * w_sq_sum / (w_sum * w_sum) } else { 1.5 }
+    i = 0u64
+    while i < n {
+        a.window[i] = (a.window[i].to_f64() * scale).to_f32()
+        i = i + 1u64
+    }
+}
+
+priv fn SpectrumAnalyzer.band_hz_pos(a: SpectrumAnalyzer, pos: f64) -> f64 {
+    let denom = (a.band_count - 1u64).to_f64()
+    let t = pos / denom
+    a.min_hz * std.f64.pow(a.max_hz / a.min_hz, t)
+}
+
+priv fn SpectrumAnalyzer.rebuild_bands(mut a: SpectrumAnalyzer) {
+    let per = a.fft_size.to_f64() / a.sample_rate
+    let half = (a.fft_size / 2u64).to_f64()
+    let i = 0u64
+    while i < a.band_count {
+        let fi = i.to_f64()
+        let hz = a.band_hz_pos(fi)
+        a.center_hz[i] = hz
+        a.center_bin[i] = hz * per
+        // Overlapping 1.5-band octave window preserves exact Parseval sine power even near edges.
+        let lo = a.band_hz_pos(fi - 0.75) * per
+        let hi = a.band_hz_pos(fi + 0.75) * per
+        a.lo_bin[i] = blood_dsp_core.math.clamp_f64(lo, 0.5, half)
+        a.hi_bin[i] = blood_dsp_core.math.clamp_f64(hi, 0.5, half)
+        a.tilt[i] = (a.tilt_db_per_oct * std.f64.log2(hz / 1000.0)).to_f32()
+        i = i + 1u64
+    }
+}
+
+/// Reconfigures sample rate, updates bin/band mapping, and clears state.
+pub fn SpectrumAnalyzer.prepare(mut a: SpectrumAnalyzer, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    a.sample_rate = sr
+    let def_hop = min_u64(a.fft_size / 4u64, max_u64(64u64, std.f64.round(sr / 120.0).to_u64()))
+    a.hop_samples = if def_hop > 0u64 { def_hop } else { 1u64 }
+    a.rebuild_bands()
+    a.reset()
+}
+
+/// Selects the analysis window (`Hann` or `BlackmanHarris`) and re-normalizes coherent gain.
+pub fn SpectrumAnalyzer.set_window(mut a: SpectrumAnalyzer, window: SpectrumWindow) {
+    a.window_kind = window
+    a.rebuild_window()
+}
+
+/// Sets the spectral display tilt in dB/octave anchored at 1 kHz (e.g. `0.0` or `4.5`).
+pub fn SpectrumAnalyzer.set_tilt_db_per_oct(mut a: SpectrumAnalyzer, tilt_db_per_oct: f64) {
+    let t = if is_finite_f64(tilt_db_per_oct) {
+        blood_dsp_core.math.clamp_f64(tilt_db_per_oct, -24.0, 24.0)
+    } else {
+        0.0
+    }
+    a.tilt_db_per_oct = t
+    let i = 0u64
+    while i < a.band_count {
+        a.tilt[i] = (t * std.f64.log2(a.center_hz[i] / 1000.0)).to_f32()
+        i = i + 1u64
+    }
+}
+
+/// Updates frequency range (`min_hz..max_hz`) and recomputes log-spaced band mapping.
+pub fn SpectrumAnalyzer.set_freq_range(mut a: SpectrumAnalyzer, min_hz: f64, max_hz: f64) {
+    if !is_finite_f64(min_hz) || !is_finite_f64(max_hz) || !(min_hz >= 1.0) || !(max_hz > min_hz * 1.1) {
+        return
+    }
+    a.min_hz = min_hz
+    a.max_hz = max_hz
+    a.rebuild_bands()
+}
+
+/// Sets audio-clock rise and fall smoothing time constants in ms (`0.0` = instant).
+pub fn SpectrumAnalyzer.set_ballistics(mut a: SpectrumAnalyzer, rise_ms: f64, fall_ms: f64) {
+    let r = if is_finite_f64(rise_ms) && rise_ms > 0.0 {
+        blood_dsp_core.math.clamp_f64(rise_ms, 0.0, 5000.0)
+    } else {
+        0.0
+    }
+    let f = if is_finite_f64(fall_ms) && fall_ms > 0.0 {
+        blood_dsp_core.math.clamp_f64(fall_ms, 0.0, 20000.0)
+    } else {
+        0.0
+    }
+    a.rise_sec = r * 0.001
+    a.fall_sec = f * 0.001
+}
+
+/// Sets peak-hold duration (`hold_ms`) and subsequent linear falloff rate (`decay_db_per_sec`).
+pub fn SpectrumAnalyzer.set_peak_hold(
+    mut a: SpectrumAnalyzer,
+    hold_ms: f64,
+    decay_db_per_sec: f64,
+) {
+    let h = if is_finite_f64(hold_ms) && hold_ms > 0.0 {
+        blood_dsp_core.math.clamp_f64(hold_ms, 0.0, 30000.0)
+    } else {
+        0.0
+    }
+    let d = if is_finite_f64(decay_db_per_sec) && decay_db_per_sec >= 0.0 {
+        blood_dsp_core.math.clamp_f64(decay_db_per_sec, 0.0, 240.0)
+    } else {
+        20.0
+    }
+    a.peak_hold_sec = h * 0.001
+    a.peak_decay_db_per_sec = d
+}
+
+/// Sets minimum new samples required before `compute()` executes a new FFT frame.
+pub fn SpectrumAnalyzer.set_hop_samples(mut a: SpectrumAnalyzer, hop: u64) {
+    a.hop_samples = if hop < 1u64 { 1u64 } else if hop > a.fft_size { a.fft_size } else { hop }
+}
+
+/// Clears only the peak-hold line back to current band levels (zero allocs).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.reset_peaks(mut a: SpectrumAnalyzer) {
+    let i = 0u64
+    while i < a.band_count {
+        a.peaks[i] = a.bands[i]
+        a.peak_timers[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
+/// Clears input ring buffer, band levels, peak holds, and serial counter (zero allocs).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.reset(mut a: SpectrumAnalyzer) {
+    let i = 0u64
+    while i < a.fft_size {
+        a.ring[i] = 0.0f32
+        a.time_buf[i] = 0.0f32
+        a.re[i] = 0.0f32
+        a.im[i] = 0.0f32
+        i = i + 1u64
+    }
+    let b = 0u64
+    while b < a.band_count {
+        a.bands[b] = a.floor_db
+        a.peaks[b] = a.floor_db
+        a.peak_timers[b] = 0.0f32
+        b = b + 1u64
+    }
+    a.write_pos = 0u64
+    a.fresh = 0u64
+    a.serial = 0u32
+}
+
+/// Pushes one mono sample into the analysis ring buffer (zero heap allocations).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.feed(mut a: SpectrumAnalyzer, sample: f32) {
+    a.ring[a.write_pos] = sanitize_f32(sample)
+    a.write_pos = (a.write_pos + 1u64) & a.ring_mask
+    a.fresh = a.fresh + 1u64
+}
+
+/// Pushes one stereo frame (`0.5 * (l + r)` mono sum) into the analysis ring buffer.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.feed_stereo(mut a: SpectrumAnalyzer, l: f32, r: f32) {
+    let xl = sanitize_f32(l)
+    let xr = sanitize_f32(r)
+    a.feed(0.5f32 * (xl + xr))
+}
+
+/// Pushes a mono `f32` block into the analysis ring buffer.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.feed_block(mut a: SpectrumAnalyzer, samples: [f32]) {
+    let n = samples.len()
+    let i = 0u64
+    while i < n {
+        a.feed(samples[i])
+        i = i + 1u64
+    }
+}
+
+/// Pushes a split stereo `f32` block into the analysis ring buffer.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.feed_stereo_block(mut a: SpectrumAnalyzer, left: [f32], right: [f32]) {
+    let n = min_u64(left.len(), right.len())
+    let i = 0u64
+    while i < n {
+        a.feed_stereo(left[i], right[i])
+        i = i + 1u64
+    }
+}
+
+priv fn SpectrumAnalyzer.bin_power(a: SpectrumAnalyzer, k: u64) -> f64 {
+    let r = a.re[k].to_f64()
+    let im = a.im[k].to_f64()
+    r * r + im * im
+}
+
+/// Runs the windowed FFT, log-spaced octave power aggregation, tilt, audio-clock ballistics,
+/// and peak-hold updates whenever at least `hop_samples` new samples have arrived.
+/// Returns `true` if a new spectrum frame was computed, `false` otherwise. Zero heap allocs.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.compute(mut a: SpectrumAnalyzer) -> bool {
+    if a.fresh < a.hop_samples { return false }
+    let dt = a.fresh.to_f64() / a.sample_rate
+    a.fresh = 0u64
+
+    let n = a.fft_size
+    let mask = a.ring_mask
+    let start = a.write_pos
+    let i = 0u64
+    while i < n {
+        a.time_buf[i] = a.ring[(start + i) & mask] * a.window[i]
+        i = i + 1u64
+    }
+    let re_v = a.re.view_of_mut()
+    let im_v = a.im.view_of_mut()
+    a.fft.forward(a.time_buf.view_of(), mut re_v, mut im_v)
+
+    let rise = if a.rise_sec > 1.0e-9 { (1.0 - std.f64.exp(-dt / a.rise_sec)).to_f32() } else { 1.0f32 }
+    let fall = if a.fall_sec > 1.0e-9 { (1.0 - std.f64.exp(-dt / a.fall_sec)).to_f32() } else { 1.0f32 }
+    let dt_f32 = dt.to_f32()
+    let hold_f32 = a.peak_hold_sec.to_f32()
+    let decay_rate = a.peak_decay_db_per_sec.to_f32()
+
+    let half_u = n / 2u64
+    let half = half_u.to_f64()
+    let floor = a.floor_db
+    let floor_f64 = floor.to_f64()
+    let inv_enbw = 1.0 / a.enbw
+
+    let b = 0u64
+    while b < a.band_count {
+        let c = a.center_bin[b]
+        let now = floor_f64
+        if c < half {
+            let lo = a.lo_bin[b]
+            let hi = a.hi_bin[b]
+            if hi - lo <= a.enbw {
+                // Narrow low-frequency band: smooth Catmull-Rom interpolation across bins in dB.
+                let cc = blood_dsp_core.math.clamp_f64(c, 1.0, half - 2.0)
+                let k = cc.to_u64()
+                let t = cc - k.to_f64()
+                let p0 = spec_db_of_power(a.bin_power(if k > 1u64 { k - 1u64 } else { 1u64 }))
+                let p1 = spec_db_of_power(a.bin_power(k))
+                let p2 = spec_db_of_power(a.bin_power(k + 1u64))
+                let p3 = spec_db_of_power(a.bin_power(if k + 2u64 < half_u { k + 2u64 } else { half_u }))
+                now = p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+            } else {
+                // Wide octave band: exact fractional-bin Parseval power / ENBW (peak-preserving).
+                let ks_f = std.f64.floor(lo + 0.5)
+                let ke_f = std.f64.floor(hi + 0.5)
+                let k_start = if ks_f < 1.0 { 1u64 } else { ks_f.to_u64() }
+                let k_end = if ke_f >= half { half_u - 1u64 } else if ke_f < 1.0 { 1u64 } else { ke_f.to_u64() }
+                let sum_p = 0.0
+                let peak_p = 0.0
+                let k = k_start
+                while k <= k_end {
+                    let kf = k.to_f64()
+                    let seg_lo = max_f64(lo, kf - 0.5)
+                    let seg_hi = min_f64(hi, kf + 0.5)
+                    let frac = seg_hi - seg_lo
+                    if frac > 0.0 {
+                        let p = a.bin_power(k)
+                        sum_p = sum_p + p * frac
+                        if frac >= 0.5 && p > peak_p {
+                            peak_p = p
+                        }
+                    }
+                    k = k + 1u64
+                }
+                let eff_p = max_f64(sum_p * inv_enbw, peak_p)
+                now = spec_db_of_power(eff_p)
+            }
+        }
+
+        let want = now.to_f32() + a.tilt[b]
+        if !(want > floor && want < 200.0f32) {
+            want = floor
+        }
+        let old = a.bands[b]
+        let cur = old + (if want > old { rise } else { fall }) * (want - old)
+        if !(cur > floor) { cur = floor }
+        a.bands[b] = cur
+
+        // Peak-hold line with exact audio-clock hold timer and linear dB/s decay
+        if cur >= a.peaks[b] {
+            a.peaks[b] = cur
+            a.peak_timers[b] = hold_f32
+        } else if a.peak_timers[b] > dt_f32 {
+            a.peak_timers[b] = a.peak_timers[b] - dt_f32
+        } else {
+            let decay_dt = dt_f32 - a.peak_timers[b]
+            a.peak_timers[b] = 0.0f32
+            let next_pk = a.peaks[b] - decay_rate * decay_dt
+            if next_pk < cur { next_pk = cur }
+            if next_pk < floor { next_pk = floor }
+            a.peaks[b] = next_pk
+        }
+        b = b + 1u64
+    }
+
+    a.serial = (a.serial + 1u32) & 0xFFFFFFu32
+    true
+}
+
+/// Decays bands and peaks smoothly when audio stops arriving; returns `true` while any band is above floor.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.fade(mut a: SpectrumAnalyzer, dt_sec: f64) -> bool {
+    if !is_finite_f64(dt_sec) || !(dt_sec > 0.0) { return false }
+    let drop = (dt_sec * 90.0).to_f32()
+    let pk_drop = (dt_sec * a.peak_decay_db_per_sec).to_f32()
+    let floor = a.floor_db
+    let left = false
+    let i = 0u64
+    while i < a.band_count {
+        if a.bands[i] > floor {
+            let v = a.bands[i] - drop
+            if v <= floor { a.bands[i] = floor } else { a.bands[i] = v; left = true }
+        }
+        if a.peaks[i] > floor {
+            let p = a.peaks[i] - pk_drop
+            if p <= floor { a.peaks[i] = floor } else { a.peaks[i] = p; left = true }
+        }
+        i = i + 1u64
+    }
+    left
+}
+
+/// Center frequency in Hz of band `idx` (`0 .. band_count`).
+pub fn SpectrumAnalyzer.band_hz(a: SpectrumAnalyzer, idx: u64) -> f64 {
+    let clamped = if idx >= a.band_count { a.band_count - 1u64 } else { idx }
+    a.center_hz[clamped]
+}
+
+/// Current smoothed magnitude in dB of band `idx`.
+pub fn SpectrumAnalyzer.band_db(a: SpectrumAnalyzer, idx: u64) -> f32 {
+    if idx >= a.band_count { return a.floor_db }
+    a.bands[idx]
+}
+
+/// Current peak-hold magnitude in dB of band `idx`.
+pub fn SpectrumAnalyzer.peak_db(a: SpectrumAnalyzer, idx: u64) -> f32 {
+    if idx >= a.band_count { return a.floor_db }
+    a.peaks[idx]
+}
+
+/// Read-only slice view of all smoothed band levels in dB.
+pub fn SpectrumAnalyzer.bands_db(a: SpectrumAnalyzer) -> [f32] {
+    a.bands.view_of()
+}
+
+/// Read-only slice view of all peak-hold band levels in dB.
+pub fn SpectrumAnalyzer.peaks_db(a: SpectrumAnalyzer) -> [f32] {
+    a.peaks.view_of()
+}
+
+priv fn quantize_db_u8(db: f32, floor_db: f32, ceil_db: f32) -> u8 {
+    if !is_finite_f32(floor_db) || !is_finite_f32(ceil_db) || !(ceil_db > floor_db) {
+        return 0u8
+    }
+    if !is_finite_f32(db) || db <= floor_db { return 0u8 }
+    if db >= ceil_db { return 255u8 }
+    let norm = (db - floor_db) / (ceil_db - floor_db)
+    let q = std.f32.floor(norm * 255.0f32 + 0.5f32)
+    if !(q >= 0.0f32) { 0u8 } else if q >= 255.0f32 { 255u8 } else { q.to_u8() }
+}
+
+/// Packs all smoothed band levels into `out` as 1 byte/band quantized dB (`floor_db..ceil_db`)
+/// for compact Web/native `rt_blob` delivery.
+pub fn SpectrumAnalyzer.pack_bands_u8(
+    a: SpectrumAnalyzer,
+    mut out: Vec<u8>,
+    floor_db: f32,
+    ceil_db: f32,
+) {
+    let i = 0u64
+    while i < a.band_count {
+        out.push(quantize_db_u8(a.bands[i], floor_db, ceil_db))
+        i = i + 1u64
+    }
+}
+
+/// Packs all peak-hold levels into `out` as 1 byte/band quantized dB (`floor_db..ceil_db`).
+pub fn SpectrumAnalyzer.pack_peaks_u8(
+    a: SpectrumAnalyzer,
+    mut out: Vec<u8>,
+    floor_db: f32,
+    ceil_db: f32,
+) {
+    let i = 0u64
+    while i < a.band_count {
+        out.push(quantize_db_u8(a.peaks[i], floor_db, ceil_db))
+        i = i + 1u64
+    }
+}
+
+/// Zero-allocation slice variant of `pack_bands_u8`: writes up to `min(band_count, dst.len())`
+/// quantized bytes into `dst` and returns the number of bytes written.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn SpectrumAnalyzer.pack_bands_u8_into(
+    a: SpectrumAnalyzer,
+    mut dst: [u8],
+    floor_db: f32,
+    ceil_db: f32,
+) -> u64 {
+    let n = min_u64(a.band_count, dst.len())
+    let i = 0u64
+    while i < n {
+        dst[i] = quantize_db_u8(a.bands[i], floor_db, ceil_db)
+        i = i + 1u64
+    }
+    n
+}
+
+/// Unpacks 1-byte/band quantized dB values from `src` into `dst_db` across `[floor_db, ceil_db]`.
+/// Returns the number of bands unpacked (`min(src.len(), dst_db.len())`). Zero heap allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn unpack_bands_u8(
+    src: [u8],
+    mut dst_db: [f32],
+    floor_db: f32,
+    ceil_db: f32,
+) -> u64 {
+    let n = min_u64(src.len(), dst_db.len())
+    let valid_range = is_finite_f32(floor_db) && is_finite_f32(ceil_db) && ceil_db > floor_db
+    let lo = if is_finite_f32(floor_db) { floor_db } else { SPECTRUM_FLOOR_DB }
+    let span = if valid_range { ceil_db - lo } else { 0.0f32 }
+    let scale = span / 255.0f32
+    let i = 0u64
+    while i < n {
+        dst_db[i] = lo + src[i].to_f32() * scale
+        i = i + 1u64
+    }
+    n
+}
+
+// ============================================================================
+// 5. OnsetMode & OnsetDetector — Pre-Allocated STFT Onset / Transient Detector
+// ============================================================================
+
+/// Onset detection function (ODF) spectral weighting mode.
+@derive(Copy, Eq)
+pub enum OnsetMode {
+    /// Half-wave rectified spectral flux `sum_k max(0, |X_t[k]| - |X_{t-1}[k]|)`.
+    SpectralFlux
+    /// Frequency-weighted high-frequency content flux (emphasizes percussive attacks).
+    HighFreqContent
+    /// Equal blend of `SpectralFlux` and `HighFreqContent`.
+    Combined
+}
+
+/// Real-time-safe pre-allocated STFT onset detector (`fft_size` 512 or 1024, `hop` 128 or 256).
+///
+/// Computes half-wave rectified spectral flux and/or high-frequency-weighted content (HFC),
+/// compares against an adaptive sliding median + local mean threshold (`floor + sensitivity *
+/// 0.5 * (median + mean)`), and enforces a configurable minimum inter-onset holdoff.
+pub struct OnsetDetector {
+    pub sample_rate: f64
+    pub mode: OnsetMode
+    pub sensitivity: f32
+    pub floor: f32
+    pub holdoff_ms: f64
+
+    priv fft_size: u64
+    priv hop_size: u64
+    priv ring_mask: u64
+    priv holdoff_samples: u64
+    priv holdoff_remaining: u64
+
+    priv fft: blood_dsp_core.spectral.RealFftF32
+    priv window: Vec<f32>
+    priv in_ring: Vec<f32>
+    priv write_pos: u64
+    priv samples_seen: u64
+    priv samples_since_hop: u64
+    priv primed: bool
+
+    priv time_buf: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv prev_mag: Vec<f32>
+
+    priv odf_hist: Vec<f32>
+    priv odf_sort: Vec<f32>
+    priv odf_pos: u64
+    priv odf_count: u64
+
+    priv last_str: f32
+    priv last_odf_val: f32
+    priv last_thresh_val: f32
+}
+
+priv fn valid_onset_fft(fft_size: u64) -> u64 {
+    if fft_size == 512u64 || fft_size == 1024u64 { fft_size } else { 512u64 }
+}
+
+priv fn valid_onset_hop(hop_size: u64, fft_size: u64) -> u64 {
+    let h = if hop_size == 128u64 || hop_size == 256u64 { hop_size } else { 128u64 }
+    let max_h = fft_size / 2u64
+    if h > max_h { max_h } else { h }
+}
+
+/// Creates an `OnsetDetector` with defaults: `fft_size = 512`, `hop_size = 128`,
+/// `mode = .Combined`, `sensitivity = 1.5`, `floor = 0.15`, `holdoff_ms = 50.0`.
+pub fn OnsetDetector.new(sample_rate: f64) -> OnsetDetector {
+    OnsetDetector.with_config(sample_rate, 512u64, 128u64, .Combined)
+}
+
+/// Creates an `OnsetDetector` with explicit `fft_size` (512 or 1024), `hop_size` (128 or 256),
+/// and `OnsetMode`.
+pub fn OnsetDetector.with_config(
+    sample_rate: f64,
+    fft_size: u64,
+    hop_size: u64,
+    mode: OnsetMode,
+) -> OnsetDetector {
+    let sr = valid_rate(sample_rate)
+    let n = valid_onset_fft(fft_size)
+    let h = valid_onset_hop(hop_size, n)
+    let bins = n / 2u64 + 1u64
+    let holdoff_ms = 50.0
+    let holdoff_s = std.f64.round(holdoff_ms * 0.001 * sr).to_u64()
+
+    let win = Vec.filled<f32>(n, 0.0f32)
+    let nf = n.to_f64()
+    let scale = 4.0 / nf
+    let i = 0u64
+    while i < n {
+        let w = (0.5 - 0.5 * std.f64.cos(TAU_F64 * i.to_f64() / nf)) * scale
+        win[i] = w.to_f32()
+        i = i + 1u64
+    }
+
+    OnsetDetector {
+        sample_rate: sr
+        mode
+        sensitivity: 1.5f32
+        floor: 0.15f32
+        holdoff_ms
+
+        fft_size: n
+        hop_size: h
+        ring_mask: n - 1u64
+        holdoff_samples: holdoff_s
+        holdoff_remaining: 0u64
+
+        fft: blood_dsp_core.spectral.RealFftF32.new(n)
+        window: move win
+        in_ring: Vec.filled<f32>(n, 0.0f32)
+        write_pos: 0u64
+        samples_seen: 0u64
+        samples_since_hop: 0u64
+        primed: false
+
+        time_buf: Vec.filled<f32>(n, 0.0f32)
+        re: Vec.filled<f32>(n, 0.0f32)
+        im: Vec.filled<f32>(n, 0.0f32)
+        prev_mag: Vec.filled<f32>(bins, 0.0f32)
+
+        odf_hist: Vec.filled<f32>(ONSET_HIST_LEN, 0.0f32)
+        odf_sort: Vec.filled<f32>(ONSET_HIST_LEN, 0.0f32)
+        odf_pos: 0u64
+        odf_count: 0u64
+
+        last_str: 0.0f32
+        last_odf_val: 0.0f32
+        last_thresh_val: 0.15f32
+    }
+}
+
+/// Updates sample rate, recomputes holdoff duration in samples, and resets state.
+pub fn OnsetDetector.prepare(mut d: OnsetDetector, sample_rate: f64) {
+    let sr = valid_rate(sample_rate)
+    d.sample_rate = sr
+    d.holdoff_samples = std.f64.round(d.holdoff_ms * 0.001 * sr).to_u64()
+    d.reset()
+}
+
+pub fn OnsetDetector.set_mode(mut d: OnsetDetector, mode: OnsetMode) {
+    d.mode = mode
+}
+
+pub fn OnsetDetector.set_sensitivity(mut d: OnsetDetector, sensitivity: f32) {
+    d.sensitivity = if is_finite_f32(sensitivity) {
+        blood_dsp_core.math.clamp_f32(sensitivity, 0.0f32, 20.0f32)
+    } else {
+        1.5f32
+    }
+}
+
+pub fn OnsetDetector.set_floor(mut d: OnsetDetector, floor: f32) {
+    d.floor = if is_finite_f32(floor) {
+        blood_dsp_core.math.clamp_f32(floor, 0.0f32, 100.0f32)
+    } else {
+        0.15f32
+    }
+}
+
+pub fn OnsetDetector.set_holdoff_ms(mut d: OnsetDetector, holdoff_ms: f64) {
+    let ms = if is_finite_f64(holdoff_ms) {
+        blood_dsp_core.math.clamp_f64(holdoff_ms, 0.0, 2000.0)
+    } else {
+        50.0
+    }
+    d.holdoff_ms = ms
+    d.holdoff_samples = std.f64.round(ms * 0.001 * d.sample_rate).to_u64()
+}
+
+/// Clears ring buffer, previous spectrum, adaptive threshold history, and holdoff (zero allocs).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn OnsetDetector.reset(mut d: OnsetDetector) {
+    let i = 0u64
+    while i < d.fft_size {
+        d.in_ring[i] = 0.0f32
+        d.time_buf[i] = 0.0f32
+        d.re[i] = 0.0f32
+        d.im[i] = 0.0f32
+        i = i + 1u64
+    }
+    let bins = d.fft_size / 2u64 + 1u64
+    let k = 0u64
+    while k < bins {
+        d.prev_mag[k] = 0.0f32
+        k = k + 1u64
+    }
+    let h = 0u64
+    while h < ONSET_HIST_LEN {
+        d.odf_hist[h] = 0.0f32
+        d.odf_sort[h] = 0.0f32
+        h = h + 1u64
+    }
+    d.write_pos = 0u64
+    d.samples_seen = 0u64
+    d.samples_since_hop = 0u64
+    d.primed = false
+    d.holdoff_remaining = 0u64
+    d.odf_pos = 0u64
+    d.odf_count = 0u64
+    d.last_str = 0.0f32
+    d.last_odf_val = 0.0f32
+    d.last_thresh_val = d.floor
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn OnsetDetector.evaluate_hop(mut d: OnsetDetector) -> bool {
+    let n = d.fft_size
+    let mask = d.ring_mask
+    let start = d.write_pos
+    let i = 0u64
+    while i < n {
+        d.time_buf[i] = d.in_ring[(start + i) & mask] * d.window[i]
+        i = i + 1u64
+    }
+    let re_v = d.re.view_of_mut()
+    let im_v = d.im.view_of_mut()
+    d.fft.forward(d.time_buf.view_of(), mut re_v, mut im_v)
+
+    let bins = n / 2u64 + 1u64
+    let half_f = (n / 2u64).to_f32()
+
+    // First full FFT frame establishes the baseline spectrum `prev_mag` (no prior frame exists).
+    if !d.primed {
+        let k0 = 0u64
+        while k0 < bins {
+            let rr = d.re[k0]
+            let ii = d.im[k0]
+            d.prev_mag[k0] = std.f32.sqrt(rr * rr + ii * ii)
+            k0 = k0 + 1u64
+        }
+        d.primed = true
+        d.last_odf_val = 0.0f32
+        d.last_thresh_val = d.floor
+        return false
+    }
+
+    let odf = 0.0f32
+    match d.mode {
+        .SpectralFlux => {
+            let pm = d.prev_mag.view_of_mut()
+            odf = blood_dsp_core.spectral.spectral_flux(d.re.view_of(), d.im.view_of(), mut pm, bins)
+        }
+        .HighFreqContent => {
+            let hfc = 0.0f32
+            let inv_half = 2.0f32 / half_f
+            let k = 1u64
+            while k < bins {
+                let rr = d.re[k]
+                let ii = d.im[k]
+                let m = std.f32.sqrt(rr * rr + ii * ii)
+                let diff = m - d.prev_mag[k]
+                if diff > 0.0f32 {
+                    hfc = hfc + (k.to_f32() * inv_half) * diff
+                }
+                d.prev_mag[k] = m
+                k = k + 1u64
+            }
+            odf = hfc
+        }
+        .Combined => {
+            let sf = 0.0f32
+            let hfc = 0.0f32
+            let inv_half = 2.0f32 / half_f
+            let k = 1u64
+            while k < bins {
+                let rr = d.re[k]
+                let ii = d.im[k]
+                let m = std.f32.sqrt(rr * rr + ii * ii)
+                let diff = m - d.prev_mag[k]
+                if diff > 0.0f32 {
+                    sf = sf + diff
+                    hfc = hfc + (k.to_f32() * inv_half) * diff
+                }
+                d.prev_mag[k] = m
+                k = k + 1u64
+            }
+            odf = 0.5f32 * (sf + hfc)
+        }
+    }
+
+    if !is_finite_f32(odf) || !(odf > 0.0f32) {
+        odf = 0.0f32
+    }
+
+    // Adaptive threshold from sliding median + local mean of recent ODF history
+    let med = 0.0f32
+    let mean = 0.0f32
+    let cnt = d.odf_count
+    if cnt > 0u64 {
+        let sum = 0.0f32
+        let j = 0u64
+        while j < cnt {
+            let v = d.odf_hist[j]
+            d.odf_sort[j] = v
+            sum = sum + v
+            j = j + 1u64
+        }
+        mean = sum / cnt.to_f32()
+        // In-place insertion sort on small pre-allocated scratch (max 15 elements, zero allocs)
+        let a = 1u64
+        while a < cnt {
+            let key = d.odf_sort[a]
+            let p = a
+            while p > 0u64 && d.odf_sort[p - 1u64] > key {
+                d.odf_sort[p] = d.odf_sort[p - 1u64]
+                p = p - 1u64
+            }
+            d.odf_sort[p] = key
+            a = a + 1u64
+        }
+        let mid = cnt / 2u64
+        med = if (cnt & 1u64) == 1u64 {
+            d.odf_sort[mid]
+        } else {
+            0.5f32 * (d.odf_sort[mid - 1u64] + d.odf_sort[mid])
+        }
+    }
+
+    let thresh = d.floor + d.sensitivity * 0.5f32 * (med + mean)
+    d.last_odf_val = odf
+    d.last_thresh_val = thresh
+
+    // Record current ODF into circular history
+    d.odf_hist[d.odf_pos] = odf
+    d.odf_pos = d.odf_pos + 1u64
+    if d.odf_pos >= ONSET_HIST_LEN { d.odf_pos = 0u64 }
+    if d.odf_count < ONSET_HIST_LEN { d.odf_count = d.odf_count + 1u64 }
+
+    if d.holdoff_remaining == 0u64 && odf > thresh {
+        d.last_str = odf
+        d.holdoff_remaining = d.holdoff_samples
+        return true
+    }
+    false
+}
+
+/// Processes one mono sample (`f32`) and returns `true` when an onset triggers.
+/// Zero heap allocations.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn OnsetDetector.process_sample(mut d: OnsetDetector, sample: f32) -> bool {
+    d.in_ring[d.write_pos] = sanitize_f32(sample)
+    d.write_pos = (d.write_pos + 1u64) & d.ring_mask
+    d.samples_seen = d.samples_seen + 1u64
+    d.samples_since_hop = d.samples_since_hop + 1u64
+    if d.holdoff_remaining > 0u64 {
+        d.holdoff_remaining = d.holdoff_remaining - 1u64
+    }
+
+    if !d.primed {
+        if d.samples_seen >= d.fft_size {
+            d.samples_since_hop = 0u64
+            return d.evaluate_hop()
+        }
+        return false
+    }
+
+    if d.samples_since_hop >= d.hop_size {
+        d.samples_since_hop = 0u64
+        return d.evaluate_hop()
+    }
+    false
+}
+
+/// Processes one stereo frame (`0.5 * (l + r)` mono sum) and returns `true` on onset.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn OnsetDetector.process_stereo(mut d: OnsetDetector, l: f32, r: f32) -> bool {
+    let xl = sanitize_f32(l)
+    let xr = sanitize_f32(r)
+    d.process_sample(0.5f32 * (xl + xr))
+}
+
+/// Processes a block of mono `f32` samples and returns `true` if any onset fired in the block.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn OnsetDetector.process_block(mut d: OnsetDetector, samples: [f32]) -> bool {
+    let fired = false
+    let n = samples.len()
+    let i = 0u64
+    while i < n {
+        if d.process_sample(samples[i]) {
+            fired = true
+        }
+        i = i + 1u64
+    }
+    fired
+}
+
+/// ODF strength recorded when the most recent onset fired (`0.0` before first onset / after reset).
+pub fn OnsetDetector.last_strength(d: OnsetDetector) -> f32 { d.last_str }
+
+/// Latest hop ODF value (for metering/debugging).
+pub fn OnsetDetector.last_odf(d: OnsetDetector) -> f32 { d.last_odf_val }
+
+/// Latest adaptive threshold value.
+pub fn OnsetDetector.last_threshold(d: OnsetDetector) -> f32 { d.last_thresh_val }
+
+/// Configured STFT frame size (`512` or `1024`).
+pub fn OnsetDetector.fft_size(d: OnsetDetector) -> u64 { d.fft_size }
+
+/// Configured STFT hop size (`128` or `256`).
+pub fn OnsetDetector.hop_size(d: OnsetDetector) -> u64 { d.hop_size }
