@@ -273,7 +273,7 @@ web-assets:
         cwebp -quiet -q 82 -resize 400 0 "$f" -o "assets/examples/thumbs/$(basename "$f" .png).webp"
     done
     for f in assets/fonts/*.ttf; do
-        case "$f" in */instrument-sans-*) continue ;; esac # a plugin asset, loaded as TTF
+        case "$f" in */instrument-sans-* | */archivo-*) continue ;; esac # a plugin asset, loaded as TTF
         uvx --quiet --from fonttools --with brotli fonttools ttLib.woff2 compress -o "assets/fonts/woff2/$(basename "$f" .ttf).woff2" "$f"
     done
 

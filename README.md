@@ -147,6 +147,11 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
       <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_eq">Blood EQ</a></strong><br>
       <sub>4→2 · 24-band equalizer: matched filters, stereo, left/right and mid/side bands, dynamic bells &amp; shelves with external side-chain, and a curve you edit over the live spectrum</sub>
     </td>
+    <td align="center" width="33%">
+      <a href="https://helgesverre.github.io/blood-dsp/#blood_brigade"><img src="assets/examples/blood_brigade.png" alt="Blood Brigade Chorus and BBD Delay" width="300"></a><br>
+      <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_brigade">Blood Brigade</a></strong><br>
+      <sub>2→2 · Two-button stereo chorus (Shift-click lights both) and a bucket-brigade delay with compander, tap tempo, host sync &amp; feedback up to self-oscillation</sub>
+    </td>
   </tr>
 </table>
 
