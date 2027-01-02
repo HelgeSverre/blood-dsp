@@ -185,7 +185,7 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | `doctor [--json]` | Checks Blood `0.0.28`, Clang/MSVC (`BLOOD_CC`), `wasm-ld`, validators, Node, and platform tools (OS-aware on macOS, Linux, and Windows). |
 | `update [--version <ref>]` | Updates an installed Blood DSP SDK & CLI to the latest release or specified Git tag/branch. |
 | `new <name>` | Scaffolds a standalone zero-FFI pure-Blood plugin + starter unit tests (`--archetype fx\|synth\|midi-fx\|hw-editor`, `--gui`, `--dir`, `--sdk-tag`, `--sdk-branch`, `--workspace-deps`, `--emit-entry`, `--force`). |
-| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,vst3,auv2,lv2,wasm,wam2,wclap,standalone` — `vst3`/`auv2`/`au` alias `direct-vst3`/`direct-auv2`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to all 8 on macOS and `clap,vst3,lv2,wasm,wam2,wclap,standalone` on Linux and Windows. |
+| `bundle <path>` | Auto-generates the FFI entry crate (if needed) and builds bundles (`--formats clap,vst3,auv2,lv2,aax,wasm,wam2,wclap,standalone` — `vst3`/`auv2`/`au` alias `direct-vst3`/`direct-auv2`, `aax` is opt-in BYO-SDK via `BLOOD_AAX_SDK_DIR`/`--aax-sdk`, `--has-gui`, `--out-dir`, `--subtype`, `--core`). Defaults to 8 formats on macOS and 7 on Linux/Windows (`aax` excluded by default). |
 | `lint-rt [paths...]` | Runs the Layer-4 static RT-safety linter on the given plugin path(s) (or all framework packages when omitted; supports `--self-test`). |
 | `check` | Runs `blood check` in the current Blood plugin/workspace (or framework repo). |
 | `test` | Runs `blood test --release` in the current Blood plugin/workspace (`-k`/`--filter`, or `--sanitizers` for ASan/TSan/UBSan). |
@@ -196,11 +196,11 @@ Installed globally via `scripts/install.sh` (macOS/Linux) or `scripts/install.ps
 | `serve [--plugin-dir <dir>\|--dir <dir>]` | Serves a consumer plugin web preview (with COOP/COEP headers, SDK fonts, and `/__reload` polling) or static site (`--host`, `--port`, `--open`). |
 | `package` | Packages staged bundles (`--input-dir`, default `./dist`) into release installers (`--installer tarball\|pkg\|dmg\|deb\|inno`, `--out-dir`, `--name`, `--version`, `--sign-identity`, `--notarize-profile`) + `SHA256SUMS.txt` + SBOM `manifest.json` (auto-discovers Inno Setup 6 & 7 `ISCC.exe` on Windows). |
 | `gen-entry` | Generates or verifies (`--check`) a standalone `<slug>_entry` C-ABI wrapper crate from a pure `caps: []` plugin + `plugin.json`. |
-| `gen-meta` | Emits C profile headers, LV2 `.ttl` files (`ui:CocoaUI`/`ui:X11UI`/`ui:WindowsUI`), CLAP `.bdsp-preset` files, or WAM 2.0 bundles from `plugin.json` (`--check` for drift detection). |
+| `gen-meta` | Emits C profile headers, AAX companion headers (`--emit-aax-header`), PeTE Avid `PageTables` XML (`--emit-aax-pagetable`), LV2 `.ttl` files (`ui:CocoaUI`/`ui:X11UI`/`ui:WindowsUI`), CLAP `.bdsp-preset` files, or WAM 2.0 bundles from `plugin.json` (`--check` for drift detection). |
 | `icons` | Generates `.icns`, Windows `.ico`/`.rc`, Linux `.desktop` + hicolor icons, VST3 1×/2× snapshots, macOS `.app`, and WAM 2.0 thumbnails purely in Blood. |
 | `embed-fonts` / `embed-assets` | Generates `blood_default_fonts.h` (SIL OFL fonts) or per-plugin `blood_plugin_assets.h` (embedded images, fonts, `file_types`). |
 | `auv3` | Builds signed macOS AUv3 `.appex` + host `.app`, or real **iOS/iPadOS `arm64` AUv3** with `--ios` (`--sdk iphoneos\|iphonesimulator`, `--min-ios 17.4`, `--no-canvas`). |
-| `direct-vst3` / `direct-auv2` / `wclap` | Builds Phase-2 zero-C++ Direct C11 VST3/AUv2 or freestanding zero-import WCLAP32 bundles. |
+| `direct-vst3` / `direct-auv2` / `direct-aax` / `wclap` | Builds Phase-2 zero-C++ Direct C11 VST3/AUv2, opt-in BYO-SDK Pro Tools AAX (macOS/Windows x64), or freestanding zero-import WCLAP32 bundles. |
 
 ### Framework Repo & Reference Portfolio Commands
 

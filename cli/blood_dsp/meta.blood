@@ -15,7 +15,7 @@ namespace blood_dsp_cli
 // 1. Internal Rich Metadata Model (Preserves Full JSON Schema Fidelity)
 // ============================================================================
 
-priv struct MetaBus {
+pub struct MetaBus {
     pub id: u32
     pub symbol: str
     pub name: str
@@ -27,14 +27,14 @@ priv struct MetaBus {
     pub explicit_is_optional: bool
 }
 
-priv struct MetaBusConfig {
+pub struct MetaBusConfig {
     pub id: u32
     pub name: str
     pub main_in_channels: u32
     pub main_out_channels: u32
 }
 
-priv struct MetaParam {
+pub struct MetaParam {
     pub id: u32
     pub symbol: str
     pub name: str
@@ -47,18 +47,19 @@ priv struct MetaParam {
     pub poly_mod: bool
     pub lv2_invert_enabled: bool
     pub exponent: f64
+    pub is_log: bool
     pub units: str
     pub choices: Vec<str>
 }
 
-priv struct MetaRemotePage {
+pub struct MetaRemotePage {
     pub id: u32
     pub section: str
     pub name: str
     pub param_ids: Vec<u32>
 }
 
-priv struct MetaPreset {
+pub struct MetaPreset {
     pub name: str
     pub category: str
     pub load_key: str
@@ -72,7 +73,7 @@ priv struct MetaGenSpec {
     pub cwd: str
 }
 
-priv struct MetaPlugin {
+pub struct MetaPlugin {
     pub vendor: str
     pub url: str
     pub email: str
@@ -104,9 +105,10 @@ priv struct MetaPlugin {
     pub params: Vec<MetaParam>
     pub remote_pages: Vec<MetaRemotePage>
     pub presets: Vec<MetaPreset>
+    pub aax: AaxConfigSpec
 }
 
-priv struct MetaManifest {
+pub struct MetaManifest {
     pub dir: str
     pub plugins: Vec<MetaPlugin>
 }
@@ -451,6 +453,7 @@ priv fn meta_from_plugin(p: PluginEntry) -> MetaPlugin {
             poly_mod: false
             lv2_invert_enabled: infer_lv2_invert_enabled(pr)
             exponent: pr.exponent
+            is_log: pr.is_log
             units: pr.units.clone()
             choices: move chs
         })
@@ -534,6 +537,27 @@ priv fn meta_from_plugin(p: PluginEntry) -> MetaPlugin {
         params: move prms
         remote_pages: move rpages
         presets: move presets
+        aax: clone_aax_config(p.aax)
+    }
+}
+
+priv fn clone_aax_config(a: AaxConfigSpec) -> AaxConfigSpec {
+    let sids = Vec.with_capacity<(str, str)>(a.stem_ids.len())
+    let i = 0u64
+    while i < a.stem_ids.len() {
+        let (k, v) = a.stem_ids[i]
+        sids.push((k.clone(), v.clone()))
+        i = i + 1u64
+    }
+    AaxConfigSpec {
+        manufacturer: a.manufacturer.clone()
+        product: a.product.clone()
+        category: a.category.clone()
+        has_audiosuite: a.has_audiosuite
+        audiosuite: a.audiosuite
+        has_gr_meter: a.has_gr_meter
+        gr_meter: a.gr_meter
+        stem_ids: move sids
     }
 }
 
@@ -1981,6 +2005,9 @@ priv fn parse_and_validate_param_node(
     }
 
     let exp = match pr.get("exponent") { .Some(v) => node_is_finite_num(v) ?? 1.0, .None => 1.0 }
+    let log_flag = match pr.get("log") { .Some(bn) => bn.as_bool() ?? false, .None => false }
+    let scale_s = to_lower_ascii(node_str_or(pr, "scale", ""))
+    let is_log = log_flag || scale_s == "log" || scale_s == "logarithmic"
     let units = node_str_or(pr, "units", "")
     let choices = Vec.new<str>()
     match pr.get("choices") {
@@ -2009,6 +2036,7 @@ priv fn parse_and_validate_param_node(
         poly_mod: poly_mod
         lv2_invert_enabled: inv
         exponent: exp
+        is_log: is_log
         units: move units
         choices: move choices
     })
@@ -2881,6 +2909,57 @@ priv fn load_and_validate_meta_doc(
             .None => {}
         }
 
+        // 10. Optional `aax` overrides block
+        let aax_cfg = empty_aax_config()
+        match p.get("aax") {
+            .Some(an) => if !an.is_null() {
+                if !an.is_object() {
+                    errs.push("${plabel}: `aax` must be a JSON object")
+                } else {
+                    aax_cfg.manufacturer = node_str_or(an, "manufacturer", "")
+                    aax_cfg.product = node_str_or(an, "product", "")
+                    aax_cfg.category = node_str_or(an, "category", "")
+                    match an.get("audiosuite") {
+                        .Some(bv) => match bv.as_bool() {
+                            .Some(b) => { aax_cfg.has_audiosuite = true; aax_cfg.audiosuite = b }
+                            .None => errs.push("${plabel}: `aax.audiosuite` must be a boolean")
+                        }
+                        .None => {}
+                    }
+                    match an.get("gr_meter") {
+                        .Some(bv) => match bv.as_bool() {
+                            .Some(b) => { aax_cfg.has_gr_meter = true; aax_cfg.gr_meter = b }
+                            .None => errs.push("${plabel}: `aax.gr_meter` must be a boolean")
+                        }
+                        .None => {}
+                    }
+                    match an.get("stem_ids") {
+                        .Some(sobj) => if !sobj.is_null() {
+                            if !sobj.is_object() {
+                                errs.push("${plabel}: `aax.stem_ids` must be a JSON object mapping stem keys (e.g. \"2x2\") to 4-char IDs")
+                            } else {
+                                let sit = sobj.fields()
+                                while true {
+                                    match sit.next(sobj) {
+                                        .Some(fld) => {
+                                            let k = fld.key_str()
+                                            match fld.value.as_str() {
+                                                .Some(v) => aax_cfg.stem_ids.push((move k, v))
+                                                .None => errs.push("${plabel}: `aax.stem_ids.${k}` must be a 4-char string")
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+
         let lv2_state_key = node_str_or(p, "lv2_state_key", if !lv2_uri.is_empty() { "${lv2_uri}#state" } else { "" })
         out_plugins.push(MetaPlugin {
             vendor: node_str_or(p, "vendor", def_vendor)
@@ -2914,14 +2993,34 @@ priv fn load_and_validate_meta_doc(
             params: move params
             remote_pages: move remote_pages
             presets: move presets
+            aax: move aax_cfg
         })
         pidx = pidx + 1u64
     }
 
+    let built = MetaManifest { dir: manifest_dir.clone(), plugins: move out_plugins }
+    if errs.is_empty() {
+        let _ = resolve_aax_manifest(built, mut errs)
+    }
+
     LoadMetaOutcome {
-        manifest: .Some(MetaManifest { dir: manifest_dir.clone(), plugins: move out_plugins })
+        manifest: .Some(move built)
         load_error: ""
         schema_errors: move errs
+    }
+}
+
+/// Loads a `plugin.json` file into the full-fidelity `MetaManifest` model.
+pub fn load_meta_manifest_file(manifest_path: str) -> MetaManifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let abs = resolve_abs(manifest_path)
+    let raw = read_text_nobom(abs)?
+    let doc = try { std.json.Doc.parse(raw)? } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0u64 }
+    }
+    let outcome = load_and_validate_meta_doc(doc, path_parent(abs))
+    match outcome.manifest {
+        .Some(mm) => move mm
+        .None => fail std.Malformed { at: 0u64 }
     }
 }
 
@@ -3014,6 +3113,9 @@ priv fn gen_meta_usage() -> str {
     b.push_str("  --emit-wam2 <dir>       Output directory for WAM 2.0 bundle(s)\n")
     b.push_str("  --wasm <path>           Compiled wasm32 dsp.wasm to stage into WAM 2.0 bundle\n")
     b.push_str("  --emit-presets <dir>    Output directory for .bdsp-preset factory files\n")
+    b.push_str("  --emit-aax-pagetable <p> Output path for Avid Pro Tools PageTables XML\n")
+    b.push_str("  --emit-aax-header <p>   Output path for AAX companion profile header\n")
+    b.push_str("  --aax-pagetable-name <f> PageTable XML filename recorded inside AAX header (default: <Name>.xml)\n")
     b.push_str("  --check                 Validate schema and compare outputs against disk without writing\n")
     b.push_str("  --run-generators        Execute declared `params_generator` hook(s) before loading\n")
     b.to_str() ?? ""
@@ -3036,6 +3138,9 @@ pub fn cmd_gen_meta(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys
     let emit_wam2 = ""
     let wasm_path = ""
     let emit_presets = ""
+    let emit_aax_pt = ""
+    let emit_aax_hdr = ""
+    let aax_pt_name = ""
     let check_mode = false
     let run_generators = false
 
@@ -3053,7 +3158,7 @@ pub fn cmd_gen_meta(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys
             i = i + 1u64
         } else {
             let (flag, eq_val) = split_opt_eq(a)
-            let is_val_flag = flag == "--manifest" || flag == "--emit-c-header" || flag == "--emit-lv2" || flag == "--lv2-binary" || flag == "--lv2-ui-binary" || flag == "--emit-wam2" || flag == "--wasm" || flag == "--emit-presets"
+            let is_val_flag = flag == "--manifest" || flag == "--emit-c-header" || flag == "--emit-lv2" || flag == "--lv2-binary" || flag == "--lv2-ui-binary" || flag == "--emit-wam2" || flag == "--wasm" || flag == "--emit-presets" || flag == "--emit-aax-pagetable" || flag == "--emit-aax-header" || flag == "--aax-pagetable-name"
             if !is_val_flag {
                 std.sys.Stdio.eprintln("ERROR: unknown gen-meta option '${a}'")
                 return 2i32
@@ -3077,6 +3182,9 @@ pub fn cmd_gen_meta(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys
             else if flag == "--emit-wam2" { emit_wam2 = v }
             else if flag == "--wasm" { wasm_path = v }
             else if flag == "--emit-presets" { emit_presets = v }
+            else if flag == "--emit-aax-pagetable" { emit_aax_pt = v }
+            else if flag == "--emit-aax-header" { emit_aax_hdr = v }
+            else if flag == "--aax-pagetable-name" { aax_pt_name = v }
         }
     }
 
@@ -3218,6 +3326,25 @@ pub fn cmd_gen_meta(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys
             }
         }
 
+        if !emit_aax_pt.is_empty() {
+            checked_count = checked_count + 1u64
+            match diff_against_disk(emit_aax_pt, emit_aax_pagetable_xml_meta(m)) {
+                .Some(d) => mismatches.push(d)
+                .None => {}
+            }
+        }
+
+        if !emit_aax_hdr.is_empty() {
+            let pt_nm = if !aax_pt_name.is_empty() { aax_pt_name.clone() }
+                else if !emit_aax_pt.is_empty() { path_filename(emit_aax_pt) }
+                else { "${m.plugins[0].name}.xml" }
+            checked_count = checked_count + 1u64
+            match diff_against_disk(emit_aax_hdr, emit_aax_c_header_meta(m, pt_nm)) {
+                .Some(d) => mismatches.push(d)
+                .None => {}
+            }
+        }
+
         if !mismatches.is_empty() {
             std.sys.Stdio.eprintln("ERROR: --check failed for ${manifest_arg} (${std.text.show(mismatches.len())} file(s) out of date):")
             let mi = 0u64
@@ -3270,6 +3397,19 @@ pub fn cmd_gen_meta(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys
             if n > 0u64 {
                 println_out("[OK] Generated ${std.text.show(n)} .bdsp-preset factory file(s) -> ${emit_presets}")
             }
+        }
+
+        if !emit_aax_pt.is_empty() {
+            write_text_mode(emit_aax_pt, emit_aax_pagetable_xml_meta(m), 420u32)?
+            println_out("[OK] Generated Avid AAX PageTables XML -> ${emit_aax_pt} (${std.text.show(m.plugins.len())} plugin(s))")
+        }
+
+        if !emit_aax_hdr.is_empty() {
+            let pt_nm = if !aax_pt_name.is_empty() { aax_pt_name.clone() }
+                else if !emit_aax_pt.is_empty() { path_filename(emit_aax_pt) }
+                else { "${m.plugins[0].name}.xml" }
+            write_text_mode(emit_aax_hdr, emit_aax_c_header_meta(m, pt_nm), 420u32)?
+            println_out("[OK] Generated AAX companion header -> ${emit_aax_hdr} (${std.text.show(m.plugins.len())} plugin(s))")
         }
         0i32
     } catch {

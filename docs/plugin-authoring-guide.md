@@ -284,6 +284,7 @@ If you already have DSP code in a standalone pure-Blood (`caps: []`) crate — s
 - **Stepped / discrete / bypass parameters:** Add `"stepped": true`, `"scale": "log" | "power" | "stepped" | "toggle" | "enum"`, `"is_bypass": true`, or `"presets": [...]` for CLAP preset discovery.
 - **Sidechain bus and file input:** a second `in_buses` entry with `"is_sidechain": true`, and `"file_types": ["wav"]`; see section 5.
 - **Apple FourCC rule:** `auv2_manufacturer` and `auv2_subt` must be 4 ASCII characters with at least one uppercase letter.
+- **Pro Tools AAX overrides:** Add an optional `"aax"` block (`manufacturer`, `product`, `category`, `audiosuite`, `gr_meter`, `stem_ids`) to customize AAX IDs and features; see the **[Pro Tools AAX Guide](aax-pro-tools.md)**.
 
 ---
 
@@ -624,9 +625,14 @@ Select specific formats with `--formats` (`vst3` and `auv2`/`au` are aliases for
 # Native desktop formats only (macOS)
 blood-dsp bundle . --formats clap,vst3,auv2,lv2,standalone --out-dir dist
 
+# Optional Pro Tools AAX (macOS & Windows x64, requires your local Avid AAX SDK via BLOOD_AAX_SDK_DIR / --aax-sdk)
+blood-dsp bundle . --formats aax --out-dir dist
+
 # Web formats only (macOS or Linux)
 blood-dsp bundle . --formats wasm,wam2,wclap --out-dir dist
 ```
+
+See the **[Pro Tools AAX Guide](aax-pro-tools.md)** for `BLOOD_AAX_SDK_DIR` setup, `"aax"` manifest overrides, PeTE `PageTables` XML generation, DigiShell validation, and PACE signing.
 
 ### Real-Time Safety, Unit Tests & Sanitizers
 

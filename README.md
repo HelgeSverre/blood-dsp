@@ -166,7 +166,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
 
 ## Highlights
 
-- **One pure-Blood codebase, every target:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
+- **One pure-Blood codebase, every target:** Write zero FFI in your `caps: []` plugin crate; `blood-dsp bundle` synthesizes the thin entry boundary and ships **CLAP, VST3, AUv2, AUv3 (macOS & iOS), LV2 (auto `.ttl`), optional BYO-SDK Pro Tools AAX, Standalone, AudioWorklet ESM, WAM 2.0, and zero-import WCLAP32**.
 - **4-layer real-time safety:** Empty `needs {}` effects ban I/O, clocks, tasks, and `Unsafe` at compile time; `linear` assets + `ReaperCap` prevent audio-thread frees; `@budget(max_heap_allocs: 0)` catches accidental allocations; `blood-dsp lint-rt` and outer C-shim FTZ/DAZ (`blood_rt_guard.h`) close remaining holes.
 - **Hardware-accelerated native & browser UIs:** Pure-Blood `Canvas2D` vector streams render identically via **macOS Metal GPU** (default `CAMetalLayer` w/ automatic CoreGraphics fallback — `1` draw call, `16×–37×` faster than CG), **iOS UIKit/CoreGraphics**, **Windows Direct2D + DirectWrite OFL fonts**, **Linux X11/Cairo/Pango**, and **HTML5 Canvas2D**, with native **macOS `NSAccessibility`**, **Windows UIA**, **Linux AT-SPI2**, and **Web ARIA** built in.
 - **Ready-made plugin controls:** Knobs, faders, menus, envelopes, step editors, a keyboard, spectrum displays and meters share one look, with light and dark versions. See them all in the **[Widget Library](docs/widgets.md)**.
@@ -292,6 +292,7 @@ Building an editor? The **[Widget Library](docs/widgets.md)** shows every ready-
 | **Audio Unit v2** | macOS | `.component` (`sandboxSafe`) | Patched `clap-wrapper` + Phase-2 zero-C++ Direct C11 AUv2 (`AUCocoaUIBase`, UMP, `0→12` multi-out, `4→2` sidechain) | `auval -strict`, `pluginval` L10 |
 | **Audio Unit v3** | macOS & **iOS/iPadOS** (`arm64`) | `.appex` + host `.app` | AppKit `AUViewController` (macOS) & UIKit touch/Retina `BloodAuv3View_iOS` (`iphoneos` & Simulator) | `auval -oop -strict`, iPad & iPhone |
 | **LV2 1.18** | macOS, Linux, Windows | `.lv2/` + auto `.ttl` | Direct C11 adapter + out-of-process `ui:CocoaUI`, `ui:X11UI`, & `ui:WindowsUI` (vendored LV2 1.18 headers) | `sord_validate`, `lv2lint -Ewarn`, live Win32 probe |
+| **Pro Tools AAX** *(optional BYO-SDK)* | macOS, Windows x64 | `.aaxplugin` + PeTE `PageTables` XML | Direct C++17 adapter (`BLOOD_AAX_SDK_DIR`, 0 vendored Avid files), Metal/CG `NSView` & Direct2D `HWND`, AudioSuite, sidechain, `CLGain` GR meter, Aux Output Stems, `MIDIEffect` | Avid DigiShell (`aaxval` + `aaxh`), `aax_mock_host` (0 RT allocs) |
 | **Standalone** | macOS, Linux, Windows | Native app + CLI | Native `blood-dsp bundle` (`miniaudio`, CoreMIDI/ALSA/WinMM, headless `--snapshot`/`--bench`/`--drag`/`--file`) | Automated PNG, file-drop & bench suite |
 | **AudioWorklet ESM** | Chrome, Firefox, Safari | `*_core.wasm` (0 imports) | HTML5 Canvas2D (`devicePixelRatio`) + `BloodA11yOverlay` ARIA + SAB / `MessagePort` + `rt-blob` | Node v22 + the plugin Playground |
 | **WAM 2.0** | WAM 2.0 hosts | Zero-GC `BloodWamProcessor` + `descriptor.json` | Canvas2D + WebAudio worklet | Node syntax & WAM metadata checks |
@@ -336,7 +337,11 @@ flowchart LR
 
 ### For Plugin Authors
 - **[Plugin Authoring & Distribution Guide](docs/plugin-authoring-guide.md)** — Installing the CLI, consuming `.Git` packages, scaffolding zero-FFI plugins, `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 builds.
+<<<<<<< HEAD
 - **[Widget Library](docs/widgets.md)** — Every standard widget with a picture, its parameters and a code example.
+=======
+- **[Pro Tools AAX (BYO-SDK) Guide](docs/aax-pro-tools.md)** — Optional MIT-clean Pro Tools AAX target (`--formats aax`) on macOS & Windows x64 using your local Avid AAX SDK, PeTE `PageTables` XML, DigiShell validation, and PACE signing.
+>>>>>>> b342096 (feat(aax): add optional BYO-SDK Pro Tools AAX target (#26))
 - **[External Blood DSP Libraries Guide](docs/external-dsp-libraries.md)** — Wrapping third-party `caps: []` Blood DSP crates (`blood-sound`, `bruit`, or internal libraries) inside Blood DSP plugins with verified lifecycle, `AssetPipe`, `SoftBypass`, and `lint-rt` patterns.
 - **[API Reference](docs/api-reference.md)** — Source-verified reference for the Blood packages, C-ABI headers, Web JS runtime modules, and `blood-dsp` CLI commands.
 - **[Architecture Overview](docs/architecture.md)** — Capability boundaries, 4-layer RT safety, `blood_dsp_v1` C-ABI, format adapters, Metal GPU / cross-OS UI pipeline, Accessibility, and `rt-blob` telemetry.
@@ -357,7 +362,7 @@ The [cross-framework DSP benchmark](benchmarks/compare/README.md) compares pure-
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Language** | **Blood** | C++17 | C++11/17 | C++17 | C99 | Rust | Rust |
 | **License** | **MIT** | AGPLv3 / Paid | ISC | zlib-like | MIT / PD | ISC *(VST3 GPLv3)* | MIT / Apache-2.0 |
-| **CLAP / VST3 / AUv2 / AUv3 / LV2** | **All 5** (incl. iOS AUv3 & auto LV2 `.ttl`) | VST3, AUv2, AUv3, LV2 | CLAP, VST3, AUv2, LV2 | CLAP, VST3, AUv2, AUv3 | CLAP, VST3, AUv2 | CLAP, VST3 | CLAP only |
+| **CLAP / VST3 / AUv2 / AUv3 / LV2 / AAX** | **All 6** (incl. iOS AUv3, auto LV2 `.ttl`, & opt-in BYO-SDK AAX) | VST3, AUv2, AUv3, LV2, AAX (BYO) | CLAP, VST3, AUv2, LV2 | CLAP, VST3, AUv2, AUv3, AAX (BYO) | CLAP, VST3, AUv2 | CLAP, VST3 | CLAP only |
 | **Web (AudioWorklet / WAM 2.0 / WCLAP32)** | **All 3** (0-import bare WASM) | Experimental Emscripten | Experimental Emscripten | WAM v1 (Emscripten) | No | No | No |
 | **RT Safety** | **4-Layer:** `needs {}`, `linear`/`ReaperCap`, `@budget(0)`, lint + FTZ | Manual C++ | Manual C++ | Manual C++ | Manual C99 | Runtime assert + FTZ | 3-way type split |
 | **MIDI 1.0 / MPE / 2.0 UMP / SysEx HW** | **All built-in** (+ mockable `MidiHardware`) | MIDI 1 + MPE + partial UMP | MIDI 1 only | MIDI 1 + MPE | MIDI 1 + partial expr | MIDI 1 + poly-mod | Raw CLAP |

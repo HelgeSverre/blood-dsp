@@ -5,6 +5,7 @@ Blood DSP is an MIT-licensed audio plugin framework, DSP standard library, and m
 ## For Plugin Authors
 
 - **[Plugin Authoring & Distribution Guide](plugin-authoring-guide.md)** — Installing the `blood-dsp` CLI (no repo clone), adding Blood DSP `.Git` packages to `package.blood`, scaffolding zero-FFI plugins (`blood-dsp new`), `plugin.json`, `Canvas2D` GUIs, RT linting, multi-format bundling, and iOS AUv3 cross-compilation.
+- **[Pro Tools AAX (Bring-Your-Own-SDK) Guide](aax-pro-tools.md)** — Opt-in MIT-clean Pro Tools AAX target (`--formats aax`) on macOS & Windows x64 using your local Avid AAX SDK (`BLOOD_AAX_SDK_DIR`), PeTE `PageTables` XML generation, DigiShell/Validator verification, and PACE signing order.
 - **[Wrapping External Blood DSP Libraries](external-dsp-libraries.md)** — Integrating third-party or internal pure-Blood (`caps: []`) DSP crates via `.Path` / `.Git`, enforcing capability & RT safety (`blood pkg lock`, `blood-dsp lint-rt`), adapting mono/stereo/block APIs, `AssetPipe` + `ReaperCap` asset swaps, `SoftBypass`, and end-to-end CLAP + WASM bundling.
 - **[Widget Library](widgets.md)** — Every standard widget with a picture, its parameters and a code example.
 - **[API Reference](api-reference.md)** — Source-verified reference for the Blood packages (`blood_dsp_core` through `blood_dsp_test`), the C-ABI headers (`shims/include/`), the WebAudio/Canvas2D/ARIA JS runtime (`shims/web/`), and the `blood-dsp` CLI.

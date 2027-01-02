@@ -1,0 +1,1746 @@
+namespace blood_dsp_cli
+
+// Pure-Blood Pro Tools AAX (Bring-Your-Own-SDK) Support:
+//   1. Deterministic 4-char `AAX_CTypeID` derivation + Avid invariant validation
+//      (non-zero, XML-safe printable ASCII, never `'AX__'`, zero suite collisions)
+//   2. PeTE-conformant Avid `PageTables` XML emitter (`Av18`, `Av46`, `Av48`, `Av81`,
+//      `PcTL`, `MkTL`, `HgTL`, `PgTL`, `ControlNamesVariations`, `Editor`)
+//   3. AAX companion C profile header emitter (`kBloodAaxPlugins[]` matching
+//      `shims/aax/blood_aax_profile.h`)
+//   4. `BLOOD_AAX_SDK_DIR` detector & `AAX_Version.h` parser (for `doctor` & `bundle`)
+//   5. Content-hashed `AAXLibrary` static archive cache + direct `.aaxplugin` packager
+//      for macOS (`arm64` / `x86_64`) and Windows (`x64`) — 100% MIT-clean, ZERO Avid files!
+
+// ============================================================================
+// 1. AAX Category Constants (`AAX_EPlugInCategory`) & Resolved Model
+// ============================================================================
+
+pub const AAX_CAT_NONE: u32            = 0x0000_0000u32
+pub const AAX_CAT_EQ: u32              = 0x0000_0001u32
+pub const AAX_CAT_DYNAMICS: u32        = 0x0000_0002u32
+pub const AAX_CAT_PITCH_SHIFT: u32     = 0x0000_0004u32
+pub const AAX_CAT_REVERB: u32          = 0x0000_0008u32
+pub const AAX_CAT_DELAY: u32           = 0x0000_0010u32
+pub const AAX_CAT_MODULATION: u32      = 0x0000_0020u32
+pub const AAX_CAT_HARMONIC: u32        = 0x0000_0040u32
+pub const AAX_CAT_NOISE_REDUCTION: u32 = 0x0000_0080u32
+pub const AAX_CAT_DITHER: u32          = 0x0000_0100u32
+pub const AAX_CAT_SOUND_FIELD: u32     = 0x0000_0200u32
+pub const AAX_CAT_HW_GENERATORS: u32   = 0x0000_0400u32
+pub const AAX_CAT_SW_GENERATORS: u32   = 0x0000_0800u32
+pub const AAX_CAT_EFFECT: u32          = 0x0000_2000u32
+pub const AAX_CAT_MIDI_EFFECT: u32     = 0x0001_0000u32
+
+pub struct AaxStemSpec {
+    pub in_channels: u32
+    pub out_channels: u32
+    pub native_id: str
+    pub audiosuite_id: str
+}
+
+pub struct AaxResolvedPlugin {
+    pub manufacturer: str
+    pub product: str
+    pub category_mask: u32
+    pub is_instrument: bool
+    pub is_midi_effect: bool
+    pub has_audiosuite: bool
+    pub has_gr_meter: bool
+    pub bypass_param_idx: i64
+    pub stems: Vec<AaxStemSpec>
+}
+
+pub struct AaxSdkInfo {
+    pub ok: bool
+    pub sdk_dir: str
+    pub version_str: str
+    pub revision: u64
+    pub error: str
+}
+
+// ============================================================================
+// 2. 4-Character `AAX_CTypeID` Validation & Deterministic Derivation
+// ============================================================================
+
+/// Returns true iff `s` is a legal 4-char ASCII `AAX_CTypeID`:
+///   - exactly 4 bytes, all printable ASCII `0x20..0x7E`
+///   - excludes XML attribute-breaking chars (`'`, `"`, `<`, `>`, `&`)
+///   - never begins with `'AX'` (reserved by Avid)
+pub fn is_valid_aax_fourcc(s: str) -> bool {
+    if s.len() != 4u64 { return false }
+    let i = 0u64
+    while i < 4u64 {
+        let c = s.byte(i)
+        if c < 0x20u8 || c > 0x7Eu8 { return false }
+        if c == 39u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 38u8 { return false }
+        i = i + 1u64
+    }
+    if s.byte(0u64) == 65u8 && s.byte(1u64) == 88u8 {
+        return false
+    }
+    true
+}
+
+/// FNV-1a 32-bit hash for deterministic, cross-platform 4-char ID derivation.
+priv fn fnv1a_32_str(s: str) -> u32 {
+    let h = 0x811C_9DC5u32
+    let i = 0u64
+    while i < s.len() {
+        h = h ^ s.byte(i).to_u32()
+        h = h.wrapping_mul(0x0100_0193u32)
+        i = i + 1u64
+    }
+    h
+}
+
+/// Maps a seed string deterministically onto a 4-char XML-safe ASCII `AAX_CTypeID`
+/// using the 64-char alphabet `[0-9A-Za-z_-]` and never returning a `'AX__'` ID.
+pub fn derive_aax_fourcc(seed: str) -> str {
+    let alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+    let salt = 0u32
+    while true {
+        let key = if salt == 0u32 { seed.clone() } else { "${seed}:r${std.text.show(salt)}" }
+        let h = fnv1a_32_str(key)
+        // Mix low 8 bits into upper bits so all 32 hash bits influence all 4 output chars.
+        let m = h ^ (h >> 16u32) ^ (h << 7u32)
+        let c0 = alpha.byte(((m >> 24u32) & 63u32).to_u64())
+        let c1 = alpha.byte(((m >> 18u32) & 63u32).to_u64())
+        let c2 = alpha.byte(((m >> 12u32) & 63u32).to_u64())
+        let c3 = alpha.byte(((m >> 6u32) & 63u32).to_u64())
+        if !(c0 == 65u8 && c1 == 88u8) {
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_byte(c0); b.push_byte(c1); b.push_byte(c2); b.push_byte(c3)
+            return b.to_str() ?? "Bd00"
+        }
+        salt = salt + 1u32
+    }
+    "Bd00"
+}
+
+priv fn aax_lookup_stem_override(stem_ids: [(str, str)], key: str) -> Option<str> {
+    let i = 0u64
+    while i < stem_ids.len() {
+        let (k, v) = stem_ids[i]
+        if k == key { return .Some(v.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// 3. Category & Topology Inference + Manifest Validation
+// ============================================================================
+
+pub fn parse_aax_category_mask(raw: str) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split("|")
+    let mask = 0u32
+    let i = 0u64
+    while i < parts.len() {
+        let tok = to_lower_ascii(parts[i].trim())
+        if tok.is_empty() { i = i + 1u64; continue }
+        if tok == "none" { mask = mask | AAX_CAT_NONE }
+        else if tok == "eq" || tok == "equalizer" { mask = mask | AAX_CAT_EQ }
+        else if tok == "dynamics" || tok == "compressor" || tok == "limiter" { mask = mask | AAX_CAT_DYNAMICS }
+        else if tok == "pitchshift" || tok == "pitch_shift" || tok == "pitch-shift" || tok == "pitch" { mask = mask | AAX_CAT_PITCH_SHIFT }
+        else if tok == "reverb" { mask = mask | AAX_CAT_REVERB }
+        else if tok == "delay" { mask = mask | AAX_CAT_DELAY }
+        else if tok == "modulation" || tok == "mod" { mask = mask | AAX_CAT_MODULATION }
+        else if tok == "harmonic" || tok == "distortion" || tok == "saturation" { mask = mask | AAX_CAT_HARMONIC }
+        else if tok == "noisereduction" || tok == "noise_reduction" || tok == "noise-reduction" { mask = mask | AAX_CAT_NOISE_REDUCTION }
+        else if tok == "dither" { mask = mask | AAX_CAT_DITHER }
+        else if tok == "soundfield" || tok == "sound_field" || tok == "sound-field" || tok == "spatial" { mask = mask | AAX_CAT_SOUND_FIELD }
+        else if tok == "hwgenerators" || tok == "hw_generators" { mask = mask | AAX_CAT_HW_GENERATORS }
+        else if tok == "swgenerators" || tok == "sw_generators" || tok == "instrument" || tok == "synth" { mask = mask | AAX_CAT_SW_GENERATORS }
+        else if tok == "effect" || tok == "fx" { mask = mask | AAX_CAT_EFFECT }
+        else if tok == "midieffect" || tok == "midi_effect" || tok == "midi-effect" || tok == "midi" { mask = mask | AAX_CAT_MIDI_EFFECT }
+        else { return .None }
+        i = i + 1u64
+    }
+    .Some(mask)
+}
+
+priv fn has_clap_feature(feats: [str], needle: str) -> bool {
+    let i = 0u64
+    while i < feats.len() {
+        if to_lower_ascii(feats[i]) == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn infer_aax_category_mask(p: MetaPlugin, is_inst: bool, is_midi: bool) -> u32 {
+    if is_midi { return AAX_CAT_MIDI_EFFECT }
+    if is_inst { return AAX_CAT_SW_GENERATORS }
+    let vf = to_lower_ascii(p.vst3_features)
+    let mask = 0u32
+    if has_clap_feature(p.clap_features.view_of(), "equalizer") || vf.contains("eq") { mask = mask | AAX_CAT_EQ }
+    if has_clap_feature(p.clap_features.view_of(), "compressor")
+        || has_clap_feature(p.clap_features.view_of(), "limiter")
+        || has_clap_feature(p.clap_features.view_of(), "gate")
+        || has_clap_feature(p.clap_features.view_of(), "expander")
+        || vf.contains("dynamics") { mask = mask | AAX_CAT_DYNAMICS }
+    if has_clap_feature(p.clap_features.view_of(), "reverb") || vf.contains("reverb") { mask = mask | AAX_CAT_REVERB }
+    if has_clap_feature(p.clap_features.view_of(), "delay") || vf.contains("delay") { mask = mask | AAX_CAT_DELAY }
+    if has_clap_feature(p.clap_features.view_of(), "chorus")
+        || has_clap_feature(p.clap_features.view_of(), "flanger")
+        || has_clap_feature(p.clap_features.view_of(), "phaser")
+        || has_clap_feature(p.clap_features.view_of(), "tremolo")
+        || vf.contains("modulation") { mask = mask | AAX_CAT_MODULATION }
+    if has_clap_feature(p.clap_features.view_of(), "distortion")
+        || has_clap_feature(p.clap_features.view_of(), "overdrive")
+        || has_clap_feature(p.clap_features.view_of(), "saturation")
+        || vf.contains("distortion")
+        || vf.contains("guitar") { mask = mask | AAX_CAT_HARMONIC }
+    if has_clap_feature(p.clap_features.view_of(), "pitch-shifter") || vf.contains("pitch") { mask = mask | AAX_CAT_PITCH_SHIFT }
+    if has_clap_feature(p.clap_features.view_of(), "spatial") || vf.contains("spatial") { mask = mask | AAX_CAT_SOUND_FIELD }
+    if mask == 0u32 { AAX_CAT_EFFECT } else { mask }
+}
+
+priv fn find_bypass_param_index(p: MetaPlugin) -> i64 {
+    let i = 0u64
+    while i < p.params.len() {
+        let pr = p.params[i]
+        let sl = to_lower_ascii(pr.symbol)
+        let nl = to_lower_ascii(pr.name)
+        if pr.lv2_invert_enabled || sl == "bypass" || (sl == "enabled" && nl == "bypass") {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn push_unique_stem_pair(mut pairs: Vec<(u32, u32)>, in_ch: u32, out_ch: u32) {
+    let i = 0u64
+    while i < pairs.len() {
+        let (a, b) = pairs[i]
+        if a == in_ch && b == out_ch { return }
+        i = i + 1u64
+    }
+    pairs.push((in_ch, out_ch))
+}
+
+priv fn main_bus_channels(buses: [MetaBus]) -> u32 {
+    let i = 0u64
+    while i < buses.len() {
+        if buses[i].is_main { return buses[i].channels }
+        i = i + 1u64
+    }
+    if !buses.is_empty() { buses[0].channels } else { 0u32 }
+}
+
+/// Resolves complete AAX metadata for every plugin in `m` and appends any schema /
+/// ID invariant violations to `errs`. Guaranteed collision-free when auto-derived.
+pub fn resolve_aax_manifest(m: MetaManifest, mut errs: Vec<str>) -> Vec<AaxResolvedPlugin> {
+    let resolved = Vec.with_capacity<AaxResolvedPlugin>(m.plugins.len())
+    let seen_tuples = Set.new<str>()
+    let is_suite = m.plugins.len() > 1u64
+
+    let pidx = 0u64
+    while pidx < m.plugins.len() {
+        let p = m.plugins[pidx]
+        let lbl = if is_suite { "plugins[${std.text.show(pidx)}]" } else { "manifest" }
+
+        let manu = if !p.aax.manufacturer.is_empty() { p.aax.manufacturer.clone() } else { p.auv2_manufacturer.clone() }
+        let prod = if !p.aax.product.is_empty() { p.aax.product.clone() } else { p.auv2_subt.clone() }
+        if !is_valid_aax_fourcc(manu) {
+            errs.push("${lbl}: AAX manufacturer ID '${manu}' must be 4 XML-safe ASCII chars and not start with 'AX'")
+        }
+        if !is_valid_aax_fourcc(prod) {
+            errs.push("${lbl}: AAX product ID '${prod}' must be 4 XML-safe ASCII chars and not start with 'AX'")
+        }
+
+        // Validate AAX parameter identifier length limit (kAAX_ParameterIdentifierMaxSize = 32 incl. NUL).
+        let ki = 0u64
+        while ki < p.params.len() {
+            if p.params[ki].symbol.len() > 31u64 {
+                errs.push("${lbl}.params[${std.text.show(ki)}]: symbol '${p.params[ki].symbol}' exceeds AAX 31-char parameter ID limit")
+            }
+            ki = ki + 1u64
+        }
+
+        let is_midi = p.auv2_type == "aumi" || (p.in_buses.is_empty() && p.out_buses.is_empty() && p.has_note_in)
+        let is_inst = !is_midi && (
+            p.auv2_type == "aumu"
+            || has_clap_feature(p.clap_features.view_of(), "instrument")
+            || has_clap_feature(p.clap_features.view_of(), "synthesizer")
+            || has_clap_feature(p.clap_features.view_of(), "sampler")
+            || has_clap_feature(p.clap_features.view_of(), "drum-machine")
+        )
+
+        let cat_mask: u32 = if !p.aax.category.is_empty() {
+            match parse_aax_category_mask(p.aax.category) {
+                .Some(cm) => cm
+                .None => {
+                    errs.push("${lbl}: unknown `aax.category` '${p.aax.category}'")
+                    infer_aax_category_mask(p, is_inst, is_midi)
+                }
+            }
+        } else {
+            infer_aax_category_mask(p, is_inst, is_midi)
+        }
+
+        // AudioSuite cannot be enabled on multi-out plugins (>1 output bus), instruments, or MIDI-only FX.
+        let default_as = !is_inst && !is_midi && p.out_buses.len() <= 1u64
+        let has_as = if p.aax.has_audiosuite { p.aax.audiosuite } else { default_as }
+        if has_as && p.out_buses.len() > 1u64 {
+            errs.push("${lbl}: AAX AudioSuite does not support multiple output buses (${std.text.show(p.out_buses.len())} declared)")
+        }
+
+        let has_gr = if p.aax.has_gr_meter { p.aax.gr_meter } else { (cat_mask & AAX_CAT_DYNAMICS) != 0u32 }
+
+        // Resolve supported (input, output) stem channel pairs.
+        let stem_pairs = Vec.new<(u32, u32)>()
+        if is_midi {
+            // Pro Tools 2024.3+ MIDI FX inserts on Instrument tracks require passthrough audio stems.
+            push_unique_stem_pair(mut stem_pairs, 1u32, 1u32)
+            push_unique_stem_pair(mut stem_pairs, 2u32, 2u32)
+        } else if is_inst {
+            // Pro Tools Instrument tracks require a non-None input stem matching output width.
+            let main_out = main_bus_channels(p.out_buses.view_of())
+            let out_w = if main_out > 0u32 { main_out } else { 2u32 }
+            if !p.bus_configs.is_empty() {
+                let ci = 0u64
+                while ci < p.bus_configs.len() {
+                    let bc = p.bus_configs[ci]
+                    let oc = if bc.main_out_channels > 0u32 { bc.main_out_channels } else { out_w }
+                    let ic = if bc.main_in_channels > 0u32 { bc.main_in_channels } else { oc }
+                    push_unique_stem_pair(mut stem_pairs, ic, oc)
+                    ci = ci + 1u64
+                }
+            }
+            if stem_pairs.is_empty() {
+                push_unique_stem_pair(mut stem_pairs, out_w, out_w)
+            }
+        } else {
+            if !p.bus_configs.is_empty() {
+                let ci = 0u64
+                while ci < p.bus_configs.len() {
+                    let bc = p.bus_configs[ci]
+                    if bc.main_in_channels > 0u32 && bc.main_out_channels > 0u32 {
+                        push_unique_stem_pair(mut stem_pairs, bc.main_in_channels, bc.main_out_channels)
+                    }
+                    ci = ci + 1u64
+                }
+            }
+            if stem_pairs.is_empty() {
+                let mi = main_bus_channels(p.in_buses.view_of())
+                let mo = main_bus_channels(p.out_buses.view_of())
+                let ic = if mi > 0u32 { mi } else if mo > 0u32 { mo } else { 2u32 }
+                let oc = if mo > 0u32 { mo } else { ic }
+                push_unique_stem_pair(mut stem_pairs, ic, oc)
+            }
+        }
+
+        let stems = Vec.with_capacity<AaxStemSpec>(stem_pairs.len())
+        let si = 0u64
+        while si < stem_pairs.len() {
+            let (ic, oc) = stem_pairs[si]
+            let n_key = "${std.text.show(ic)}x${std.text.show(oc)}"
+            let as_key = "${n_key}_as"
+
+            let nat_id = match aax_lookup_stem_override(p.aax.stem_ids.view_of(), n_key) {
+                .Some(ov) => {
+                    if !is_valid_aax_fourcc(ov) {
+                        errs.push("${lbl}: `aax.stem_ids.${n_key}` '${ov}' must be 4 XML-safe ASCII chars and not start with 'AX'")
+                    }
+                    let tup = "${manu}:${prod}:${ov}"
+                    if !seen_tuples.insert(tup) {
+                        errs.push("${lbl}: duplicate AAX plugInID '${ov}' for (${manu}, ${prod})")
+                    }
+                    ov
+                }
+                .None => {
+                    let attempt = 0u32
+                    let chosen = ""
+                    while true {
+                        let seed = if attempt == 0u32 {
+                            "${p.id}:native:${n_key}"
+                        } else {
+                            "${p.id}:native:${n_key}:u${std.text.show(attempt)}"
+                        }
+                        let cand = derive_aax_fourcc(seed)
+                        let tup = "${manu}:${prod}:${cand}"
+                        if seen_tuples.insert(tup) {
+                            chosen = cand
+                            break
+                        }
+                        attempt = attempt + 1u32
+                    }
+                    chosen
+                }
+            }
+
+            let as_id = if has_as {
+                match aax_lookup_stem_override(p.aax.stem_ids.view_of(), as_key) {
+                    .Some(ov) => {
+                        if !is_valid_aax_fourcc(ov) {
+                            errs.push("${lbl}: `aax.stem_ids.${as_key}` '${ov}' must be 4 XML-safe ASCII chars and not start with 'AX'")
+                        }
+                        let tup = "${manu}:${prod}:${ov}"
+                        if !seen_tuples.insert(tup) {
+                            errs.push("${lbl}: duplicate AAX AudioSuite plugInID '${ov}' for (${manu}, ${prod})")
+                        }
+                        ov
+                    }
+                    .None => {
+                        let attempt = 0u32
+                        let chosen = ""
+                        while true {
+                            let seed = if attempt == 0u32 {
+                                "${p.id}:audiosuite:${n_key}"
+                            } else {
+                                "${p.id}:audiosuite:${n_key}:u${std.text.show(attempt)}"
+                            }
+                            let cand = derive_aax_fourcc(seed)
+                            let tup = "${manu}:${prod}:${cand}"
+                            if seen_tuples.insert(tup) {
+                                chosen = cand
+                                break
+                            }
+                            attempt = attempt + 1u32
+                        }
+                        chosen
+                    }
+                }
+            } else {
+                ""
+            }
+
+            stems.push(AaxStemSpec {
+                in_channels: ic
+                out_channels: oc
+                native_id: move nat_id
+                audiosuite_id: move as_id
+            })
+            si = si + 1u64
+        }
+
+        let byp_idx = find_bypass_param_index(p)
+        resolved.push(AaxResolvedPlugin {
+            manufacturer: move manu
+            product: move prod
+            category_mask: cat_mask
+            is_instrument: is_inst
+            is_midi_effect: is_midi
+            has_audiosuite: has_as
+            has_gr_meter: has_gr
+            bypass_param_idx: byp_idx
+            stems: move stems
+        })
+        pidx = pidx + 1u64
+    }
+
+    move resolved
+}
+
+// ============================================================================
+// 4. PeTE-Conformant Avid `PageTables` XML Emitter
+// ============================================================================
+
+priv fn aax_param_id_str(p: MetaPlugin, idx: u64, bypass_idx: i64) -> str {
+    if bypass_idx >= 0i64 && idx == bypass_idx.to_u64() {
+        return "MasterBypassID"
+    }
+    p.params[idx].symbol.clone()
+}
+
+priv fn aax_find_param_sym_by_id(p: MetaPlugin, param_id: u32, bypass_idx: i64) -> str {
+    if param_id == 0xFFFF_FFFFu32 { return "" }
+    let i = 0u64
+    while i < p.params.len() {
+        if p.params[i].id == param_id {
+            return aax_param_id_str(p, i, bypass_idx)
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn is_ascii_vowel(c: u8) -> bool {
+    c == 65u8 || c == 69u8 || c == 73u8 || c == 79u8 || c == 85u8
+        || c == 97u8 || c == 101u8 || c == 105u8 || c == 111u8 || c == 117u8
+}
+
+/// Deterministically abbreviates a parameter display label to fit a hardware
+/// scribble-strip / OLED column width (`max_len`, e.g. 4 or 8 chars).
+pub fn abbreviate_control_label(label: str, max_len: u64) -> str {
+    let trimmed = label.trim()
+    if trimmed.len() <= max_len { return trimmed }
+    // Pass 1: keep ASCII alnum only (drop spaces/punctuation)
+    let compact = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i = 0u64
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if is_alnum_ascii(c) { compact.push_byte(c) }
+        i = i + 1u64
+    }
+    let cs = compact.to_str() ?? trimmed
+    if cs.len() <= max_len { return cs }
+
+    // Pass 2: keep first char + consonants/digits/uppercase word-starts
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let j = 0u64
+    while j < cs.len() && out.len() < max_len {
+        let c = cs.byte(j)
+        let keep = j == 0u64 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || !is_ascii_vowel(c)
+        if keep { out.push_byte(c) }
+        j = j + 1u64
+    }
+    let s2 = out.to_str() ?? ""
+    if s2.len() == max_len || s2.len() >= 2u64 { return s2 }
+    cs[0u64..max_len].clone()
+}
+
+/// Builds 8-slot control surface pages from `remote_pages[]`, or automatically
+/// groups exposed parameters by `param.module` when `remote_pages[]` is empty.
+priv fn build_aax_8slot_pages(p: MetaPlugin, bypass_idx: i64) -> Vec<Vec<str>> {
+    let pages = Vec.new<Vec<str>>()
+    if !p.remote_pages.is_empty() {
+        let ri = 0u64
+        while ri < p.remote_pages.len() {
+            let rp = p.remote_pages[ri]
+            let slots = Vec.with_capacity<str>(8u64)
+            let si = 0u64
+            while si < 8u64 {
+                if si < rp.param_ids.len() {
+                    slots.push(aax_find_param_sym_by_id(p, rp.param_ids[si], bypass_idx))
+                } else {
+                    slots.push("")
+                }
+                si = si + 1u64
+            }
+            pages.push(move slots)
+            ri = ri + 1u64
+        }
+        return move pages
+    }
+
+    // Auto-group exposed parameters by `module` in first-seen order (max 8 per page).
+    let mod_order = Vec.new<str>()
+    let seen_mods = Set.new<str>()
+    let pi = 0u64
+    while pi < p.params.len() {
+        let md = p.params[pi].module
+        if seen_mods.insert(md.clone()) {
+            mod_order.push(md.clone())
+        }
+        pi = pi + 1u64
+    }
+    let mi = 0u64
+    while mi < mod_order.len() {
+        let target_mod = mod_order[mi]
+        let cur = Vec.with_capacity<str>(8u64)
+        let ki = 0u64
+        while ki < p.params.len() {
+            if p.params[ki].module == target_mod {
+                let sym = aax_param_id_str(p, ki, bypass_idx)
+                if sym != "MasterBypassID" {
+                    cur.push(move sym)
+                    if cur.len() == 8u64 {
+                        pages.push(move cur)
+                        cur = Vec.with_capacity<str>(8u64)
+                    }
+                }
+            }
+            ki = ki + 1u64
+        }
+        if !cur.is_empty() {
+            while cur.len() < 8u64 { cur.push("") }
+            pages.push(move cur)
+        }
+        mi = mi + 1u64
+    }
+
+    if pages.is_empty() {
+        let blank = Vec.with_capacity<str>(8u64)
+        let bi = 0u64
+        while bi < 8u64 { blank.push(""); bi = bi + 1u64 }
+        pages.push(move blank)
+    }
+    move pages
+}
+
+priv fn push_first_pg_tags(mut b: std.bytes.Bytes, default_pg: str) {
+    let cats: [str; 13] = ["0", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1024", "2048"]
+    let ci = 0u64
+    while ci < 13u64 {
+        b.push_str("\t\t\t\t<FirstPg cat='${cats[ci]}'>${default_pg}</FirstPg>\n")
+        ci = ci + 1u64
+    }
+}
+
+priv fn xml_ascii_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 38u8 { b.push_str("&amp;") }
+        else if c == 60u8 { b.push_str("&lt;") }
+        else if c == 62u8 { b.push_str("&gt;") }
+        else if c == 34u8 { b.push_str("&quot;") }
+        else if c == 39u8 { b.push_str("&apos;") }
+        else if c >= 0x20u8 && c <= 0x7Eu8 { b.push_byte(c) }
+        else if c == 9u8 || c == 10u8 || c == 13u8 { b.push_byte(c) }
+        else { b.push_byte(45u8) } // US-ASCII safe replacement
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn xml_attr_escape(s: str) -> str {
+    xml_ascii_escape(s)
+}
+
+/// Emits a complete, PeTE-conformant Avid `<PageTables vers='6.4.0.95'>` XML document
+/// for all plugins & stems in `m`. Strictly US-ASCII safe for Avid's XML parser.
+pub fn emit_aax_pagetable_xml_meta(m: MetaManifest) -> str {
+    let errs = Vec.new<str>()
+    let resolved = resolve_aax_manifest(m, mut errs)
+    let is_suite = m.plugins.len() > 1u64
+
+    let b = std.bytes.Bytes.with_capacity(8192u64)
+    b.push_str("<?xml version='1.0' encoding='US-ASCII' standalone='yes'?>\n")
+    b.push_str("<!-- AUTO-GENERATED by blood-dsp gen-meta. Do not edit by hand. -->\n")
+    b.push_str("<PageTables vers='6.4.0.95'>\n")
+    b.push_str("\t<PageTableLayouts>\n")
+
+    // 1. <Plugin> bindings for every registered (manID, prodID, plugID) stem & AudioSuite ID
+    let pidx = 0u64
+    while pidx < m.plugins.len() {
+        let p = m.plugins[pidx]
+        let rp = resolved[pidx]
+        let layout_nm = if is_suite { "Layout_${std.text.show(pidx)}" } else { "StandardLayout" }
+        let si = 0u64
+        while si < rp.stems.len() {
+            let st = rp.stems[si]
+            b.push_str("\t\t<Plugin manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.native_id)}'>\n")
+            b.push_str("\t\t\t<Desc>${xml_ascii_escape(p.name)} ${std.text.show(st.in_channels)} -&gt; ${std.text.show(st.out_channels)} ${xml_ascii_escape(p.vendor)}</Desc>\n")
+            b.push_str("\t\t\t<Layout>${layout_nm}</Layout>\n")
+            b.push_str("\t\t</Plugin>\n")
+            if !st.audiosuite_id.is_empty() {
+                b.push_str("\t\t<Plugin manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.audiosuite_id)}'>\n")
+                b.push_str("\t\t\t<Desc>${xml_ascii_escape(p.name)} AudioSuite ${std.text.show(st.in_channels)} -&gt; ${std.text.show(st.out_channels)} ${xml_ascii_escape(p.vendor)}</Desc>\n")
+                b.push_str("\t\t\t<Layout>${layout_nm}</Layout>\n")
+                b.push_str("\t\t</Plugin>\n")
+            }
+            si = si + 1u64
+        }
+        pidx = pidx + 1u64
+    }
+
+    // 2. <PTLayout> definitions per plugin
+    let lidx = 0u64
+    while lidx < m.plugins.len() {
+        let p = m.plugins[lidx]
+        let rp = resolved[lidx]
+        let layout_nm = if is_suite { "Layout_${std.text.show(lidx)}" } else { "StandardLayout" }
+        let pages8 = build_aax_8slot_pages(p, rp.bypass_param_idx)
+
+        b.push_str("\t\t<PTLayout name='${layout_nm}'>\n")
+
+        // Av18 (Avid S1 / S3 / Artist Mix / Avid Control 1x8 EUCON horizontal strip)
+        b.push_str("\t\t\t<PageTable type='Av18' pgsz='24'>\n")
+        let pgi = 0u64
+        while pgi < pages8.len() {
+            b.push_str("\t\t\t\t<Page num='${std.text.show(pgi + 1u64)}'>\n")
+            let col = 0u64
+            while col < 8u64 {
+                let kid = pages8[pgi][col]
+                b.push_str("\t\t\t\t\t<Cell row='1' col='${std.text.show(col + 1u64)}' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
+                col = col + 1u64
+            }
+            b.push_str("\t\t\t\t</Page>\n")
+            pgi = pgi + 1u64
+        }
+        push_first_pg_tags(mut b, "0")
+        b.push_str("\t\t\t</PageTable>\n")
+
+        // Av46 (Avid S4 / S6 4x6 24-knob console module)
+        b.push_str("\t\t\t<PageTable type='Av46' pgsz='72'>\n")
+        let flat_ids = Vec.new<str>()
+        let fi = 0u64
+        while fi < pages8.len() {
+            let si = 0u64
+            while si < 8u64 {
+                let s = pages8[fi][si]
+                if !s.is_empty() { flat_ids.push(s.clone()) }
+                si = si + 1u64
+            }
+            fi = fi + 1u64
+        }
+        let s6_pages = if flat_ids.is_empty() { 1u64 } else { (flat_ids.len() + 23u64) / 24u64 }
+        let s6p = 0u64
+        while s6p < s6_pages {
+            b.push_str("\t\t\t\t<Page num='${std.text.show(s6p + 1u64)}'>\n")
+            let c6 = 0u64
+            while c6 < 6u64 {
+                let r6 = 0u64
+                while r6 < 4u64 {
+                    let slot = s6p * 24u64 + r6 * 6u64 + c6
+                    let kid = if slot < flat_ids.len() { flat_ids[slot].clone() } else { "" }
+                    b.push_str("\t\t\t\t\t<Cell row='${std.text.show(r6 + 1u64)}' col='${std.text.show(c6 + 1u64)}' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
+                    r6 = r6 + 1u64
+                }
+                c6 = c6 + 1u64
+            }
+            b.push_str("\t\t\t\t</Page>\n")
+            s6p = s6p + 1u64
+        }
+        push_first_pg_tags(mut b, "0")
+        b.push_str("\t\t\t</PageTable>\n")
+
+        // Av48 (Avid S6 4x8 32-knob console module)
+        b.push_str("\t\t\t<PageTable type='Av48' pgsz='96'>\n")
+        let s48_pages = if flat_ids.is_empty() { 1u64 } else { (flat_ids.len() + 31u64) / 32u64 }
+        let s48p = 0u64
+        while s48p < s48_pages {
+            b.push_str("\t\t\t\t<Page num='${std.text.show(s48p + 1u64)}'>\n")
+            let c8 = 0u64
+            while c8 < 8u64 {
+                let r4 = 0u64
+                while r4 < 4u64 {
+                    let slot = s48p * 32u64 + r4 * 8u64 + c8
+                    let kid = if slot < flat_ids.len() { flat_ids[slot].clone() } else { "" }
+                    b.push_str("\t\t\t\t\t<Cell row='${std.text.show(r4 + 1u64)}' col='${std.text.show(c8 + 1u64)}' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
+                    r4 = r4 + 1u64
+                }
+                c8 = c8 + 1u64
+            }
+            b.push_str("\t\t\t\t</Page>\n")
+            s48p = s48p + 1u64
+        }
+        push_first_pg_tags(mut b, "0")
+        b.push_str("\t\t\t</PageTable>\n")
+
+        // Av81 (Avid S6 8x1 vertical channel strip)
+        b.push_str("\t\t\t<PageTable type='Av81' pgsz='24'>\n")
+        let p81 = 0u64
+        while p81 < pages8.len() {
+            b.push_str("\t\t\t\t<Page num='${std.text.show(p81 + 1u64)}'>\n")
+            let row = 0u64
+            while row < 8u64 {
+                let kid = pages8[p81][row]
+                b.push_str("\t\t\t\t\t<Cell row='${std.text.show(row + 1u64)}' col='1' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
+                row = row + 1u64
+            }
+            b.push_str("\t\t\t\t</Page>\n")
+            p81 = p81 + 1u64
+        }
+        push_first_pg_tags(mut b, "0")
+        b.push_str("\t\t\t</PageTable>\n")
+
+        // PcTL (ProControl / VENUE / EUCON 16-slot pages)
+        b.push_str("\t\t\t<PageTable type='PcTL' pgsz='16'>\n")
+        let pc_pages = (pages8.len() + 1u64) / 2u64
+        let pcp = 0u64
+        while pcp < pc_pages {
+            b.push_str("\t\t\t\t<Page num='${std.text.show(pcp + 1u64)}'>\n")
+            let half = 0u64
+            while half < 2u64 {
+                let src_pg = pcp * 2u64 + half
+                let slot = 0u64
+                while slot < 8u64 {
+                    let id_s = if src_pg < pages8.len() { pages8[src_pg][slot].clone() } else { "" }
+                    if id_s.is_empty() { b.push_str("\t\t\t\t\t<ID> </ID>\n") }
+                    else { b.push_str("\t\t\t\t\t<ID>${xml_escape(id_s)}</ID>\n") }
+                    slot = slot + 1u64
+                }
+                half = half + 1u64
+            }
+            b.push_str("\t\t\t\t</Page>\n")
+            pcp = pcp + 1u64
+        }
+        push_first_pg_tags(mut b, "1")
+        b.push_str("\t\t\t</PageTable>\n")
+
+        // MkTL (Mackie HUI 8-slot pages) & HgTL (Command|8 8-slot pages)
+        let eight_tables: [str; 2] = ["MkTL", "HgTL"]
+        let eti = 0u64
+        while eti < 2u64 {
+            b.push_str("\t\t\t<PageTable type='${eight_tables[eti]}' pgsz='8'>\n")
+            let ep = 0u64
+            while ep < pages8.len() {
+                b.push_str("\t\t\t\t<Page num='${std.text.show(ep + 1u64)}'>\n")
+                let slot = 0u64
+                while slot < 8u64 {
+                    let id_s = pages8[ep][slot]
+                    if id_s.is_empty() { b.push_str("\t\t\t\t\t<ID> </ID>\n") }
+                    else { b.push_str("\t\t\t\t\t<ID>${xml_escape(id_s)}</ID>\n") }
+                    slot = slot + 1u64
+                }
+                b.push_str("\t\t\t\t</Page>\n")
+                ep = ep + 1u64
+            }
+            push_first_pg_tags(mut b, "1")
+            b.push_str("\t\t\t</PageTable>\n")
+            eti = eti + 1u64
+        }
+
+        // PgTL (Mandatory 1-param-per-page automation & fallback table: MasterBypassID first,
+        // followed by every exposed automatable parameter in exact EffectInit() order).
+        b.push_str("\t\t\t<PageTable type='PgTL' pgsz='1'>\n")
+        b.push_str("\t\t\t\t<Page num='1'>\n\t\t\t\t\t<ID>MasterBypassID</ID>\n\t\t\t\t</Page>\n")
+        let pg_num = 2u64
+        let ki = 0u64
+        while ki < p.params.len() {
+            let pid_s = aax_param_id_str(p, ki, rp.bypass_param_idx)
+            if pid_s != "MasterBypassID" && p.params[ki].automatable {
+                b.push_str("\t\t\t\t<Page num='${std.text.show(pg_num)}'>\n\t\t\t\t\t<ID>${xml_escape(pid_s)}</ID>\n\t\t\t\t</Page>\n")
+                pg_num = pg_num + 1u64
+            }
+            ki = ki + 1u64
+        }
+        b.push_str("\t\t\t</PageTable>\n")
+
+        b.push_str("\t\t</PTLayout>\n")
+        lidx = lidx + 1u64
+    }
+    b.push_str("\t</PageTableLayouts>\n")
+
+    // 3. <ControlNamesVariations> (deduplicated across suite)
+    b.push_str("\t<ControlNamesVariations>\n")
+    b.push_str("\t\t<Ctrl ID='MasterBypassID'>\n")
+    b.push_str("\t\t\t<name typ='PgTL' sz='3'>Byp</name>\n")
+    b.push_str("\t\t\t<name typ='PgTL' sz='6'>Bypass</name>\n")
+    b.push_str("\t\t</Ctrl>\n")
+    let seen_ctrls = Set.new<str>()
+    let _ = seen_ctrls.insert("MasterBypassID")
+    let cpi = 0u64
+    while cpi < m.plugins.len() {
+        let p = m.plugins[cpi]
+        let rp = resolved[cpi]
+        let ki = 0u64
+        while ki < p.params.len() {
+            let pid_s = aax_param_id_str(p, ki, rp.bypass_param_idx)
+            if seen_ctrls.insert(pid_s.clone()) {
+                let s4 = abbreviate_control_label(p.params[ki].name, 4u64)
+                let s8 = abbreviate_control_label(p.params[ki].name, 8u64)
+                b.push_str("\t\t<Ctrl ID='${xml_attr_escape(pid_s)}'>\n")
+                b.push_str("\t\t\t<name typ='PgTL' sz='4'>${xml_ascii_escape(s4)}</name>\n")
+                if s8 != s4 {
+                    b.push_str("\t\t\t<name typ='PgTL' sz='8'>${xml_ascii_escape(s8)}</name>\n")
+                }
+                b.push_str("\t\t</Ctrl>\n")
+            }
+            ki = ki + 1u64
+        }
+        cpi = cpi + 1u64
+    }
+    b.push_str("\t</ControlNamesVariations>\n")
+
+    // 4. <Editor> block
+    b.push_str("\t<Editor vers='1.3.7.1'>\n")
+    b.push_str("\t\t<PluginList>\n\t\t\t<RTAS>\n")
+    let epi = 0u64
+    while epi < m.plugins.len() {
+        let p = m.plugins[epi]
+        let rp = resolved[epi]
+        let si = 0u64
+        while si < rp.stems.len() {
+            let st = rp.stems[si]
+            b.push_str("\t\t\t\t<PluginID manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.native_id)}'>\n")
+            b.push_str("\t\t\t\t\t<MenuStr>AAX Native: ${xml_ascii_escape(p.name)}, ${std.text.show(st.in_channels)} in X ${std.text.show(st.out_channels)} out</MenuStr>\n")
+            b.push_str("\t\t\t\t</PluginID>\n")
+            if !st.audiosuite_id.is_empty() {
+                b.push_str("\t\t\t\t<PluginID manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.audiosuite_id)}'>\n")
+                b.push_str("\t\t\t\t\t<MenuStr>AudioSuite: ${xml_ascii_escape(p.name)}, ${std.text.show(st.in_channels)} in X ${std.text.show(st.out_channels)} out</MenuStr>\n")
+                b.push_str("\t\t\t\t</PluginID>\n")
+            }
+            si = si + 1u64
+        }
+        epi = epi + 1u64
+    }
+    b.push_str("\t\t\t</RTAS>\n\t\t</PluginList>\n")
+    b.push_str("\t\t<DiscCtrls>\n\t\t\t<CtrlID>MasterBypassID</CtrlID>\n\t\t</DiscCtrls>\n")
+    b.push_str("\t</Editor>\n")
+    b.push_str("</PageTables>\n")
+    b.to_str() ?? ""
+}
+
+pub fn emit_aax_pagetable_from_file(manifest_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let m = load_meta_manifest_file(manifest_path)?
+    emit_aax_pagetable_xml_meta(m)
+}
+
+// ============================================================================
+// 5. Companion AAX C Header Emitter (`kBloodAaxPlugins[]`)
+// ============================================================================
+
+pub fn emit_aax_c_header_meta(m: MetaManifest, pagetable_file: str) -> str {
+    let errs = Vec.new<str>()
+    let resolved = resolve_aax_manifest(m, mut errs)
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("/* AUTO-GENERATED by blood-dsp gen-meta --emit-aax-header — DO NOT EDIT BY HAND. */\n")
+    b.push_str("#pragma once\n\n")
+
+    let idx = 0u64
+    while idx < m.plugins.len() {
+        let p = m.plugins[idx]
+        let rp = resolved[idx]
+        let pfx = "kAaxP${std.text.show(idx)}"
+
+        b.push_str("static const BloodAaxStemMeta ${pfx}_Stems[] = {\n")
+        let si = 0u64
+        while si < rp.stems.len() {
+            let st = rp.stems[si]
+            b.push_str("    { ${std.text.show(st.in_channels)}u, ${std.text.show(st.out_channels)}u, ${c_escape(st.native_id)}, ${c_escape(st.audiosuite_id)} },\n")
+            si = si + 1u64
+        }
+        b.push_str("};\n")
+
+        if !p.params.is_empty() {
+            b.push_str("static const BloodAaxParamTaperMeta ${pfx}_Tapers[] = {\n")
+            let ki = 0u64
+            while ki < p.params.len() {
+                let pr = p.params[ki]
+                let is_byp = rp.bypass_param_idx >= 0i64 && ki == rp.bypass_param_idx.to_u64()
+                let is_log_s = if pr.is_log { "true" } else { "false" }
+                let is_byp_s = if is_byp { "true" } else { "false" }
+                b.push_str("    { ${fmt_f64_meta(pr.exponent)}, ${is_log_s}, ${is_byp_s} },\n")
+                ki = ki + 1u64
+            }
+            b.push_str("};\n")
+        }
+        b.push_byte(10u8)
+        idx = idx + 1u64
+    }
+
+    b.push_str("static const BloodAaxPluginMeta kBloodAaxPlugins[] = {\n")
+    let pidx = 0u64
+    while pidx < m.plugins.len() {
+        let p = m.plugins[pidx]
+        let rp = resolved[pidx]
+        let pfx = "kAaxP${std.text.show(pidx)}"
+        let taper_ptr = if !p.params.is_empty() { "${pfx}_Tapers" } else { "NULL" }
+        let inst_s = if rp.is_instrument { "true" } else { "false" }
+        let midi_s = if rp.is_midi_effect { "true" } else { "false" }
+        let as_s = if rp.has_audiosuite { "true" } else { "false" }
+        let gr_s = if rp.has_gr_meter { "true" } else { "false" }
+
+        b.push_str("    {\n")
+        b.push_str("        ${c_escape(rp.manufacturer)},\n")
+        b.push_str("        ${c_escape(rp.product)},\n")
+        b.push_str("        ${std.text.show(rp.category_mask)}u,\n")
+        b.push_str("        ${inst_s}, ${midi_s}, ${as_s}, ${gr_s},\n")
+        b.push_str("        ${c_escape(pagetable_file)},\n")
+        b.push_str("        ${pfx}_Stems, ${std.text.show(rp.stems.len())}u,\n")
+        b.push_str("        ${taper_ptr}, ${std.text.show(p.params.len())}u,\n")
+        b.push_str("    },\n")
+        pidx = pidx + 1u64
+    }
+    b.push_str("};\n")
+    b.to_str() ?? ""
+}
+
+pub fn emit_aax_c_header_from_file(manifest_path: str, pagetable_file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let m = load_meta_manifest_file(manifest_path)?
+    emit_aax_c_header_meta(m, pagetable_file)
+}
+
+// ============================================================================
+// 6. `BLOOD_AAX_SDK_DIR` Detector & `AAX_Version.h` Parser
+// ============================================================================
+
+pub fn resolve_aax_sdk_dir(cli_override: str) -> str needs { std.sys.Env } {
+    let ov = cli_override.trim()
+    if !ov.is_empty() { return ov }
+    (std.sys.Env.var("BLOOD_AAX_SDK_DIR") ?? "").trim()
+}
+
+priv fn parse_define_u64_after(text: str, macro_name: str) -> Option<u64> {
+    let lines = text.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("#define") && ln.contains(macro_name) {
+            let pos = try { ln.find(macro_name)? } catch { std.NotFound => { i = i + 1u64; continue } }
+            let rest = ln[(pos + macro_name.len())..ln.len()]
+            // Extract first hex (`0x...`) or decimal token inside optional parens
+            let j = 0u64
+            while j < rest.len() {
+                let c = rest.byte(j)
+                if c >= 48u8 && c <= 57u8 { break }
+                j = j + 1u64
+            }
+            if j < rest.len() {
+                if j + 2u64 <= rest.len() && rest.byte(j) == 48u8 && (rest.byte(j + 1u64) == 120u8 || rest.byte(j + 1u64) == 88u8) {
+                    let k = j + 2u64
+                    let val = 0u64
+                    let digits = 0u64
+                    while k < rest.len() {
+                        let ch = rest.byte(k)
+                        let d: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+                            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_u64() }
+                            else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_u64() }
+                            else { break }
+                        val = (val << 4u64) | d
+                        digits = digits + 1u64
+                        k = k + 1u64
+                    }
+                    if digits > 0u64 { return .Some(val) }
+                } else {
+                    let k = j
+                    let val = 0u64
+                    let digits = 0u64
+                    while k < rest.len() {
+                        let ch = rest.byte(k)
+                        if ch < 48u8 || ch > 57u8 { break }
+                        val = val * 10u64 + (ch - 48u8).to_u64()
+                        digits = digits + 1u64
+                        k = k + 1u64
+                    }
+                    if digits > 0u64 { return .Some(val) }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Validates a developer-supplied AAX SDK directory (`BLOOD_AAX_SDK_DIR`) and
+/// parses `AAX_Version.h` without ever bundling or modifying Avid files.
+pub fn inspect_aax_sdk_dir(raw_dir: str) -> AaxSdkInfo needs { std.sys.Fs } {
+    let dir = raw_dir.trim()
+    if dir.is_empty() {
+        return AaxSdkInfo {
+            ok: false
+            sdk_dir: ""
+            version_str: ""
+            revision: 0u64
+            error: "AAX SDK path not set; set BLOOD_AAX_SDK_DIR or pass --aax-sdk <path> (obtain from https://developer.avid.com/aax)"
+        }
+    }
+    let abs = resolve_abs(dir)
+    if !is_dir(abs) {
+        return AaxSdkInfo {
+            ok: false
+            sdk_dir: abs.clone()
+            version_str: ""
+            revision: 0u64
+            error: "AAX SDK directory not found: ${abs}"
+        }
+    }
+
+    let req: [str; 4] = [
+        "Interfaces/AAX.h",
+        "Interfaces/ACF/acfunknown.h",
+        "Interfaces/AAX_Exports.cpp",
+        "Libs/AAXLibrary/source/AAX_CEffectParameters.cpp",
+    ]
+    let ri = 0u64
+    while ri < 4u64 {
+        let p = path_join(abs, req[ri])
+        if !is_file(p) {
+            return AaxSdkInfo {
+                ok: false
+                sdk_dir: abs.clone()
+                version_str: ""
+                revision: 0u64
+                error: "incomplete AAX SDK at '${abs}': missing required file '${req[ri]}'"
+            }
+        }
+        ri = ri + 1u64
+    }
+
+    let ver_path = path_join(abs, "Interfaces/AAX_Version.h")
+    let ver_str = "unknown"
+    let rev = 0u64
+    if is_file(ver_path) {
+        let vtxt = try { read_text_nobom(ver_path)? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed => ""
+        }
+        let sdk_v = parse_define_u64_after(vtxt, "AAX_SDK_VERSION")
+        let sdk_r = parse_define_u64_after(vtxt, "AAX_SDK_CURRENT_REVISION")
+        match sdk_r {
+            .Some(r) => { rev = r }
+            .None => {}
+        }
+        if rev >= 20000000u64 {
+            // Decimal stamp `2MMmmrrr` (e.g. 20210000 -> 2.10.0)
+            let mm = (rev / 100000u64) % 100u64
+            let minor = (rev / 1000u64) % 100u64
+            let patch = rev % 1000u64
+            ver_str = "${std.text.show(mm)}.${std.text.show(minor)}.${std.text.show(patch)} (rev ${std.text.show(rev)})"
+        } else {
+            match sdk_v {
+                .Some(sv) => {
+                    let maj = (sv >> 8u64) & 0xFFu64
+                    let min = sv & 0xFFu64
+                    ver_str = "${std.text.show(maj)}.${std.text.show(min)}"
+                }
+                .None => {}
+            }
+        }
+    }
+
+    AaxSdkInfo {
+        ok: true
+        sdk_dir: abs
+        version_str: move ver_str
+        revision: rev
+        error: ""
+    }
+}
+
+/// Validates platform & SDK preconditions for building AAX before compiling Blood core.
+pub fn validate_aax_build_prereqs(aax_sdk_arg: str) -> Result<AaxSdkInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_macos() && !is_windows() {
+        return .Err("Pro Tools AAX (.aaxplugin) is supported on macOS and Windows x64 only (Avid does not ship Pro Tools for Linux)")
+    }
+    if is_windows() && host_arch() == "arm64" {
+        return .Err("Pro Tools AAX (.aaxplugin) on Windows supports x64 only (Windows ARM64 is not supported by Avid Pro Tools)")
+    }
+    let sdk_dir = resolve_aax_sdk_dir(aax_sdk_arg)
+    let info = inspect_aax_sdk_dir(sdk_dir)
+    if !info.ok {
+        return .Err(info.error)
+    }
+    .Ok(move info)
+}
+
+// ============================================================================
+// 7. Cached `AAXLibrary` Static Archive Compiler & Direct `.aaxplugin` Builder
+// ============================================================================
+
+priv fn find_cxx_for_cc(cc: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let fname = path_filename(cc)
+    let low = to_lower_ascii(fname)
+    if low == "cl.exe" || low == "cl" { return cc.clone() }
+    if low.starts_with("clang") && !low.contains("clang++") {
+        let dir = path_parent(cc)
+        let cxx_name = fname.replace("clang", "clang++")
+        let sib = if !dir.is_empty() && dir != "." { path_join(dir, cxx_name) } else { cxx_name.clone() }
+        if is_file(sib) { return sib }
+        match which(cxx_name) { .Some(p) => return p, .None => {} }
+        match which("clang++") { .Some(p) => return p, .None => {} }
+    }
+    cc.clone()
+}
+
+priv fn collect_aax_library_sources(sdk_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let src_dir = path_join(sdk_dir, "Libs/AAXLibrary/source")
+    let entries = try { std.sys.Fs.list(src_dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let names = Vec.new<str>()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.File {
+            names.push(e.name.clone())
+        }
+        i = i + 1u64
+    }
+    // Simple deterministic insertion sort on filenames
+    let si = 1u64
+    while si < names.len() {
+        let key = names[si].clone()
+        let j = si
+        while j > 0u64 && names[j - 1u64] > key {
+            names[j] = names[j - 1u64].clone()
+            j = j - 1u64
+        }
+        names[j] = move key
+        si = si + 1u64
+    }
+
+    let ni = 0u64
+    while ni < names.len() {
+        let nm = names[ni]
+        // Skip Avid's commented-out instrument helper & opposite-OS autorelease pool.
+        if nm == "AAX_CInstrumentParameters.cpp" { ni = ni + 1u64; continue }
+        if is_macos() && nm == "AAX_CAutoreleasePool.Win.cpp" { ni = ni + 1u64; continue }
+        if is_windows() && nm == "AAX_CAutoreleasePool.OSX.mm" { ni = ni + 1u64; continue }
+        if nm.ends_with(".cpp") || (is_macos() && nm.ends_with(".mm")) {
+            out.push(path_join(src_dir, nm))
+        }
+        ni = ni + 1u64
+    }
+
+    let acf_cf = path_join(sdk_dir, "Interfaces/ACF/CACFClassFactory.cpp")
+    if is_file(acf_cf) {
+        out.push(move acf_cf)
+    }
+    move out
+}
+
+priv fn find_win_lib_tool() -> str needs { std.sys.Fs, std.sys.Env } {
+    match which("llvm-lib") { .Some(p) => return p, .None => {} }
+    match which("lib") { .Some(p) => return p, .None => {} }
+    let cands: [str; 5] = [
+        "C:\\Program Files\\LLVM\\bin\\llvm-lib.exe",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\llvm-lib.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\llvm-lib.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Tools\\Llvm\\x64\\bin\\llvm-lib.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\Llvm\\x64\\bin\\llvm-lib.exe",
+    ]
+    let i = 0u64
+    while i < 5u64 {
+        if is_file(cands[i]) { return cands[i].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+/// Compiles & caches `${sdk_dir}/Libs/AAXLibrary/source/*.{cpp,mm}` + `CACFClassFactory.cpp`
+/// into a static library under `<sdk_root>/build/cache/` so subsequent AAX builds link instantly.
+priv fn ensure_cached_aax_library(
+    sdk_root: str,
+    sdk_info: AaxSdkInfo,
+    cxx: str,
+    is_msvc: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let srcs = collect_aax_library_sources(sdk_info.sdk_dir)
+    if srcs.is_empty() {
+        return .Err("no AAXLibrary source files found in ${sdk_info.sdk_dir}/Libs/AAXLibrary/source")
+    }
+
+    let cache_dir = sdk_cache_dir(sdk_root)
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch {
+        std.sys.IoError { .. } => return .Err("failed creating cache dir ${cache_dir}")
+    }
+
+    let kb = std.bytes.Bytes.with_capacity(4096u64)
+    kb.push_str("blood-dsp-aaxlib-v1\n")
+    kb.push_str("os="); kb.push_str(os_slug()); kb.push_byte(10u8)
+    kb.push_str("arch="); kb.push_str(host_arch()); kb.push_byte(10u8)
+    kb.push_str("cxx="); kb.push_str(path_filename(cxx)); kb.push_byte(10u8)
+    kb.push_str("msvc="); kb.push_str(if is_msvc { "1" } else { "0" }); kb.push_byte(10u8)
+    kb.push_str("rev="); kb.push_str(std.text.show(sdk_info.revision)); kb.push_byte(10u8)
+    kb.push_str("ver="); kb.push_str(sdk_info.version_str); kb.push_byte(10u8)
+    let hi = 0u64
+    while hi < srcs.len() {
+        kb.push_str(path_filename(srcs[hi]))
+        kb.push_byte(58u8)
+        kb.push_str(std.text.show(file_size(srcs[hi])))
+        kb.push_byte(10u8)
+        hi = hi + 1u64
+    }
+    let full_hex = sha256_hex(kb.view_of())
+    let short_key = if full_hex.len() >= 16u64 { full_hex[0u64..16u64].clone() } else { full_hex }
+    let lib_ext = if is_windows() { "lib" } else { "a" }
+    let lib_path = path_join(cache_dir, "aaxlib_${short_key}.${lib_ext}")
+    if is_file(lib_path) && file_size(lib_path) > 0u64 {
+        return .Ok(lib_path)
+    }
+
+    let work = try { make_temp_dir("blood_aaxlib")? } catch {
+        std.sys.IoError { .. } => return .Err("failed creating temp dir for AAXLibrary build")
+    }
+    println_out("[AAX] Compiling & caching Avid AAXLibrary (${std.text.show(srcs.len())} files, SDK ${sdk_info.version_str})...")
+
+    let inc_if = path_join(sdk_info.sdk_dir, "Interfaces")
+    let inc_acf = path_join(sdk_info.sdk_dir, "Interfaces/ACF")
+    let inc_lib = path_join(sdk_info.sdk_dir, "Libs/AAXLibrary/include")
+    let objs = Vec.with_capacity<str>(srcs.len())
+    let obj_ext = if is_msvc { "obj" } else { "o" }
+
+    let si = 0u64
+    while si < srcs.len() {
+        let src = srcs[si]
+        let obj = path_join(work, "aax_${std.text.show(si)}_${sanitize_slug(path_filename(src))}.${obj_ext}")
+        let cmd = Vec.new<str>()
+        if is_msvc {
+            cmd.push("/nologo"); cmd.push("/c"); cmd.push("/MD"); cmd.push("/std:c++17"); cmd.push("/O2"); cmd.push("/EHsc")
+            cmd.push("/wd5033"); cmd.push("/wd4996"); cmd.push("/wd4068")
+            cmd.push("/D_CRT_SECURE_NO_WARNINGS")
+            cmd.push("/I"); cmd.push(inc_if.clone())
+            cmd.push("/I"); cmd.push(inc_acf.clone())
+            if is_dir(inc_lib) { cmd.push("/I"); cmd.push(inc_lib.clone()) }
+            cmd.push(src.clone())
+            cmd.push("/Fo:${obj}")
+        } else {
+            cmd.push("-c"); cmd.push("-std=c++17"); cmd.push("-O2")
+            cmd.push("-Wno-register"); cmd.push("-Wno-multichar"); cmd.push("-Wno-pragma-pack")
+            cmd.push("-Wno-deprecated-declarations"); cmd.push("-Wno-undef-prefix")
+            if is_windows() { cmd.push("-fms-runtime-lib=dll"); cmd.push("-Wno-nonportable-include-path") }
+            else { cmd.push("-fPIC"); cmd.push("-fvisibility=hidden") }
+            if src.ends_with(".mm") {
+                // Avid's AAX_CAutoreleasePool.OSX.mm uses manual NSAutoreleasePool alloc/release (non-ARC).
+                cmd.push("-fno-objc-arc")
+            }
+            cmd.push("-I"); cmd.push(inc_if.clone())
+            cmd.push("-I"); cmd.push(inc_acf.clone())
+            if is_dir(inc_lib) { cmd.push("-I"); cmd.push(inc_lib.clone()) }
+            cmd.push(src.clone())
+            cmd.push("-o"); cmd.push(obj.clone())
+        }
+        let rc = run_inherit(cxx, cmd.view_of(), "", .None)
+        if rc != 0i32 {
+            let _ = try { remove_tree_if_exists(work)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("failed compiling AAXLibrary file '${path_filename(src)}' (exit ${std.text.show(rc)})")
+        }
+        objs.push(move obj)
+        si = si + 1u64
+    }
+
+    let tmp_lib = path_join(cache_dir, ".aaxlib_${short_key}_${std.text.show(std.sys.Process.pid())}.${lib_ext}")
+    let arch_rc = 0i32
+    if is_windows() {
+        let lib_tool = find_win_lib_tool()
+        if lib_tool.is_empty() {
+            let _ = try { remove_tree_if_exists(work)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("neither llvm-lib.exe nor MSVC lib.exe found to archive AAXLibrary")
+        }
+        let rsp = path_join(work, "aaxlib.rsp")
+        let rb = std.bytes.Bytes.with_capacity(4096u64)
+        let oi = 0u64
+        while oi < objs.len() { rb.push_str("\"${objs[oi]}\"\n"); oi = oi + 1u64 }
+        let _ = try { write_text_mode(rsp, rb.to_str() ?? "", 420u32)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = try { remove_tree_if_exists(work)? } catch { std.sys.IoError { .. } => {} }
+                return .Err("failed writing AAXLibrary archive response file")
+            }
+        }
+        let la = Vec.new<str>()
+        if !to_lower_ascii(path_filename(lib_tool)).contains("llvm-lib") { la.push("/nologo") }
+        la.push("/OUT:${tmp_lib}")
+        la.push("@${rsp}")
+        arch_rc = run_inherit(lib_tool, la.view_of(), "", .None)
+    } else {
+        let ar_tool = which("ar") ?? "/usr/bin/ar"
+        let aa = Vec.with_capacity<str>(objs.len() + 2u64)
+        aa.push("rcs")
+        aa.push(tmp_lib.clone())
+        let oi = 0u64
+        while oi < objs.len() { aa.push(objs[oi].clone()); oi = oi + 1u64 }
+        arch_rc = run_inherit(ar_tool, aa.view_of(), "", .None)
+    }
+
+    let _ = try { remove_tree_if_exists(work)? } catch { std.sys.IoError { .. } => {} }
+    if arch_rc != 0i32 || !is_file(tmp_lib) {
+        let _ = try { std.sys.Fs.remove(tmp_lib)? } catch { std.sys.IoError { .. } => {} }
+        return .Err("failed archiving cached AAXLibrary (exit ${std.text.show(arch_rc)})")
+    }
+    let _ = try { std.sys.Fs.rename(tmp_lib, lib_path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp_lib)? } catch { std.sys.IoError { .. } => {} }
+            if !is_file(lib_path) { return .Err("failed installing cached AAXLibrary at ${lib_path}") }
+        }
+    }
+    .Ok(lib_path)
+}
+
+/// Builds a direct C++17 Pro Tools `.aaxplugin` bundle using the developer's local
+/// `BLOOD_AAX_SDK_DIR` (macOS `arm64`/`x86_64` and Windows `x64`).
+pub fn build_aax_bundle(
+    sdk_root: str,
+    work_dir: str,
+    m: view PluginManifest,
+    profile_hdr: str,
+    name: str,
+    rt_prefix: str,
+    core_lib: str,
+    out_dir: str,
+    use_gui: bool,
+    aax_sdk_arg: str,
+    blood_cc: str,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sdk_info = match validate_aax_build_prereqs(aax_sdk_arg) {
+        .Ok(info) => move info
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("ERROR: ${msg}")
+            return 2i32
+        }
+    }
+
+    let p0 = m.plugins[0]
+    let bundle = path_join(out_dir, "${name}.aaxplugin")
+    let res_dir = path_join(path_join(bundle, "Contents"), "Resources")
+    let pagetable_name = "${name}.xml"
+    let has_key = staticlib_has_symbol(core_lib, "blood_dsp_v1_gui_key")
+    let has_hw_midi = staticlib_has_symbol(core_lib, "blood_dsp_v1_hw_sync_ports")
+
+    try {
+        std.sys.Fs.make_dir_all(res_dir)?
+
+        // Emit AAX companion profile header + PeTE PageTable XML from the same validated manifest.
+        let aax_hdr = path_join(work_dir, "${sanitize_slug(name)}_aax_profile.h")
+        write_text_if_changed(aax_hdr, emit_aax_c_header_from_file(m.path, pagetable_name)?)?
+        let pagetable_xml = emit_aax_pagetable_from_file(m.path)?
+        write_text_mode(path_join(res_dir, pagetable_name), pagetable_xml, 420u32)?
+
+        let fonts_hdr = ""
+        let assets_hdr = ""
+        if use_gui {
+            let (fh, ah) = emit_gui_headers_cached(sdk_root, work_dir, m.path)?
+            fonts_hdr = fh; assets_hdr = ah
+        }
+
+        let inc_if = path_join(sdk_info.sdk_dir, "Interfaces")
+        let inc_acf = path_join(sdk_info.sdk_dir, "Interfaces/ACF")
+        let inc_lib = path_join(sdk_info.sdk_dir, "Libs/AAXLibrary/include")
+        let aax_exports_cpp = path_join(sdk_info.sdk_dir, "Interfaces/AAX_Exports.cpp")
+        let shim_cpp = path_join(sdk_root, "shims/aax/blood_aax_shim.cpp")
+
+        if is_macos() {
+            let cxx = find_cxx_for_cc(blood_cc)
+            let aax_lib = match ensure_cached_aax_library(sdk_root, sdk_info, cxx, false) {
+                .Ok(lp) => move lp
+                .Err(msg) => { std.sys.Stdio.eprintln("ERROR: ${msg}"); return 1i32 }
+            }
+
+            let macos_dir = path_join(path_join(bundle, "Contents"), "MacOS")
+            std.sys.Fs.make_dir_all(macos_dir)?
+            let bin = path_join(macos_dir, name)
+
+            // Compile blood_aax_shim.cpp + AAX_Exports.cpp as C++17 objects (cleanly separated from Obj-C ARC).
+            let shim_obj = path_join(work_dir, "blood_aax_shim.o")
+            let sc = Vec.new<str>()
+            sc.push("-c"); sc.push("-std=c++17"); sc.push("-O2"); sc.push("-fPIC"); sc.push("-fvisibility=hidden")
+            sc.push("-Wall"); sc.push("-Wextra"); sc.push("-Wno-register"); sc.push("-Wno-multichar"); sc.push("-Wno-pragma-pack")
+            sc.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+            sc.push("-DBLOOD_AAX_MANIFEST_HEADER=\"${aax_hdr}\"")
+            sc.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+            if use_gui { sc.push("-DBLOOD_AAX_HAS_GUI=1") }
+            sc.push("-I"); sc.push(inc_if.clone())
+            sc.push("-I"); sc.push(inc_acf.clone())
+            if is_dir(inc_lib) { sc.push("-I"); sc.push(inc_lib.clone()) }
+            sc.push("-I"); sc.push(path_join(sdk_root, "shims/include"))
+            sc.push("-I"); sc.push(path_join(sdk_root, "shims/aax"))
+            sc.push("-I"); sc.push(path_join(sdk_root, "shims/clap_entry"))
+            sc.push(shim_cpp)
+            sc.push("-o"); sc.push(shim_obj.clone())
+            print_cmd_line(cxx, sc.view_of())
+            let rc_s = run_inherit(cxx, sc.view_of(), "", .None)
+            if rc_s != 0i32 { return rc_s }
+
+            let exp_obj = path_join(work_dir, "aax_exports.o")
+            let ec = Vec.new<str>()
+            ec.push("-c"); ec.push("-std=c++17"); ec.push("-O2"); ec.push("-fPIC")
+            ec.push("-Wno-register"); ec.push("-Wno-multichar"); ec.push("-Wno-pragma-pack")
+            ec.push("-I"); ec.push(inc_if.clone())
+            ec.push("-I"); ec.push(inc_acf.clone())
+            if is_dir(inc_lib) { ec.push("-I"); ec.push(inc_lib.clone()) }
+            ec.push(aax_exports_cpp)
+            ec.push("-o"); ec.push(exp_obj.clone())
+            let rc_e = run_inherit(cxx, ec.view_of(), "", .None)
+            if rc_e != 0i32 { return rc_e }
+
+            let gui_obj = ""
+            let mac_in = ""
+            let mtl_in = ""
+            let hw_in = ""
+            if use_gui {
+                let (mi, ti, hi) = mac_cached_ui_inputs(sdk_root, blood_cc, work_dir, fonts_hdr, assets_hdr, has_hw_midi)
+                mac_in = mi; mtl_in = ti; hw_in = hi
+                gui_obj = path_join(work_dir, "aax_gui_macos.o")
+                let gc = Vec.new<str>()
+                gc.push("-c"); gc.push("-O2"); gc.push("-fobjc-arc"); gc.push("-fPIC")
+                gc.push("-Wall"); gc.push("-Wextra"); gc.push("-Werror")
+                gc.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${profile_hdr}\"")
+                gc.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                gc.push("-DBLOOD_UI_METAL=1")
+                gc.push(if has_key { "-DBLOOD_UI_KEY_INPUT=1" } else { "-DBLOOD_UI_NO_KEY=1" })
+                if has_hw_midi {
+                    gc.push("-DBLOOD_PLUGIN_HW_MIDI=1")
+                    gc.push("-I"); gc.push(path_join(sdk_root, "shims/midi_hw"))
+                }
+                gc.push("-I"); gc.push(path_parent(fonts_hdr))
+                gc.push("-I"); gc.push(work_dir.clone())
+                gc.push("-I"); gc.push(path_join(sdk_root, "shims/include"))
+                gc.push("-I"); gc.push(path_join(sdk_root, "shims/ui_native"))
+                gc.push("-I"); gc.push(path_join(sdk_root, "shims/clap_entry"))
+                gc.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_macos.m"))
+                gc.push("-o"); gc.push(gui_obj.clone())
+                let rc_g = run_inherit(blood_cc, gc.view_of(), "", .None)
+                if rc_g != 0i32 { return rc_g }
+            }
+
+            let la = Vec.new<str>()
+            la.push("-bundle"); la.push("-O2")
+            la.push(exp_obj)
+            la.push(shim_obj)
+            if use_gui {
+                la.push(gui_obj)
+                la.push(mac_in)
+                la.push(mtl_in)
+                if has_hw_midi { la.push(hw_in) }
+            }
+            la.push(aax_lib)
+            la.push(core_lib.clone())
+            la.push("-framework"); la.push("CoreFoundation")
+            la.push("-framework"); la.push("Foundation")
+            if use_gui {
+                la.push("-framework"); la.push("Cocoa")
+                la.push("-framework"); la.push("CoreGraphics")
+                la.push("-framework"); la.push("CoreText")
+                la.push("-framework"); la.push("Metal")
+                la.push("-framework"); la.push("QuartzCore")
+                la.push("-framework"); la.push("ImageIO")
+                if has_hw_midi {
+                    la.push("-framework"); la.push("CoreMIDI")
+                    la.push("-framework"); la.push("UniformTypeIdentifiers")
+                }
+            }
+            la.push("-lpthread"); la.push("-lm")
+            // Export strictly the 7 ACF C entrypoints from Avid's AAX_Exports.cpp.
+            la.push("-Wl,-exported_symbol,_ACFRegisterPlugin")
+            la.push("-Wl,-exported_symbol,_ACFRegisterComponent")
+            la.push("-Wl,-exported_symbol,_ACFGetClassFactory")
+            la.push("-Wl,-exported_symbol,_ACFCanUnloadNow")
+            la.push("-Wl,-exported_symbol,_ACFStartup")
+            la.push("-Wl,-exported_symbol,_ACFShutdown")
+            la.push("-Wl,-exported_symbol,_ACFGetSDKVersion")
+            la.push("-o"); la.push(bin)
+            print_cmd_line(cxx, la.view_of())
+            let rc_l = run_inherit(cxx, la.view_of(), "", .None)
+            if rc_l != 0i32 { return rc_l }
+
+            // Exact 8-byte PkgInfo (no trailing newline) required by Pro Tools on macOS.
+            write_text_mode(path_join(path_join(bundle, "Contents"), "PkgInfo"), "TDMwPTul", 420u32)?
+            let icon_line = match resolve_manifest_media(m, p0.icon) {
+                .Some(ip) => {
+                    write_icns_from_file(ip, path_join(res_dir, "AppIcon.icns"))?
+                    "    <key>CFBundleIconFile</key><string>AppIcon</string>\n"
+                }
+                .None => ""
+            }
+            let pl = std.bytes.Bytes.with_capacity(896u64)
+            pl.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            pl.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+            pl.push_str("<plist version=\"1.0\">\n<dict>\n")
+            pl.push_str("    <key>CFBundleDevelopmentRegion</key><string>en</string>\n")
+            pl.push_str("    <key>CFBundleExecutable</key><string>${xml_escape(name)}</string>\n")
+            pl.push_str(icon_line)
+            pl.push_str("    <key>CFBundleIdentifier</key><string>${xml_escape(p0.id)}.aax</string>\n")
+            pl.push_str("    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n")
+            pl.push_str("    <key>CFBundleName</key><string>${xml_escape(bundle_display_name(m, name))}</string>\n")
+            pl.push_str("    <key>CFBundlePackageType</key><string>TDMw</string>\n")
+            pl.push_str("    <key>CFBundleShortVersionString</key><string>${xml_escape(p0.version)}</string>\n")
+            pl.push_str("    <key>CFBundleVersion</key><string>${xml_escape(p0.version)}</string>\n")
+            pl.push_str("    <key>CFBundleSignature</key><string>PTul</string>\n")
+            pl.push_str("    <key>LSMinimumSystemVersion</key><string>14.4</string>\n")
+            pl.push_str("</dict>\n</plist>\n")
+            write_text_mode(path_join(path_join(bundle, "Contents"), "Info.plist"), pl.to_str() ?? "", 420u32)?
+            let cs = codesign_macos(bundle, "")
+            if cs != 0i32 { return cs }
+            println_out("[OK] Pro Tools AAX built (unsigned — for Pro Tools Developer Build / DigiShell): ${bundle}")
+            return 0i32
+        }
+
+        // Windows x64 AAX bundle
+        let (win_cc, is_msvc) = find_win_compiler(blood_cc)
+        let win_cxx = find_cxx_for_cc(win_cc)
+        let aax_lib = match ensure_cached_aax_library(sdk_root, sdk_info, win_cxx, is_msvc) {
+            .Ok(lp) => move lp
+            .Err(msg) => { std.sys.Stdio.eprintln("ERROR: ${msg}"); return 1i32 }
+        }
+        let x64_dir = path_join(path_join(bundle, "Contents"), "x64")
+        std.sys.Fs.make_dir_all(x64_dir)?
+        let aax_bin = path_join(x64_dir, "${name}.aaxplugin")
+        let hdr_c = c_hdr_macro(profile_hdr)
+        let aax_hdr_c = c_hdr_macro(aax_hdr)
+
+        if is_msvc {
+            let objs = Vec.new<str>()
+            let shim_obj = path_join(work_dir, "blood_aax_shim.obj")
+            let sc = Vec.new<str>()
+            sc.push("/nologo"); sc.push("/c"); sc.push("/MD"); sc.push("/std:c++17"); sc.push("/O2"); sc.push("/EHsc"); sc.push("/W3")
+            sc.push("/wd5033"); sc.push("/wd4996"); sc.push("/wd4068")
+            sc.push("/D_CRT_SECURE_NO_WARNINGS")
+            sc.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+            sc.push("/DBLOOD_AAX_MANIFEST_HEADER=\"${aax_hdr_c}\"")
+            sc.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+            if use_gui { sc.push("/DBLOOD_AAX_HAS_GUI=1") }
+            sc.push("/I"); sc.push(inc_if.clone())
+            sc.push("/I"); sc.push(inc_acf.clone())
+            if is_dir(inc_lib) { sc.push("/I"); sc.push(inc_lib.clone()) }
+            sc.push("/I"); sc.push(path_join(sdk_root, "shims/include"))
+            sc.push("/I"); sc.push(path_join(sdk_root, "shims/aax"))
+            sc.push("/I"); sc.push(path_join(sdk_root, "shims/clap_entry"))
+            sc.push(shim_cpp)
+            sc.push("/Fo:${shim_obj}")
+            let rc_s = run_inherit(win_cxx, sc.view_of(), "", .None)
+            if rc_s != 0i32 { return rc_s }
+            objs.push(shim_obj)
+
+            let exp_obj = path_join(work_dir, "aax_exports.obj")
+            let ec = Vec.new<str>()
+            ec.push("/nologo"); ec.push("/c"); ec.push("/MD"); ec.push("/std:c++17"); ec.push("/O2"); ec.push("/EHsc")
+            ec.push("/wd5033"); ec.push("/wd4996")
+            ec.push("/I"); ec.push(inc_if.clone())
+            ec.push("/I"); ec.push(inc_acf.clone())
+            if is_dir(inc_lib) { ec.push("/I"); ec.push(inc_lib.clone()) }
+            ec.push(aax_exports_cpp)
+            ec.push("/Fo:${exp_obj}")
+            let rc_e = run_inherit(win_cxx, ec.view_of(), "", .None)
+            if rc_e != 0i32 { return rc_e }
+            objs.push(exp_obj)
+
+            let libs = Vec.new<str>()
+            push_win_blood_rt_libs_msvc(mut libs)
+            libs.push("user32.lib")
+            if use_gui {
+                let ui_in = win_cached_ui_input(sdk_root, win_cc, true, work_dir, fonts_hdr, assets_hdr)
+                let gui_obj = path_join(work_dir, "aax_gui_win32.obj")
+                let gc = Vec.new<str>()
+                gc.push("/nologo"); gc.push("/c"); gc.push("/MD"); gc.push("/std:c++17"); gc.push("/O2"); gc.push("/W3"); gc.push("/WX"); gc.push("/EHsc")
+                gc.push("/DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                gc.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
+                if has_key { gc.push("/DBLOOD_UI_KEY_INPUT=1") }
+                if has_hw_midi { gc.push("/DBLOOD_PLUGIN_HW_MIDI=1"); gc.push("/I"); gc.push(path_join(sdk_root, "shims/midi_hw")) }
+                gc.push("/I"); gc.push(path_parent(fonts_hdr))
+                gc.push("/I"); gc.push(work_dir.clone())
+                gc.push("/I"); gc.push(path_join(sdk_root, "shims/include"))
+                gc.push("/I"); gc.push(path_join(sdk_root, "shims/ui_native"))
+                gc.push("/I"); gc.push(path_join(sdk_root, "shims/clap_entry"))
+                gc.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                gc.push("/Fo:${gui_obj}")
+                let rc_g = run_inherit(win_cxx, gc.view_of(), "", .None)
+                if rc_g != 0i32 { return rc_g }
+                objs.push(ui_in); objs.push(gui_obj)
+                if has_hw_midi {
+                    objs.push(win_cached_hw_midi_input(sdk_root, win_cc, true, work_dir))
+                    libs.push("winmm.lib")
+                }
+                libs.push("gdi32.lib"); libs.push("d2d1.lib"); libs.push("dwrite.lib")
+                libs.push("ole32.lib"); libs.push("windowscodecs.lib"); libs.push("shell32.lib"); libs.push("comdlg32.lib")
+            }
+
+            let lc = Vec.new<str>()
+            lc.push("/nologo"); lc.push("/MD"); lc.push("/LD")
+            let oi = 0u64; while oi < objs.len() { lc.push(objs[oi].clone()); oi = oi + 1u64 }
+            lc.push(aax_lib); lc.push(core_lib.clone())
+            let li = 0u64; while li < libs.len() { lc.push(libs[li].clone()); li = li + 1u64 }
+            lc.push("/Fe:${aax_bin}")
+            lc.push("/link"); lc.push("/IMPLIB:${path_join(work_dir, "${name}_aax.lib")}")
+            let rc_l = run_inherit(win_cxx, lc.view_of(), "", .None)
+            if rc_l != 0i32 { return rc_l }
+        } else {
+            let objs = Vec.new<str>()
+            let shim_obj = path_join(work_dir, "blood_aax_shim.o")
+            let sc = Vec.new<str>()
+            sc.push("-c"); sc.push("-std=c++17"); sc.push("-O2"); sc.push("-fms-runtime-lib=dll")
+            sc.push("-Wall"); sc.push("-Wextra"); sc.push("-Wno-register"); sc.push("-Wno-multichar"); sc.push("-Wno-pragma-pack"); sc.push("-Wno-nonportable-include-path")
+            sc.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+            sc.push("-DBLOOD_AAX_MANIFEST_HEADER=\"${aax_hdr_c}\"")
+            sc.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+            if use_gui { sc.push("-DBLOOD_AAX_HAS_GUI=1") }
+            sc.push("-I"); sc.push(inc_if.clone())
+            sc.push("-I"); sc.push(inc_acf.clone())
+            if is_dir(inc_lib) { sc.push("-I"); sc.push(inc_lib.clone()) }
+            sc.push("-I"); sc.push(path_join(sdk_root, "shims/include"))
+            sc.push("-I"); sc.push(path_join(sdk_root, "shims/aax"))
+            sc.push("-I"); sc.push(path_join(sdk_root, "shims/clap_entry"))
+            sc.push(shim_cpp)
+            sc.push("-o"); sc.push(shim_obj.clone())
+            let rc_s = run_inherit(win_cxx, sc.view_of(), "", .None)
+            if rc_s != 0i32 { return rc_s }
+            objs.push(shim_obj)
+
+            let exp_obj = path_join(work_dir, "aax_exports.o")
+            let ec = Vec.new<str>()
+            ec.push("-c"); ec.push("-std=c++17"); ec.push("-O2"); ec.push("-fms-runtime-lib=dll")
+            ec.push("-Wno-register"); ec.push("-Wno-multichar"); ec.push("-Wno-pragma-pack"); ec.push("-Wno-nonportable-include-path")
+            ec.push("-I"); ec.push(inc_if.clone())
+            ec.push("-I"); ec.push(inc_acf.clone())
+            if is_dir(inc_lib) { ec.push("-I"); ec.push(inc_lib.clone()) }
+            ec.push(aax_exports_cpp)
+            ec.push("-o"); ec.push(exp_obj.clone())
+            let rc_e = run_inherit(win_cxx, ec.view_of(), "", .None)
+            if rc_e != 0i32 { return rc_e }
+            objs.push(exp_obj)
+
+            if use_gui {
+                let ui_in = win_cached_ui_input(sdk_root, win_cc, false, work_dir, fonts_hdr, assets_hdr)
+                let gui_obj = path_join(work_dir, "aax_gui_win32.o")
+                let gc = Vec.new<str>()
+                gc.push("-c"); gc.push("-std=c++17"); gc.push("-O2"); gc.push("-fms-runtime-lib=dll"); gc.push("-Wall"); gc.push("-Wextra"); gc.push("-Werror"); gc.push("-Wno-nonportable-include-path")
+                gc.push("-DBLOOD_PLUGIN_MANIFEST_HEADER=\"${hdr_c}\"")
+                gc.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
+                if has_key { gc.push("-DBLOOD_UI_KEY_INPUT=1") }
+                if has_hw_midi { gc.push("-DBLOOD_PLUGIN_HW_MIDI=1"); gc.push("-I"); gc.push(path_join(sdk_root, "shims/midi_hw")) }
+                gc.push("-I"); gc.push(path_parent(fonts_hdr))
+                gc.push("-I"); gc.push(work_dir.clone())
+                gc.push("-I"); gc.push(path_join(sdk_root, "shims/include"))
+                gc.push("-I"); gc.push(path_join(sdk_root, "shims/ui_native"))
+                gc.push("-I"); gc.push(path_join(sdk_root, "shims/clap_entry"))
+                gc.push(path_join(sdk_root, "shims/clap_entry/blood_clap_gui_win32.cpp"))
+                gc.push("-o"); gc.push(gui_obj.clone())
+                let rc_g = run_inherit(win_cxx, gc.view_of(), "", .None)
+                if rc_g != 0i32 { return rc_g }
+                objs.push(ui_in); objs.push(gui_obj)
+                if has_hw_midi { objs.push(win_cached_hw_midi_input(sdk_root, win_cc, false, work_dir)) }
+            }
+
+            let lc = Vec.new<str>()
+            lc.push("-O2"); lc.push("-fms-runtime-lib=dll"); lc.push("-shared")
+            let oi = 0u64; while oi < objs.len() { lc.push(objs[oi].clone()); oi = oi + 1u64 }
+            lc.push(aax_lib); lc.push(core_lib.clone())
+            push_win_blood_rt_libs_clang(mut lc)
+            lc.push("-luser32")
+            if use_gui {
+                lc.push("-lgdi32"); lc.push("-ld2d1"); lc.push("-ldwrite"); lc.push("-lole32")
+                lc.push("-lwindowscodecs"); lc.push("-lshell32"); lc.push("-lcomdlg32"); lc.push("-luuid")
+                if has_hw_midi { lc.push("-lwinmm") }
+            }
+            lc.push("-o"); lc.push(aax_bin)
+            let rc_l = run_inherit(win_cxx, lc.view_of(), "", .None)
+            if rc_l != 0i32 { return rc_l }
+        }
+
+        // Windows Explorer AAX bundle metadata (`PlugIn.ico` from developer SDK + `desktop.ini`).
+        let sdk_ico = path_join(sdk_info.sdk_dir, "Utilities/PlugIn.ico")
+        if is_file(sdk_ico) {
+            copy_file_mode(sdk_ico, path_join(bundle, "PlugIn.ico"), 420u32)?
+            write_text_mode(path_join(bundle, "desktop.ini"), "[.ShellClassInfo]\r\nIconResource=PlugIn.ico,0\r\n", 420u32)?
+        }
+        println_out("[OK] Pro Tools AAX built (unsigned — for Pro Tools Developer Build / DigiShell): ${bundle}")
+        0i32
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: I/O error building Pro Tools AAX bundle"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("ERROR: icon processing failed"); 1i32
+        }
+    }
+}
+
+/// Direct CLI entrypoint: `blood-dsp direct-aax --manifest ... --core ... --name ... --out-dir ...`
+pub fn cmd_direct_aax(args: [str]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sdk_root = resolve_sdk_root()
+    let manifest = ""
+    let core = ""
+    let name = ""
+    let pfx = "blood"
+    let out_dir = "output/aax"
+    let use_gui = false
+    let aax_sdk = ""
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out("Usage: blood-dsp direct-aax --manifest <plugin.json> --core <lib> --name <Name> [--rt-prefix <pfx>] [--out-dir <dir>] [--has-gui] [--aax-sdk <dir>]")
+            return 0i32
+        } else if a == "--manifest" && i + 1u64 < args.len() { manifest = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--core" && i + 1u64 < args.len() { core = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--name" && i + 1u64 < args.len() { name = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--rt-prefix" && i + 1u64 < args.len() { pfx = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--out-dir" && i + 1u64 < args.len() { out_dir = args[i + 1u64].clone(); i = i + 2u64 }
+        else if a == "--has-gui" { use_gui = true; i = i + 1u64 }
+        else if a == "--aax-sdk" && i + 1u64 < args.len() { aax_sdk = args[i + 1u64].clone(); i = i + 2u64 }
+        else { std.sys.Stdio.eprintln("ERROR: unknown direct-aax arg '${a}'"); return 2i32 }
+    }
+    if manifest.is_empty() || core.is_empty() || name.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: --manifest, --core, and --name are required")
+        return 2i32
+    }
+    try {
+        let m = load_manifest(manifest)?
+        let work = make_temp_dir("blood_daax")?
+        let hdr = path_join(work, "${sanitize_slug(name)}_profile.h")
+        write_text_if_changed(hdr, emit_c_header_from_file(m.path)?)?
+        let rc = build_aax_bundle(sdk_root, work, m, hdr, name, pfx, resolve_abs(core), resolve_abs(out_dir), use_gui, aax_sdk, find_blood_cc())
+        let _ = try { remove_tree_if_exists(work)? } catch { std.sys.IoError { .. } => {} }
+        rc
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: direct-aax I/O failure"); 1i32 }
+        std.Malformed => { std.sys.Stdio.eprintln("ERROR: malformed manifest"); 1i32 }
+    }
+}

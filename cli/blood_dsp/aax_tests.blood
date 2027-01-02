@@ -1,0 +1,217 @@
+namespace blood_dsp_cli
+
+// MIT-clean open-source CI unit tests for Pro Tools AAX metadata, deterministic
+// 4-char IDs, PeTE PageTables XML generation, companion C header, SDK detection,
+// and `--formats aax` error paths (zero Avid SDK required).
+
+priv fn aax_test_repo_root() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match std.sys.Env.var("BLOOD_DSP_SDK_ROOT") {
+        .Some(v) => if !v.is_empty() && is_file(path_join(v, "examples/gain/plugin.json")) { return resolve_abs(v) }
+        .None => {}
+    }
+    let r = resolve_sdk_root()
+    if is_file(path_join(r, "examples/gain/plugin.json")) { return r }
+    let fallback = "/Users/helge/code/blood-dsp"
+    if is_file(path_join(fallback, "examples/gain/plugin.json")) { return fallback }
+    r
+}
+
+test "aax_fourcc_validation_and_deterministic_derivation" {
+    assert is_valid_aax_fourcc("BlDs")
+    assert is_valid_aax_fourcc("Trnq")
+    assert is_valid_aax_fourcc("BS22")
+    assert !is_valid_aax_fourcc("AX01")
+    assert !is_valid_aax_fourcc("AXeq")
+    assert !is_valid_aax_fourcc("ABC")
+    assert !is_valid_aax_fourcc("ABCDE")
+    assert !is_valid_aax_fourcc("A'BC")
+    assert !is_valid_aax_fourcc("A<BC")
+    assert !is_valid_aax_fourcc("A&BC")
+
+    let id1 = derive_aax_fourcc("com.helgesverre.blood-dsp.gain:native:2x2")
+    let id2 = derive_aax_fourcc("com.helgesverre.blood-dsp.gain:native:2x2")
+    let id3 = derive_aax_fourcc("com.helgesverre.blood-dsp.gain:audiosuite:2x2")
+    assert id1 == id2
+    assert id1 != id3
+    assert is_valid_aax_fourcc(id1)
+    assert is_valid_aax_fourcc(id3)
+}
+
+test "aax_pagetable_xml_awakth_remote_pages_and_s6_tables" {
+    provide { std.sys.Host } {
+        let root = aax_test_repo_root()
+        let xml = emit_aax_pagetable_from_file(path_join(root, "examples/awakth/plugin.json"))?
+        assert xml.contains("<?xml version='1.0' encoding='US-ASCII' standalone='yes'?>")
+        assert xml.contains("<PageTables vers='6.4.0.95'>")
+        // XML 1.0 strict US-ASCII + no double-hyphen inside comments
+        let xi = 0u64
+        while xi < xml.len() {
+            assert xml.byte(xi) <= 0x7Fu8
+            xi = xi + 1u64
+        }
+        assert !xml.contains("gen-meta -- ")
+        assert xml.contains("<Plugin manID='BlDs' prodID='Awkt' plugID='")
+        assert xml.contains("<Layout>StandardLayout</Layout>")
+        assert xml.contains("<PageTable type='Av18' pgsz='24'>")
+        assert xml.contains("<PageTable type='Av46' pgsz='72'>")
+        assert xml.contains("<PageTable type='Av48' pgsz='96'>")
+        assert xml.contains("<PageTable type='Av81' pgsz='24'>")
+        assert xml.contains("<PageTable type='PcTL' pgsz='16'>")
+        assert xml.contains("<PageTable type='MkTL' pgsz='8'>")
+        assert xml.contains("<PageTable type='HgTL' pgsz='8'>")
+        assert xml.contains("<PageTable type='PgTL' pgsz='1'>")
+        assert xml.contains("<ID>MasterBypassID</ID>")
+        // Awakth remote_pages[0] maps 4 macros + filter cutoff/reso + amp gain + fx mix
+        assert xml.contains("<Cell row='1' col='1' knobID=\"macro_1\"")
+        assert xml.contains("<Cell row='1' col='4' knobID=\"macro_4\"")
+        assert xml.contains("<ControlNamesVariations>")
+        assert xml.contains("<Ctrl ID='MasterBypassID'>")
+        assert xml.contains("<DiscCtrls>")
+        // Instruments must not emit AudioSuite plugins
+        assert !xml.contains("AudioSuite:")
+    }
+}
+
+test "aax_pagetable_xml_tourniquet_module_grouping_and_audiosuite" {
+    provide { std.sys.Host } {
+        let root = aax_test_repo_root()
+        let m = load_meta_manifest_file(path_join(root, "examples/tourniquet/plugin.json"))?
+        let errs = Vec.new<str>()
+        let res = resolve_aax_manifest(m, mut errs)
+        assert errs.is_empty()
+        assert res.len() == 1u64
+        let rp = res[0]
+        assert rp.manufacturer == "BlDs"
+        assert rp.product == "Trnq"
+        assert (rp.category_mask & AAX_CAT_DYNAMICS) != 0u32
+        assert rp.has_audiosuite
+        assert rp.has_gr_meter
+        assert rp.stems.len() == 1u64
+        assert rp.stems[0].in_channels == 2u32
+        assert rp.stems[0].out_channels == 2u32
+        assert !rp.stems[0].audiosuite_id.is_empty()
+        assert rp.stems[0].native_id != rp.stems[0].audiosuite_id
+
+        let xml = emit_aax_pagetable_xml_meta(m)
+        assert xml.contains("plugID='${rp.stems[0].native_id}'")
+        assert xml.contains("plugID='${rp.stems[0].audiosuite_id}'")
+        assert xml.contains("knobID=\"threshold\"")
+        assert xml.contains("knobID=\"sc_hpf\"")
+        assert xml.contains("knobID=\"makeup\"")
+        assert xml.contains("<ID>threshold</ID>")
+    }
+}
+
+test "aax_stems_blood_sustain_nineohnine_and_pathogen_suite" {
+    provide { std.sys.Host } {
+        let root = aax_test_repo_root()
+
+        // Blood Sustain: 2->2 and 1->2 stems + AudioSuite + bypass param mapped
+        let m_bs = load_meta_manifest_file(path_join(root, "examples/blood_sustain/plugin.json"))?
+        let e_bs = Vec.new<str>()
+        let r_bs = resolve_aax_manifest(m_bs, mut e_bs)
+        assert e_bs.is_empty()
+        assert r_bs[0].stems.len() == 2u64
+        assert r_bs[0].stems[0].in_channels == 2u32 && r_bs[0].stems[0].out_channels == 2u32
+        assert r_bs[0].stems[1].in_channels == 1u32 && r_bs[0].stems[1].out_channels == 2u32
+        assert r_bs[0].bypass_param_idx == 0i64
+        let hdr_bs = emit_aax_c_header_meta(m_bs, "BloodSustain.xml")
+        assert hdr_bs.contains("static const BloodAaxPluginMeta kBloodAaxPlugins[] = {")
+        assert hdr_bs.contains("\"BloodSustain.xml\",")
+        assert hdr_bs.contains("kAaxP0_Stems, 2u,")
+
+        // NineOhNine: 0->12 multi-out instrument (AudioSuite automatically disabled!)
+        let m_909 = load_meta_manifest_file(path_join(root, "examples/nineohnine/plugin.json"))?
+        let e_909 = Vec.new<str>()
+        let r_909 = resolve_aax_manifest(m_909, mut e_909)
+        assert e_909.is_empty()
+        assert r_909[0].is_instrument
+        assert !r_909[0].has_audiosuite
+        assert r_909[0].stems.len() == 1u64
+        assert r_909[0].stems[0].in_channels == 2u32 && r_909[0].stems[0].out_channels == 2u32
+
+        // PathogenSuite: 2 plugins (FX + MIDIEffect) with distinct IDs and distinct PTLayouts
+        let m_ps = load_meta_manifest_file(path_join(root, "examples/pathogen_suite_entry/plugin.json"))?
+        let e_ps = Vec.new<str>()
+        let r_ps = resolve_aax_manifest(m_ps, mut e_ps)
+        assert e_ps.is_empty()
+        assert r_ps.len() == 2u64
+        assert !r_ps[0].is_midi_effect && r_ps[0].has_audiosuite
+        assert r_ps[1].is_midi_effect && !r_ps[1].has_audiosuite
+        assert r_ps[1].category_mask == AAX_CAT_MIDI_EFFECT
+        assert r_ps[1].stems.len() == 2u64 // 1->1 and 2->2 passthrough stems
+        let xml_ps = emit_aax_pagetable_xml_meta(m_ps)
+        assert xml_ps.contains("<PTLayout name='Layout_0'>")
+        assert xml_ps.contains("<PTLayout name='Layout_1'>")
+    }
+}
+
+test "aax_validation_rejects_ax_prefix_and_collisions" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("blood_aax_val")?
+        let bad_ax = path_join(tmp, "bad_ax.json")
+        let bad_ax_json = "{\n  \"id\": \"com.test.bad-ax\",\n  \"name\": \"Bad AX\",\n  \"desc\": \"Bad AX test\",\n  \"lv2_uri\": \"https://example.invalid/bad-ax\",\n  \"auv2_manufacturer\": \"BlDs\",\n  \"auv2_type\": \"aufx\",\n  \"auv2_subt\": \"BdAx\",\n  \"in_buses\": [{\"id\": 0, \"symbol\": \"in\", \"name\": \"In\", \"channels\": 2, \"is_main\": true}],\n  \"out_buses\": [{\"id\": 1, \"symbol\": \"out\", \"name\": \"Out\", \"channels\": 2, \"is_main\": true}],\n  \"aax\": {\"stem_ids\": {\"2x2\": \"AX99\"}},\n  \"params\": [{\"id\": 0, \"symbol\": \"gain\", \"name\": \"Gain\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5}]\n}\n"
+        write_text_mode(bad_ax, bad_ax_json, 420u32)?
+        let errs1 = validate_manifest_file(bad_ax)
+        assert errs1.len() == 1u64
+        assert errs1[0].contains("AX99")
+
+        let bad_dup = path_join(tmp, "bad_dup.json")
+        let bad_dup_json = "{\n  \"id\": \"com.test.bad-dup\",\n  \"name\": \"Bad Dup\",\n  \"desc\": \"Bad Dup test\",\n  \"lv2_uri\": \"https://example.invalid/bad-dup\",\n  \"auv2_manufacturer\": \"BlDs\",\n  \"auv2_type\": \"aufx\",\n  \"auv2_subt\": \"BdDp\",\n  \"in_buses\": [{\"id\": 0, \"symbol\": \"in\", \"name\": \"In\", \"channels\": 2, \"is_main\": true}],\n  \"out_buses\": [{\"id\": 1, \"symbol\": \"out\", \"name\": \"Out\", \"channels\": 2, \"is_main\": true}],\n  \"aax\": {\"audiosuite\": true, \"stem_ids\": {\"2x2\": \"DUP1\", \"2x2_as\": \"DUP1\"}},\n  \"params\": [{\"id\": 0, \"symbol\": \"gain\", \"name\": \"Gain\", \"min\": 0.0, \"max\": 1.0, \"default\": 0.5}]\n}\n"
+        write_text_mode(bad_dup, bad_dup_json, 420u32)?
+        let errs2 = validate_manifest_file(bad_dup)
+        assert errs2.len() == 1u64
+        assert errs2[0].contains("duplicate") && errs2[0].contains("DUP1")
+
+        // Valid custom AAX override + gen-meta --emit-aax-pagetable & --check roundtrip
+        let ok_p = path_join(tmp, "ok_aax.json")
+        let ok_json = "{\n  \"id\": \"com.test.ok-aax\",\n  \"name\": \"OK AAX\",\n  \"desc\": \"Valid AAX override test\",\n  \"lv2_uri\": \"https://example.invalid/ok-aax\",\n  \"auv2_manufacturer\": \"BlDs\",\n  \"auv2_type\": \"aufx\",\n  \"auv2_subt\": \"OkAx\",\n  \"in_buses\": [{\"id\": 0, \"symbol\": \"in\", \"name\": \"In\", \"channels\": 2, \"is_main\": true}],\n  \"out_buses\": [{\"id\": 1, \"symbol\": \"out\", \"name\": \"Out\", \"channels\": 2, \"is_main\": true}],\n  \"aax\": {\"category\": \"Harmonic\", \"audiosuite\": true, \"stem_ids\": {\"2x2\": \"OK22\", \"2x2_as\": \"OK2A\"}},\n  \"params\": [{\"id\": 0, \"symbol\": \"drive\", \"name\": \"Drive\", \"min\": 0.0, \"max\": 10.0, \"default\": 5.0}]\n}\n"
+        write_text_mode(ok_p, ok_json, 420u32)?
+        let pt_out = path_join(tmp, "OKAAX.xml")
+        let hdr_out = path_join(tmp, "ok_aax.h")
+        let gargs: [str; 6] = ["--manifest", ok_p.clone(), "--emit-aax-pagetable", pt_out.clone(), "--emit-aax-header", hdr_out.clone()]
+        assert cmd_gen_meta(gargs) == 0i32
+        let cargs: [str; 7] = ["--manifest", ok_p, "--emit-aax-pagetable", pt_out.clone(), "--emit-aax-header", hdr_out.clone(), "--check"]
+        assert cmd_gen_meta(cargs) == 0i32
+        assert std.sys.Fs.read_text(pt_out)?.contains("plugID='OK22'")
+        assert std.sys.Fs.read_text(pt_out)?.contains("plugID='OK2A'")
+        assert std.sys.Fs.read_text(hdr_out)?.contains("\"OK22\", \"OK2A\"")
+
+        remove_tree_if_exists(tmp)?
+    }
+}
+
+test "aax_sdk_inspector_handles_missing_and_mock_sdk" {
+    provide { std.sys.Host } {
+        let empty_info = inspect_aax_sdk_dir("")
+        assert !empty_info.ok
+        assert empty_info.error.contains("BLOOD_AAX_SDK_DIR")
+
+        let tmp = make_temp_dir("blood_aax_sdk_mock")?
+        let incomplete = inspect_aax_sdk_dir(tmp)
+        assert !incomplete.ok
+        assert incomplete.error.contains("Interfaces/AAX.h")
+
+        // Create minimal mock SDK tree with AAX_Version.h
+        write_text_mode(path_join(tmp, "Interfaces/AAX.h"), "// mock\n", 420u32)?
+        write_text_mode(path_join(tmp, "Interfaces/ACF/acfunknown.h"), "// mock\n", 420u32)?
+        write_text_mode(path_join(tmp, "Interfaces/AAX_Exports.cpp"), "// mock\n", 420u32)?
+        write_text_mode(path_join(tmp, "Libs/AAXLibrary/source/AAX_CEffectParameters.cpp"), "// mock\n", 420u32)?
+        write_text_mode(
+            path_join(tmp, "Interfaces/AAX_Version.h"),
+            "#define AAX_SDK_VERSION ( 0x020A )\n#define AAX_SDK_CURRENT_REVISION ( 20210000 )\n",
+            420u32,
+        )?
+        let valid = inspect_aax_sdk_dir(tmp)
+        assert valid.ok
+        assert valid.revision == 20210000u64
+        assert valid.version_str == "2.10.0 (rev 20210000)"
+
+        // Also ensure `--formats aax` is NOT included in default bundle formats
+        assert !default_bundle_formats_csv().contains("aax")
+        assert normalize_format_token("aax") == .Some("aax")
+        assert normalize_format_token("direct-aax") == .Some("aax")
+
+        remove_tree_if_exists(tmp)?
+    }
+}
