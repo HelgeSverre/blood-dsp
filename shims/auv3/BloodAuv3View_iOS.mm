@@ -4,7 +4,7 @@
  * Self-contained UIKit + CoreGraphics + CoreText + QuartzCore backend executing
  * Blood's plugin-agnostic `BloodDrawCmdV1` + `BloodPathSegV1` vector command
  * stream (opcodes 0..19) at native `UIScreen.mainScreen.scale` Retina sharpness:
- *   - Embedded SIL OFL 1.1 TrueType fonts (Inter, Audiowide, Chakra Petch,
+ *   - Embedded SIL OFL 1.1 TrueType fonts (Chakra Petch, Audiowide,
  *     JetBrains Mono, VT323) plus per-plugin user font slots (`BLOOD_FONT_USER_0..3`)
  *   - Full v1.1 opcode coverage: save/restore, clip rrect, fill/stroke rrect
  *     (including `BLOOD_RRECT_BOTTOM_ONLY`), fill/stroke circle, line, arc,

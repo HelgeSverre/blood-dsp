@@ -3,7 +3,7 @@
  *
  * High-performance CoreGraphics + CoreText backend executing Blood's plugin-agnostic
  * `BloodDrawCmdV1` + `BloodPathSegV1` vector command stream at native 2x Retina:
- *   - Embedded SIL OFL 1.1 TrueType fonts (Inter, Audiowide, Chakra Petch, JetBrains Mono, VT323)
+ *   - Embedded SIL OFL 1.1 TrueType fonts (Chakra Petch, Audiowide, JetBrains Mono, VT323)
  *   - Shadows/glows (`SET_SHADOW`/`CLEAR_SHADOW`), dashed strokes (`BLOOD_STROKE_DASHED`),
  *     and bottom-only rounded rects (`BLOOD_RRECT_BOTTOM_ONLY`)
  *   - Cached `CTFontRef`, `CTLineRef` (1024-slot hash cache), and `CGGradientRef` (64-slot cache)
