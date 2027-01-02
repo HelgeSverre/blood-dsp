@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Blood Sustain (`examples/blood_sustain`):** a guitar amp suite with drive pedals, oversampled valve amps, cabinets, wah and sustain.
+  - The panel is a rendered amplifier with its pedals in front (1280 x 800). Knobs, grille, microphone, treadle and lamps follow the parameters. The cabinet's response shows over the grille while the cuts or the microphone move. Undo, tap tempo, arrow keys on the control touched last. The Blender scene and the packing script are in `examples/blood_sustain/art`.
+  - Guitar: volume (with the treble loss of a passive control), tone, and a pickup switch: as played, out of phase, neck. The old Out-of-Phase parameter still works and counts as that position.
+  - Amp and pedals: a bright channel, a solo boost of up to 12 dB ahead of the amp, and a Swell time for the held note.
+  - Microphone in front of the built-in cabinets: from the cone's centre to its edge and from 1 to 60 cm, with proximity bass up close and the room's first reflections further away.
+  - Delay of 40 to 1000 ms, as tape (wander, saturation, darker repeats) or digital. The chorus has a wide stereo mode. The reported tail follows delay and reverb.
+  - 15 new parameters (ids 40 to 54). At their defaults the sound is what it was, held by a null test. 14 presets.
 - **Cabinet convolver in `blood_dsp_core`:** zero-delay impulse responses of up to 2,048 taps (`cabinet.blood`).
 - **Live input in the standalone apps:** play a guitar through the plugin, with input routing, monitoring and device choice.
 - **Blood Brigade (`examples/blood_brigade`):** a stereo chorus and a bucket-brigade delay on one panel.
