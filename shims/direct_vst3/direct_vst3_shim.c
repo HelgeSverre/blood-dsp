@@ -120,16 +120,6 @@ static inline double vst3_clamp01(double norm) {
     return norm;
 }
 
-#if BLOOD_DIRECT_VST3_GUI_ENABLED
-#if defined(__APPLE__)
-extern void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
-#elif defined(_WIN32)
-extern void blood_clap_gui_win_drop_frame_cache(uint64_t shared_handle);
-#elif defined(__linux__)
-extern void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle);
-#endif
-#endif
-
 #ifndef BLOOD_VST3_EMAIL
 #define BLOOD_VST3_EMAIL ""
 #endif

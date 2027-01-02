@@ -1195,7 +1195,6 @@ void blood_clap_gui_mac_set_context_menu_cb(
     g->ctx_menu_user_data = user_data;
 }
 
-void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
 void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle) {
     pthread_mutex_lock(&g_gui_frame_cache_mutex);
     blood_gui_frame_cache_drop(shared_handle);

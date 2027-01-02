@@ -374,7 +374,6 @@ static void gui_apply_cursor(BloodClapGuiLinux *g, uint32_t cur) {
 #include "blood_gui_frame_cache.h"
 static pthread_mutex_t g_linux_frame_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle);
 void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle) {
     pthread_mutex_lock(&g_linux_frame_cache_mutex);
     blood_gui_frame_cache_drop(shared_handle);

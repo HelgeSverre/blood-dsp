@@ -1003,8 +1003,9 @@ int main(int argc, char** argv) {
                         peak_main, ctrl.latency_samples, static_cast<unsigned long long>(rt_allocs));
 
             CHECK(ep->Uninitialize() == AAX_SUCCESS, "EffectParameters::Uninitialize failed");
+            // CACFUnknown starts with m_cRef == 0; QueryInterface(IID_IAAXEffectParametersV1)
+            // took the sole reference, so releasing `ep` destroys the object cleanly.
             ep->Release();
-            unk_ep->Release();
         }
     }
 

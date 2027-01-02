@@ -231,6 +231,50 @@ priv fn main_bus_channels(buses: [MetaBus]) -> u32 {
     if !buses.is_empty() { buses[0].channels } else { 0u32 }
 }
 
+priv fn resolve_aax_stem_id(
+    stem_ids: [(str, str)],
+    key: str,
+    seed_base: str,
+    manu: str,
+    prod: str,
+    lbl: str,
+    dup_kind: str,
+    mut seen_tuples: Set<str>,
+    mut errs: Vec<str>,
+) -> str {
+    match aax_lookup_stem_override(stem_ids, key) {
+        .Some(ov) => {
+            if !is_valid_aax_fourcc(ov) {
+                errs.push("${lbl}: `aax.stem_ids.${key}` '${ov}' must be 4 XML-safe ASCII chars and not start with 'AX'")
+            }
+            let tup = "${manu}:${prod}:${ov}"
+            if !seen_tuples.insert(tup) {
+                errs.push("${lbl}: duplicate ${dup_kind} '${ov}' for (${manu}, ${prod})")
+            }
+            ov
+        }
+        .None => {
+            let attempt = 0u32
+            let chosen = ""
+            while true {
+                let seed = if attempt == 0u32 {
+                    seed_base.clone()
+                } else {
+                    "${seed_base}:u${std.text.show(attempt)}"
+                }
+                let cand = derive_aax_fourcc(seed)
+                let tup = "${manu}:${prod}:${cand}"
+                if seen_tuples.insert(tup) {
+                    chosen = cand
+                    break
+                }
+                attempt = attempt + 1u32
+            }
+            chosen
+        }
+    }
+}
+
 /// Resolves complete AAX metadata for every plugin in `m` and appends any schema /
 /// ID invariant violations to `errs`. Guaranteed collision-free when auto-derived.
 pub fn resolve_aax_manifest(m: MetaManifest, mut errs: Vec<str>) -> Vec<AaxResolvedPlugin> {
@@ -340,75 +384,18 @@ pub fn resolve_aax_manifest(m: MetaManifest, mut errs: Vec<str>) -> Vec<AaxResol
             let (ic, oc) = stem_pairs[si]
             let n_key = "${std.text.show(ic)}x${std.text.show(oc)}"
             let as_key = "${n_key}_as"
-
-            let nat_id = match aax_lookup_stem_override(p.aax.stem_ids.view_of(), n_key) {
-                .Some(ov) => {
-                    if !is_valid_aax_fourcc(ov) {
-                        errs.push("${lbl}: `aax.stem_ids.${n_key}` '${ov}' must be 4 XML-safe ASCII chars and not start with 'AX'")
-                    }
-                    let tup = "${manu}:${prod}:${ov}"
-                    if !seen_tuples.insert(tup) {
-                        errs.push("${lbl}: duplicate AAX plugInID '${ov}' for (${manu}, ${prod})")
-                    }
-                    ov
-                }
-                .None => {
-                    let attempt = 0u32
-                    let chosen = ""
-                    while true {
-                        let seed = if attempt == 0u32 {
-                            "${p.id}:native:${n_key}"
-                        } else {
-                            "${p.id}:native:${n_key}:u${std.text.show(attempt)}"
-                        }
-                        let cand = derive_aax_fourcc(seed)
-                        let tup = "${manu}:${prod}:${cand}"
-                        if seen_tuples.insert(tup) {
-                            chosen = cand
-                            break
-                        }
-                        attempt = attempt + 1u32
-                    }
-                    chosen
-                }
-            }
-
+            let nat_id = resolve_aax_stem_id(
+                p.aax.stem_ids.view_of(), n_key, "${p.id}:native:${n_key}",
+                manu, prod, lbl, "AAX plugInID", mut seen_tuples, mut errs,
+            )
             let as_id = if has_as {
-                match aax_lookup_stem_override(p.aax.stem_ids.view_of(), as_key) {
-                    .Some(ov) => {
-                        if !is_valid_aax_fourcc(ov) {
-                            errs.push("${lbl}: `aax.stem_ids.${as_key}` '${ov}' must be 4 XML-safe ASCII chars and not start with 'AX'")
-                        }
-                        let tup = "${manu}:${prod}:${ov}"
-                        if !seen_tuples.insert(tup) {
-                            errs.push("${lbl}: duplicate AAX AudioSuite plugInID '${ov}' for (${manu}, ${prod})")
-                        }
-                        ov
-                    }
-                    .None => {
-                        let attempt = 0u32
-                        let chosen = ""
-                        while true {
-                            let seed = if attempt == 0u32 {
-                                "${p.id}:audiosuite:${n_key}"
-                            } else {
-                                "${p.id}:audiosuite:${n_key}:u${std.text.show(attempt)}"
-                            }
-                            let cand = derive_aax_fourcc(seed)
-                            let tup = "${manu}:${prod}:${cand}"
-                            if seen_tuples.insert(tup) {
-                                chosen = cand
-                                break
-                            }
-                            attempt = attempt + 1u32
-                        }
-                        chosen
-                    }
-                }
+                resolve_aax_stem_id(
+                    p.aax.stem_ids.view_of(), as_key, "${p.id}:audiosuite:${n_key}",
+                    manu, prod, lbl, "AAX AudioSuite plugInID", mut seen_tuples, mut errs,
+                )
             } else {
                 ""
             }
-
             stems.push(AaxStemSpec {
                 in_channels: ic
                 out_channels: oc
@@ -590,8 +577,36 @@ priv fn xml_ascii_escape(s: str) -> str {
     b.to_str() ?? ""
 }
 
-priv fn xml_attr_escape(s: str) -> str {
-    xml_ascii_escape(s)
+priv fn push_grid_pagetable(
+    mut b: std.bytes.Bytes,
+    tbl_type: str,
+    pgsz: str,
+    rows: u64,
+    cols: u64,
+    flat_ids: [str],
+) {
+    let per_page = rows * cols
+    let n_pages = if flat_ids.is_empty() { 1u64 } else { (flat_ids.len() + per_page - 1u64) / per_page }
+    b.push_str("\t\t\t<PageTable type='${tbl_type}' pgsz='${pgsz}'>\n")
+    let pg = 0u64
+    while pg < n_pages {
+        b.push_str("\t\t\t\t<Page num='${std.text.show(pg + 1u64)}'>\n")
+        let c = 0u64
+        while c < cols {
+            let r = 0u64
+            while r < rows {
+                let slot = pg * per_page + r * cols + c
+                let kid = if slot < flat_ids.len() { flat_ids[slot].clone() } else { "" }
+                b.push_str("\t\t\t\t\t<Cell row='${std.text.show(r + 1u64)}' col='${std.text.show(c + 1u64)}' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
+                r = r + 1u64
+            }
+            c = c + 1u64
+        }
+        b.push_str("\t\t\t\t</Page>\n")
+        pg = pg + 1u64
+    }
+    push_first_pg_tags(mut b, "0")
+    b.push_str("\t\t\t</PageTable>\n")
 }
 
 /// Emits a complete, PeTE-conformant Avid `<PageTables vers='6.4.0.95'>` XML document
@@ -616,12 +631,12 @@ pub fn emit_aax_pagetable_xml_meta(m: MetaManifest) -> str {
         let si = 0u64
         while si < rp.stems.len() {
             let st = rp.stems[si]
-            b.push_str("\t\t<Plugin manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.native_id)}'>\n")
+            b.push_str("\t\t<Plugin manID='${xml_ascii_escape(rp.manufacturer)}' prodID='${xml_ascii_escape(rp.product)}' plugID='${xml_ascii_escape(st.native_id)}'>\n")
             b.push_str("\t\t\t<Desc>${xml_ascii_escape(p.name)} ${std.text.show(st.in_channels)} -&gt; ${std.text.show(st.out_channels)} ${xml_ascii_escape(p.vendor)}</Desc>\n")
             b.push_str("\t\t\t<Layout>${layout_nm}</Layout>\n")
             b.push_str("\t\t</Plugin>\n")
             if !st.audiosuite_id.is_empty() {
-                b.push_str("\t\t<Plugin manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.audiosuite_id)}'>\n")
+                b.push_str("\t\t<Plugin manID='${xml_ascii_escape(rp.manufacturer)}' prodID='${xml_ascii_escape(rp.product)}' plugID='${xml_ascii_escape(st.audiosuite_id)}'>\n")
                 b.push_str("\t\t\t<Desc>${xml_ascii_escape(p.name)} AudioSuite ${std.text.show(st.in_channels)} -&gt; ${std.text.show(st.out_channels)} ${xml_ascii_escape(p.vendor)}</Desc>\n")
                 b.push_str("\t\t\t<Layout>${layout_nm}</Layout>\n")
                 b.push_str("\t\t</Plugin>\n")
@@ -658,8 +673,7 @@ pub fn emit_aax_pagetable_xml_meta(m: MetaManifest) -> str {
         push_first_pg_tags(mut b, "0")
         b.push_str("\t\t\t</PageTable>\n")
 
-        // Av46 (Avid S4 / S6 4x6 24-knob console module)
-        b.push_str("\t\t\t<PageTable type='Av46' pgsz='72'>\n")
+        // Av46 (Avid S4 / S6 4x6 24-knob) & Av48 (Avid S6 4x8 32-knob console modules)
         let flat_ids = Vec.new<str>()
         let fi = 0u64
         while fi < pages8.len() {
@@ -671,49 +685,8 @@ pub fn emit_aax_pagetable_xml_meta(m: MetaManifest) -> str {
             }
             fi = fi + 1u64
         }
-        let s6_pages = if flat_ids.is_empty() { 1u64 } else { (flat_ids.len() + 23u64) / 24u64 }
-        let s6p = 0u64
-        while s6p < s6_pages {
-            b.push_str("\t\t\t\t<Page num='${std.text.show(s6p + 1u64)}'>\n")
-            let c6 = 0u64
-            while c6 < 6u64 {
-                let r6 = 0u64
-                while r6 < 4u64 {
-                    let slot = s6p * 24u64 + r6 * 6u64 + c6
-                    let kid = if slot < flat_ids.len() { flat_ids[slot].clone() } else { "" }
-                    b.push_str("\t\t\t\t\t<Cell row='${std.text.show(r6 + 1u64)}' col='${std.text.show(c6 + 1u64)}' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
-                    r6 = r6 + 1u64
-                }
-                c6 = c6 + 1u64
-            }
-            b.push_str("\t\t\t\t</Page>\n")
-            s6p = s6p + 1u64
-        }
-        push_first_pg_tags(mut b, "0")
-        b.push_str("\t\t\t</PageTable>\n")
-
-        // Av48 (Avid S6 4x8 32-knob console module)
-        b.push_str("\t\t\t<PageTable type='Av48' pgsz='96'>\n")
-        let s48_pages = if flat_ids.is_empty() { 1u64 } else { (flat_ids.len() + 31u64) / 32u64 }
-        let s48p = 0u64
-        while s48p < s48_pages {
-            b.push_str("\t\t\t\t<Page num='${std.text.show(s48p + 1u64)}'>\n")
-            let c8 = 0u64
-            while c8 < 8u64 {
-                let r4 = 0u64
-                while r4 < 4u64 {
-                    let slot = s48p * 32u64 + r4 * 8u64 + c8
-                    let kid = if slot < flat_ids.len() { flat_ids[slot].clone() } else { "" }
-                    b.push_str("\t\t\t\t\t<Cell row='${std.text.show(r4 + 1u64)}' col='${std.text.show(c8 + 1u64)}' knobID=\"${xml_escape(kid)}\" inOutButtonID=\"\" selectButtonID=\"\"/>\n")
-                    r4 = r4 + 1u64
-                }
-                c8 = c8 + 1u64
-            }
-            b.push_str("\t\t\t\t</Page>\n")
-            s48p = s48p + 1u64
-        }
-        push_first_pg_tags(mut b, "0")
-        b.push_str("\t\t\t</PageTable>\n")
+        push_grid_pagetable(mut b, "Av46", "72", 4u64, 6u64, flat_ids.view_of())
+        push_grid_pagetable(mut b, "Av48", "96", 4u64, 8u64, flat_ids.view_of())
 
         // Av81 (Avid S6 8x1 vertical channel strip)
         b.push_str("\t\t\t<PageTable type='Av81' pgsz='24'>\n")
@@ -818,7 +791,7 @@ pub fn emit_aax_pagetable_xml_meta(m: MetaManifest) -> str {
             if seen_ctrls.insert(pid_s.clone()) {
                 let s4 = abbreviate_control_label(p.params[ki].name, 4u64)
                 let s8 = abbreviate_control_label(p.params[ki].name, 8u64)
-                b.push_str("\t\t<Ctrl ID='${xml_attr_escape(pid_s)}'>\n")
+                b.push_str("\t\t<Ctrl ID='${xml_ascii_escape(pid_s)}'>\n")
                 b.push_str("\t\t\t<name typ='PgTL' sz='4'>${xml_ascii_escape(s4)}</name>\n")
                 if s8 != s4 {
                     b.push_str("\t\t\t<name typ='PgTL' sz='8'>${xml_ascii_escape(s8)}</name>\n")
@@ -841,11 +814,11 @@ pub fn emit_aax_pagetable_xml_meta(m: MetaManifest) -> str {
         let si = 0u64
         while si < rp.stems.len() {
             let st = rp.stems[si]
-            b.push_str("\t\t\t\t<PluginID manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.native_id)}'>\n")
+            b.push_str("\t\t\t\t<PluginID manID='${xml_ascii_escape(rp.manufacturer)}' prodID='${xml_ascii_escape(rp.product)}' plugID='${xml_ascii_escape(st.native_id)}'>\n")
             b.push_str("\t\t\t\t\t<MenuStr>AAX Native: ${xml_ascii_escape(p.name)}, ${std.text.show(st.in_channels)} in X ${std.text.show(st.out_channels)} out</MenuStr>\n")
             b.push_str("\t\t\t\t</PluginID>\n")
             if !st.audiosuite_id.is_empty() {
-                b.push_str("\t\t\t\t<PluginID manID='${xml_attr_escape(rp.manufacturer)}' prodID='${xml_attr_escape(rp.product)}' plugID='${xml_attr_escape(st.audiosuite_id)}'>\n")
+                b.push_str("\t\t\t\t<PluginID manID='${xml_ascii_escape(rp.manufacturer)}' prodID='${xml_ascii_escape(rp.product)}' plugID='${xml_ascii_escape(st.audiosuite_id)}'>\n")
                 b.push_str("\t\t\t\t\t<MenuStr>AudioSuite: ${xml_ascii_escape(p.name)}, ${std.text.show(st.in_channels)} in X ${std.text.show(st.out_channels)} out</MenuStr>\n")
                 b.push_str("\t\t\t\t</PluginID>\n")
             }
@@ -1186,6 +1159,18 @@ priv fn find_win_lib_tool() -> str needs { std.sys.Fs, std.sys.Env } {
     ""
 }
 
+priv fn push_aax_sdk_includes(mut cmd: Vec<str>, flag: str, inc_if: str, inc_acf: str, inc_lib: str) needs { std.sys.Fs } {
+    cmd.push(flag.clone()); cmd.push(inc_if.clone())
+    cmd.push(flag.clone()); cmd.push(inc_acf.clone())
+    if is_dir(inc_lib) { cmd.push(flag.clone()); cmd.push(inc_lib.clone()) }
+}
+
+priv fn push_aax_shim_includes(mut cmd: Vec<str>, flag: str, sdk_root: str) {
+    cmd.push(flag.clone()); cmd.push(path_join(sdk_root, "shims/include"))
+    cmd.push(flag.clone()); cmd.push(path_join(sdk_root, "shims/aax"))
+    cmd.push(flag.clone()); cmd.push(path_join(sdk_root, "shims/clap_entry"))
+}
+
 /// Compiles & caches `${sdk_dir}/Libs/AAXLibrary/source/*.{cpp,mm}` + `CACFClassFactory.cpp`
 /// into a static library under `<sdk_root>/build/cache/` so subsequent AAX builds link instantly.
 priv fn ensure_cached_aax_library(
@@ -1248,9 +1233,7 @@ priv fn ensure_cached_aax_library(
             cmd.push("/nologo"); cmd.push("/c"); cmd.push("/MD"); cmd.push("/std:c++17"); cmd.push("/O2"); cmd.push("/EHsc")
             cmd.push("/wd5033"); cmd.push("/wd4996"); cmd.push("/wd4068")
             cmd.push("/D_CRT_SECURE_NO_WARNINGS")
-            cmd.push("/I"); cmd.push(inc_if.clone())
-            cmd.push("/I"); cmd.push(inc_acf.clone())
-            if is_dir(inc_lib) { cmd.push("/I"); cmd.push(inc_lib.clone()) }
+            push_aax_sdk_includes(mut cmd, "/I", inc_if, inc_acf, inc_lib)
             cmd.push(src.clone())
             cmd.push("/Fo:${obj}")
         } else {
@@ -1263,9 +1246,7 @@ priv fn ensure_cached_aax_library(
                 // Avid's AAX_CAutoreleasePool.OSX.mm uses manual NSAutoreleasePool alloc/release (non-ARC).
                 cmd.push("-fno-objc-arc")
             }
-            cmd.push("-I"); cmd.push(inc_if.clone())
-            cmd.push("-I"); cmd.push(inc_acf.clone())
-            if is_dir(inc_lib) { cmd.push("-I"); cmd.push(inc_lib.clone()) }
+            push_aax_sdk_includes(mut cmd, "-I", inc_if, inc_acf, inc_lib)
             cmd.push(src.clone())
             cmd.push("-o"); cmd.push(obj.clone())
         }
@@ -1397,12 +1378,8 @@ pub fn build_aax_bundle(
             sc.push("-DBLOOD_AAX_MANIFEST_HEADER=\"${aax_hdr}\"")
             sc.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
             if use_gui { sc.push("-DBLOOD_AAX_HAS_GUI=1") }
-            sc.push("-I"); sc.push(inc_if.clone())
-            sc.push("-I"); sc.push(inc_acf.clone())
-            if is_dir(inc_lib) { sc.push("-I"); sc.push(inc_lib.clone()) }
-            sc.push("-I"); sc.push(path_join(sdk_root, "shims/include"))
-            sc.push("-I"); sc.push(path_join(sdk_root, "shims/aax"))
-            sc.push("-I"); sc.push(path_join(sdk_root, "shims/clap_entry"))
+            push_aax_sdk_includes(mut sc, "-I", inc_if, inc_acf, inc_lib)
+            push_aax_shim_includes(mut sc, "-I", sdk_root)
             sc.push(shim_cpp)
             sc.push("-o"); sc.push(shim_obj.clone())
             print_cmd_line(cxx, sc.view_of())
@@ -1413,9 +1390,7 @@ pub fn build_aax_bundle(
             let ec = Vec.new<str>()
             ec.push("-c"); ec.push("-std=c++17"); ec.push("-O2"); ec.push("-fPIC")
             ec.push("-Wno-register"); ec.push("-Wno-multichar"); ec.push("-Wno-pragma-pack")
-            ec.push("-I"); ec.push(inc_if.clone())
-            ec.push("-I"); ec.push(inc_acf.clone())
-            if is_dir(inc_lib) { ec.push("-I"); ec.push(inc_lib.clone()) }
+            push_aax_sdk_includes(mut ec, "-I", inc_if, inc_acf, inc_lib)
             ec.push(aax_exports_cpp)
             ec.push("-o"); ec.push(exp_obj.clone())
             let rc_e = run_inherit(cxx, ec.view_of(), "", .None)
@@ -1547,12 +1522,8 @@ pub fn build_aax_bundle(
             sc.push("/DBLOOD_AAX_MANIFEST_HEADER=\"${aax_hdr_c}\"")
             sc.push("/DBLOOD_RT_PREFIX=${rt_prefix}")
             if use_gui { sc.push("/DBLOOD_AAX_HAS_GUI=1") }
-            sc.push("/I"); sc.push(inc_if.clone())
-            sc.push("/I"); sc.push(inc_acf.clone())
-            if is_dir(inc_lib) { sc.push("/I"); sc.push(inc_lib.clone()) }
-            sc.push("/I"); sc.push(path_join(sdk_root, "shims/include"))
-            sc.push("/I"); sc.push(path_join(sdk_root, "shims/aax"))
-            sc.push("/I"); sc.push(path_join(sdk_root, "shims/clap_entry"))
+            push_aax_sdk_includes(mut sc, "/I", inc_if, inc_acf, inc_lib)
+            push_aax_shim_includes(mut sc, "/I", sdk_root)
             sc.push(shim_cpp)
             sc.push("/Fo:${shim_obj}")
             let rc_s = run_inherit(win_cxx, sc.view_of(), "", .None)
@@ -1563,9 +1534,7 @@ pub fn build_aax_bundle(
             let ec = Vec.new<str>()
             ec.push("/nologo"); ec.push("/c"); ec.push("/MD"); ec.push("/std:c++17"); ec.push("/O2"); ec.push("/EHsc")
             ec.push("/wd5033"); ec.push("/wd4996")
-            ec.push("/I"); ec.push(inc_if.clone())
-            ec.push("/I"); ec.push(inc_acf.clone())
-            if is_dir(inc_lib) { ec.push("/I"); ec.push(inc_lib.clone()) }
+            push_aax_sdk_includes(mut ec, "/I", inc_if, inc_acf, inc_lib)
             ec.push(aax_exports_cpp)
             ec.push("/Fo:${exp_obj}")
             let rc_e = run_inherit(win_cxx, ec.view_of(), "", .None)
@@ -1621,12 +1590,8 @@ pub fn build_aax_bundle(
             sc.push("-DBLOOD_AAX_MANIFEST_HEADER=\"${aax_hdr_c}\"")
             sc.push("-DBLOOD_RT_PREFIX=${rt_prefix}")
             if use_gui { sc.push("-DBLOOD_AAX_HAS_GUI=1") }
-            sc.push("-I"); sc.push(inc_if.clone())
-            sc.push("-I"); sc.push(inc_acf.clone())
-            if is_dir(inc_lib) { sc.push("-I"); sc.push(inc_lib.clone()) }
-            sc.push("-I"); sc.push(path_join(sdk_root, "shims/include"))
-            sc.push("-I"); sc.push(path_join(sdk_root, "shims/aax"))
-            sc.push("-I"); sc.push(path_join(sdk_root, "shims/clap_entry"))
+            push_aax_sdk_includes(mut sc, "-I", inc_if, inc_acf, inc_lib)
+            push_aax_shim_includes(mut sc, "-I", sdk_root)
             sc.push(shim_cpp)
             sc.push("-o"); sc.push(shim_obj.clone())
             let rc_s = run_inherit(win_cxx, sc.view_of(), "", .None)
@@ -1637,9 +1602,7 @@ pub fn build_aax_bundle(
             let ec = Vec.new<str>()
             ec.push("-c"); ec.push("-std=c++17"); ec.push("-O2"); ec.push("-fms-runtime-lib=dll")
             ec.push("-Wno-register"); ec.push("-Wno-multichar"); ec.push("-Wno-pragma-pack"); ec.push("-Wno-nonportable-include-path")
-            ec.push("-I"); ec.push(inc_if.clone())
-            ec.push("-I"); ec.push(inc_acf.clone())
-            if is_dir(inc_lib) { ec.push("-I"); ec.push(inc_lib.clone()) }
+            push_aax_sdk_includes(mut ec, "-I", inc_if, inc_acf, inc_lib)
             ec.push(aax_exports_cpp)
             ec.push("-o"); ec.push(exp_obj.clone())
             let rc_e = run_inherit(win_cxx, ec.view_of(), "", .None)

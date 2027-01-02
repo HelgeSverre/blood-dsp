@@ -71,6 +71,7 @@ bool blood_clap_gui_linux_set_parent(BloodClapGuiLinux *gui, unsigned long paren
 unsigned long blood_clap_gui_linux_get_xwindow(BloodClapGuiLinux *gui);
 bool blood_clap_gui_linux_show(BloodClapGuiLinux *gui);
 bool blood_clap_gui_linux_hide(BloodClapGuiLinux *gui);
+void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle);
 
 /* Returns the number of exposed AT-SPI2 / keyboard accessibility parameter controls. */
 uint32_t blood_clap_gui_linux_get_a11y_count(BloodClapGuiLinux *gui);

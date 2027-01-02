@@ -70,6 +70,7 @@ bool blood_clap_gui_win_set_parent(BloodClapGuiWin *gui, void *parent_hwnd);
 void *blood_clap_gui_win_get_hwnd(BloodClapGuiWin *gui);
 bool blood_clap_gui_win_show(BloodClapGuiWin *gui);
 bool blood_clap_gui_win_hide(BloodClapGuiWin *gui);
+void blood_clap_gui_win_drop_frame_cache(uint64_t shared_handle);
 
 /* Returns the number of exposed UIA accessibility parameter controls (for diagnostics/tests). */
 uint32_t blood_clap_gui_win_get_a11y_count(BloodClapGuiWin *gui);

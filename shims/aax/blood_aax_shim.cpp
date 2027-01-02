@@ -45,10 +45,8 @@
 #if defined(BLOOD_AAX_HAS_GUI) && BLOOD_AAX_HAS_GUI
 #if defined(__APPLE__)
 #include "blood_clap_gui_macos.h"
-extern "C" void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
 #elif defined(_WIN32)
 #include "blood_clap_gui_win32.h"
-extern "C" void blood_clap_gui_win_drop_frame_cache(uint64_t shared_handle);
 #endif
 #endif
 

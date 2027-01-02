@@ -99,7 +99,7 @@ Plugins author UI logic once in pure `caps: []` Blood (`blood_dsp_ui`), never ca
 
 ### Tier-1 Software Rasterizer (`blood_dsp_ui_cpu`) & GPU Batcher (`blood_dsp_ui_gpu`)
 
-- `packages/blood_dsp_ui_cpu/` provides a pure-Blood 32×32 dirty-tile BGRA software rasterizer + PNG encoder for headless/minimal targets (`shims/platform_view/`).
+- `packages/blood_dsp_ui_cpu/` provides a pure-Blood 32×32 dirty-tile BGRA software rasterizer + PNG encoder for headless and software-rendered targets.
 - `packages/blood_dsp_ui_gpu/` compiles `Canvas2D` streams in pure Blood into 128-byte `@repr(C)` `GpuInstance` arrays and Z-ordered `DrawRun`s for GPU backends.
 
 ### Accessibility (`blood_dsp_ui.a11y`)

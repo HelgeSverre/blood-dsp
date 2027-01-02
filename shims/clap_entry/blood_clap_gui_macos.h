@@ -72,6 +72,7 @@ bool blood_clap_gui_mac_show(BloodClapGuiMac *gui);
 bool blood_clap_gui_mac_hide(BloodClapGuiMac *gui);
 void *blood_clap_gui_mac_get_view(BloodClapGuiMac *gui);
 void blood_clap_gui_mac_idle(BloodClapGuiMac *gui);
+void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
 
 #ifdef __cplusplus
 }

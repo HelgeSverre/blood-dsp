@@ -26,15 +26,12 @@
 #if defined(BLOOD_CLAP_HAS_CANVAS_GUI)
 #if defined(__APPLE__)
 #include "blood_clap_gui_macos.h"
-extern void blood_clap_gui_mac_drop_frame_cache(uint64_t shared_handle);
 #define BLOOD_CLAP_HAS_NATIVE_GUI 1
 #elif defined(_WIN32)
 #include "blood_clap_gui_win32.h"
-extern void blood_clap_gui_win_drop_frame_cache(uint64_t shared_handle);
 #define BLOOD_CLAP_HAS_NATIVE_GUI 1
 #elif defined(__linux__)
 #include "blood_clap_gui_linux.h"
-extern void blood_clap_gui_linux_drop_frame_cache(uint64_t shared_handle);
 #define BLOOD_CLAP_HAS_NATIVE_GUI 1
 #endif
 #endif
