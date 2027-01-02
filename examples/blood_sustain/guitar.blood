@@ -1,0 +1,171 @@
+namespace blood_sustain.guitar
+
+// The guitar's own controls: pickup switch, volume and tone.
+//
+//   - Volume and Tone come first, before the gate and the drive, as on the instrument. At 10 both
+//     are out of the path.
+//   - Volume is an audio taper (15 % of the level at half a turn). Turning it down also takes
+//     treble away above 2.2 kHz: the cable's capacitance against the pot's resistance.
+//   - Tone is a low-pass with a small peak at its corner, from the pickup's inductance and the tone
+//     capacitor. The corner goes from 7 kHz to 420 Hz; the peak grows as it comes down.
+//   - The switch voices whatever signal comes in. "Out of phase" is the dual notch and upper-mid
+//     edge that Phase sets the depth of. "Neck" is the balance of a pickup further from the bridge:
+//     fuller below 300 Hz, softer from 1.8 kHz up. It sits after the sustain stage, so a held note
+//     is heard through the same pickup.
+
+pub const TREBLE_LOSS_HZ: f64 = 2200.0
+const CTL: u32 = 16u32
+
+/// Gain of the volume control, 0..10.
+pub fn volume_gain(v: f64) -> f64 {
+    let x = blood_dsp_core.math.clamp_f64(v * 0.1, 0.0, 1.0)
+    // exp(3.4692) = (0.85 / 0.15)^2, which puts 0.15 at the middle of the travel.
+    (std.f64.exp(3.469202 * x) - 1.0) / (std.f64.exp(3.469202) - 1.0)
+}
+
+/// How much of the treble above `TREBLE_LOSS_HZ` the volume control takes away, 0..0.75.
+pub fn treble_loss(v: f64) -> f64 {
+    0.75 * std.f64.pow(1.0 - blood_dsp_core.math.clamp_f64(v * 0.1, 0.0, 1.0), 0.7)
+}
+
+/// Corner of the tone control in Hz, 0..10.
+pub fn tone_hz(t: f64) -> f64 { 420.0 * std.f64.pow(7000.0 / 420.0, blood_dsp_core.math.clamp_f64(t * 0.1, 0.0, 1.0)) }
+pub fn tone_q(t: f64) -> f64 { 1.25 - 0.045 * blood_dsp_core.math.clamp_f64(t, 0.0, 10.0) }
+
+priv fn flat() -> blood_dsp_core.biquad.Biquad { blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs.identity()) }
+
+pub struct Guitar {
+    pub sr: f64
+    pub volume: blood_sustain.glide.Glide
+    pub tone: blood_sustain.glide.Glide
+    pub gain: f64
+    pub loss: f64
+    pub loss_lp: f64
+    pub loss_k: f64
+    pub tone_f: blood_dsp_core.filters.Svf64
+    pub ctl: u32
+    // Switch
+    pub out_w: blood_sustain.glide.Glide
+    pub neck_w: blood_sustain.glide.Glide
+    pub notch1: blood_dsp_core.biquad.Biquad
+    pub notch2: blood_dsp_core.biquad.Biquad
+    pub edge: blood_dsp_core.biquad.Biquad
+    pub neck_lo: blood_dsp_core.biquad.Biquad
+    pub neck_mid: blood_dsp_core.biquad.Biquad
+    pub neck_hi: blood_dsp_core.biquad.Biquad
+}
+
+pub fn Guitar.new() -> Guitar {
+    Guitar {
+        sr: 48000.0
+        volume: blood_sustain.glide.Glide.new(10.0)
+        tone: blood_sustain.glide.Glide.new(10.0)
+        gain: 1.0
+        loss: 0.0
+        loss_lp: 0.0
+        loss_k: 0.25
+        tone_f: blood_dsp_core.filters.Svf64.new(48000.0)
+        ctl: 0u32
+        out_w: blood_sustain.glide.Glide.new(0.0)
+        neck_w: blood_sustain.glide.Glide.new(0.0)
+        notch1: flat()
+        notch2: flat()
+        edge: flat()
+        neck_lo: flat()
+        neck_mid: flat()
+        neck_hi: flat()
+    }
+}
+
+pub fn Guitar.prepare(mut g: Guitar, sr: f64) {
+    g.sr = sr
+    g.volume.prepare(sr, 12.0)
+    g.tone.prepare(sr, 12.0)
+    g.out_w.prepare(sr, 4.0)
+    g.neck_w.prepare(sr, 4.0)
+    g.loss_k = 1.0 - std.f64.exp(-6.28318530717958647692 * blood_dsp_core.biquad.clamp_design_hz(TREBLE_LOSS_HZ, sr) / sr)
+    g.neck_lo.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_low_shelf(sr, 260.0, 0.7, 3.5))
+    g.neck_mid.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 3300.0, 1.4, -3.5))
+    g.neck_hi.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.rbj_high_shelf(sr, 1800.0, 0.6, -7.5))
+    g.tone_f.prepare(sr)
+    g.reset()
+}
+
+pub fn Guitar.reset(mut g: Guitar) {
+    g.volume.snap()
+    g.tone.snap()
+    g.out_w.snap()
+    g.neck_w.snap()
+    g.loss_lp = 0.0
+    g.tone_f.reset()
+    g.notch1.reset()
+    g.notch2.reset()
+    g.edge.reset()
+    g.neck_lo.reset()
+    g.neck_mid.reset()
+    g.neck_hi.reset()
+    g.ctl = 0u32
+    g.update_volume()
+    g.update_tone()
+}
+
+priv fn Guitar.update_volume(mut g: Guitar) {
+    g.gain = volume_gain(g.volume.now)
+    g.loss = treble_loss(g.volume.now)
+}
+
+priv fn Guitar.update_tone(mut g: Guitar) { g.tone_f.set_params(.LowPass, tone_hz(g.tone.now), tone_q(g.tone.now), 0.0) }
+
+pub fn Guitar.set_position(mut g: Guitar, position: u32) {
+    g.out_w.set(if position == blood_sustain.params.GUITAR_OUT_OF_PHASE { 1.0 } else { 0.0 })
+    g.neck_w.set(if position == blood_sustain.params.GUITAR_NECK { 1.0 } else { 0.0 })
+}
+
+/// Depth of the out-of-phase voicing, 0..1.
+pub fn Guitar.set_depth(mut g: Guitar, depth: f64) {
+    g.notch1.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(g.sr, 330.0, 2.2, -9.5 * depth))
+    g.notch2.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(g.sr, 1280.0, 2.6, -7.5 * depth))
+    g.edge.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(g.sr, 2650.0, 1.8, 5.2 * depth))
+}
+
+/// Volume and tone. Nothing is done to the signal while both rest at 10.
+pub fn Guitar.controls(mut g: Guitar, x: f64) -> f64 {
+    let y = x
+    if !g.volume.at(10.0) {
+        if g.volume.moving() {
+            let _ = g.volume.next()
+            g.update_volume()
+        }
+        g.loss_lp = blood_dsp_core.math.flush_denormal_f64(g.loss_lp + g.loss_k * (y - g.loss_lp))
+        y = (y - g.loss * (y - g.loss_lp)) * g.gain
+    }
+    if !g.tone.at(10.0) {
+        if g.tone.moving() {
+            let _ = g.tone.next()
+            if g.ctl == 0u32 || !g.tone.moving() { g.update_tone() }
+            g.ctl = (g.ctl + 1u32) % CTL
+        }
+        // The last tenth of the travel fades the filter in, so leaving 10 is not a step.
+        let w = 10.0 - g.tone.now
+        let f = g.tone_f.tick(y)
+        y = if w >= 1.0 { f } else { y + w * (f - y) }
+    }
+    y
+}
+
+/// The pickup switch. Changing it crossfades.
+pub fn Guitar.pickup(mut g: Guitar, x: f64) -> f64 {
+    let a = g.out_w.next()
+    let b = g.neck_w.next()
+    if a == 0.0 && b == 0.0 { return x }
+    let y = x
+    if a > 0.0 {
+        let p = g.edge.process(g.notch2.process(g.notch1.process(x)))
+        if a == 1.0 { y = p } else { y = y + a * (p - x) }
+    }
+    if b > 0.0 {
+        let n = g.neck_hi.process(g.neck_mid.process(g.neck_lo.process(x)))
+        if b == 1.0 { y = n } else { y = y + b * (n - x) }
+    }
+    y
+}

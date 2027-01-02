@@ -157,7 +157,7 @@ The GUI plugins shown below are built from pure `caps: []` Blood cores and run n
     <td align="center" width="33%">
       <a href="https://helgesverre.github.io/blood-dsp/#blood_sustain"><img src="assets/examples/blood_sustain.png" alt="Blood Sustain Guitar Amp Suite" width="300"></a><br>
       <strong><a href="https://helgesverre.github.io/blood-dsp/#blood_sustain">Blood Sustain</a></strong><br>
-      <sub>1→2 / 2→2 · All-in-one guitar amp suite: four circuit-modeled drive stomps, 2×/4× oversampled valve amps with sag, zero-delay 2,048-tap cab IRs + WAV loader, wah &amp; headphone feedback sustain</sub>
+      <sub>1→2 / 2→2 · Guitar amp, cabinet and pedals: three 2×/4× oversampled valve amps with sag, zero-delay 2,048-tap cabs or your own WAV, a microphone you drag, four drive circuits with solo boost, held-note sustain, wah, tape &amp; digital delay, tremolo, chorus &amp; reverb</sub>
     </td>
   </tr>
 </table>

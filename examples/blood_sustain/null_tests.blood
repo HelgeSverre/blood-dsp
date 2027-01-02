@@ -1,0 +1,134 @@
+namespace blood_sustain.null_tests
+
+// The old sound must not change: every preset renders as it did before the parameters from id 40
+// up were added, apart from the level. The reference was made before the output was lowered by
+// `OUTPUT_TRIM` and before some presets got a higher Output, so the test takes both back first.
+// The reference is `null_reference.blood`. Tolerance: 2e-5 of full scale (-94 dB)
+// on any sample and on the RMS. The same machine gives exactly the same numbers; the margin is for
+// other processors and math libraries.
+
+const TAU: f64 = 6.28318530717958647692
+const SECONDS: f64 = 1.5
+const TOLERANCE: f64 = 2.0e-5
+
+/// Three plucked notes and a held A3, with the right channel a little lower.
+priv fn riff(t: f64) -> (f64, f64) {
+    let beat = 0.25
+    let n = std.f64.floor(t / beat)
+    let held = t >= 0.75
+    let since = if held { t - 0.75 } else { t - n * beat }
+    let hz = if held { 220.0 } else if n < 0.5 { 110.0 } else if n < 1.5 { 146.83 } else { 329.63 }
+    let env = (1.0 - std.f64.exp(-since * 900.0)) * std.f64.exp(-since * (if held { 0.9 } else { 5.0 }))
+    let p = TAU * hz * since
+    let x = 0.12 * env * (std.f64.sin(p) + 0.5 * std.f64.sin(2.0 * p) + 0.3 * std.f64.sin(3.0 * p) + 0.12 * std.f64.sin(5.0 * p))
+    (x, x * 0.8)
+}
+
+/// Output setting of a preset when the reference was made.
+priv fn old_output(preset: u32) -> f64 {
+    let db: [f64; 11] = [0.0, 1.5, 0.0, 0.0, 1.0, 1.5, 0.5, 0.0, -2.5, 0.0, 0.0]
+    db[preset.to_u64()]
+}
+
+/// The largest difference from the reference for one preset and run. With `old_switch` the
+/// out-of-phase preset is set as an old state has it: switch at "As played", parameter 4 on.
+priv fn worst(run: u32, preset: u32, old_switch: bool) -> f64 {
+    let want = blood_sustain.null_reference.values_of(run, preset)
+    let sr = blood_sustain.null_reference.rate_of(run)
+    let (sh, au) = blood_sustain.create_pair()
+    let pr = blood_sustain.presets.preset_of(preset)
+    let i = 0u32
+    while i < blood_sustain.PARAM_COUNT {
+        au.set_param(i, pr.values[i.to_u64()])
+        i = i + 1u32
+    }
+    au.set_param(blood_sustain.params.PARAM_OUT_LEVEL, old_output(preset))
+    au.set_param(blood_sustain.params.PARAM_OVERSAMPLE, blood_sustain.null_reference.oversampling_of(run))
+    if old_switch {
+        au.set_param(blood_sustain.params.PARAM_GUITAR_SWITCH, 0.0)
+        au.set_param(blood_sustain.params.PARAM_PHASE_ON, 1.0)
+    }
+    au.prepare(sr, 128u32)
+    let n = (SECONDS * sr).to_u32()
+    let step = n / 20u32
+    let k = 0u64
+    let top: f64 = 0.0
+    let energy: f64 = 0.0
+    let j = 0u32
+    while j < n {
+        let (l, r) = riff(j.to_f64() / sr)
+        let (tl, tr) = au.process_stereo(l.to_f32(), r.to_f32())
+        // The old output stopped at 2.0.
+        let yl = blood_dsp_core.math.clamp_f64(tl.to_f64() / blood_sustain.engine.OUTPUT_TRIM, -2.0, 2.0).to_f32()
+        let yr = blood_dsp_core.math.clamp_f64(tr.to_f64() / blood_sustain.engine.OUTPUT_TRIM, -2.0, 2.0).to_f32()
+        energy = energy + yl.to_f64() * yl.to_f64()
+        if j % step == step - 1u32 && k < 40u64 {
+            let dl = std.f64.abs(yl.to_f64() - want[k])
+            let dr = std.f64.abs(yr.to_f64() - want[k + 1u64])
+            if dl > top { top = dl }
+            if dr > top { top = dr }
+            k = k + 2u64
+        }
+        j = j + 1u32
+    }
+    let rms = std.f64.sqrt(energy / n.to_f64())
+    let de = std.f64.abs(rms - want[40])
+    if de > top { top = de }
+    au.destroy()
+    sh.destroy()
+    top
+}
+
+test "every preset renders as before the new parameters" {
+    let run = 0u32
+    while run < blood_sustain.null_reference.RUNS {
+        let p = 0u32
+        while p < blood_sustain.null_reference.PRESETS {
+            assert worst(run, p, false) < TOLERANCE
+            p = p + 1u32
+        }
+        run = run + 1u32
+    }
+}
+
+test "parameter 4 alone still gives the out-of-phase sound" {
+    assert worst(0u32, 2u32, true) < TOLERANCE
+}
+
+test "no preset goes over full scale" {
+    // The solo boost on the first preset (14) is the loudest sound of all.
+    let run = 0u32
+    while run < 2u32 {
+        let sr = if run == 0u32 { 48000.0 } else { 96000.0 }
+        let p = 0u32
+        while p < 15u32 {
+            let pr = blood_sustain.presets.preset_of(if p == 14u32 { 0u32 } else { p })
+            let (sh, au) = blood_sustain.create_pair()
+            let i = 0u32
+            while i < blood_sustain.PARAM_COUNT {
+                au.set_param(i, pr.values[i.to_u64()])
+                i = i + 1u32
+            }
+            if p == 14u32 {
+                au.set_param(blood_sustain.params.PARAM_BOOST_ON, 1.0)
+                au.set_param(blood_sustain.params.PARAM_BOOST_DB, 9.0)
+            }
+            au.prepare(sr, 128u32)
+            let top = 0.0f32
+            let j = 0u32
+            while j < (SECONDS * sr).to_u32() {
+                let (l, r) = riff(j.to_f64() / sr)
+                let (yl, yr) = au.process_stereo(l.to_f32(), r.to_f32())
+                if std.f32.abs(yl) > top { top = std.f32.abs(yl) }
+                if std.f32.abs(yr) > top { top = std.f32.abs(yr) }
+                j = j + 1u32
+            }
+            assert top < 1.0f32
+            assert top > 0.02f32
+            au.destroy()
+            sh.destroy()
+            p = p + 1u32
+        }
+        run = run + 1u32
+    }
+}

@@ -3,17 +3,27 @@ namespace blood_sustain.engine
 // Zero-latency mono-guitar-to-stereo-return amp & stompbox DSP engine (`caps: []`, zero RT allocs).
 //
 // Signal chain:
-//   Input Select (Sum / L / R) -> Smoothed Trim -> Zero-Lookahead Noise Gate
-//   -> Optional Out-of-Phase Pickup Contour -> Optional Pre-Drive Swept Wah (SVF Q=3, 400..1900 Hz)
-//   -> Parallel Controlled Feedback Sustain Injection
+//   Input Select (Sum / L / R) -> Smoothed Trim -> Guitar Volume & Tone (`guitar.blood`)
+//   -> Zero-Lookahead Noise Gate -> Parallel Controlled Feedback Sustain Injection
+//   -> Guitar Switch: As Played / Out of Phase / Neck (`guitar.blood`)
+//   -> Optional Pre-Drive Swept Wah (SVF Q=3, 400..1900 Hz)
 //   -> 2x/4x Stateful Oversampled Region (`HiirOversampler4x`):
-//        Drive Stompbox (Bypass / Red LED / Soft Mid / Hard Split / Dense Wall)
+//        Drive Stompbox (Bypass / Red LED / Soft Mid / Hard Split / Dense Wall) -> Solo Boost
+//        -> Bright Channel (900 Hz high-pass, its own level) mixed with the normal channel
 //        -> Amp Head (Clean 45 / Vintage 50 / Hot Lead / Direct) + Tone Stack + Power Supply Sag
-//   -> Zero-Delay 2,048-Tap Cabinet IR Convolver (5 built-in + custom WAV via AssetPipe) + HPF/LPF
+//   -> Zero-Delay 2,048-Tap Cabinet IR Convolver (5 built-in + custom WAV via AssetPipe)
+//   -> Microphone Position & Distance (`mic.blood`) -> HPF/LPF -> Delay (`echo.blood`)
 //   -> Stereo Return: Optical Tremolo -> Restrained Stereo Chorus -> Studio Hall Reverb
 //   -> Output Level -> Soft Bypass -> Safety Output Clamp
 
 const TAU: f64 = 6.28318530717958647692
+/// Fixed gain before the Output control, -13 dB. The loudest sounds (a driven amp with the solo boost,
+/// at 96 kHz) come out at +12.6 dBFS without it, over full scale.
+pub const OUTPUT_TRIM: f64 = 0.22387211385683395
+/// The bright channel lets through what is above this.
+pub const BRIGHT_HZ: f64 = 900.0
+/// Time for the reverb to fall 60 dB over its Decay setting, at most.
+const REVERB_TAIL: f64 = 2.5
 
 priv fn identity_biquad() -> blood_dsp_core.biquad.Biquad {
     blood_dsp_core.biquad.Biquad.new(blood_dsp_core.biquad.BiquadCoeffs {
@@ -471,6 +481,9 @@ pub struct DriveAmpState {
     pub amp_treb_bq: blood_dsp_core.biquad.Biquad
     pub amp_pres_bq: blood_dsp_core.biquad.Biquad
     pub amp_hot_lo: blood_dsp_core.biquad.Biquad
+    // Bright channel: high-pass state and its one-pole coefficient at the internal rate
+    pub bright_lp: f64
+    pub bright_k: f64
     // Live metering accumulators (peak within status window)
     pub drive_clip_peak: f32
     pub sag_comp_peak: f32
@@ -503,6 +516,8 @@ pub fn DriveAmpState.new() -> DriveAmpState {
         amp_treb_bq: identity_biquad()
         amp_pres_bq: identity_biquad()
         amp_hot_lo: identity_biquad()
+        bright_lp: 0.0
+        bright_k: 0.05
         drive_clip_peak: 0.0f32
         sag_comp_peak: 0.0f32
     }
@@ -533,6 +548,7 @@ pub fn DriveAmpState.reset(mut s: DriveAmpState) {
     s.amp_treb_bq.reset()
     s.amp_pres_bq.reset()
     s.amp_hot_lo.reset()
+    s.bright_lp = 0.0
     s.drive_clip_peak = 0.0f32
     s.sag_comp_peak = 0.0f32
 }
@@ -543,7 +559,7 @@ pub fn DriveAmpState.reset(mut s: DriveAmpState) {
 
 pub linear struct Engine {
     pub sr: f64
-    pub params: [f64; 40]
+    pub params: [f64; 55]
     pub dirty_filters: bool
     pub prev_os: u32
 
@@ -562,10 +578,8 @@ pub linear struct Engine {
     pub gate_gain: f64
     pub gate_closed: bool
 
-    // Out-of-Phase Pickup Contour (dual notch + vocal upper-mid edge)
-    pub phase_notch1: blood_dsp_core.biquad.Biquad
-    pub phase_notch2: blood_dsp_core.biquad.Biquad
-    pub phase_edge: blood_dsp_core.biquad.Biquad
+    // Guitar volume, tone and pickup switch
+    pub guitar: blood_sustain.guitar.Guitar
 
     // Pre-drive Swept Wah (Cytomic SVF Q=3, exponential 400..1900 Hz)
     pub wah_svf: blood_dsp_core.filters.CytomicSvf
@@ -581,6 +595,13 @@ pub linear struct Engine {
     pub cab: CabRack
     pub cab_hpf: blood_dsp_core.biquad.Biquad
     pub cab_lpf: blood_dsp_core.biquad.Biquad
+    pub mic: blood_sustain.mic.Mic
+    pub echo: blood_sustain.echo.Echo
+
+    // Solo boost (linear gain), bright channel (0..1) and wide chorus (0..1)
+    pub boost: blood_sustain.glide.Glide
+    pub bright: blood_sustain.glide.Glide
+    pub wide: blood_sustain.glide.Glide
 
     // Post-cab stereo modulation & studio reverb
     pub trem_phase: f64
@@ -598,7 +619,7 @@ pub fn Engine.new_with_pipe(
     move cab_pipe: blood_dsp_core.rt_sync.AssetPipeAudio<blood_dsp_core.cabinet.CabinetBank>,
     cab_key: std.hot.BoxKey<blood_dsp_core.cabinet.CabinetBank>,
 ) -> Engine {
-    let vals = [0.0f64; 40]
+    let vals = [0.0f64; 55]
     let i = 0u32
     while i < blood_sustain.params.PARAM_COUNT {
         vals[i.to_u64()] = blood_sustain.params.spec_of(i).default_plain
@@ -620,9 +641,7 @@ pub fn Engine.new_with_pipe(
         gate_env: 0.0
         gate_gain: 1.0
         gate_closed: false
-        phase_notch1: identity_biquad()
-        phase_notch2: identity_biquad()
-        phase_edge: identity_biquad()
+        guitar: blood_sustain.guitar.Guitar.new()
         wah_svf: blood_dsp_core.filters.CytomicSvf.new(48000.0)
         sustain: blood_sustain.sustain.FeedbackSustain.new()
         os: blood_dsp_core.rates.HiirOversampler4x.new()
@@ -630,6 +649,11 @@ pub fn Engine.new_with_pipe(
         cab: CabRack.new_with_pipe(48000.0, move cab_pipe, cab_key)
         cab_hpf: identity_biquad()
         cab_lpf: identity_biquad()
+        mic: blood_sustain.mic.Mic.new()
+        echo: blood_sustain.echo.Echo.new()
+        boost: blood_sustain.glide.Glide.new(1.0)
+        bright: blood_sustain.glide.Glide.new(0.0)
+        wide: blood_sustain.glide.Glide.new(0.0)
         trem_phase: 0.0
         chorus_phase: 0.0
         chorus_l: blood_dsp_core.delay.DelayLine.new(2400.0f32)
@@ -645,7 +669,7 @@ pub fn Engine.new_with_pipe(
 }
 
 pub fn Engine.hollow() -> Engine {
-    let vals = [0.0f64; 40]
+    let vals = [0.0f64; 55]
     Engine {
         sr: 48000.0
         params: vals
@@ -662,9 +686,7 @@ pub fn Engine.hollow() -> Engine {
         gate_env: 0.0
         gate_gain: 1.0
         gate_closed: false
-        phase_notch1: identity_biquad()
-        phase_notch2: identity_biquad()
-        phase_edge: identity_biquad()
+        guitar: blood_sustain.guitar.Guitar.new()
         wah_svf: blood_dsp_core.filters.CytomicSvf.new(48000.0)
         sustain: blood_sustain.sustain.FeedbackSustain.new()
         os: blood_dsp_core.rates.HiirOversampler4x.new()
@@ -672,6 +694,11 @@ pub fn Engine.hollow() -> Engine {
         cab: CabRack.hollow()
         cab_hpf: identity_biquad()
         cab_lpf: identity_biquad()
+        mic: blood_sustain.mic.Mic.new()
+        echo: blood_sustain.echo.Echo.new()
+        boost: blood_sustain.glide.Glide.new(1.0)
+        bright: blood_sustain.glide.Glide.new(0.0)
+        wide: blood_sustain.glide.Glide.new(0.0)
         trem_phase: 0.0
         chorus_phase: 0.0
         chorus_l: blood_dsp_core.delay.DelayLine.new(64.0f32)
@@ -690,7 +717,7 @@ pub fn Engine.destroy_off_rt(move e: Engine, cap: blood_dsp_core.rt_sync.ReaperC
         sm_in_trim: _, sm_out_gain: _, sm_wah_pos: _, sm_drv_level: _,
         sm_amp_master: _, sm_chorus_mix: _, sm_reverb_mix: _, soft_bypass: _,
         gate_env: _, gate_gain: _, gate_closed: _,
-        phase_notch1: _, phase_notch2: _, phase_edge: _,
+        guitar: _, mic: _, echo: _, boost: _, bright: _, wide: _,
         wah_svf: _, sustain: _, os: _, da: _,
         cab,
         cab_hpf: _, cab_lpf: _,
@@ -711,6 +738,12 @@ pub fn Engine.prepare(mut e: Engine, sample_rate: f64) {
     e.sm_chorus_mix.prepare(sr, 15.0)
     e.sm_reverb_mix.prepare(sr, 15.0)
     e.soft_bypass.prepare(sr, 0u64)
+    e.guitar.prepare(sr)
+    e.mic.prepare(sr)
+    e.echo.prepare(sr)
+    e.boost.prepare(sr, 8.0)
+    e.bright.prepare(sr, 12.0)
+    e.wide.prepare(sr, 20.0)
     e.wah_svf.prepare(sr)
     e.sustain.prepare(sr)
     e.cab.prepare(sr)
@@ -727,9 +760,12 @@ pub fn Engine.reset(mut e: Engine) {
     e.da.reset()
     e.cab.reset()
     e.sustain.reset()
-    e.phase_notch1.reset()
-    e.phase_notch2.reset()
-    e.phase_edge.reset()
+    e.guitar.reset()
+    e.mic.reset()
+    e.echo.reset()
+    e.boost.snap()
+    e.bright.snap()
+    e.wide.snap()
     e.wah_svf.reset()
     e.cab_hpf.reset()
     e.cab_lpf.reset()
@@ -771,9 +807,68 @@ pub fn Engine.set_param(mut e: Engine, id: u32, plain: f64) {
     } else if id == blood_sustain.params.PARAM_REVERB_ON || id == blood_sustain.params.PARAM_REVERB_MIX {
         let on = e.params[blood_sustain.params.PARAM_REVERB_ON.to_u64()] >= 0.5
         e.sm_reverb_mix.set_target((if on { e.params[blood_sustain.params.PARAM_REVERB_MIX.to_u64()] * 0.01 } else { 0.0 }).to_f32())
+    } else if id == blood_sustain.params.PARAM_GUITAR_SWITCH || id == blood_sustain.params.PARAM_PHASE_ON {
+        e.guitar.set_position(blood_sustain.params.guitar_position(
+            e.params[blood_sustain.params.PARAM_GUITAR_SWITCH.to_u64()], e.params[blood_sustain.params.PARAM_PHASE_ON.to_u64()]))
+    } else if id == blood_sustain.params.PARAM_GUITAR_VOLUME {
+        e.guitar.volume.set(v)
+    } else if id == blood_sustain.params.PARAM_GUITAR_TONE {
+        e.guitar.tone.set(v)
+    } else if id == blood_sustain.params.PARAM_SUSTAIN_SWELL {
+        e.sustain.attack_sec = v * 0.001
+    } else if id == blood_sustain.params.PARAM_BOOST_ON || id == blood_sustain.params.PARAM_BOOST_DB {
+        let on = e.params[blood_sustain.params.PARAM_BOOST_ON.to_u64()] >= 0.5
+        e.boost.set(if on { blood_dsp_core.math.db_to_lin_f64(e.params[blood_sustain.params.PARAM_BOOST_DB.to_u64()]) } else { 1.0 })
+    } else if id == blood_sustain.params.PARAM_DELAY_ON {
+        e.echo.set_on(v >= 0.5)
+    } else if id == blood_sustain.params.PARAM_DELAY_TIME {
+        e.echo.set_time(v)
+    } else if id == blood_sustain.params.PARAM_DELAY_REPEATS {
+        e.echo.set_repeats(v)
+    } else if id == blood_sustain.params.PARAM_DELAY_MIX {
+        e.echo.set_mix(v)
+    } else if id == blood_sustain.params.PARAM_DELAY_TYPE {
+        e.echo.set_type(v)
+    } else if id == blood_sustain.params.PARAM_CHORUS_WIDE {
+        e.wide.set(v)
+    } else if id == blood_sustain.params.PARAM_AMP_BRIGHT {
+        e.bright.set(v * 0.1)
+    } else if id == blood_sustain.params.PARAM_MIC_POS || id == blood_sustain.params.PARAM_MIC_DIST || id == blood_sustain.params.PARAM_CAB_MODEL {
+        // A microphone belongs to the four built-in cabinets; your own response has its own.
+        e.mic.set(e.params[blood_sustain.params.PARAM_MIC_POS.to_u64()], e.params[blood_sustain.params.PARAM_MIC_DIST.to_u64()],
+            e.params[blood_sustain.params.PARAM_CAB_MODEL.to_u64()] < 3.5)
     } else {
         e.dirty_filters = true
     }
+}
+
+/// Seconds the output goes on after the input stops, to 60 dB down: the cabinet, then the repeats,
+/// then the reverb.
+pub fn Engine.tail_seconds(e: Engine) -> f64 {
+    let t = 2048.0 / e.sr
+    if e.params[blood_sustain.params.PARAM_DELAY_ON.to_u64()] >= 0.5 && e.params[blood_sustain.params.PARAM_DELAY_MIX.to_u64()] > 0.0 {
+        t = t + blood_sustain.echo.tail_seconds(
+            e.params[blood_sustain.params.PARAM_DELAY_TIME.to_u64()], e.params[blood_sustain.params.PARAM_DELAY_REPEATS.to_u64()])
+    }
+    if e.params[blood_sustain.params.PARAM_REVERB_ON.to_u64()] >= 0.5 && e.params[blood_sustain.params.PARAM_REVERB_MIX.to_u64()] > 0.0 {
+        t = t + e.params[blood_sustain.params.PARAM_REVERB_PREDELAY.to_u64()] * 0.001 + REVERB_TAIL * e.params[blood_sustain.params.PARAM_REVERB_DECAY.to_u64()]
+    }
+    t
+}
+
+/// Gain of the first stage of each amp voicing for a setting of its Gain. The bright channel has the
+/// same stage behind a level control of its own.
+priv fn first_gain(amp_model: u32, gain: f64) -> f64 {
+    if amp_model == blood_sustain.params.AMP_CLEAN_45 { return 0.55 + gain * 0.16 }
+    if amp_model == blood_sustain.params.AMP_VINTAGE_50 { return 1.15 + gain * 0.42 }
+    if amp_model == blood_sustain.params.AMP_HOT_LEAD { return 2.0 + gain * 0.55 }
+    0.25 + 0.12 * gain
+}
+
+/// The bright channel's level relative to the normal channel's input, for its control 0..1.
+pub fn bright_mix(amp_model: u32, gain: f64, bright: f64) -> f64 {
+    if bright <= 0.0 { return 0.0 }
+    1.5 * std.f64.pow(bright, 1.5) * first_gain(amp_model, bright * 10.0) / first_gain(amp_model, gain)
 }
 
 /// Recomputes all biquad filter coefficients at the active host & oversampled rates (zero allocs).
@@ -788,12 +883,11 @@ pub fn Engine.refresh_filters_rt(mut e: Engine) {
         e.da.reset()
     }
     e.da.internal_sr = fs_int
+    e.da.bright_k = 1.0 - std.f64.exp(-TAU * blood_dsp_core.biquad.clamp_design_hz(BRIGHT_HZ, fs_int) / fs_int)
 
     // Out-of-Phase Pickup Contour (hollow dual notch + vocal 2.5 kHz edge)
     let ph_d = e.params[blood_sustain.params.PARAM_PHASE_DEPTH.to_u64()] * 0.01
-    e.phase_notch1.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 330.0, 2.2, -9.5 * ph_d))
-    e.phase_notch2.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 1280.0, 2.6, -7.5 * ph_d))
-    e.phase_edge.set_coeffs(blood_dsp_core.biquad.BiquadCoeffs.matched_bell(sr, 2650.0, 1.8, 5.2 * ph_d))
+    e.guitar.set_depth(ph_d)
 
     // Drive Red LED bilinear H1(s) pre-emphasis + post-clip interactive 3-band EQ (at fs_int)
     let d_gain = e.params[blood_sustain.params.PARAM_DRIVE_GAIN.to_u64()]
@@ -836,6 +930,8 @@ priv fn tick_oversampled_rt(
     drive_gain: f64,
     drive_treb: f64,
     drive_lvl_01: f64,
+    boost: f64,
+    bright: f64,
     amp_model: u32,
     amp_gain: f64,
     amp_sag: f64,
@@ -910,6 +1006,13 @@ priv fn tick_oversampled_rt(
         let s2 = smooth_knee(s2_in - 0.08, 0.68, false) - smooth_knee(-0.08, 0.68, false)
         let eq = da.drv_treb_bq.process(da.dense_peak_hi.process(da.dense_peak_lo.process(s2 * 0.45)))
         x = eq * (0.25 + 1.50 * drive_lvl_01)
+    }
+
+    // Solo boost (1 when off), then the bright channel beside the normal one
+    x = x * boost
+    if bright > 0.0 {
+        da.bright_lp = blood_dsp_core.math.flush_denormal_f64(da.bright_lp + da.bright_k * (x - da.bright_lp))
+        x = x + bright * (x - da.bright_lp)
     }
 
     // ------------------------------------------------------------------------
@@ -1004,7 +1107,7 @@ pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
 
     // 2. Smoothed input trim
     let trim = e.sm_in_trim.next().to_f64()
-    let x = raw_in * trim
+    let x = e.guitar.controls(raw_in * trim)
 
     // 3. Zero-lookahead noise gate (completely transparent when threshold <= -89.5 dB)
     let gate_db = e.params[blood_sustain.params.PARAM_GATE_THRESH.to_u64()]
@@ -1038,10 +1141,8 @@ pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
     let fb_sig = e.sustain.tick_rt(x, hold_on, sust_lvl, sust_oct)
     x = x + fb_sig
 
-    // 5. Optional Out-of-Phase Pickup Contour
-    if e.params[blood_sustain.params.PARAM_PHASE_ON.to_u64()] >= 0.5 {
-        x = e.phase_edge.process(e.phase_notch2.process(e.phase_notch1.process(x)))
-    }
+    // 5. Guitar switch: as played, out of phase or neck
+    x = e.guitar.pickup(x)
 
     // 6. Optional Pre-Drive Swept Wah (SVF Q=3, exponential 400 Hz..1.9 kHz)
     let wah_pos = e.sm_wah_pos.next().to_f64()
@@ -1062,22 +1163,24 @@ pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
     let amp_gain = e.params[blood_sustain.params.PARAM_AMP_GAIN.to_u64()]
     let amp_sag = e.params[blood_sustain.params.PARAM_AMP_SAG.to_u64()]
     let amp_master = e.sm_amp_master.next().to_f64()
+    let boost = e.boost.next()
+    let bright = bright_mix(amp_model, amp_gain, e.bright.next())
     let use_4x = e.params[blood_sustain.params.PARAM_OVERSAMPLE.to_u64()] >= 0.5
 
     let xf = x.to_f32()
     let amp_mono_f32 = if !use_4x {
         let (a, b) = e.os.up1.upsample(xf)
-        let u = tick_oversampled_rt(mut e.da, a.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
-        let v = tick_oversampled_rt(mut e.da, b.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let u = tick_oversampled_rt(mut e.da, a.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, boost, bright, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let v = tick_oversampled_rt(mut e.da, b.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, boost, bright, amp_model, amp_gain, amp_sag, amp_master).to_f32()
         e.os.down1.downsample(u, v)
     } else {
         let (a, b) = e.os.up1.upsample(xf)
         let (c0, d0) = e.os.up2.upsample(a)
-        let y0 = tick_oversampled_rt(mut e.da, c0.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
-        let y1 = tick_oversampled_rt(mut e.da, d0.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let y0 = tick_oversampled_rt(mut e.da, c0.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, boost, bright, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let y1 = tick_oversampled_rt(mut e.da, d0.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, boost, bright, amp_model, amp_gain, amp_sag, amp_master).to_f32()
         let (c1, d1) = e.os.up2.upsample(b)
-        let y2 = tick_oversampled_rt(mut e.da, c1.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
-        let y3 = tick_oversampled_rt(mut e.da, d1.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let y2 = tick_oversampled_rt(mut e.da, c1.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, boost, bright, amp_model, amp_gain, amp_sag, amp_master).to_f32()
+        let y3 = tick_oversampled_rt(mut e.da, d1.to_f64(), drv_model, drv_gain, drv_treb, drv_lvl, boost, bright, amp_model, amp_gain, amp_sag, amp_master).to_f32()
         let lo = e.os.down2.downsample(y0, y1)
         let hi = e.os.down2.downsample(y2, y3)
         e.os.down1.downsample(lo, hi)
@@ -1085,10 +1188,13 @@ pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
 
     // 8. Zero-Delay 2,048-Tap Cabinet IR + HPF/LPF
     let cab_model = std.f64.round(e.params[blood_sustain.params.PARAM_CAB_MODEL.to_u64()]).to_u32()
-    let cab_mono = e.cab.tick_rt(amp_mono_f32, cab_model).to_f64()
+    let cab_mono = e.mic.tick(e.cab.tick_rt(amp_mono_f32, cab_model).to_f64())
     if cab_model != blood_sustain.params.CAB_DIRECT_OFF {
         cab_mono = e.cab_lpf.process(e.cab_hpf.process(cab_mono))
     }
+
+    // 8b. Delay: the repeats are added to the dry signal
+    cab_mono = cab_mono + e.echo.tick(cab_mono)
 
     // 9. Optical Tremolo: 1 - d * (1 + sin(phi)) / 2
     if e.params[blood_sustain.params.PARAM_TREM_ON.to_u64()] >= 0.5 {
@@ -1116,8 +1222,17 @@ pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
         let swing = 0.00065 * e.sr
         let wl = e.chorus_l.tap_hermite((center + swing * lfo).to_f32()).to_f64()
         let wr = e.chorus_r.tap_hermite((center - swing * lfo).to_f32()).to_f64()
-        st_l = cab_mono * (1.0 - ch_mix) + wl * ch_mix
-        st_r = cab_mono * (1.0 - ch_mix) + wr * ch_mix
+        let wide = e.wide.next()
+        if wide > 0.0 {
+            // Wide: one voice, in phase on the left and out of phase on the right. Summed to mono it
+            // cancels and the dry signal is left, which is kept louder to make up for it.
+            let dry = cab_mono * (1.0 - ch_mix * (1.0 - 0.5 * wide))
+            st_l = dry + wl * ch_mix
+            st_r = dry + (wr + wide * (-wl - wr)) * ch_mix
+        } else {
+            st_l = cab_mono * (1.0 - ch_mix) + wl * ch_mix
+            st_r = cab_mono * (1.0 - ch_mix) + wr * ch_mix
+        }
     }
 
     // 11. Studio Reverb Return (Page 7: 25 ms pre-delay, 1.6 s decay, 180 Hz HP / 5.5 kHz LP)
@@ -1151,7 +1266,7 @@ pub fn Engine.tick_rt(mut e: Engine, in_l: f32, in_r: f32) -> (f32, f32) {
     e.dc_r = blood_dsp_core.math.flush_denormal_f64(dc_r * (e.dc_r + st_r - e.dc_in_r))
     e.dc_in_r = st_r
 
-    let og = e.sm_out_gain.next().to_f64()
+    let og = e.sm_out_gain.next().to_f64() * OUTPUT_TRIM
     let wet_l = blood_dsp_core.math.safe_output_f32((e.dc_l * og).to_f32(), 2.0f32)
     let wet_r = blood_dsp_core.math.safe_output_f32((e.dc_r * og).to_f32(), 2.0f32)
     e.soft_bypass.process_stereo_sample(dry_l, dry_r, wet_l, wet_r)

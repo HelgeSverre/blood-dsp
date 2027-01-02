@@ -1,0 +1,187 @@
+namespace blood_sustain.echo
+
+// The delay pedal: one mono repeat path after the cabinet and before tremolo, chorus and reverb, so
+// the repeats are of the miked amp and the stereo effects work on them too.
+//
+//   - Tape: the speed of the tape wanders. The time a repeat takes is the nominal time minus the
+//     speed error added up over the trip from the record head to the playback head (the model of
+//     Relapse). What is recorded saturates and loses treble and bass, so each repeat is darker.
+//   - Digital: fixed time, no saturation, band limited at 10 kHz and 30 Hz.
+//   - A new time glides at no more than half speed either way: the pitch bends and nothing clicks.
+//   - Repeats is the loop gain, at most 0.95, and nothing in the loop adds level, so it dies away.
+//   - Switched off, the pedal stops taking in sound and lets the repeats ring out.
+
+pub const MAX_FEEDBACK: f64 = 0.95
+const TWO_PI: f64 = 6.283185307179586
+const WOW_HZ: f64 = 0.5
+const FLUTTER_HZ: f64 = 7.0
+const FLUTTER2_HZ: f64 = 11.3
+/// Peak speed errors.
+const WOW: f64 = 0.0022
+const FLUTTER: f64 = 0.0006
+const FLUTTER2: f64 = 0.0003
+const TAPE_DRIVE: f64 = 1.5
+const LINE_S: f64 = 1.02
+const QUIET: f64 = 1.0e-6
+
+pub fn feedback_of(repeats: f64) -> f64 { MAX_FEEDBACK * blood_dsp_core.math.clamp_f64(repeats * 0.01, 0.0, 1.0) }
+
+/// Seconds until the repeats are 60 dB down, if the loop lost nothing but its gain.
+pub fn tail_seconds(time_ms: f64, repeats: f64) -> f64 {
+    let t = time_ms * 0.001
+    let fb = feedback_of(repeats)
+    if fb < 0.001 { return t }
+    t * (1.0 + std.f64.ln(0.001) / std.f64.ln(fb))
+}
+
+pub struct Echo {
+    pub sr: f64
+    pub line: blood_dsp_core.cv.HermiteDelayLine
+    pub feed: blood_sustain.glide.Glide
+    pub wet: blood_sustain.glide.Glide
+    pub fb: blood_sustain.glide.Glide
+    /// 0 digital, 1 tape.
+    pub tape: blood_sustain.glide.Glide
+    pub to: f64
+    pub now: f64
+    pub k_slew: f64
+    pub ph_wow: f64
+    pub ph_fl: f64
+    pub ph_fl2: f64
+    pub lp1: f64
+    pub lp2: f64
+    pub hp: f64
+    pub lp_tape: f64
+    pub lp_digital: f64
+    pub hp_tape: f64
+    pub hp_digital: f64
+    pub running: bool
+    pub quiet: u64
+}
+
+pub fn Echo.new() -> Echo {
+    Echo {
+        sr: 48000.0
+        line: blood_dsp_core.cv.HermiteDelayLine.new(64u64)
+        feed: blood_sustain.glide.Glide.new(0.0)
+        wet: blood_sustain.glide.Glide.new(0.22)
+        fb: blood_sustain.glide.Glide.new(0.285)
+        tape: blood_sustain.glide.Glide.new(1.0)
+        to: 380.0
+        now: 380.0
+        k_slew: 0.001
+        ph_wow: 0.0
+        ph_fl: 0.0
+        ph_fl2: 0.0
+        lp1: 0.0
+        lp2: 0.0
+        hp: 0.0
+        lp_tape: 0.3
+        lp_digital: 0.7
+        hp_tape: 0.01
+        hp_digital: 0.004
+        running: false
+        quiet: 0u64
+    }
+}
+
+priv fn pole(hz: f64, sr: f64) -> f64 { 1.0 - std.f64.exp(-TWO_PI * blood_dsp_core.biquad.clamp_design_hz(hz, sr) / sr) }
+
+pub fn Echo.prepare(mut e: Echo, sr: f64) {
+    // Times are kept in samples; carry them over to the new rate.
+    let ratio = sr / e.sr
+    e.to = e.to * ratio
+    e.sr = sr
+    e.line = blood_dsp_core.cv.HermiteDelayLine.from_seconds(LINE_S, sr)
+    e.feed.prepare(sr, 5.0)
+    e.wet.prepare(sr, 12.0)
+    e.fb.prepare(sr, 12.0)
+    e.tape.prepare(sr, 30.0)
+    e.k_slew = 1.0 - std.f64.exp(-1.0 / (0.08 * sr))
+    e.lp_tape = pole(3600.0, sr)
+    e.lp_digital = pole(10000.0, sr)
+    e.hp_tape = pole(120.0, sr)
+    e.hp_digital = pole(30.0, sr)
+    e.reset()
+}
+
+pub fn Echo.reset(mut e: Echo) {
+    e.line.reset()
+    e.feed.snap()
+    e.wet.snap()
+    e.fb.snap()
+    e.tape.snap()
+    e.now = e.to
+    e.ph_wow = 0.0
+    e.ph_fl = 0.0
+    e.ph_fl2 = 0.0
+    e.lp1 = 0.0
+    e.lp2 = 0.0
+    e.hp = 0.0
+    e.running = e.feed.to > 0.0
+    e.quiet = 0u64
+}
+
+pub fn Echo.set_on(mut e: Echo, on: bool) {
+    e.feed.set(if on { 1.0 } else { 0.0 })
+    if on && !e.running {
+        e.running = true
+        e.now = e.to
+        e.wet.snap()
+        e.fb.snap()
+        e.tape.snap()
+        e.quiet = 0u64
+    }
+}
+pub fn Echo.set_time(mut e: Echo, ms: f64) { e.to = blood_dsp_core.math.clamp_f64(ms, 40.0, 1000.0) * 0.001 * e.sr }
+pub fn Echo.set_repeats(mut e: Echo, repeats: f64) { e.fb.set(feedback_of(repeats)) }
+pub fn Echo.set_mix(mut e: Echo, percent: f64) { e.wet.set(percent * 0.01) }
+pub fn Echo.set_type(mut e: Echo, kind: f64) { e.tape.set(if kind >= 0.5 { 0.0 } else { 1.0 }) }
+
+priv fn turn(ph: f64, hz: f64, sr: f64) -> f64 {
+    let p = ph + TWO_PI * hz / sr
+    if p > TWO_PI { p - TWO_PI } else { p }
+}
+
+/// How much the error `a sin(ph)` has shortened a trip of `d` samples that ends now.
+priv fn trip(a: f64, hz: f64, ph: f64, d: f64, sr: f64) -> f64 {
+    let w = TWO_PI * hz / sr
+    (a / w) * (std.f64.cos(ph - w * d) - std.f64.cos(ph))
+}
+
+/// The repeats at their level in the mix, for the dry signal `x`, which is left as it is.
+pub fn Echo.tick(mut e: Echo, x: f64) -> f64 {
+    if !e.running { return 0.0 }
+    let feed = e.feed.next()
+    let wet = e.wet.next()
+    let fb = e.fb.next()
+    let m = e.tape.next()
+    let step = e.k_slew * (e.to - e.now)
+    e.now = e.now + (if step > 0.5 { 0.5 } else if step < -0.5 { -0.5 } else { step })
+    let d = e.now
+    if m > 0.0 {
+        e.ph_wow = turn(e.ph_wow, WOW_HZ, e.sr)
+        e.ph_fl = turn(e.ph_fl, FLUTTER_HZ, e.sr)
+        e.ph_fl2 = turn(e.ph_fl2, FLUTTER2_HZ, e.sr)
+        d = d - m * (trip(WOW, WOW_HZ, e.ph_wow, d, e.sr) + trip(FLUTTER, FLUTTER_HZ, e.ph_fl, d, e.sr)
+            + trip(FLUTTER2, FLUTTER2_HZ, e.ph_fl2, d, e.sr))
+    }
+    let y = blood_dsp_core.utility_filters.read_lagrange3(e.line, d)
+    let rec = x * feed + fb * y
+    if m > 0.0 { rec = rec + m * (std.f64.tanh(rec * TAPE_DRIVE) / TAPE_DRIVE - rec) }
+    let kl = e.lp_digital + m * (e.lp_tape - e.lp_digital)
+    let kh = e.hp_digital + m * (e.hp_tape - e.hp_digital)
+    e.lp1 = blood_dsp_core.math.flush_denormal_f64(e.lp1 + kl * (rec - e.lp1))
+    e.lp2 = blood_dsp_core.math.flush_denormal_f64(e.lp2 + kl * (e.lp1 - e.lp2))
+    e.hp = blood_dsp_core.math.flush_denormal_f64(e.hp + kh * (e.lp2 - e.hp))
+    let w = e.lp2 - e.hp
+    e.line.write(w)
+    if feed == 0.0 {
+        // Rest once the whole line is quiet, so nothing old is left for the next time it is on.
+        e.quiet = if w < QUIET && w > -QUIET { e.quiet + 1u64 } else { 0u64 }
+        if e.quiet >= e.line.buf.len() { e.running = false }
+    } else {
+        e.quiet = 0u64
+    }
+    y * wet
+}
