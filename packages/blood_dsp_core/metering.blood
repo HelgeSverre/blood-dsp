@@ -33,9 +33,6 @@ pub const TRUE_PEAK_FLOOR_DB: f64 = -144.0
 pub const SPECTRUM_FLOOR_DB: f32 = -120.0f32
 
 priv const TAU_F64: f64 = 6.283185307179586476925286766559
-priv const DEFAULT_SAMPLE_RATE: f64 = 48000.0
-priv const MIN_SAMPLE_RATE: f64 = 1000.0
-priv const MAX_SAMPLE_RATE: f64 = 3072000.0
 priv const INPUT_GUARD_F64: f64 = 1.0e6
 priv const INPUT_GUARD_F32: f32 = 1.0e6f32
 
@@ -66,23 +63,16 @@ priv fn is_finite_f32(x: f32) -> bool {
     x == x && (x - x) == 0.0f32
 }
 
-priv fn valid_rate(sample_rate: f64) -> f64 {
-    if !is_finite_f64(sample_rate) || !(sample_rate > MIN_SAMPLE_RATE) {
-        return DEFAULT_SAMPLE_RATE
-    }
-    if sample_rate > MAX_SAMPLE_RATE { MAX_SAMPLE_RATE } else { sample_rate }
+/// Sanitizes NaN/Inf/subnormals via `math.sanitize_f64` and clamps finite extremes to `+-1e6`
+/// so energy squaring (`x * x`) in LUFS / correlation meters cannot overflow.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guard_input_f64(x: f64) -> f64 {
+    blood_dsp_core.math.clamp_f64(blood_dsp_core.math.sanitize_f64(x), -INPUT_GUARD_F64, INPUT_GUARD_F64)
 }
 
-priv fn sanitize_f64(x: f64) -> f64 {
-    if !is_finite_f64(x) { return 0.0 }
-    let v = blood_dsp_core.math.clamp_f64(x, -INPUT_GUARD_F64, INPUT_GUARD_F64)
-    blood_dsp_core.math.flush_denormal_f64(v)
-}
-
-priv fn sanitize_f32(x: f32) -> f32 {
-    if !is_finite_f32(x) { return 0.0f32 }
-    let v = blood_dsp_core.math.clamp_f32(x, -INPUT_GUARD_F32, INPUT_GUARD_F32)
-    blood_dsp_core.math.flush_denormal_f32(v)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guard_input_f32(x: f32) -> f32 {
+    blood_dsp_core.math.clamp_f32(blood_dsp_core.math.sanitize_f32(x), -INPUT_GUARD_F32, INPUT_GUARD_F32)
 }
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
@@ -115,13 +105,6 @@ priv fn peak_lin_to_db(lin: f64) -> f64 {
     }
     let db = 20.0 * std.f64.log10(lin)
     if db < TRUE_PEAK_FLOOR_DB { TRUE_PEAK_FLOOR_DB } else { db }
-}
-
-priv fn one_pole_alpha(tau_ms: f64, sample_rate: f64) -> f64 {
-    if !is_finite_f64(tau_ms) || !(tau_ms > 0.0) { return 1.0 }
-    let tau_samples = tau_ms * 0.001 * sample_rate
-    if tau_samples <= 1.0e-9 { return 1.0 }
-    1.0 - std.f64.exp(-1.0 / tau_samples)
 }
 
 priv fn lufs_hist_bin(lufs: f64) -> u64 {
@@ -175,7 +158,7 @@ pub struct LoudnessMeter {
 
 /// Allocates a BS.1770-4 stereo loudness meter for `sample_rate` (off-RT).
 pub fn LoudnessMeter.new(sample_rate: f64) -> LoudnessMeter {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     let bs = std.f64.round(0.1 * sr).to_u64()
     LoudnessMeter {
         sample_rate: sr
@@ -211,7 +194,7 @@ pub fn LoudnessMeter.new(sample_rate: f64) -> LoudnessMeter {
 
 /// Reconfigures K-weighting filters and 100 ms block size for `sample_rate` and resets state.
 pub fn LoudnessMeter.prepare(mut m: LoudnessMeter, sample_rate: f64) {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     let bs = std.f64.round(0.1 * sr).to_u64()
     m.sample_rate = sr
     m.block_samples = if bs > 0u64 { bs } else { 1u64 }
@@ -321,8 +304,8 @@ priv fn LoudnessMeter.commit_subblock(mut m: LoudnessMeter) {
 /// Processes one stereo audio frame (`f64`), updating K-weighting and 100 ms accumulators.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn LoudnessMeter.process_stereo(mut m: LoudnessMeter, l: f64, r: f64) {
-    let xl = sanitize_f64(l)
-    let xr = sanitize_f64(r)
+    let xl = guard_input_f64(l)
+    let xr = guard_input_f64(r)
     let kl = m.kw_l.tick(xl)
     let kr = m.kw_r.tick(xr)
     m.cur_energy = m.cur_energy + (kl * kl + kr * kr)
@@ -546,7 +529,7 @@ priv fn compute_falloff_lin(db_per_sec: f64, sr: f64) -> f64 {
 
 /// Creates a stereo 4x true-peak meter with default 20.0 dB/s falloff rate.
 pub fn TruePeakMeter.new(sample_rate: f64) -> TruePeakMeter {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     let falloff = 20.0
     TruePeakMeter {
         sample_rate: sr
@@ -567,7 +550,7 @@ pub fn TruePeakMeter.new(sample_rate: f64) -> TruePeakMeter {
 
 /// Updates sample rate, recomputes per-sample decay factor, and clears all meter state.
 pub fn TruePeakMeter.prepare(mut m: TruePeakMeter, sample_rate: f64) {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     m.sample_rate = sr
     m.falloff_lin = compute_falloff_lin(m.falloff_db_per_sec, sr)
     m.reset()
@@ -611,8 +594,8 @@ pub fn TruePeakMeter.reset(mut m: TruePeakMeter) {
 /// Processes one stereo frame (`f64`), updating 4x true-peak and sample-peak detectors.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn TruePeakMeter.process_stereo(mut m: TruePeakMeter, l: f64, r: f64) {
-    let xl = sanitize_f64(l)
-    let xr = sanitize_f64(r)
+    let xl = guard_input_f64(l)
+    let xr = guard_input_f64(r)
     let sl = std.f64.abs(xl)
     let sr_a = std.f64.abs(xr)
     let tpl = m.det_l.tick(xl)
@@ -740,14 +723,14 @@ pub fn CorrelationMeter.with_scope(
     scope_cap: u64,
     decimation: u64,
 ) -> CorrelationMeter {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     let tau = 300.0
     let cap = if scope_cap > 65536u64 { 65536u64 } else { scope_cap }
     let dec = if decimation > 0u64 { decimation } else { 1u64 }
     CorrelationMeter {
         sample_rate: sr
         time_constant_ms: tau
-        alpha: one_pole_alpha(tau, sr)
+        alpha: blood_dsp_core.math.one_pole_alpha_ms(tau, sr)
         e_ll: 0.0
         e_rr: 0.0
         e_lr: 0.0
@@ -764,9 +747,9 @@ pub fn CorrelationMeter.with_scope(
 
 /// Updates sample rate, recomputes smoothing coefficient, and resets state.
 pub fn CorrelationMeter.prepare(mut m: CorrelationMeter, sample_rate: f64) {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     m.sample_rate = sr
-    m.alpha = one_pole_alpha(m.time_constant_ms, sr)
+    m.alpha = blood_dsp_core.math.one_pole_alpha_ms(m.time_constant_ms, sr)
     m.reset()
 }
 
@@ -778,7 +761,7 @@ pub fn CorrelationMeter.set_time_constant_ms(mut m: CorrelationMeter, tau_ms: f6
         300.0
     }
     m.time_constant_ms = tau
-    m.alpha = one_pole_alpha(tau, m.sample_rate)
+    m.alpha = blood_dsp_core.math.one_pole_alpha_ms(tau, m.sample_rate)
 }
 
 /// Sets the goniometer ring decimation factor (`>= 1`).
@@ -807,8 +790,8 @@ pub fn CorrelationMeter.reset(mut m: CorrelationMeter) {
 /// Processes one stereo frame (`f64`).
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn CorrelationMeter.process_stereo(mut m: CorrelationMeter, l: f64, r: f64) {
-    let xl = sanitize_f64(l)
-    let xr = sanitize_f64(r)
+    let xl = guard_input_f64(l)
+    let xr = guard_input_f64(r)
     let a = m.alpha
     m.e_ll = blood_dsp_core.math.flush_denormal_f64(m.e_ll + a * (xl * xl - m.e_ll))
     m.e_rr = blood_dsp_core.math.flush_denormal_f64(m.e_rr + a * (xr * xr - m.e_rr))
@@ -1050,7 +1033,7 @@ pub fn SpectrumAnalyzer.with_config(
     min_hz: f64,
     max_hz: f64,
 ) -> SpectrumAnalyzer {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     let n = valid_spec_fft_size(fft_size)
     let nb = valid_band_count(band_count)
     let f_lo = if is_finite_f64(min_hz) && min_hz >= 1.0 { min_hz } else { 20.0 }
@@ -1159,7 +1142,7 @@ priv fn SpectrumAnalyzer.rebuild_bands(mut a: SpectrumAnalyzer) {
 
 /// Reconfigures sample rate, updates bin/band mapping, and clears state.
 pub fn SpectrumAnalyzer.prepare(mut a: SpectrumAnalyzer, sample_rate: f64) {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     a.sample_rate = sr
     let def_hop = min_u64(a.fft_size / 4u64, max_u64(64u64, std.f64.round(sr / 120.0).to_u64()))
     a.hop_samples = if def_hop > 0u64 { def_hop } else { 1u64 }
@@ -1276,7 +1259,7 @@ pub fn SpectrumAnalyzer.reset(mut a: SpectrumAnalyzer) {
 /// Pushes one mono sample into the analysis ring buffer (zero heap allocations).
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn SpectrumAnalyzer.feed(mut a: SpectrumAnalyzer, sample: f32) {
-    a.ring[a.write_pos] = sanitize_f32(sample)
+    a.ring[a.write_pos] = guard_input_f32(sample)
     a.write_pos = (a.write_pos + 1u64) & a.ring_mask
     a.fresh = a.fresh + 1u64
 }
@@ -1284,8 +1267,8 @@ pub fn SpectrumAnalyzer.feed(mut a: SpectrumAnalyzer, sample: f32) {
 /// Pushes one stereo frame (`0.5 * (l + r)` mono sum) into the analysis ring buffer.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn SpectrumAnalyzer.feed_stereo(mut a: SpectrumAnalyzer, l: f32, r: f32) {
-    let xl = sanitize_f32(l)
-    let xr = sanitize_f32(r)
+    let xl = guard_input_f32(l)
+    let xr = guard_input_f32(r)
     a.feed(0.5f32 * (xl + xr))
 }
 
@@ -1636,7 +1619,7 @@ pub fn OnsetDetector.with_config(
     hop_size: u64,
     mode: OnsetMode,
 ) -> OnsetDetector {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     let n = valid_onset_fft(fft_size)
     let h = valid_onset_hop(hop_size, n)
     let bins = n / 2u64 + 1u64
@@ -1692,7 +1675,7 @@ pub fn OnsetDetector.with_config(
 
 /// Updates sample rate, recomputes holdoff duration in samples, and resets state.
 pub fn OnsetDetector.prepare(mut d: OnsetDetector, sample_rate: f64) {
-    let sr = valid_rate(sample_rate)
+    let sr = blood_dsp_core.math.safe_sample_rate(sample_rate)
     d.sample_rate = sr
     d.holdoff_samples = std.f64.round(d.holdoff_ms * 0.001 * sr).to_u64()
     d.reset()
@@ -1899,7 +1882,7 @@ priv fn OnsetDetector.evaluate_hop(mut d: OnsetDetector) -> bool {
 /// Zero heap allocations.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn OnsetDetector.process_sample(mut d: OnsetDetector, sample: f32) -> bool {
-    d.in_ring[d.write_pos] = sanitize_f32(sample)
+    d.in_ring[d.write_pos] = guard_input_f32(sample)
     d.write_pos = (d.write_pos + 1u64) & d.ring_mask
     d.samples_seen = d.samples_seen + 1u64
     d.samples_since_hop = d.samples_since_hop + 1u64
@@ -1925,8 +1908,8 @@ pub fn OnsetDetector.process_sample(mut d: OnsetDetector, sample: f32) -> bool {
 /// Processes one stereo frame (`0.5 * (l + r)` mono sum) and returns `true` on onset.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn OnsetDetector.process_stereo(mut d: OnsetDetector, l: f32, r: f32) -> bool {
-    let xl = sanitize_f32(l)
-    let xr = sanitize_f32(r)
+    let xl = guard_input_f32(l)
+    let xr = guard_input_f32(r)
     d.process_sample(0.5f32 * (xl + xr))
 }
 
